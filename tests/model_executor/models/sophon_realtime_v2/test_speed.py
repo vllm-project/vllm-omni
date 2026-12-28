@@ -261,3 +261,58 @@ def test_both_calls_of_one_round_go_out_in_order() -> None:
         ("call", "computer_task", {"instruction": "Search for vLLM"}),
     ]
     assert brain.thinking == [False]
+
+
+class ConsideringBrain(FastBrain):
+    """The thought writes out a whole call while it weighs it, then decides against it."""
+
+    async def think_with_tools(self, conversation, instructions, rounds, max_tokens, thinking=True):
+        self.thinking.append(thinking)
+        yield Piece(text="They may want me to stop. That would be ")
+        yield Piece(text="<tool_call>\n<function=stop_task>\n</function>\n</tool_call>")
+        await asyncio.sleep(0.2)
+        yield Piece(text=" but they only asked how it is going.</think>")
+        yield Piece(text="No call is needed.")
+
+    async def write(self, conversation, reasoning, said, max_tokens):
+        await asyncio.sleep(0.01)
+        if not said:
+            yield Piece(text="It is going well.")
+        yield Piece(is_end=True)
+
+
+def test_a_call_the_thought_only_considers_is_not_made() -> None:
+    brain = ConsideringBrain()
+    calls = []
+
+    async def run():
+        released = asyncio.Event()
+        released.set()
+
+        async def call(name, arguments):
+            calls.append((name, arguments))
+            return "ok"
+
+        async def nothing(*args):
+            pass
+
+        reply = Reply(
+            brain=brain,
+            conversation=Conversation(
+                instructions="Use the tools.",
+                thinker_instructions="",
+                tools=chat_tools([TASK, {"type": "function", "name": "stop_task"}]),
+            ),
+            voice=Voice(brain, "chelsie", "en", nothing),
+            options=ReplyOptions(lead=0.0, quiet=0.0, tool_thinking=True),
+            start=nothing,
+            released=released,
+            text=nothing,
+            call=call,
+            split=nothing,
+        )
+        return await asyncio.wait_for(reply.run(), 5)
+
+    asyncio.run(run())
+    assert brain.thinking == [True]
+    assert calls == []

@@ -436,26 +436,26 @@ class SophonV2Session:
             call_id = f"call_{uuid.uuid4().hex[:12]}"
             future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
             self.calls[call_id] = future
-            await self.send(
-                {
-                    "type": "response.function_call_arguments.done",
-                    "response_id": response.response_id,
-                    "item_id": f"{response.item_id}-call-{response.calls}",
-                    "output_index": response.calls,
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
-                }
-            )
-            reply.call_sent()
-            # The call closes its response now, whatever the speaker is doing (it may be holding a clause for the
-            # thought): a client that waits for response.done before it answers the call is not kept waiting.
+            # Sending, closing the response and waiting for the result end together: however the call ends, nothing is
+            # left waiting for it.
             try:
+                await self.send(
+                    {
+                        "type": "response.function_call_arguments.done",
+                        "response_id": response.response_id,
+                        "item_id": f"{response.item_id}-call-{response.calls}",
+                        "output_index": response.calls,
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": json.dumps(arguments, ensure_ascii=False),
+                    }
+                )
+                reply.call_sent()
+                # The call closes its response now, whatever the speaker is doing (it may be holding a clause for the
+                # thought): a client that waits for response.done before it answers the call is not kept waiting. A
+                # talker that fails while the response plays out ends the call here: its result is not waited for,
+                # and the reply's own loop, which checks the talker at every step, ends the response as failed.
                 await reply.split_after_calls()
-            except Exception as error:  # noqa: BLE001
-                # The talker failed while the response played out: the reply's own loop reports it.
-                logger.debug("%s: closing the response of %s: %r", self.session_id, call_id, error)
-            try:
                 return await asyncio.wait_for(asyncio.shield(future), reply_options.tool_wait)
             except asyncio.TimeoutError:
                 return "error: the tool did not answer in time"
@@ -465,12 +465,25 @@ class SophonV2Session:
         async def take_turn(is_command: bool) -> None:
             while not released.is_set() and not self.is_closed and self.policy.reply is record:
                 finished = self.policy.finished_now()
-                is_due = is_command or (finished is not None and finished >= CALL_MIN_FINISHED)
-                if is_due and self.policy.in_utt and self.policy.sil_ms >= CALL_QUIET_MS:
+                is_finished = finished is not None and finished >= CALL_MIN_FINISHED
+                if (is_command or is_finished) and self.policy.in_utt and self.policy.sil_ms >= CALL_QUIET_MS:
+                    if not is_finished:
+                        # Only the command is due: the model has not said that the user is finished. The calls after
+                        # it wait for the silence that ends a turn whatever the model says.
+                        record["calls_wait_until"] = self.policy.t_sil + self.policy.c.fallback
                     await self.carry_out(self.policy.release_now("call"))
                     return
                 else:
                     await asyncio.sleep(CALL_QUIET_POLL_S)
+            wait_until = record.get("calls_wait_until")
+            while (
+                not is_command
+                and isinstance(wait_until, float)
+                and self.policy.now() < wait_until
+                and not self.is_closed
+                and self.policy.reply is record
+            ):
+                await asyncio.sleep(CALL_QUIET_POLL_S)
 
         async def hold_call() -> None:
             # The user has begun to speak over this reply and may be barging in: the call waits until that voice

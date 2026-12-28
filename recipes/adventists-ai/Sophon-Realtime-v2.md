@@ -114,8 +114,8 @@ duplex_session:
 ```
 
 Other names there: `language`, `voice`, `turn_question_version`, `barge_ms`, `merge_t`, `side_gate`,
-`think_budget`, `first_min_words`, `lead`, `hold_max`, `end_max`. A name that is not an option stops the server at
-startup.
+`think_budget`, `first_min_words`, `lead`, `hold_max`, `end_max`. A name that is not an option, or a value out of range (a
+negative or infinite number of seconds, a count below one), stops the server at startup.
 
 The SGLang-Omni names of the same events (`sglang.say`, `sglang.input_image.append`, `session.sglang`) are accepted
 too, so a client written for either server works with both.

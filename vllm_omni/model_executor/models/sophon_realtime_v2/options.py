@@ -47,6 +47,12 @@ def engine_options(values: object, previous: Mapping[str, object] | None = None)
     return options
 
 
+def is_measure(value: object) -> bool:
+    """A number of seconds, milliseconds or a probability as a deployment may set it: finite and not negative. A
+    negative lead, for one, would hold a reply in its pacing loop for ever."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
 @dataclass
 class SophonV2Options:
     """How a v2 session takes turns and replies. Seconds unless named otherwise."""
@@ -94,17 +100,21 @@ class SophonV2Options:
                 raise ValueError(f"sophon_realtime_v2: {name!r} is not an option; known: {sorted(OPTION_TYPES)}")
             kind = OPTION_TYPES[name]
             if kind is list:
-                is_valid = isinstance(value, list) and all(
-                    isinstance(item, (int, float)) and not isinstance(item, bool) for item in value
-                )
+                is_valid = isinstance(value, list) and all(is_measure(item) for item in value)
                 value = [float(item) for item in value] if is_valid else value
             elif kind is float:
-                is_valid = isinstance(value, (int, float)) and not isinstance(value, bool)
+                is_valid = is_measure(value)
                 value = float(value) if is_valid else value
+            elif kind is int:
+                # A count: at least one
+                is_valid = isinstance(value, int) and not isinstance(value, bool) and value >= 1
             else:
-                is_valid = isinstance(value, kind) and not (kind is int and isinstance(value, bool))
+                is_valid = isinstance(value, kind)
             if not is_valid:
-                raise ValueError(f"sophon_realtime_v2: option {name!r} needs a {kind.__name__}, got {value!r}")
+                wanted = {list: "list of numbers from 0 up", float: "number from 0 up", int: "whole number from 1 up"}
+                raise ValueError(
+                    f"sophon_realtime_v2: option {name!r} needs a {wanted.get(kind, kind.__name__)}, got {value!r}"
+                )
             values[name] = value
         options = replace(self, **values)
         if len(options.turn_checks) != len(options.turn_thresholds):

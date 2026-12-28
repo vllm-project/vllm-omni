@@ -1065,6 +1065,23 @@ class _UnsupportedAnthropicMessages:
         return self._unsupported()
 
 
+def _sophon_realtime_v2_handler(chat: Any) -> Any | None:
+    """The /v1/realtime handler of a Sophon-Realtime v2 server, chosen once at startup, where the deployment's options
+    are validated: a wrong one stops the server. None for any other model, of which nothing is imported."""
+    stages = getattr(getattr(chat, "engine_client", None), "stage_configs", None) or ()
+    if not stages:
+        return None
+    archs = (
+        getattr(getattr(stages[0], name, None), "model_arch", None)
+        for name in ("stage_pipeline_config", "model_config", "engine_args")
+    )
+    if "DuplexJevVision35ForConditionalGeneration" not in archs:
+        return None
+    from vllm_omni.model_executor.models.sophon_realtime_v2 import connection
+
+    return connection.handler(chat)
+
+
 async def omni_init_app_state(
     engine_client: EngineClient,
     state: State,
@@ -1514,6 +1531,8 @@ async def omni_init_app_state(
         )
         if has_ming3_chat and state.openai_serving_chat is not None:
             state.openai_serving_chat._ming3_speech_service = state.openai_serving_speech
+
+    state.sophon_realtime_v2_handler = _sophon_realtime_v2_handler(state.openai_serving_chat)
 
     # Warm up speech pipeline (CUDA Graph capture, torch.compile) so the first
     # real user request is fast instead of paying a 100s compilation tax.
@@ -2137,10 +2156,9 @@ async def realtime_websocket(websocket: WebSocket):
         await Ming3RealtimeConnection(websocket, chat).handle_connection()
         return
 
-    from vllm_omni.model_executor.models.sophon_realtime_v2 import connection as sophon_realtime_v2
-
-    if chat is not None and sophon_realtime_v2.serves(chat):
-        await sophon_realtime_v2.SophonRealtimeV2Connection(websocket, chat).handle_connection()
+    sophon_realtime_v2 = getattr(websocket.app.state, "sophon_realtime_v2_handler", None)
+    if chat is not None and sophon_realtime_v2 is not None:
+        await sophon_realtime_v2(websocket, chat).handle_connection()
         return
 
     realtime_handler = getattr(websocket.app.state, "openai_realtime_handler", None)

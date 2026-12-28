@@ -448,3 +448,110 @@ def test_a_pause_inside_a_sentence_does_not_send_half_a_task() -> None:
 def test_a_command_without_arguments_takes_the_turn_at_a_pause() -> None:
     before, _ = calls_while_the_user_pauses(STOP_CALL)
     assert before >= 1
+
+
+def test_a_task_after_a_command_still_waits_for_the_end_of_the_turn() -> None:
+    """The user pauses inside a sentence the turn question calls unfinished, and the thinker has written stop_task and
+    then computer_task: the command goes out at the pause, the task only once silence has ended the turn."""
+
+    async def run():
+        events: list[dict] = []
+        session = make_session(TaskBrain(f"{STOP_CALL}\n</tool_call>\n<tool_call>\n{TASK_CALL}"), events)
+        session.configure(tools=[TASK, STOP])
+        answered: set[str] = set()
+
+        async def answer() -> None:
+            while True:
+                for event in of(events, "response.function_call_arguments.done"):
+                    if event["call_id"] not in answered:
+                        answered.add(event["call_id"])
+                        await session.answer_call(event["call_id"], "ok")
+                await asyncio.sleep(0.02)
+
+        answering = asyncio.create_task(answer())
+        await stream(session, np.concatenate([voice(0.8), quiet(0.6)]))
+        at_the_pause = [event["name"] for event in of(events, "response.function_call_arguments.done")]
+        await stream(session, quiet(2.0))
+        at_the_end = [event["name"] for event in of(events, "response.function_call_arguments.done")]
+        answering.cancel()
+        await session.close()
+        return at_the_pause, at_the_end
+
+    at_the_pause, at_the_end = asyncio.run(run())
+    assert at_the_pause == ["stop_task"]
+    assert at_the_end == ["stop_task", "computer_task"]
+
+
+class SpeakingToolBrain(FakeBrain):
+    """The speaker has begun a two-clause answer when the thinker calls get_weather."""
+
+    def __init__(self, fails: bool) -> None:
+        super().__init__("")
+        self.fails = fails
+
+    async def think_with_tools(self, conversation, instructions, rounds, max_tokens, thinking=True):
+        if not rounds:
+            await asyncio.sleep(0.3)
+            yield Piece(
+                text="<tool_call>\n<function=get_weather>\n<parameter=city>\nMelbourne\n</parameter>\n</function>\n</tool_call>"
+            )
+        else:
+            yield Piece(text="</think>")
+
+    async def write(self, conversation, reasoning, said, max_tokens):
+        await asyncio.sleep(0.05)
+        if not said:
+            yield Piece(text="Let me look that up for you right now. It will only take a moment.")
+        yield Piece(is_end=True)
+
+    async def say(self, text, voice, language):
+        if self.fails:
+            # Some audio goes out, and the talker fails while the call's response is playing out.
+            yield np.full(2400, 0.1, np.float32)
+            await asyncio.sleep(0.6)
+            raise RuntimeError("the talker failed")
+        else:
+            # Three seconds of speech, sent at once: the response takes that long to play out.
+            yield np.full(72000, 0.1, np.float32)
+
+
+def test_a_talker_that_fails_while_a_call_is_out_ends_the_response_at_once() -> None:
+    async def run():
+        events: list[dict] = []
+        session = make_session(SpeakingToolBrain(fails=True), events)
+        session.configure(tools=[WEATHER])
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0), quiet(0.8)]))
+        await until(events, "response.function_call_arguments.done")
+        # The client waits for response.done before it answers the call: it comes long before the tool's timeout.
+        done = await until(events, "response.done", seconds=4.0)
+        await asyncio.sleep(0.3)
+        calls = dict(session.calls)
+        done = of(events, "response.done")
+        await session.close()
+        return done, calls
+
+    done, calls = asyncio.run(run())
+    assert len(done) == 1 and done[0]["response"]["status"] == "failed"
+    assert calls == {}
+
+
+def test_a_cancel_while_a_call_closes_its_response_leaves_no_call_waiting() -> None:
+    async def run():
+        events: list[dict] = []
+        session = make_session(SpeakingToolBrain(fails=False), events)
+        session.configure(tools=[WEATHER])
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0), quiet(0.8)]))
+        await until(events, "response.function_call_arguments.done")
+        await asyncio.sleep(0.2)
+        # The response is still playing out its three seconds.
+        assert not of(events, "response.done")
+        await session.cancel()
+        done = await until(events, "response.done", seconds=2.0)
+        await asyncio.sleep(0.2)
+        calls = dict(session.calls)
+        await session.close()
+        return done, calls
+
+    done, calls = asyncio.run(run())
+    assert len(done) == 1 and done[0]["response"]["status"] == "cancelled"
+    assert calls == {}

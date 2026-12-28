@@ -154,10 +154,13 @@ class Thought:
             return THINK_LEVEL
 
 
-def call_content(text: str) -> str:
-    """The part of the thinker's text its tool calls are written in: what follows the thought."""
+def call_content(text: str, thinking: bool) -> str:
+    """The part of the thinker's text its tool calls are written in: what follows the thought. A round that thinks has
+    none until its thought has ended: a call the thought only considers is not one."""
     if THINK_END in text:
         return text.split(THINK_END, 1)[1]
+    elif thinking:
+        return ""
     else:
         return text
 
@@ -466,7 +469,9 @@ class Reply:
                 await before
             name = str(call["name"])
             # Never act on a turn that has not been taken; a decided call takes it once the user is quiet.
-            if not self.released.is_set() and self.take_turn is not None:
+            if self.take_turn is not None:
+                # Also for a turn already taken: a command may have taken it at a pause, and a call after it still
+                # waits for the turn's end.
                 await self.take_turn(is_command(self.tools, name))
             await self.released.wait()
             if self.hold_call is not None:
@@ -521,16 +526,17 @@ class Reply:
                         head = text.split(THINK_END)[0].replace("<think>", "")
                         thought.text = (base + head).strip()
                         # Every parameter is written: the call goes out without waiting for its closing tags.
-                        send_new(call_content(finished_call(text, self.tools) or text))
+                        send_new(call_content(finished_call(text, self.tools) or text, thinking))
                         if sending and is_past_calls(text):
                             # Words after the calls: no other call follows.
                             break
                 text = finished_call(text, self.tools) or text
                 if THINK_END in text:
                     reasoning, content = text.split(THINK_END, 1)
-                elif "<tool_call>" in text:
+                elif "<tool_call>" in text and not thinking:
                     reasoning, content = "", text
                 else:
+                    # A thought that never ended: what it wrote, a call included, stays a thought.
                     reasoning, content = text, ""
                 reasoning = reasoning.replace("<think>", "")
                 send_new(content)
@@ -580,6 +586,8 @@ class Reply:
         start = self.clock()
         self.voice.flush()
         while not thought.is_complete and self.clock() - start < self.options.tool_wait:
+            # Also while a call is out: a talker that has failed ends the reply now, not at the tool's timeout.
+            self.voice.check()
             if not thought.calls and self.voice.ahead() < self.options.lead - TOOL_QUIET_S:
                 break
             elif len(thought.calls) > calls_seen:
@@ -642,6 +650,7 @@ class Reply:
     async def wait_for_thought(self, seconds: float) -> None:
         start = self.clock()
         while not self.thought.is_complete and self.clock() - start < seconds:
+            self.voice.check()
             await asyncio.sleep(0.05)
 
     async def run(self) -> ReplyResult:

@@ -39,7 +39,6 @@ from vllm_omni.utils.audio_resample import StreamingAudioResampler
 
 logger = logging.getLogger(__name__)
 
-THINKER_ARCH = "DuplexJevVision35ForConditionalGeneration"
 DEFAULT_INPUT_RATE_HZ = 24000
 INPUT_RATES_HZ = (8000, 16000, 24000, 48000)
 # SGLang-Omni's names for the same client events
@@ -47,18 +46,20 @@ ALIASES = {"sglang.say": "session.say", "sglang.input_image.append": "input_imag
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
 
-def serves(chat: Any) -> bool:
-    """Whether this server runs the Sophon-Realtime v2 pipeline (its thinker is stage 0)."""
-    stages = getattr(getattr(chat, "engine_client", None), "stage_configs", None) or ()
-    if not stages:
-        return False
-    stage = stages[0]
-    archs = (
-        getattr(getattr(stage, "stage_pipeline_config", None), "model_arch", None),
-        getattr(getattr(stage, "model_config", None), "model_arch", None),
-        getattr(getattr(stage, "engine_args", None), "model_arch", None),
+def deployment_options(engine: Any) -> SophonV2Options:
+    """The deployment's own options, duplex_session.model_custom_options in the deploy config, over the defaults: a
+    name that is not an option, or a value out of range, raises."""
+    session_config = getattr(engine, "duplex_session_config", None) or getattr(
+        getattr(engine, "engine", None), "duplex_session_config", None
     )
-    return THINKER_ARCH in archs
+    return SophonV2Options().with_custom(dict(getattr(session_config, "model_custom_options", None) or {}))
+
+
+def handler(chat: Any) -> type[SophonRealtimeV2Connection]:
+    """The realtime handler of this server, for the API server's startup: the deployment's options are read here, so
+    a wrong one stops the server before it accepts a connection."""
+    deployment_options(chat.engine_client)
+    return SophonRealtimeV2Connection
 
 
 class Deployment:
@@ -80,11 +81,7 @@ class Deployment:
         # The package root: the talker's parent folder holds prompts/
         root = Path(talker.model).parent
         self.prompts = SophonV2Prompts.load(str(root))
-        # The deployment's own options: duplex_session.model_custom_options in the deploy config
-        session_config = getattr(engine, "duplex_session_config", None) or getattr(
-            getattr(engine, "engine", None), "duplex_session_config", None
-        )
-        self.options = SophonV2Options().with_custom(dict(getattr(session_config, "model_custom_options", None) or {}))
+        self.options = deployment_options(engine)
         self.options.voice = self.brain.talker.voice(self.options.voice, self.options.voice)
 
 
@@ -96,6 +93,17 @@ def deployment_of(engine: Any) -> Deployment:
 def mapping(value: object) -> Mapping[str, Any]:
     """A field a client sent as an object, or an empty one when it sent something else."""
     return value if isinstance(value, Mapping) else {}
+
+
+def cancelled_response(event: Mapping[str, Any]) -> str | None:
+    """The response a response.cancel names; None, whatever is active, only when it names none. An empty or non-text
+    id names no response and is a client error: it must not stop what is playing."""
+    response_id = event.get("response_id")
+    if response_id is None:
+        return None
+    if not isinstance(response_id, str) or not response_id:
+        raise ValueError("response_id must be a non-empty string")
+    return response_id
 
 
 def decode_image(value: object) -> bytes:
@@ -189,8 +197,7 @@ class SophonRealtimeV2Connection(RealtimeConnection):
         elif kind == "session.say":
             await self.session.say(str(event.get("text") or ""))
         elif kind == "response.cancel":
-            response_id = event.get("response_id")
-            await self.session.cancel(response_id if isinstance(response_id, str) and response_id else None)
+            await self.session.cancel(cancelled_response(event))
         elif kind in ("input_audio_buffer.commit", "response.create"):
             # The session takes the turn itself; a commit or a response request changes nothing.
             pass
