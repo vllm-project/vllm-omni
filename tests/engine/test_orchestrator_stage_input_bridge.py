@@ -80,6 +80,9 @@ class FakeOutputProcessor:
     def add_request(self, *args, **kwargs) -> None:
         return None
 
+    def abort_requests(self, _request_ids: list[str], *, internal: bool) -> list[str]:
+        return []
+
 
 class FakeInputProcessor:
     def __init__(self) -> None:
@@ -567,6 +570,36 @@ async def test_partial_handoff_short_reply_whose_first_forward_is_the_finish(mon
 
     assert submits == [("submit_initial", True), ("submit_update", False)]
     assert 1 in req_state.stage_submit_ts
+
+
+@pytest.mark.asyncio
+async def test_partial_handoff_sends_no_terminal_update_after_a_rejected_closing_block(monkeypatch) -> None:
+    from vllm_omni.engine.messages import ErrorMessage
+    from vllm_omni.errors import OmniClientError
+
+    calls = []
+
+    def bridge(source_outputs, *_args, **_kwargs):
+        calls.append(source_outputs[0].finished)
+        if source_outputs[0].finished:
+            raise OmniClientError("closing block rejected")
+        return [_block(11)]
+
+    setattr(bridge, "accepts_partial_source_outputs", True)
+    stage1 = FakeStageClient(custom_process_input_func=bridge)
+    orchestrator, req_state, submits = _real_partial_orchestrator(stage1, monkeypatch)
+    orchestrator.output_async_queue = asyncio.Queue()
+
+    for finished in (False, True):
+        output = SimpleNamespace(request_id="req-chunked", finished=finished)
+        await orchestrator._route_output(0, 0, output, req_state, None)
+
+    assert calls == [False, True]
+    assert submits == [("submit_initial", True)]
+    assert "req-chunked" not in orchestrator.request_states
+    messages = [orchestrator.output_async_queue.get_nowait() for _ in range(orchestrator.output_async_queue.qsize())]
+    errors = [message for message in messages if isinstance(message, ErrorMessage)]
+    assert [error.error for error in errors] == ["closing block rejected"]
 
 
 @pytest.mark.asyncio

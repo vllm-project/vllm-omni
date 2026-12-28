@@ -1211,31 +1211,14 @@ def llm2tts(
                 tts_inputs.append(live_input)
             continue
         output = llm_output.outputs[0]
-        request_mm_output = getattr(llm_output, "multimodal_output", None)
-        completion_mm_output = getattr(output, "multimodal_output", None)
-        if isinstance(request_mm_output, Mapping):
-            mm_output = request_mm_output
-        elif isinstance(completion_mm_output, Mapping):
-            mm_output = completion_mm_output
-        else:
-            mm_output = {}
+        mm_output = _thinker_payload(llm_output, output)
         special_token_ids = _special_token_ids_from_mm_output(mm_output)
         prompt_token_ids = (
             _coerce_token_id_list(unpack_duplex_prompt_ids(mm_output.get("duplex_prompt_token_ids")))
             or _coerce_token_id_list(mm_output.get("ids.prompt"))
             or list(llm_output.prompt_token_ids)
         )
-        llm_output_ids = getattr(output, "token_ids", None)
-        cumulative_output_ids = getattr(output, "cumulative_token_ids", None)
-        if llm_output_ids is None:
-            llm_output_ids = cumulative_output_ids or []
-        elif cumulative_output_ids is not None and len(cumulative_output_ids) > len(llm_output_ids):
-            # DELTA outputs (any streaming client) carry only the newest tokens,
-            # while the forwarded hidden states span prompt + whole reply. With
-            # the delta alone, tts_bos lands at the end of full_token_ids, the
-            # tts_bos..tts_eos slice collapses to nothing and the Talker is
-            # conditioned on an empty span, so the reply is silent.
-            llm_output_ids = cumulative_output_ids
+        llm_output_ids = _reply_token_ids(output)
         # Always copy: CompletionOutput.token_ids can alias the upstream
         # detokenizer's live token list. Forwarding that exact object as the
         # talker prompt makes the stage-1 streaming update extend the list
@@ -1690,6 +1673,40 @@ _TURN_CHUNK_CLOSE_RESERVE = 2 * MINICPMO45_TURN_CHUNK_TOKENS * (1 + MINICPMO45_T
 _TURN_CHUNK_STATE = "minicpmo45_turn_chunks"
 
 
+def _thinker_payload(llm_output: Any, output: Any) -> Mapping[str, Any]:
+    """The multimodal payload of a Thinker output, from the request or else its completion."""
+    for source in (llm_output, output):
+        payload = getattr(source, "multimodal_output", None)
+        if isinstance(payload, Mapping):
+            return payload
+    return {}
+
+
+def _reply_token_ids(output: Any) -> Sequence[int]:
+    """Every reply token so far; the caller copies before keeping it.
+
+    DELTA outputs (any streaming client) carry only the newest tokens in
+    ``token_ids``, while the forwarded hidden states span prompt + whole reply.
+    With the delta alone the tts_bos..tts_eos slice collapses to nothing and
+    the reply is silent.
+    """
+    token_ids = getattr(output, "token_ids", None)
+    cumulative = getattr(output, "cumulative_token_ids", None)
+    if cumulative is not None and (token_ids is None or len(cumulative) > len(token_ids)):
+        return cumulative
+    return () if token_ids is None else token_ids
+
+
+def _turn_tts_boundaries(mm_output: Mapping[str, Any]) -> tuple[int, set[int]]:
+    """``<|tts_bos|>`` and the ids that end the spoken span; plain chat reports none and gets the fixed ones."""
+    special_token_ids = _special_token_ids_from_mm_output(mm_output)
+    tts_bos_id = special_token_ids.get("tts_bos_token_id")
+    tts_end_ids = set(_native_tts_boundary_token_ids(special_token_ids))
+    if tts_bos_id is None:
+        return 151703, tts_end_ids | {151704, 151645}
+    return tts_bos_id, tts_end_ids
+
+
 def _row_tensor(item: torch.Tensor) -> torch.Tensor:
     return item.squeeze(0) if item.ndim == 3 and item.shape[0] == 1 else item.reshape(-1, *item.shape[1:])
 
@@ -1775,56 +1792,47 @@ def _next_turn_chunk(
     request_id = str(llm_output.request_id)
     finished = bool(getattr(llm_output, "finished", False))
     output = llm_output.outputs[0]
-    request_mm_output = getattr(llm_output, "multimodal_output", None)
-    completion_mm_output = getattr(output, "multimodal_output", None)
-    if isinstance(request_mm_output, Mapping):
-        mm_output = request_mm_output
-    elif isinstance(completion_mm_output, Mapping):
-        mm_output = completion_mm_output
-    else:
-        mm_output = {}
+    mm_output = _thinker_payload(llm_output, output)
     if _has_native_duplex_prompt_metadata(mm_output):
         raise ValueError("MiniCPM-o turn-chunked Talker handoff does not serve native duplex requests")
-    prompt_token_ids = list(llm_output.prompt_token_ids or ())
-    output_ids = list(getattr(output, "token_ids", None) or ())
-    cumulative_output_ids = getattr(output, "cumulative_token_ids", None)
-    if cumulative_output_ids is not None and len(cumulative_output_ids) > len(output_ids):
-        output_ids = list(cumulative_output_ids)
-    full_token_ids = prompt_token_ids + output_ids
-
-    special_token_ids = _special_token_ids_from_mm_output(mm_output)
-    tts_bos_id = special_token_ids.get("tts_bos_token_id")
-    tts_end_ids = _native_tts_boundary_token_ids(special_token_ids)
-    if tts_bos_id is None:
-        tts_bos_id = 151703
-        tts_end_ids = set(tts_end_ids) | {151704, 151645}
-    start = state.get("start")
-    if start is None:
-        for index in range(int(state.get("searched", 0)), len(full_token_ids)):
-            if full_token_ids[index] == tts_bos_id:
-                start = index + 1
-        state["searched"] = len(full_token_ids)
-        if start is None and finished and output_ids:
-            start = len(prompt_token_ids)
-        if start is not None:
-            state["start"] = start
-    end = len(full_token_ids)
-    if start is not None:
-        for index in range(start, len(full_token_ids)):
-            if full_token_ids[index] in tts_end_ids:
-                end = index
-                break
-    block_start = (start or 0) + int(state["sent"])
-
     context = int(state.setdefault("context", 0))
     open_codes = MINICPMO45_TURN_CHUNK_TOKENS * MINICPMO45_TURN_CHUNK_CODES_PER_TOKEN
     open_cost = MINICPMO45_TURN_CHUNK_TOKENS + 1 + open_codes + _TURN_CHUNK_BLOCK_SLACK
+    if (
+        not finished
+        and talker_context is not None
+        and context + open_cost + _TURN_CHUNK_CLOSE_RESERVE + _TURN_CHUNK_SAMPLE_RESERVE > talker_context
+    ):
+        return None
+
+    prompt_ids = llm_output.prompt_token_ids or ()
+    reply_ids = _reply_token_ids(output)
+    total = len(prompt_ids) + len(reply_ids)
+    start = state.get("start")
+    if start is None:
+        tts_bos_id, _ = _turn_tts_boundaries(mm_output)
+        searched = int(state.get("searched", 0))
+        unseen = [*prompt_ids[searched:], *reply_ids[max(searched - len(prompt_ids), 0) :]]
+        for index, token_id in enumerate(unseen, searched):
+            if token_id == tts_bos_id:
+                start = index + 1
+        state["searched"] = total
+        if start is None and finished and reply_ids:
+            start = len(prompt_ids)
+        if start is not None:
+            state["start"] = start
+    block_start = (start or 0) + int(state["sent"])
+    if not finished and (start is None or total - block_start <= MINICPMO45_TURN_CHUNK_TOKENS):
+        return None
+
+    prompt_token_ids, output_ids = list(prompt_ids), list(reply_ids)
+    full_token_ids = prompt_token_ids + output_ids
+    end = total
+    if start is not None:
+        _, tts_end_ids = _turn_tts_boundaries(mm_output)
+        end = next((index for index in range(block_start, total) if full_token_ids[index] in tts_end_ids), total)
     if not finished:
-        if start is None or end - block_start <= MINICPMO45_TURN_CHUNK_TOKENS:
-            return None
-        if talker_context is not None and (
-            context + open_cost + _TURN_CHUNK_CLOSE_RESERVE + _TURN_CHUNK_SAMPLE_RESERVE > talker_context
-        ):
+        if end - block_start <= MINICPMO45_TURN_CHUNK_TOKENS:
             return None
         block_end = block_start + MINICPMO45_TURN_CHUNK_TOKENS
     else:
