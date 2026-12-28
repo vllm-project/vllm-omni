@@ -22,8 +22,13 @@ batch sizes each of the 15 dependent steps is launch- and latency-bound:
 
 from __future__ import annotations
 
+import gc
+from dataclasses import dataclass
+
 import torch
 from vllm.triton_utils import tl, tldevice, triton
+
+from vllm_omni.platforms import current_omni_platform
 
 
 @triton.jit
@@ -216,8 +221,12 @@ def _cp_sample_kernel(
     TOPK: tl.constexpr,
     HID: tl.constexpr,
     HAS_NEXT: tl.constexpr,
-    ss_ptr=None,  # [B] fp32: sum of squares of the next-step input row (PDL chain only)
+    ss_ptr=None,  # [B] fp32: sum of squares of the next-step input row (PDL / SM80 chain)
     PDL: tl.constexpr = False,
+    WRITE_SS: tl.constexpr = False,
+    SS_STRIDE: tl.constexpr = 1,
+    inv_temp_ptr=None,
+    USE_INV_TEMP_PTR: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     idx = tl.arange(0, V)
@@ -227,7 +236,8 @@ def _cp_sample_kernel(
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
     value = tl.load(logits_ptr + row * V + idx)
-    scaled = (value.to(tl.float32) * inv_temperature).to(value.dtype)
+    inv_t = tl.load(inv_temp_ptr) if USE_INV_TEMP_PTR else inv_temperature
+    scaled = (value.to(tl.float32) * inv_t).to(value.dtype)
     if TOPK > 0:
         # order-preserving 16-bit keys of the BF16 values
         bits = scaled.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
@@ -252,9 +262,9 @@ def _cp_sample_kernel(
         c = tl.arange(0, HID)
         e = tl.load(table_ptr + code.to(tl.int64) * HID + c)
         tl.store(next_ptr + row * HID + c, e)
-        if PDL:
+        if PDL or WRITE_SS:
             ef = e.to(tl.float32)
-            tl.store(ss_ptr + row, tl.sum(ef * ef, axis=0))
+            tl.store(ss_ptr + row * SS_STRIDE, tl.sum(ef * ef, axis=0))
 
 
 # ---------------------------------------------------------------------------
@@ -472,6 +482,167 @@ _PDL_CONFIGS: tuple[tuple[int, dict[str, tuple]], ...] = (
     }),
 )  # fmt: skip
 
+# Tuned on A100-SXM4-80GB (108 SMs, 40 MB L2, CUDA MPS 2-stage serving):
+# SK=2 (O, 64 CTAs) and SK=3 (Down, 96 CTAs) match SK=4/6 at B=16-24 while
+# avoiding MPS SM starvation of Stage 1 Code2Wav.
+SM80_QKV_BN = 64
+SM80_GU_BN = 64
+SM80_LM_BN = 32
+SM80_ADD_BN = 32
+SM80_O_SK = 2
+SM80_DOWN_SK = 3
+SM80_BK = 128
+SM80_STAGES = 3
+SM80_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64)
+SM80_MAX_CAPTURED_GRAPHS = 32
+
+
+@dataclass
+class Sm80CodePredictorGraph:
+    """Captured whole-predictor CUDA graph and its persistent device buffers."""
+
+    bucket_size: int
+    graph: torch.cuda.CUDAGraph
+    layer0_code: torch.Tensor
+    layer0_embed: torch.Tensor
+    last_talker_hidden: torch.Tensor
+    sample_uniforms: torch.Tensor
+    codes: torch.Tensor
+
+
+@triton.jit
+def sm80_splitk_add_kernel(
+    a_ptr, w_ptr, ws_ptr, cnt_ptr, x_ptr, ss_out_ptr, M,
+    K: tl.constexpr, N: tl.constexpr, RMAX: tl.constexpr, SS_STRIDE: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr, STAGES: tl.constexpr,
+):  # fmt: skip
+    """Split-K BF16 GEMM with deterministic GPU reduction, in-place residual add, and row sum-of-squares."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_m = tl.program_id(2)
+    KS: tl.constexpr = K // SK
+    n = pid_n * BN + tl.arange(0, BN)
+    m = pid_m * BM + tl.arange(0, BM)
+    rmask = m < M
+    kk = tl.arange(0, BK)
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    kb = pid_k * KS
+    for k0 in tl.range(kb, kb + KS, BK, num_stages=STAGES):
+        a = tl.load(
+            a_ptr + m[:, None] * K + (k0 + kk)[None, :],
+            mask=rmask[:, None],
+            other=0.0,
+            eviction_policy="evict_last",
+        )
+        w = tl.load(w_ptr + n[None, :] * K + (k0 + kk)[:, None], eviction_policy="evict_first")
+        acc = tl.dot(a, w, acc)
+    tl.store(ws_ptr + pid_k * RMAX * N + m[:, None] * N + n[None, :], acc, mask=rmask[:, None])
+    tl.debug_barrier()
+    mt = tl.num_programs(2)
+    cnt = cnt_ptr + pid_n * mt + pid_m
+    arrived = tl.atomic_add(cnt, 1, sem="acq_rel", scope="gpu")
+    if arrived == SK - 1:
+        tot = tl.zeros([BM, BN], dtype=tl.float32)
+        for s in tl.static_range(SK):
+            tot += tl.load(
+                ws_ptr + s * RMAX * N + m[:, None] * N + n[None, :],
+                mask=rmask[:, None],
+                other=0.0,
+                cache_modifier=".cg",
+            )
+        xp = x_ptr + m[:, None] * N + n[None, :]
+        old = tl.load(xp, mask=rmask[:, None], other=0.0, eviction_policy="evict_last").to(tl.float32)
+        xn = (old + tot).to(x_ptr.dtype.element_ty)
+        tl.store(xp, xn, mask=rmask[:, None])
+        xf = xn.to(tl.float32)
+        tl.store(ss_out_ptr + m * SS_STRIDE + pid_n, tl.sum(xf * xf, axis=1), mask=rmask)
+        tl.atomic_xchg(cnt, 0)
+
+
+@triton.jit
+def sm80_rms_linear_kernel(
+    x_ptr, x_rs, x_ro, w_ptr, ss_in_ptr, out_ptr, M, eps,
+    K: tl.constexpr, N: tl.constexpr, NT_IN: tl.constexpr, SS_STRIDE: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, STAGES: tl.constexpr,
+):  # fmt: skip
+    """Pipelined BF16 linear with vectorized row sum-of-squares RMSNorm scaling."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    m = pid_m * BM + tl.arange(0, BM)
+    rmask = m < M
+    arow = m * x_rs + x_ro
+    n = pid_n * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    for k0 in tl.range(0, K, BK, num_stages=STAGES):
+        a = tl.load(
+            x_ptr + arow[:, None] * K + (k0 + kk)[None, :],
+            mask=rmask[:, None],
+            other=0.0,
+            eviction_policy="evict_last",
+        )
+        w = tl.load(w_ptr + n[None, :] * K + (k0 + kk)[:, None], eviction_policy="evict_first")
+        acc = tl.dot(a, w, acc)
+    if NT_IN == 1:
+        ss = tl.load(ss_in_ptr + arow * SS_STRIDE, mask=rmask, other=0.0, eviction_policy="evict_last")
+    else:
+        t = tl.arange(0, NT_IN)
+        ss = tl.sum(
+            tl.load(
+                ss_in_ptr + arow[:, None] * SS_STRIDE + t[None, :],
+                mask=rmask[:, None],
+                other=0.0,
+                eviction_policy="evict_last",
+            ),
+            axis=1,
+        )
+    y = acc * tl.rsqrt(ss / K + eps)[:, None]
+    tl.store(out_ptr + m[:, None] * N + n[None, :], y.to(out_ptr.dtype.element_ty), mask=rmask[:, None])
+
+
+@triton.jit
+def sm80_gu_silu_rms_kernel(
+    x_ptr, w_ptr, ss_in_ptr, out_ptr, M, eps,
+    K: tl.constexpr, INTER: tl.constexpr, NT_IN: tl.constexpr, SS_STRIDE: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, STAGES: tl.constexpr,
+):  # fmt: skip
+    """Pipelined BF16 gate/up projection with RMSNorm scaling and SiLU(gate) * up."""
+    HALF: tl.constexpr = BN // 2
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    m = pid_m * BM + tl.arange(0, BM)
+    rmask = m < M
+    n = pid_n * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    for k0 in tl.range(0, K, BK, num_stages=STAGES):
+        a = tl.load(
+            x_ptr + m[:, None] * K + (k0 + kk)[None, :],
+            mask=rmask[:, None],
+            other=0.0,
+            eviction_policy="evict_last",
+        )
+        w = tl.load(w_ptr + n[None, :] * K + (k0 + kk)[:, None], eviction_policy="evict_first")
+        acc = tl.dot(a, w, acc)
+    t = tl.arange(0, NT_IN)
+    ss = tl.sum(
+        tl.load(
+            ss_in_ptr + m[:, None] * SS_STRIDE + t[None, :],
+            mask=rmask[:, None],
+            other=0.0,
+            eviction_policy="evict_last",
+        ),
+        axis=1,
+    )
+    y = acc * tl.rsqrt(ss / K + eps)[:, None]
+    g, u = tl.split(tl.permute(tl.reshape(y, [BM, 2, HALF]), (0, 2, 1)))
+    dt = out_ptr.dtype.element_ty
+    g = g.to(dt).to(tl.float32)
+    u = u.to(dt).to(tl.float32)
+    sg = (g / (1.0 + tl.exp(-g))).to(dt).to(tl.float32)
+    j = pid_n * HALF + tl.arange(0, HALF)
+    tl.store(out_ptr + m[:, None] * INTER + j[None, :], (sg * u).to(dt), mask=rmask[:, None])
+
 
 def _pdl_supported(device: torch.device) -> bool:
     """Programmatic dependent launch (``gdc_wait``) needs Hopper or newer and a Triton that exposes it."""
@@ -562,6 +733,11 @@ class FusedCodePredictor:
         self._pdl_configs = _PDL_CONFIGS if _pdl_supported(dev) and self._pdl_shapes_fit() else ()
         if self._pdl_configs:
             self._init_pdl(max_batch)
+        self.sm80_chain_enabled = False
+        self.sm80_graphs: dict[tuple[int, int], Sm80CodePredictorGraph] = {}
+        self.sm80_graph_pool: tuple[int, int] | None = None
+        self.sm80_capture_stream: torch.cuda.Stream | None = None
+        self.input_dim = int(self.proj_wt.shape[0]) if self.proj_wt is not None else self.hidden
         if self.layers[0]["qkv"] is not None:
             # The cuBLAS path reads the residual stream directly: fold the
             # RMSNorm weights into the projections (as the PDL chain does) and
@@ -570,6 +746,8 @@ class FusedCodePredictor:
             for L in self.layers:
                 L["qkv"] = c(L["qkv"].float() * L["ln1"].float()[:, None])
                 L["gu"] = c(L["gu"].float() * L["ln2"].float()[:, None])
+            if not self._pdl_configs and current_omni_platform.is_cuda() and dev.type == "cuda":
+                self.init_sm80_chain(max_batch, dev, dt)
 
     def _pdl_shapes_fit(self) -> bool:
         L = self.layers[0]
@@ -635,6 +813,72 @@ class FusedCodePredictor:
                     L[key] = None
             self.lm_heads = None
 
+    def init_sm80_chain(self, max_batch: int, dev: torch.device, dt: torch.dtype) -> None:
+        """Prepare row-major weights and persistent buffers for the SM80 pipelined Triton chain."""
+        layer0 = self.layers[0]
+        qkv_n = int(layer0["qkv"].shape[1])
+        o_k = int(layer0["o"].shape[0])
+        o_n = int(layer0["o"].shape[1])
+        inter = int(layer0["gu"].shape[1]) // 2
+        d_k = int(layer0["down"].shape[0])
+        d_n = int(layer0["down"].shape[1])
+        nt_tiles = self.hidden // SM80_ADD_BN
+        if not (
+            o_n == self.hidden
+            and d_n == self.hidden
+            and self.hidden % SM80_BK == 0
+            and nt_tiles > 0
+            and (nt_tiles & (nt_tiles - 1)) == 0
+            and qkv_n % SM80_QKV_BN == 0
+            and inter % (SM80_GU_BN // 2) == 0
+            and self.vocab % SM80_LM_BN == 0
+            and o_k % (SM80_BK * SM80_O_SK) == 0
+            and d_k % (SM80_BK * SM80_DOWN_SK) == 0
+        ):
+            return
+        self.sm80_chain_enabled = True
+        self.sm80_qkv_n = qkv_n
+        self.sm80_o_k = o_k
+        self.sm80_inter = inter
+        self.sm80_d_k = d_k
+        self.sm80_nt_tiles = nt_tiles
+        self.sm80_rmax = 2 * max_batch
+        half = SM80_GU_BN // 2
+        self.sm80_layers: list[dict[str, torch.Tensor]] = []
+        for layer in self.layers:
+            gu_t = layer["gu"].t().contiguous()
+            gu_i = torch.stack(
+                (gu_t[:inter].reshape(-1, half, self.hidden), gu_t[inter:].reshape(-1, half, self.hidden)), 1
+            )
+            self.sm80_layers.append(
+                {
+                    "qkv": layer["qkv"].t().contiguous(),
+                    "o": layer["o"].t().contiguous(),
+                    "gu": gu_i.reshape(-1, self.hidden).contiguous(),
+                    "down": layer["down"].t().contiguous(),
+                }
+            )
+        self.sm80_lm = [(h.float().t() * self.norm_w.float()[None, :]).to(dt).contiguous() for h in self.lm_heads]
+        self.sm80_x = torch.empty(self.sm80_rmax, self.hidden, device=dev, dtype=dt)
+        self.sm80_qkv = torch.empty(self.sm80_rmax, qkv_n, device=dev, dtype=dt)
+        self.sm80_att = torch.empty(self.sm80_rmax, self.heads * self.head_dim, device=dev, dtype=dt)
+        self.sm80_act = torch.empty(self.sm80_rmax, inter, device=dev, dtype=dt)
+        self.sm80_logits = torch.empty(max_batch, self.vocab, device=dev, dtype=dt)
+        max_sk = max(SM80_O_SK, SM80_DOWN_SK)
+        self.sm80_ws = torch.empty(max_sk * self.sm80_rmax * self.hidden, device=dev, dtype=torch.float32)
+        self.sm80_cnt = torch.zeros(nt_tiles * max(1, (self.sm80_rmax + 15) // 16), device=dev, dtype=torch.int32)
+        self.sm80_ss = [torch.zeros(self.sm80_rmax, nt_tiles, device=dev, dtype=torch.float32) for _ in range(2)]
+        self.sm80_inv_temp = torch.ones(1, device=dev, dtype=torch.float32)
+        self.sm80_buckets = tuple(b for b in SM80_GRAPH_BUCKETS if b <= max_batch)
+        if not self.sm80_buckets or self.sm80_buckets[-1] < max_batch:
+            self.sm80_buckets = (*self.sm80_buckets, max_batch)
+
+    def sm80_bucket_for(self, batch: int) -> int:
+        for bucket in self.sm80_buckets:
+            if batch <= bucket:
+                return bucket
+        return self.max_batch
+
     def warmup_batches(self) -> list[int]:
         """Batch sizes that between them compile every kernel variant ``__call__`` can launch."""
         # Triton specializes integer arguments on == 1 and on divisibility by 16: per config bucket run
@@ -643,6 +887,13 @@ class FusedCodePredictor:
         for limit, _ in self._pdl_configs:
             limit = min(limit, self.max_batch)
             batches.update((limit, max(1, limit - 1)))
+        if self.sm80_chain_enabled:
+            batches.update(self.sm80_buckets)
+            limit16 = min(16, self.max_batch)
+            batches.update((limit16, max(1, limit16 - 1)))
+            if self.max_batch > 16:
+                limit32 = min(32, self.max_batch)
+                batches.update((17, limit32, max(17, limit32 - 1)))
         return sorted(batches)
 
     def _pdl_config(self, batch: int) -> dict | None:
@@ -736,6 +987,165 @@ class FusedCodePredictor:
         )
         x.addmm_(a, L["down"])
 
+    def run_sm80_chain(
+        self,
+        batch: int,
+        layer0_code: torch.Tensor,
+        inp: torch.Tensor,
+        inv_temperature: float,
+        top_k: int,
+        sample_uniforms: torch.Tensor,
+        codes_out: torch.Tensor | None = None,
+        use_inv_temp_ptr: bool = False,
+    ) -> torch.Tensor:
+        x = self.sm80_x
+        if self.proj_wt is not None:
+            torch.addmm(self.proj_b, inp, self.proj_wt, out=x[: 2 * batch])
+        else:
+            x[: 2 * batch].copy_(inp)
+        ss_cur, ss_nxt = self.sm80_ss
+        torch.sum(x[: 2 * batch].float().square(), dim=1, out=ss_cur[: 2 * batch, 0])
+        nt = 1
+        nt_tiles = self.sm80_nt_tiles
+        codes = torch.empty(batch, self.groups, device=x.device, dtype=torch.int64) if codes_out is None else codes_out
+        codes[:, 0] = layer0_code.reshape(batch)
+        nq, first = 2, 0
+        for step in range(1, self.groups):
+            rows = batch * nq
+            bm = 16 if rows <= 16 else 32
+            mt = triton.cdiv(rows, bm)
+            for li, (layer, weights) in enumerate(zip(self.layers, self.sm80_layers)):
+                sm80_rms_linear_kernel[(self.sm80_qkv_n // SM80_QKV_BN, mt)](
+                    x, 1, 0, weights["qkv"], ss_cur, self.sm80_qkv, rows, layer["eps1"],
+                    K=self.hidden, N=self.sm80_qkv_n, NT_IN=nt, SS_STRIDE=nt_tiles,
+                    BM=bm, BN=SM80_QKV_BN, BK=SM80_BK, STAGES=SM80_STAGES, num_warps=4,
+                )  # fmt: skip
+                _cp_attention_kernel[(batch, self.heads, nq)](
+                    self.sm80_qkv, self.cache[li, 0], self.cache[li, 1], layer["qn"], layer["kn"],
+                    self.cos, self.sin, self.sm80_att, first, layer["head_eps"], self.scale,
+                    NQ=nq, H=self.heads, KVH=self.kv_heads, HD=self.head_dim, MAXP=self.max_pos,
+                    BK=self._attn_keys, ROW_RMS=False, num_warps=1,
+                )  # fmt: skip
+                sm80_splitk_add_kernel[(nt_tiles, SM80_O_SK, mt)](
+                    self.sm80_att, weights["o"], self.sm80_ws, self.sm80_cnt, x, ss_nxt, rows,
+                    K=self.sm80_o_k, N=self.hidden, RMAX=self.sm80_rmax, SS_STRIDE=nt_tiles,
+                    BM=bm, BN=SM80_ADD_BN, BK=SM80_BK, SK=SM80_O_SK, STAGES=SM80_STAGES, num_warps=4,
+                )  # fmt: skip
+                ss_cur, ss_nxt = ss_nxt, ss_cur
+                nt = nt_tiles
+                sm80_gu_silu_rms_kernel[(self.sm80_inter // (SM80_GU_BN // 2), mt)](
+                    x, weights["gu"], ss_cur, self.sm80_act, rows, layer["eps2"],
+                    K=self.hidden, INTER=self.sm80_inter, NT_IN=nt, SS_STRIDE=nt_tiles,
+                    BM=bm, BN=SM80_GU_BN, BK=SM80_BK, STAGES=SM80_STAGES, num_warps=4,
+                )  # fmt: skip
+                sm80_splitk_add_kernel[(nt_tiles, SM80_DOWN_SK, mt)](
+                    self.sm80_act, weights["down"], self.sm80_ws, self.sm80_cnt, x, ss_nxt, rows,
+                    K=self.sm80_d_k, N=self.hidden, RMAX=self.sm80_rmax, SS_STRIDE=nt_tiles,
+                    BM=bm, BN=SM80_ADD_BN, BK=SM80_BK, SK=SM80_DOWN_SK, STAGES=SM80_STAGES, num_warps=4,
+                )  # fmt: skip
+                ss_cur, ss_nxt = ss_nxt, ss_cur
+                nt = nt_tiles
+            bm_b = 16 if batch <= 16 else 32
+            sm80_rms_linear_kernel[(self.vocab // SM80_LM_BN, triton.cdiv(batch, bm_b))](
+                x, nq, nq - 1, self.sm80_lm[step - 1], ss_cur, self.sm80_logits, batch, self.eps,
+                K=self.hidden, N=self.vocab, NT_IN=nt, SS_STRIDE=nt_tiles,
+                BM=bm_b, BN=SM80_LM_BN, BK=SM80_BK, STAGES=SM80_STAGES, num_warps=4,
+            )  # fmt: skip
+            has_next = step < self.groups - 1
+            us = sample_uniforms[:, step - 1]
+            _cp_sample_kernel[(batch,)](
+                self.sm80_logits, us, us.stride(0), codes, step, self.groups,
+                self.tables[step - 1] if has_next else self._dummy, x, inv_temperature,
+                V=self.vocab, TOPK=top_k, HID=self.hidden, HAS_NEXT=has_next, ss_ptr=ss_nxt,
+                PDL=False, WRITE_SS=True, SS_STRIDE=nt_tiles,
+                inv_temp_ptr=self.sm80_inv_temp, USE_INV_TEMP_PTR=use_inv_temp_ptr, num_warps=4,
+            )  # fmt: skip
+            ss_cur, ss_nxt = ss_nxt, ss_cur
+            nt = 1
+            first = step + 1
+            nq = 1
+        return codes
+
+    def capture_sm80_graph(self, bucket_size: int, top_k: int) -> Sm80CodePredictorGraph:
+        """Capture the full 15-step SM80 chain for one bucket into a single CUDA graph."""
+        dev = self.sm80_x.device
+        dt = self.sm80_x.dtype
+        if self.sm80_graph_pool is None:
+            self.sm80_graph_pool = torch.cuda.graph_pool_handle()
+        if self.sm80_capture_stream is None:
+            self.sm80_capture_stream = torch.cuda.Stream(device=dev)
+        layer0_code = torch.zeros(bucket_size, device=dev, dtype=torch.int64)
+        layer0_embed = torch.zeros(bucket_size, self.input_dim, device=dev, dtype=dt)
+        last_talker_hidden = torch.zeros(bucket_size, self.input_dim, device=dev, dtype=dt)
+        sample_uniforms = torch.full((bucket_size, self.groups - 1, self.vocab), 0.5, device=dev, dtype=torch.float32)
+        codes = torch.zeros(bucket_size, self.groups, device=dev, dtype=torch.int64)
+
+        def run_once() -> None:
+            inp = torch.stack([last_talker_hidden, layer0_embed], 1).reshape(2 * bucket_size, self.input_dim)
+            self.run_sm80_chain(
+                bucket_size, layer0_code, inp, 1.0, top_k, sample_uniforms, codes, use_inv_temp_ptr=True
+            )
+
+        capture_stream = self.sm80_capture_stream
+        current_stream = torch.cuda.current_stream(dev)
+        capture_stream.wait_stream(current_stream)
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with torch.cuda.device(dev), torch.cuda.stream(capture_stream):
+                for _ in range(2):
+                    run_once()
+                with torch.cuda.graph(graph, pool=self.sm80_graph_pool, stream=capture_stream):
+                    run_once()
+        finally:
+            current_stream.wait_stream(capture_stream)
+            if gc_was_enabled:
+                gc.enable()
+        return Sm80CodePredictorGraph(
+            bucket_size=bucket_size,
+            graph=graph,
+            layer0_code=layer0_code,
+            layer0_embed=layer0_embed,
+            last_talker_hidden=last_talker_hidden,
+            sample_uniforms=sample_uniforms,
+            codes=codes,
+        )
+
+    def call_sm80_graphed(
+        self,
+        batch: int,
+        layer0_code: torch.Tensor,
+        layer0_embed: torch.Tensor,
+        last_talker_hidden: torch.Tensor,
+        inv_temperature: float,
+        top_k: int,
+        sample_uniforms: torch.Tensor,
+    ) -> torch.Tensor:
+        bucket = self.sm80_bucket_for(batch)
+        key = (bucket, top_k)
+        entry = self.sm80_graphs.get(key)
+        if entry is None:
+            if len(self.sm80_graphs) >= SM80_MAX_CAPTURED_GRAPHS:
+                inp = torch.stack([last_talker_hidden.reshape(batch, -1), layer0_embed.reshape(batch, -1)], 1).to(
+                    self.sm80_x.dtype
+                )
+                return self.run_sm80_chain(
+                    batch, layer0_code, inp.reshape(2 * batch, -1), inv_temperature, top_k, sample_uniforms
+                )
+            entry = self.capture_sm80_graph(bucket, top_k)
+            self.sm80_graphs[key] = entry
+        self.sm80_inv_temp.fill_(inv_temperature)
+        entry.layer0_code[:batch].copy_(layer0_code.reshape(batch))
+        entry.layer0_embed[:batch].copy_(layer0_embed.reshape(batch, -1))
+        entry.last_talker_hidden[:batch].copy_(last_talker_hidden.reshape(batch, -1))
+        entry.sample_uniforms[:batch].copy_(sample_uniforms)
+        if batch < bucket:
+            entry.layer0_code[batch:].zero_()
+            entry.sample_uniforms[batch:].fill_(0.5)
+        entry.graph.replay()
+        return entry.codes[:batch].clone()
+
     @torch.inference_mode()
     def __call__(
         self,
@@ -750,11 +1160,17 @@ class FusedCodePredictor:
         if B > self.max_batch:
             raise ValueError("fused code predictor batch exceeds its capacity")
         dev, dt = layer0_embed.device, self.norm_w.dtype
+        if self.sm80_chain_enabled and not torch.cuda.is_current_stream_capturing():
+            return self.call_sm80_graphed(
+                B, layer0_code, layer0_embed, last_talker_hidden, inv_temperature, top_k, sample_uniforms
+            )
         inp = torch.stack([last_talker_hidden.reshape(B, -1), layer0_embed.reshape(B, -1)], 1).to(dt)
         inp = inp.reshape(2 * B, -1)
         cfg = self._pdl_config(B)
         if cfg is not None:
             return self._call_pdl(cfg, B, layer0_code, inp, inv_temperature, top_k, sample_uniforms)
+        if self.sm80_chain_enabled:
+            return self.run_sm80_chain(B, layer0_code, inp, inv_temperature, top_k, sample_uniforms)
         x = torch.addmm(self.proj_b, inp, self.proj_wt) if self.proj_wt is not None else inp.clone()
         codes = torch.empty(B, self.groups, device=dev, dtype=torch.int64)
         codes[:, 0] = layer0_code.reshape(B)
