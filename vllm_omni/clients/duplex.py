@@ -1086,7 +1086,8 @@ class DuplexClientBase(ABC):
             raise DuplexConnectionError(f"send failed: {exc}") from exc
         collector = self._event_collector
         if collector is not None and payload.get("type") == "input_audio_buffer.append":
-            collector.note_client_append({"sent_at_s": time.monotonic(), "event_id": event_id})
+            has_audio = bool(payload.get("audio") or payload.get("delta"))
+            collector.note_client_append({"sent_at_s": time.monotonic(), "event_id": event_id}, has_audio=has_audio)
         return event_id
 
     # -- internals ---------------------------------------------------------------
@@ -1600,14 +1601,21 @@ class EventCollector:
         self.response_ids: list[str] = []
         self.output_sample_rate_hz = 24_000
         self.client_appends: list[ClientAppendStamp] = []
+        self.audio_append_sent_at_s: list[float] = []
         self.commit_sent_at_s: float | None = None
         self._append_sent_at_s: list[float] = []
         self._response_created_at_s: dict[str, float] = {}
 
-    def note_client_append(self, record: ClientAppendStamp) -> None:
-        """Record one successful append send (same monotonic clock as ``add``)."""
+    def note_client_append(self, record: ClientAppendStamp, *, has_audio: bool = True) -> None:
+        """Record one successful append send (same monotonic clock as ``add``).
+
+        A frame-only append passes ``has_audio=False`` and stays out of
+        ``audio_append_sent_at_s``, which unit lags index by audio packet.
+        """
         sent_at_s = float(record["sent_at_s"])
         self.client_appends.append(record)
+        if has_audio:
+            self.audio_append_sent_at_s.append(sent_at_s)
         insort(self._append_sent_at_s, sent_at_s)
 
     def _client_append_origin_s(

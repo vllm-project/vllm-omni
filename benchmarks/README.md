@@ -70,6 +70,13 @@ Closed-loop, audio-clocked interaction benchmark (`mpeval.unified.v3`) for spoke
 - **Dataset**: Pinned [`ChengqianMa/Duplex-MPE`](https://huggingface.co/datasets/ChengqianMa/Duplex-MPE) (`2,000` explicit/implicit pairs; `--mini` `20`-pair smoke subset)
 - **Key metrics**: target response rate (`TR`), conditional/unconditional answer accuracy (`AA`), bystander silence preservation (`SP`), answering-window yield (`AY`)
 
+### [Duplex computer use](duplex_computer_use/README.md) — Realtime Click Agents
+
+Closed-loop comparison of a full-duplex model, a full-duplex model with an asynchronous planner, and Qwen3-Omni behind server VAD, on a simulated screen.
+
+- **Layout**: `python -m benchmarks.duplex_computer_use run|report`; `duplex_computer_use/paths.py` holds one class per path
+- **Key metrics**: first-click accuracy, time to first correct action, silent follow-up actions, mid-task corrections, stale and wrong clicks
+
 ### [SOVBench-O](../docs/cli/bench/serve.md#sovbench-o-benchmark) — Streaming Omni Multi-Choice Sessions
 
 Multiple-choice questions over audio-video streams that keep advancing as a session
