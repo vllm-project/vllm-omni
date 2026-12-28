@@ -48,7 +48,16 @@ def decode_stage_input(data: str, stage_types: Sequence[str]) -> NextStageInputM
     decoded = OmniMsgpackDecoder().decode(base64.b64decode(data))
     if not isinstance(decoded, dict):
         raise ValueError("stage_input must decode to a map")
-    stage_input = NextStageInputMessage(**decoded)
+    # The map comes from the caller, so reject fields the message does not have and
+    # wrong types here: the constructor raises TypeError for both, which would otherwise
+    # surface as a 500 from /v1/run instead of a 400.
+    unexpected = sorted(set(decoded) - set(NextStageInputMessage.__struct_fields__))
+    if unexpected:
+        raise ValueError(f"stage_input has unexpected fields: {', '.join(unexpected)}")
+    try:
+        stage_input = NextStageInputMessage(**decoded)
+    except TypeError as exc:
+        raise ValueError(f"stage_input does not match NextStageInputMessage: {exc}") from exc
     stage_input.check_stage_ids(len(stage_types))
     if stage_types[stage_input.receiver_stage_id] != "diffusion":
         stage_input.requests = [msgspec.convert(request, OmniEngineCoreRequest) for request in stage_input.requests]

@@ -292,3 +292,20 @@ def test_stage_input_map_round_trips_with_test_client():
         json={"stage_id": stage_input.receiver_stage_id, "stage_input": encode_payload(stage_input)},
     )
     assert response.status_code == 200, response.json()
+
+def test_stage_input_unknown_field_or_wrong_type_returns_400():
+    """A map with an unknown field or a wrongly typed field must return HTTP 400, not HTTP 500."""
+    stage_input = _next_stage_input()
+    decoded = msgspec.msgpack.decode(base64.standard_b64decode(encode_payload(stage_input)))
+    assert isinstance(decoded, dict)
+    for bad in ({**decoded, "unexpected_field": 1}, {**decoded, "request_id": 123}):
+        encoded = base64.standard_b64encode(msgspec.msgpack.encode(bad)).decode("ascii")
+        response = _run_client().post(
+            "/v1/run", json={"stage_id": stage_input.receiver_stage_id, "stage_input": encoded}
+        )
+        assert response.status_code == 400, response.json()
+    # The unmodified map still works, so the check rejects only bad input.
+    ok = _run_client().post(
+        "/v1/run", json={"stage_id": stage_input.receiver_stage_id, "stage_input": encode_payload(stage_input)}
+    )
+    assert ok.status_code == 200, ok.json()
