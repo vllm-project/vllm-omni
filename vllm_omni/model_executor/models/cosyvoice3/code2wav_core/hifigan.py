@@ -24,6 +24,11 @@ except ImportError:
     from torch.nn.utils import weight_norm
 from torch.distributions.uniform import Uniform
 
+from vllm_omni.model_executor.models.common.istft import (
+    EnvelopeCacheEntry,
+    compute_istft_envelope,
+    overlap_add_istft,
+)
 from vllm_omni.model_executor.models.common.snake_activation import Snake
 
 """hifigan based generator implementation.
@@ -165,21 +170,8 @@ class ResBlock(torch.nn.Module):
 
 
 def _istft_envelope(window: torch.Tensor, n_fft: int, hop_length: int, n_frames: int) -> torch.Tensor:
-    """Trimmed overlap-add window envelope that ``torch.istft`` divides by.
-
-    Built with the same ops as ``at::native::istft`` (squared window folded by
-    ``unfold_backward``, centre padding trimmed). ``torch.istft`` also checks
-    here that no sample has a vanishing envelope, which reads the result back
-    to the host; the envelope only depends on the window and the frame count,
-    so the check runs once per shape instead of once per call.
-    """
-    expected_len = n_fft + hop_length * (n_frames - 1)
-    squared = window.pow(2).expand(1, n_frames, n_fft)
-    envelope = torch.ops.aten.unfold_backward(squared, [1, expected_len], 1, n_fft, hop_length)
-    envelope = envelope[:, n_fft // 2 : expected_len - n_fft // 2]
-    if bool(envelope.abs().min().lt(1e-11)):
-        raise RuntimeError("window overlap add min: True")
-    return envelope
+    """Trimmed overlap-add window envelope that ``torch.istft`` divides by."""
+    return compute_istft_envelope(window, n_fft, hop_length, n_frames, padding="center")
 
 
 def _istft_without_host_sync(
@@ -187,28 +179,17 @@ def _istft_without_host_sync(
     n_fft: int,
     hop_length: int,
     window: torch.Tensor,
-    envelopes: dict[tuple, torch.Tensor],
+    envelopes: dict[tuple, EnvelopeCacheEntry],
 ) -> torch.Tensor:
-    """``torch.istft(spec, n_fft, hop_length, n_fft, window=window)`` without a host sync.
-
-    Mirrors ``at::native::istft`` for this call (``center=True``, one-sided,
-    unnormalized, ``win_length == n_fft``, no ``length``): the same inverse
-    real FFT, window product, ``unfold_backward`` overlap-add, trim and
-    division, so the waveform is bitwise identical. The envelope, and with it
-    the only device-to-host read, comes from ``envelopes`` after the first
-    call for a frame count.
-    """
-    batch, _, n_frames = spec.shape
-    key = (n_frames, n_fft, hop_length, window.device, window.dtype, window.data_ptr())
-    envelope = envelopes.get(key)
-    if envelope is None:
-        envelope = _istft_envelope(window, n_fft, hop_length, n_frames)
-        envelopes[key] = envelope
-    frames = torch.fft.irfft(spec.transpose(1, 2), n=n_fft, dim=-1)
-    frames = frames * window.view(1, 1, n_fft)
-    expected_len = n_fft + hop_length * (n_frames - 1)
-    signal = torch.ops.aten.unfold_backward(frames, [batch, expected_len], 1, n_fft, hop_length)
-    return signal[:, n_fft // 2 : expected_len - n_fft // 2] / envelope
+    """``torch.istft(spec, n_fft, hop_length, n_fft, window=window)`` without a host sync."""
+    return overlap_add_istft(
+        spec,
+        n_fft,
+        hop_length,
+        window,
+        padding="center",
+        envelopes=envelopes,
+    )
 
 
 def _carry_phase_at_boundary(

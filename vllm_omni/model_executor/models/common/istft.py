@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Shared host-sync-free ISTFT overlap-add with bounded envelope caching."""
+
+from __future__ import annotations
+
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+_MAX_ENVELOPE_CACHE = 64
+_MAX_WINDOW_CACHE = 64
+_DEFAULT_MIN_ENVELOPE = 1e-11
+
+
+@dataclass(slots=True)
+class EnvelopeCacheEntry:
+    """Cached overlap-add envelope paired with window identity and NOLA state."""
+
+    envelope: torch.Tensor
+    window: torch.Tensor | None
+    window_version: int | None
+    nola_checked: bool
+
+
+_WINDOW_CACHE: OrderedDict[tuple[int, object, torch.device, torch.dtype], torch.Tensor] = OrderedDict()
+_SHARED_ENVELOPE_CACHE: OrderedDict[tuple, EnvelopeCacheEntry] = OrderedDict()
+_CAPTURE_STATE = threading.local()
+
+
+def _cache_get(cache: OrderedDict, key: tuple):
+    value = cache.get(key)
+    if value is not None:
+        cache.move_to_end(key)
+    return value
+
+
+def _cache_put(cache: OrderedDict, key: tuple, value: object, max_size: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+def _tensor_version(tensor: torch.Tensor) -> int | None:
+    return None if tensor.is_inference() else tensor._version
+
+
+def _is_stream_capturing(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+
+def _record_captured_tensors(
+    envelope: torch.Tensor,
+    effective_window: torch.Tensor,
+    window: torch.Tensor,
+) -> None:
+    capture_stack: list[list[torch.Tensor]] | None = getattr(_CAPTURE_STATE, "stack", None)
+    if not capture_stack:
+        return
+    for bucket in capture_stack:
+        bucket.append(envelope)
+        bucket.append(effective_window)
+        if window is not effective_window:
+            bucket.append(window)
+
+
+@contextmanager
+def retain_istft_tensors() -> Iterator[list[torch.Tensor]]:
+    """Collect ISTFT tensors (envelopes and windows) touched during a CUDA Graph capture.
+
+    Callers capturing CUDA Graphs should retain the yielded list for the
+    lifetime of the captured graph so eager LRU eviction cannot free either
+    the envelope or cached window storage while the graph still references
+    their device addresses.
+    """
+    stack: list[list[torch.Tensor]] | None = getattr(_CAPTURE_STATE, "stack", None)
+    if stack is None:
+        stack = []
+        _CAPTURE_STATE.stack = stack
+    retained: list[torch.Tensor] = []
+    stack.append(retained)
+    try:
+        yield retained
+    finally:
+        stack.pop()
+
+
+def get_cached_window(
+    win_length: int,
+    window_fn: Callable[..., torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Return a cached window tensor so stateless callers do not rebuild it per step."""
+    key = (win_length, window_fn, device, dtype)
+    cached = _cache_get(_WINDOW_CACHE, key)
+    if cached is not None:
+        return cached
+    window = window_fn(win_length, dtype=dtype, device=device)
+    if not _is_stream_capturing(device):
+        _cache_put(_WINDOW_CACHE, key, window, _MAX_WINDOW_CACHE)
+    return window
+
+
+def _pad_window_to_n_fft(window: torch.Tensor, n_fft: int) -> torch.Tensor:
+    win_len = window.shape[0]
+    if win_len == n_fft:
+        return window
+    if win_len > n_fft:
+        raise ValueError(f"win_length ({win_len}) must be <= n_fft ({n_fft})")
+    left = (n_fft - win_len) // 2
+    right = n_fft - win_len - left
+    return F.pad(window, (left, right))
+
+
+def _trim_bounds(
+    n_fft: int,
+    hop_length: int,
+    win_length: int,
+    n_frames: int,
+    padding: str,
+    length: int | None,
+) -> tuple[int, int, int, int]:
+    """Return ``(expected_len, start, end, pad_right)`` for overlap-add output."""
+    if padding == "center":
+        expected_len = n_fft + hop_length * (n_frames - 1)
+        start = n_fft // 2
+        avail = expected_len - start
+        if length is None:
+            end = expected_len - start
+            pad_right = 0
+        else:
+            keep = min(length, avail)
+            end = start + keep
+            pad_right = max(0, length - avail)
+        return expected_len, start, end, pad_right
+    if padding == "same":
+        if length is not None:
+            raise ValueError("length is only supported with padding='center'")
+        expected_len = win_length + hop_length * (n_frames - 1)
+        pad = (win_length - hop_length) // 2
+        return expected_len, pad, expected_len - pad, 0
+    raise ValueError(f"Unsupported padding {padding!r}; expected 'center' or 'same'.")
+
+
+def _validate_nola(envelope: torch.Tensor, min_envelope: float = _DEFAULT_MIN_ENVELOPE) -> None:
+    if not bool((envelope > min_envelope).all()):
+        raise RuntimeError("ISTFT window envelope underflowed; NOLA condition not met.")
+
+
+def compute_istft_envelope(
+    window: torch.Tensor,
+    n_fft: int,
+    hop_length: int,
+    n_frames: int,
+    *,
+    padding: str = "center",
+    win_length: int | None = None,
+    length: int | None = None,
+    check_nola: bool = True,
+    min_envelope: float = _DEFAULT_MIN_ENVELOPE,
+) -> torch.Tensor:
+    """Compute the overlap-add window envelope once for a given shape.
+
+    Performing NOLA validation here keeps steady-state ISTFT calls free of
+    device-to-host synchronization.
+    """
+    win_len = n_fft if win_length is None else win_length
+    effective_window = _pad_window_to_n_fft(window, n_fft) if padding == "center" else window
+    frame_width = n_fft if padding == "center" else win_len
+    expected_len, start, end, _ = _trim_bounds(n_fft, hop_length, win_len, n_frames, padding, length)
+    if padding == "same" and effective_window.dtype == torch.bfloat16:
+        # Preserve bitwise BF16 accumulation order of F.fold on cache misses.
+        window_sq = effective_window.square().expand(1, n_frames, -1).transpose(1, 2)
+        envelope = F.fold(
+            window_sq,
+            output_size=(1, expected_len),
+            kernel_size=(1, frame_width),
+            stride=(1, hop_length),
+        )[:, 0, 0, start:end]
+    else:
+        squared = effective_window.pow(2).expand(1, n_frames, frame_width)
+        envelope = torch.ops.aten.unfold_backward(squared, [1, expected_len], 1, frame_width, hop_length)
+        envelope = envelope[:, start:end]
+    if check_nola:
+        _validate_nola(envelope, min_envelope=min_envelope)
+    return envelope
+
+
+def _get_or_compute_envelope(
+    window: torch.Tensor,
+    effective_window: torch.Tensor,
+    *,
+    n_frames: int,
+    n_fft: int,
+    hop_length: int,
+    win_length: int,
+    padding: str,
+    length: int | None,
+    check_nola: bool,
+    envelopes: OrderedDict[tuple, EnvelopeCacheEntry] | dict[tuple, EnvelopeCacheEntry] | None,
+    cache_by_window_ptr: bool,
+    window_cache_key: object | None,
+) -> torch.Tensor:
+    if not cache_by_window_ptr and window_cache_key is None:
+        return compute_istft_envelope(
+            effective_window,
+            n_fft,
+            hop_length,
+            n_frames,
+            padding=padding,
+            win_length=win_length,
+            length=length,
+            check_nola=check_nola,
+        )
+
+    cache = _SHARED_ENVELOPE_CACHE if envelopes is None else envelopes
+    window_key: object = ("ptr", window.data_ptr()) if cache_by_window_ptr else ("key", window_cache_key)
+    key = (
+        n_frames,
+        n_fft,
+        hop_length,
+        win_length,
+        padding,
+        length,
+        effective_window.device,
+        effective_window.dtype,
+        window_key,
+    )
+    window_version = _tensor_version(window) if cache_by_window_ptr else None
+    entry = _cache_get(cache, key) if isinstance(cache, OrderedDict) else cache.get(key)
+    if entry is not None and cache_by_window_ptr:
+        if entry.window is not window or entry.window_version != window_version:
+            entry = None
+
+    if entry is not None:
+        if check_nola and not entry.nola_checked:
+            _validate_nola(entry.envelope)
+            entry.nola_checked = True
+        return entry.envelope
+
+    envelope = compute_istft_envelope(
+        effective_window,
+        n_fft,
+        hop_length,
+        n_frames,
+        padding=padding,
+        win_length=win_length,
+        length=length,
+        check_nola=check_nola,
+    )
+    if not _is_stream_capturing(effective_window.device):
+        new_entry = EnvelopeCacheEntry(
+            envelope=envelope,
+            window=window if cache_by_window_ptr else None,
+            window_version=window_version,
+            nola_checked=check_nola,
+        )
+        if isinstance(cache, OrderedDict):
+            _cache_put(cache, key, new_entry, _MAX_ENVELOPE_CACHE)
+        else:
+            if key not in cache and len(cache) >= _MAX_ENVELOPE_CACHE:
+                cache.pop(next(iter(cache)))
+            cache[key] = new_entry
+    return envelope
+
+
+def overlap_add_istft(
+    spec: torch.Tensor,
+    n_fft: int,
+    hop_length: int,
+    window: torch.Tensor,
+    *,
+    win_length: int | None = None,
+    padding: str = "center",
+    length: int | None = None,
+    constrain_value_range: bool = False,
+    check_nola: bool = True,
+    envelopes: OrderedDict[tuple, EnvelopeCacheEntry] | dict[tuple, EnvelopeCacheEntry] | None = None,
+    cache_by_window_ptr: bool = True,
+    window_cache_key: object | None = None,
+) -> torch.Tensor:
+    """Compute one-sided unnormalized overlap-add ISTFT with cached envelopes.
+
+    Supports both ``padding='center'`` (matching ``torch.istft(..., center=True,
+    onesided=True)``) and ``padding='same'`` (matching neural-vocoder
+    ``F.fold`` overlap-add).
+
+    Performance guarantee: NOLA validation (``check_nola=True``) can
+    synchronize CUDA on the first checked call for a shape/window, including
+    when hitting a previously unchecked cache entry; once a validated envelope
+    is cached, subsequent calls reuse it without device-to-host
+    synchronization. In-place window mutations are detected automatically for
+    versioned (non-inference-mode) tensors; callers using inference-mode
+    windows should replace the tensor or clear their cache on reload. When
+    ``cache_by_window_ptr=False`` and ``window_cache_key=None``, envelope
+    caching is bypassed so distinct windows never collide.
+    """
+    if spec.ndim not in (2, 3):
+        raise ValueError(f"Expected 2D or 3D spectrogram, got shape {tuple(spec.shape)}")
+    squeezed = spec.ndim == 2
+    spec_3d = spec.unsqueeze(0) if squeezed else spec
+
+    win_len = n_fft if win_length is None else win_length
+    if padding == "same" and win_len != n_fft:
+        raise ValueError(f"padding='same' requires win_length == n_fft, got {win_len} vs {n_fft}")
+
+    batch, _, n_frames = spec_3d.shape
+    effective_window = _pad_window_to_n_fft(window, n_fft) if padding == "center" else window
+    frame_width = n_fft if padding == "center" else win_len
+    expected_len, start, end, pad_right = _trim_bounds(n_fft, hop_length, win_len, n_frames, padding, length)
+
+    envelope = _get_or_compute_envelope(
+        window,
+        effective_window,
+        n_frames=n_frames,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=win_len,
+        padding=padding,
+        length=length,
+        check_nola=check_nola,
+        envelopes=envelopes,
+        cache_by_window_ptr=cache_by_window_ptr,
+        window_cache_key=window_cache_key,
+    )
+    _record_captured_tensors(envelope, effective_window, window)
+
+    frames = torch.fft.irfft(spec_3d.transpose(1, 2), n=n_fft, dim=-1, norm="backward")
+    if constrain_value_range:
+        w = effective_window.view(1, 1, frame_width)
+        frames = torch.where(frames >= 0, torch.minimum(frames, w), torch.maximum(frames, -w))
+    frames = frames * effective_window.view(1, 1, frame_width)
+
+    signal = torch.ops.aten.unfold_backward(frames, [batch, expected_len], 1, frame_width, hop_length)
+    waveform = signal[:, start:end] / envelope
+    if pad_right > 0:
+        waveform = F.pad(waveform, (0, pad_right))
+    return waveform.squeeze(0) if squeezed else waveform
+
+
+__all__ = [
+    "EnvelopeCacheEntry",
+    "compute_istft_envelope",
+    "get_cached_window",
+    "overlap_add_istft",
+    "retain_istft_tensors",
+]
