@@ -2451,6 +2451,129 @@ def test_set_active_adapters_single_and_empty_fall_back(monkeypatch):
     assert sorted(load_calls) == [1, 2]
 
 
+@pytest.mark.parametrize("scales", [[], 1.0])
+def test_no_adapter_request_deactivates_without_reading_scales(monkeypatch, scales):
+    adapter_id = 7
+    req = _dummy_lora_request(adapter_id)
+    manager, layer = _suspend_harness(monkeypatch, adapter_id)
+
+    manager.set_request_adapters(req)
+    assert manager._active_adapter_id == adapter_id
+    assert layer.active_slices == (True,)
+
+    manager.set_request_adapters(None, scales)
+    assert layer.active_slices == (False,)
+    assert layer.suspend_calls == 1
+    assert manager._active_adapter_id is None
+    assert manager._suspended_adapter_id == adapter_id
+
+    manager.set_request_adapters(req)
+    assert layer.active_slices == (True,)
+    assert manager._active_adapter_id == adapter_id
+    assert manager._suspended_adapter_id is None
+
+
+@pytest.mark.parametrize("requests", [_dummy_lora_request(7), [None]], ids=["bare-request", "none-slot"])
+def test_empty_scale_list_with_request_slots_is_rejected(monkeypatch, requests):
+    adapter_id = 7
+    manager, layer = _suspend_harness(monkeypatch, adapter_id)
+    manager.set_request_adapters(_dummy_lora_request(adapter_id))
+
+    with pytest.raises(ValueError, match="empty lora_scale list"):
+        manager.set_active_adapters(requests, [])
+
+    assert manager._active_adapter_id == adapter_id
+    assert layer.active_slices == (True,)
+
+
+def _write_rank1_to_q_adapter(path, lora_a: list[float], lora_b: list[float]) -> str:
+    import json
+
+    from safetensors.torch import save_file
+
+    path.mkdir()
+    name = "transformer.blocks.0.attn2.to_q"
+    save_file(
+        {
+            f"base_model.model.{name}.lora_A.weight": torch.tensor([lora_a], dtype=torch.float32),
+            f"base_model.model.{name}.lora_B.weight": torch.tensor([lora_b], dtype=torch.float32).t().contiguous(),
+        },
+        str(path / "adapter_model.safetensors"),
+    )
+    (path / "adapter_config.json").write_text(json.dumps({"r": 1, "lora_alpha": 1, "target_modules": [name]}))
+    return str(path)
+
+
+@pytest.mark.parametrize("scales", [[], 1.0], ids=["empty-scales", "scalar-scale"])
+@pytest.mark.parametrize(
+    ("stack", "adapted_output"),
+    [(False, [7.5, 1.0, -2.0, 2.0]), (True, [6.5, -3.0, -2.0, 4.0])],
+    ids=["single", "stack"],
+)
+def test_worker_projects_base_output_after_adapter_request(tmp_path, monkeypatch, stack, adapted_output, scales):
+    """Disk PEFT -> IPC-decoded params -> worker -> real BF16 projection on CPU.
+
+    A request without an adapter must project the base output whichever
+    ``lora_scale`` it carries. The layer is a synthetic 4x4 identity projection
+    with a bias; every value is exact in BF16, so outputs compare bit for bit.
+    """
+    from contextlib import nullcontext
+
+    import msgspec
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    def cpu_unquantized_gemm(_layer, inputs, weight, bias=None):
+        return torch.nn.functional.linear(inputs, weight, bias)
+
+    monkeypatch.setattr(linear, "dispatch_unquantized_gemm", lambda *_args, **_kwargs: cpu_unquantized_gemm)
+    for module in (linear, parameter):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+
+    first_path = _write_rank1_to_q_adapter(tmp_path / "a", [1.0, 1.0, 0.0, 0.0], [2.0, 0.0, -1.0, 0.5])
+    second_path = _write_rank1_to_q_adapter(tmp_path / "b", [0.0, 0.0, 2.0, 2.0], [1.0, 4.0, 0.0, -2.0])
+    first = LoRARequest("a", 1, first_path)
+    second = LoRARequest("b", 2, second_path)
+    x = torch.tensor([[[1.0, 2.0, -1.0, 0.5]]], dtype=torch.bfloat16)
+
+    with set_current_vllm_config(VllmConfig()):
+        attn = torch.nn.Module()
+        attn.to_q = linear.ColumnParallelLinear(4, 4, bias=True, return_bias=False, params_dtype=torch.bfloat16)
+        with torch.no_grad():
+            attn.to_q.weight.copy_(torch.eye(4))
+            attn.to_q.bias.copy_(torch.tensor([0.5, -1.0, 2.0, 0.0]))
+        block = torch.nn.Module()
+        block.attn2 = attn
+        pipeline = torch.nn.Module()
+        pipeline.transformer = torch.nn.Module()
+        pipeline.transformer.blocks = torch.nn.ModuleList([block])
+        manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.bfloat16)
+
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.lora_manager = manager
+        worker.model_runner = SimpleNamespace(execute_model=lambda *_args, **_kwargs: attn.to_q(x))
+        worker._get_profiler = lambda: None
+        worker._flashinfer_autotune_context = lambda *_args, **_kwargs: nullcontext()
+
+        def project(lora_request, lora_scale) -> list[float]:
+            wire = msgspec.msgpack.encode({"lora_request": lora_request, "lora_scale": lora_scale})
+            params = OmniDiffusionSamplingParams.from_dict(msgspec.msgpack.decode(wire))
+            request = OmniDiffusionRequest(prompt="a red fox", sampling_params=params, request_id="r")
+            output = worker.execute_model(request, None)
+            assert output.dtype == torch.bfloat16
+            return output.detach().float().flatten().tolist()
+
+        assert project([first, second] if stack else first, 1.0) == adapted_output
+        assert project(None, scales) == [1.5, 1.0, 1.0, 0.5]
+        assert manager._active_adapter_id is None
+
+
 def test_set_active_adapters_composed_eviction_with_transient_sources(monkeypatch):
     """Stacking loads missing sources transiently (never registered), so it
     works with the default cache capacity of 1; composed adapters still share
