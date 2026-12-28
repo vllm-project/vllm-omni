@@ -571,6 +571,56 @@ class TestDistributedLayerwiseOffloadHook:
         assert lookup_dlo_host_view(next_block.weight) is None
         assert id(next_block.weight) not in dist_backend_module._DLO_HOST_TARGET_REGISTRY
 
+    def test_host_views_released_across_disable_cycles_and_failed_setup(
+        self, patched_offload_runtime, monkeypatch
+    ):
+        initial_size = len(dist_backend_module._DLO_HOST_TARGET_REGISTRY)
+
+        def make_backend():
+            return DistributedLayerwiseOffloadBackend(
+                OffloadConfig(
+                    strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                    pin_cpu_memory=False,
+                    dlo_use_allgather=False,
+                    components=frozenset({"dit"}),
+                ),
+                torch.device("cpu"),
+            )
+
+        backend = make_backend()
+        for _cycle in range(2):
+            pipeline = _DistributedComponentPipeline()
+            blocks = list(pipeline.transformer.blocks)
+            backend.enable(pipeline)
+            hooks = [block._hook_registry.get_hook("distributed_layerwise_offload") for block in blocks]
+            shard_refs = [weakref.ref(tensor) for hook in hooks for tensor in hook.cpu_shards.values()]
+            assert all(lookup_dlo_host_view(block.weight) is not None for block in blocks)
+            backend.disable()
+            assert all(lookup_dlo_host_view(block.weight) is None for block in blocks)
+            assert len(dist_backend_module._DLO_HOST_TARGET_REGISTRY) == initial_size
+            del hooks, blocks, pipeline
+            gc.collect()
+            assert all(ref() is None for ref in shard_refs)
+
+        pipeline = _DistributedComponentPipeline()
+        failed_backend = make_backend()
+        original_apply = dist_backend_module.apply_distributed_block_hook
+        calls = 0
+
+        def fail_second_hook(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected DLO hook failure")
+            return original_apply(*args, **kwargs)
+
+        monkeypatch.setattr(dist_backend_module, "apply_distributed_block_hook", fail_second_hook)
+        with pytest.raises(RuntimeError, match="injected DLO hook failure"):
+            failed_backend.enable(pipeline)
+        assert not failed_backend.enabled
+        assert len(dist_backend_module._DLO_HOST_TARGET_REGISTRY) == initial_size
+        assert all(lookup_dlo_host_view(block.weight) is None for block in pipeline.transformer.blocks)
+
     def test_initialize_failure_keeps_next_block_materialized(self, monkeypatch, patched_offload_runtime):
         current_block = nn.Linear(2, 2)
         next_block = nn.Linear(2, 2)
@@ -4067,6 +4117,7 @@ class TestDistributedComponentSelection:
     ):
         pipeline = _DistributedComponentPipeline()
         expected_weights = [block.weight.detach().clone() for block in pipeline.transformer.blocks]
+        initial_registry_size = len(dist_backend_module._DLO_HOST_TARGET_REGISTRY)
         backend = DistributedLayerwiseOffloadBackend(
             OffloadConfig(
                 strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
@@ -4100,6 +4151,7 @@ class TestDistributedComponentSelection:
             id(param) for block in pipeline.transformer.blocks for param in block.parameters()
         } & set(dist_backend_module._DLO_HOST_TARGET_REGISTRY)
         assert not registered
+        assert len(dist_backend_module._DLO_HOST_TARGET_REGISTRY) == initial_registry_size
 
     @pytest.mark.parametrize(
         ("pin_cpu_memory", "is_cuda", "configured"),
