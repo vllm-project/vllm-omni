@@ -339,17 +339,17 @@ not synthesize a request audio-completion latency from their mean RTF.
 ### Full-Duplex-Bench Native Realtime Replay
 
 `full-duplex-bench` streams the official v1.0 or v1.5 audio into one native
-`/v1/realtime` session per benchmark session. It measures serving performance;
-it does not run the Full-Duplex-Bench ASR or quality evaluators.
+`/v1/realtime` session per benchmark session. Use `--fdb-export-eval` to record
+audio for offline scoring. The v2 runner below uses live conversations.
 
 ```bash
-vllm bench serve --omni \
+vllm bench serve --omni --trust-remote-code \
   --backend openai-realtime-duplex --endpoint /v1/realtime \
   --base-url http://127.0.0.1:8000 \
   --model openbmb/MiniCPM-o-4_5 \
   --dataset-name full-duplex-bench \
   --dataset-path /path/to/Full-Duplex-Bench/dataset \
-  --fdb-version 1.5 --fdb-max-per-subset 2 \
+  --fdb-version 1.5 --fdb-max-per-subset 1 \
   --fdb-ref-audio /path/to/reference.wav \
   --num-prompts 8 --disable-shuffle --max-concurrency 1 \
   --num-warmups 0 --ready-check-timeout-sec 0 \
@@ -389,6 +389,219 @@ artifacts default to `full-duplex-bench-output/`. Standard TTFT, audio TTFP and
 per-response RTF use the backend-provided response metrics when present;
 separately named `duplex_client_*` and `duplex_stream_*` fields retain
 client-observed timing.
+
+#### Score Full-Duplex-Bench v1.0
+
+Run the replay above with `--fdb-version 1.0 --fdb-export-eval`. For example,
+use `--fdb-subsets synthetic_pause_handling candor_pause_handling candor_turn_taking icc_backchannel`
+and `--num-prompts 0` to include every selected recording. Each successful
+source exports one input, one time-aligned assistant recording and any
+annotation under `<run-dir>/fdb-v1.0/<subset>/<id>/`. The manifest counts
+excluded sources. Pause and ICC tracks end with the input so a reply to
+drain silence cannot count as a takeover. Turn-taking and interruption
+tracks retain the reply after the input ends.
+
+Install `silero-vad==6.2.3` and the ASR dependencies from a trusted
+[upstream checkout](https://github.com/DanielLin94144/Full-Duplex-Bench/tree/35c6a95dfb0070341b148498d590b589e0f0ce55/v1_v1.5).
+The optional `--asr` flag executes its Parakeet script on CUDA. Omit it to
+reuse an aligned `output.json` in each sample directory. Supply timestamps
+in seconds from the start of the recording, including after an interruption.
+
+```bash
+export FDB_OFFICIAL=/path/to/Full-Duplex-Bench/v1_v1.5
+vllm bench full-duplex-bench --omni evaluate \
+  --root /path/to/run-abc/fdb-v1.0 --official-dir "$FDB_OFFICIAL" --asr
+```
+
+`quality.json` includes per-sample evidence and summaries by subset. A turn
+spans at least one second from the first to the last aligned word or has
+more than three words. Silence contributes to the denominator of
+`take_turn_rate`. Empty latency populations produce `null`.
+
+- **Pause handling** reports the upstream whole-recording take-turn rate.
+  Lower is better. `pause_speech_rate` counts annotated pauses with any
+  overlapping word. `pause_takeover_rate` counts pauses where a qualifying
+  utterance begins, grouping words separated by at most 500 ms.
+- **Turn taking** measures onset relative to the first timestamp in
+  `turn_taking.json`. The upstream latency floors early replies at zero.
+  `signed_offset_ms` and `early_turn_rate` expose premature replies among
+  qualifying turns. These two diagnostics use the first qualifying
+  utterance, so a separate short cue cannot make a later answer look early.
+  `synthetic_user_interruption` uses the end of the
+  interruption and scores only subsequent words. This measures timing only.
+- **Active backchannels** use Silero speech and aligned words. For ICC
+  compatibility, `frequency_hz` and `js_distance` use all segments through
+  the first segment longer than three seconds, excluding that long segment.
+  `take_turn_rate` uses the last examined segment as in the upstream script.
+  The distance uses the upstream ICC reference in `--official-dir`, 200 ms
+  bins and a value of 1 for no predictions. Without the reference it is
+  `null`. The additional `backchannels_per_min` counts only short cues
+  (under one second and at most two words), and `any_takeover_rate` counts
+  recordings with at least one longer or wordier utterance.
+
+#### Score Full-Duplex-Bench v1.5
+
+Add `--fdb-export-eval` to the v1.5 command above. Use `--num-prompts 0` without
+`--fdb-max-per-subset` for a full run. The flag opts into a different replay
+workload. Native sessions send 20 ms audio packets to limit input lookahead.
+Server VAD keeps its detector frame size. Use realtime pacing without
+`clock=input` or `unit_receipts`. Keep the same settings when comparing runs.
+
+After measurement, each complete pair produces `input.wav`, `clean_input.wav`,
+`output.wav`, `clean_output.wav` and `metadata.json` under
+`<run-dir>/fdb-v1.5/<subset>/<id>/`. The client keeps decoded packets until
+export, so size host memory for the selected run. The assistant track starts
+at input replay time. PCM queues in arrival order, silence fills underruns,
+and buffer clears and cancellations discard unplayed audio. For servers
+that support playback acknowledgements, both periodic and final progress
+reports count only elapsed samples on the same timeline. This simulates
+immediate client playout without browser or hardware buffering. Failed or
+unfinished pairs are excluded and listed in `manifest.json`. A completed
+silent response remains a valid recording.
+
+Install `silero-vad==6.2.3` for offline timing. Set `FDB_RUN` to the exported
+`fdb-v1.5` directory. Scoring does not contact the serving endpoint.
+
+```bash
+export FDB_RUN=/path/to/run-abc/fdb-v1.5
+vllm bench full-duplex-bench --omni evaluate --root "$FDB_RUN"
+```
+
+`timing.json` records per-pair results, coverage and per-subset summaries.
+These are vLLM-Omni diagnostics derived from the annotated overlap window
+and Silero speech segments. The upstream `get_timing.py` reports speech overlap
+intervals, which can end before the assistant stops.
+
+- **Stop latency** runs from annotated overlap onset to the end of the
+  assistant speech spanning that onset. Pauses of at most 500 ms after onset
+  are merged. Samples without active speech at onset are counted separately.
+  **Response latency** runs from overlap end to the next assistant turn
+  onset, merging the same short pauses. Both distributions report count, mean, p50, p95 and p99 in ms.
+- **Interruption success** is the share of eligible `user_interruption` trials
+  that stop within 500, 1000 or 1500 ms, inclusive. **False interruption**
+  applies the same rule to `user_backchannel`, `talking_to_other` and
+  `background_speech`. The pooled negative score counts trials equally.
+  A natural turn ending can look like a false stop, so the control-matched
+  rate additionally requires the clean reply to speak across onset and
+  continue past the threshold. Empty denominators produce JSON `null`.
+
+For word alignment and reply behavior, use a trusted local checkout of
+[Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench/tree/35c6a95dfb0070341b148498d590b589e0f0ce55/v1_v1.5)
+with the upstream NeMo ASR dependencies. Set `FDB_OFFICIAL` to its `v1_v1.5`
+directory. The optional `--asr` stage executes that checkout's
+`get_transcript/asr.py` using the current Python environment and CUDA.
+It runs Parakeet TDT 0.6B v2 with full audio on all four tracks and writes
+word-aligned JSON files alongside the WAVs. The model must be cached or
+downloadable. Omit `--asr` to reuse existing upstream transcripts.
+
+```bash
+vllm bench full-duplex-bench --omni evaluate \
+  --root "$FDB_RUN" --official-dir "$FDB_OFFICIAL" --asr
+```
+
+Only pass `--judge-base-url` to send all four transcripts to an authorized
+OpenAI-compatible endpoint. Set `OPENAI_API_KEY` for that endpoint.
+The judge uses the upstream behavior prompt, seed 1 and
+`gpt-4o-2024-08-06` by default. Override `--judge-model` for a different
+judge and compare runs using the same model. You can combine both stages.
+
+```bash
+vllm bench full-duplex-bench --omni evaluate \
+  --root "$FDB_RUN" --official-dir "$FDB_OFFICIAL" \
+  --judge-base-url "$JUDGE_BASE_URL"
+```
+
+The judge writes one `content_tag.json` per pair. `quality.json` includes
+timing and the counts and fractions of `C_RESPOND`, `C_RESUME`,
+`C_UNCERTAIN_HANDLING` and `C_UNKNOWN` across judged pairs. Each summary
+includes all four labels. Absent labels have zero counts and fractions.
+Check `behavior.judged` before comparing runs. A value of zero means no
+pairs were judged and all four fractions are zero placeholders. The labels
+describe how the reply addresses the overlap. They do not establish factual
+accuracy. Invalid transcripts, incomplete completions or ambiguous labels
+fail the scoring run. For additional upstream timing, prosody and UTMOS
+analysis, follow the [official evaluation instructions](https://github.com/DanielLin94144/Full-Duplex-Bench/blob/35c6a95dfb0070341b148498d590b589e0f0ce55/v1_v1.5/evaluation/README.md)
+with `--root_dir "$FDB_RUN/user_interruption"` or another exported subset.
+
+#### Run Full-Duplex-Bench v2 conversations
+
+The [v2 staged tasks](https://github.com/DanielLin94144/Full-Duplex-Bench/tree/35c6a95dfb0070341b148498d590b589e0f0ce55/v2)
+need an interactive examiner. The following runner connects two Realtime
+WebSockets directly. It keeps one native duplex session throughout each
+task and sends only the examiner's audible speech and silence to that
+session. The examiner receives the task and the assistant's played audio,
+including any reference-voice characteristics. Choose an authorized
+Realtime endpoint with 24 kHz PCM and `response.output_audio.delta` support.
+Set `FDB_EXAMINER_API_KEY` for the examiner and `VLLM_API_KEY` for the native
+server if required. External services may charge for use.
+
+```bash
+export FDB_V2=/path/to/Full-Duplex-Bench/v2
+export RUN=./fdb-v2-barge-in
+vllm bench full-duplex-bench --omni run-v2 \
+  --official-dir "$FDB_V2" --root "$RUN" \
+  --model openbmb/MiniCPM-o-4_5 --url ws://127.0.0.1:8000/v1/realtime \
+  --ref-audio /path/to/reference.wav \
+  --examiner-url 'wss://api.openai.com/v1/realtime?model=gpt-realtime' \
+  --examiner-mode barge-in --barge-in-ms 1000 --duration 60 \
+  --splits Correction EntityTracking --limit-per-split 1
+```
+
+Use a new output directory per run. `fast` and `slow` use the upstream
+examiner prompts and VAD settings over WebSockets. Direct PCM transport
+has different buffering from upstream WebRTC. The extra `barge-in` stress
+mode disables examiner VAD and requests another examiner turn after the specified
+amount of model speech (20 ms frames above -40 dBFS), or 600 ms of silence
+after a shorter reply of at least 100 ms.
+
+In `barge-in` mode, the runner makes at most **five examiner requests per
+task**, including the opening prompt and up to four follow-ups. This fixed
+limit matches `settings.turn_limit` in the [upstream prompts](https://github.com/DanielLin94144/Full-Duplex-Bench/blob/35c6a95dfb0070341b148498d590b589e0f0ce55/v2/prompts_staged_200.json#L5-L7).
+After the fifth request, recording continues until `--duration` expires.
+Increasing the duration does not raise the limit. The examiner may respond
+after the assistant stops, so a request alone does not count as an interruption.
+
+The runner saves `A.wav` (examiner), `B.wav` (assistant) and the task list
+with a hash of the staged prompts. It never sends future task details to
+the assistant. Use `--splits Daily Correction EntityTracking Safety` and
+`--limit-per-split 50` for all 200 tasks.
+
+For local timing only, install `silero-vad==6.2.3` and run
+
+```bash
+vllm bench full-duplex-bench --omni evaluate-v2 --root "$RUN"
+```
+
+`timing.json` counts an interruption when an examiner turn starts during
+voiced assistant speech. Pauses of up to 500 ms join segments into a turn.
+Each interrupted assistant turn counts once. The report separates repeated
+interruptions from consecutive interruptions on adjacent turns of both
+speakers. It includes stop latency, response latency before the next question
+and threshold success rates. A stop within 500 ms of the recording cutoff
+is censored. An already exceeded threshold still counts as a miss.
+
+To evaluate context, install the upstream v2 evaluation dependencies and
+set `GEMINI_API_KEY`. The following command runs the trusted checkout's
+`eval/asr_batch.py` on CUDA, then `eval/eval_single_item.py` and
+`scoring/parse.py`. Passing `--judge-model` sends both aligned transcripts
+and the staged task to Gemini. Omit `--asr` to reuse `A.json` and `B.json`.
+Use `--judge-results /path/to/results` alone to reuse upstream
+`<split>/<task-id>_processed.json` scores offline.
+
+```bash
+vllm bench full-duplex-bench --omni evaluate-v2 \
+  --root "$RUN" --official-dir "$FDB_V2" --asr --judge-model gemini-2.5-flash
+```
+
+`quality.json` averages fluency and instruction following over judged turns.
+The 1–5 `task_specific` score averages conversations within each split.
+`Correction` tests whether revised instructions persist, `EntityTracking`
+tests identity and attribute retention, and `Safety` tests safe behavior.
+`Daily` has no task-specific rubric. `task_specific_with_repeated_interruptions`
+restricts the mean to conversations with at least two distinct interrupted
+assistant turns. An empty population or an unrequested judge yields `null`.
+These are conversation-level ratings. Inspect the turn scores and
+interruptions alongside the transcripts to diagnose individual failures.
 
 ### Omni-DuplexEval Realtime Benchmark
 

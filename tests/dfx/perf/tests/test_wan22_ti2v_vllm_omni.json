@@ -54,6 +54,12 @@
           "guidance_scale": 5.0,
           "seed": 42,
           "negative_prompt": "Negative prompt for benchmarking diffusion models"
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.0095,
+            "mean_e2el_ms": 105238.0921
+          }
         }
       }
     ]
@@ -117,6 +123,12 @@
           "seed": 42,
           "negative_prompt": "Negative prompt for benchmarking diffusion models",
           "guidance_scale_2": 3.0
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.0033,
+            "mean_e2el_ms": 300299.0453
+          }
         }
       }
     ]
