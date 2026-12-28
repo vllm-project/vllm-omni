@@ -27,7 +27,7 @@ DLO works on one GPU and supports AllGather across DP/SP groups. SLG layer IDs a
 
 ## Kernel fusion
 
-The eager CUDA path fuses RMSNorm/AdaLN, Q/K RMSNorm with RoPE, SiTU and gated residual additions while preserving BF16 rounding boundaries. Full-forward requests reuse immutable text conditioning and RoPE. Matched reductions target PyTorch 2.13; unsupported cases use Torch reductions, unfused kernels or eager operators.
+The eager CUDA path fuses RMSNorm/AdaLN, Q/K RMSNorm with RoPE, SiTU and gated residual additions while preserving BF16 rounding boundaries. Full-forward requests reuse immutable text conditioning and RoPE. Matched reductions target PyTorch 2.13 and later, with exactness checked against eager in `tests/diffusion/test_mossimage_ops.py`; unsupported cases use Torch reductions, unfused kernels or eager operators.
 
 ## Environment
 

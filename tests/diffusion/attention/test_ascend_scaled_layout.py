@@ -34,6 +34,7 @@ def _prefix_metadata(length, used, device, scale=256.0):
 @torch.inference_mode()
 @pytest.mark.parametrize(("length", "used", "heads"), [(65, 61, 7), (32, 32, 14)])
 def test_a5_scaled_layout_preserves_prefix_attention(monkeypatch, mocker, length, used, heads):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
     monkeypatch.setattr(scaled_layout, "HAS_TRITON", True)
     monkeypatch.setattr(scaled_layout, "is_a5", lambda device: True)
 
@@ -95,6 +96,7 @@ def test_a5_scaled_layout_falls_back_to_eager(monkeypatch, mocker, case):
 @pytest.mark.parametrize("scale", [1.0, 128.0])
 @torch.inference_mode()
 def test_prefix_attention_keeps_other_scale_factors(monkeypatch, mocker, scale):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
     forward = mocker.Mock(side_effect=lambda q, k, v, **kwargs: q)
     monkeypatch.setitem(sys.modules, "mindiesd", mocker.Mock(attention_forward=forward))
     monkeypatch.setattr(
@@ -111,15 +113,16 @@ def test_prefix_attention_keeps_other_scale_factors(monkeypatch, mocker, scale):
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.parametrize(
-    ("used", "strided"),
+    ("used", "strided", "heads"),
     [
-        pytest.param(104064, False, id="full-kv"),
-        pytest.param(104018, False, id="sliced-kv"),
-        pytest.param(104018, True, id="strided-query-fallback"),
+        pytest.param(104064, False, 14, id="full-kv"),
+        pytest.param(104018, False, 14, id="sliced-kv"),
+        pytest.param(104018, True, 14, id="strided-query-fallback"),
+        pytest.param(104018, False, 11, id="sliced-kv-11-heads"),
     ],
 )
 @torch.inference_mode()
-def test_a5_native_prefix_attention_parity(monkeypatch, mocker, used, strided):
+def test_a5_native_prefix_attention_parity(monkeypatch, mocker, used, strided, heads):
     if not current_omni_platform.is_npu() or not is_a5():
         pytest.skip("Requires an Ascend 950 NPU")
 
@@ -127,7 +130,7 @@ def test_a5_native_prefix_attention_parity(monkeypatch, mocker, used, strided):
     from mindiesd import attention_forward
 
     device = current_omni_platform.get_torch_device()
-    length, heads, width = 104064, 14, 128
+    length, width = 104064, 128
     scale = width**-0.5
     rng = torch.Generator().manual_seed(1101)
     q, k, v = (torch.randn(1, length, heads, width, generator=rng, dtype=torch.bfloat16).to(device) for _ in range(3))
