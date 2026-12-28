@@ -12,7 +12,7 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_omni.platforms import current_omni_platform
 
-from .causal_reflect_pad import try_causal_reflect_pad_exact
+from .causal_reflect_pad import try_causal_reflect_pad_exact, try_causal_reflect_pad_exact_torch_silu
 from .qk_norm_rope import try_qk_norm_rope_exact
 from .scaled_residual import try_scaled_residual_exact
 
@@ -115,8 +115,20 @@ def resolve_h3_vae_operators(device: torch.device) -> H3VAEOperatorSet | None:
     return None
 
 
+def resolve_h3_vae_encoder_pad(device: torch.device) -> CausalReflectPadOp | None:
+    """The exact padded-input operator for the encoder fusion. XPU gets it without the decoder operators,
+    with SiLU left to ``F.silu`` (the kernel's SiLU is not bitwise equal to the eager one there)."""
+    operators = resolve_h3_vae_operators(device)
+    if operators is not None and operators.causal_reflect_pad is not None:
+        return operators.causal_reflect_pad
+    if HAS_TRITON and device.type == "xpu" and current_omni_platform.is_xpu():
+        return try_causal_reflect_pad_exact_torch_silu
+    return None
+
+
 __all__ = [
     "H3VAEOperatorSet",
     "H3_VAE_OPERATOR_TABLE",
+    "resolve_h3_vae_encoder_pad",
     "resolve_h3_vae_operators",
 ]
