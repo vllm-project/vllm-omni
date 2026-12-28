@@ -353,6 +353,21 @@ def test_text_to_audio_turn_chunked(omni_server, openai_client) -> None:
 
     openai_client.send_omni_request(request_config)
 
+    chunks = openai_client.client.chat.completions.create(
+        model=omni_server.model,
+        messages=dummy_messages_from_mix_data(
+            system_prompt=get_system_prompt(), content_text="Describe the water cycle in about fifty words."
+        ),
+        modalities=["text", "audio"],
+        stream=True,
+        extra_body=_TTS_EXTRA_BODY,
+    )
+    order = [
+        chunk.modality for chunk in chunks if any(getattr(choice.delta, "content", None) for choice in chunk.choices)
+    ]
+    last_text = len(order) - 1 - order[::-1].index("text")
+    assert order.index("audio") < last_text, "the Talker started only after the whole reply"
+
 
 # Merge selection (`-m 'advanced_model and cuda'`) reuses module-scoped
 # ``omni_server`` only while the next collected item's param value matches.

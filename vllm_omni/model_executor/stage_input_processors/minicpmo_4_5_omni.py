@@ -1825,8 +1825,7 @@ def _next_turn_chunk(
     if not finished and (start is None or total - block_start <= MINICPMO45_TURN_CHUNK_TOKENS):
         return None
 
-    prompt_token_ids, output_ids = list(prompt_ids), list(reply_ids)
-    full_token_ids = prompt_token_ids + output_ids
+    full_token_ids = [*prompt_ids, *reply_ids]
     end = total
     if start is not None:
         _, tts_end_ids = _turn_tts_boundaries(mm_output)
@@ -1857,13 +1856,7 @@ def _next_turn_chunk(
             return None
     block_ids = full_token_ids[block_start : block_start + rows.shape[0]]
 
-    output_text = getattr(output, "cumulative_text", None) or getattr(output, "text", "") or ""
-    buffer = build_duplex_intermediate_buffer(
-        request_id=request_id,
-        prompt_token_ids=prompt_token_ids,
-        output_token_ids=output_ids,
-        output_text=output_text,
-    )
+    buffer = build_duplex_intermediate_buffer(request_id=request_id)
     if "ref_audio" not in state:
         ref_audio = _extract_prompt_reference_audio(prompt)
         state["ref_audio"] = None if ref_audio is None else (pack_handoff_tensor(ref_audio[0]), ref_audio[1])

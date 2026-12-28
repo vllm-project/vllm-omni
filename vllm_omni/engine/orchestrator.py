@@ -3876,13 +3876,15 @@ class OrchestratorBase:
                         expected_replica_id=scoped_replica_id,
                         **route_kwargs,
                     )
-                stamp_downstream_stage_submit(
-                    req_state,
-                    next_logical,
-                    next_pool,
-                    already_submitted=already_submitted,
-                    after_submit=True,
-                )
+                later_block = already_submitted and is_streaming_session and not req_state.streaming.enabled
+                if not later_block:
+                    stamp_downstream_stage_submit(
+                        req_state,
+                        next_logical,
+                        next_pool,
+                        already_submitted=already_submitted,
+                        after_submit=True,
+                    )
             self._on_stage_submitted(
                 next_logical,
                 req_id,

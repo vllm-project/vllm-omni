@@ -542,9 +542,11 @@ async def test_partial_handoff_submits_a_resumable_request_and_ends_it_on_finish
     assert 1 not in req_state.stage_submit_ts
 
     await orchestrator._route_output(0, 0, output, req_state, None)
+    first_block = (req_state.stage_submit_ts[1], req_state.stage_submit_perf[1])
     await orchestrator._route_output(0, 0, output, req_state, None)
     await orchestrator._route_output(0, 0, SimpleNamespace(request_id="req-chunked", finished=True), req_state, None)
 
+    assert (req_state.stage_submit_ts[1], req_state.stage_submit_perf[1]) == first_block
     assert submits == [
         ("submit_initial", True),
         ("submit_update", True),
