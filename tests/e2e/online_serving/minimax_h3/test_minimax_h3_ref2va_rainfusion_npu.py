@@ -79,6 +79,7 @@ def test_ref2va_rainfusion_laser_video(
             str(reference),
         ],
         check=True,
+        stdin=subprocess.DEVNULL,
     )
     print("MINIMAX_H3_REF2VA_REQUEST_BEGIN", flush=True)
     video = run_ref2va_video(openai_client, omni_server.model, reference, WORKLOAD)

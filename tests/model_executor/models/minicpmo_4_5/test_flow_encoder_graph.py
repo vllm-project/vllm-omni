@@ -1108,6 +1108,63 @@ def test_capture_prompt_does_not_publish_key_when_replay_stream_fails(monkeypatc
     assert runner.stats["captures"] == 0
 
 
+@pytest.mark.cpu
+def test_side_stream_and_non_cuda_capture_pause_gc(monkeypatch):
+    from unittest.mock import Mock
+
+    feg, _, _ = _stub_cuda_capture(monkeypatch)
+    monkeypatch.setattr(feg.torch.cuda, "Stream", Mock)
+
+    side_stream_gc: list[bool] = []
+
+    def prompt_body(ids, **_k):
+        side_stream_gc.append(gc.isenabled())
+        return ids.float(), ids.float(), ids.float()
+
+    non_cuda_gc: list[bool] = []
+    weight = torch.randn(_HIDDEN, _HIDDEN, generator=torch.Generator().manual_seed(0))
+    graphs = FlowEncoderGraphs(
+        functools.partial(_encode, weight=weight),
+        rows=(1,),
+        token_widths=[6],
+        lookahead=_LOOKAHEAD,
+        upsample=2,
+    )
+
+    def record_non_cuda(views):
+        non_cuda_gc.append(gc.isenabled())
+        return SimpleNamespace(replay=functools.partial(graphs._body, views))
+
+    monkeypatch.setattr(graphs, "_record", record_non_cuda)
+
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        runner = FlowEncoderGraphs(prompt_body, max_graphs=1)
+        assert runner.capture_prompt(torch.zeros(2, 4, dtype=torch.long), ())
+        side_stream_gc_after = gc.isenabled()
+
+        assert (
+            graphs.capture(
+                [(1, 6, 8)],
+                cnn_shape=_CNN,
+                att_layout=(_DEPTH, _HEADS, _WIDTH),
+                hidden_dim=_HIDDEN,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+            )
+            == 1
+        )
+        non_cuda_gc_after = gc.isenabled()
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert side_stream_gc == [True, True, False]
+    assert side_stream_gc_after
+    assert non_cuda_gc == [False]
+    assert non_cuda_gc_after
+
+
 def test_cuda_flow_attention_preserves_checkpoint_and_cpu_cross_attention():
     attention = pytest.importorskip("cosyvoice2.transformer.attention")
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention

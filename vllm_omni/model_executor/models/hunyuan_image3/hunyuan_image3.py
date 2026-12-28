@@ -6,7 +6,7 @@ import hashlib
 import math
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
 import msgspec
 import numpy as np
@@ -90,7 +90,12 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.tensor_schema import TensorSchema
 
 from vllm_omni.inputs.mm_processor import OmniMultiModalProcessor
-from vllm_omni.model_executor.mm_request_rng import MM_RNG_ITEM_KEY, RandomDrawSpec, RequestRNGProvider
+from vllm_omni.model_executor.mm_request_rng import (
+    MM_RNG_ITEM_KEY,
+    RandomDrawSpec,
+    RequestRNGProvider,
+    validate_vae_generator_seed,
+)
 from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import (
     HunYuanMLP,
     HunYuanModel,
@@ -1074,18 +1079,10 @@ class HunyuanImage3DummyInputsBuilder(BaseDummyInputsBuilder[HunyuanImage3Proces
 class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3ProcessingInfo]):
     """Multimodal processor for HunyuanImage3 model."""
 
-    @staticmethod
-    def _validate_vae_generator_seed(seed: object) -> int:
-        # The per-image transport field is torch.long, even on platforms whose
-        # Generator also accepts unsigned 64-bit seeds.
-        if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or not -(2**63) <= seed < 2**63:
-            raise VLLMValidationError("Hunyuan vae_generator_seed must be a signed 64-bit integer")
-        return int(seed)
-
     def apply(self, inputs: ProcessorInputs, timing_ctx: TimingContext) -> MultiModalInput:
         seed = inputs.hf_processor_mm_kwargs.get("vae_generator_seed")
         if seed is not None:
-            self._validate_vae_generator_seed(seed)
+            validate_vae_generator_seed(seed, "Hunyuan")
         return super().apply(inputs, timing_ctx)
 
     def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
@@ -1485,6 +1482,16 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         return final_hidden_states.view(orig_shape)
 
 
+class PreparedRotaryFactors(NamedTuple):
+    positions: torch.Tensor
+    cos: torch.Tensor
+    sin: torch.Tensor
+    signed_sin: torch.Tensor
+
+
+RotaryInput: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor] | PreparedRotaryFactors
+
+
 class HunyuanImage3RotaryEmbedding(nn.Module):
     """Custom interleaved 2D Rotary Embedding for HunyuanImage3.
 
@@ -1533,17 +1540,47 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
         # Interleave: [y*θ₀, x*θ₁, y*θ₂, x*θ₃, ...]
         freqs = torch.stack([y_freqs, x_freqs], dim=-1).reshape(num_tokens, -1)
 
-        emb = torch.cat([freqs, freqs], dim=-1)
-        return emb.cos().unsqueeze(1), emb.sin().unsqueeze(1)
+        cos = freqs.cos()
+        sin = freqs.sin()
+        return torch.cat((cos, cos), dim=-1).unsqueeze(1), torch.cat((sin, sin), dim=-1).unsqueeze(1)
+
+    def prepare_factors(self, positions: torch.Tensor, dtype: torch.dtype) -> PreparedRotaryFactors:
+        cos, sin = self.cos_sin(positions)
+        typed_cos, typed_sin = cos.to(dtype), sin.to(dtype)
+        lower, upper = typed_sin.chunk(2, dim=-1)
+        signed_sin = torch.cat((-lower, upper), dim=-1)
+        return PreparedRotaryFactors(positions, typed_cos, typed_sin, signed_sin)
+
+    def _query_factors(self, positions: RotaryInput, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(positions, PreparedRotaryFactors):
+            if positions.cos.dtype == dtype:
+                return positions.cos, positions.sin
+            positions = positions.positions
+        cos, sin = positions if isinstance(positions, tuple) else self.cos_sin(positions)
+        return cos.to(dtype), sin.to(dtype)
+
+    def apply_packed(
+        self, positions: RotaryInput, qkv: torch.Tensor, q_size: int, kv_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qk = qkv[..., : q_size + kv_size].view(qkv.shape[0], -1, self.head_dim)
+        cos, sin = self._query_factors(positions, qkv.dtype)
+        if isinstance(positions, PreparedRotaryFactors) and positions.cos.dtype == qkv.dtype:
+            signed_sin = positions.signed_sin
+        else:
+            lower, upper = sin.chunk(2, dim=-1)
+            signed_sin = torch.cat((-lower, upper), dim=-1)
+        left, right = qk.chunk(2, dim=-1)
+        rotated = qk * cos + torch.cat((right, left), dim=-1) * signed_sin
+        q, k = rotated.flatten(1).split((q_size, kv_size), dim=-1)
+        return q.contiguous(), k.contiguous(), qkv[..., q_size + kv_size :]
 
     def forward(
         self,
-        positions: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        positions: RotaryInput,
         query: torch.Tensor,
         key: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cos, sin = positions if isinstance(positions, tuple) else self.cos_sin(positions)
-        cos, sin = cos.to(query.dtype), sin.to(query.dtype)
+        cos, sin = self._query_factors(positions, query.dtype)
         num_tokens = cos.shape[0]
         query_shape, key_shape = query.shape, key.shape
         query = query.view(num_tokens, -1, self.head_dim)

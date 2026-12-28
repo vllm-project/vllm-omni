@@ -18,9 +18,31 @@ connectors:
     name: SharedMemoryConnector
 ```
 
+The optional `extra.atomic_chunk_shm` setting uses a private, deployment-scoped
+directory under `/dev/shm` on Linux. Both ends must use the same option and
+scope. The sender writes an anonymous tmpfs file with `O_TMPFILE`, then
+uses `/proc/self/fd` to link it at the hashed chunk key. If the sender
+dies before publication, the kernel reclaims the file when the last
+descriptor closes. After publication the key is the only name. The
+reader that unlinks the key consumes the open
+file. Use this mode only for unique, single-consumer chunk keys. Cleanup
+remains keyed by the original request and chunk IDs. Cancellation and reads
+compete to unlink the same key. A failed decode is logged and returns
+`None` without counting a successful read. The claimed chunk cannot be retried.
+
+Each connector holds a shared lock on its chunk directory for its lifetime.
+Closing the last peer or starting a different deployment can retire that
+directory only after acquiring an exclusive lock. This also reclaims
+published but unread chunks left by a killed sender. The cleanup scans
+only this user's locked scopes and leaves live peers and older unguarded
+directories alone.
+
 ## Notes
 
 - Auto-mode uses SharedMemoryConnector if no connector is declared for an edge.
+- An explicit SHM connector `stage_id` takes precedence. The transfer manager uses `omni_kv_config.stage_id` when present and falls back to the outer model or diffusion config's `stage_id` before computing the receive route.
+- For synchronous diffusion payloads, only the rank selected by `is_data_transfer_rank()` initializes the configured SHM connector at runner startup. This publishes the receiving stage ID before the first `put()`. Other ranks keep lazy access to the connector.
+- If connector creation or publication of the stage marker fails, the synchronous diffusion runner stops at startup with a stage-specific error. Check the preceding connector logs and the permissions on `/dev/shm`. Normal shutdown removes the receiver's marker.
 
 ---
 
@@ -165,18 +187,17 @@ so the receiver can retry later.
 `put()` writes every serialized payload to shared memory. The connector has no
 inline-payload path or size threshold.
 
-#### 6.2 Cleanup Is Currently Passive
+#### 6.2 Per-Key Cleanup
 
-`cleanup()` is currently a no-op. The intended assumption is:
+A successful read normally unlinks the segment. If the receiver never reads
+it, `cleanup(key)` attempts to unlink the unconsumed segment for the exact
+key passed to `put()`.
 
-- the consumer reads the segment
-- the underlying shared-memory helpers unlink it
+#### 6.3 Normal Shutdown
 
-If the consumer never executes `get()`, the shared-memory segment may remain allocated. This means the connector relies on the normal success path for resource reclamation.
-
-#### 6.3 Close Is Currently Minimal
-
-`close()` is also a no-op. There is no connector-owned background thread, socket, or memory pool to tear down, so the lifecycle is simple. The trade-off is that `close()` does not scan or recover leaked shared-memory resources.
+`close()` cleans up pending keys, removes this connector's visibility marker,
+and releases its wakeup resources. A sender can still see the stage while
+another connector for that stage has a marker in the same scope.
 
 ### 7. Data Flow in the Pipeline
 

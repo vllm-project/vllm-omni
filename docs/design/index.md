@@ -29,7 +29,7 @@ implementation contract; it is not, by itself, a general support claim.
 - [Automatic Prefix Caching in Omni Models](feature/prefix_caching.md)
 - [Mooncake KV and Hidden-State Cache](feature/mooncake_kv_hs_cache.md)
 - [Model-local KV Caches](feature/model_local_kv_caches.md)
-- [Hunyuan AR VAE Request RNG](feature/mm_request_rng.md)
+- [AR VAE Request RNG (HunyuanImage3, BAGEL)](feature/mm_request_rng.md)
 - [Realtime AR-Diffusion Sessions](feature/realtime_ar_diffusion.md)
 - [Hy-SimulMT Streaming Session Contract](feature/hy_simulmt_streaming.md)
 - [Automatic Idle Sleep](feature/consumer_idle_sleep.md)
@@ -77,6 +77,7 @@ The design contracts separate selection mechanics from backend algorithms:
 
 - [Attention Backend Selection](feature/attention_backend_selection.md)
 - [Attention Execution Contract PoC](feature/attention_execution_contract_poc.md)
+- [MiniMax H3 Attention Strategies](feature/minimax_h3_attention_strategies.md)
 - [Skip-Softmax](feature/skip_softmax.md)
 
 #### CPU offloading
@@ -113,6 +114,7 @@ The design contracts separate selection mechanics from backend algorithms:
     - [Continuous Batching](module/diffusion/continuous_batching.md)
     - [Parallelism](module/diffusion/parallelism.md)
     - [Offloader](module/diffusion/offloader.md)
+    - [Weight Management](module/diffusion/weight_management.md)
 - [Execution Platforms](module/execution_platforms.md)
 - [Cache Management](module/cache_management.md)
 - [Host Weight Runtime](module/host_weight_runtime.md)

@@ -14,6 +14,7 @@ import json
 import logging
 import random
 import tempfile
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +41,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
     write_sample_result,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
-from vllm_omni.benchmarks.duplex_session_metrics import build_duplex_metrics_report
+from vllm_omni.benchmarks.duplex_session_metrics import build_duplex_metrics_report, failed_unit_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -205,37 +206,72 @@ def _evaluate_published_samples(
     return summary
 
 
-def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFuncOutput]) -> dict[str, object] | None:
-    """Publish and optionally score measured sessions, off the timed event-loop path."""
-    rows = [
-        (sample, output)
-        for sample, output in zip(samples, outputs, strict=True)
-        if isinstance(sample, OmniDuplexEvalSampleRequest)
-    ]
-    if not rows:
-        return None
+def update_delivery_rtf_coverage(
+    report: dict[str, object], samples: Sequence[SampleRequest], outputs: Sequence[RequestFuncOutput]
+) -> None:
+    """Include measured sessions that timed out before producing any metrics."""
+    coverage = report.get("real_time_factor_coverage")
+    if not isinstance(coverage, dict):
+        from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_SERVER_VAD
+
+        if not any(
+            isinstance(sample, OmniDuplexEvalSampleRequest) and sample.turn_detection == TURN_DETECTION_SERVER_VAD
+            for sample in samples
+        ):
+            return
+        coverage = dict.fromkeys(
+            ("replies", "zero_pcm", "one_packet", "measured", "excluded_failed_session", "interrupted", "unfinished"), 0
+        )
+        report["real_time_factor_coverage"] = coverage
+        report["real_time_factor"] = {"count": 0, "p50": None, "p90": None, "p99": None, "max": None}
+    coverage["sessions_attempted"] = len(outputs)
+    coverage["sessions_successful"] = sum(output.success for output in outputs)
+
+
+def publish_duplex_results(
+    root: Path,
+    samples: Sequence[SampleRequest],
+    outputs: Sequence[RequestFuncOutput],
+    *,
+    coverage_samples: Sequence[SampleRequest] | None = None,
+    coverage_outputs: Sequence[RequestFuncOutput] | None = None,
+) -> tuple[dict[str, object], list[int]]:
+    """Publish measured sessions and return their summary and successfully written indices."""
     request_metrics: list[dict[str, object]] = []
     session_metrics: list[dict[str, object]] = []
     errors: list[str] = []
-    published: list[OmniDuplexEvalSampleRequest] = []
+    published: list[int] = []
     published_with_unfinished_responses = 0
     failed_diagnostics = 0
-    admission_without_result = []
-    for sample, output in rows:
+    failed_without_result = 0
+    for index, (sample, output) in enumerate(zip(samples, outputs, strict=True)):
         result = getattr(output, "duplex_eval_result", None)
-        if not isinstance(result, GenerateSampleResult):
-            if sample.sample is None:
-                continue
-            admission_without_result.append(
-                {
-                    "split": sample.sample.split,
-                    "id": sample.sample.id,
-                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
-                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
-                }
+        if not output.success:
+            # A timeout can leave a known input-clock budget without a sample result.
+            metrics = (
+                result.session_metrics
+                if isinstance(result, GenerateSampleResult)
+                else getattr(output, "duplex_session_metrics", None)
             )
+            if metrics and isinstance(expected := metrics.get("units_expected"), int):
+                units = failed_unit_metrics(expected)
+                dataset_sample = getattr(sample, "sample", None)
+                if dataset_sample is not None:
+                    units.update(split=dataset_sample.split, sample_id=dataset_sample.id)
+                session_metrics.append(units)
+        if not isinstance(result, GenerateSampleResult):
+            failed_without_result += 1
             continue
         if not output.success:
+            # Keep coverage without publishing failed replies or their timings.
+            if "real_time_factor_coverage" in result.session_metrics:
+                session_metrics.append(
+                    {
+                        key: result.session_metrics[key]
+                        for key in ("split", "sample_id", "real_time_factor_coverage")
+                        if key in result.session_metrics
+                    }
+                )
             try:
                 write_failed_sample_diagnostics(result)
                 failed_diagnostics += 1
@@ -248,15 +284,19 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         session_metrics.append(result.session_metrics)
         try:
             write_sample_result(result)
-            published.append(sample)
+            published.append(index)
             if result.metadata.get("unfinished_response_ids"):
                 published_with_unfinished_responses += 1
         except OSError as exc:
             message = f"Cannot publish {result.output}: {exc}"
             errors.append(message)
             logger.exception(message)
-    root = rows[0][0].response_root
     report = build_duplex_metrics_report(request_metrics=request_metrics, session_metrics=session_metrics)
+    update_delivery_rtf_coverage(
+        report,
+        samples if coverage_samples is None else coverage_samples,
+        outputs if coverage_outputs is None else coverage_outputs,
+    )
     try:
         (root / "duplex_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     except OSError as exc:
@@ -267,9 +307,45 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         "published": len(published),
         "published_with_unfinished_responses": published_with_unfinished_responses,
         "failed_diagnostics": failed_diagnostics,
-        "admission_without_result": admission_without_result,
+        "failed_without_result": failed_without_result,
         "artifact_errors": errors,
     }
+    return summary, published
+
+
+def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFuncOutput]) -> dict[str, object] | None:
+    """Publish and optionally score measured sessions, off the timed event-loop path."""
+    rows = [
+        (sample, output)
+        for sample, output in zip(samples, outputs, strict=True)
+        if isinstance(sample, OmniDuplexEvalSampleRequest)
+    ]
+    if not rows:
+        return None
+    root = rows[0][0].response_root
+    summary, indices = publish_duplex_results(
+        root,
+        [sample for sample, _ in rows],
+        [output for _, output in rows],
+        coverage_samples=samples,
+        coverage_outputs=outputs,
+    )
+    published = [rows[index][0] for index in indices]
+    admission_without_result = []
+    for sample, output in rows:
+        if not isinstance(getattr(output, "duplex_eval_result", None), GenerateSampleResult):
+            if sample.sample is None:
+                continue
+            admission_without_result.append(
+                {
+                    "split": sample.sample.split,
+                    "id": sample.sample.id,
+                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
+                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
+                }
+            )
+    summary["admission_without_result"] = admission_without_result
+    published_with_unfinished_responses = summary["published_with_unfinished_responses"]
     if published_with_unfinished_responses:
         logger.warning(
             "Published Omni-DuplexEval samples with unfinished responses: %d/%d; "

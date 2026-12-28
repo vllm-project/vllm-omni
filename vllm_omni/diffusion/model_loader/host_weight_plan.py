@@ -530,6 +530,16 @@ def build_checkpoint_binding_plan(
                     f"{runtime_name!r} requires a custom weight_loader with no direct-mmap adapter"
                 )
             entries = model_to_ckpt[runtime_name]
+            fused_sources = policy.fused_sources if policy is not None else None
+            if fused_sources is not None:
+                ordered = _order_fused_entries(runtime_name, entries, fused_sources)
+                bindings[runtime_name] = FusedTensorBinding(
+                    checkpoint_keys=tuple(key for key, _ in ordered),
+                    file_paths=tuple(path for _, path in ordered),
+                    fuse=policy.fuse,
+                    expected_shapes=policy.expected_shapes,
+                )
+                continue
             if len(entries) == 1:
                 checkpoint_key, file_path = entries[0]
                 bindings[runtime_name] = TensorBinding(
@@ -538,18 +548,8 @@ def build_checkpoint_binding_plan(
                     transform=policy.transform if policy is not None else None,
                 )
                 continue
-            fused_sources = policy.fused_sources if policy is not None else None
-            if fused_sources is None:
-                raise _PlanIncompatibleError(
-                    f"multiple checkpoint entries map to runtime tensor {runtime_name!r}: "
-                    f"{entries[0]!r} and {entries[1]!r}"
-                )
-            ordered = _order_fused_entries(runtime_name, entries, fused_sources)
-            bindings[runtime_name] = FusedTensorBinding(
-                checkpoint_keys=tuple(key for key, _ in ordered),
-                file_paths=tuple(path for _, path in ordered),
-                fuse=policy.fuse,
-                expected_shapes=policy.expected_shapes,
+            raise _PlanIncompatibleError(
+                f"multiple checkpoint entries map to runtime tensor {runtime_name!r}: {entries[0]!r} and {entries[1]!r}"
             )
 
         _validate_source_metadata(required, bindings)
@@ -561,9 +561,10 @@ def build_checkpoint_binding_plan(
         # example a TP-sharded runtime shape. The DiT must not fall back to the
         # ordinary loader and materialize in full for that; plan it alone. The
         # encoder then keeps its ordinary weight source like any unplanned one.
+        encoder_paths = [component_path for component_path, _module in encoder_modules]
         logger.info(
             "Text encoder(s) %s cannot join the checkpoint-mmap plan (%s); planning the DiT alone",
-            [component_path for component_path, _module in encoder_modules],
+            encoder_paths,
             exc,
         )
         dit_only = build_checkpoint_binding_plan(
@@ -576,7 +577,12 @@ def build_checkpoint_binding_plan(
             use_pipeline_key_remap=use_pipeline_key_remap,
             has_distilled_lora=has_distilled_lora,
         )
-        return dit_only
+        if dit_only.plan is None:
+            return dit_only
+        return HostWeightPlanResult(
+            dit_only.plan,
+            f"text encoder(s) {encoder_paths} cannot join the checkpoint-mmap plan: {exc}",
+        )
 
     return HostWeightPlanResult(
         HostWeightPlan(
