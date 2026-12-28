@@ -4354,7 +4354,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         "Breeze TTS 2 · 1-GPU": {
             "timeout": 210,
             "test_timeout": 180,
-            "count": 5,
+            "count": 6,
             "artifact_name": "rocm-breeze-tts2-weekly",
             "dependency": "tts_breeze_tts2_weekly",
             "files": ("tests/e2e/online_serving/test_breeze_tts_2.py",),
@@ -4505,7 +4505,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         "tests/e2e/online_serving/test_glm_tts_expansion.py": 3,
         "tests/e2e/offline_inference/test_indextts2_expansion.py": 1,
         "tests/e2e/online_serving/test_indextts2_expansion.py": 2,
-        "tests/e2e/online_serving/test_breeze_tts_2.py": 4,
+        "tests/e2e/online_serving/test_breeze_tts_2.py": 5,
         "tests/e2e/offline_inference/test_gepard_tts.py": 3,
         "tests/e2e/online_serving/test_gepard_tts.py": 11,
         "tests/e2e/offline_inference/test_moss_tts_v1_5_expansion.py": 1,
@@ -4518,8 +4518,13 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
     breeze_source = Path("tests/e2e/online_serving/test_breeze_tts_2.py").read_text(encoding="utf-8")
     assert '"input": "今天天气很好，非常适合去公园散步。"' in breeze_source
     assert '"input": "你好，欢迎使用语音合成系统。今天的天气很好。"' not in breeze_source
-    assert '"transcript_escalation_model": "large-v3"' in breeze_source
-    assert '"transcript_model":' not in breeze_source
+    assert 'TRANSCRIPT_MODEL = os.environ.get("BREEZE_TTS_2_TRANSCRIPT_MODEL", "small")' in breeze_source
+    assert (
+        'TRANSCRIPT_ESCALATION_MODEL = os.environ.get("BREEZE_TTS_2_TRANSCRIPT_ESCALATION_MODEL", "large-v3")'
+        in breeze_source
+    )
+    assert breeze_source.count('"transcript_model": TRANSCRIPT_MODEL') == 6
+    assert breeze_source.count('"transcript_escalation_model": TRANSCRIPT_ESCALATION_MODEL') == 2
 
     indextts_source = Path("tests/e2e/online_serving/test_indextts2_expansion.py").read_text(encoding="utf-8")
     stable_indextts_prompt = '"input": "Please read this sentence clearly and naturally."'
