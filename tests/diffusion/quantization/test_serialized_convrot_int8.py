@@ -174,3 +174,24 @@ def test_serialized_method_create_and_process_weights(monkeypatch: pytest.Monkey
     method.process_weights_after_loading(layer)
     assert layer.weight_scale.dtype == torch.float32
     assert layer.weight_scale.shape == (4, 1)
+
+
+def test_serialized_convrot_rejects_runtime_lora_before_file_access() -> None:
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.qat import h3_quantization_lora_error
+    from vllm_omni.errors import OmniClientError
+
+    config = SerializedConvRotInt8Config({"proj": 256})
+    error = h3_quantization_lora_error(config)
+    assert error is not None and "does not support runtime LoRA" in error
+
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.transformer = nn.Module()
+    pipeline.transformer._quantization_lora_error = error
+    with pytest.raises(OmniClientError, match="does not support runtime LoRA"):
+        pipeline._load_diffusion_lora_adapter(
+            lora_request=object(),
+            lora_path="/does-not-exist.safetensors",
+            dtype=torch.bfloat16,
+        )
