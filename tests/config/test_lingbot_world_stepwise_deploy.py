@@ -9,6 +9,7 @@ pinned here rather than left to drift.
 
 from __future__ import annotations
 
+import json
 import sys
 from types import SimpleNamespace
 
@@ -67,6 +68,32 @@ def test_load_keeps_single_device_eager_bf16(stage) -> None:
     assert not model.get("lingbot_sp_fast_path")
     assert not model.get("lingbot_vae_decode_fast_path")
     assert model["ar_diffusion_kv_config"] == {"gpu_memory_fraction": 0.6, "warmup_cudagraph": True}
+
+
+@pytest.mark.parametrize(
+    "platform,profile,degree", [("cuda", "sm90_sp2", 2), ("cuda", "sm90_sp4", 4), ("npu", "a2_sp8", 8)]
+)
+def test_auto_profile_checks_checkpoint_geometry(deploy, tmp_path, monkeypatch, platform, profile, degree):
+    from vllm_omni.config import lingbot_world
+
+    monkeypatch.setattr(lingbot_world, "_automatic_profile", lambda platform: profile)
+    config = tmp_path / "transformer" / "config.json"
+    config.parent.mkdir()
+    cli = {"model": str(tmp_path)}
+    config.write_text(json.dumps({"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}))
+    (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
+    assert stage.devices == "0"
+    assert stage.enforce_eager is True
+    assert stage.engine_extras.get("quantization_config") is None
+    assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
+
+    for checkpoint in (
+        {"num_layers": 40, "num_attention_heads": 40, "ffn_dim": 13824},
+        {"_class_name": "CausalLingBotWorldTransformer3DModel"},
+    ):
+        config.write_text(json.dumps(checkpoint))
+        (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
+        assert len(stage.devices.split(",")) == degree
 
 
 @pytest.mark.parametrize("degree", [2, 4])

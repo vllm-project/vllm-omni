@@ -232,6 +232,9 @@ python streaming_video_client.py \
 
 ### LingBot-World 2.0
 
+For 1.3B, [prepare a local checkpoint](../../../recipes/Robbyant/LingBot-World-2.0.md#prepare-the-13b-checkpoint)
+and use its path in both commands below. The deployment defaults to one device in eager BF16.
+
 `robbyant/lingbot-world-v2-14b-causal-fast-diffusers` is image-conditioned and runs on the
 AR-Diffusion engine. Supply a first frame and the stepwise deploy config.
 With one visible GPU the command below uses BF16 without SageAttention. With two or four

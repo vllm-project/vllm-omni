@@ -5,10 +5,11 @@
 ## Summary
 
 - Vendor: Robbyant
-- Model: `robbyant/lingbot-world-v2-14b-causal-fast-diffusers`
+- Models: `robbyant/lingbot-world-v2-14b-causal-fast-diffusers` and [1.3B causal-fast](#prepare-the-13b-checkpoint)
 - Task: image-conditioned interactive world generation
 - Modes: offline trajectory replay and stepwise one-request streaming
-- Hardware validated: NVIDIA H200 and B200
+- Hardware validated for 1.3B: one NVIDIA H200 in BF16
+- Hardware validated for 14B: NVIDIA H200 and B200
 - Maintainer: Community
 
 The checkpoint is separately licensed under CC BY-NC-SA and restricted to
@@ -27,6 +28,41 @@ below.
 - **Offline** — see [Offline generation](#offline-generation). Replays a fixed
   pose/intrinsics trajectory in one request and writes an MP4. Use it when the
   camera path is known up front and streaming is not needed.
+
+## Prepare the 1.3B checkpoint
+
+`robbyant/lingbot-world-v2-1.3b-causal-fast` contains only the DiT weights.
+Use the 14B Diffusers release for the UMT5 encoder, tokenizer, VAE, scheduler
+and metadata. The following commands skip the 14B DiT weight files.
+
+```bash
+hf download robbyant/lingbot-world-v2-1.3b-causal-fast \
+  --revision 7e36a5f919f86cb4255cc9bfc30adb44963fbde1 \
+  --include 'model*.safetensors' --include 'model.safetensors.index.json' --local-dir lingbot-dit
+hf download robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
+  --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 \
+  --include 'model_index.json' --include 'transformer/*.json' --include 'scheduler/*' \
+  --include 'text_encoder/*' --include 'tokenizer/*' --include 'vae/*' \
+  --local-dir lingbot-shared
+python tools/prepare_lingbot_world_1_3b.py \
+  --dit lingbot-dit --shared lingbot-shared --output lingbot-1.3b
+```
+
+Choose a new output directory on a filesystem that supports symbolic links.
+Keep both source directories in place. The tool checks the native shards
+against the tensor names for the first 30 layers, writes the 12-head DiT
+configuration and links the original files without changing their precision.
+
+For [offline generation](#offline-generation), add `--model ./lingbot-1.3b --enforce-eager`
+to the command below. For [streaming](#streaming-video-serving), pass
+`./lingbot-1.3b` as the model to both the server and the client.
+The stepwise deployment defaults to single-device eager BF16 for 1.3B.
+The 14B SM90 fast path requires 40 heads. With TP=1, an explicit Ulysses
+degree must divide 12 for 1.3B, so SP8 is invalid.
+
+Both sizes use the same Omni temporal settings. When comparing with the
+official `generate.py`, set `--chunk_size 3 --sink_size 9 --local_attn_size 18`.
+Multi-device execution for 1.3B remains unverified.
 
 ## Offline generation
 
@@ -61,7 +97,7 @@ Example 03 workload). The buffer is released after use or request cleanup.
 
 ## Experimental SM90 serving
 
-The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
+For 14B, the [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
 selects a profile from the visible devices. A single visible GPU uses eager BF16
 without SageAttention. On CUDA the optimized profiles require every selected
 device to be SM90 and the SageAttention and Gluon dependencies to be available.
@@ -402,7 +438,14 @@ for Tier-2 acceptance.
 
 ## Validation
 
-Real-checkpoint validation uses 480x832 output, four DMD steps, and seed 42.
+For 1.3B, the single-H200 BF16 offline check used example 03 from
+`Robbyant/lingbot-world-v2` at `1895d300`, seed 42, four DMD steps and the
+prompt from [Offline generation](#offline-generation). Use `--height 464 --width 832`
+to match the reference's aspect-ratio rounding for that image. Both the 9-frame
+and 81-frame runs produced complete 16 fps videos. The longer run crosses the
+18-latent-frame KV window in its seventh block.
+
+Real-checkpoint validation for 14B uses 480x832 output, four DMD steps, and seed 42.
 The exercised matrix includes:
 
 - TP=1 and TP=2 execution;
@@ -533,7 +576,6 @@ and option flags) next to `deploy_config`. The record also carries
 - The paired H100 and 8x Ascend 910B benchmark cases exercise Ulysses SP2,
   SP4 and SP8 for speed measurements only. They provide no functional support
   guarantee or quality gate for either topology.
-- Only the 14B causal-fast checkpoint is supported.
 - The public transport is the stepwise `WS /v1/realtime/video` path with structural SE3 mid-session camera interaction.
 - Stepwise serving requires an explicit
   `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`; there is
@@ -542,10 +584,10 @@ and option flags) next to `deploy_config`. The record also carries
   routing across replicas is not implemented.
 - Stepwise mode generates many AR blocks in one request; `max_num_seqs` must
   be one.
-- The multi-device profiles use width-sharded streaming VAE decode with
+- The 14B multi-device profiles use width-sharded streaming VAE decode with
   Ulysses SP2 or SP4 on CUDA, SP2 on ROCm and SP4 or SP8 on Ascend A2.
   Other parallel layouts, pipeline/CFG parallelism, HSDP, quantization methods other than online FP8,
-  Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
+  Cache-DiT, TeaCache and causal-pretrain are not claimed.
 - The Ascend A2 configuration is experimental. The ROCm profile targets MI325. No Intel GPU support is claimed.
 
 ## References

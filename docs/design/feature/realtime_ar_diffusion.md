@@ -275,7 +275,9 @@ remain unsupported for this model.
 ### LingBot SM90 serving profile
 
 `lingbot_world_v2_stepwise.yaml` selects eager BF16 with one visible GPU.
-The same file enables `lingbot_sp_fast_path` for two or four visible SM90 GPUs
+The 1.3B checkpoint keeps this single-device default even with multiple visible
+devices. Its 12 heads exclude Ulysses degree 8. For the 40-head 14B checkpoint,
+the same file enables `lingbot_sp_fast_path` for two or four visible SM90 GPUs
 with SageAttention and Gluon. CI pins `lingbot_profile` in the stage overrides
 so the runtime, accuracy capture and benchmark metadata use the same settings.
 

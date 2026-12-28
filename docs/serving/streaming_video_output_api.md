@@ -44,7 +44,7 @@ the internal consumer drains output immediately and has no player to send
 feedback. Model sampling defaults are inherited unless the request overrides
 them. Use a synthetic image and prompt rather than private user content.
 
-The [LingBot-World multi-GPU deployment](../design/feature/realtime_ar_diffusion.md#lingbot-sm90-serving-profile)
+The [LingBot-World 14B multi-GPU deployment](../design/feature/realtime_ar_diffusion.md#lingbot-sm90-serving-profile)
 uses the SM90 path with two or four compatible visible GPUs, SageAttention and Triton Gluon.
 Create a one-chunk warmup request for this deployment.
 

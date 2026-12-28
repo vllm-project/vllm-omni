@@ -695,6 +695,9 @@ class LingBotWorldCausalDMDPipeline(
         dtype = getattr(od_config, "dtype", torch.bfloat16)
         model = od_config.model
         local_files_only = os.path.exists(model)
+        transformer_config = load_transformer_config(model, "transformer", local_files_only)
+        if self._sp2_fast_path and transformer_config.get("num_attention_heads", 40) != 40:
+            raise ValueError("LingBot SP fast path requires the 14B checkpoint with 40 attention heads.")
         managed_component_placement = resolve_offload_strategy(od_config) in (
             OffloadStrategy.MODEL_LEVEL,
             OffloadStrategy.LAYER_WISE,
@@ -741,7 +744,6 @@ class LingBotWorldCausalDMDPipeline(
         if not managed_component_placement:
             self.vae = self.vae.to(self.device)
 
-        transformer_config = load_transformer_config(model, "transformer", local_files_only)
         self.transformer = CausalLingBotWorldTransformer3DModel.from_config(
             transformer_config,
             quant_config=getattr(od_config, "quantization_config", None),

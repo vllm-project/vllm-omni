@@ -218,4 +218,13 @@ def select_profile(
     ):
         return []
     profile = _automatic_profile(platform)
-    return profiles[profile]["stages"] if profile in profiles else []
+    if profile not in profiles:
+        return []
+    model = overrides.get("stage_0_model") or overrides.get("model")
+    if model:
+        from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+        config = get_hf_file_to_dict("transformer/config.json", model, revision=overrides.get("revision"))
+        if config is None or config.get("num_attention_heads", 40) != 40:
+            return []
+    return profiles[profile]["stages"]
