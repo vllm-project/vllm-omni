@@ -1,66 +1,116 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from transformers import BatchFeature, HYV3Config
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.speech_to_text import SpeechToTextParams
+from vllm.distributed import parallel_state
 from vllm.entrypoints.speech_to_text.transcription.protocol import TranscriptionRequest
 from vllm.entrypoints.speech_to_text.translation.protocol import TranslationRequest
 from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm.multimodal.parse import MultiModalDataItems
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_omni.config.omni_config import VllmOmniARStageConfig
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.resolver import resolve_omni_config
 from vllm_omni.engine.omni_engine_base import _derive_supported_tasks
 from vllm_omni.model_executor.models.hy_simulmt import hy_simulmt
 from vllm_omni.model_executor.models.hy_simulmt.hy_simulmt import HYV3SpeechForCausalLM
 from vllm_omni.model_executor.models.hy_simulmt.processing import HySimulMTMultiModalProcessor
-from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import Qwen3OmniMoeAudioEncoder
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_flat_config_and_pipeline():
-    config = HYV3Config.from_dict(
+@pytest.fixture
+def checkpoint_config():
+    return HYV3Config.from_dict(
         {
             "model_type": "hy_v3",
             "architectures": ["HYV3SpeechForCausalLM"],
             "audio_token_id": 120023,
-            "audio_config": {"sample_rate": 16000, "max_samples": 480000},
+            "audio_config": {
+                "num_mel_bins": 128,
+                "max_source_positions": 1500,
+                "n_window": 50,
+                "n_window_infer": 800,
+                "conv_chunksize": 500,
+                "sample_rate": 16000,
+                "hop_length": 160,
+                "max_samples": 480000,
+                "fsk_size": 2,
+                "attn_implementation": "sdpa",
+                "encoder_layers": 0,
+                "encoder_attention_heads": 2,
+                "d_model": 32,
+                "downsample_hidden_size": 8,
+                "output_dim": 32,
+                "encoder_dim": 32,
+                "llm_dim": 32,
+            },
         }
     )
-    model_config = SimpleNamespace(hf_config=config)
+
+
+def test_flat_config_and_pipeline(tmp_path, checkpoint_config):
+    checkpoint_config.save_pretrained(tmp_path)
+    model_config = SimpleNamespace(hf_config=checkpoint_config)
     stt = HYV3SpeechForCausalLM.get_speech_to_text_config(model_config, "translate")
     assert stt.sample_rate == 16000
     assert stt.max_audio_clip_s == 30
     assert not stt.allow_audio_chunking
-    pipeline = OMNI_PIPELINES["hy_simulmt"]
-    assert config.architectures == list(pipeline.hf_architectures)
-    (stage,) = pipeline.stages
+
+    resolved = resolve_omni_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        deploy_config_path=None,
+        cli_overrides=None,
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    assert resolved.pipeline_config.model_type == "hy_simulmt"
+    assert Path(resolved.config_path).name == "hy_simulmt.yaml"
+    (stage,) = resolved.stage_configs
+    assert isinstance(stage, VllmOmniARStageConfig)
+    assert stage.model_config.model_arch == "HYV3SpeechForCausalLM"
     assert stage.final_output_type == "text"
     assert stage.requires_multimodal_data
-    assert _derive_supported_tasks([VllmOmniARStageConfig(stage_pipeline_config=stage)]) == (
-        "generate",
-        "transcription",
+    assert stage.model_config.limit_mm_per_prompt == {"audio": 1}
+    assert stage.model_config.default_sampling_params["temperature"] == 0.0
+    assert stage.model_config.default_sampling_params["max_tokens"] == 64
+    assert _derive_supported_tasks(resolved.stage_configs) == ("generate", "transcription")
+
+
+@pytest.fixture
+def audio_encoder(checkpoint_config, monkeypatch):
+    decoder = torch.nn.Identity()
+    decoder.make_empty_intermediate_tensors = None
+    monkeypatch.setattr(hy_simulmt, "HYV3ForCausalLM", lambda **_: decoder)
+    monkeypatch.setattr(HYV3SpeechForCausalLM, "_mark_tower_model", lambda *_: nullcontext())
+    monkeypatch.setattr(HYV3SpeechForCausalLM, "_mark_language_model", lambda *_: nullcontext())
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=1)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_group)
+    vllm_config = SimpleNamespace(
+        quant_config=None,
+        model_config=SimpleNamespace(hf_config=checkpoint_config),
+        with_hf_config=lambda _, **kwargs: None,
     )
+    with set_current_vllm_config(VllmConfig()):
+        model = HYV3SpeechForCausalLM(vllm_config=vllm_config)
+    return model.audio_encoder
 
 
 @pytest.mark.parametrize(
     ("frames", "offsets"), [(800, [0, 104]), (801, [0, 104, 105]), (3000, [0, 104, 208, 312, 390])]
 )
-def test_encoder_window_boundaries(frames, offsets):
-    encoder = Qwen3OmniMoeAudioEncoder.__new__(Qwen3OmniMoeAudioEncoder)
-    torch.nn.Module.__init__(encoder)
-    encoder.n_window = 50
-    encoder.n_window_infer = 800
-    encoder.conv2d1 = torch.nn.Conv2d(1, 1, 3)
-    encoder.attn_backend = AttentionBackendEnum.TORCH_SDPA
-    metadata = encoder.prepare_encoder_metadata([frames])
+def test_encoder_window_boundaries(audio_encoder, frames, offsets):
+    assert audio_encoder.n_window_infer == 800
+    metadata = audio_encoder.prepare_encoder_metadata([frames])
     assert metadata["cu_seqlens"].tolist() == offsets
 
 
