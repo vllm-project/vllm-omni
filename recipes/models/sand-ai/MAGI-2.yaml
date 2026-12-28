@@ -515,7 +515,7 @@ hardware_notes:
     body: "The BF16 setup needs 384 GiB of pinned host cache plus staging space. Online MXFP8 keeps the DiT on the GPUs. Only text requests have been tested."
   mtt_s5000_8x:
     title: "MTT S5000 · BF16 layer offload"
-    body: "The tested 10-second text run needs 576 GiB of pinned host cache across eight workers. Leave additional room for staging."
+    body: "The 10-second BF16 text run used 72 GiB of pinned host cache per worker. For W4A16 checkpoints, set magi2_dlo_cache_gib to 0 and allow host memory for unpacked BF16 weights."
   ascend_950dt:
     title: "Ascend 950DT · BF16 routed experts"
     body: "Keep BF16 for this Magi2VideoPipeline launch. The linked NPU recipe targets builds with Magi2BasePipeline."

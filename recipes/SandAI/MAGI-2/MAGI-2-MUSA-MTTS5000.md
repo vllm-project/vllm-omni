@@ -28,6 +28,19 @@ FP8 checkpoint path, keep DiT TP1 and append
 to the command. MATE accelerates grouped FP8 GEMMs. SageAttention and
 Sage Ulysses are optional. Set `MAGI2_DETERMINISTIC=1` for reference arithmetic.
 
+## W4A16 checkpoints
+
+Use the [BF16 server command](#start-a-server) with the assembled W4A16
+checkpoint path. Keep DiT TP1 and rank-local offload. If you copied the
+command from the recipe picker, set `magi2_dlo_cache_gib` to `0` instead of
+`72`. Omit HSDP, LoRA and online quantization.
+
+The loader detects symmetric INT4 weights with one scale per group of 128.
+Each rank unpacks its dense weights and local experts into BF16 host memory
+and keeps the router in FP32. Plan host memory for the unpacked weights.
+
+## Send a request
+
 Run the [text example](MAGI-2-requests.md#text). Use the `id` in
 `t2va.job.json` to [download `output.mp4`](MAGI-2-requests.md#poll-and-download)
 and [check both streams](MAGI-2-requests.md#check-the-output).
