@@ -122,11 +122,12 @@ revision. Online, once startup prefetch has checked a Hub repo ID and
 downloaded its snapshot, HF config discovery and stage engine args read that
 snapshot instead of asking the Hub again. The repo ID stays the served model
 name and the name used for pipeline matching. A stage keeps resolving the repo
-ID itself when it sets its own `download_dir`, revision or `code_revision`, or
-when its `runtime.env` sets `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`,
+ID itself when it sets its own `download_dir`, revision or `code_revision`, a
+different `tokenizer_revision` without naming a tokenizer, or when its
+`runtime.env` sets `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`,
 `HF_ENDPOINT`, `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE` or `VLLM_USE_MODELSCOPE`
-to a different value. The tokenizer keeps the repo ID when the stage names a
-different tokenizer repo or `tokenizer_revision`.
+to a different value. A named tokenizer keeps its repo ID when it is a
+different repo or has a different `tokenizer_revision`.
 
 `AsyncOmni.generate(priority=...)` forwards the value when creating a
 stage-0 AR request, including the first ADD for streaming input and the

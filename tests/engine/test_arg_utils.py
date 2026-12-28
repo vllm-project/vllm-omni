@@ -1069,10 +1069,7 @@ def verified_snapshots(monkeypatch):
     return snapshots
 
 
-def test_build_vllm_config_loads_verified_snapshot_without_hub(
-    tmp_path, mocker, monkeypatch, hub_requests, verified_snapshots
-):
-    """A repo already checked by omni_snapshot_download builds its stage config offline."""
+def _build_from_verified_snapshot(tmp_path, mocker, monkeypatch, revision, tokenizer_revision):
     from transformers import LlamaConfig
     from vllm.config import DeviceConfig, ModelConfig
 
@@ -1092,23 +1089,67 @@ def test_build_vllm_config_loads_verified_snapshot_without_hub(
     ).save_pretrained(snapshot)
     mocker.patch.object(omni_base, "file_or_path_exists", return_value=False)
     mocker.patch.object(omni_base, "download_weights_from_hf_specific", return_value=str(snapshot))
-    assert omni_base.omni_snapshot_download(repo_id) == repo_id
+    assert omni_base.omni_snapshot_download(repo_id, revision=revision) == repo_id
+    stage_args = []
 
     def model_config_only(self, *args, **kwargs):
+        stage_args.append((self.model, self.revision, self.tokenizer, self.tokenizer_revision))
         model_config: ModelConfig = self.create_model_config()
         return VllmConfig(model_config=model_config, device_config=DeviceConfig(device="cpu"))
 
     mocker.patch.object(OmniEngineArgs, "create_engine_config", autospec=True, side_effect=model_config_only)
 
-    vllm_config, _ = build_vllm_config(
-        SimpleNamespace(final_output_type=None),
-        model=repo_id,
-        engine_args_dict={"model": repo_id, "skip_tokenizer_init": True, "enforce_eager": True},
+    def build():
+        return build_vllm_config(
+            SimpleNamespace(final_output_type=None),
+            model=repo_id,
+            engine_args_dict={
+                "model": repo_id,
+                "revision": revision,
+                "tokenizer_revision": tokenizer_revision,
+                "skip_tokenizer_init": True,
+                "enforce_eager": True,
+            },
+        )[0]
+
+    return repo_id, str(snapshot), stage_args, build
+
+
+@pytest.mark.parametrize(
+    ("revision", "tokenizer_revision"),
+    [(None, None), ("A", None), ("A", "A")],
+    ids=["default", "revision", "same-tokenizer-revision"],
+)
+def test_build_vllm_config_loads_verified_snapshot_without_hub(
+    tmp_path, mocker, monkeypatch, hub_requests, verified_snapshots, revision, tokenizer_revision
+):
+    """A repo already checked by omni_snapshot_download builds its stage config offline."""
+    repo_id, snapshot, _, build = _build_from_verified_snapshot(
+        tmp_path, mocker, monkeypatch, revision, tokenizer_revision
     )
 
+    model_config = build().model_config
+
     assert hub_requests == []
-    assert vllm_config.model_config.model == str(snapshot)
-    assert vllm_config.model_config.served_model_name == repo_id
+    assert model_config.model == snapshot
+    assert model_config.revision == revision
+    assert model_config.tokenizer == snapshot
+    assert model_config.tokenizer_revision == revision
+    assert model_config.served_model_name == repo_id
+
+
+def test_build_vllm_config_resolves_implicit_tokenizer_revision_on_hub(
+    tmp_path, mocker, monkeypatch, hub_requests, verified_snapshots
+):
+    """An omitted tokenizer pinned to another revision is not read from the model snapshot."""
+    repo_id, _, stage_args, build = _build_from_verified_snapshot(tmp_path, mocker, monkeypatch, "A", "B")
+
+    with pytest.raises((ValidationError, OSError)):
+        build()
+
+    assert stage_args == [(repo_id, "A", None, "B")]
+    assert any(request.endswith(f"/api/models/{repo_id}/revision/A") for request in hub_requests)
+    assert any(request.endswith(f"/api/models/{repo_id}/revision/B") for request in hub_requests)
 
 
 @pytest.mark.parametrize(
@@ -1127,6 +1168,9 @@ def test_build_vllm_config_loads_verified_snapshot_without_hub(
         ),
         ({"code_revision": "other"}, {"model": "org/model"}),
         ({"revision": "v1", "code_revision": "v1"}, {"model": "SNAPSHOT"}),
+        ({"tokenizer_revision": "other"}, {"model": "org/model", "tokenizer": None}),
+        ({"revision": "v1", "tokenizer_revision": "other"}, {"model": "org/model", "tokenizer": None}),
+        ({"revision": "v1", "tokenizer_revision": "v1"}, {"model": "SNAPSHOT", "tokenizer": None}),
     ],
     ids=[
         "default",
@@ -1139,6 +1183,9 @@ def test_build_vllm_config_loads_verified_snapshot_without_hub(
         "other-tokenizer-revision",
         "other-code-revision",
         "same-code-revision",
+        "implicit-tokenizer-other-revision",
+        "implicit-tokenizer-revision-differs-from-model",
+        "implicit-tokenizer-same-revision",
     ],
 )
 def test_use_verified_snapshot_only_rewrites_the_checked_repo(tmp_path, verified_snapshots, overrides, expected):
@@ -1152,7 +1199,7 @@ def test_use_verified_snapshot_only_rewrites_the_checked_repo(tmp_path, verified
     _use_verified_snapshot(engine_args, None)
 
     for key, value in expected.items():
-        assert engine_args[key] == (str(tmp_path) if value == "SNAPSHOT" else value)
+        assert engine_args.get(key) == (str(tmp_path) if value == "SNAPSHOT" else value)
 
 
 @pytest.mark.parametrize(

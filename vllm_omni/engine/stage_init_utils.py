@@ -1644,6 +1644,8 @@ def _use_verified_snapshot(engine_args_dict: dict[str, Any], stage_config: Any) 
     revision = engine_args_dict.get("revision")
     if engine_args_dict.get("code_revision") not in (None, revision) or _stage_overrides_hub_env(stage_config):
         return
+    if engine_args_dict.get("tokenizer") is None and engine_args_dict.get("tokenizer_revision") not in (None, revision):
+        return
     snapshot_path = get_verified_snapshot(model, revision)
     if snapshot_path is None:
         return
