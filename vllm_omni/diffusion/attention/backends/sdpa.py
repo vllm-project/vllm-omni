@@ -260,6 +260,9 @@ class SDPAImpl(AttentionImpl):
     ) -> None:
         self.causal = causal
         self.softmax_scale = softmax_scale
+        self._packs_requests = (
+            envs.VLLM_BATCH_INVARIANT and torch.version.hip is None and current_omni_platform.has_device_capability(80)
+        )
         if backend_kwargs:
             logger.warning("SDPAImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
 
@@ -381,9 +384,8 @@ class SDPAImpl(AttentionImpl):
             attention_mask = _maybe_reshape_attn_mask(query, key, attn_metadata.attn_mask, mask_mode=mask_mode)
 
         use_packed_flash = (
-            envs.VLLM_BATCH_INVARIANT
+            self._packs_requests
             and query.is_cuda
-            and torch.version.hip is None
             and query.dtype in (torch.bfloat16, torch.float16)
             and query.shape == key.shape == value.shape
             and query.shape[-1] % 8 == 0

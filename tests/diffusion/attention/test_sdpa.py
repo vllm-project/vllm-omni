@@ -4,6 +4,7 @@
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
+from vllm.platforms.interface import DeviceCapability
 
 import vllm_omni.diffusion.attention.backends.sdpa as sdpa_backend
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
@@ -203,11 +204,25 @@ def test_packed_flash_attention_matches_each_request_alone(monkeypatch, padded):
 
 
 @pytest.mark.parametrize(
-    "case", ["padding", "no_mask", "switch_off", "rocm", "float32", "causal", "gqa", "cross_kv_mask", "unlabelled_mask"]
+    "case",
+    [
+        "padding",
+        "no_mask",
+        "switch_off",
+        "rocm",
+        "old_gpu",
+        "float32",
+        "causal",
+        "gqa",
+        "cross_kv_mask",
+        "unlabelled_mask",
+    ],
 )
 def test_sdpa_packs_only_padded_self_attention_with_the_switch_on(monkeypatch, mocker, case):
     monkeypatch.setitem(vars(sdpa_backend.envs), "VLLM_BATCH_INVARIANT", case != "switch_off")
     monkeypatch.setattr(torch.version, "hip", "7.0" if case == "rocm" else None)
+    capability = DeviceCapability(7 if case == "old_gpu" else 8, 0)
+    mocker.patch.object(type(current_omni_platform), "get_device_capability", return_value=capability)
     packed = mocker.patch.object(sdpa_backend, "_packed_flash_attention", side_effect=lambda query, *_: query)
     mocker.patch.object(sdpa_backend, "_sdpa_attention", side_effect=lambda query, *_: query)
     impl = SDPAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5, causal=case == "causal")
