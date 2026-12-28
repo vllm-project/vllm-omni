@@ -119,7 +119,7 @@ def test_full_payload_reads_prompt_len_from_cpu_info() -> None:
 
 
 def test_full_payload_reads_prompt_len_from_multimodal_output_meta() -> None:
-    """The chunk adapter passes the production talker wake via multimodal_output."""
+    """The runner passes the production talker wake via multimodal_output."""
     prompt_len, frames, q = 4, 10, 31
     codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
     payload = talker2code2wav_full_payload(
@@ -330,7 +330,7 @@ def test_sanitize_tts_model_cfg_disables_pretrained_loads(monkeypatch) -> None:
         sanitize_tts_model_cfg,
     )
 
-    original = {
+    original: dict = {
         "pretrained_lm_name": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
         "pretrained_codec_model": "/some/external/codec.ckpt",
         "tts_config": {

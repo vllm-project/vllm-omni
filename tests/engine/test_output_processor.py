@@ -300,6 +300,7 @@ def test_native_text_tpot_only_accepts_positive_finished_metric(
     monkeypatch.setattr(VLLMOutputProcessor, "_update_stats_from_finished", lambda *args, **kwargs: None)
     processor = object.__new__(MultimodalOutputProcessor)
     processor._native_text_metrics_by_request = {"r": {"vllm_tpot_ms": 19.0}}
+    processor.lora_states = LoRARequestStates()
     state = _make_state(RequestOutputKind.DELTA)
     iteration_stats = MagicMock()
     iteration_stats.finished_requests = [
@@ -1003,6 +1004,21 @@ def test_admission_error_returns_external_pause_message():
     assert "internal" not in processor.request_states
 
 
+def test_no_detokenizer_preserves_explicit_audio_skip():
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=OutputModality.AUDIO)
+    state = _make_no_detok_state(RequestOutputKind.FINAL_ONLY)
+    processor.request_states[state.request_id] = state
+    processor.external_req_ids[state.external_req_id].append(state.request_id)
+    terminal = OmniEngineCoreOutput(
+        request_id=state.request_id, new_token_ids=[], finish_reason=FinishReason.STOP, skip_generation=True
+    )
+    [result] = processor.process_outputs([terminal]).request_outputs
+    assert result.finished
+    [completion] = result.outputs
+    assert completion.finish_reason == "stop"
+    assert completion.multimodal_output == {"skip_generation": True}
+
+
 def test_no_detokenizer_generation_cache_miss_keeps_multimodal_completion():
     """A generation-stage error must retain its completion type and payload."""
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=OutputModality.AUDIO)
@@ -1689,6 +1705,7 @@ def _abort_processor_with_parent(child_ids: list[str]):
     processor.parent_requests = {}
     processor._native_text_metrics_by_request = {}
     processor.lora_states = SimpleNamespace(request_finished=lambda *_args, **_kwargs: None)
+    processor.admission_stats = None
     parent = SimpleNamespace(request_id="parent", child_requests=set(child_ids))
     processor.parent_requests["parent"] = parent
     for child_id in child_ids:

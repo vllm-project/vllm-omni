@@ -25,6 +25,13 @@ class WebSocketTransport:
             self._disconnected = True
             raise
 
+    async def receive_bytes(self) -> bytes:
+        try:
+            return await self._websocket.receive_bytes()
+        except WebSocketDisconnect:
+            self._disconnected = True
+            raise
+
     @contextmanager
     def _sending(self) -> Iterator[None]:
         if self._disconnected:

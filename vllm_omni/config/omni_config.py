@@ -230,6 +230,8 @@ class _ModelEngineOverrides(TypedDict, total=False):
     use_v2_model_runner: bool
     supports_native_mrv2_data_plane: bool
     supports_duplex_mrv2: bool
+    duplex_verifier_method: str | None
+    supports_resumable_speech: bool
     supports_live_sessions: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
@@ -687,6 +689,8 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
+    supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
@@ -1108,6 +1112,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     lora_scale: float = 1.0
     lora_backend: str = "peft"
     lora_application: Literal["runtime", "merged", "startup-merge"] = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
     output_type: str = "pil"
     diffusion_offload_config: dict[str, Any] | None = None
@@ -1143,6 +1148,8 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
+    vae_tile_graph: bool = False
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)
@@ -2437,8 +2444,17 @@ def _build_model_config(
         kwargs["recompute_preemption"] = topology.recompute_preemption
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
-    kwargs.update(resolve_stage_runner_args(deploy, topology))
+    kwargs.update(
+        resolve_stage_runner_args(
+            deploy,
+            topology,
+            stage_deploy,
+            has_downstream_stages=bool(kwargs["has_downstream_stages"]),
+        )
+    )
     kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
+    if deploy.session_mode == "duplex" and topology.duplex_verifier_method:
+        kwargs["duplex_verifier_method"] = topology.duplex_verifier_method
     kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))
@@ -2707,7 +2723,9 @@ class VllmOmniConfig:
             if cli_overrides.get(name) is not None:
                 setattr(deploy, name, _copy_value(cli_overrides[name]))
 
-        deploy = _apply_platform_overrides(deploy)
+        deploy = _apply_platform_overrides(
+            deploy, cli_overrides=cli_overrides, allow_auto_lingbot_profile=not strategy_specs
+        )
 
         cli_async_chunk = cli_overrides.get("async_chunk")
         if cli_async_chunk is not None:
@@ -2826,6 +2844,11 @@ class VllmOmniConfig:
             )
             for topology in pipeline_cfg.stages
         )
+        if pipeline_cfg.model_type == "minimax_h3_disaggregated_decode":
+            from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_component_offload
+
+            distribute_component_offload(stage_configs)
+
         if strategy_result is not None:
             from vllm_omni.config.composable_parallel import check_device_layout
 
