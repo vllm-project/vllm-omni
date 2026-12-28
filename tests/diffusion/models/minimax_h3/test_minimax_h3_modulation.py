@@ -433,12 +433,48 @@ def test_compact_npu_dispatch_and_launch_failure_fallback(monkeypatch):
     assert launched[3][0] is mod._indexed_gate_rms_norm_scale_shift_npu_kernel
 
 
+@pytest.mark.cpu
+def test_compact_npu_retries_all_rows_after_a_late_chunk_failure(monkeypatch):
+    mod = indexed_modulation
+    monkeypatch.setattr(mod, "_MAX_1D_GRID_SIZE", 3)
+    monkeypatch.setattr(mod, "_NPU_COMPACT_DISABLED", False)
+    monkeypatch.setattr(mod, "_supports_eagle_indexed_gate_norm_modulate", lambda *args: False)
+    monkeypatch.setattr(mod, "_npu_tiled_soc_verified", lambda device: True)
+    launches = []
+
+    class RecordingKernel:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            def launch(res_out, mod_out, *args, **kwargs):
+                offset = args[-1]
+                launches.append((self.name, offset, grid[0]))
+                if self.name == "compact" and offset:
+                    raise RuntimeError("simulated second chunk failure")
+                for out in (res_out, mod_out):
+                    out.narrow(0, offset, grid[0]).fill_(1 if self.name == "compact" else 2)
+
+            return launch
+
+    monkeypatch.setattr(mod, "_indexed_gate_rms_norm_scale_shift_compact_npu_kernel", RecordingKernel("compact"))
+    monkeypatch.setattr(mod, "_indexed_gate_rms_norm_scale_shift_npu_kernel", RecordingKernel("tiled"))
+    x = torch.zeros(7, 5376, dtype=torch.bfloat16).as_subclass(_CompactFakeNpuTensor)
+    table = x[:1]
+    indices = torch.zeros(7, dtype=torch.long).as_subclass(_CompactFakeNpuTensor)
+    outputs = _indexed_gate_rms_norm_scale_shift_impl(x, table, x, x[0], table, table, indices, 1e-6)
+    assert launches == [("compact", 0, 3), ("compact", 3, 3), ("tiled", 0, 3), ("tiled", 3, 3), ("tiled", 6, 1)]
+    for output in outputs:
+        assert torch.equal(output, torch.full_like(output, 2))
+
+
 @pytest.mark.parametrize("_hw", [pytest.param(None, marks=hardware_marks(res={"npu": "A3"}, num_cards=1))])
 @pytest.mark.skipif(not (hasattr(torch, "npu") and torch.npu.is_available()), reason="Requires Ascend NPU")
-def test_compact_npu_kernel_executes_with_tiled_parity_on_npu(_hw):
+def test_compact_npu_kernel_executes_with_tiled_parity_on_npu(_hw, monkeypatch):
     from vllm_omni.diffusion.layers import indexed_modulation as mod
 
     torch.manual_seed(42)
+    monkeypatch.setattr(mod, "_MAX_1D_GRID_SIZE", 7)
     h, rows = 5376, 16
     dev = torch.device("npu:0")
     residual = torch.randn((rows, h), dtype=torch.bfloat16, device=dev)
@@ -446,7 +482,10 @@ def test_compact_npu_kernel_executes_with_tiled_parity_on_npu(_hw):
     weight = torch.randn((h,), dtype=torch.bfloat16, device=dev)
     adaln = torch.randn((2, 6 * h), dtype=torch.bfloat16, device=dev)
     _, _, gate, shift, scale, _ = adaln.chunk(6, dim=-1)
-    indices = torch.randint(0, 2, (rows,), dtype=torch.int64, device=dev)
+    index_storage = torch.zeros(rows, 2, dtype=torch.int64)
+    index_storage[1::2, 0] = 1
+    indices = index_storage.to(dev)[:, 0]
+    assert indices.stride(0) == 2
 
     res_compact = torch.empty_like(residual)
     mod_compact = torch.empty_like(residual)
@@ -484,5 +523,7 @@ def test_compact_npu_kernel_executes_with_tiled_parity_on_npu(_hw):
         num_warps=4,
         num_stages=1,
     )
+    expected = (residual.float() + gate.index_select(0, indices).float() * branch.float()).bfloat16()
+    assert torch.equal(res_compact, expected)
     assert torch.equal(res_compact, res_tiled)
     assert torch.allclose(mod_compact.float(), mod_tiled.float(), atol=2e-2, rtol=1e-2)

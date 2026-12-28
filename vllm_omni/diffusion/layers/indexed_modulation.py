@@ -417,11 +417,10 @@ def _indexed_gate_rms_norm_scale_shift_compact_npu_kernel(
 ):
     """Compact single-pass kernel for non-power-of-two ``hidden_size`` on Triton-Ascend.
 
-    Avoids both ``next_power_of_2(hidden_size)`` lane padding (e.g. 5376 -> 8192,
-    wasting 52.4% vector lanes) and the HBM re-read of ``residual_out_ptr`` used for
-    variance in the tiled fallback. Preserves the exact BF16 residual rounding and
-    FP32 multiplication order; variance reduction over 5376 vs. 8192 masked lanes can
-    differ by at most 1 FP32 ULP in reduction tree order.
+    The padded reduction masks 2816 of 8192 lanes for a 5376-wide row.
+    Reuse the BF16-rounded residual rather than reloading it as in the tiled
+    kernel. The reduction tree may change, so the modulated result need not
+    be bitwise identical to the padded reduction.
     """
     row = tl.program_id(0) + row_offset
     index = tl.load(indices_ptr + row * stride_indices)
@@ -455,7 +454,7 @@ def _can_use_npu_compact_gate_rms_mod(
     scale: torch.Tensor,
     hidden_size: int,
 ) -> bool:
-    """Check whether the compact H=5376 Triton-Ascend kernel is safe and verified."""
+    """Restrict compact dispatch to the existing tiled SoC allowlist and supported layouts."""
     return (
         not _NPU_COMPACT_DISABLED
         and hidden_size == 3 * _NPU_TILED_BLOCK
