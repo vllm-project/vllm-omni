@@ -246,10 +246,16 @@ def resolve_layout(
 
 @dataclass(frozen=True)
 class HeadGroupProcesses:
-    """This rank's gather (column) and token-exchange (row) process groups."""
+    """This rank's gather (column) and token-exchange (row) process groups.
+
+    ``grid_rank`` is this rank's index in its sequence-parallel group. It selects the head
+    group and the expert slice the rank stores, and is the single source both the process
+    groups and the weight layout are derived from.
+    """
 
     gather_group: dist.ProcessGroup | None
     exchange_group: dist.ProcessGroup | None
+    grid_rank: int | None = None
 
 
 def create_head_group_processes(
@@ -258,10 +264,17 @@ def create_head_group_processes(
     """Create this rank's gather (column) and token-exchange (row) groups.
 
     ``sp_group_ranks`` are the global ranks of this rank's sequence-parallel
-    group, in SP order; grid position ``p`` maps to ``sp_group_ranks[p]``.
+    group, in ascending order; grid position ``p`` maps to ``sp_group_ranks[p]``.
+    They must ascend: ``torch.distributed.new_group`` numbers the ranks of a group by
+    ascending global rank, and the grid relies on that order to pair the token-exchange
+    rank with its head group and the gather rank with its position.
     Without it the grid spans the plain global world (single-group setups
     and tests).
     """
+    if sp_group_ranks is not None and sp_group_ranks != sorted(sp_group_ranks):
+        raise ValueError(
+            f"cross-card experts require the sequence-parallel group ranks in ascending order, got {sp_group_ranks}"
+        )
     if layout.world_size == 1 or not dist.is_available() or not dist.is_initialized():
         return HeadGroupProcesses(gather_group=None, exchange_group=None)
 
@@ -299,7 +312,7 @@ def create_head_group_processes(
         layout.gather_group_ranks(head_group),
         layout.exchange_group_ranks(position),
     )
-    return HeadGroupProcesses(gather_group=gather_group, exchange_group=exchange_group)
+    return HeadGroupProcesses(gather_group=gather_group, exchange_group=exchange_group, grid_rank=grid_rank)
 
 
 def _resolve_parameter(module: nn.Module, name: str) -> nn.Parameter:
@@ -662,6 +675,26 @@ class GatherScheduler:
         )
 
 
+def _sequence_parallel_group_ranks() -> list[int]:
+    """Global ranks of this rank's sequence-parallel group, in group order.
+
+    The expert grid spans exactly one sequence-parallel group: its ranks hold the parts of
+    one sequence that the MoE token exchange gathers, so an initialized group is required.
+    """
+    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+    try:
+        group = get_sp_group().device_group
+    except (AssertionError, RuntimeError) as exc:
+        raise ValueError(
+            "cross-card experts require an initialized sequence-parallel group; "
+            "call prepare_cross_card_context after the parallel groups are created"
+        ) from exc
+    if group is None:
+        raise ValueError("cross-card experts require an initialized sequence-parallel group with a device group")
+    return list(dist.get_process_group_ranks(group))
+
+
 def prepare_cross_card_context(od_config: Any, num_moe_heads: int, experts_per_head: int) -> None:
     """Call before model construction: validate and set the deployment state.
 
@@ -703,15 +736,12 @@ def prepare_cross_card_context(od_config: Any, num_moe_heads: int, experts_per_h
         )
         return
 
-    sp_group_ranks = None
-    try:
-        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
-
-        group = get_sp_group().device_group
-        if group is not None:
-            sp_group_ranks = list(dist.get_process_group_ranks(group))
-    except (AssertionError, RuntimeError):
-        pass
+    sp_group_ranks = _sequence_parallel_group_ranks()
+    if len(sp_group_ranks) != sp_size:
+        raise ValueError(
+            "cross-card experts require a sequence-parallel group of sequence_parallel_size="
+            f"{sp_size} ranks, got {len(sp_group_ranks)}: {sp_group_ranks}"
+        )
 
     _head_group_processes = create_head_group_processes(layout, sp_group_ranks)
     exchange_rank = dist.get_rank(_head_group_processes.exchange_group)

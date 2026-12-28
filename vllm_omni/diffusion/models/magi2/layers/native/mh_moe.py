@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
     MoEParallelGroup,
     get_head_group_layout,
+    get_head_group_processes,
     get_moe_ep_group,
 )
 
@@ -27,7 +28,6 @@ from ...parallel import (
     ep_dispatch,
     ep_undispatch,
     get_magi2_ep_group,
-    get_magi2_ulysses_group,
 )
 
 RoutingScore = Literal["softmax", "sigmoid"]
@@ -210,7 +210,7 @@ class Magi2MultiHeadMoE(nn.Module):
                     f"with a token-exchange group of world_size == head_group_size "
                     f"({head_group_layout.head_group_size})"
                 )
-            self.ep_group = moe_ep_group
+            self.ep_group: Magi2ParallelGroup | MoEParallelGroup = moe_ep_group
             logger.info(
                 "Cross-card experts: constructing %s with head_group_size=%d "
                 "(storing %d of %d experts per group, exchange world_size=%d)",
@@ -233,11 +233,17 @@ class Magi2MultiHeadMoE(nn.Module):
         if head_group_layout is not None:
             # Position-based expert range for weight loading (differs from the
             # native head-aligned ep_slice: the cut crosses head boundaries).
-            rank = get_magi2_ulysses_group().rank
+            processes = get_head_group_processes()
+            if processes is None or processes.grid_rank is None:
+                raise ValueError(
+                    "Cross-card experts require prepare_cross_card_context to set the grid rank "
+                    "before model construction"
+                )
+            rank = processes.grid_rank
             head_group = head_group_layout.head_group_of_rank(rank)
             position = head_group_layout.position_of_rank(rank)
             start = head_group * head_group_layout.experts_per_group + position * head_group_layout.experts_per_card
-            self.expert_range = (start, start + head_group_layout.experts_per_card)
+            self.expert_range: tuple[int, int] | None = (start, start + head_group_layout.experts_per_card)
             stored_experts = head_group_layout.experts_per_card
             weight_transform = self.head_group_slice
         else:
@@ -308,6 +314,8 @@ class Magi2MultiHeadMoE(nn.Module):
         head boundaries.  The gather scheduler reassembles the group's
         complete expert set every layer, so no zero padding is needed.
         """
+        if self.expert_range is None:
+            raise ValueError("head_group_slice requires the cross-card expert range of this card")
         start, end = self.expert_range
         if checkpoint_tensor.shape[0] == end - start:
             return checkpoint_tensor

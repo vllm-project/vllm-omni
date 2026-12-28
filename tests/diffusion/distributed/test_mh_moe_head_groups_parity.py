@@ -5,7 +5,7 @@
 Four ranks shard one head group's expert weights by position (the cut crosses
 head boundaries), rebuild the unsharded weights with a real allgather, and
 exchange tokens by row. Each rank's output must match the single-rank oracle's
-slice for its tokens bit-for-bit.
+slice for its tokens within atol=1e-6.
 """
 
 from __future__ import annotations
@@ -112,18 +112,16 @@ class _Model(torch.nn.Module):
         return hidden_states
 
 
-def _distributed_worker(rank: int, rendezvous: str) -> None:
+def _distributed_worker(rank: int, rendezvous: str, sp_group_ranks: list[int] | None) -> None:
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=_WORLD_SIZE)
     try:
         generator = torch.Generator(device="cpu").manual_seed(71)
         singleton = mhg.MoEParallelGroup(group=None, world_size=1, rank=0)
-        full_group = mhg.MoEParallelGroup(group=dist.group.WORLD, world_size=_WORLD_SIZE, rank=rank)
         with ExitStack() as stack:
             # The oracle uses the plain native module; the cross-card module
-            # reads its grid rank from the (patched) ulysses group.
+            # reads its grid rank from the head-group processes context.
             stack.enter_context(patch.object(mh_moe_module, "get_magi2_ep_group", return_value=singleton))
-            stack.enter_context(patch.object(mh_moe_module, "get_magi2_ulysses_group", return_value=full_group))
             _patched_platform(stack)
 
             with torch.no_grad():
@@ -134,7 +132,8 @@ def _distributed_worker(rank: int, rendezvous: str) -> None:
 
                 layout = mhg.resolve_layout(_NUM_MOE_HEADS, _EXPERTS_PER_HEAD, _WORLD_SIZE, 2)
                 assert layout.experts_per_card == 3
-                processes = mhg.create_head_group_processes(layout)
+                processes = mhg.create_head_group_processes(layout, sp_group_ranks)
+                mhg._head_group_processes = processes
                 # Set the module-level deployment state so the MoE constructor
                 # reads it directly (same pattern as parallel_state._TP / _SP).
                 exchange_rank = dist.get_rank(processes.exchange_group)
@@ -175,7 +174,25 @@ def _distributed_worker(rank: int, rendezvous: str) -> None:
     not dist.is_available() or not dist.is_gloo_available(),
     reason="requires torch.distributed gloo",
 )
-def test_cross_card_experts_match_single_rank_oracle() -> None:
+@pytest.mark.parametrize("sp_group_ranks", [None, [0, 1, 2, 3]])
+def test_cross_card_experts_match_single_rank_oracle(sp_group_ranks: list[int] | None) -> None:
     with tempfile.TemporaryDirectory() as temp_dir:
         rendezvous = f"file://{os.path.join(temp_dir, 'gloo-rendezvous')}"
-        mp.spawn(_distributed_worker, args=(rendezvous,), nprocs=_WORLD_SIZE, join=True)
+        mp.spawn(_distributed_worker, args=(rendezvous, sp_group_ranks), nprocs=_WORLD_SIZE, join=True)
+
+
+def _unordered_ranks_worker(rank: int, rendezvous: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=_WORLD_SIZE)
+    try:
+        layout = mhg.resolve_layout(_NUM_MOE_HEADS, _EXPERTS_PER_HEAD, _WORLD_SIZE, 2)
+        with pytest.raises(ValueError, match="ascending order"):
+            mhg.create_head_group_processes(layout, [1, 0, 3, 2])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cross_card_experts_reject_unordered_sp_group_ranks() -> None:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        rendezvous = f"file://{os.path.join(temp_dir, 'gloo-rendezvous-unordered')}"
+        mp.spawn(_unordered_ranks_worker, args=(rendezvous,), nprocs=_WORLD_SIZE, join=True)

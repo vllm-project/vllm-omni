@@ -215,6 +215,53 @@ def test_prepare_rejects_sp_of_one() -> None:
         mhg.prepare_cross_card_context(_mock_od_config(4, sp_size=1), 12, 256)
 
 
+def test_prepare_rejects_uninitialized_sp_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    def uninitialized() -> Any:
+        raise AssertionError("pipeline model parallel group is not initialized")
+
+    monkeypatch.setattr(parallel_state, "get_sp_group", uninitialized)
+    with pytest.raises(ValueError, match="initialized sequence-parallel group"):
+        mhg.prepare_cross_card_context(_mock_od_config(4), 12, 256)
+
+
+def test_prepare_rejects_sp_group_size_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mhg, "_sequence_parallel_group_ranks", lambda: [0, 1, 2, 3])
+    with pytest.raises(ValueError, match=r"sequence_parallel_size=8 ranks, got 4: \[0, 1, 2, 3\]"):
+        mhg.prepare_cross_card_context(_mock_od_config(4), 12, 256)
+
+
+def test_create_head_group_processes_rejects_unordered_sp_group_ranks() -> None:
+    layout = mhg.resolve_layout(4, 2, 4, 2)
+    with pytest.raises(ValueError, match="ascending order"):
+        mhg.create_head_group_processes(layout, [1, 0, 3, 2])
+
+
+def test_moe_expert_range_follows_grid_rank() -> None:
+    layout = mhg.resolve_layout(4, 2, 4, 2)
+    mhg.set_head_group_context(layout, mhg.MoEParallelGroup(group=None, world_size=2, rank=0))
+    mhg._head_group_processes = mhg.HeadGroupProcesses(gather_group=None, exchange_group=None, grid_rank=3)
+    try:
+        with torch.device("meta"):
+            moe = Magi2MultiHeadMoE(
+                Magi2MultiHeadMoEConfig(
+                    hidden_size=8,
+                    num_heads=4,
+                    num_experts=2,
+                    top_k=2,
+                    expert_intermediate_size=6,
+                    params_dtype=torch.bfloat16,
+                )
+            )
+        assert moe.expert_range == (6, 8)
+        assert moe.gate.shape[0] == layout.experts_per_card
+    finally:
+        mhg._head_group_layout = None
+        mhg._moe_ep_group = None
+        mhg._head_group_processes = None
+
+
 # ---------------------------------------------------------------------------
 # Layout algebra: rank mapping, expert ranges, process group ranks
 # ---------------------------------------------------------------------------
@@ -564,6 +611,7 @@ def test_meta_constructed_moe_registers_head_group_slice() -> None:
     layout = mhg.resolve_layout(4, 2, 4, 2)
     exchange_group = mhg.MoEParallelGroup(group=None, world_size=2, rank=0)
     mhg.set_head_group_context(layout, exchange_group)
+    mhg._head_group_processes = mhg.HeadGroupProcesses(gather_group=None, exchange_group=None, grid_rank=0)
     try:
         with torch.device("meta"):
             moe = Magi2MultiHeadMoE(
@@ -585,6 +633,7 @@ def test_meta_constructed_moe_registers_head_group_slice() -> None:
     finally:
         mhg._head_group_layout = None
         mhg._moe_ep_group = None
+        mhg._head_group_processes = None
 
 
 @pytest.mark.parametrize("offload_hook_name", ["distributed_layerwise_offload", "layerwise_offload"])
