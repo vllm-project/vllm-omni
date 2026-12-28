@@ -92,3 +92,15 @@ precedence, translation and schema checks.
 The [JSON schema](../../../user_guide/diffusion/diffusion-offload-policy.schema.json)
 describes policy documents. The runtime parser also enforces Python integer
 types for counts, where JSON Schema accepts integral floats.
+
+## Host identity and capacity
+
+`host.record.read_local_record()` samples one rank without allocating weights.
+The boot ID, network and PID namespace identities, memory cgroup identity and
+effective UID form a local key only when the kernel can seal a memory file.
+Missing identity evidence disables sharing for that record.
+
+Capacity is a separate observation. The sampler takes the smallest readable
+headroom among visible cgroup ancestors with finite limits, accounting for
+reclaimable file pages. Without a usable limit it tries MemAvailable. Missing
+capacity remains unknown. See `tests/diffusion/weight_management/host/test_record.py`.
