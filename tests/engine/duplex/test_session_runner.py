@@ -58,6 +58,7 @@ from vllm_omni.engine.duplex.plugin import DuplexModelPlugin
 from vllm_omni.engine.duplex.session.emitter import SessionEmitter
 from vllm_omni.engine.duplex.session.engine_session import RESPONSE_REQUEST_MEASUREMENT_ORIGIN
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
+from vllm_omni.engine.duplex.session.model_channel import AppendMapping
 from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
 from vllm_omni.metrics.stats import OrchestratorAggregator, StageRequestStats, StageStats
@@ -360,6 +361,22 @@ async def test_session_stats_get_is_refused_when_the_deployment_does_not_collect
         assert types(events) == ["error"]
         assert events[0].code == "session_stats_disabled"
         assert events[0].related_event_id == "evt_stats"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_append_trace_follows_the_clock_across_a_buffered_input() -> None:
+    h = await open_harness(
+        extra_body={"unit_receipts": True}, runtime_config=DuplexSessionRuntimeConfig(collect_stats=True)
+    )
+    try:
+        rows: list[AppendMapping] = []
+        h.runner.model.on_append_mapping = rows.append
+        await h.run(append_audio(samples=8000))
+        assert not rows
+        await h.run(append_audio(samples=8000))
+        assert rows == [AppendMapping(SESSION_ID, 0, 1, 1, (0, 1))]
     finally:
         await close_harness(h)
 

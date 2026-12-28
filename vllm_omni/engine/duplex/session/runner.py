@@ -2766,6 +2766,7 @@ class DuplexSessionRunner:
                 # A deferred turn the end of a response submits belongs to no client input.
                 from_input=self._current_input_ack is not None,
             )
+            attempt.clock_unit_seq = clock_unit.seq
         return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
 
     async def _launch_append(

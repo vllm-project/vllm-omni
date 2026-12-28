@@ -89,6 +89,17 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
+class AppendMapping:
+    """Join a clock unit to session.stats and, when enabled, raw stage work."""
+
+    session_id: str
+    epoch: int
+    unit_seq: int
+    chunk_seq: int
+    perf_chunk: tuple[int, int] | None
+
+
+@dataclass(frozen=True, slots=True)
 class _PlaybackBoundary:
     turn_id: int
     seq: int
@@ -279,6 +290,9 @@ class ModelChannel:
         )
         self._pending_tts: deque[_PendingTTSSegment] = deque()
         self._playback_boundaries: deque[_PlaybackBoundary] = deque()
+        # Optional per-session observer. Sinks should enqueue without blocking.
+        self.dropped_append_mappings = 0
+        self.on_append_mapping: Callable[[AppendMapping], None] | None = None
         self._reported_compacted_seq = 0
         self._ledger_epoch: int | None = None
         self._input_transcriptions: dict[str, CommittedInputContinuation] = {}
@@ -361,6 +375,7 @@ class ModelChannel:
         input_audio_parts: dict[str, dict[str, object] | None] | None = None,
         on_append_accepted: Callable[[float], None] | None = None,
         on_append_prepared: Callable[[], None] | None = None,
+        clock_unit_seq: int | None = None,
     ) -> tuple[bool, bool]:
         session = self._ctx.session
         if not session.capabilities.supports_input_append:
@@ -381,6 +396,7 @@ class ModelChannel:
                 operation_id=operation_id,
                 expected_epoch=expected_epoch,
                 on_append_prepared=on_append_prepared,
+                clock_unit_seq=clock_unit_seq,
                 input_audio_part=input_audio_part,
                 remaining_transcription_input=(
                     CommittedInputContinuation(remaining_input, input_audio_parts or {})
@@ -435,6 +451,7 @@ class ModelChannel:
         input_audio_part: dict[str, object] | None,
         remaining_transcription_input: CommittedInputContinuation | None = None,
         on_append_prepared: Callable[[], None] | None = None,
+        clock_unit_seq: int | None = None,
     ) -> dict[str, object] | None:
         """Submit one planned append to the stage port and bind the resulting stage request."""
         session = self._ctx.session
@@ -827,7 +844,7 @@ class ModelChannel:
             # this turn used a fresh ephemeral id (not the reuse branch above).
             if stage_id == 0:
                 self._ctx.run.concurrent_turn_requests_released = False
-            return {
+            result = {
                 "ok": True,
                 "operation": "append",
                 "session_id": session.session_id,
@@ -848,6 +865,17 @@ class ModelChannel:
                     }
                 ],
             }
+            # Even after commit_append, binding or plugin failures can drop
+            # this chunk. Trace only the successful attempt, using its actual
+            # ledger key (a retry may reuse the public seq with a negative id).
+            if clock_unit_seq is not None and self.on_append_mapping is not None:
+                try:
+                    self.on_append_mapping(
+                        AppendMapping(session.session_id, fence.epoch, clock_unit_seq, update.seq, perf_chunk)
+                    )
+                except Exception:
+                    self.dropped_append_mappings += 1
+            return result
         except DuplexInputCapacityError:
             resource = session.request_resources.get((stage_id, request_id))
             if resource is not None and not resource.submitted:
