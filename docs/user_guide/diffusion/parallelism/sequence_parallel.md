@@ -232,7 +232,7 @@ In `DiffusionParallelConfig`:
 | `allgather_degree` | int | 1 | Number of GPUs for AllGather-KV sequence parallelism. Gathers K/V in an orthogonal group so every rank runs local-Q/global-KV attention. May be combined with `ulysses_degree`, but not with `ring_degree > 1`. |
 | `ulysses_mode` | str | `"strict"` | Ulysses attention mode. Set to `"advanced_uaa"` to handle arbitrary sequence lengths and head counts without padding. |
 | `ulysses_a2a_backend` | str | `"auto"` | Strict Ulysses all-to-all transport: `auto`, `nccl` or `copy_engine` (see below). On NPU, `copy_engine` selects platform SHMEM. |
-| `ulysses_overlap_chunks` | int | `0` | Overlap the copy-engine exchange with attention in this many head chunks; `0` disables. |
+| `ulysses_overlap_chunks` | int | `0` | Overlap the Ulysses exchange with attention in this many head groups. Use `0` to disable overlap. |
 | `mask_sp_padding` | bool | `False` | When the sequence length is not divisible by the SP size, tokens are auto-padded with zeros. Set to `True` to mask those padding tokens (strict, but uses the slower varlen attention path); the default `False` leaves them unmasked, keeping the fast path with negligible numerical impact. |
 
 **Notes:**
@@ -264,6 +264,32 @@ the group creation debug logs for the effective override.
 
 On A5, mode 3 requires `ulysses_overlap_chunks=0`. Use mode 2 for native
 Ulysses chunking. The worker checks this before creating process groups.
+
+### Tune Ulysses overlap on Ascend
+
+Use strict Ulysses with eager execution, no Ring and no KV AllGather.
+With 56 heads and four ranks, each rank receives 14 heads. To send two
+heads first, ten in the middle and two last, add these options to the
+DiT stage of your `vllm serve` command.
+
+```bash
+--ulysses-overlap-chunks 3 \
+--additional-config '{"ulysses_overlap_chunk_sizes":[2,10,2]}'
+```
+
+Use identical settings on every rank. Set a positive chunk count and
+supply one positive integer per chunk in `ulysses_overlap_chunk_sizes`.
+Explicit sizes are rejected with Ring, KV AllGather or non-strict Ulysses.
+If the sizes do not add up to a layer's local head count, that layer uses
+the standard exchange and logs a warning once.
+
+Without explicit chunk sizes, heads must divide evenly and each tensor slice
+per peer must reach 3 MiB. Explicit chunk sizes allow smaller slices, such as
+`[1,12,1]` on four ranks or `[1,5,1]` on eight. Small transfers can cost
+more than they save. Measure the complete request on your hardware.
+
+The first call checks equality with the standard exchange on all ranks.
+A mismatch disables overlap for that configuration.
 
 ## Best Practices
 
