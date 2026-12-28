@@ -1766,6 +1766,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.avatar_cuda_graph = False
     pipe.refiner_cuda_graph = False
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
+    pipe.overlap_chunks = False
 
     seen: list[object] = []
 

@@ -58,6 +58,18 @@ def test_switches_at_scheduler_noise_not_fraction_of_steps(count, shift):
         assert get_attention_schedule_profile() is None
 
 
+def test_explicit_scheduler_overrides_pipeline_for_sigma_and_timestep():
+    publisher = DenoiseProgressMixin()
+    publisher.scheduler = SimpleNamespace(sigmas=torch.tensor([0.5]), config=SimpleNamespace(num_train_timesteps=1000))
+    override = SimpleNamespace(sigmas=torch.tensor([0.25]), config=SimpleNamespace(num_train_timesteps=500))
+    with set_forward_context(), bind_attention_schedule(None, _ALL):
+        publisher.record_denoise_step(0, 250, scheduler=override)
+        ctx = get_forward_context()
+        assert (ctx.denoise_sigma, ctx.denoise_timestep) == (0.25, 0.5)
+        publisher.record_denoise_step(0, 250)
+        assert (ctx.denoise_sigma, ctx.denoise_timestep) == (0.5, 0.25)
+
+
 def test_scheduler_noise_is_independent_of_model_timestep():
     publisher = DenoiseProgressMixin()
     scheduler = SimpleNamespace(sigmas=torch.tensor([1.0, 0.5, 0.0]), config=SimpleNamespace(num_train_timesteps=1000))
