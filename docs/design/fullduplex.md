@@ -2963,7 +2963,14 @@ The CUDA profile also overlaps the encoders and prepares camera frames
 on the CPU as soon as they arrive. Early preprocessing is limited to TP1.
 The streaming audio encoder uses pinned host transfers and captures its
 CUDA graphs during model loading, before KV cache sizing. It captures
-batches of one and two and splits larger groups at replay.
+batches of one and two and splits larger groups at replay. To keep long
+listening intervals on the graph path, set the Thinker's
+`duplex_audio_encoder_cuda_graph_cache_buckets` in the duplex
+`hf_overrides` to
+`[250, 500, 750, 900, 950, 1000, 1050, 1100, 1150, 1200, 1250, 1300, 1350, 1400]`.
+Each extra bucket matches one 50-position step before the existing
+1500-position cache reset. These extra captures consume GPU memory
+that would otherwise be available for the Thinker's KV cache.
 
 With vision graphs enabled, repeated camera sizes also reuse a graph for
 bicubic resizing, patch packing and byte normalization. The resize uses Pillow's 22-bit fixed-point coefficients. It rounds
@@ -3045,6 +3052,16 @@ Thinker captures decode graphs for batches of one through eight and
 for larger batches up to 32. For repeated sampling policies it replays
 temperature, top-k, top-p and softmax in a CUDA graph. Random draws and
 the check for the end of a chunk stay outside the graph.
+
+For the 5.5 duplex Talker, set `duplex_talker_unit_graph: true` alongside
+`duplex_talker_nonterminal_graph: true` in the Talker's `hf_overrides`
+to replay the 13-frame decode loop for unit-aligned opening and closing
+blocks. The option is off by default. These blocks can end
+at any frame. The worker reads their packed results once per block,
+advances each request's RNG through the stop frame and retains only
+emitted codes in its history. Fixed-length continuations keep their
+deferred host update. Speech flushes and conditions with special
+turn-end draining rules still use frame-by-frame sampling.
 
 The vocoder allows the first flush at eight buffered codes, including
 the silence prefix. This covers the three-code Flow lookahead, four
