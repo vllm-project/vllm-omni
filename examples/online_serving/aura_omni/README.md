@@ -83,38 +83,32 @@ capabilities.
 
 ### Browser UI
 
-Control is **push-to-talk** by default on the shared shell from
-[#7585](https://github.com/vllm-project/vllm-omni/pull/7585)
-([`examples/online_serving/realtime_web/`](../realtime_web/README.md)), profile
-`aura-ptt` (hold = `is_speech=true` PCM + sticky frames; release = `commit`;
-silent+frames for vision-follow). Add `--vad` to stream PCM continuously and
-let Silero `server_vad` commit after ~500 ms of silence (camera should stay
-on so sticky frames travel with each chunk). `--semantic-vad` uses the same
-mic path with Smart Turn (`eagerness: auto`). The backend reads the pinned
-Silero and Smart Turn ONNX files from the Hugging Face cache. To use local
-files instead, set `duplex_session.server_vad_model_path` and, for semantic
-VAD, `duplex_session.semantic_vad_model_path`. Thin wrapper:
+The [shared browser client](../realtime_web/README.md#aura-duplex-realtime)
+defaults to Silero VAD for AURA v1 and v2. Starting a session streams
+microphone audio and camera frames. Pause for about 500 ms to commit a turn
+or speak again to interrupt a reply.
 
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
 ```
 
-```bash
-python -m examples.online_serving.aura_omni.realtime_web \
-    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --vad --port 7862
-```
+For either [AURA_v2 deployment](#aura_v2), use the V2 model and port.
+The V2 thinker decides whether to respond or stay silent after each commit.
 
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \
-    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --semantic-vad --port 7862
+    --ws-backend ws://127.0.0.1:8091 --model aurateam/AURA_2 --port 7862
 ```
 
-For AURA_v2, point `--ws-backend` at the v2 server and pass
-`--model aurateam/AURA_2`.
+Choose a mode when launching the UI and keep the camera on during the call.
 
-Do **not** fork a separate `aura_omni/realtime_web` asset tree; MiniCPM / Qwen
-profiles are unchanged and hide the PTT control.
+- `--vad` explicitly selects the default. Cache Silero on the backend or
+  set `duplex_session.server_vad_model_path` to its ONNX file.
+- `--semantic-vad` also uses Smart Turn to evaluate pauses. Cache its ONNX
+  file or set `duplex_session.semantic_vad_model_path`.
+- `--manual` restores push-to-talk without VAD dependencies. Enable **Camera**,
+  press **Hold to talk** while speaking, then release to send.
 
 The wrapper turns on function calling. The proxy advertises a tool set from
 [`realtime_web/tools.py`](../realtime_web/tools.py), runs each call the model

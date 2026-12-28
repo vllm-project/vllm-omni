@@ -5,9 +5,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
-from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import regex as re
 import torch
@@ -19,7 +18,6 @@ from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_p
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
-from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -33,9 +31,6 @@ from vllm_omni.model_executor.models.voxtral_tts.voxtral_tts_audio_generation im
 )
 from vllm_omni.transformers_utils.repo_utils import hf_api
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -221,14 +216,6 @@ class VoxtralTTSForConditionalGeneration(
             self._cudagraph_acoustic_transformer = None
 
     # -------------------- Device utilities --------------------
-    @cached_property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     @staticmethod
     def _is_prefill_step(info_dict: Mapping[str, object], input_ids: torch.Tensor) -> bool:
         is_prefill_raw = info_dict.get("_omni_is_prefill")
@@ -879,13 +866,6 @@ class VoxtralTTSForConditionalGeneration(
             return text_logits
         if self.model_stage == "audio_tokenizer":
             raise ValueError("Invalid model stage")
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput | None:
-        return self.model.sample(logits, sampling_metadata)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded_weights = set()
