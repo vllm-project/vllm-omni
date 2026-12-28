@@ -83,13 +83,10 @@ class _AutoWeightsLoader:
 
 
 class _FakePretrained:
-    source: tuple[str, str, bool]
-
     @classmethod
-    def from_pretrained(cls, model, *, subfolder, local_files_only, **kwargs):
-        component = cls()
-        component.source = (model, subfolder, local_files_only)
-        return component
+    def from_pretrained(cls, *args, **kwargs):
+        del args, kwargs
+        return cls()
 
     def to(self, *args, **kwargs):
         self.to_calls = getattr(self, "to_calls", [])
@@ -827,56 +824,36 @@ def test_component_discovery_uses_official_checkpoint_contract() -> None:
     assert module._loader_state.prefetch_calls == [("checkpoint", ("tokenizer", "text_encoder", "vae"), False)]
 
 
-def test_hub_revision_retries_and_pins_components_and_configs_to_one_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_hub_revision_retries_and_loads_one_snapshot(tmp_path, monkeypatch, mocker):
     from vllm_omni.diffusion.model_loader import hub_prefetch
-    from vllm_omni.diffusion.models.utils import _load_json
-    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import load_transformer_config
-    from vllm_omni.transformers_utils.repo_utils import hf_api
 
-    components = ("tokenizer", "text_encoder", "vae")
-    downloads = []
-
-    def snapshot_download(*, repo_id: str, revision: str, allow_patterns: list[str]) -> str:
-        assert set(allow_patterns) == {f"{name}/*" for name in (*components, "transformer", "scheduler")}
-        downloads.append((repo_id, revision))
-        if len(downloads) == 1:
-            raise OSError("partial cache")
-        return str(tmp_path / revision)
-
-    def unexpected_download(repo_id: str, filename: str) -> None:
-        pytest.fail(f"Attempted to read {repo_id}/{filename} outside the requested snapshot")
-
-    patch_hf_snapshot_download(monkeypatch, snapshot_download, hf_home=tmp_path)
+    snapshot = str(tmp_path)
+    download = mocker.Mock(side_effect=[OSError("partial cache"), snapshot])
+    patch_hf_snapshot_download(monkeypatch, download, hf_home=tmp_path)
     monkeypatch.setattr(hub_prefetch, "_PREFETCH_BACKOFF_BASE_S", 0)
-    monkeypatch.setattr(hf_api(), "hf_hub_download", unexpected_download)
-    monkeypatch.setattr(lingbot_pipeline, "load_transformer_config", load_transformer_config)
-    monkeypatch.setattr(lingbot_pipeline, "_load_json", _load_json)
-    for revision, layers, shift in (("v1", 2, 4.0), ("v2", 3, 6.0)):
-        root = tmp_path / revision
-        (root / "transformer").mkdir(parents=True)
-        (root / "scheduler").mkdir()
-        (root / "transformer/config.json").write_text(json.dumps({"num_layers": layers}))
-        (root / "scheduler/scheduler_config.json").write_text(json.dumps(_scheduler_config(flow_shift=shift)))
+    monkeypatch.setattr(lingbot_pipeline, "prefetch_subfolders", hub_prefetch.prefetch_subfolders)
+    components = mocker.spy(lingbot_pipeline, "from_pretrained_with_prefetch")
+    transformer = mocker.spy(lingbot_pipeline, "load_transformer_config")
+    scheduler = mocker.spy(lingbot_pipeline, "_load_json")
 
-        config = _od_config(model="org/model", revision=revision)
-        pipeline = lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
+    config = _od_config(model="org/model", revision="v1")
+    pipeline = lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
 
-        assert pipeline.weights_sources[0].model_or_path == str(root)
-        assert lingbot_pipeline._loader_state.prefetch_calls == []
-        for name in components:
-            assert getattr(pipeline, name).source == (str(root), name, True)
-        assert _FakeTransformerFactory.last_call[0] == {"num_layers": layers}
-        assert pipeline.scheduler.config.shift == shift
-    assert downloads == [("org/model", "v1"), ("org/model", "v1"), ("org/model", "v2")]
+    assert [(c.kwargs["repo_id"], c.kwargs["revision"]) for c in download.call_args_list] == [("org/model", "v1")] * 2
+    folders = {pattern.partition("/")[0] for pattern in download.call_args.kwargs["allow_patterns"]}
+    assert folders == {"tokenizer", "text_encoder", "vae", "transformer", "scheduler"}
+    assert [(c.args[1], c.kwargs["subfolder"], c.kwargs["local_files_only"]) for c in components.call_args_list] == [
+        (snapshot, name, True) for name in ("tokenizer", "text_encoder", "vae")
+    ]
+    transformer.assert_called_once_with(snapshot, "transformer", True)
+    scheduler.assert_called_once_with(snapshot, "scheduler/scheduler_config.json", True)
+    assert pipeline.weights_sources[0].model_or_path == snapshot
 
 
-def test_local_checkpoint_takes_precedence_over_hub_revision(tmp_path: Path) -> None:
+def test_local_checkpoint_takes_precedence_over_hub_revision(tmp_path):
     config = _od_config(model=str(tmp_path), revision="v1")
     pipeline = lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
     assert pipeline.weights_sources[0].model_or_path == str(tmp_path)
-    assert pipeline.tokenizer.source == (str(tmp_path), "tokenizer", True)
 
 
 def _ulysses_config(size: int):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""HuggingFace Hub snapshot downloads and prefetch for multi-subfolder pipelines.
+"""Best-effort HuggingFace Hub prefetch for multi-subfolder pipelines.
 
 This module exists to defend diffusion pipelines against a race condition we
 hit after the `transformers` v5 rebase (see Buildkite vllm-omni-rebase
@@ -51,9 +51,10 @@ calls never observe a half-written shard set. For a warm cache the snapshot
 call is a near-noop (it only stat()s the files), so this is also cheap on
 ``origin/main`` should we ever backport it there.
 
-``prefetch_subfolders`` is best-effort because ``from_pretrained`` can still
-download the files. Callers that require a specific snapshot use
-``download_snapshot_with_retry`` directly and propagate download failures.
+The helper is best-effort by default: prefetch failures (offline, gated
+repos, transient 5xx, missing flock support) are logged and swallowed so the
+subsequent ``from_pretrained`` call can surface the real, specific error to
+the user rather than being masked here.
 """
 
 from __future__ import annotations
@@ -268,7 +269,8 @@ def prefetch_subfolders(
     local_files_only: bool | None = None,
     revision: str | None = None,
     include_root_metadata: bool = True,
-) -> None:
+    required: bool = False,
+) -> str | None:
     """Materialise ``model``'s ``subfolders`` in the HF cache before loading.
 
     Args:
@@ -284,15 +286,28 @@ def prefetch_subfolders(
         include_root_metadata: When True, also pull ``*.json`` at the repo
             root so ``model_index.json`` / ``config.json`` resolution during
             ``from_pretrained`` also hits a warm cache.
+        required: Return the downloaded snapshot path and propagate failures
+            instead of leaving the download to ``from_pretrained``.
     """
     if local_files_only is None:
         local_files_only = os.path.isdir(model)
 
     if local_files_only or not model or os.path.isdir(model):
-        return
+        return None
 
+    # Materialise ``subfolders`` up-front: it may be a one-shot generator and
+    # we reference it again in the retry / logging paths below.
     subfolders = list(subfolders)
+
     logger.info("Prefetching %s subfolders: %s", model, subfolders)
+
+    try:
+        from vllm_omni.transformers_utils.repo_utils import hf_api
+    except ImportError:  # pragma: no cover - huggingface_hub is a hard dep
+        if required:
+            raise
+        logger.debug("huggingface_hub unavailable; skipping prefetch of %s", model)
+        return None
 
     allow_patterns: list[str] = []
     for sub in subfolders:
@@ -308,25 +323,73 @@ def prefetch_subfolders(
         allow_patterns.extend(["*.json", "*.txt"])
 
     if not allow_patterns:
-        return
+        return None
 
-    try:
-        download_snapshot_with_retry(model, revision=revision, allow_patterns=allow_patterns)
-    except ImportError as exc:  # pragma: no cover - huggingface_hub is a hard dep
-        logger.debug("Skipping Hub prefetch of %s: %s", model, exc)
-    except Exception as exc:
-        if _looks_like_auth_error(exc):
-            logger.error(
-                "Hub prefetch for '%s' failed with an authentication / gated "
-                "repository error (%s: %s). The CI HF_TOKEN must (1) be set "
-                "in the step env, (2) be valid, and (3) belong to an account "
-                "that has accepted the model license on huggingface.co. See "
-                "docs/contributing/ci/hf_credentials.md.",
-                model,
-                type(exc).__name__,
-                exc,
-            )
-        else:
+    # Wrap the download in a node-wide ``fcntl`` flock keyed on the repo
+    # id. The first concurrent entrant fully populates the cache; every
+    # subsequent worker / process blocks here, then no-ops because the
+    # snapshot is now warm. This is what makes the prefetch race-free
+    # even when many ``DiffusionWorker`` subprocesses (or multiple
+    # OmniServer instances on the same node) hit this code in parallel.
+    # A single best-effort attempt is not enough: when several diffusion
+    # workers race a cold cache (and the node-wide lock fails to serialise
+    # them, as observed for HSDP / ring launches), ``snapshot_download`` can
+    # raise on a half-written tree. Swallowing that and proceeding straight
+    # to ``from_pretrained`` is exactly what turned a recoverable prefetch
+    # hiccup into a hard server crash. Retry with backoff so the snapshot
+    # actually completes before any loader reads the cache.
+    for attempt in range(1, _PREFETCH_MAX_ATTEMPTS + 1):
+        try:
+            with _repo_prefetch_lock(model):
+                snapshot = hf_api().snapshot_download(
+                    repo_id=model,
+                    revision=revision,
+                    allow_patterns=allow_patterns,
+                )
+            logger.info("Prefetch complete for %s", model)
+            return snapshot if required else None
+        except Exception as exc:
+            # Auth / gating never heals on retry - escalate immediately with
+            # an explicit hint so readers of CI logs don't have to correlate
+            # the generic "OSError: <repo> does not appear to have a file
+            # named ..." that ``from_pretrained`` would otherwise emit later.
+            if _looks_like_auth_error(exc):
+                if required:
+                    raise
+                logger.error(
+                    "Hub prefetch for '%s' failed with an authentication / gated "
+                    "repository error (%s: %s). The CI HF_TOKEN must (1) be set "
+                    "in the step env, (2) be valid, and (3) belong to an account "
+                    "that has accepted the model license on huggingface.co. See "
+                    "docs/contributing/ci/hf_credentials.md.",
+                    model,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+
+            if attempt < _PREFETCH_MAX_ATTEMPTS:
+                backoff = _PREFETCH_BACKOFF_BASE_S * attempt
+                logger.warning(
+                    "Hub prefetch for repo '%s' subfolders %s failed on attempt %d/%d (%s: %s); retrying in %.1fs",
+                    model,
+                    subfolders,
+                    attempt,
+                    _PREFETCH_MAX_ATTEMPTS,
+                    type(exc).__name__,
+                    exc,
+                    backoff,
+                )
+                time.sleep(backoff)
+                continue
+
+            if required:
+                raise
+
+            # Exhausted retries. Stay best-effort: propagate only via logging
+            # so the subsequent ``from_pretrained`` call surfaces the real,
+            # call-site-specific error (and ``from_pretrained_with_prefetch``
+            # gets a final chance to heal the cache).
             logger.warning(
                 "Hub prefetch for repo '%s' subfolders %s failed after %d attempts "
                 "(%s: %s); falling back to on-demand download in from_pretrained",
@@ -336,35 +399,7 @@ def prefetch_subfolders(
                 type(exc).__name__,
                 exc,
             )
-    else:
-        logger.info("Prefetch complete for %s", model)
-
-
-def download_snapshot_with_retry(model: str, *, revision: str | None, allow_patterns: list[str]) -> str:
-    """Return the local Hub snapshot path or propagate the final download error."""
-    from vllm_omni.transformers_utils.repo_utils import hf_api
-
-    attempt = 1
-    while True:
-        try:
-            with _repo_prefetch_lock(model):
-                return hf_api().snapshot_download(repo_id=model, revision=revision, allow_patterns=allow_patterns)
-        except Exception as exc:
-            if attempt >= _PREFETCH_MAX_ATTEMPTS or _looks_like_auth_error(exc):
-                raise
-            backoff = _PREFETCH_BACKOFF_BASE_S * attempt
-            logger.warning(
-                "Hub snapshot download for '%s' at revision %s failed on attempt %d/%d (%s: %s); retrying in %.1fs",
-                model,
-                revision,
-                attempt,
-                _PREFETCH_MAX_ATTEMPTS,
-                type(exc).__name__,
-                exc,
-                backoff,
-            )
-            time.sleep(backoff)
-            attempt += 1
+    return None
 
 
 def _looks_like_auth_error(exc: BaseException) -> bool:
