@@ -28,7 +28,7 @@ def _append(stream: PCM16InputStream | None, pcm16: np.ndarray, rate: int) -> np
 
 
 @pytest.mark.parametrize("rate", [8_000, 22_050, 24_000, 44_100, 48_000, IRREGULAR_RATE])
-@pytest.mark.parametrize("append_samples", [160, 333, 1024])
+@pytest.mark.parametrize("append_samples", [137, 160, 1024])
 def test_the_result_does_not_depend_on_where_the_client_splits_its_audio(rate: int, append_samples: int) -> None:
     tone = _tone(rate)
     stream = PCM16InputStream()

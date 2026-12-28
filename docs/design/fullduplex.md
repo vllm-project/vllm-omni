@@ -1480,8 +1480,11 @@ for queue updates and the final validity check before delivery.
   look-ahead as silence. Each append therefore still completes its units at
   once, with the audio at most 1.25 ms late. A client commit, clear,
   `input.cancel` or barge-in, a rate change and a new connection each start a
-  new stream and drop that last 1.25 ms or less. Audio inside a conversation
-  item is a complete clip and is converted on its own.
+  new stream and drop that last 1.25 ms or less. Draining it at a commit would
+  add up to 20 samples, which opens another padded unit when the audio ends on
+  a unit boundary. A `session.update` changes the stream only once it is
+  accepted. Audio inside a conversation item is a complete clip and is
+  converted on its own.
 - **Re-validation after every `await`.** A tracked task captures `(epoch,
   turn_id)` when it starts and re-checks them before the stage submit and
   before committing ledgers; a task that finds the epoch advanced rolls back

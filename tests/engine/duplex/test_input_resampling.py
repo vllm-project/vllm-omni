@@ -10,7 +10,7 @@ import numpy as np
 import pybase64 as base64
 import pytest
 
-from tests.engine.duplex.test_session_runner import close_harness, open_harness
+from tests.engine.duplex.test_session_runner import close_harness, listen_output, open_harness
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
@@ -73,6 +73,58 @@ def test_each_websocket_connection_has_its_own_stream() -> None:
 
     assert not _continues(RealtimeEnvelope().translate(_wire_append(SILENT)))
     assert _continues(envelope.translate(_wire_append(SILENT)))
+
+
+def test_two_interleaved_connections_decode_like_each_one_alone() -> None:
+    def decoded(appends: np.ndarray):
+        envelope = RealtimeEnvelope()
+        return (envelope.translate(_wire_append(pcm16.tobytes())).audio for pcm16 in appends)
+
+    speakers = np.random.default_rng(0).integers(-9000, 9000, (2, 10, 480), dtype="<i2")
+
+    interleaved = zip(*(decoded(appends) for appends in speakers))
+
+    assert [list(audio) for audio in zip(*interleaved)] == [list(decoded(appends)) for appends in speakers]
+
+
+@pytest.mark.parametrize(("accepted", "rate"), [(True, 48_000), (False, RATE)])
+def test_a_session_update_changes_the_stream_only_once_it_is_accepted(accepted: bool, rate: int) -> None:
+    def session(rate_hz: int) -> dict[str, object]:
+        return {"audio": {"input": {"format": {"type": "audio/pcm", "rate": rate_hz}}}}
+
+    def append(pcm16: bytes) -> commands.DuplexCommand:
+        audio = base64.b64encode(pcm16).decode("ascii")
+        return envelope.translate({"type": "input_audio_buffer.append", "audio": audio})
+
+    envelope = RealtimeEnvelope()
+    envelope.apply_accepted_session(session(RATE))
+    append(LOUD)
+    envelope.translate({"type": "session.update", "session": session(48_000)})
+    if accepted:
+        envelope.apply_accepted_session(session(48_000))
+
+    assert _continues(append(bytes(2 * rate))) is not accepted
+
+
+@pytest.mark.asyncio
+async def test_uneven_appends_keep_units_and_timestamps_on_the_clients_clock() -> None:
+    """Two seconds of 48 kHz audio in 1024-sample appends, then a commit."""
+    envelope = RealtimeEnvelope()
+    seconds = np.full(2 * 48_000, 8000, dtype="<i2")
+    h = await open_harness(extra_body={"clock": "input"})
+    try:
+        for start in range(0, seconds.size, 1024):
+            append = _wire_append(seconds[start : start + 1024].tobytes()) | {"sample_rate_hz": 48_000}
+            h.submit(envelope.translate(append))
+        await h.run(envelope.translate({"type": "input_audio_buffer.commit"}))
+        assert len(h.port.submissions) == 2, "the commit must not add a unit for a few leftover samples"
+
+        for _ in range(2):
+            events = await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+        assert events[-1].type == "input_audio_buffer.processed"
+        assert (events[-1].audio_end_ms, events[-1].unit_end_ms) == (2000, 2000)
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio
