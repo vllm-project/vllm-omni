@@ -103,6 +103,30 @@ class AsyncOmniEngine(OmniEngineBase):
                 "Remove the unsupported parameters"
             )
 
+    def _validate_stage_speculative_sampling_params(
+        self,
+        request_id: str,
+        sampling_params_list: Sequence[Any],
+        *,
+        entry_stage_id: int,
+        final_stage_id: int,
+        resumable: bool = False,
+    ) -> None:
+        """Reject speculative-stage incompatible sampling params at admission."""
+        from vllm_omni.model_executor.models.qwen3_omni.talker_spec_adapter import (
+            validate_stage_speculative_sampling_params,
+        )
+
+        validate_stage_speculative_sampling_params(
+            request_id,
+            sampling_params_list,
+            stage_vllm_configs=getattr(self, "stage_vllm_configs", None) or (),
+            stage_configs=getattr(self, "stage_configs", None) or (),
+            entry_stage_id=entry_stage_id,
+            final_stage_id=final_stage_id,
+            resumable=resumable,
+        )
+
     def _resolve_mm_hasher_algorithm(self) -> str:
         """Return the MM hash algorithm configured for stage 0.
 
@@ -314,6 +338,13 @@ class AsyncOmniEngine(OmniEngineBase):
 
         params = effective_sampling_params_list[0]
         self._validate_stage0_sampling_params(request_id, params, entry_stage_id=entry_stage_id)
+        self._validate_stage_speculative_sampling_params(
+            request_id,
+            effective_sampling_params_list,
+            entry_stage_id=entry_stage_id,
+            final_stage_id=final_stage_id,
+            resumable=resumable,
+        )
 
         # Keep the original prompt for downstream stages (they need the raw
         # dict, e.g. for multi_modal_data).

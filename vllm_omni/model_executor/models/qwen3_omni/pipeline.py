@@ -8,6 +8,7 @@ Stage 2: Code2Wav — RVQ codes → audio waveform
 """
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -152,6 +153,52 @@ def resolve_qwen3_omni_pipeline(
     if not enable_audio_output:
         return QWEN3_OMNI_THINKER_ONLY_PIPELINE
     return QWEN3_OMNI_PIPELINE
+
+
+def validate_qwen3_omni_speculative_stages(
+    stages: Sequence[object],
+    cli_overrides: Mapping[str, object] | None = None,
+) -> None:
+    """Reject unsupported Qwen3-Omni multi-stage speculative combinations at config merge."""
+    overrides = cli_overrides or {}
+    stage_has_spec: dict[str, bool] = {}
+    talker_spec_val: object = None
+    talker_stage: object = None
+    for stage in stages:
+        model_stage = getattr(stage, "model_stage", None)
+        if model_stage not in ("thinker", "talker"):
+            continue
+        stage_id = getattr(stage, "stage_id", None)
+        yaml_args = getattr(stage, "yaml_engine_args", None)
+        spec_val = yaml_args.get("speculative_config") if isinstance(yaml_args, Mapping) else None
+        if f"stage_{stage_id}_speculative_config" in overrides:
+            spec_val = overrides[f"stage_{stage_id}_speculative_config"]
+        elif spec_val is None and "speculative_config" in overrides:
+            spec_val = overrides["speculative_config"]
+        stage_has_spec[model_stage] = spec_val is not None
+        if model_stage == "talker":
+            talker_spec_val = spec_val
+            talker_stage = stage
+    if stage_has_spec.get("thinker") and stage_has_spec.get("talker"):
+        raise ValueError(
+            "Concurrent Thinker + Talker speculative decoding is not yet supported for Qwen3-Omni; "
+            "enable speculative_config on either stage 0 (thinker) or stage 1 (talker)."
+        )
+    if talker_spec_val is not None and talker_stage is not None:
+        method = (
+            talker_spec_val.get("method")
+            if isinstance(talker_spec_val, Mapping)
+            else getattr(talker_spec_val, "method", None)
+        )
+        if method == "qwen3_omni_talker_ngram":
+            yaml_extras = getattr(talker_stage, "yaml_extras", None)
+            defaults = yaml_extras.get("default_sampling_params") if isinstance(yaml_extras, Mapping) else None
+            if isinstance(defaults, Mapping):
+                from vllm_omni.model_executor.models.qwen3_omni.talker_spec_adapter import (
+                    validate_talker_spec_default_sampling_params,
+                )
+
+                validate_talker_spec_default_sampling_params(defaults)
 
 
 def _local_enable_audio_output(hf_config: Qwen3OmniMoeThinkerConfig) -> bool:

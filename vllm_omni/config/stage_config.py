@@ -2221,6 +2221,10 @@ def merge_pipeline_deploy(
         from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_legacy_component_offload
 
         distribute_legacy_component_offload(result, cli_overrides or {})
+    if pipeline.model_type in ("qwen3_omni_moe", "qwen3_omni_moe_resumable"):
+        from vllm_omni.model_executor.models.qwen3_omni.pipeline import validate_qwen3_omni_speculative_stages
+
+        validate_qwen3_omni_speculative_stages(result, cli_overrides)
     return result
 
 
