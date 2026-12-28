@@ -138,8 +138,6 @@ def llm2code2wav_async_chunk(
     Accumulates codes in connector per request_id,
     returns payload only when chunk_size is full or request is finished; returns None when waiting.
     """
-    # Null guard: chunk_transfer_adapter calls this every emit step
-    # including no-output steps where multimodal_output is None.
     if multimodal_output is None or not isinstance(multimodal_output, dict):
         if is_finished:
             connector = getattr(transfer_manager, "connector", None)
@@ -176,9 +174,6 @@ def llm2code2wav_async_chunk(
 
     request_id = getattr(request, "external_req_id", None)
 
-    # Text-only paths (e.g. modalities=["text"]) yield no codec pooling output;
-    # stage-0 still drives the chunk transfer adapter, so treat None as "no codes
-    # this step" rather than letting `.get()` raise AttributeError.
     po_codes = multimodal_output.get("codes", {}) if multimodal_output is not None else {}
     if "audio" not in po_codes:
         if is_finished:

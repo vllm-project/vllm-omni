@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vllm_omni.worker.talker_cuda_graph import CUDANarrowStep
 
 
-@triton.jit(do_not_specialize=["ns0"])
+@triton.jit
 def _upload_frame(
     cursor,
     positions,
@@ -24,8 +24,6 @@ def _upload_frame(
     out_positions,
     out_slots,
     out_lengths,
-    noise,
-    out_noise,
     ps0: tl.constexpr,
     ps1: tl.constexpr,
     ss0: tl.constexpr,
@@ -35,69 +33,49 @@ def _upload_frame(
     op0: tl.constexpr,
     os0: tl.constexpr,
     ol0: tl.constexpr,
-    ns0,
-    ns1: tl.constexpr,
-    ns2: tl.constexpr,
-    on1: tl.constexpr,
-    on2: tl.constexpr,
-    vocab: tl.constexpr,
-    write_noise: tl.constexpr,
-    block: tl.constexpr,
 ):
     row = tl.program_id(0)
-    tile = tl.program_id(1)
     frame = tl.load(cursor)
-    if write_noise:
-        col = tile * block + tl.arange(0, block)
-        values = tl.load(noise + frame * ns0 + row * ns1 + col * ns2, col < vocab, other=0)
-        tl.store(out_noise + row * on1 + col * on2, values, col < vocab)
-    if tile == 0:
-        tl.store(out_positions + row * op0, tl.load(positions + row * ps0 + frame * ps1))
-        tl.store(out_slots + row * os0, tl.load(slots + row * ss0 + frame * ss1))
-        tl.store(out_lengths + row * ol0, tl.load(lengths + row * ls0 + frame * ls1))
+    tl.store(out_positions + row * op0, tl.load(positions + row * ps0 + frame * ps1))
+    tl.store(out_slots + row * os0, tl.load(slots + row * ss0 + frame * ss1))
+    tl.store(out_lengths + row * ol0, tl.load(lengths + row * ls0 + frame * ls1))
 
 
-def upload_frame(
-    cursor: torch.Tensor,
-    narrow: CUDANarrowStep,
-    workspace: TalkerCudaKStepState,
-    mini: TalkerCudaKStepState,
-) -> None:
+def _upload_group(cursor, step_inputs, step_outputs):
+    positions, slots, lengths = step_inputs
+    out_positions, out_slots, out_lengths = step_outputs
+    _upload_frame[(positions.size(0),)](
+        cursor,
+        positions,
+        slots,
+        lengths,
+        out_positions,
+        out_slots,
+        out_lengths,
+        *positions.stride(),
+        *slots.stride(),
+        *lengths.stride(),
+        out_positions.stride(0),
+        out_slots.stride(0),
+        out_lengths.stride(0),
+        num_warps=4,
+    )
+
+
+def upload_frame(cursor: torch.Tensor, narrow: CUDANarrowStep) -> None:
     """Select the current frame without host-side slicing or device reads."""
-    source, target = workspace.exponential_noise, mini.exponential_noise
     copied = set()
-    first = True
     for name, metadata in narrow.metadata.items():
         slots, lengths = narrow.layer_steps.get(name, (narrow.step_slots, narrow.step_seq_lens))
         key = (id(metadata.slot_mapping), id(metadata.seq_lens), id(slots), id(lengths))
         if key in copied:
             continue
         copied.add(key)
-        _upload_frame[(narrow.rows, triton.cdiv(source.shape[-1], 256) if first else 1)](
+        _upload_group(
             cursor,
-            narrow.step_positions,
-            slots,
-            lengths,
-            narrow.positions,
-            metadata.slot_mapping,
-            metadata.seq_lens,
-            source,
-            target,
-            *narrow.step_positions.stride(),
-            *slots.stride(),
-            *lengths.stride(),
-            narrow.positions.stride(0),
-            metadata.slot_mapping.stride(0),
-            metadata.seq_lens.stride(0),
-            *source.stride(),
-            target.stride(1),
-            target.stride(2),
-            vocab=source.shape[-1],
-            write_noise=first,
-            block=256,
-            num_warps=4,
+            (narrow.step_positions, slots, lengths),
+            (narrow.positions, metadata.slot_mapping, metadata.seq_lens),
         )
-        first = False
 
 
 @triton.jit(do_not_specialize=["token_frame_stride", "emit_frame_stride", "stop_frame_stride"])
@@ -181,3 +159,32 @@ def collect_frame(
         block=256,
         num_warps=4,
     )
+
+
+def warmup_frame_io(
+    device: torch.device, dtype: torch.dtype, frames: int, hidden_size: int, eos: int, fused: bool, max_rows: int
+) -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import TalkerCudaKStepState
+
+    cursor = torch.zeros((), dtype=torch.long, device=device)
+    for rows in (1, 2, 16):
+        if rows > max_rows:
+            break
+        state = TalkerCudaKStepState.allocate(rows, frames, device)
+        state.warmup_native_prelude(eos, enabled=fused)
+        positions = torch.zeros((rows, frames), dtype=torch.long, device=device)
+        lengths = torch.ones_like(positions, dtype=torch.int32)
+        outputs = tuple(value.new_empty((rows,)) for value in (positions, positions, lengths))
+        _upload_group(cursor, (positions, positions, lengths), outputs)
+        state.advance(state.last_tokens.clone(), 0, eos)
+        hidden = torch.zeros((rows, hidden_size), dtype=dtype, device=device)
+        stop = hidden.new_zeros((rows, 2))
+        collect_frame(
+            cursor,
+            hidden,
+            stop,
+            state,
+            state,
+            hidden.new_empty((rows, frames, hidden_size)),
+            stop.new_empty((rows, frames, 2)),
+        )

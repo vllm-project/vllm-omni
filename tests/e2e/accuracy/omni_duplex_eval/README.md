@@ -4,7 +4,7 @@ The MiniCPM-o nightly runs **120 `PR_correction` samples at concurrency 8**,
 generates responses once, then evaluates those same responses. Performance
 timing ends before judging. MiniCPM requires complete generation and judging
 and a finite correction success rate. MiniCPM-o skips the per-session
-`client_ttft_ms` / `client_ttfp_ms` gates (native duplex may finish audio
+`client_ttfp_ms` gate (native duplex may finish audio
 without a non-empty transcript); run-level `required_duplex_metrics` still
 require some samples for the batch.
 
@@ -194,11 +194,19 @@ The job uses the shared benchmark's server and client latency metrics.
 See [benchmark timing definitions](../../../../docs/cli/bench/serve.md)
 for their measurement origins.
 
-Server TTFT and Audio TTFP record the first text and audio output independently.
-When both first appear in one model output, they share an observation timestamp.
-This occurred in all 66 sessions of the H800 reference, giving equal means of
-277.978 ms. These describe the response output boundary; Thinker token timing
-is available separately in the per-response `stage0_tokens` metrics.
+Server TTFT is the native-append start to the first non-empty Thinker text,
+including when MiniCPM-o holds that transcript until Code2Wav and does not emit
+it on the protocol wire. The engine records that observation once per producer
+turn on the resident Stage-0 request (first-writer-wins); a later protocol
+packet then fills TTFP only. Server TTFP is the same origin to the first audio
+packet, so TTFT is slightly earlier than TTFP by the Talker and Code2Wav
+first-chunk delay. Qwen3-Omni does not set this pre-protocol observation and
+keeps protocol-first-text TTFT. Flattened `duplex_response_ttft_ms` still
+pools both origins; `duplex_response_thinker_ttft_ms` and
+`duplex_response_fallback_ttft_ms` split them. Client envelope fields such as
+`response_created_to_first_text_ms` still follow the protocol packet, which
+carries transcript and PCM together. Engine-side Thinker token timing remains
+in the per-response `stage0_tokens` metrics.
 
 Session E2EL and request throughput include real-time input replay.
 Audio RTF retains the benchmark's documented generation-window-to-output-

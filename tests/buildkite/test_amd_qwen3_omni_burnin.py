@@ -32,7 +32,7 @@ JOB_SPECS = {
         "source_group": "omni_qwen3_omni_function",
         "artifact": "artifacts/rocm-qwen3-omni-function-expansion/**/*",
         "gpus": "2",
-        "tests": "28",
+        "tests": "11",
         "results": "0",
         "marks": "full_model and rocm and MI325 and cards_2",
         "target": "tests/e2e/online_serving/test_qwen3_omni_expansion.py",
@@ -55,7 +55,7 @@ JOB_SPECS = {
     "Qwen3-Omni No-Async-Chunk Perf": {
         "pool": "mi300_2",
         "timeout": 300,
-        "source_group": ["omni_qwen3_omni_perf", "ci_rocm"],
+        "source_group": ["omni_qwen3_omni_perf", "ci_rocm", "omni_gpu_workers"],
         "artifact": "artifacts/rocm-qwen3-omni-no-async-chunk-perf/**/*",
         "gpus": "2",
         "tests": "4",
@@ -68,7 +68,7 @@ JOB_SPECS = {
     "Qwen3-Omni Async-Chunk Perf": {
         "pool": "mi300_2",
         "timeout": 180,
-        "source_group": ["omni_qwen3_omni_perf", "ci_rocm"],
+        "source_group": ["omni_qwen3_omni_perf", "ci_rocm", "omni_gpu_workers"],
         "artifact": "artifacts/rocm-qwen3-omni-async-chunk-perf/**/*",
         "gpus": "2",
         "tests": "6",
@@ -110,7 +110,11 @@ def test_qwen3_omni_nightly_job_contracts() -> None:
         artifact = expected["artifact"]
         assert isinstance(artifact, str)
         assert step["agent_pool"] == expected["pool"]
-        assert step["depends_on"] == "amd-build"
+        if label == "Qwen3-Omni Async-Chunk Perf":
+            assert step["depends_on"] == nightly["Qwen3-Omni No-Async-Chunk Perf"]["key"]
+            assert step["allow_dependency_failure"] is True
+        else:
+            assert step["depends_on"] == "amd-build"
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["grade"] == ("Blocking" if label == "Qwen3-Omni Multi-Replica Correctness" else "NonBlocking")
         assert step["timeout_in_minutes"] == expected["timeout"]
@@ -172,7 +176,7 @@ def test_runner_requires_complete_artifacts_and_clean_teardown() -> None:
     assert "--assert-baseline" not in source
 
 
-def test_aiter_smoke_requires_three_distinct_server_configurations() -> None:
+def test_aiter_smoke_requires_distinct_server_configurations() -> None:
     step = _pipeline_steps(NIGHTLY_PIPELINE)["Qwen3-Omni AITER-on Smoke"]
     assert step["grade"] == "Blocking"
     assert step["agent_pool"] == "mi300_2"
@@ -181,11 +185,11 @@ def test_aiter_smoke_requires_three_distinct_server_configurations() -> None:
     assert enable == "export VLLM_ROCM_USE_AITER=1"
     command, runner, cards, count, timeout, artifact, *nodes, flag, marks = shlex.split(run)
     assert (command, runner) == ("bash", ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh")
-    assert (cards, count, timeout) == ("2", "3", "75m")
+    assert (cards, count, timeout) == ("2", "2", "75m")
     assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
-    target = "tests/e2e/online_serving/test_qwen3_omni_expansion.py::test_text_to_text_audio_001"
-    assert nodes == [f"{target}[{param}]" for param in ("default", "async_chunk", "batch_token_2048")]
-    assert (flag, marks) == ("-m", "full_model and rocm and MI325 and cards_2")
+    target = "tests/e2e/online_serving/test_qwen3_omni_expansion.py::test_text_audio_to_text_audio_002"
+    assert nodes == [f"{target}[{param}]" for param in ("async_chunk", "batch_token_2048")]
+    assert (flag, marks) == ("-m", "(full_model or slow) and rocm and MI325 and cards_2")
 
 
 def test_runner_is_a_dependency_of_function_and_perf_jobs() -> None:

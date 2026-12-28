@@ -295,8 +295,10 @@ def test_duplex_eval_runs_fixed_c1_subset_before_c8_on_both_platforms():
         assert len(ids) == len(set(ids)) == 16
         assert "duplex_busy_rtf" in c1["required_duplex_metrics"]
         subsets.append(ids)
-    cuda_ids, npu_ids = subsets
-    assert cuda_ids == npu_ids
+    # CUDA, NPU and the MI325 copy of the CUDA entry share one c1 subset.
+    cuda_ids, *other_ids = subsets
+    assert len(other_ids) == 2
+    assert all(ids == cuda_ids for ids in other_ids)
 
 
 def test_combined_artifact_enters_performance_report(tmp_path):

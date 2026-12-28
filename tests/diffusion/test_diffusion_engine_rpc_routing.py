@@ -20,6 +20,7 @@ engine's busy-loop thread:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import queue
 import threading
 import time
@@ -29,11 +30,12 @@ from typing import Any
 
 import pytest
 
+from vllm_omni.diffusion import diffusion_engine as diffusion_engine_module
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode, _RpcTask
-from vllm_omni.diffusion.sched import RequestScheduler
+from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler
 from vllm_omni.diffusion.sched.interface import RequestBatchSamplingParamsKey
-from vllm_omni.diffusion.worker.utils import RunnerOutput
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 
 # Default values for every batch-key field, so SimpleNamespace-based
 # sampling_params satisfy ``RequestScheduler._build_sampling_params_key``'s attribute lookups.
@@ -788,6 +790,83 @@ async def test_cancelled_future_does_not_kill_busy_loop():
         _stop_engine(engine)
 
 
+class _CancelledAtDeliveryFuture:
+    def cancelled(self) -> bool:
+        return False
+
+    def done(self) -> bool:
+        return False
+
+    def set_result(self, result: Any) -> None:
+        raise concurrent.futures.InvalidStateError("cancelled at delivery")
+
+    def set_exception(self, exc: BaseException) -> None:
+        raise concurrent.futures.InvalidStateError("cancelled at delivery")
+
+
+def _rpc_delivery_engine(rpc):
+    engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine._cv = threading.Condition()
+    engine.executor = SimpleNamespace(collective_rpc=rpc)
+    return engine
+
+
+def test_rpc_reply_delivery_ignores_future_cancelled_after_done_check():
+    engine = _rpc_delivery_engine(lambda **kwargs: ["ok"])
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=None,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+    )
+    engine._run_rpc_task(task)
+
+
+def test_rpc_error_delivery_ignores_future_cancelled_after_done_check():
+    def fail(**kwargs):
+        raise RuntimeError("boom")
+
+    engine = _rpc_delivery_engine(fail)
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=None,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+    )
+    engine._run_rpc_task(task)
+
+
+def test_rpc_timeout_delivery_ignores_future_cancelled_after_done_check():
+    engine = _rpc_delivery_engine(lambda **kwargs: ["ok"])
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=time.monotonic() - 1,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+    )
+    engine._run_rpc_task(task)
+
+
+def test_expired_interaction_delivery_ignores_future_cancelled_after_done_check():
+    engine = _rpc_delivery_engine(lambda **kwargs: ["ok"])
+    task = _RpcTask(
+        method="ping",
+        args=(),
+        kwargs=None,
+        deadline=None,
+        unique_reply_rank=0,
+        future=_CancelledAtDeliveryFuture(),
+        interaction_state=SimpleNamespace(is_finished=lambda: True),
+    )
+    engine._run_rpc_task(task)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [ValueError, RuntimeError])
 async def test_native_kv_reservation_error_wakes_stream_without_killing_busy_loop(error_type):
@@ -1098,6 +1177,71 @@ async def test_keep_pause_during_batching_wait_holds_the_batch():
     finally:
         sched.admission_open.set()
         _stop_engine(engine)
+
+
+@pytest.mark.parametrize("fill_batch", [False, True], ids=["stable-window", "batch-full"])
+def test_abort_during_batching_wait_is_never_dispatched(monkeypatch, fill_batch: bool) -> None:
+    scheduler = RequestScheduler()
+    scheduler.initialize(
+        OmniDiffusionConfig(max_num_seqs=2, request_batch_max_wait_ms=500.0, diffusion_attention_schedule=None)
+    )
+    engine = _make_engine_with_loop(None, scheduler=scheduler, start_loop=False)
+    now = 0.0
+    interrupted = False
+    waves: list[list[str]] = []
+
+    def submit(request_id: str) -> asyncio.Queue[DiffusionOutput]:
+        request = _make_request(request_id)
+        request.sampling_params.emit_request_lifecycle = True
+        scheduler.add_request(request)
+        output: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+        engine._out_streams[request_id] = output
+        return output
+
+    cancelled = submit("cancelled")
+    peer = None
+
+    def wait(timeout=None):
+        nonlocal interrupted, now, peer
+        if interrupted:
+            assert not scheduler.has_requests()
+            engine.stop_event.set()
+            return
+        interrupted = True
+        assert scheduler.get_request_state("cancelled").status == DiffusionRequestStatus.WAITING
+        engine.abort("cancelled")
+        if fill_batch:
+            peer = submit("peer")
+        else:
+            now = 0.125
+
+    def execute(scheduled):
+        request_ids = scheduled.scheduled_request_ids
+        waves.append(list(request_ids))
+        return BatchRunnerOutput.from_list(
+            [RunnerOutput(request_id=rid, finished=True, result=DiffusionOutput(output=rid)) for rid in request_ids]
+        )
+
+    monkeypatch.setattr(
+        diffusion_engine_module, "time", SimpleNamespace(monotonic=lambda: now, perf_counter=time.perf_counter)
+    )
+    monkeypatch.setattr(engine._cv, "wait", wait)
+    monkeypatch.setattr(engine, "execute_fn", execute)
+    engine._busy_loop()
+
+    assert waves == ([["peer"]] if fill_batch else [])
+    terminal = cancelled.get_nowait()
+    assert terminal.finished and terminal.aborted and not terminal.request_started
+    assert cancelled.empty()
+    assert scheduler.get_request_state("cancelled") is None
+    if fill_batch:
+        assert peer is not None
+        started = peer.get_nowait()
+        assert started.request_started and not started.finished
+        completed = peer.get_nowait()
+        assert completed.finished and not completed.aborted and completed.output == "peer"
+        assert peer.empty()
+        assert scheduler.get_request_state("peer") is None
 
 
 @pytest.mark.asyncio

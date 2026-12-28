@@ -49,7 +49,7 @@ Scheduler / current input batch
 ```
 
 The producer is `OmniModelState.run_preprocess` in
-`vllm_omni/worker_v2/model_states/omni_model_state.py`, called by the V2 runner.
+`vllm_omni/worker/model_states/omni_model_state.py`, called by the V2 runner.
 The model state gathers current prompt lengths and computed-token counts from
 native request state and the input batch. Platform-specific model states must
 preserve this interface; device-specific execution needs its own validation.

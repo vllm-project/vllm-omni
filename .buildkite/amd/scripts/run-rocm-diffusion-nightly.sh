@@ -19,6 +19,8 @@ run_level=${ROCM_DIFFUSION_RUN_LEVEL:-full_model}
 (( $# > 0 ))
 artifact_dir="${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/${artifact_name}"
 mkdir -p "$artifact_dir"
+# Tests may copy small diagnostic outputs here; the step uploads this directory.
+export ROCM_DIFFUSION_ARTIFACT_DIR="$artifact_dir"
 
 # Fixtures own server shutdown. Independently detect lingering processes, even
 # after pytest fails or times out; preserve the original failure status.

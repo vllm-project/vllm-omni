@@ -27,6 +27,7 @@ from vllm_omni.engine.duplex.messages import (
     TouchDuplexSessionMessage,
 )
 from vllm_omni.engine.duplex.plugin import DuplexModelPlugin, validate_duplex_replica_policy
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -279,7 +280,7 @@ def test_orchestrator_receives_real_frontend_identity_and_exposes_warmup_budget(
     received = {}
     orchestrator = SimpleNamespace(
         replica_placement=SimpleNamespace(live_group_count=2),
-        session_manager=SimpleNamespace(admission_limit=16),
+        session_manager=SimpleNamespace(admission_limit=16, weight_sync_fence=DuplexWeightSyncFence()),
     )
 
     def create(**kwargs):
@@ -326,7 +327,10 @@ def test_duplex_runtime_uses_tokenizer_owner_model_config(monkeypatch):
     configs = [object(), object(), object(), object()]
     engine.stage_pools = [SimpleNamespace(stage_vllm_config=SimpleNamespace(model_config=config)) for config in configs]
     received = {}
-    orchestrator = SimpleNamespace(replica_placement=None, session_manager=SimpleNamespace(admission_limit=1))
+    orchestrator = SimpleNamespace(
+        replica_placement=None,
+        session_manager=SimpleNamespace(admission_limit=1, weight_sync_fence=DuplexWeightSyncFence()),
+    )
 
     def create(**kwargs):
         received.update(kwargs)
