@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import threading
 from collections.abc import Callable
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from vllm.distributed.weight_transfer.base import WeightTransferUpdateRequest
 from vllm.lora.request import LoRARequest
 
 from tests.engine.duplex.test_process_engine import fake_factory
@@ -647,6 +649,9 @@ async def test_weight_sync_entry_points_refuse_while_a_session_has_appended_data
             assert (error.code, error.retryable, error.session_id) == ("weight_sync_sessions_open", True, None)
             assert name in str(error)
             assert handle.session_id in str(error)
+        with pytest.raises(DuplexSessionError) as excinfo:
+            await omni.update_weights(request=WeightTransferUpdateRequest(update_info={"chunk": 0}))
+        assert excinfo.value.code == "weight_sync_sessions_open"
         assert calls == {name: [] for name in _WEIGHT_SYNC_CALLS}
         assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": [handle.session_id]}
     finally:
@@ -999,3 +1004,60 @@ async def test_the_process_backend_syncs_unfenced_with_one_warning_per_process(
         assert excinfo.value.code == "unsupported_operation"
     finally:
         await omni.aclose()
+
+
+@pytest.mark.asyncio
+async def test_duplex_update_weights_matches_async_omni_contract(monkeypatch) -> None:
+    assert inspect.signature(DuplexOmni.update_weights) == inspect.signature(AsyncOmni.update_weights)
+    omni, _ = _make_omni(monkeypatch)
+    update_calls: list[tuple[object, ...]] = []
+
+    async def rpc(method: str, args: tuple[object, ...] = ()) -> bool:
+        if method == "update_weights":
+            update_calls.append(args)
+        return True
+
+    monkeypatch.setattr(omni, "_weight_transfer_rpc", rpc)
+    payload = {"update_id": "update-1", "names": ["w0"]}
+    typed_request = WeightTransferUpdateRequest(update_info=payload)
+    try:
+        await omni.start_weight_update("update-1")
+        await omni.update_weights(payload)
+        await omni.update_weights(request=payload)
+        await omni.update_weights(update_info=payload)
+        await omni.update_weights(typed_request)
+        await omni.update_weights(request=typed_request)
+        await omni.finish_weight_update("weights-1", update_id="update-1")
+
+        assert update_calls == [({"names": ["w0"]},)] * 5
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_duplex_update_weights_invalid_payloads_leave_fence_clean(monkeypatch) -> None:
+    omni, _ = _make_omni(monkeypatch)
+    calls = _patch_weight_sync_base(monkeypatch, omni)
+    try:
+        for active in (False, True):
+            if active:
+                await omni.start_weight_update("update-1")
+            invalid_calls = (
+                (TypeError, lambda: omni.update_weights()),
+                (TypeError, lambda: omni.update_weights(request=None)),
+                (TypeError, lambda: omni.update_weights(update_info=None)),
+                (TypeError, lambda: omni.update_weights(request={}, update_info={})),
+                (ValueError, lambda: omni.update_weights([{"names": ["w0"]}])),
+                (
+                    ValueError,
+                    lambda: omni.update_weights(request=WeightTransferUpdateRequest(update_info=[{"names": ["w0"]}])),
+                ),
+            )
+            for error_type, call in invalid_calls:
+                with pytest.raises(error_type):
+                    await call()
+                assert calls["update_weights"] == []
+                assert omni.duplex_weight_sync_state() == {"armed": active, "dirty": False, "sessions": []}
+    finally:
+        omni.shutdown()
