@@ -1,5 +1,7 @@
 # MAGI-2
 
+<img src="https://recipes.vllm.ai/providers/sand-ai.jpeg" alt="Sand AI" width="64" height="64" align="right">
+
 Generate video with stereo audio from text, a first frame or media
 references using [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2).
 For `sand-ai/MAGI-2-preview`, use the [Preview guides](../MAGI-2-preview/README.md).
@@ -44,6 +46,15 @@ Every worker needs access to all five directories.
 | `ear_vae/pretrained_weight/` | `ear_vae_44k.pyt` |
 
 ## Generate a video
+
+**We highly recommend the [MAGI-2 prompt-writing skill](https://github.com/vllm-project/vllm-omni/blob/main/.agents/skills/magi2-prompt-writing/SKILL.md) for text-to-video and first-frame image-to-video.**
+vLLM-Omni sends your prompt to the model as written. Give the skill your
+idea, clip duration and, for image-to-video, the first frame. It produces
+a structured JSON caption with timing, camera movement and sound.
+
+Save the caption as `caption.json` and replace the example's `-F 'prompt=...'`
+with `-F 'prompt=<caption.json'`. Keep prompts that use `ref_1`, `ref_2`
+or other numbered references unchanged.
 
 1. Start the server in the [guide for your hardware](#choose-a-server-configuration).
 2. In another terminal on the same host, [submit a text prompt and download the MP4](MAGI-2-requests.md#text). No media files are needed.

@@ -519,6 +519,15 @@ guide: |
 
   ## Client usage
 
+  **We highly recommend the [MAGI-2 prompt-writing skill](https://github.com/vllm-project/vllm-omni/blob/main/.agents/skills/magi2-prompt-writing/SKILL.md) for text-to-video and first-frame image-to-video.**
+  vLLM-Omni sends your prompt to the model as written. Give the skill your
+  idea, clip duration and, for image-to-video, the first frame. It produces
+  a structured JSON caption with timing, camera movement and sound.
+
+  Save the caption as `caption.json` and replace the example's `-F 'prompt=...'`
+  with `-F 'prompt=<caption.json'`. Keep prompts that use `ref_1`, `ref_2`
+  or other numbered references unchanged.
+
   Wait for `GET /health` to return 200. Choose **Text** and run **cURL**
   in a second terminal on the same machine. The response goes into
   `t2va.job.json`.
