@@ -14,6 +14,7 @@ import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
@@ -194,6 +195,9 @@ def make_runner(
     )
     runner.device = torch.device("cpu")
     runner.pipeline = pipeline
+    runner.diffusion_kv_backend = DiffusionKVModelRunnerBackend(
+        vllm_config=SimpleNamespace(), od_config=runner.od_config, device=runner.device
+    )
     runner.ar_diffusion_kv_config = ARDiffusionKVConfig(
         enable=True,
         gpu_memory_fraction=gpu_memory_fraction,
@@ -232,6 +236,53 @@ def commit_one_block(runner: ARDiffusionModelRunner, session_id: str, kv_branch:
     ctx.ensure_video_slots(torch.device("cpu"))
     state.commit_paged_context(kv_branch)
     return state
+
+
+def test_runner_owns_contiguous_pages_and_stable_slot_views():
+    runner = make_runner(CapablePipeline(lingbot_like_spec()))
+    cache = runner.kv_cache
+    backend = runner.diffusion_kv_backend
+    first, second = (backend.layer_storage(i) for i in range(2))
+    assert first.keys is cache.key_cache(0)
+    assert second.values is cache.value_cache(1)
+    assert first.keys.shape == (cache.num_blocks_total, BLOCK, 4, 64)
+    page_bytes = cache.spec.page_size_bytes * cache.num_layers
+    assert cache.num_blocks_total * page_bytes == cache.num_blocks * page_bytes + cache.scratch_reserved_bytes
+    assert first.keys.untyped_storage().data_ptr() != first.values.untyped_storage().data_ptr()
+    for left, right, slots in (
+        (first.keys, second.keys, cache._k_pools),
+        (first.values, second.values, cache._v_pools),
+    ):
+        assert left.untyped_storage().nbytes() == cache.num_blocks_total * page_bytes // 2
+        assert left.untyped_storage().data_ptr() == right.untyped_storage().data_ptr()
+        assert right.storage_offset() == left.numel()
+        assert left[0].count_nonzero() == right[0].count_nonzero() == 0
+        assert slots[1].data_ptr() == right.data_ptr()
+        assert slots[1]._dynamo_static_input_type in ("guarded", "unguarded")
+        slots[1][BLOCK + 1].fill_(7)
+        assert (right[1, 1] == 7).all()
+
+    pointers = [tensor.data_ptr() for tensor in cache._k_pools + cache._v_pools]
+    for session in ("a", "b", "c"):
+        commit_one_frame(runner, session, "main")
+        assert [tensor.data_ptr() for tensor in cache._k_pools + cache._v_pools] == pointers
+
+
+def test_worker_retries_after_partial_page_allocation(monkeypatch):
+    runner = make_runner(CapablePipeline(lingbot_like_spec()), preallocate=False)
+    blocks = runner.diffusion_kv_backend.block_cache
+
+    def fail_on_second_slot(tensor):
+        if blocks.key_slots:
+            raise RuntimeError("failed to register slot")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch._dynamo, "mark_static_address", fail_on_second_slot)
+        with pytest.raises(RuntimeError, match="failed to register slot"):
+            runner._preallocate_kv_cache(available_bytes=1 << 28)
+    assert not blocks.layers and not blocks.key_slots and not blocks.value_slots
+    runner._preallocate_kv_cache(available_bytes=1 << 28)
+    assert len(blocks.layers) == runner.kv_cache.num_layers
 
 
 def test_ar_runner_rejects_pipeline_without_capability():
@@ -1316,6 +1367,7 @@ def test_reload_uses_replacement_pipeline_kv_window():
     runner = make_runner(CapablePipeline(spec))
     assert (runner.kv_cache.spec.window_chunks, runner.kv_cache.spec.sink_chunks) == (5, 1)
     runner.close_weight_runtime()
+    assert not runner.diffusion_kv_backend.block_cache.layers
 
     runner.pipeline = CapablePipeline(replace(spec, window_frames=6, sink_frames=0))
     runner._preallocate_kv_cache(available_bytes=1 << 28)

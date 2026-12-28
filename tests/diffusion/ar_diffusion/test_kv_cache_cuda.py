@@ -16,6 +16,8 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockCache
 from vllm_omni.experimental.ar_diffusion.kv_cache import allocate_kv_pool_with_views
 
 BLOCK = 16
@@ -187,7 +189,10 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
         dtype=torch.bfloat16,
         device=device,
     )
+    blocks = DiffusionKVBlockCache()
+    blocks.initialize(DiffusionKVBlockLayout(2, num_blocks, BLOCK, heads, dim), torch.bfloat16, device)
     separate = compiled_pool_allocations(k_pools[0], v_pools[0])
+    separate += compiled_pool_allocations(blocks.key_slots[1], blocks.value_slots[1])
     assert clone_numel not in separate, (
         f"the compiled graph allocates a {clone_numel}-element buffer, so the pool is being cloned "
         f"rather than written in place: {separate} (control saw {control})"

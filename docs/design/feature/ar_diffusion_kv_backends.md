@@ -29,6 +29,20 @@ release transfer ownership of pages or slots inside those pools; they do not
 create and destroy the backing GPU tensors on every logical operation.
 Backend-specific staging growth and model-private conditioning remain explicit.
 
+### Worker storage
+
+For window and segmented history, `DiffusionKVModelRunnerBackend` owns two
+contiguous tensors, one for K and one for V. Each has shape
+`[1, local layers, physical blocks, tokens per block, local heads, head dim]`.
+The leading axis is the single history plane. Separate K and V allocations let
+Inductor update both inputs of the paged write operation in place.
+
+`ARDiffusionKVCache` assigns managed block IDs locally. The allocation also
+covers scratch blocks and private superpages. Each layer exposes the same
+[page views as the native diffusion cache](diffusion_paged_kv_cache.md#worker-storage)
+and a fixed pair of flat slot views. The worker marks the actual slot tensors
+as static once at initialization and releases them on model unload.
+
 ## History lifecycle
 
 `KVCacheLifecycle[OwnerT]` distinguishes request computation completion from

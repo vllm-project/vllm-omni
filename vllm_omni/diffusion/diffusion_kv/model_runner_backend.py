@@ -29,6 +29,7 @@ from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
     DiffusionPagedAttentionRowBinding,
     DiffusionPagedAttentionRuntime,
 )
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockCache, DiffusionKVBlockStorage
 from vllm_omni.platforms import current_omni_platform
 
 DiffusionKVIdentity = tuple[str, int | None, str | None]
@@ -62,6 +63,7 @@ class DiffusionKVModelRunnerBackend:
         self.vllm_config = vllm_config
         self.od_config = od_config
         self.device = device
+        self.block_cache = DiffusionKVBlockCache()
         self.kv_cache_config: KVCacheConfig | None = None
         self.kv_caches: list[torch.Tensor | list[torch.Tensor]] = []
         self.block_tables: BlockTables | None = None
@@ -189,6 +191,15 @@ class DiffusionKVModelRunnerBackend:
                 f"Diffusion paged attention currently supports only strict Ulysses; got ulysses_mode={ulysses_mode!r}"
             )
         return ulysses_degree
+
+    def layer_storage(self, layer: str | int) -> DiffusionKVBlockStorage:
+        """Look up a named native layer or a rank-local AR layer index."""
+        if isinstance(layer, int):
+            return self.block_cache.layers[layer]
+        storage = self._kv_cache_layer_adapters[layer].kv_storage
+        if storage is None:
+            raise RuntimeError(f"Diffusion KV layer {layer!r} has no bound storage")
+        return storage
 
     @property
     def kv_caches_by_layer(self) -> dict[str, torch.Tensor]:

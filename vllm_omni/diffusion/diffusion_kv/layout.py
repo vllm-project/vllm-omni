@@ -18,6 +18,7 @@ before ``plan_kv_cache`` runs.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor, compute_layout_strides
@@ -33,6 +34,25 @@ DEFAULT_DIFFUSION_KV_CACHE_LAYOUT = KVCacheLayout.LBNHC
 # Block-outermost counterpart, for a paged backend whose kernel really does read
 # K/V pages by the runtime block stride.
 BLOCK_STRIDE_DIFFUSION_KV_CACHE_LAYOUT = KVCacheLayout.BLNHC
+
+
+@dataclass(frozen=True)
+class DiffusionKVBlockLayout:
+    """Logical shape of K or V. The AR window uses a single plane."""
+
+    num_layers: int
+    num_blocks: int
+    tokens_per_block: int
+    num_heads: int
+    head_dim: int
+
+    def __post_init__(self) -> None:
+        if min(self.shape) <= 0:
+            raise ValueError("Diffusion K/V storage dimensions must be positive")
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (1, self.num_layers, self.num_blocks, self.tokens_per_block, self.num_heads, self.head_dim)
 
 
 def resolve_diffusion_kv_cache_layout(

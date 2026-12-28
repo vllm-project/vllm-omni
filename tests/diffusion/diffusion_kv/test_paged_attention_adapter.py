@@ -18,6 +18,7 @@ from tests.helpers.kv_layout import layout_for_backend
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.layer import Attention, DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv import paged_attention_adapter as adapter_module
+from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
 from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
     DiffusionPagedAttentionAdapter,
     DiffusionPagedAttentionMetadata,
@@ -1333,6 +1334,31 @@ def test_layer_adapter_accepts_platform_native_backend_and_uses_rank_local_heads
     assert native_layer.num_heads == 4
     assert native_layer.num_kv_heads == 2
     assert native_layer.spec.num_kv_heads == 2
+    backend = DiffusionKVModelRunnerBackend(vllm_config=config, od_config=SimpleNamespace(), device=torch.device("cpu"))
+    backend._kv_cache_layer_adapters["layer"] = native_layer
+    backing = torch.zeros(3, 2, 16, 2, 16, dtype=torch.float16)
+    cache = backing[:, 1].transpose(1, 2)
+    native_layer.bind_kv_cache(cache)
+    storage = backend.layer_storage("layer")
+    assert backend.kv_caches_by_layer["layer"] is cache
+    assert storage.keys.shape == storage.values.shape == (3, 16, 2, 8)
+    assert storage.keys.stride() == storage.values.stride() == backing[:, 1].stride()
+    storage.keys[1, 5].fill_(7)
+    storage.values[1, 5].fill_(9)
+    assert (backing[1, 1, 5, :, :8] == 7).all()
+    assert (backing[1, 1, 5, :, 8:] == 9).all()
+    assert backing[:, 0].count_nonzero() == 0
+    with pytest.raises(ValueError, match="local attention geometry"):
+        native_layer.bind_kv_cache(cache[:, :1])
+    assert backend.layer_storage("layer") is storage
+    for layout in ("LBNHC", "LBHNC"):
+        config.cache_config.kv_cache_layout = layout
+        split = torch.zeros(2, 3, 16, 2, 8)
+        native_layer.bind_kv_cache(split if layout == "LBNHC" else split.transpose(2, 3))
+        backend.layer_storage("layer").values[2, 3, 1].fill_(11)
+        assert (split[1, 2, 3, 1] == 11).all()
+    native_layer.kv_cache = None
+    assert native_layer.kv_storage is None
     # 0.29: the flag no longer rides on the spec, it selects the layout.
     assert layout_for_backend(native_layer.attn_backend).is_block_outermost is True
     assert native_layer._q_scale_float == 1.0

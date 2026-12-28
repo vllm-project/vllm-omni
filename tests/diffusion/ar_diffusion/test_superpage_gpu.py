@@ -217,6 +217,9 @@ def test_runner_superpage_selection(monkeypatch, page, version, expected):
     assert runner.kv_cache.block_size == expected
     assert runner.kv_cache.visibility_block_size == 16
     assert runner.kv_cache.superpage_size == (page if expected == page else 0)
+    cache = runner.kv_cache
+    physical = runner.diffusion_kv_backend.layer_storage(0).keys.shape[0]
+    assert physical == cache.num_blocks + cache.scratch_num_blocks + cache.superpage_private_pages
 
 
 @pytest.mark.cpu

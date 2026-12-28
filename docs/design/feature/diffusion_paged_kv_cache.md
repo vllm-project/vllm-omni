@@ -102,6 +102,16 @@ flowchart LR
 atomically allocates the internal sequences for one request, then publishes
 `DiffusionKVMetadata` over the Worker-owned physical pool.
 
+### Worker storage
+
+`DiffusionKVModelRunnerBackend.layer_storage()` exposes the K and V pages of
+each named native layer in `[block, token, head, channel]` order. The adapter
+builds these views when vLLM binds the cache. They share the original tensor's
+storage and preserve its physical strides, including interleaved layers. Native
+attention and KV transfer receive the original tensor. The
+[AR worker](ar_diffusion_kv_backends.md#worker-storage) uses the same page
+interface with rank-local layer indices.
+
 ### Request lifecycle
 
 1. **Admission:** preprocessing creates one logical sequence per CFG branch;
