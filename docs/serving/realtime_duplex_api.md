@@ -726,6 +726,22 @@ Stage 2 enables the three-code silence prefix and turn-start smoothing
 by default. For checkpoints trained with the earlier empty-buffer policy,
 set `additional_config.tts_silence_prefix` to `false` on that stage.
 
+#### Ascend Flow replay
+
+On Ascend, a deployment with an NPU-capable StepAudio2 decoder can enable
+`additional_config.code2wav_enable_npu_graph` on stage 2 to replay the
+causal Flow model for non-final chunks. This option defaults to `false`.
+`additional_config.code2wav_max_npu_graphs` limits the number of captured
+shapes per worker (default 8). Set it to 0 to disable capture. Each graph
+retains device buffers for the input and history. Unseen shapes beyond the
+limit and final chunks use eager execution. If capture fails, restart the
+worker with graph replay disabled.
+
+The standard duplex profile enables FP16 Flow. Set stage 2
+`additional_config.tts_flow_fp16` to `false` for an FP32 comparison.
+The CUDA graph flag has no effect on Ascend. Changing precision can change
+speech quality. Compare outputs on your own prompts before deployment.
+
 #### Switching to turn-based speech
 
 The same `minicpmo_5_5.yaml` also serves turn-based chat completions and TTS.
