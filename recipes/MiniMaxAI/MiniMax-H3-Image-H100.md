@@ -165,6 +165,14 @@ headroom on your host.
   two ranks and was faster on H200 (5.6 s against 8.6 s for rank-local).
   The text encoder must stay `rank-local`: under text-encoder TP its ranks
   hold different shards.
+- When offloading the text encoder, the language tower starts on CPU even
+  if online DiT quantization uses the accelerator. This also applies to
+  legacy offload flags. In module mode, the offloader moves the tower to
+  the accelerator when it sets up the runtime hooks.
+- When explicitly offloading only the DiT, each participating rank builds
+  the language tower on its local device. In the standard BF16 load path,
+  the language projections stay there during weight post-processing.
+  Both policies preserve vision initialization and its FP32 rotary frequencies.
 - `layer_options.dit.resident_layers` above zero runs but is not qualified:
   24 resident blocks took about 15 s per step on H200, slower than streaming
   every block.

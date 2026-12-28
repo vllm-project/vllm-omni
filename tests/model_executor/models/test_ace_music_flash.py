@@ -27,6 +27,39 @@ from vllm_omni.model_executor.models.ace_music_flash.timeline import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("backend", ["fla", "bundled", "fallback"])
+def test_gdn_backend_selection(monkeypatch, backend):
+    from vllm_omni.model_executor.models.ace_music_flash import dit_tower as tower
+
+    standalone = "fla.ops.gated_delta_rule"
+    bundled = "vllm.third_party.flash_linear_attention.ops.chunk"
+    kernels = {standalone: lambda: None, bundled: lambda: None}
+    if backend != "fla":
+        del kernels[standalone]
+    if backend == "fallback":
+        del kernels[bundled]
+
+    def load(module):
+        if module not in kernels:
+            raise ImportError(module)
+        return SimpleNamespace(chunk_gated_delta_rule=kernels[module])
+
+    monkeypatch.setattr(tower, "importlib", SimpleNamespace(import_module=load))
+    monkeypatch.setattr(tower, "find_spec", lambda name: None)
+    monkeypatch.setattr(tower.qwen, "chunk_gated_delta_rule", None, raising=False)
+    expected_name = {
+        "fla": "fla.chunk_gated_delta_rule",
+        "bundled": f"{bundled}.chunk_gated_delta_rule",
+        "fallback": "torch_gdn",
+    }[backend]
+    for _ in range(3):
+        _, kernel, _, name = tower._resolve_gdn_kernels(torch.device("cuda"))
+        assert kernel is kernels.get(standalone, kernels.get(bundled, tower.qwen.torch_chunk_gated_delta_rule))
+        assert name == expected_name
+    assert tower.qwen.chunk_gated_delta_rule is None
+    assert tower._resolve_gdn_kernels(torch.device("cpu"))[1] is tower.qwen.torch_chunk_gated_delta_rule
+
+
 class _IdentityTower(nn.Module):
     def positions(self, length: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         t = torch.arange(length, dtype=dtype)
@@ -257,7 +290,7 @@ def test_model_state_concurrent_stage_tracking_and_preemption(monkeypatch) -> No
     import numpy as np
 
     import vllm_omni.model_executor.models.ace_music_flash.loop_lm as loop_lm_mod
-    import vllm_omni.worker_v2.model_states.omni_mamba_hybrid as omni_mamba_hybrid_mod
+    import vllm_omni.worker.model_states.omni_mamba_hybrid as omni_mamba_hybrid_mod
 
     class _StubOmniMambaHybridModelState:
         def __init__(self, vllm_config, model, encoder_cache, device) -> None:

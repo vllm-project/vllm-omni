@@ -274,7 +274,12 @@ async def test_short_overlap_commit_keeps_identity_and_listen_only_speech(policy
         )
         await h.settle()
         # An in-progress VAD utterance defers barge-in until commit.
-        await h.run(replace(append_audio(samples=8000), hints={"vad": {"speech_started": False}}))
+        await h.run(
+            replace(
+                append_audio(samples=8000),
+                hints={"vad": {"speech_started": False, "speech_active": True}},
+            )
+        )
         events = await h.run(Commit(final=True, create_response=True, event_id="second-commit"))
         committed = next(e.to_realtime() for e in events if e.type == "input_audio_buffer.committed")
         assert committed["item_id"] != item_id
@@ -986,11 +991,15 @@ async def test_rejected_mixed_append_preserves_buffer_and_byte_accounting():
 
 
 @pytest.mark.asyncio
-async def test_silent_audio_camera_commit_uses_visual_entry_and_releases_bytes():
+@pytest.mark.parametrize("with_vad", [False, True])
+async def test_silent_audio_camera_commit_uses_visual_entry_and_releases_bytes(with_vad: bool):
     h = await open_joyai(asr=True, modalities=("text",))
     try:
+        if with_vad:
+            h.runner.control._detector = _ScriptedDetector([TurnDetectionResult(is_speech=False, speech_active=False)])
         await h.run(AppendAudio(audio=bytes(16000 * 2), format="pcm16", sample_rate_hz=16000, video_frames=(frame(),)))
-        await h.run(Commit(final=True, create_response=True))
+        events = await h.run(Commit(final=True, create_response=True))
+        assert any(event.type == "input_audio_buffer.committed" for event in events), events
         assert len(h.port.submissions) == 1
         assert h.port.submissions[0].context.stage_id == 1
         assert "audio" not in h.port.submissions[0].prompt["multi_modal_data"]

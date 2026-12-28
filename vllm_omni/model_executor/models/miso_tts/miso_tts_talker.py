@@ -331,7 +331,6 @@ class MisoTTSTalkerForConditionalGeneration(nn.Module):
             flags.append(done)
             # Sessions are released in on_requests_finished once the scheduler finishes the request.
         self._ar_last_chunk_flags = flags
-        # Include done flag in multimodal_output so connector knows when to finish
         return OmniOutput(text_hidden_states=hidden, multimodal_outputs={"codes": {"audio": codes}, "done": flags})
 
     def on_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:
