@@ -15,8 +15,12 @@ from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_talker import Mo
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+class _Owner(SimpleNamespace):
+    pass
+
+
 def early_state():
-    owner = SimpleNamespace(
+    owner = _Owner(
         model=SimpleNamespace(audio_pad_token_id=16, audio_assistant_slot_token_id=7),
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096, logits_processors=None)),
     )

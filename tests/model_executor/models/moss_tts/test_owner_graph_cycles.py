@@ -9,9 +9,7 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
-import torch
 
-from tests.model_executor.models.moss_tts.test_local_model_state import _state
 from vllm_omni.model_executor.models.moss_tts.first_audio_state import MossEarlyFirstAudioState
 from vllm_omni.model_executor.models.moss_tts.local_model_state import MossLocalModelState
 from vllm_omni.model_executor.models.moss_tts.reference_encoder import MossReferenceEncoder
@@ -30,7 +28,8 @@ def test_local_model_state_releases_first_audio_decoder_without_gc():
         graph = _StandinGraph()
         graph_ref = weakref.ref(graph)
         decoder = SimpleNamespace(graph=graph)
-        state = _state(MossLocalModelState, torch.device("cpu"))
+        # Isolate the first-audio cycle from the separate MTPState back-reference.
+        state = object.__new__(MossLocalModelState)
         state._early_first_audio = MossEarlyFirstAudioState(state, decoder)
         early_ref = weakref.ref(state._early_first_audio)
 
