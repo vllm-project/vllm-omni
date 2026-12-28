@@ -98,7 +98,7 @@ def apply_rotary_pos_emb(pos, t):
         return t * pos.cos() + rotate_half(t) * pos.sin()
 
 
-# sinc, kaiser_sinc_filter1d removed, now in common.alias_free_activation
+# sinc, kaiser_sinc_filter1d removed — now in common.alias_free_activation
 
 
 # --------------- Basic Layers ---------------
@@ -291,14 +291,14 @@ class ConvPositionEmbed(nn.Module):
 # --------------- Anti-aliasing (BigVGAN) ---------------
 
 
-# LowPassFilter1d, UpSample1d, DownSample1d, Activation1d removed,
+# LowPassFilter1d, UpSample1d, DownSample1d, Activation1d removed —
 # now provided by common.alias_free_activation.AliasFreeActivation1d
 
 
 # --------------- Activations ---------------
 
 
-# SnakeBeta removed, now in common.snake_activation (with alpha_logscale support)
+# SnakeBeta removed — now in common.snake_activation (with alpha_logscale support)
 
 
 # --------------- Attention ---------------

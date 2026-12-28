@@ -8,6 +8,7 @@ import warnings
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch.nn.attention import SDPBackend
 
 from tests.helpers.mark import hardware_test
@@ -30,10 +31,27 @@ def test_cuda_backends_excludes_flash():
     assert set(MultiHeadAttention(hidden_size=64, num_heads=4).cuda_backends) == _BASE_BACKENDS
 
 
-@pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="CUDA required")
+# is_cuda() counts GPUs through NVML, so it stays true when CUDA_VISIBLE_DEVICES hides them;
+# torch.cuda.is_available() alone is also true on ROCm.
+@pytest.mark.skipif(not (current_omni_platform.is_cuda() and torch.cuda.is_available()), reason="CUDA required")
 @hardware_test(res={"cuda": "L4"})
 @torch.inference_mode()
-def test_cuda_attention_does_not_warn_about_sdp_kernel():
+def test_cuda_attention_does_not_warn_about_sdp_kernel(monkeypatch):
+    backends = []
+    sdpa = F.scaled_dot_product_attention
+
+    def record_backends(*args, **kwargs):
+        backends.append(
+            {
+                "flash": torch.backends.cuda.flash_sdp_enabled(),
+                "efficient": torch.backends.cuda.mem_efficient_sdp_enabled(),
+                "math": torch.backends.cuda.math_sdp_enabled(),
+                "cudnn": torch.backends.cuda.cudnn_sdp_enabled(),
+            }
+        )
+        return sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", record_backends)
     attn = MultiHeadAttention(hidden_size=64, num_heads=4).to("cuda")
     x = torch.randn(1, 8, 64, device="cuda")
 
@@ -42,3 +60,4 @@ def test_cuda_attention_does_not_warn_about_sdp_kernel():
         out = attn(x)
 
     assert out.shape == x.shape
+    assert backends == [{"flash": False, "efficient": True, "math": True, "cudnn": True}]
