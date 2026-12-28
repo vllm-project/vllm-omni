@@ -16,7 +16,7 @@ from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_
 from vllm_omni.config.stage_config import StageExecutionType
 from vllm_omni.diffusion import output_formatter
 from vllm_omni.diffusion.data import DiffusionOutput
-from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
+from vllm_omni.diffusion.models.bagel.bagel_transformer import BagelRotaryEmbedding, NaiveCache
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelPipeline
 from vllm_omni.diffusion.models.sensenova_vision import single_stage as snv_single_stage
 from vllm_omni.diffusion.models.sensenova_vision.pipeline_sensenova_vision import (
@@ -46,6 +46,29 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, pytest.mark.cpu]
 
 def _pipeline() -> SenseNovaVisionPipeline:
     return object.__new__(SenseNovaVisionPipeline)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sensenova_rotary_precision_under_autocast(dtype):
+    config = SimpleNamespace(hidden_size=3584, num_attention_heads=28, rope_theta=1_000_000.0)
+    model = SimpleNamespace(config=config, rotary_emb=BagelRotaryEmbedding(config))
+    pipeline = _pipeline()
+    pipeline.bagel = SimpleNamespace(
+        language_model=SimpleNamespace(model=model), config=SimpleNamespace(), latent_pos_embed=SimpleNamespace()
+    )
+    positions = torch.tensor([[0, 182, 255, 256, 257, 274, 281, 8191]])
+    x = torch.zeros(1, dtype=dtype)
+    expected = model.rotary_emb(x, positions)
+
+    pipeline._apply_sensenova_vision_defaults()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = model.rotary_emb(x, positions)
+        assert torch.is_autocast_enabled("cpu")
+
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.dtype == dtype
+        assert not torch.equal(result[:, 3], result[:, 4])
+        torch.testing.assert_close(result, reference, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("source", ["mode", "sensenova_vision_mode", "extras"])

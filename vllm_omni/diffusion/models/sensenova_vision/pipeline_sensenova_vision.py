@@ -4,8 +4,9 @@
 
 SenseNova-Vision is a Bagel fork; the denoising model, VAE, and ViT are
 weight-compatible with the BAGEL integration.  This pipeline subclasses
-:class:`BagelPipeline` and overrides only the SenseNovaVision checkpoint defaults:
+:class:`BagelPipeline` with SenseNova-Vision-specific behavior:
 
+- FP32 rotary position calculations under autocast
 - ``max_latent_size=64`` (BAGEL ships 32)
 - ``vit_max_num_patch_per_side=70``
 - VAE image transform ``ImageTransform(1024, 512, 16)``
@@ -26,7 +27,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
-from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
+from vllm_omni.diffusion.models.bagel.bagel_transformer import BagelRotaryEmbedding, NaiveCache
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelGenParams, BagelPipeline
 from vllm_omni.diffusion.models.sensenova_vision.single_stage import SenseNovaVisionSingleStageMixin
 from vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision import (
@@ -106,12 +107,22 @@ def build_sensenova_vision_diffusion_output(
     )
 
 
+class SenseNovaVisionRotaryEmbedding(BagelRotaryEmbedding):
+    """Keep RoPE angles in FP32 as in the reference Qwen2 implementation."""
+
+    def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # Autocast can downcast the frequency matmul despite FP32 operands,
+        # giving adjacent positions such as 256 and 257 identical rotations.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return super().forward(x, position_ids)
+
+
 class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
     """SenseNova-Vision-7B-MoT diffusion pipeline.
 
     Subclasses :class:`BagelPipeline` and reuses the entire BAGEL weight
-    loading / denoising machinery.  Only the SenseNovaVision checkpoint defaults
-    differ; these are applied in :meth:`__init__` and per-request mode
+    loading / denoising machinery. The rotary embedding and checkpoint defaults
+    are set in :meth:`__init__` and per-request mode
     defaults are applied in :meth:`forward` via ``extra_args``.
 
     The diffusion stage reads the checkpoint directly. :meth:`__init__` constructs
@@ -177,6 +188,9 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
     def _apply_sensenova_vision_defaults(self) -> None:
         """Force SenseNovaVision defaults on the loaded Bagel core after init."""
         bagel = self.bagel
+        model = bagel.language_model.model
+        with torch.device(model.rotary_emb.inv_freq.device):
+            model.rotary_emb = SenseNovaVisionRotaryEmbedding(model.config)
         bagel.max_latent_size = self._sensenova_vision_max_latent_size
         if hasattr(bagel.config, "max_latent_size"):
             bagel.config.max_latent_size = self._sensenova_vision_max_latent_size
