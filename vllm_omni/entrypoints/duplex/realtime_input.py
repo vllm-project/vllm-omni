@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from vllm_omni.engine.duplex.commands import DuplexCommand, DuplexCommandError
 from vllm_omni.engine.duplex.events import error_event
 from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
-from vllm_omni.protocol.duplex import RealtimeInputDefaults
+from vllm_omni.protocol.duplex import PCM16InputStream, RealtimeInputDefaults
 
 if TYPE_CHECKING:
     from starlette.websockets import WebSocket
@@ -83,7 +83,11 @@ def parse_resume_request(event: Mapping[str, object]) -> ResumeRequest | None:
 
 @dataclass
 class RealtimeEnvelope:
-    """Per-connection Realtime wire policy (no session state)."""
+    """Per-connection Realtime wire policy (no session state).
+
+    ``input_stream`` resamples this connection's appends; a reconnect starts a
+    new one.
+    """
 
     default_model: str | None = None
     #: ``?resume=1`` / ``?autostart=0``: the first message must be ``session.resume``/``session.update``.
@@ -91,6 +95,7 @@ class RealtimeEnvelope:
     opened: bool = False
     autostarted_default_session: bool = False
     defaults: RealtimeInputDefaults = field(default_factory=RealtimeInputDefaults)
+    input_stream: PCM16InputStream = field(default_factory=PCM16InputStream)
 
     @classmethod
     def from_query_params(cls, query_params: Mapping[str, str] | WebSocket) -> RealtimeEnvelope:
@@ -163,7 +168,7 @@ class RealtimeEnvelope:
         enqueued, including while the pump is still sending an earlier event
         (:meth:`apply_accepted_session`).
         """
-        return translate_realtime_command(payload, defaults=self.defaults)
+        return translate_realtime_command(payload, defaults=self.defaults, input_stream=self.input_stream)
 
     def apply_accepted_session(self, session_payload: Mapping[str, object]) -> None:
         """Apply wire defaults from a successful ``session.updated`` (or open)."""

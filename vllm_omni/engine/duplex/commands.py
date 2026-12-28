@@ -35,7 +35,7 @@ from vllm_omni.protocol.duplex import commands as _duplex_wire
 from vllm_omni.protocol.duplex.commands import RealtimeCommand
 
 if TYPE_CHECKING:
-    from vllm_omni.protocol.duplex import RealtimeInputDefaults
+    from vllm_omni.protocol.duplex import PCM16InputStream, RealtimeInputDefaults
 
 
 class DuplexCommandError(RealtimeProtocolError):
@@ -289,6 +289,7 @@ def command_from_realtime(
     payload: Mapping[str, object],
     *,
     defaults: RealtimeInputDefaults | None = None,
+    input_stream: PCM16InputStream | None = None,
 ) -> DuplexCommand:
     """Translate one OpenAI Realtime client event into a command.
 
@@ -296,12 +297,13 @@ def command_from_realtime(
     handled by the transport; this function only validates and maps the
     payload shape. ``defaults`` carries the audio format / sample rate / VAD
     defaults the session declared, so every transport decodes an append the
-    same way. Raises :class:`DuplexCommandError` for malformed or unsupported
+    same way. ``input_stream`` keeps the transport's resampling state between
+    appends. Raises :class:`DuplexCommandError` for malformed or unsupported
     payloads.
     """
     from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
 
-    return translate_realtime_command(payload, defaults=defaults)
+    return translate_realtime_command(payload, defaults=defaults, input_stream=input_stream)
 
 
 __all__ = [

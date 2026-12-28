@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""OpenAI Realtime client events -> :class:`DuplexCommand` (stateless).
+"""OpenAI Realtime client events -> :class:`DuplexCommand`.
 
 This module is the *duplex binding* of the shared Realtime codec. Parsing,
 validating and decoding a client event is not duplex-specific and lives in
@@ -16,7 +16,9 @@ Everything that needs per-session state (input-buffer emptiness for commits,
 response-id fallbacks for cancels, conversation-item lookups, VAD) is resolved
 by the session runner through the helpers on
 :class:`~vllm_omni.engine.duplex.realtime_events.RealtimeProjectionState`;
-the commands produced here carry the raw client intent only.
+the commands produced here carry the raw client intent only. The one state a
+caller brings is the :class:`~vllm_omni.protocol.duplex.PCM16InputStream` that
+resamples its appends.
 
 The shared names re-exported at the bottom are a compatibility surface for
 existing importers. The canonical definitions are in
@@ -55,6 +57,7 @@ from vllm_omni.protocol.duplex import (
     REALTIME_INPUT_AUDIO_FORMATS,
     REALTIME_INPUT_HINT_KEYS,
     REALTIME_OUTPUT_AUDIO_FORMATS,
+    PCM16InputStream,
     RealtimeInputDefaults,
     RealtimeProtocolCapabilities,
     RealtimeProtocolError,
@@ -121,10 +124,11 @@ def build_append_audio(
     *,
     defaults: RealtimeInputDefaults,
     hints_source: Mapping[str, object] | None = None,
+    stream: PCM16InputStream | None = None,
 ) -> AppendAudio:
     """Decode one audio append (shared codec) and pack it as the duplex command."""
     try:
-        decoded = decode_audio_append(event, defaults=defaults, hints_source=hints_source)
+        decoded = decode_audio_append(event, defaults=defaults, hints_source=hints_source, stream=stream)
     except RealtimeProtocolError as exc:
         raise DuplexCommandError(str(exc), code=exc.code, event_id=exc.event_id) from exc
     return AppendAudio(
@@ -147,14 +151,28 @@ def translate_realtime_command(
     payload: Mapping[str, object],
     *,
     defaults: RealtimeInputDefaults | None = None,
+    input_stream: PCM16InputStream | None = None,
 ) -> DuplexCommand:
     """Map one OpenAI Realtime client event onto a :class:`DuplexCommand`.
+
+    ``input_stream`` resamples the appends of one input buffer. A command that
+    seals or drops that buffer resets it, so its audio cannot reach the next one.
 
     Raises :class:`DuplexCommandError` for malformed or unsupported payloads.
     ``session.resume`` and ``session.event_ack`` are transport concerns and are
     rejected with ``code="unknown_event"``.
     """
-    defaults = defaults or RealtimeInputDefaults()
+    command = _translate(payload, defaults or RealtimeInputDefaults(), input_stream)
+    if input_stream is not None and isinstance(command, Commit | ClearInput | CancelInput | BargeIn):
+        input_stream.reset()
+    return command
+
+
+def _translate(
+    payload: Mapping[str, object],
+    defaults: RealtimeInputDefaults,
+    input_stream: PCM16InputStream | None,
+) -> DuplexCommand:
     event_type = payload.get("type")
     event_id = cast("str", payload.get("event_id")) if isinstance(payload.get("event_id"), str) else None
     if not isinstance(event_type, str):
@@ -210,7 +228,7 @@ def translate_realtime_command(
         )
 
     if event_type == "input_audio_buffer.append":
-        return build_append_audio(dict(payload), defaults=defaults)
+        return build_append_audio(dict(payload), defaults=defaults, stream=input_stream)
 
     if event_type in {"input_audio_buffer.commit", "input.commit"}:
         final = payload.get("final", True)

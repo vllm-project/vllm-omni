@@ -33,7 +33,7 @@ from vllm_omni.clients.duplex import DuplexClientBase, DuplexConnectionError, Se
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.duplex_omni import DuplexOmni, DuplexSessionHandle
-    from vllm_omni.protocol.duplex import RealtimeInputDefaults
+    from vllm_omni.protocol.duplex import PCM16InputStream, RealtimeInputDefaults
 
 __all__ = ["InlineDuplexClient"]
 
@@ -60,12 +60,16 @@ class InlineDuplexClient(DuplexClientBase):
         #: Caller-supplied open budget; ``None`` leaves the engine default in force.
         self._open_timeout_s = handshake_timeout_s
         self._handle: DuplexSessionHandle | None = None
+        self._input_stream: PCM16InputStream | None = None
         self._pump_task: asyncio.Task[None] | None = None
         self._handshake_pending = False
 
     # -- transport hooks ------------------------------------------------------
 
     async def _open(self) -> None:
+        from vllm_omni.protocol.duplex import PCM16InputStream
+
+        self._input_stream = PCM16InputStream()
         # The handle's first event is ``session.created``; the pump delivers
         # it through ``_dispatch`` where the base handshake is waiting.
         session_payload = self.config.to_session_payload(model=self.model)
@@ -104,7 +108,7 @@ class InlineDuplexClient(DuplexClientBase):
         from vllm_omni.engine.duplex.events import error_event
 
         try:
-            command = command_from_realtime(payload, defaults=self._input_defaults())
+            command = command_from_realtime(payload, defaults=self._input_defaults(), input_stream=self._input_stream)
         except DuplexCommandError as exc:
             await self._dispatch(
                 error_event(exc.code, str(exc), event_id=exc.event_id or payload.get("event_id")).to_realtime()

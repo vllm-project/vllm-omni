@@ -307,6 +307,17 @@ async def test_handshake_adopts_server_allocated_session_id(make_rig):
 
 
 @pytest.mark.asyncio
+async def test_inline_client_resamples_its_appends_as_one_stream():
+    client, omni = make_inline_client(config=SessionConfig(input_audio=AudioFormat("pcm16", 24_000)))
+    async with client:
+        await client.append_audio(struct.pack("<480h", *[8000] * 480))
+        await client.append_audio(bytes(960))
+    loud, silent = (command.audio for command in omni.handles[0].commands)
+    assert (len(loud), len(silent)) == (320 * 4, 320 * 4)
+    assert any(silent[:40]) and not any(silent[80:])
+
+
+@pytest.mark.asyncio
 async def test_handshake_error_raises_protocol_error(make_rig):
     rig = make_rig(handshake={"type": "error", "error": {"code": "unsupported_audio_format", "message": "bad"}})
     with pytest.raises(DuplexProtocolError) as excinfo:

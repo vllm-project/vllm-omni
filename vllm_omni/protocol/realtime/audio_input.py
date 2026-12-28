@@ -11,8 +11,9 @@ are free to use or ignore.
 
 :func:`decode_audio_append` turns that into :class:`RealtimeAudioAppend`, a
 value object: bytes at 16 kHz ``pcm_f32le``, the surviving hints, and a speech
-verdict. It is a pure function of the event plus the session's
-:class:`~vllm_omni.protocol.realtime.session.RealtimeInputDefaults`, so any
+verdict. It is a function of the event, the session's
+:class:`~vllm_omni.protocol.realtime.session.RealtimeInputDefaults` and the
+caller's :class:`~vllm_omni.protocol.realtime.audio.PCM16InputStream`, so any
 consumer decodes an append the same way. Building a consumer's own command
 object out of it is one constructor call --- see
 ``vllm_omni.engine.duplex.realtime_commands.build_append_audio``, which wraps it
@@ -34,7 +35,7 @@ from typing import cast
 
 import numpy as np
 
-from vllm_omni.protocol.realtime.audio import convert_input_audio_to_pcm_f32
+from vllm_omni.protocol.realtime.audio import PCM16InputStream, convert_input_audio_to_pcm_f32
 from vllm_omni.protocol.realtime.errors import RealtimeProtocolError
 from vllm_omni.protocol.realtime.formats import (
     is_supported_realtime_input_format,
@@ -174,6 +175,7 @@ def decode_audio_append(
     *,
     defaults: RealtimeInputDefaults,
     hints_source: Mapping[str, object] | None = None,
+    stream: PCM16InputStream | None = None,
 ) -> RealtimeAudioAppend:
     """Validate and pack one input append (audio and/or video frames).
 
@@ -183,6 +185,9 @@ def decode_audio_append(
     ``hints_source`` is the enclosing payload when the audio arrives inside
     something larger than a bare append --- a ``conversation.item.create``
     audio part, say --- so its hints apply unless the part overrides them.
+
+    ``stream`` carries resampling state from one append to the next. Leave it
+    out for audio that is complete in itself, such as an item's audio part.
 
     Raises :class:`RealtimeProtocolError` for an unsupported format, undecodable
     audio or invalid camera frames.
@@ -240,6 +245,7 @@ def decode_audio_append(
             audio,
             fmt,
             sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int | float) else None,
+            stream=stream,
         )
     except ValueError as exc:
         raise RealtimeProtocolError(str(exc), code="bad_event", event_id=event_id) from exc
@@ -248,7 +254,7 @@ def decode_audio_append(
             audio_bytes = base64.b64decode(cast("str", audio), validate=True)
         except (binascii.Error, ValueError) as exc:
             raise RealtimeProtocolError("input audio is not valid base64", code="bad_audio", event_id=event_id) from exc
-    hints: dict[str, object] = {}
+    hints = {}
     if hints_source is not None:
         copy_realtime_input_hints(hints_source, hints)
     copy_realtime_input_hints(event, hints)

@@ -1988,6 +1988,10 @@ route: send `input_audio_buffer.append` with one of the supported input
 formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 `g711_alaw`).
 
+PCM16 and G.711 appends at another rate are resampled to 16 kHz as one
+continuous stream, so the append size does not change the result. A commit or
+clear starts a new stream.
+
 #### Client to server
 
 | Event type | Tier | Description |

@@ -1206,7 +1206,8 @@ vllm_omni/
 │   │   ├── session.py               session-object readers; RealtimeInputDefaults (append defaults)
 │   │   ├── items.py                 conversation item shape, truncation, transcripts, camera frames
 │   │   ├── audio_input.py           decode_audio_append -> RealtimeAudioAppend; client speech hints
-│   │   ├── audio.py                 PCM / G.711 / WAV decode, resample, re-encode
+│   │   ├── audio.py                 PCM / G.711 / WAV decode, resample, re-encode;
+│   │   │                            PCM16InputStream (resampling state between appends)
 │   │   ├── errors.py                RealtimeProtocolError (the envelope's exception type)
 │   │   └── capabilities.py          RealtimeProtocolCapabilities: what one consumer can serve
 │   └── duplex/                      Tier 2 + Tier 3, and the one door a duplex consumer uses
@@ -1471,6 +1472,16 @@ for queue updates and the final validity check before delivery.
   `ThreadPoolExecutor` owned by the manager, then `plugin.plan_append`, then
   `stage_port.submit`. The worker returns to the mailbox immediately, so a
   later `CancelResponse` is not blocked behind an in-flight append.
+- **One input buffer is one audio stream.** PCM16 and G.711 appends at a rate
+  other than 16 kHz pass through a `PCM16InputStream`. The WebSocket envelope
+  and the inline client each own one, and the runner owns one for typed
+  appends. Its filter state carries over between appends, so append edges add
+  no distortion and uneven appends add no samples. It starts with the filter's
+  look-ahead as silence. Each append therefore still completes its units at
+  once, with the audio at most 1.25 ms late. A client commit, clear,
+  `input.cancel` or barge-in, a rate change and a new connection each start a
+  new stream and drop that last 1.25 ms or less. Audio inside a conversation
+  item is a complete clip and is converted on its own.
 - **Re-validation after every `await`.** A tracked task captures `(epoch,
   turn_id)` when it starts and re-checks them before the stage submit and
   before committing ledgers; a task that finds the epoch advanced rolls back

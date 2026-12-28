@@ -151,7 +151,7 @@ from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
 )
 from vllm_omni.metrics.stats import StageRequestStats
-from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
+from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, PCM16InputStream, convert_input_audio_with_rate
 from vllm_omni.protocol.duplex.action_records import STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION
 
 if TYPE_CHECKING:
@@ -433,6 +433,7 @@ class DuplexSessionRunner:
         self._input_clock_timer: asyncio.TimerHandle | None = None
         self._input_clock_expire_queued = False
         self._input_clock_config: tuple[int, Mapping[str, object]] | None = None
+        self._input_stream = PCM16InputStream()
         self.tool_input = NativeToolInput(self)
 
     # ------------------------------------------------------------------ #
@@ -1495,6 +1496,7 @@ class DuplexSessionRunner:
                 release = reservation.pop_all().close
                 task.add_done_callback(lambda _done: release())
         elif isinstance(command, Commit):
+            self._input_stream.reset()
             session.release_pending_turn()
             if (
                 command.is_speech is False
@@ -1676,6 +1678,7 @@ class DuplexSessionRunner:
         self._emit_events([SessionHeartbeatAck()])
 
     def _discard_buffered_input(self) -> None:
+        self._input_stream.reset()
         model_state = self.model_state
         model_state.audio_buffer.clear()
         self.session.release_buffered_input_bytes()
@@ -2194,6 +2197,7 @@ class DuplexSessionRunner:
                         audio,
                         fmt,
                         sample_rate_hz=sample_rate_hz,
+                        stream=self._input_stream,
                     )
                 except ValueError as exc:
                     self._refuse_append("bad_event", str(exc), event)
