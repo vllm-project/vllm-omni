@@ -2375,12 +2375,12 @@ class TestTTSMethods:
         assert calls[1].seed is not None and calls[1].seed != calls[0].seed
 
     @pytest.mark.asyncio
-    async def test_batch_item_seeded_generation_error_fails_without_retry(
+    async def test_batch_item_budgeted_generation_error_fails_without_retry(
         self,
         speech_server,
         mocker: MockerFixture,
     ) -> None:
-        """An explicitly seeded batch item is never re-rendered: reproducibility."""
+        """A token-budgeted batch item is never re-rendered: requested budget."""
         from vllm_omni.entrypoints.openai.protocol.audio import (
             BatchSpeechRequest,
             SpeechBatchItem,
@@ -2398,12 +2398,13 @@ class TestTTSMethods:
         speech_server._batch_max_items = 32
 
         batch_resp = await speech_server.create_speech_batch(
-            BatchSpeechRequest(items=[SpeechBatchItem(input="Hello", seed=7)])
+            BatchSpeechRequest(items=[SpeechBatchItem(input="Hello", max_new_tokens=32)])
         )
         assert batch_resp.results[0].status == "error"
         assert "melodization" in batch_resp.results[0].error
         assert batch_resp.failed == 1
         assert len(calls) == 1
+        assert calls[0].max_new_tokens == 32
 
     @pytest.mark.asyncio
     async def test_batch_item_retry_exhaustion_returns_item_error(

@@ -23,6 +23,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import (
     normalize_voxcpm2_text,
     shape_voxcpm2_edge_digits,
     spoken_cjk_count,
+    spoken_units_count,
 )
 from vllm_omni.utils.speaker_cache import validate_voxcpm2_profile
 
@@ -198,27 +199,32 @@ class VoxCPM2Adapter(ARTTSAdapter):
         if audio.size == 0:
             return
         text = request.input or ""
-        cjk = spoken_cjk_count(text, _text_normalizer())
+        normalizer = _text_normalizer()
+        cjk = spoken_cjk_count(text, normalizer)
         if cjk < 2:
             return
+        units = spoken_units_count(text, normalizer)
         duration_s = audio.size / float(sample_rate or 48000)
-        rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
-        s_per_char = duration_s / cjk
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        s_per_unit = duration_s / units
         reasons: list[str] = []
-        if duration_s > cjk * _BADCASE_MAX_S_PER_CHAR + _BADCASE_MARGIN_S:
-            reasons.append(f"melodization {s_per_char:.2f}s/char > {_BADCASE_MAX_S_PER_CHAR}")
-        if cjk >= 3 and duration_s < cjk * _BADCASE_MIN_S_PER_CHAR:
-            reasons.append(f"truncation {s_per_char:.2f}s/char < {_BADCASE_MIN_S_PER_CHAR}")
+        if duration_s > units * _BADCASE_MAX_S_PER_CHAR + _BADCASE_MARGIN_S:
+            reasons.append(f"melodization {s_per_unit:.2f}s/unit > {_BADCASE_MAX_S_PER_CHAR}")
+        if units >= 3 and duration_s < units * _BADCASE_MIN_S_PER_CHAR:
+            reasons.append(f"truncation {s_per_unit:.2f}s/unit < {_BADCASE_MIN_S_PER_CHAR}")
         if rms < _BADCASE_SILENCE_RMS:
             reasons.append(f"silence rms={rms:.4f} < {_BADCASE_SILENCE_RMS}")
         if reasons:
+            retry_eligible = request.seed is None and request.max_new_tokens is None
             logger.warning(
-                "VoxCPM2 badcase guard rejected audio for request: %.80s (%s); scheduling retry",
+                "VoxCPM2 badcase guard rejected audio for request: %.80s (%s); %s",
                 text,
                 "; ".join(reasons),
+                "scheduling retry" if retry_eligible else "not retrying (seed or token budget set)",
             )
             raise TTSGenerationError(
-                f"VoxCPM2 badcase detected ({'; '.join(reasons)}); retrying generation",
+                f"VoxCPM2 badcase detected ({'; '.join(reasons)}); "
+                + ("retrying generation" if retry_eligible else "not retrying (seed or token budget set)"),
                 retryable=True,
             )
 

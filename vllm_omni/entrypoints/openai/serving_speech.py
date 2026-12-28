@@ -3413,9 +3413,6 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     usage_out=usage_box,
                     has_inline_ref_audio=has_inline_ref_audio,
                 )
-            except TTSGenerationError as e:
-                logger.exception("Batch item %d failed: %s", idx, e)
-                return SpeechBatchItemResult(index=idx, status="error", error=str(e))
             except Exception as e:
                 logger.exception("Batch item %d failed: %s", idx, e)
                 return SpeechBatchItemResult(index=idx, status="error", error=str(e))

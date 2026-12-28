@@ -18,7 +18,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2 import (
     _BADCASE_SILENCE_RMS,
     VoxCPM2Adapter,
 )
-from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import spoken_cjk_count
+from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import spoken_cjk_count, spoken_units_count
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -125,3 +125,36 @@ def test_raw_text_denominator_would_false_reject_the_same_audio(monkeypatch):
     audio = _audio(seconds=5 * 0.75, rms=0.09)
     with pytest.raises(TTSGenerationError, match="melodization"):
         _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request("我有个苹果"))  # 5 spoken chars only
+
+
+def test_spoken_units_count_covers_cjk_and_non_cjk_words():
+    assert spoken_units_count("你好，welcome to our service.", None) == 6
+    assert spoken_units_count("Hello world", None) == 2
+    assert spoken_units_count("我有3个苹果", _FakeNormalizer()) == 6
+    assert spoken_units_count("我有3个苹果", None) == 6
+
+
+def test_mixed_language_speech_passes_with_non_cjk_units():
+    # 2 CJK chars + 4 Latin words = 6 units: 2.5 s exceeds the old 2-char
+    # melodization bound (1.68 s) but passes the unit-based bound (4.24 s).
+    text = "你好，welcome to our service."
+    audio = _audio(seconds=2.5, rms=0.09)
+    _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request(text))
+
+
+def test_mixed_language_melodization_is_still_detected():
+    text = "你好，welcome to our service."
+    audio = _audio(seconds=5.0, rms=0.09)
+    with pytest.raises(TTSGenerationError, match="melodization"):
+        _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request(text))
+
+
+def test_rejection_message_reflects_retry_eligibility():
+    text = _cjk(8) + "。"
+    audio = _audio(seconds=8 * 0.80, rms=0.05)
+    with pytest.raises(TTSGenerationError, match="retrying generation"):
+        _ADAPTER.validate_nonstreaming_audio(audio, _SR, _request(text))
+    with pytest.raises(TTSGenerationError, match="not retrying"):
+        _ADAPTER.validate_nonstreaming_audio(audio, _SR, OpenAICreateSpeechRequest(input=text, seed=7))
+    with pytest.raises(TTSGenerationError, match="not retrying"):
+        _ADAPTER.validate_nonstreaming_audio(audio, _SR, OpenAICreateSpeechRequest(input=text, max_new_tokens=64))

@@ -162,3 +162,28 @@ def spoken_cjk_count(text: str, normalizer: Any) -> int:
     spoken = shape_voxcpm2_edge_digits(text)
     spoken = normalize_voxcpm2_text(spoken, normalizer)
     return sum(1 for ch in spoken if "\u4e00" <= ch <= "\u9fff")
+
+
+def spoken_units_count(text: str, normalizer: Any) -> int:
+    """Count spoken units of the text VoxCPM2 will actually speak.
+
+    One unit is each CJK character plus each contiguous run of non-CJK
+    alphanumeric characters (a Latin word or a digit run counts as one unit).
+    Mixed-language input therefore gets a duration denominator that scales
+    with its non-CJK speech instead of only its CJK characters.
+    """
+    spoken = shape_voxcpm2_edge_digits(text)
+    spoken = normalize_voxcpm2_text(spoken, normalizer)
+    units = 0
+    in_word = False
+    for ch in spoken:
+        if "\u4e00" <= ch <= "\u9fff":
+            units += 1
+            in_word = False
+        elif ch.isalnum():
+            if not in_word:
+                units += 1
+                in_word = True
+        else:
+            in_word = False
+    return units
