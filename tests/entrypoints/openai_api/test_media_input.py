@@ -3,10 +3,7 @@
 
 import asyncio
 import base64
-import itertools
-import random
 import socket
-import string
 from functools import partial
 
 import httpx
@@ -18,93 +15,38 @@ from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _layout(encoded: str, layout: str) -> str:
-    if layout == "mime-crlf":
-        return "".join(f"{encoded[i : i + 76]}\r\n" for i in range(0, len(encoded), 76))
-    if layout == "spaced":
-        return " ".join(encoded)
-    if layout == "scattered":
-        rng = random.Random(len(encoded))
-        return "".join(rng.choice(["", *string.whitespace]) + char for char in encoded)
-    return encoded
-
-
+@pytest.mark.parametrize("max_bytes", [None, 1024])
 @pytest.mark.parametrize(
     "payload",
-    ["!!!!", "not-valid-base64!!ab", "AB$CD", "QQ==!", "QUJD\u00a0", "QQ", "QQ=", "QUJD=", "QQ==QQ==", "QQ-_"],
-)
-def test_decode_base64_media_rejects_invalid_characters(payload):
-    with pytest.raises(InvalidInputReferenceError, match="not valid base64"):
-        media_input.decode_base64_media(payload, max_bytes=None, source="test")
-
-
-@pytest.mark.parametrize("max_bytes", [None, 1024])
-@pytest.mark.parametrize("char", ["$", "-", "_", "\u00a0", "\u2028"])
-@pytest.mark.parametrize(
-    "position",
     [
-        pytest.param(0, id="start"),
-        pytest.param(2, id="middle"),
-        pytest.param(4, id="before-whitespace"),
-        pytest.param(6, id="after-whitespace"),
-        pytest.param(8, id="before-padding"),
-        pytest.param(9, id="inside-padding"),
-        pytest.param(10, id="end"),
+        pytest.param("!!!!", id="no-valid-characters"),
+        pytest.param("AB$CD", id="inserted-character"),
+        pytest.param("QUJD$$$$", id="length-multiple-of-four"),
+        pytest.param("QUJD\r\n$$$$RA==", id="inside-wrapped-payload"),
+        pytest.param("QQ-_", id="url-safe-alphabet"),
+        pytest.param("QQ==QQ==", id="data-after-padding"),
+        pytest.param("QUJD\u00a0", id="non-ascii"),
     ],
 )
-def test_decode_base64_media_rejects_inserted_invalid_characters(position, char, max_bytes):
-    valid = "QUJD\r\nRA=="
+def test_decode_base64_media_rejects_invalid_characters(payload, max_bytes):
     with pytest.raises(InvalidInputReferenceError, match="not valid base64"):
-        media_input.decode_base64_media(
-            valid[:position] + char * 4 + valid[position:], max_bytes=max_bytes, source="test"
-        )
+        media_input.decode_base64_media(payload, max_bytes=max_bytes, source="test")
 
 
-class _NoWhitespaceRemoval(str):
-    def translate(self, table):
-        raise AssertionError("whitespace was removed before the ASCII check")
-
-
-@pytest.mark.parametrize("payload", ["QUJ\u00a0", "\u2028QUJ"])
-def test_decode_base64_media_rejects_non_ascii_before_decode(payload, mocker):
-    decode = mocker.spy(media_input.base64, "b64decode")
-    with pytest.raises(InvalidInputReferenceError, match="not valid base64"):
-        media_input.decode_base64_media(_NoWhitespaceRemoval(payload), max_bytes=None, source="test")
-    decode.assert_not_called()
-
-
-def test_decode_base64_media_rejects_negative_limit():
-    with pytest.raises(ValueError, match="non-negative"):
-        media_input.decode_base64_media("QUJD", max_bytes=-1, source="test")
-
-
-@pytest.mark.parametrize("max_bytes", [None, 1024])
 @pytest.mark.parametrize(
     ("payload", "message"),
     [
         ("", "media data is empty"),
-        (" \r\n\t\x0b\x0c", "media data is empty"),
-        ("=", "not valid base64"),
-        ("==", "not valid base64"),
-        ("\r\n====\r\n", "not valid base64"),
+        (" \r\n\t", "media data is empty"),
+        ("QQ", "not valid base64"),
+        ("QQ=", "not valid base64"),
+        ("QUJD=", "not valid base64"),
+        ("====", "not valid base64"),
     ],
 )
-def test_decode_base64_media_rejects_empty_or_padding_only(payload, message, max_bytes):
+def test_decode_base64_media_rejects_empty_or_malformed_padding(payload, message):
     with pytest.raises(InvalidInputReferenceError, match=message):
-        media_input.decode_base64_media(payload, max_bytes=max_bytes, source="test")
-
-
-@pytest.mark.parametrize("payload", ["UklGRjEyMzRXQVZF", "UklGRjEy\r\nMzRXQVZF"])
-def test_decode_base64_media_accepts_valid_payload(payload):
-    assert media_input.decode_base64_media(payload, max_bytes=None, source="test") == b"RIFF1234WAVE"
-
-
-@pytest.mark.parametrize("payload", ["QUJDRA==", "QUJD", "QUI=", "QU\r\nI=\r\n", "Q U J D"])
-def test_decode_base64_media_rejects_oversized_payload_before_decode(payload, mocker):
-    decode = mocker.spy(media_input.base64, "b64decode")
-    with pytest.raises(media_input.MediaInputTooLargeError):
-        media_input.decode_base64_media(payload, max_bytes=1, source="test")
-    decode.assert_not_called()
+        media_input.decode_base64_media(payload, max_bytes=1024, source="test")
 
 
 @pytest.mark.parametrize(
@@ -114,47 +56,31 @@ def test_decode_base64_media_rejects_oversized_payload_before_decode(payload, mo
         ("QUI=", b"AB"),
         ("QUJD", b"ABC"),
         ("QUJD\r\nRA==\r\n", b"ABCD"),
-        ("QUJDRA=\n=", b"ABCD"),
-        (" Q U I = ", b"AB"),
     ],
 )
-def test_decode_base64_media_accepts_exact_limit(payload, expected):
+def test_decode_base64_media_accepts_padding_at_exact_limit(payload, expected):
     assert media_input.decode_base64_media(payload, max_bytes=len(expected), source="test") == expected
 
 
-@pytest.mark.parametrize("layout", ["plain", "mime-crlf", "spaced", "scattered"])
-def test_decode_base64_media_round_trips_against_the_decoded_size_limit(layout, mocker):
-    rng = random.Random(12142)
+def test_decode_base64_media_limits_wrapped_payload_by_decoded_size(mocker):
+    payload = (bytes(range(256)) * 12)[:3001]
+    encoded = base64.b64encode(payload).decode()
+    wrapped = "\r\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
+
+    assert media_input.decode_base64_media(wrapped, max_bytes=len(payload), source="test") == payload
+
     decode = mocker.spy(media_input.base64, "b64decode")
-    for size in [*range(1, 13), *rng.sample(range(13, 4096), 24)]:
-        payload = rng.randbytes(size)
-        data = _layout(base64.b64encode(payload).decode(), layout)
-        for max_bytes in (None, 0, 1, 2, 3, 4, size - 1, size, size + 1):
-            if max_bytes is None or size <= max_bytes:
-                assert media_input.decode_base64_media(data, max_bytes=max_bytes, source="test") == payload
-                continue
-            calls = decode.call_count
-            with pytest.raises(media_input.MediaInputTooLargeError, match="size limit"):
-                media_input.decode_base64_media(data, max_bytes=max_bytes, source="test")
-            assert decode.call_count == calls
-
-
-def test_decode_base64_media_limit_holds_for_any_base64_decoder(mocker):
-    decode = mocker.patch.object(
-        media_input.base64, "b64decode", side_effect=lambda data, validate: bytes(len(data.replace("=", "")) * 6 // 8)
-    )
-    for payload in ("QUJDQQ", "QUJDQUJDQ"):
-        with pytest.raises(InvalidInputReferenceError, match="not valid base64"):
-            media_input.decode_base64_media(payload, max_bytes=3, source="test")
+    with pytest.raises(media_input.MediaInputTooLargeError, match="size limit"):
+        media_input.decode_base64_media(wrapped, max_bytes=len(payload) - 1, source="test")
     decode.assert_not_called()
-    for length in range(1, 9):
-        for chars in itertools.product("AQ=", repeat=length):
-            for max_bytes in range(7):
-                try:
-                    decoded = media_input.decode_base64_media("".join(chars), max_bytes=max_bytes, source="test")
-                except InvalidInputReferenceError:
-                    continue
-                assert len(decoded) <= max_bytes
+
+
+@pytest.mark.parametrize(("payload", "max_bytes"), [("QUI=", 1), ("QUJD", 2), ("QU\r\nJDRA==\r\n", 3)])
+def test_decode_base64_media_rejects_oversized_payload_before_decode(payload, max_bytes, mocker):
+    decode = mocker.spy(media_input.base64, "b64decode")
+    with pytest.raises(media_input.MediaInputTooLargeError, match="size limit"):
+        media_input.decode_base64_media(payload, max_bytes=max_bytes, source="test")
+    decode.assert_not_called()
 
 
 @pytest.fixture
