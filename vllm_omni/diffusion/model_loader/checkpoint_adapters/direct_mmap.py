@@ -145,12 +145,22 @@ class _Cosmos3DirectMmapAdapter:
 class _Magi2DirectMmapAdapter:
     """Apply MAGI-2's rank-local MoE-head slices during bounded staging."""
 
+    def __init__(self, pipeline: nn.Module) -> None:
+        self.pipeline = pipeline
+
     def policy_for(
         self,
         runtime_name: str,
         target: torch.Tensor,
     ) -> DirectMmapTensorPolicy:
-        del runtime_name
+        if target.dtype == torch.float8_e4m3fn and runtime_name.endswith((".W_gate_up", ".W_down")):
+            owner_path, parameter_name = runtime_name.rsplit(".", 1)
+            try:
+                owner = self.pipeline.get_submodule(owner_path)
+            except (AttributeError, KeyError):
+                owner = None
+            if owner is None or not hasattr(owner, f"{parameter_name}_scale_inv"):
+                raise ValueError("MAGI-2 online FP8 requires loader-generated expert scales")
         transform = getattr(target, "mmap_weight_transform", None)
         return DirectMmapTensorPolicy(
             transform=transform if callable(transform) else None,
@@ -159,12 +169,13 @@ class _Magi2DirectMmapAdapter:
 
 def get_direct_mmap_adapter(pipeline: nn.Module) -> DirectMmapAdapter | None:
     """Return a loader-owned adapter without requiring a pipeline flag."""
+    from vllm_omni.diffusion.models.magi2.modeling import Magi2Transformer
     from vllm_omni.diffusion.models.magi2.modeling_magi2 import (
         Magi2PreviewTransformer,
     )
 
-    if any(isinstance(module, Magi2PreviewTransformer) for module in pipeline.modules()):
-        return _Magi2DirectMmapAdapter()
+    if any(isinstance(module, (Magi2PreviewTransformer, Magi2Transformer)) for module in pipeline.modules()):
+        return _Magi2DirectMmapAdapter(pipeline)
 
     from vllm_omni.diffusion.models.minimax_h3.encoder import (
         MiniMaxH3Qwen3VLEncoder,

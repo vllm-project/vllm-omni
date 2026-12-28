@@ -57,6 +57,7 @@ class ExecutionOffloadFacts:
     weight_collectives: bool
     text_encoder_allgather: bool
     whole_component_offload: bool
+    requires_version_counters: bool = False
 
 
 class LoadState(enum.Enum):

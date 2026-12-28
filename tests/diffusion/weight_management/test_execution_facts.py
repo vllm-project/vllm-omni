@@ -66,6 +66,8 @@ def test_legacy_execution_facts_match_original_expressions(kwargs):
         text_encoder_allgather=resolved.offloads(TEXT_ENCODER_COMPONENT)
         and resolved.uses_allgather(TEXT_ENCODER_COMPONENT),
         whole_component_offload=resolve_offload_strategy(cfg) is OffloadStrategy.MODEL_LEVEL,
+        requires_version_counters=resolved.strategy
+        in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE),
     )
     assert execution_offload_facts(cfg) == expected
 

@@ -92,6 +92,8 @@ def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
         text_encoder_allgather=resolved.offloads(TEXT_ENCODER_COMPONENT)
         and resolved.uses_allgather(TEXT_ENCODER_COMPONENT),
         whole_component_offload=resolved.strategy is OffloadStrategy.MODEL_LEVEL,
+        requires_version_counters=resolved.strategy
+        in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE),
     )
 
 
