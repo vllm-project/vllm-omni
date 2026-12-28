@@ -97,11 +97,12 @@ def test_thinker_capture_restores_scratch_on_failure(monkeypatch):
     assert not cache.any()
 
 
-@pytest.mark.parametrize("stop", ["exception", "hidden", "kv", "memory"])
+@pytest.mark.parametrize("stop", ["exception", "hidden", "kv", "skip_k", "skip_v", "memory"])
 def test_thinker_second_shape_stop(monkeypatch, stop):
-    cache = torch.zeros(4, 128, 1, 1)
+    cache = torch.arange(4 * 128, dtype=torch.float32).view(4, 128, 1, 1)
     impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, use_bnsd_kv_cache=False)
-    impl.key_cache, impl.value_cache = cache.clone(), cache
+    impl.key_cache, impl.value_cache = cache.clone(), cache.clone()
+    kv = [("layer", c.flatten(0, 1)) for c in (impl.key_cache, impl.value_cache)]
     runner = SimpleNamespace(_thinker_prefill_target_attention={"layer"}, model_config=Mock(get_hidden_size=lambda: 4))
     runner.vllm_config = Mock()
     runner.vllm_config.compilation_config.static_forward_context = {"layer": Mock(impl=impl)}
@@ -111,10 +112,18 @@ def test_thinker_second_shape_stop(monkeypatch, stop):
     monkeypatch.setattr(prefill_graph, "override_forward_context", lambda _: nullcontext())
     monkeypatch.setattr(torch.npu, "Stream", Mock())
     free = prefill_graph.PREFILL_CAPTURE_FREE_BYTES
-    monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(free,), (free,), (free - (stop == "memory"),)]))
+    monkeypatch.setattr(
+        torch.npu, "mem_get_info", Mock(side_effect=[(free,), (free,), (free - (stop == "memory"),), (0,)])
+    )
 
-    def write_values(rows):
-        cache[1:3].view(-1)[: len(rows)].copy_(rows[:, 0])
+    def write_values(rows, fault=None):
+        for column, (_, target) in enumerate(kv):
+            dst = target[128 : 128 + len(rows), 0, 0]
+            values = rows[:, column]
+            if fault == ("skip_k", "skip_v")[column]:
+                dst[:-1].copy_(values[:-1])
+            else:
+                dst.copy_(values.roll(1) if fault == "kv" and column == 1 else values)
 
     def reference(inputs_embeds, **kwargs):
         write_values(inputs_embeds)
@@ -122,19 +131,20 @@ def test_thinker_second_shape_stop(monkeypatch, stop):
 
     def capture(runner, model, embeds, *args, **kwargs):
         second = len(embeds) == 129
+        write_values(embeds)  # Warmup already populated the rows that replay must overwrite.
         graph = Mock()
         if second and stop == "exception":
             graph.replay.side_effect = RuntimeError("replay failed")
         else:
-            graph.replay.side_effect = lambda: write_values(embeds.roll(1, 0) if second and stop == "kv" else embeds)
+            graph.replay.side_effect = lambda: write_values(embeds, stop if second else None)
         hidden = embeds + 1 if second and stop == "hidden" else embeds
-        return SimpleNamespace(graph=graph, hidden=hidden, kv=[("layer", cache.flatten(0, 1))])
+        return SimpleNamespace(graph=graph, hidden=hidden, kv=kv)
 
     runner.model = Mock(side_effect=reference)
     monkeypatch.setattr(prefill_graph, "PrefillGraph", capture)
     prefill_graph.capture_thinker_prefills(runner)
-    assert runner.model.call_count == (2 if stop in ("hidden", "kv") else 1)
-    assert not cache.any()
+    assert runner.model.call_count == (1 if stop in ("exception", "memory") else 2)
+    assert torch.equal(impl.key_cache, cache) and torch.equal(impl.value_cache, cache)
     assert getattr(runner, "_exact_prefill_disabled", False) == (stop != "memory")
     expected = {128} if stop == "memory" else set()
     assert runner._exact_prefill_graphs.keys() == runner._exact_prefill_passed == expected

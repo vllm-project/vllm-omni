@@ -270,7 +270,7 @@ def _disable_thinker_prefills(runner):
     getattr(runner, "_exact_prefill_passed", set()).clear()
 
 
-def _replay(runner, model_inputs, metadata, size, thinker, bucket):
+def _replay(runner, model_inputs, metadata, size, thinker, bucket, *, startup=False):
     context = get_forward_context()
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
     if embeds is None or embeds.dtype != torch.bfloat16 or positions is None or positions.shape != (size,):
@@ -315,6 +315,10 @@ def _replay(runner, model_inputs, metadata, size, thinker, bucket):
                 thinker=thinker,
                 bucket=bucket,
             )
+            if startup:
+                # Warmup wrote the expected KV. Invalidate only the borrowed rows to expose skipped writes.
+                for _, cache in graph.kv:
+                    cache[PREFIX_PAGE : PREFIX_PAGE + size].fill_(float("nan"))
         else:
             if thinker and (
                 graph.skip_compiled != context.skip_compiled
@@ -424,7 +428,7 @@ def _capture_shape(runner, context, names, template, table, size):
         model_intermediate_buffer=[{}],
     )
     with override_forward_context(local):
-        _replay(runner, inputs, metadata, size, True, None)
+        _replay(runner, inputs, metadata, size, True, None, startup=True)
 
 
 def capture_thinker_prefills(runner):

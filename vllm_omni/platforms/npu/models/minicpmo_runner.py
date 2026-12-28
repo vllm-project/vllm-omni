@@ -234,6 +234,9 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             self._omni_kstep_dummy_profile = was_profile
 
     def capture_model(self, *, profile_only: bool = False) -> int:
+        from vllm_omni.platforms.npu.worker.prefill_graph import THINKER_PREFILL_LENGTHS
+
+        max_length = THINKER_PREFILL_LENGTHS[-1]
         config = self.vllm_config
         startup = resolve_prefill_graph_startup(config.additional_config or {}, self.model_config.model_stage)
         result = super().capture_model(profile_only=profile_only)
@@ -250,7 +253,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             or config.speculative_config is None
             or config.speculative_config.method != "ngram"
             or config.speculative_config.num_speculative_tokens != 15
-            or self.max_num_tokens < 160
+            or self.max_num_tokens < max_length
             or self._visual_a16_prefill
             or self._minicpmo_rope_model() is not None
             or getattr(self, "_exact_prefill_graphs", None) is not None
@@ -265,7 +268,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             free = torch.npu.mem_get_info()[0]
             self._capture_thinker_prefills = True
             try:
-                self._dummy_run(160, skip_eplb=True)
+                self._dummy_run(max_length, skip_eplb=True)
             finally:
                 self._capture_thinker_prefills = False
             torch.npu.synchronize()

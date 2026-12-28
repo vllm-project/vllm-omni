@@ -115,12 +115,14 @@ def test_invalid_prefill_graph_startup(thinker_runner, stage, value):
 
 @pytest.mark.parametrize(("after", "expected"), [(80, 120), (110, 100)])
 def test_thinker_capture_dummy_hook(thinker_runner, monkeypatch, after, expected):
+    monkeypatch.setattr(prefill_graph, "THINKER_PREFILL_LENGTHS", range(128, 145))
+    thinker_runner.max_num_tokens = 144
     capture = Mock()
     monkeypatch.setattr(prefill_graph, "capture_thinker_prefills", capture)
     monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(100,), (after,)]))
 
     def dummy_run(size, *, skip_eplb):
-        assert size == 160 and skip_eplb
+        assert size == 144 and skip_eplb
         for dummy in (False, True, True):
             batch = SimpleNamespace(is_dummy=dummy, has_prefill=False)
             assert thinker_runner._call_model({}, input_batch=batch, batch_desc=None) == "ordinary"
