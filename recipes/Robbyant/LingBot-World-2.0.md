@@ -392,8 +392,11 @@ Every streamed chunk carries engine output `metadata["ar_diffusion"]` with
 `session_id`, `request_id`, and `chunk_index`. The request is the session, so
 the two ids are equal and `chunk_index` is contiguous from zero for the whole
 rollout; `applied_event_ids` is always empty on this path. Over
-`WS /v1/realtime/video`, clients read `video.chunk_metadata.generation_chunk_index`
-for the corresponding chunk index.
+`WS /v1/realtime/video`, multi-block requests expose the corresponding index
+in `video.chunk_metadata.generation_chunk_index`. For a single block with no
+interaction events or playback pacing, the completed result omits stream
+metadata and this field is `null`. Use `transport_chunk_index` to order the
+received binary frames, including the trailer.
 
 ## Online FP8 linear layers (experimental)
 
