@@ -715,13 +715,18 @@ def tts2code2wav_async_chunk(
         output_codes = []
     state["codec_end"] = codec_end
     code_flat_numel = len(output_codes)
+    final_text_only = False
     if native_duplex and (code_flat_numel > 0 or (unit_aligned and last_chunk) or (text_without_audio and finished)):
         if pending_text_utf8:
             segment_text_utf8 = torch.frombuffer(bytearray(pending_text_utf8), dtype=torch.uint8)
             pending_text_utf8.clear()
         else:
             segment_text_utf8 = _EMPTY_U8_CPU
+        # A unit-aligned turn can end on units that carry text but no codes.
+        # Flag that text so Code2Wav keeps it instead of dropping a placeholder.
+        final_text_only = bool(unit_aligned and last_chunk and not code_flat_numel and segment_text_utf8.numel())
     elif native_duplex and unit_aligned:
+        # Hold text from a unit without codes until codes or the turn end arrive.
         segment_text_utf8 = None
     if native_duplex and finished:
         state["segment_text_recorded"] = False
@@ -787,7 +792,7 @@ def tts2code2wav_async_chunk(
             llm_output_text_utf8=segment_text_utf8,
             tts_is_last_chunk=flush_pending,
             turn_end=(live_turn_end if live else turn_end) and last_chunk,
-            text_without_audio=text_without_audio,
+            text_without_audio=text_without_audio or final_text_only,
             replace_runtime_additional_information=True,
             ref_audio_sr=ref_audio_sr,
         ),

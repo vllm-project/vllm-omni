@@ -219,6 +219,7 @@ def test_unit_aligned_empty_boundary_only_queues_transcript_once():
     assert send(0, " is").llm_output_text_utf8 is None
     final = send(0, " four.", turn_end=True)
     assert final.last_chunk and final.code_flat_numel == 0
+    assert final.text_without_audio is True
     assert bytes(final.llm_output_text_utf8.tolist()) == b" is four."
 
 
