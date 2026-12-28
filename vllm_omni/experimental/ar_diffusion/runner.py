@@ -27,6 +27,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVCacheSpec,
     ARDiffusionRequestAdmission,
     ARDiffusionRequestRejectedError,
+    SupportsARDiffusionKVConfigValidation,
     SupportsARDiffusionNoisyKV,
     SupportsARDiffusionPipeline,
     SupportsARDiffusionRequestAdmission,
@@ -357,6 +358,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 config = dataclasses.replace(config, superpage_tokens=0)
                 self.ar_diffusion_kv_config = config
         _require_sp_fast_path_page(self.od_config, block_size=block_size, superpage_tokens=config.superpage_tokens)
+        if isinstance(capability, SupportsARDiffusionKVConfigValidation):
+            capability.validate_ar_diffusion_kv_config(config, spec)
         self.kv_cache = ARDiffusionKVCache(
             config,
             num_layers=spec.num_layers,

@@ -38,6 +38,7 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -558,6 +559,26 @@ def test_ar_diffusion_capability_uses_transformer_local_head_geometry() -> None:
     # The stub encoder retains 2 RGB frames at 16x16 and 2 feature frames at 2x2.
     encoder_bytes = (2 * 3 * 16 * 16 + 2 * 16 * 2 * 2) * 4
     assert spec.model_owned_state_bytes_per_session == 960 + 384 + 2 * encoder_bytes + 2_421_248
+
+
+@pytest.mark.parametrize(
+    "field,value", [("window_chunks", 9), ("sink_chunks", 1), ("reset_at_boundary", True), ("superpage_tokens", 128)]
+)
+def test_bsa_rejects_incompatible_resolved_kv_settings(field, value):
+    pipeline = _pipeline(lingbot_pipeline)
+    pipeline.transformer.config.local_attn_size = 9
+    spec = pipeline.ar_diffusion_kv_cache_spec()
+    config = ARDiffusionKVConfig(window_chunks=spec.window_frames, sink_chunks=spec.sink_frames)
+    pipeline.transformer.bsa_keep_ratio = (1, 2)
+    pipeline.validate_ar_diffusion_kv_config(config, spec)
+
+    setattr(config, field, value)
+    with pytest.raises(ValueError, match=field) as exc:
+        pipeline.validate_ar_diffusion_kv_config(config, spec)
+    if field == "window_chunks":
+        assert "window_chunks=6 (checkpoint window 9 - sink 3), got 9" in str(exc.value)
+    pipeline.transformer.bsa_keep_ratio = None
+    pipeline.validate_ar_diffusion_kv_config(config, spec)
 
 
 def test_session_admission_accounts_for_the_streaming_decoder_cache() -> None:
@@ -3370,6 +3391,50 @@ def test_npu_options_reject_unsupported_config_before_loading(settings, message)
     assert not lingbot_pipeline._loader_state.prefetch_calls
 
 
+def test_bsa_reports_unsupported_device_before_cache_geometry(monkeypatch):
+    monkeypatch.setattr(lingbot_pipeline, "get_local_device", lambda: torch.device("cuda"))
+    config = _od_config(
+        step_execution=True,
+        model_config={"lingbot_bsa_keep_ratio": 0.5, "ar_diffusion_width": 1280, "ar_diffusion_height": 768},
+    )
+    with pytest.raises(ValueError, match="Ascend A5"):
+        _pipeline(lingbot_pipeline, od_config=config)
+    assert not lingbot_pipeline._loader_state.prefetch_calls
+
+
+@pytest.mark.parametrize("streaming_only", [False, True])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"lingbot_max_pixel_area": 300000},
+        {"ar_diffusion_width": 1280, "ar_diffusion_height": 768},
+        {"ar_diffusion_width": 0},
+        {"ar_diffusion_height": -16},
+    ],
+)
+def test_dense_stepwise_rejects_invalid_cache_geometry_before_loading(settings, streaming_only):
+    config = _od_config(model_config=settings, step_execution=not streaming_only, streaming_output=streaming_only)
+    with pytest.raises(ValueError, match="cache geometry"):
+        _pipeline(lingbot_pipeline, od_config=config)
+    assert not lingbot_pipeline._loader_state.prefetch_calls
+
+
+@pytest.mark.parametrize(
+    "step_execution,streaming_output,settings",
+    [
+        (True, False, {}),
+        (True, False, {"lingbot_max_pixel_area": 832 * 480}),
+        (False, True, {"lingbot_max_pixel_area": 832 * 480}),
+        (False, False, {"ar_diffusion_width": 1280, "ar_diffusion_height": 768}),
+    ],
+)
+def test_dense_cache_geometry_accepts_boundary_and_ignores_offline_dimensions(
+    step_execution, streaming_output, settings
+):
+    config = _od_config(model_config=settings, step_execution=step_execution, streaming_output=streaming_output)
+    _pipeline(lingbot_pipeline, od_config=config)
+
+
 @pytest.mark.parametrize("mode", ["root_float", "root_uint8_allgather", "root_uint8_p2p"])
 @pytest.mark.parametrize("sharded", [True, False])
 def test_bsa_leaves_pixel_policy_to_streaming_decoder(monkeypatch, mode, sharded):
@@ -3387,6 +3452,9 @@ def test_bsa_leaves_pixel_policy_to_streaming_decoder(monkeypatch, mode, sharded
     config.step_execution = True
     config.model_config.update(
         lingbot_bsa_keep_ratio=0.5,
+        ar_diffusion_width=1280,
+        ar_diffusion_height=768,
+        lingbot_max_pixel_area=1280 * 768,
         lingbot_npu_pixel_output_mode=mode,
         lingbot_vae_spatial_sharding=sharded,
     )

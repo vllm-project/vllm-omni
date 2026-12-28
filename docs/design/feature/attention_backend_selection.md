@@ -149,11 +149,12 @@ resolution path.
 
 On Ascend A5, LingBot-World v2 explicitly opts into the low-level
 `mindiesd` provider through `block_sparse_attn_bshd` in paged attention.
-Generic `AttentionSpec` and registry selection for `method="block_sparse"`
-remain CUDA-only. The provider accepts one BF16 sequence with 128-token
-tiles and head dimension 128. It converts BSHD to TND by removing the
-singleton batch axis, passes separate Q and KV lengths and a contiguous
-four-dimensional int8 mask, and restores the batch axis on output.
+This provider does not enable generic `method="block_sparse"` selection
+on NPU through `AttentionSpec` or the registry. It accepts one BF16
+sequence with 128-token tiles and head dimension 128. It removes the
+singleton batch axis to convert BSHD to TND, passes separate Q and KV
+lengths and a contiguous four-dimensional int8 mask, and restores the
+batch axis on output.
 See [LingBot sparse self-attention](realtime_ar_diffusion.md#lingbot-a5-sparse-self-attention)
 for the paged read layout.
 

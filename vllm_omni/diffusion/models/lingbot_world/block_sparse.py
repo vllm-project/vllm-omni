@@ -99,6 +99,7 @@ def prepare_bsa(
     """
     table = context.block_table
     window = window_frames * tokens_per_frame
+    # Keep paging constraints in sync with LingBotWorldCausalDMDPipeline.validate_ar_diffusion_kv_config().
     if (
         table is None
         or context.sink_tokens != sink_tokens

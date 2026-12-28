@@ -180,6 +180,11 @@ declares:
 - persistent model-owned CUDA bytes per resident session; and
 - the requested resident-session capacity.
 
+After merging deployment overrides and resolving superpage support, the
+runner calls `validate_ar_diffusion_kv_config(config, spec)` on pipelines
+that implement `SupportsARDiffusionKVConfigValidation`. This lets the model
+reject incompatible settings before the runner allocates the KV pools.
+
 The runner computes:
 
 ```text

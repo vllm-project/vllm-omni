@@ -149,6 +149,11 @@ operator. Disable WorldKV, first-block sharing, last-step reuse, superpages
 and leased post-attention. The streaming decoder independently checks
 pixel output eligibility and falls back to native output when needed.
 
+BSA requires the checkpoint's recent window and sink size. Leave
+`ar_diffusion_kv_config.window_chunks` and `sink_chunks` at their defaults
+and keep `reset_at_boundary` disabled. The pipeline checks the effective
+settings after superpage fallback and before KV allocation.
+
 The keep ratio must be in `(0, 1]`. Multiply it by the total number of
 128-token KV blocks and round up. Always keep the blocks covering the
 first latent frame and the three frames of the current chunk, even if
@@ -163,24 +168,26 @@ the top-k selection and mask on every denoising probe and clean KV
 writeback. MindIE-SD applies a single softmax over all retained tokens.
 BSA keeps the full KV cache and can change generated frames.
 
-At revision `266d5b15d`, both modes gathered the same valid KV pages.
-Averaging the median steady-state chunk latency of four cases with
-equal weight gave the following results on eight A5 devices.
+On eight A5 devices, both modes used the same valid-page gather path.
+Each mode contributed one successful session per case for four examples.
+We measured inter-chunk intervals for chunks 13–39 of 40 (one-based)
+and averaged the four case medians with equal weight.
 
-| Resolution | Dense | BSA (0.5) | Latency change |
-| --- | ---: | ---: | ---: |
-| 1280×768 | 2,250.6 ms | 1,583.1 ms | −29.7% |
-| 832×480 | 724.6 ms | 795.2 ms | +9.7% |
+| Resolution | Measured revision | Dense | BSA (0.5) | Latency change |
+| --- | --- | ---: | ---: | ---: |
+| 1280×768 | `082257bdf` | 2,323.3 ms | 1,620.9 ms | −30.2% |
 
-Use dense attention at 832×480. At 1280×768, start with a ratio of 0.5
-and check output quality. The real-time factor at a 16 fps target was
-still about 2.11 at this resolution with BSA.
+At 1280×768, start with a ratio of 0.5 and check output quality. The
+1.43× speedup still leaves a real-time factor of 2.16 at a 16 fps target
+(750 ms per 12-frame steady-state chunk).
 
 Other resolutions are unvalidated. Set both `ar_diffusion_width` and
 `ar_diffusion_height` in the stage's `model_config` and restart the worker.
 Both dimensions must be multiples of 16 and the three-frame token count
 must divide evenly across eight ranks. The deployment-only
 `lingbot_max_pixel_area` defaults to 399360 and is 983040 in `a5_sp8`.
+At startup, both dense and sparse stepwise deployments require positive
+cache dimensions that fit the effective area limit.
 Raising this ceiling requires A5 BF16 eager SP8 TP1 step execution.
 Implicit aspect-ratio sizing and the offline area limit stay unchanged.
 Check memory admission, operator support, quality and latency for each

@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.models.lingbot_world.pixel_output import PixelOutputPolicy
     from vllm_omni.diffusion.worker.input_batch import InputBatch
     from vllm_omni.diffusion.worker.utils import StepRequestState
+    from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import (
         ARDiffusionKVState,
     )
@@ -544,17 +545,21 @@ def _preprocess_lingbot_request(
     return request
 
 
+def _uses_step_execution(od_config: OmniDiffusionConfig) -> bool:
+    # The runner also enables step execution for streaming output after loading the pipeline.
+    return bool(getattr(od_config, "step_execution", False) or getattr(od_config, "streaming_output", False))
+
+
 def get_lingbot_world_pre_process_func(
     od_config: OmniDiffusionConfig,
 ) -> Callable[[OmniDiffusionRequest], OmniDiffusionRequest]:
     """Resolve the trusted action root once, then bind the request helper."""
     model_config = getattr(od_config, "model_config", None) or {}
     configured_action_root = model_config.get("lingbot_action_root") or os.environ.get(_ACTION_ROOT_ENV)
-    stepwise = bool(getattr(od_config, "step_execution", False) or getattr(od_config, "streaming_output", False))
     return partial(
         _preprocess_lingbot_request,
         configured_action_root=configured_action_root,
-        stepwise=stepwise,
+        stepwise=_uses_step_execution(od_config),
     )
 
 
@@ -716,8 +721,13 @@ class LingBotWorldCausalDMDPipeline(
                 raise ValueError(
                     "LingBot NPU BSA and extended resolution require Ascend A5 BF16 eager SP8 TP1 step execution."
                 )
-            if min(self._ar_height, self._ar_width) <= 0 or self._ar_height * self._ar_width > max_area:
-                raise ValueError("LingBot cache geometry must be positive and fit lingbot_max_pixel_area.")
+        if _uses_step_execution(od_config) and (
+            min(self._ar_height, self._ar_width) <= 0 or self._ar_height * self._ar_width > max_area
+        ):
+            raise ValueError(
+                f"LingBot cache geometry {self._ar_width}x{self._ar_height} must be positive "
+                f"and fit lingbot_max_pixel_area={max_area}."
+            )
         if bsa_ratio is not None:
             from vllm_omni.diffusion.attention.ops.block_sparse import resolve_block_sparse_provider
             from vllm_omni.diffusion.models.lingbot_world.block_sparse import BLOCK_SIZE
@@ -915,6 +925,25 @@ class LingBotWorldCausalDMDPipeline(
             ],
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler,
         )
+
+    def validate_ar_diffusion_kv_config(self, config: ARDiffusionKVConfig, spec: ARDiffusionKVCacheSpec) -> None:
+        """Reject paging overrides that would invalidate the checkpoint's BSA window."""
+        if self.transformer.bsa_keep_ratio is None:
+            return
+        # Keep these paging constraints in sync with the runtime checks in block_sparse.prepare_bsa().
+        if config.window_chunks != spec.window_frames:
+            total_frames = spec.window_frames + spec.sink_frames
+            raise ValueError(
+                f"LingBot BSA requires ar_diffusion_kv_config.window_chunks={spec.window_frames} "
+                f"(checkpoint window {total_frames} - sink {spec.sink_frames}), got {config.window_chunks}."
+            )
+        for field, actual, expected in (
+            ("sink_chunks", config.sink_chunks, spec.sink_frames),
+            ("reset_at_boundary", config.reset_at_boundary, False),
+            ("superpage_tokens", config.superpage_tokens, 0),
+        ):
+            if actual != expected:
+                raise ValueError(f"LingBot BSA requires ar_diffusion_kv_config.{field}={expected}, got {actual}.")
 
     def ar_diffusion_kv_cache_spec(self) -> ARDiffusionKVCacheSpec:
         """Return the worker's stepwise KV geometry and per-session storage budget.
