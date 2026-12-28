@@ -1,11 +1,13 @@
 ---
 name: precheck-pr
-description: Check a vLLM-Omni contribution's intent, diff, and evidence before submission. Use before implementation or PR submission, including independent pre-review for AI-authored changes. Reports to the contributor.
+description: Help vLLM-Omni contributors check intent before implementation, validate a branch before submission, or decide when to request review or re-review. Includes independent pre-review for AI-authored changes.
 ---
 
 # PR Pre-Check
 
-Self-review your branch before creating a PR against `vllm-project/vllm-omni`. Two modes: **quick** catches showstoppers, **full** does a thorough maintainer-grade review. Never posts to GitHub; the report is for the contributor's terminal only.
+Self-review your branch or your own PR against `vllm-project/vllm-omni`.
+Report locally to the contributor. For an independent review of someone
+else's change, use [review-pr](../review-pr/SKILL.md).
 
 ## Contributor intent gate
 
@@ -64,60 +66,66 @@ only within the audience and information-sharing scope the human authorized.
 | **Quick** | About to push, final sanity check | ~3 min |
 | **Full** | Ready for review, want maintainer-level scan | ~10 min |
 
-Default to quick if unsure. Run full before marking a PR "ready for review."
+Use **full** before marking a PR ready or when the author asks whether
+to request review or re-review. Otherwise default to **quick**.
 
 ## Workflow
 
 ### Step 1: Pin the target and candidate
 
-Set `TARGET_BRANCH` to the PR's target in vllm-project/vllm-omni. Use
-the same target SHA, comparison merge base, and
-candidate head for all precheck steps. If the merge base is unavailable
-in a shallow checkout, fetch enough history to resolve it.
+Record `LOCAL_HEAD_SHA=$(git rev-parse HEAD)`. Select the comparison by task.
+
+- **Before opening a PR**, set `TARGET_BRANCH` to the intended upstream
+  branch (usually `main`) and `HEAD_SHA=$LOCAL_HEAD_SHA`. Skip PR lookup.
+- **Only for an existing PR**, set `PR_NUMBER` and run
+  `gh pr view "$PR_NUMBER" --repo vllm-project/vllm-omni --json baseRefName,headRefOid,title`.
+  Use `baseRefName` as `TARGET_BRANCH` and record `headRefOid` as `PUBLISHED_HEAD_SHA`.
+  - For an outgoing push, use `HEAD_SHA=$LOCAL_HEAD_SHA`.
+  - For review or re-review, use `HEAD_SHA=$PUBLISHED_HEAD_SHA`. If absent
+    locally, fetch `refs/pull/<number>/head` from upstream and verify that
+    `git rev-parse FETCH_HEAD` matches GitHub before fetching the target.
 
 ```bash
-TARGET_BRANCH=main
 git fetch --no-tags https://github.com/vllm-project/vllm-omni.git "$TARGET_BRANCH" &&
 TARGET_SHA=$(git rev-parse FETCH_HEAD) &&
-HEAD_SHA=$(git rev-parse HEAD) &&
 BASE_SHA=$(git merge-base "$TARGET_SHA" "$HEAD_SHA") &&
 git diff --name-only "${BASE_SHA}...${HEAD_SHA}"
 ```
 
+Deepen a shallow checkout if needed. Use this range for every check and
+referenced skill. Read files with `git show "$HEAD_SHA:<path>"` or use a
+clean matching checkout. Match test evidence to that revision. If local
+and published heads differ, label both and keep unpublished work separate.
+
+Before reporting readiness, recheck the target branch and selected head at
+their source. If either moved, refresh the snapshot and affected checks.
+If verification fails, report readiness as unverified and withhold both
+the recommendation and draft. Never substitute local work for a published revision.
+
 ### Step 2: Validate PR Title
 
-Check the most recent commit message (or branch name if no commit yet) against the project convention. Valid prefixes:
-
-| Prefix | Applies to |
-|--------|-----------|
-| `[Bugfix]` | Bug fixes |
-| `[CI/Build]` | Build or CI improvements |
-| `[Doc]` | Documentation changes |
-| `[Model]` | New/improved models (include model name) |
-| `[Frontend]` | Frontend changes (API server, OmniLLM class, etc.) |
-| `[Kernel]` | CUDA/kernel changes |
-| `[Core]` | Core logic changes (OmniProcessor, OmniARScheduler, etc.) |
-| `[Hardware][Vendor]` | Hardware-specific (e.g., `[Hardware][Ascend]`) |
-| `[Misc]` | Other changes (use sparingly) |
-
-✗ if: missing prefix, wrong case (`[bugfix]`), or WIP/Draft in title.
-⚠ if: `[Model]` prefix without the model identifier (e.g., `[Model] Add new model` — should be `[Model] Add <ModelName> ...`).
+Apply the [title checklist](references/checklists.md#all-prs-title-format-check-first)
+to the proposed title for a new PR or the GitHub title for an existing PR.
+Mark a missing title unverified. A commit subject is only a suggestion.
 
 ### Step 3: Categorize the PR
 
 | Diff contains | PR type |
 |---------------|---------|
 | New files under `vllm_omni/model_executor/models/<name>/` | **New Model** |
-| Changes to `vllm_omni/diffusion/` | **Diffusion Model** |
+| Changes to diffusion models, runtime, kernels or effective diffusion settings | **Diffusion Model** |
 | `[Bugfix]` prefix or single-file fix | **Bug Fix** |
-| Perf/benchmark/throughput claims in commit msg or diff | **Performance** |
+| Performance claims in the title, description, commit message or diff | **Performance** |
 | Everything else | **General** |
 
-If multiple rows apply (e.g., a diffusion model is also a new model), union the checklists.
+Combine applicable checklists. A new diffusion model also uses **New Model**.
+An optimization to an existing diffusion path also uses **Performance**.
 
 ### Step 4: Run Checklist
 
-Ask: "Quick mode or full mode?" Then walk the checklist for the detected PR type from [references/checklists.md](references/checklists.md). Each item produces ✓, ✗, or ⚠.
+Use the selected mode to walk the [checklists](references/checklists.md)
+for the detected PR types. Each item produces ✓, ✗, or ⚠.
+For a readiness check, also use the [review readiness questions](references/review-readiness.md).
 
 **Also resolve affected design contracts** using the canonical review
 [design-contract resolver](../review-pr/references/process/design-contracts.md).
@@ -168,6 +176,9 @@ Include the score, reviewed base and head, and material validation gaps in the P
 description. Existing human review, evidence, and CI requirements apply.
 
 ### Step 6: Print Report
+
+For readiness checks with a verified snapshot, lead with the recommendation
+and include a local [author self-review draft](references/review-readiness.md#author-self-review-draft).
 
 ```
 Pre-check report for <branch>

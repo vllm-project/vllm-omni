@@ -33,12 +33,15 @@ The library supports three main caching strategies:
 vLLM-omni integrates cache-dit through the `CacheDiTBackend` class, which provides a unified interface for managing cache-dit acceleration on diffusion models.
 
 Code outside `vllm_omni/diffusion/cache` must import Cache-DiT symbols from the
-package-level API: `vllm_omni.diffusion.cache.cachedit`.
+package-level API: `vllm_omni.diffusion.cache.cachedit`. Model integrations
+should use the re-exported `ForwardPattern` and `is_cached()` helpers from that
+API instead of importing them from `cache_dit` directly.
 
 | Method/Class             | Purpose                      | Behavior                                                  |
 | ------------------------ | ---------------------------- | --------------------------------------------------------- |
 | `CacheDiTBackend`        | Unified backend interface    | Automatically handles enabler selection and cache refresh |
 | `enable_cache_for_dit()` | Apply caching to transformer | Configures DBCache on transformer blocks                  |
+| `is_cached(target)`      | Detect a wrapped transformer | Returns `True` when Cache-DiT currently wraps `target`    |
 
 **Key APIs from Cache-DiT:**
 
@@ -47,7 +50,7 @@ package-level API: `vllm_omni.diffusion.cache.cachedit`.
 | API | Description |
 | ----- | ------------- |
 | `BlockAdapter` | Core abstraction for applying cache-dit to transformers. Specifies transformer module(s), block list(s), and forward signature pattern(s). |
-| `ForwardPattern` | Defines block forward signature patterns: `Pattern_0`, `Pattern_1`, `Pattern_2` |
+| `ForwardPattern` | Defines block forward signature patterns; re-exported through the Omni package API. Qwen-Image-2.1 uses `Pattern_3`. |
 | `ParamsModifier` | Per-transformer or per-block-list cache configuration customization |
 | `DBCacheConfig` | Configuration for DBCache parameters (warmup steps, cached steps, thresholds) |
 | `refresh_context()` | Update cache context; called at every generation boundary. |

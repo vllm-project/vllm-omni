@@ -174,4 +174,4 @@ Move blocking work off the loop with `asyncio.to_thread(...)` / `run_in_executor
 
 ## Running the sweep
 
-Run all five detections against `${BASE}...HEAD`, then for each hit decide ⚠ vs ✗ using the severity rules above. Roll the results into the report as a single **Code quality** dimension row (count of ⚠ and ✗), alongside the type-specific checklist from [checklists.md](checklists.md).
+Run all five detections against `${BASE_SHA}...${HEAD_SHA}`, then for each hit decide ⚠ vs ✗ using the severity rules above. Roll the results into the report as a single **Code quality** dimension row (count of ⚠ and ✗), alongside the type-specific checklist from [checklists.md](checklists.md).

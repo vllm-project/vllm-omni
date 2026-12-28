@@ -71,9 +71,10 @@ def is_unified(config: object) -> bool:
 
 
 def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
-    """Return engine/executor offload facts for legacy or unified configuration."""
+    """Return offload facts for legacy or unified configuration."""
     if is_unified(config):
         return ExecutionOffloadFacts(
+            enabled=False,
             weight_collectives=False,
             text_encoder_allgather=False,
             whole_component_offload=False,
@@ -86,6 +87,7 @@ def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
 
     resolved = resolve_offload(config)
     return ExecutionOffloadFacts(
+        enabled=resolved.strategy is not OffloadStrategy.NONE,
         weight_collectives=resolved.any_allgather,
         text_encoder_allgather=resolved.offloads(TEXT_ENCODER_COMPONENT)
         and resolved.uses_allgather(TEXT_ENCODER_COMPONENT),

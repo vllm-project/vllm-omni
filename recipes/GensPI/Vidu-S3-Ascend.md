@@ -139,11 +139,12 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
-## Avatar acceleration on 910B4
+## Ascend 910B acceleration
 
-Avatar selects the accelerated path on 910B4. It uses BF16 activations with
-the checkpoint's groupwise INT8 weights, runs AdaLN precomputation on the
-device, and overlaps MP4 encoding with generation.
+On Ascend 910B devices, groupwise INT8 projections use BF16 activations with
+the checkpoint's INT8 weights (`npu_weight_quant_batchmatmul`). Across Ascend
+devices, AdaLN precomputation runs on the NPU and offline MP4 encoding overlaps
+with generation.
 The optional Pro packed layout also uses BF16 activations with the original
 4-bit weights and G16 scales. Outputs can differ from the original W8A8 and
 W4A8 paths.

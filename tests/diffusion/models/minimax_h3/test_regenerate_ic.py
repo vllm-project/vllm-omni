@@ -135,6 +135,12 @@ def pipeline(adapter):
     return pipe
 
 
+@pytest.mark.parametrize("key", ["continue_from", "continue_into"])
+def test_ic_refuses_latent_continuation(pipeline, key):
+    with pytest.raises(OmniClientError, match=f"IC does not support {key}"):
+        pipeline._prepare_request_inputs({"prompt": "Refine."}, _sampling(**{key: "video_gen_source"}))
+
+
 @pytest.mark.parametrize("width,height,top", [(3840, 2160, 8), (1920, 1080, 4), (2560, 1440, 0)])
 def test_ic_delivery_crops_after_budgeting_the_aligned_canvas(pipeline, width, height, top):
     counted = {}
