@@ -32,6 +32,37 @@ CUDA connector options to use the checkpoint's original attention path.
 
 ## Ascend profiles
 
+The Ascend two-device Turn profile (`minicpmo_4_5_2device_turn.yaml`) uses
+reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas
+reuse a 256-token graph for short single-request decode and qualify compact
+batches of 9–15 rows against the reference path.
+
+With prefix caching and 15 Ngram drafts, the single-rank Turn Thinker
+uses its initialization forward to qualify exact prefill graphs for
+128–160 fresh tokens. Capture temporarily borrows two KV pages and restores
+their contents before serving. Each graph must match the reference hidden
+states and KV writes. Prefix-cached queries use the normal forward path.
+
+This trades startup time and graph memory for lower interactive latency.
+Capture stops when free device memory falls below the existing 6 GiB floor.
+It sends no inference requests and does not run the Talker or Code2Wav.
+To skip startup qualification while keeping 15 Ngram drafts, set
+`minicpmo_prefill_graph_startup: false` in the NPU stage 0
+`engine_extras.additional_config` alongside `per_request_rope`.
+Omitting the key keeps startup qualification enabled for eligible deployments.
+Quoted `"false"` also disables it. Invalid values and placement on the NPU
+Talker or Code2Wav are rejected. Eligible fresh prompts can still qualify on first use.
+
+Turn shares the two-device layout and connector settings with Duplex.
+Its stage 2 `additional_config` replaces the Duplex map so reference routing
+uses the runtime defaults for graph limits and scheduling. Nesting that
+map under `engine_extras` would also inherit the Duplex batching policy.
+
+The profile retains five CFM steps and 32 codec frames per chunk. It selects
+up to 50 codec frames of acoustic reference and retains 50 mel frames of
+streaming history. These windows can change generated audio. Compare WER,
+speaker similarity and listening quality on representative voices before rollout.
+
 On Ascend MRv2, the MiniCPM-o Talker selects fused or compact decode graphs,
 short-context replay, and short eager prefill using runtime eligibility.
 The Ascend runner logs a warning if a custom deployment still supplies a
@@ -312,7 +343,13 @@ and `model_type: qwen3` to `Qwen3DSparkModel`. Drafters that read Thinker
 layers use the Thinker MRv2 auxiliary-hidden-state interface.
 CUDA turn sessions support DSpark with greedy text and speech output. Ascend
 MRv2 also supports DSpark for ordinary chat, including chat served by a duplex
-deployment. Native duplex requests keep their own sampler and skip drafts.
+deployment. For native duplex DSpark, use a dedicated endpoint with
+synchronous MRv2 scheduling on the Thinker. The duplex sampler verifies
+deterministic proposals in order and advances its sampling state only for
+committed tokens. When a batch includes action capture, it commits one
+target draw per request so the capture record covers the whole step.
+Mixed ordinary and native duplex batches skip drafts before scheduling
+counters advance.
 Greedy text can differ from decoding without drafts at near-tied tokens.
 
 The default single-card and two-card Ascend YAMLs use synchronous MRv2
@@ -320,14 +357,34 @@ with seven Ngram draft tokens for greedy Thinker requests. The scheduler
 drafts from committed token history and the NPU verifies the drafts. When
 a Thinker decode batch includes non-greedy sampling, MRv2 scheduler Ngram
 skips drafts for that step so sampled requests use the ordinary sampler.
-Native duplex batches use ordinary decoding so the duplex sampler receives
+With Ngram, native duplex batches use ordinary decoding so the duplex sampler receives
 one logit row per request. Ascend profiles use the scheduler `ngram` proposer.
 
 The CUDA profile also enables Thinker Ngram. In a duplex deployment, ordinary
 chat requests retain the stock rejection sampler alongside the duplex sampler;
 verification is required for both CUDA worker drafts and Ascend scheduler
-drafts. On every platform, a batch containing native duplex requests drops
+drafts. With Ngram, a batch containing native duplex requests drops
 its drafts before the scheduler accounts for the scheduled tokens.
+
+The MiniCPM-o 4.5 Ascend profile enables `ngram_single_token_graphs` by
+default. With MRv2, FA3, static seven-draft Ngram and `FULL_DECODE_ONLY`,
+the Thinker adds one-token decode graphs for 2, 4 and 8 requests when
+the verification plan covers those batch sizes. Native duplex and other
+draft-free decode steps can replay these graphs. Three requests pad to
+four and five through seven pad to eight. Width-eight verification keeps
+its own graphs, including the single-request graph with eight tokens.
+
+The extra captures can increase startup time and HBM use. Set
+`ngram_single_token_graphs: false` under NPU stage 0
+`engine_extras.additional_config` to restore the previous capture plan
+while keeping Ngram enabled. Other attention backends retain that plan.
+
+The runner selects the capture path by the available interfaces. For
+managers with a host `capture_sizes` list, it refreshes the list using
+`collect_sorted_captured_token_sizes`. For managers that check update tasks
+on each graph, FA3 registers the actual token buckets during capture and
+updates its tiling buffers before replay. Missing or inconsistent manager,
+FA3 or dispatch interfaces leave the native plan unchanged.
 
 To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
@@ -485,7 +542,8 @@ rounding, so this does not promise bit-identical embeddings or waveforms.
 
 The ragged Whole-Euler path masks padded history and returns each request's
 own cache length, reserving each row's retained length so it can reuse its
-storage across chunks. Encoder work still groups by compatible cache shapes.
+storage across chunks. Encoder work groups by compatible cache shapes unless
+the Ascend padded encoder can replay the mixed batch in one graph.
 Unsupported ragged graph shapes retain the existing exact-shape fallback.
 This changes compute batching, not the content-based reference cache identity
 or reference normalization policy.
@@ -566,13 +624,14 @@ the concurrent proactive-reminder quality floor.
 ## Code2Wav encoder shapes outside the startup arena
 
 The shared encoder arena captures continuation chunks for the default prompt.
-By default, startup then freezes admission: tail chunks and uncached prompt
-initialization shapes run eagerly. In connector `extra`, opt in to
+By default, startup then freezes admission. Shapes outside the captured
+graphs run eagerly. In connector `extra`, opt in to
 `code2wav_encoder_capture_after_precapture: true` to keep exact-shape runtime
 capture enabled with `enable_code2wav_encoder_graph: true`.
 `code2wav_encoder_capture_after` controls how often an exact signature must
 appear before capture (minimum 2). The capture call still runs eager warmup;
-later calls replay. No tail padding or continuation-graph substitution occurs:
+later calls replay. For these runtime captures, no tail padding or
+continuation-graph substitution occurs.
 `last_chunk`, cache presence, shapes, positional tables and stream identity
 remain part of the graph signature.
 
@@ -582,6 +641,17 @@ remain eager and existing graphs stay replayable. Enabling this option costs
 additional device memory and synchronous capture latency on admitted requests;
 warm representative prompts and tail lengths before measuring steady-state
 performance. A few warmup requests do not guarantee coverage of variable tails.
+
+On Ascend, a positive `code2wav_encoder_padded_flow_history` sets the history
+limit for a separate four-row padded graph. A ragged batch of two to four
+rows can replay this graph once when it contains both tails and steady-width
+continuations. Every row needs a positive even history within the limit and
+at least two valid frames after accounting for lookahead. Tails must also
+fit the steady width. Otherwise, tails and continuations keep their separate
+routes. Separate padded continuation groups also require at least two valid
+frames per row. In the two-device profile, both Code2Wav replicas can reuse
+the tail graph for a mixed batch. Only replica 0 enables separate padded
+continuation groups via `code2wav_encoder_padded_flow_continuations`.
 
 ## NPU MRv2 Talker decode graphs
 

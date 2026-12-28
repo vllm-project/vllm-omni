@@ -55,6 +55,7 @@ class _StubRequest:
         num_computed_tokens: int = 0,
     ) -> None:
         self.request_id = request_id
+        self.resumable = False
         self.status = status
         self.num_computed_tokens = num_computed_tokens
         self.priority = 0
@@ -69,7 +70,7 @@ class _StubRequest:
 
 
 def _make_scheduler(
-    *, parked: int, waiting, kv_holding=(), reserved_slots: int = 0, adapter_parked_running=(), cls=OmniARScheduler
+    *, parked: int, waiting, kv_holding=(), reserved_slots: int = 0, parked_running=(), cls=OmniARScheduler
 ) -> OmniARScheduler:
     """Real scheduler wrapper with the surface ``schedule()`` reads."""
     scheduler = cls.__new__(cls)
@@ -90,13 +91,7 @@ def _make_scheduler(
     scheduler.num_waiting_for_streaming_input = parked
     scheduler.max_num_active_reqs = 8
     scheduler.max_num_running_reqs = 8
-    scheduler.input_coordinator = None
-    from types import SimpleNamespace
-
-    scheduler.chunk_transfer_adapter = SimpleNamespace(
-        waiting_for_chunk_running_requests=list(adapter_parked_running),
-        _held_non_active=[],
-    )
+    scheduler.input_coordinator = SimpleNamespace(parked_running_requests=list(parked_running))
     scheduler.use_v2_model_runner = reserved_slots > 0
     for name in (
         "_drop_aborted_queued_requests",
@@ -110,7 +105,7 @@ def _make_scheduler(
     scheduler._async_chunk_transport_enabled = lambda: reserved_slots > 0
     scheduler._get_async_chunk_reserved_running_slots = lambda: reserved_slots
     scheduler._enforce_kstep_span_uniformity = lambda output: None
-    scheduler._postprocess_omni_schedule_output = lambda *args, **kwargs: None
+    scheduler._rewrap_scheduled_new_reqs = lambda *args, **kwargs: None
     scheduler.get_finished_requests_needing_kv_transfer = lambda: {}
     scheduler._wrap_omni_scheduler_output = lambda output, **kwargs: output
     return scheduler
@@ -276,25 +271,11 @@ def test_idle_seeded_session_does_not_block_unrelated_work(monkeypatch) -> None:
     assert seen["limit"] == 8
 
 
-def test_seeded_request_parked_in_the_adapter_keeps_isolation(monkeypatch) -> None:
-    """A seeded running request parked for chunk processing still owns the step."""
-    seeded = _StubRequest("seeded", seed=42, status=RequestStatus.RUNNING)
-    plain = _StubRequest("plain")
-    scheduler = _make_scheduler(parked=0, waiting=[plain], adapter_parked_running=[seeded])
-
-    seen = _run_schedule(scheduler, monkeypatch)
-
-    # Admission is deferred: the seeded request is restored at the end of the
-    # step, and admitting the plain request now would co-batch them.
-    assert seen["admitted"] is None
-    assert scheduler.running == []
-
-
-def test_unseeded_adapter_park_still_counts_as_busy(monkeypatch) -> None:
+def test_unseeded_coordinator_park_still_counts_as_busy(monkeypatch) -> None:
     """An unseeded runner parked for the step must block the seeded solo admission."""
     parked_plain = _StubRequest("parked-plain", status=RequestStatus.RUNNING)
     seeded = _StubRequest("seeded", seed=42)
-    scheduler = _make_scheduler(parked=0, waiting=[seeded], adapter_parked_running=[parked_plain])
+    scheduler = _make_scheduler(parked=0, waiting=[seeded], parked_running=[parked_plain])
 
     seen = _run_schedule(scheduler, monkeypatch)
 
@@ -305,18 +286,17 @@ def test_unseeded_adapter_park_still_counts_as_busy(monkeypatch) -> None:
 
 
 def test_seeded_request_parked_in_the_coordinator_keeps_isolation(monkeypatch) -> None:
-    """The native-coordinator park has the same contract as the adapter park."""
-    from types import SimpleNamespace
-
+    """A seeded running request parked in the coordinator still owns the step."""
     seeded = _StubRequest("seeded", seed=42, status=RequestStatus.RUNNING)
     plain = _StubRequest("plain")
-    scheduler = _make_scheduler(parked=0, waiting=[plain])
-    scheduler.chunk_transfer_adapter = None
-    scheduler.input_coordinator = SimpleNamespace(_waiting_for_chunk_running=[seeded])
+    scheduler = _make_scheduler(parked=0, waiting=[plain], parked_running=[seeded])
 
     seen = _run_schedule(scheduler, monkeypatch)
 
+    # Admission is deferred: the seeded request is restored at the end of the
+    # step, and admitting the plain request now would co-batch them.
     assert seen["admitted"] is None
+    assert scheduler.running == []
 
 
 def test_resumed_seeded_session_waits_for_running_work(monkeypatch) -> None:

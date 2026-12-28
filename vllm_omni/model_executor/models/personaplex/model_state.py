@@ -11,7 +11,7 @@ from vllm_omni.config.live_session import LIVE_PREEMPTED_KEY
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.personaplex.live.stage0 import LIVE_KEY
 from vllm_omni.utils.device_copy import index_to_device
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 class PersonaPlexModelState(OmniModelState):
