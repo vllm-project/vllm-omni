@@ -9,12 +9,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from examples.offline_inference.duo import load_check
+from vllm_omni.diffusion.models.duo.pipeline import _resolve_weights_subfolder
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("subfolder", [None, "transformer", "backbone"])
 @pytest.mark.parametrize("failure", [None, "adapter", "engine"])
-def test_shared_snapshot_config(tmp_path, monkeypatch, failure):
+def test_shared_snapshot_config(tmp_path, monkeypatch, failure, subfolder):
     shared = tmp_path / "blob"
     original = b'{"model_type":"minimax_h3_dit"}'
     shared.write_bytes(original)
@@ -25,8 +27,14 @@ def test_shared_snapshot_config(tmp_path, monkeypatch, failure):
         snapshot.mkdir(parents=True)
         (snapshot / "config.json").symlink_to(shared)
     files = ("model-00001.safetensors", "model.safetensors.index.json")
+    weights = backbone / (subfolder or ".")
+    weights.mkdir(exist_ok=True)
     for name in files:
-        (backbone / name).touch()
+        (weights / name).touch()
+    if subfolder is None:
+        # The root must win even when a second valid layout exists.
+        (backbone / "transformer").mkdir()
+        (backbone / "transformer" / files[1]).touch()
     adapter = tmp_path / "adapter.safetensors"
     if failure != "adapter":
         adapter.touch()
@@ -38,8 +46,9 @@ def test_shared_snapshot_config(tmp_path, monkeypatch, failure):
         path = Path(model)
         staged.append(path)
         assert json.loads((path / "config.json").read_bytes()) == {"architectures": ["DuoPipeline"]}
+        assert _resolve_weights_subfolder(path) == subfolder
         for name in files:
-            assert (path / name).samefile(backbone / name)
+            assert (path / (subfolder or ".") / name).samefile(weights / name)
         if failure == "engine":
             raise RuntimeError("engine failed")
         return engine

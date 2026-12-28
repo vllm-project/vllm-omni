@@ -104,6 +104,7 @@ def main() -> int:
     options["adapter_path"] = str(adapter)
     options["adapter_manifest_path"] = str(root / "realization" / "complete.json")
 
+    from vllm_omni.diffusion.models.duo.pipeline import _resolve_weights_subfolder
     from vllm_omni.entrypoints.omni import Omni
 
     with TemporaryDirectory(prefix="duo-backbone-") as directory:
@@ -112,9 +113,13 @@ def main() -> int:
         cfg.pop("model_type", None)
         cfg["architectures"] = [BACKBONE_ARCH]
         (staged / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        for source in backbone.absolute().iterdir():
-            if source.name.endswith((".safetensors", ".index.json")):
-                (staged / source.name).symlink_to(source)
+        subfolder = _resolve_weights_subfolder(backbone)
+        if subfolder is not None:
+            (staged / subfolder).symlink_to(backbone.absolute() / subfolder, target_is_directory=True)
+        else:
+            for source in backbone.absolute().iterdir():
+                if source.name.endswith((".safetensors", ".index.json")):
+                    (staged / source.name).symlink_to(source)
 
         print(f"deploy={args.deploy_config}")
         print(f"model={backbone}")
