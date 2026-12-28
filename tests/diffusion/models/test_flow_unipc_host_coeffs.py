@@ -63,6 +63,24 @@ def test_step_coefficients_stay_on_the_host(solver_order: int, predict_x0: bool)
     assert traffic.device_to_host == []
 
 
+@pytest.mark.parametrize("solver_order", [1, 2, 3])
+@pytest.mark.parametrize("predict_x0", [True, False])
+def test_step_coefficients_ignore_the_default_device(solver_order: int, predict_x0: bool) -> None:
+    # Callers may step the scheduler under an accelerator default-device context; the
+    # coefficient factories must still build on the CPU (meta stands in for the accelerator).
+    scheduler = FlowUniPCMultistepScheduler(solver_order=solver_order, predict_x0=predict_x0)
+    scheduler.set_timesteps(6, device="cpu", shift=5.0)
+    gen = torch.Generator().manual_seed(0)
+    latents = torch.randn(SHAPE, generator=gen).to(device="meta", dtype=torch.bfloat16)
+    outputs = [torch.randn(SHAPE, generator=gen).to(device="meta", dtype=torch.bfloat16) for _ in range(6)]
+    with torch.device("meta"), _DeviceTraffic() as traffic:
+        for t, model_output in zip(scheduler.timesteps, outputs):
+            latents = scheduler.step(model_output, t, latents, return_dict=False)[0]
+    assert (latents.device.type, latents.shape, latents.dtype) == ("meta", SHAPE, torch.bfloat16)
+    assert traffic.small_on_device == []
+    assert traffic.device_to_host == []
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("solver_order", [2, 3])
 def test_cpu_steps_keep_dtype_and_stay_finite(dtype: torch.dtype, solver_order: int) -> None:
@@ -90,11 +108,13 @@ def test_weighted_sum_matches_einsum(num_terms: int, dtype: torch.dtype) -> None
         torch.testing.assert_close(out, expected)
 
 
-def test_hidream_o1_timesteps_list_keeps_sigmas_on_the_host() -> None:
+@pytest.mark.parametrize("default_device", [None, "meta"])
+def test_hidream_o1_timesteps_list_keeps_sigmas_on_the_host(default_device: str | None) -> None:
     from vllm_omni.diffusion.models.hidream_o1_image.pipeline_hidream_o1_image import build_hidream_o1_scheduler
 
     timesteps_list = [999, 875, 750, 500, 250]
-    scheduler = build_hidream_o1_scheduler(num_inference_steps=5, device="meta", timesteps_list=timesteps_list)
+    with torch.device(default_device or "cpu"):
+        scheduler = build_hidream_o1_scheduler(num_inference_steps=5, device="meta", timesteps_list=timesteps_list)
     assert scheduler.timesteps.device.type == "meta"
     assert (scheduler.sigmas.device.type, scheduler.sigmas.dtype) == ("cpu", torch.float32)
     expected = torch.tensor([t / 1000.0 for t in timesteps_list] + [0.0], dtype=torch.float32)

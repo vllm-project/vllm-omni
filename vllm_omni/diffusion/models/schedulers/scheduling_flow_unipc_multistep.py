@@ -420,7 +420,7 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
             D1s.append((mi - m0) / rk)
 
         rks.append(1.0)
-        rks = torch.tensor(rks)
+        rks = torch.tensor(rks, dtype=torch.float32, device="cpu")
 
         R = []
         b = []
@@ -445,7 +445,7 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
             h_phi_k = h_phi_k / hh - 1 / factorial_i
 
         R = torch.stack(R)
-        b = torch.tensor(b)
+        b = torch.tensor(b, dtype=torch.float32, device="cpu")
 
         if D1s is not None and len(D1s) > 0:
             D1s = torch.stack(D1s, dim=1)
@@ -554,7 +554,7 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
             D1s.append((mi - m0) / rk)
 
         rks.append(1.0)
-        rks = torch.tensor(rks)
+        rks = torch.tensor(rks, dtype=torch.float32, device="cpu")
 
         R = []
         b = []
@@ -579,7 +579,7 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
             h_phi_k = h_phi_k / hh - 1 / factorial_i
 
         R = torch.stack(R)
-        b = torch.tensor(b)
+        b = torch.tensor(b, dtype=torch.float32, device="cpu")
 
         if D1s is not None and len(D1s) > 0:
             D1s = torch.stack(D1s, dim=1)
