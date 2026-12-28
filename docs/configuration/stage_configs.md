@@ -781,8 +781,7 @@ vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base --omni \
 ```
 
 On CUDA, `qwen3_tts.yaml` raises the Talker prefill limit from 512 to 1024
-tokens per step and uses `TRITON_ATTN` with `FULL` CUDA graphs. It also
-requests [NVIDIA MPS](#experimental-mps-deployment) for both stages.
+tokens per step and uses `TRITON_ATTN` with `FULL` CUDA graphs.
 
 The CUDA connector sets `decode_streaming: auto`. Code2Wav uses
 `StreamingCode2Wav` for asynchronous chunks and the standard decoder with

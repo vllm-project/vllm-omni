@@ -142,13 +142,11 @@ stages:
 
 platforms:
   cuda:
-    cuda_mps: true
     connectors:
       connector_of_shared_memory:
         extra:
           # Follow --no-async-chunk. Explicit true requires async chunks.
           decode_streaming: auto
-          ref_code_context_frames: 16
           codec_chunk_ramp: [1, 1, 2, 4, 8, 16, 25]
           code_predictor_kv_cache: true
           code_predictor_fused_sampling: true

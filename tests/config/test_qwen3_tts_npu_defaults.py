@@ -117,10 +117,10 @@ def test_custom_npu_overlay_overrides_full_graphs(tmp_path):
 
 def test_qwen3_tts_cuda_two_stage_defaults():
     deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_tts.yaml")), platform="cuda")
-    assert deploy.cuda_mps is True
+    assert deploy.cuda_mps is False
     connector_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     assert connector_extra["decode_streaming"] == "auto"
-    assert connector_extra["ref_code_context_frames"] == 16
+    assert "ref_code_context_frames" not in connector_extra
     assert connector_extra["codec_chunk_frames"] == 25
     assert connector_extra["codec_chunk_ramp"] == [1, 1, 2, 4, 8, 16, 25]
     assert connector_extra["decode_batch_max_size"] == 8
