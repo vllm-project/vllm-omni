@@ -205,11 +205,13 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                 from vllm_omni.platforms import current_omni_platform
 
                 self.pool = torch.empty(self.pool_size, dtype=torch.uint8, device="cpu")
-                if not current_omni_platform.is_xpu():
+                self._pool_pinned = current_omni_platform.supports_rdma_pinned_host_memory()
+                if self._pool_pinned:
                     self.pool = self.pool.pin_memory()
                 self.base_ptr = self.pool.data_ptr()
             else:
                 self.pool = torch.empty(self.pool_size, dtype=torch.uint8, device=self.pool_device)
+                self._pool_pinned = False
                 self.base_ptr = self.pool.data_ptr()
 
             # Register the entire pool
@@ -478,7 +480,7 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                         # View as flat uint8
                         src_view = data.view(torch.uint8).flatten()
                         if src_view.device != dst_tensor.device:
-                            non_blocking = src_view.device.type != "xpu" and dst_tensor.device.type != "xpu"
+                            non_blocking = self.pool.device.type != "cpu" or self._pool_pinned
                             dst_tensor.copy_(src_view, non_blocking=non_blocking)
                             # Ensure copy is complete before exposing buffer to RDMA
                             # Must sync on SOURCE device for D2H copies, or DST for H2D

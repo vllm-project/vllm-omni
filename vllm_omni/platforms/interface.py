@@ -598,6 +598,13 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_rdma_pinned_host_memory(cls) -> bool:
+        """Whether host memory pinned by ``Tensor.pin_memory()`` can be registered
+        with an RDMA NIC. Platforms that return False keep RDMA host pools in
+        ordinary pageable memory; NIC registration pins those pages itself."""
+        return True
+
+    @classmethod
     def supports_signal_window_ops(cls) -> bool:
         """Whether the device implements the window/sinc kernels (torch.kaiser_window,
         torch.sinc) used to build audio resampling filters. Platforms that return
