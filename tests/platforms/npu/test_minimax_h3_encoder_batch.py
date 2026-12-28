@@ -63,6 +63,19 @@ def test_encoder_batch_preserves_order_and_partial_tail(monkeypatch):
     assert all(torch.equal(a, b * 2) for a, b in zip(output, tiles))
 
 
+def test_encoder_batch_one_keeps_one_tile_per_forward(monkeypatch):
+    vae = setup_adapter(monkeypatch, 1)
+    tiles = [torch.full((1, 3, 1, 2, 2), float(i)) for i in range(3)]
+    output = vae._encode_moments.map(tiles)
+    assert vae.calls == [1, 1, 1]
+    assert all(torch.equal(a, b * 2) for a, b in zip(output, tiles))
+
+
+def test_encoder_batch_map_declares_batching_for_error_sync(monkeypatch):
+    assert getattr(setup_adapter(monkeypatch, 4)._encode_moments.map, "_batched_map", False) is True
+    assert getattr(setup_adapter(monkeypatch, 1)._encode_moments.map, "_batched_map", True) is False
+
+
 def test_encoder_mixed_shapes_use_individual_calls(monkeypatch):
     vae = setup_adapter(monkeypatch, 4)
     tiles = [torch.ones(1, 3, 1, 2, 2), torch.ones(1, 3, 1, 3, 3)]
