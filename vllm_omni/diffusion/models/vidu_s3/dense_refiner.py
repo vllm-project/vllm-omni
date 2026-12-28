@@ -14,8 +14,10 @@ from torch.nn import functional as F
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.cuda_graph import GraphedForward
+from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels import gemm
 from .kernels.fused import refiner_affine
 from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import (
@@ -34,6 +36,9 @@ from .layers import (
     precompute_adaln,
     validate_online_mxfp8,
 )
+from .pro_offload import OfflineStageCache
+from .pro_tp4 import exchange_heads, gather_rows
+from .pro_transfer import rank_local, upload
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -100,6 +105,7 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        stage_cache: OfflineStageCache | None = None,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -170,15 +176,34 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         projections.check_overrides(name for name, layer in self.named_modules() if isinstance(layer, Int8Linear))
-        load_weights(self, self.path)
+        if stage_cache is None:
+            load_weights(self, self.path)
+        else:
+            rank = dist.get_rank(cp_group)
+            stage_cache.bind(self.path, rank, self.device)
+            unused = []
+            for index, block in enumerate(self.vidu_blocks):
+                block.self_attention.tp4_exchange = True
+                if avatar:
+                    unused.extend(block.shard_avatar(index, rank))
+            load_weights(self, self.path, unused_checkpoint_keys=unused)
         if quant_config is not None:
             self._convert_int8_projections(projections)
         prepare_quantized_weights(self, self.device)
         precompute_device = precompute_adaln(
-            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), (0.0, 0.5), dtype=self.dtype
+            self.device,
+            self.timestep_embed,
+            (*self.vidu_blocks, self.final_layer),
+            (0.0, 0.5),
+            dtype=self.dtype,
+            stage_cache=stage_cache,
         )
         self.timestep_embed = None
-        self.to(self.device, non_blocking=precompute_device.type != "cpu").eval().requires_grad_(False)
+        if stage_cache is not None:
+            upload(self, self.device)
+        else:
+            self.to(self.device, non_blocking=precompute_device.type != "cpu")
+        self.eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
@@ -320,6 +345,10 @@ class ViduS3DenseRefiner(nn.Module):
 
 
 class RefinerAttention(nn.Module):
+    tp4_exchange = False
+    local_qkv = False
+    audio_source: int | None = None
+
     def __init__(
         self,
         hidden: int,
@@ -351,11 +380,74 @@ class RefinerAttention(nn.Module):
                 RMSNorm(self.head_dim, dtype=torch.bfloat16),
             )
 
+    def _can_exchange(self, projection: nn.Module, counts: tuple[int, ...]) -> bool:
+        return (
+            self.tp4_exchange
+            and self.cp_group is not None
+            and len(counts) == 4
+            and min(counts) == max(counts)
+            and counts[0] >= 128
+            and counts[0] % 4 == 0
+            and self.head_dim % 64 == 0
+            and isinstance(projection, Int8Linear)
+            and projection.bias is None
+            and projection.group_size == 64
+            and projection.autotune_int8
+        )
+
+    def _gather_qkv(
+        self, video: Tensor, counts: tuple[int, ...], audio: Tensor | None = None
+    ) -> tuple[Tensor, Tensor | None]:
+        """Gather inputs for the local QKV heads, with the previous audio owner's residual."""
+        proj = self.x_qkv
+        cpu_group = get_world_group().cpu_group
+        shape = (sum(counts), self.local_heads, 1, 3, self.head_dim)
+        if not self._can_exchange(proj, counts):
+            if self.audio_source is not None and audio is not None:
+                with rank_local(cpu_group, "refiner audio broadcast preparation"):
+                    audio = audio.contiguous()
+                dist.broadcast(audio, group=self.cp_group, group_src=self.audio_source)
+            with rank_local(cpu_group, "refiner video QKV"):
+                full = gather_sequence(video[0], counts, self.cp_group, cpu_group=cpu_group)
+                return proj(full).reshape(shape), audio
+
+        with rank_local(cpu_group, "refiner video QKV"), current_omni_platform.device(video.device):
+            q, scales, audio = gather_rows(
+                lambda: gemm._quantize_rows(video[0].contiguous(), 64),
+                counts,
+                self.cp_group,
+                cpu_group=cpu_group,
+                audio=audio,
+                source=self.audio_source,
+            )
+            width = 3 * self.local_heads * self.head_dim
+            start = 0 if self.local_qkv else self.head_start * 3 * self.head_dim
+            band = slice(start, start + width)
+            out = video.new_empty((sum(counts), width))
+            gemm._int8_matmul(
+                q, scales.t().contiguous(), proj.weight[band], proj.weight_scale[band], out, autotune=True
+            )
+            return out.view(shape), audio
+
     def project_qkv(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
+        if self._can_exchange(projection, counts):
+            return self._gather_qkv(value, counts)[0]
         qkv = projection(value).unflatten(-1, (self.heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
         return sequence_to_heads(qkv, counts, self.cp_group)
 
     def project_output(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
+        if self._can_exchange(projection, counts):
+            cpu_group = get_world_group().cpu_group
+            with rank_local(cpu_group, "refiner output exchange"), current_omni_platform.device(value.device):
+                q, scales = exchange_heads(
+                    lambda: gemm._quantize_rows(value.contiguous().view(sum(counts), -1), 64),
+                    counts[0],
+                    self.cp_group,
+                    cpu_group=cpu_group,
+                )
+                out = value.new_empty((counts[0], self.heads * self.head_dim))
+                gemm._int8_matmul(q, scales, projection.weight, projection.weight_scale, out, autotune=True)
+                return out.unsqueeze(0)
         local = heads_to_sequence(value, counts, self.cp_group)
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
@@ -363,9 +455,34 @@ class RefinerAttention(nn.Module):
         """Attention over ``[batch, heads, tokens, head_dim]``, returning ``[tokens, heads, batch, head_dim]``."""
         return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
 
-    def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
+    def forward(
+        self,
+        video: Tensor,
+        audio: Tensor | None,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+        *,
+        qkv: Tensor | None = None,
+        audio_scale: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None]:
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
-        qkv = self.project_qkv(video, self.x_qkv, video_counts)
+        if qkv is None:
+            qkv = self.project_qkv(video, self.x_qkv, video_counts)
+        cpu_group = get_world_group().cpu_group if self.local_qkv else None
+        with rank_local(cpu_group, "refiner local attention"):
+            if audio is not None and audio_scale is not None:
+                audio = refiner_affine(audio, audio_scale)
+            out = self._local_attention(qkv, audio, video_rope, audio_rope)
+        if audio is None:
+            return self.project_output(out, self.x_proj, video_counts), None
+        x_out, a_out = out.split((sum(video_counts), audio.size(1)))
+        a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
+        video_out = self.project_output(x_out, self.x_proj, video_counts)
+        return video_out, a_local if self.local_qkv else self.a_proj(a_local)
+
+    def _local_attention(
+        self, qkv: Tensor, audio: Tensor | None, video_rope: RotaryPhases, audio_rope: RotaryPhases | None
+    ) -> Tensor:
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
         q = apply_rotary(
@@ -385,10 +502,11 @@ class RefinerAttention(nn.Module):
             output_dtype=k.dtype,
         )
         if audio is not None:
-            band = slice(self.head_start, self.head_start + self.local_heads)
-            aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
+            heads = self.local_heads if self.local_qkv else self.heads
+            aqkv = self.a_qkv(audio).unflatten(-1, (heads, 3, self.head_dim))
+            if not self.local_qkv:
+                aqkv = aqkv[:, :, self.head_start : self.head_start + self.local_heads]
             aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
-            audio_tokens = audio.size(1)
             aq = apply_rotary(
                 aq,
                 audio_rope,
@@ -410,12 +528,7 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        out = self.attend(q, k, v)
-        if audio is None:
-            return self.project_output(out, self.x_proj, video_counts), None
-        x_out, a_out = out.split((sum(video_counts), audio_tokens))
-        a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
-        return self.project_output(x_out, self.x_proj, video_counts), self.a_proj(a_local)
+        return self.attend(q, k, v)
 
 
 class RefinerAdaLN(nn.Module):
@@ -462,6 +575,30 @@ class RefinerBlock(nn.Module):
                 tp_group=tp_group,
             )
 
+    def shard_avatar(self, index: int, rank: int) -> list[str]:
+        """Load only our attention heads. One rank per layer owns the replicated audio tail."""
+        attn = self.self_attention
+        attn.local_qkv = True
+        attn.audio_source = (index - 1) % 4 if index else None
+        start = attn.head_start * 3 * attn.head_dim
+        width = attn.local_heads * 3 * attn.head_dim
+        for projection in (attn.x_qkv, attn.a_qkv):
+            projection.checkpoint_slices = {}
+            for name in ("weight", "weight_scale"):
+                tensor = getattr(projection, name)
+                projection.checkpoint_slices[name] = (0, 1, tensor.size(0), start)
+                setattr(projection, name, tensor.narrow(0, start, width))
+
+        if rank == index % 4:
+            return []
+        unused = [
+            f"vidu_blocks.{index}.{prefix}.{name}"
+            for prefix, module in (("self_attention.a_proj", attn.a_proj), ("a_mlp", self.a_mlp))
+            for name in module.state_dict()
+        ]
+        attn.a_proj = self.a_mlp = None
+        return unused
+
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
         # Keep tanh in BF16, then add one to the two scales in FP32, as the
         # refiner was trained. Adding it in BF16 rounds every scale to 1/128.
@@ -482,21 +619,34 @@ class RefinerBlock(nn.Module):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
         video_input = refiner_affine(video, xs, selector=selector)
-        audio_input = None
         if audio is not None:
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
-            audio_input = refiner_affine(audio, audio_attn_scale)
-        vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
+        if audio is not None and self.self_attention.local_qkv:
+            counts = sequence_counts(video_rope.cos.size(0), self.self_attention.cp_group)
+            qkv, audio = self.self_attention._gather_qkv(video_input, counts, audio)
+            vx, ax = self.self_attention(
+                video_input, audio, video_rope, audio_rope, qkv=qkv, audio_scale=audio_attn_scale
+            )
+        else:
+            audio_input = refiner_affine(audio, audio_attn_scale) if audio is not None else None
+            vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
         video = refiner_affine(vx, xg, video, selector=selector)
         video_input = refiner_affine(video, xms, selector=selector)
         video_update = self.x_mlp(video_input)
         video = refiner_affine(video_update, xmg, video, selector=selector)
         if audio is not None:
-            audio = refiner_affine(ax, ag, audio)
-            audio_input = refiner_affine(audio, ams)
-            audio_update = self.a_mlp(audio_input)
-            audio = refiner_affine(audio_update, amg, audio)
+            if self.self_attention.local_qkv:
+                with rank_local(get_world_group().cpu_group, "refiner audio"):
+                    if self.a_mlp is not None:
+                        audio = self._audio_tail(audio, self.self_attention.a_proj(ax), ag, ams, amg)
+            else:
+                audio = self._audio_tail(audio, ax, ag, ams, amg)
         return video, audio
+
+    def _audio_tail(self, audio: Tensor, ax: Tensor, ag: Tensor, ams: Tensor, amg: Tensor) -> Tensor:
+        audio = refiner_affine(ax, ag, audio)
+        audio_update = self.a_mlp(refiner_affine(audio, ams))
+        return refiner_affine(audio_update, amg, audio)
 
 
 class FinalLayer(nn.Module):

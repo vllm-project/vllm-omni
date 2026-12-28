@@ -202,6 +202,7 @@ def load_weights(
     tp_rank: int = 0,
     tp_size: int = 1,
     unused_checkpoint_keys: Collection[str] = (),
+    resident_buffers: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Pass each validated, rank-local checkpoint tensor to its destination."""
     expected = model.state_dict(keep_vars=True)
@@ -264,6 +265,11 @@ def load_weights(
                     value = source.get_tensor(name)
                 if value.dtype != target.dtype:
                     raise ValueError(f"{name}: expected {target.dtype}, got {value.dtype}")
+                if resident_buffers is not None and name in resident_buffers:
+                    resident = resident_buffers[name]
+                    if resident.dtype != value.dtype or resident.shape != value.shape:
+                        raise ValueError(f"{name}: cached weight does not match checkpoint")
+                    value = resident
                 loader = getattr(target, "weight_loader", None)
                 if loader is None:
                     state[name] = value

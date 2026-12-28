@@ -33,6 +33,8 @@ from torch import Tensor
 
 from vllm_omni.platforms import current_omni_platform
 
+from .pro_transfer import before_collective, rank_local
+
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
 
 
@@ -156,37 +158,54 @@ def split_sequence(value: Tensor, group: dist.ProcessGroup | None) -> Tensor:
     return value.narrow(0, sum(counts[:rank]), counts[rank]).contiguous()
 
 
-def gather_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None) -> Tensor:
+def gather_sequence(
+    value: Tensor,
+    counts: Sequence[int],
+    group: dist.ProcessGroup | None,
+    *,
+    cpu_group: dist.ProcessGroup | None = None,
+) -> Tensor:
     if group is None or sum(counts) == 0:
         return value
     width = max(counts)
-    if min(counts) == width:
+    uniform = min(counts) == width
+    with rank_local(cpu_group, "sequence gather preparation"):
+        if uniform:
+            padded = value.contiguous()
+        else:
+            padded = value.new_zeros((width, *value.shape[1:]))
+            padded[: value.shape[0]] = value
         gathered = value.new_empty((len(counts) * width, *value.shape[1:]))
-        dist.all_gather_into_tensor(gathered, value.contiguous(), group=group)
-        return gathered
-    padded = value.new_zeros((width, *value.shape[1:]))
-    padded[: value.shape[0]] = value
-    gathered = value.new_empty((len(counts) * width, *value.shape[1:]))
     dist.all_gather_into_tensor(gathered, padded, group=group)
+    if uniform:
+        return gathered
     return torch.cat([gathered[rank * width : rank * width + count] for rank, count in enumerate(counts)])
 
 
-def reduce_scatter_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None) -> Tensor:
+def reduce_scatter_sequence(
+    value: Tensor,
+    counts: Sequence[int],
+    group: dist.ProcessGroup | None,
+    *,
+    cpu_group: dist.ProcessGroup | None = None,
+) -> Tensor:
     if group is None or sum(counts) == 0:
         return value
     width = max(counts)
-    if min(counts) == width:
+    uniform = min(counts) == width
+    with rank_local(cpu_group, "sequence reduce-scatter preparation"):
+        if uniform:
+            padded = value.contiguous()
+        else:
+            padded = value.new_zeros((len(counts), width, *value.shape[1:]))
+            start = 0
+            for rank, count in enumerate(counts):
+                padded[rank, :count] = value[start : start + count]
+                start += count
+            padded = padded.flatten(0, 1)
         output = value.new_empty((width, *value.shape[1:]))
-        dist.reduce_scatter_tensor(output, value.contiguous(), group=group)
-        return output
-    padded = value.new_zeros((len(counts), width, *value.shape[1:]))
-    start = 0
-    for rank, count in enumerate(counts):
-        padded[rank, :count] = value[start : start + count]
-        start += count
-    output = value.new_empty((width, *value.shape[1:]))
-    dist.reduce_scatter_tensor(output, padded.flatten(0, 1).contiguous(), group=group)
-    return output[: counts[dist.get_rank(group)]]
+    dist.reduce_scatter_tensor(output, padded, group=group)
+    return output if uniform else output[: counts[dist.get_rank(group)]]
 
 
 def sequence_to_heads(value: Tensor, counts: Sequence[int], group: dist.ProcessGroup | None) -> Tensor:
@@ -202,13 +221,9 @@ def sequence_to_heads(value: Tensor, counts: Sequence[int], group: dist.ProcessG
     send = value.reshape(local, size, heads, *tail).movedim(1, 0).contiguous()
     send = send.reshape(size * local, heads, *tail)
     output = value.new_empty((sum(counts), heads, *tail))
-    dist.all_to_all_single(
-        output,
-        send,
-        output_split_sizes=list(counts),
-        input_split_sizes=[local] * size,
-        group=group,
-    )
+    output_splits, input_splits = list(counts), [local] * size
+    before_collective("sequence to heads")
+    dist.all_to_all_single(output, send, output_split_sizes=output_splits, input_split_sizes=input_splits, group=group)
     return output
 
 
@@ -221,13 +236,10 @@ def heads_to_sequence(value: Tensor, counts: Sequence[int], group: dist.ProcessG
         return value.new_empty((0, size * value.shape[1], *value.shape[2:]))
     local = counts[dist.get_rank(group)]
     output = value.new_empty((size * local, *value.shape[1:]))
-    dist.all_to_all_single(
-        output,
-        value.contiguous(),
-        output_split_sizes=[local] * size,
-        input_split_sizes=list(counts),
-        group=group,
-    )
+    send = value.contiguous()
+    output_splits, input_splits = [local] * size, list(counts)
+    before_collective("heads to sequence")
+    dist.all_to_all_single(output, send, output_split_sizes=output_splits, input_split_sizes=input_splits, group=group)
     output = output.reshape(size, local, *value.shape[1:]).movedim(0, 1)
     return output.flatten(1, 2).contiguous()
 
@@ -240,7 +252,9 @@ def gather_heads(value: Tensor, group: dist.ProcessGroup | None) -> Tensor:
     if value.shape[0] == 0:
         return value.new_empty((0, size * value.shape[1], *value.shape[2:]))
     output = value.new_empty((size * value.shape[0], *value.shape[1:]))
-    dist.all_gather_into_tensor(output, value.contiguous(), group=group)
+    send = value.contiguous()
+    before_collective("head gather")
+    dist.all_gather_into_tensor(output, send, group=group)
     output = output.reshape(size, *value.shape).movedim(0, 1)
     return output.flatten(1, 2).contiguous()
 
