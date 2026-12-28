@@ -66,9 +66,21 @@ logger = init_logger(__name__)
 @contextmanager
 def _minimax_h3_keyframe_encode_context(
     device: torch.device,
+    *,
+    cudnn_tf32: bool | None = None,
 ) -> Iterator[None]:
+    """Set the cuDNN flags for one keyframe image encode on a CUDA ``device``; other devices are left unchanged.
+
+    ``cudnn_tf32=None`` keeps the default policy: deterministic algorithms on CUDA (not ROCm), without TF32 on
+    compute capability 9.x. A bool enables cuDNN with benchmark and deterministic mode off and
+    ``allow_tf32=cudnn_tf32``.
+    """
     if device.type != "cuda":
         yield
+        return
+    if cudnn_tf32 is not None:
+        with torch.backends.cudnn.flags(enabled=True, benchmark=False, deterministic=False, allow_tf32=cudnn_tf32):
+            yield
         return
 
     # Deterministic cuDNN algorithms can still use reduced-precision TF32.
@@ -459,9 +471,14 @@ class _VideoVAEPartProxy(nn.Module):
 
 
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
-    """Adapter around the checkpoint's native parallel-tiled video VAE."""
+    """Adapter around the checkpoint's native parallel-tiled video VAE.
+
+    ``keyframe_encode_cudnn_tf32`` sets the cuDNN TF32 flag of keyframe image encodes; ``None`` keeps the
+    default policy of ``_minimax_h3_keyframe_encode_context``.
+    """
 
     decode_dtype: torch.dtype = torch.float16
+    keyframe_encode_cudnn_tf32: bool | None = None
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
     stack_decode_tiles: bool = True
     # Upper bound on the tiles one stacked decoder call takes, so a one-rank
@@ -481,12 +498,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
         quantization_config: QuantizationConfig | None = None,
+        keyframe_encode_cudnn_tf32: bool | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
         build_fp32: bool = False,
         offline_checkpoint: OfflineComponentCheckpoint | None = None,
     ) -> None:
         super().__init__()
+        self.keyframe_encode_cudnn_tf32 = keyframe_encode_cudnn_tf32
         self._device_target = device
         self.stack_decode_tiles = bool(stack_decode_tiles)
         self._pin_memory = pin_memory
@@ -1218,7 +1237,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     with self.device_module.device(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 with (
-                    _minimax_h3_keyframe_encode_context(parameter.device),
+                    _minimax_h3_keyframe_encode_context(parameter.device, cudnn_tf32=self.keyframe_encode_cudnn_tf32),
                     self._fast_encode_options(parameter.device),
                 ):
                     latent = self.model.encode_images(

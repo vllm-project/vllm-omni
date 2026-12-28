@@ -38,6 +38,7 @@ from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
+from vllm_omni.entrypoints.openai.images.jobs import ImageJobContext
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
     OmniChatCompletionRequest,
     OmniChatCompletionResponse,
@@ -3990,6 +3991,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         output_compression: int = 100,
         size: str = "auto",
         raw_request: Request | None = None,
+        job_context: ImageJobContext | None = None,
     ) -> (
         tuple[list[Image.Image], dict[str, Any], float, str | None, dict[str, Any] | None]
         | ErrorResponse
@@ -4044,6 +4046,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 sampling_params_list = [gen_params]
 
             sampling_params_list = coerce_param_message_types(sampling_params_list, stream)
+            if job_context is not None:
+                for params in sampling_params_list:
+                    if isinstance(params, OmniDiffusionSamplingParams):
+                        params.emit_request_lifecycle = True
+                if not any(isinstance(params, OmniDiffusionSamplingParams) for params in sampling_params_list):
+                    await job_context.mark_started()
             result_generator = diffusion_engine.generate(
                 prompt=engine_prompt,
                 sampling_params_list=sampling_params_list,
@@ -4063,6 +4071,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             result = None
             async for output in result_generator:
+                if job_context is not None and await job_context.consume_lifecycle(output):
+                    continue
                 result = output
             if result is None:
                 return self._create_error_response("No output generated from AsyncOmni", status_code=500)
@@ -4072,6 +4082,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 status_code=400,
             )
         else:
+            if job_context is not None:
+                await job_context.mark_started()
             result = await engine.generate(
                 prompt=gen_prompt,
                 sampling_params=gen_params,
