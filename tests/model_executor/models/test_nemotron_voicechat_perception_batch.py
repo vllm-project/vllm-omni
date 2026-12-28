@@ -226,8 +226,8 @@ def test_mrv2_rejects_duplicate_sessions_before_commit(thinker, prefill):
 def test_mrv2_batches_appended_audio_and_matches_scalar_fusion(thinker, monkeypatch, prefill):
     from types import SimpleNamespace
 
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     state = object.__new__(OmniModelState)
     state.model = thinker
