@@ -129,7 +129,9 @@ was checked at the revision in `last_verified_commit`.
    tokens. An input processor that sets `accepts_partial_source_outputs` also
    gets the stage's unfinished outputs of a plain streaming request, and stage 1
    keeps one resumable request across them. The finish then sends the last input
-   followed by a terminal (`resumable=False`) update.
+   followed by a terminal (`resumable=False`) update. The processor marks that
+   last input with `turn_chunk_close`, so a stage 1 already stopped on it ends as
+   a stop and still sends its last output on.
 4. **Final output and cleanup.** When stage 1 finishes, the orchestrator
    enqueues a finished `OutputMessage`. `_cleanup_request_ids`
    releases stage bindings and request transfer resources and removes

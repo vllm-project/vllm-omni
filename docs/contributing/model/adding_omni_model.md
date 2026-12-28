@@ -359,7 +359,8 @@ Stage transitions happen automatically in the runtime orchestrator. Here's the d
 
 1. **Location**: `vllm_omni/engine/orchestrator.py` in `_forward_to_next_stage()`
 2. **Trigger**: When a stage completes processing and produces outputs, or on every output when the next stage's input
-   processor sets `accepts_partial_source_outputs`
+   processor sets `accepts_partial_source_outputs`. Such a processor sets `turn_chunk_close` in the `meta` of its last
+   payload, or a stage that already stopped on it is aborted and loses the output it hasn't sent on yet
 3. **Execution Flow**:
    ```python
    # In orchestrator.py
