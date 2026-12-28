@@ -38,7 +38,11 @@ def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None, 
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     options = {} if policy is None else {"history_policy": policy}
     if policy == "incremental":
-        history_limits = {"max_visual_summary_tokens": 512, **(history_limits or {})}
+        history_limits = {
+            "max_dialogue_summary_tokens": 512,
+            "max_visual_summary_tokens": 512,
+            **(history_limits or {}),
+        }
     if camera_timestamps is not None:
         options["history_camera_timestamps"] = camera_timestamps
     if history_limits is not None:
@@ -56,7 +60,9 @@ def test_history_media_limits_follow_deployment_and_strategy_budgets(policy):
     owner = plugin._history_runtime
     assert (owner.max_audio, owner.max_images) == ((4, 8) if policy == "recent" else (12, 16))
     if policy == "incremental":
-        owner = type(owner)(policy, {"max_audio_items": 6, "max_visual_summary_tokens": 512})
+        owner = type(owner)(
+            policy, {"max_audio_items": 6, "max_dialogue_summary_tokens": 512, "max_visual_summary_tokens": 512}
+        )
         media = MultiModalConfig(limit_per_prompt={"audio": 12, "image": 16})
         owner.bind(plugin.processor, Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
         assert (owner.max_audio, owner.max_images) == (6, 16)

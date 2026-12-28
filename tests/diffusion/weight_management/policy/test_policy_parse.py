@@ -43,6 +43,7 @@ def test_module_preset_selects_only_published_roles(preset):
     assert policy.host is HOST
     assert policy.pending_resident_layers == 0
     assert policy.origin.preset is Preset.MODULE
+    assert policy.execution_facts().enabled
 
 
 @pytest.mark.parametrize("preset", ["unknown", 1, False, []])
@@ -60,6 +61,7 @@ def test_unknown_preset_is_a_config_error(preset):
 @pytest.mark.parametrize("preset,transfer", [("layerwise", "rank-local"), ("distributed-layerwise", "allgather")])
 def test_advanced_presets_are_pure_values(preset, transfer):
     policy = parse_policy_choice(preset, None, host=HOST)
+    assert policy.execution_facts().enabled
     assert len(policy.selectors) == 1
     assert policy.selectors[0].setting.mode is Mode.LAYER
     assert policy.selectors[0].setting.weight_transfer == transfer
@@ -76,6 +78,7 @@ def test_custom_policy_normalization_and_canonical_roundtrip():
         },
     }
     policy = parse_policy_choice(None, source, host=HOST)
+    assert policy.execution_facts().enabled
     assert [s.key for s in policy.selectors] == ["dit", "vae", "transformer"]
     assert policy.selectors[-1].setting.units == ("adaln", "blocks")
     canonical = json.loads(policy.origin.canonical)

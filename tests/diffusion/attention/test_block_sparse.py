@@ -470,7 +470,7 @@ def test_fa4_prepare_device_version_guard(monkeypatch):
     monkeypatch.setattr(platform, "get_device_capability", pytest.fail)
     for ver in ("4.0.0b42", "4.0.0", "test"):
         check_prepare("cuda:0", ver)
-    check_prepare("cpu", "4.0.0b33")
+    check_prepare("cpu", "4.0.0b33", r"requires CUDA tensors")
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     check_prepare("cuda", "4.0.0b33")
