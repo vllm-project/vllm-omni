@@ -8,9 +8,9 @@ from torch import nn
 
 from tests.diffusion.models.vidu_s3.test_pipeline import _config_for
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion import module_residency
 from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
-from vllm_omni.diffusion.offloader import module_residency
 from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -27,12 +27,28 @@ class _Stage(nn.Module):
         pass
 
 
-def _pipeline(tmp_path, monkeypatch, device, *, residency="cpu_offload", world_size=1, sm90=False, fp8="off"):
+def _pipeline(
+    tmp_path,
+    monkeypatch,
+    device,
+    *,
+    residency="cpu_offload",
+    world_size=1,
+    sm90=False,
+    fp8="off",
+    pin_realtime_offload_memory=None,
+):
     config = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig(ulysses_degree=world_size))
     config.engine_backend = vidu.AR_ENGINE
     config.step_execution = config.streaming_output = True
-    config.model_config.update(stage_residency=residency, sm90_int8_kernel=sm90, fp8_linear=fp8)
-    config.pin_cpu_memory = device.type == "cuda"
+    config.model_config.update(
+        stage_residency=residency,
+        sm90_int8_kernel=sm90,
+        fp8_linear=fp8,
+        pin_realtime_offload_memory=(
+            device.type == "cuda" if pin_realtime_offload_memory is None else pin_realtime_offload_memory
+        ),
+    )
     monkeypatch.setattr(vidu, "get_local_device", lambda: device)
     pipe = vidu.ViduS3Pipeline(od_config=config)
     monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
@@ -150,8 +166,13 @@ def test_realtime_offload_falls_back_to_pageable_when_second_stage_pinning_fails
         pytest.skip("requires NVIDIA CUDA")
 
     device = torch.device(device_type)
-    pipe = _pipeline(tmp_path, monkeypatch, device, residency="auto" if device_type == "cpu" else "cpu_offload")
-    pipe.od_config.pin_cpu_memory = True
+    pipe = _pipeline(
+        tmp_path,
+        monkeypatch,
+        device,
+        residency="auto" if device_type == "cpu" else "cpu_offload",
+        pin_realtime_offload_memory=True,
+    )
 
     original_pin = torch.Tensor.pin_memory
     pinned_backings: list[torch.Tensor] = []
@@ -224,8 +245,13 @@ def test_realtime_offload_propagates_unrelated_cuda_errors(tmp_path, monkeypatch
     monkeypatch.setattr(vidu, "current_omni_platform", platform)
     monkeypatch.setattr(module_residency, "current_omni_platform", platform)
 
-    pipe = _pipeline(tmp_path, monkeypatch, torch.device("cpu"), residency="auto")
-    pipe.od_config.pin_cpu_memory = True
+    pipe = _pipeline(
+        tmp_path,
+        monkeypatch,
+        torch.device("cpu"),
+        residency="auto",
+        pin_realtime_offload_memory=True,
+    )
 
     if failure_point == "pin_memory":
         calls = 0
@@ -252,3 +278,14 @@ def test_realtime_offload_propagates_unrelated_cuda_errors(tmp_path, monkeypatch
         monkeypatch.setattr(module_residency, "_physical_storage_view", lambda _source: _FailingDeviceView())
         with pytest.raises(RuntimeError, match="CUDA error: out of memory"):
             pipe.load_weights(())
+
+
+@pytest.mark.cpu
+def test_realtime_offload_validates_pin_realtime_offload_memory_flag(tmp_path, monkeypatch):
+    config = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig(ulysses_degree=1))
+    config.engine_backend = vidu.AR_ENGINE
+    config.step_execution = config.streaming_output = True
+    config.model_config["pin_realtime_offload_memory"] = "false"
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    with pytest.raises(ValueError, match="model_config.pin_realtime_offload_memory must be a boolean"):
+        vidu.ViduS3Pipeline(od_config=config)

@@ -636,3 +636,13 @@ def test_offload_sync_failure_keeps_device_ownership_until_rebound(patched_runti
     stager.offload()
     assert not stager.loaded and not stager._device_storages
     assert encoder.weight.data_ptr() == master
+
+
+def test_offloader_module_residency_is_canonical_alias():
+    from vllm_omni.diffusion import module_residency as canonical
+    from vllm_omni.diffusion.offloader import module_residency as legacy_alias
+
+    assert legacy_alias is canonical
+    assert legacy_alias.PinnedModuleStager is canonical.PinnedModuleStager
+    assert legacy_alias.BoundedAllocatorCache is canonical.BoundedAllocatorCache
+    assert legacy_alias.PinnedHostAllocationError is canonical.PinnedHostAllocationError

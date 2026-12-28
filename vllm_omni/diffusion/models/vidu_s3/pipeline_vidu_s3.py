@@ -78,7 +78,11 @@ from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
     SupportImageInput,
 )
-from vllm_omni.diffusion.offloader import BoundedAllocatorCache, PinnedHostAllocationError, PinnedModuleStager
+from vllm_omni.diffusion.module_residency import (
+    BoundedAllocatorCache,
+    PinnedHostAllocationError,
+    PinnedModuleStager,
+)
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
@@ -494,8 +498,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "Vidu S3 skips Wan VAE fast paths when model_config.enable_vae_fast_path is False; "
                 "set model_config={'enable_vae_fast_path': True} to opt in"
             )
+        pin_realtime_offload_memory = cfg.get("pin_realtime_offload_memory", True)
+        if type(pin_realtime_offload_memory) is not bool:
+            raise ValueError("model_config.pin_realtime_offload_memory must be a boolean")
+        self.pin_realtime_offload_memory = pin_realtime_offload_memory
         self._realtime_stagers: dict[nn.Module, PinnedModuleStager] = {}
-        self._pin_realtime_masters = bool(self.od_config.pin_cpu_memory)
+        self._pin_realtime_masters = pin_realtime_offload_memory
         self._offloaded_stage_bytes = 0
         self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
@@ -808,7 +816,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             except PinnedHostAllocationError as exc:
                 logger.warning(
                     "Vidu S3 realtime cpu_offload host pinning failed; falling back to pageable CPU masters "
-                    "(set pin_cpu_memory: false to skip pinning): %s",
+                    "(set model_config.pin_realtime_offload_memory: false to skip pinning): %s",
                     exc,
                 )
                 self._pin_realtime_masters = False
@@ -852,7 +860,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
             self._validate_cuda_graph_residency()
             self._realtime_stagers.clear()
-            self._pin_realtime_masters = bool(self.od_config.pin_cpu_memory)
+            self._pin_realtime_masters = self.pin_realtime_offload_memory
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
             if self.checkpoint.backbone_precision == "w4a8" and current_omni_platform.is_cuda():
