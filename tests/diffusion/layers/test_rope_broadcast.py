@@ -15,11 +15,14 @@ import types
 
 import pytest
 import torch
+from einops import repeat
 
 from vllm_omni.diffusion.layers.rope import (
     RotaryEmbedding,
     RotaryEmbeddingWan,
+    apply_rotary_emb_torch,
     apply_rotary_emb_torch_npu,
+    rotate_half,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -433,3 +436,16 @@ def test_torch_npu_rope_rejects_non_broadcastable_batch_axis(monkeypatch: pytest
 
     with pytest.raises(ValueError, match="leading axis 3"):
         apply_rotary_emb_torch_npu(x, cos, sin, interleaved=False, half_head_dim=True)
+
+
+@pytest.mark.parametrize("interleaved", [False, True])
+@pytest.mark.parametrize("batch,seq,heads,dim,rotary", [(1, 128, 8, 64, 64), (3, 7, 2, 12, 12), (2, 5, 3, 16, 8)])
+def test_cpu_rope_matches_repeat(interleaved, batch, seq, heads, dim, rotary):
+    rng = torch.Generator().manual_seed(13180)
+    x = torch.randn(batch, seq, heads, dim, generator=rng)
+    cos, sin = torch.randn(2, seq, rotary // 2, generator=rng)
+    pattern = "s d -> s 1 (d 2)" if interleaved else "s d -> s 1 (2 d)"
+    part = x[..., :rotary]
+    rotated = part * repeat(cos, pattern) + rotate_half(part, interleaved) * repeat(sin, pattern)
+    expected = torch.cat((rotated, x[..., rotary:]), dim=-1)
+    assert torch.equal(apply_rotary_emb_torch(x, cos, sin, interleaved), expected)
