@@ -10,7 +10,15 @@ from torch import nn
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
-from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5
+from vllm.model_executor.models.minicpmo import MiniCPMODummyInputsBuilder
+from vllm.model_executor.models.minicpmo5_5 import (
+    MiniCPMO5_5,
+    MiniCPMO5_5MultiModalProcessor,
+    MiniCPMO5_5ProcessingInfo,
+)
+from vllm.model_executor.models.minicpmv import MiniCPMVMultiModalDataParser
+from vllm.model_executor.models.minicpmv4_7 import MiniCPMV4_7MultiModalProcessor
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
@@ -18,6 +26,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration as StreamingAudio,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+    MiniCPMOAudioProcessingInfo,
+    MiniCPMOMultiModalDataParser,
     MiniCPMWhisperEncoder,
     MultiModalProjector,
 )
@@ -83,6 +93,31 @@ class DuplexThinker(MiniCPMO5_5):
         return super().get_vision_hidden_states(data, downsample_mode or "16x")
 
 
+class MiniCPMO55DataParser(MiniCPMVMultiModalDataParser, MiniCPMOMultiModalDataParser):
+    """Use vLLM's visual embedding items and Omni's audio embedding items."""
+
+
+class MiniCPMO55ProcessingInfo(MiniCPMOAudioProcessingInfo, MiniCPMO5_5ProcessingInfo):
+    def get_data_parser(self):
+        return MiniCPMO55DataParser(
+            target_sr=self.get_default_audio_sampling_rate(), expected_hidden_size=self._get_expected_hidden_size()
+        )
+
+
+class MiniCPMO55Processor(MiniCPMO5_5MultiModalProcessor):
+    def apply(self, inputs, timing_ctx):
+        return super().apply(self.info.with_tts_prompt(inputs), timing_ctx)
+
+    def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
+        vision = MiniCPMV4_7MultiModalProcessor._get_prompt_updates(
+            self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs
+        )
+        return [*vision, self.info.get_audio_prompt_update(mm_items, hf_processor_mm_kwargs)]
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    MiniCPMO55Processor, info=MiniCPMO55ProcessingInfo, dummy_inputs=MiniCPMODummyInputsBuilder
+)
 class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGeneration, HasInnerState, IsHybrid):
     """Stage 0 shares the MiniCPM-o session lifecycle and uses 5.5 unit decisions."""
 

@@ -62,11 +62,18 @@ def test_replay_owns_stream_state_and_refreshes_every_input():
     assert first.is_contiguous()
 
 
-def test_vision_graph_skips_different_grids_with_equal_patch_count():
+def test_vision_graph_skips_different_grids_with_equal_patch_count(mocker):
     frames = [torch.zeros(3, 14, 448)] * 2
     grids = torch.tensor([[4, 8], [8, 4]])
-    model = SimpleNamespace(config=SimpleNamespace(insert_layer_id=1))
-    assert encode_uniform_frames(model, frames, grids, UnitGraphs("test", 1)) is None
+    model = SimpleNamespace(
+        config=SimpleNamespace(insert_layer_id=1), vit_merger=SimpleNamespace(window_kernel_size=(2, 2))
+    )
+    graphs = UnitGraphs("test", 1)
+    run = mocker.patch.object(graphs, "run", return_value=tuple(frames))
+    assert encode_uniform_frames(model, frames, grids, graphs) is None
+    run.assert_not_called()
+    assert encode_uniform_frames(model, frames, grids[:1].expand(2, -1), graphs) is not None
+    run.assert_called_once()
 
 
 @pytest.fixture
@@ -249,22 +256,24 @@ def test_unit_graph_shares_pool_preserves_inner_error_and_checks_all_cuda_args(m
     assert graphs_created[-1].reset.call_count == 1
 
 
-def test_flow_graph_limit_and_non_tensor_cache_fallback():
+def test_flow_graph_limit_and_non_tensor_cache_fallback(monkeypatch, mocker):
     from vllm_omni.model_executor.models.minicpmo_5_5.causal_graphs import _Flow
 
-    eager_calls = []
-
-    class FakeFlow:
-        def inference_chunk(self, *, token, spk, cache, last_chunk, n_timesteps):
-            eager_calls.append((cache, last_chunk, n_timesteps))
-            return torch.zeros(1), cache
-
-    wrapped = _Flow(FakeFlow())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    token = spk = torch.zeros(1)
+    cache = {"a": torch.zeros(1)}
+    flow = mocker.Mock()
+    wrapped = _Flow(flow)
     assert wrapped.graphs.limit >= 192
-    cache = {"a": torch.zeros(1), "step": 3}
-    mel, updated = wrapped.inference_chunk(torch.zeros(1), torch.zeros(1), cache, False, 10)
-    assert mel.shape == (1,) and updated == cache
-    assert len(eager_calls) == 1 and not wrapped.graphs._seen
+    run = mocker.patch.object(wrapped.graphs, "run", return_value=(token, cache["a"]))
+    wrapped.inference_chunk(token, spk, cache, False, 10)
+    run.assert_called_once()
+    flow.inference_chunk.assert_not_called()
+
+    mixed = {**cache, "step": 3}
+    wrapped.inference_chunk(token, spk, mixed, False, 10)
+    flow.inference_chunk.assert_called_once_with(token=token, spk=spk, cache=mixed, last_chunk=False, n_timesteps=10)
+    run.assert_called_once()
 
 
 def test_vision_graph_guards_grid_divisibility_and_casts_dtype():

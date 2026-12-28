@@ -86,7 +86,7 @@ def _processing_info(processor: _FakeProcessor, pool_step: int = POOL_STEP) -> M
     info.ctx = SimpleNamespace(
         tokenizer=tokenizer,
         get_tokenizer=lambda: tokenizer,
-        get_hf_config=lambda: SimpleNamespace(audio_pool_step=pool_step),
+        get_hf_config=lambda: SimpleNamespace(audio_pool_step=pool_step, hidden_size=8),
         get_hf_processor=lambda **kwargs: processor,
     )
     return info
@@ -146,3 +146,20 @@ def test_audio_placeholders_follow_checkpoint_pool_step(
 
 def test_minicpmo_4_5_pool_step_defaults_to_checkpoint_value() -> None:
     assert MiniCPMOConfig().audio_pool_step == 5
+
+
+def test_5_5_audio_embeddings_keep_checkpoint_pooling_and_row_count(mocker) -> None:
+    pytest.importorskip("vllm.model_executor.models.minicpmo5_5", exc_type=ModuleNotFoundError)
+    from vllm.model_executor.models.minicpmv4_7 import MiniCPMV4_7MultiModalProcessor
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55ProcessingInfo, MiniCPMO55Processor
+
+    mocker.patch.object(MiniCPMV4_7MultiModalProcessor, "_get_prompt_updates", return_value=[])
+    info = object.__new__(MiniCPMO55ProcessingInfo)
+    info.ctx = _processing_info(_FakeProcessor()).ctx
+    items = info.get_data_parser().parse_mm_data({"audio": {"audio_embeds": torch.zeros(1, EMBEDS_PER_SECOND, 8)}})
+    assert items["audio"].modality == "audio"
+    proc = object.__new__(MiniCPMO55Processor)
+    proc.info = info
+    (update,) = proc._get_prompt_updates(items, {}, {})
+    assert update.content(0).full == "<unk>" * EMBEDS_PER_SECOND

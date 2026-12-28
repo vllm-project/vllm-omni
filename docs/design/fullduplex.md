@@ -2880,6 +2880,8 @@ the selected pipeline from the same file as an explicit launch.
 The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
 Thinker-only pipeline independently of the default profile.
+Turn mode uses the native 5.5 processor to match image placeholders to
+the source and slice grids while retaining the checkpoint's chat markers.
 For turn-based speech the 5.5 bridge supplies its own TTS boundaries.
 Only the final prompt token or a marker in the current reply can open a
 speech span. Plain chat without a marker uses the assistant reply.
@@ -3021,11 +3023,11 @@ Larger frames and shapes where Pillow may resize vertically first use the
 CPU resampler. A 256-entry lookup table preserves the CPU processor's
 FP32 normalization values before
 the cast to the vision tower's dtype. The worker can start
-encoding audio while a background thread decodes a camera frame. HiFT uses mixed
-precision for waveform decoding, while the pitch predictor retains its
-native precision. Before graph capture, the worker folds weight normalization
-into the fixed convolution filters and casts the waveform decoder's filters
-once. The causal Flow solver runs ten steps.
+encoding audio while a background thread decodes a camera frame.
+When causal vocoder graphs are enabled, the worker folds weight normalization
+into the fixed convolution filters before capture. With `tts_hift_fp16`
+enabled, it also casts the waveform decoder's filters once while keeping
+the pitch predictor in its native precision.
 The Thinker admits one new prefill per scheduling step to limit the cost
 of uncommon batch layouts. Up to 32 sessions can remain active and
 share decode steps. Each worker caches one reference
@@ -3057,7 +3059,11 @@ while the Talker generates the rest. It then submits complete units to
 reduce vocoder launches. A full unit contains 25 codes and spans one
 second. The vocoder keeps its three lookahead codes across blocks. Only
 a confirmed end of speech flushes the remaining lookahead. Short units
-can finish without reaching the first block.
+can finish without reaching the first block. The connector's
+`codec_first_chunk_frames` sets the opening block size for transport and
+vocoder warmup. If a split opening unit ends early and speech continues,
+the vocoder fills the rest of the unit with silence codes before decoding.
+This lets Flow and HiFT emit the delayed speech before the silence.
 Empty initial chunks advance the sequence number without starting the vocoder.
 If a Talker unit has no codes, the connector keeps its transcript for the
 next unit with codes or the final flush, whichever comes first.

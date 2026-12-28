@@ -148,7 +148,6 @@ modes:
       - <<: *code2wav
         additional_config:
           tts_silence_prefix: true
-          tts_stream_block_frames: 13
           tts_first_flush_min: 8
           tts_flow_steps: 10
           tts_flow_fp16: false

@@ -178,16 +178,13 @@ class CausalVocoder:
         pending.extend(item.tokens.tolist())
         partial = 0
         unit_frames = CODES_PER_SECOND
-        flush_partial = False
-        if self._stream_block_frames < CODES_PER_SECOND:
-            if item.previous is not None and item.previous.token2wav.partial_frames:
-                unit_frames -= item.previous.token2wav.partial_frames
-                flush_partial = bool(getattr(item, "tts_is_last_chunk", False)) and not item.last_chunk
-            elif not item.last_chunk and not item.tts_is_last_chunk and len(item.tokens) == self._stream_block_frames:
-                partial = unit_frames = self._stream_block_frames
-        audio = self._render(
-            decoder, pending, flushed, item.last_chunk, unit_frames=unit_frames, flush_partial=flush_partial
-        )
+        if item.previous is not None and item.previous.token2wav.partial_frames:
+            unit_frames -= item.previous.token2wav.partial_frames
+            if item.tts_is_last_chunk and not item.last_chunk:
+                pending.extend([SILENCE_CODE] * (unit_frames - len(item.tokens)))
+        elif 13 <= len(item.tokens) < CODES_PER_SECOND and not item.last_chunk and not item.tts_is_last_chunk:
+            partial = unit_frames = len(item.tokens)
+        audio = self._render(decoder, pending, flushed, item.last_chunk, unit_frames=unit_frames)
         if not item.last_chunk:
             self._isolate_flow_cache(decoder)
         state = _TurnState(
@@ -223,15 +220,11 @@ class CausalVocoder:
         final: bool,
         *,
         unit_frames: int = CODES_PER_SECOND,
-        flush_partial: bool = False,
     ) -> torch.Tensor:
         lookahead = decoder.flow.pre_lookahead_len
         block = unit_frames + lookahead
         parts = []
-        threshold = lookahead + 1 if flush_partial else None
-        while len(pending) >= (
-            threshold if threshold is not None else (block if flushed or final or parts else self._first_flush_min)
-        ):
+        while len(pending) >= (block if flushed or final or parts else self._first_flush_min):
             codes = pending[:block]
             parts.append(decoder.stream(codes, last_chunk=False, return_waveform=True))
             del pending[: len(codes) - lookahead]
@@ -242,13 +235,10 @@ class CausalVocoder:
             pending.clear()
         target = unit_frames * (SAMPLE_RATE // CODES_PER_SECOND)
         if not parts:
-            if flush_partial and flushed:
-                return torch.zeros(target, dtype=torch.float32)
             return torch.empty(0, dtype=torch.float32)
         audio = torch.cat([torch.as_tensor(wave, dtype=torch.float32).flatten() for wave in parts])
         if not final and 0 < audio.numel() < target:
-            pad = (0, target - audio.numel()) if flush_partial else (target - audio.numel(), 0)
-            audio = torch.nn.functional.pad(audio, pad)
+            audio = torch.nn.functional.pad(audio, (target - audio.numel(), 0))
         return audio
 
 
@@ -280,6 +270,7 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             self._default_prompt_missing = not Path(self._default_prompt_wav).is_file()
             self._ref_prefetch_enabled = False
             options = self.vllm_config.additional_config or {}
+            connector = self._extra_config()
             self.backend = CausalVocoder(
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
                 silence_prefix=options.get("tts_silence_prefix", True),
@@ -289,7 +280,9 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 cuda_graphs=options.get("tts_causal_cuda_graphs", False),
                 hift_fp16=options.get("tts_hift_fp16", False),
                 warmup_variable_chunks=options.get("tts_warmup_variable_chunks", False),
-                stream_block_frames=options.get("tts_stream_block_frames", CODES_PER_SECOND),
+                stream_block_frames=int(
+                    connector.get("codec_first_chunk_frames", connector.get("codec_chunk_frames", CODES_PER_SECOND))
+                ),
                 first_flush_min=options.get("tts_first_flush_min", FIRST_FLUSH_MIN),
             )
 

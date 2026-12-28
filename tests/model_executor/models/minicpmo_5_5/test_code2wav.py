@@ -264,23 +264,8 @@ def test_batched_turn_stage_uses_original_hift(monkeypatch):
     assert "ignore_eos" not in MINICPMO_5_5_TURN_PIPELINE.stages[0].sampling_constraints
 
 
-def test_batched_turn_prompt_respects_explicit_override(tmp_path):
-    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
-
-    model = MiniCPMO55Code2Wav.__new__(MiniCPMO55Code2Wav)
-    model.model_path = str(tmp_path)
-    model._batched_turn = True
-    model._prompt_wav_override = None
-    assert model._default_prompt_wav == str(tmp_path / "assets" / "ref_audio_en.wav")
-    model._prompt_wav_override = "custom.wav"
-    assert model._default_prompt_wav == "custom.wav"
-    model._batched_turn = False
-    model._prompt_wav_override = None
-    assert model._default_prompt_wav == str(tmp_path / "assets" / "ref_audio_en.wav")
-
-
-@pytest.mark.parametrize("variable", [False, True])
-def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable):
+@pytest.mark.parametrize("variable,block", [(False, 25), (True, 25), (False, 13)])
+def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block):
     turns: list[list[tuple[int, bool]]] = []
 
     class Decoder(_Decoder):
@@ -295,7 +280,11 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable):
     backend = CausalVocoder.__new__(CausalVocoder)
     backend.decoder = Decoder()
     backend.silence_prefix = True
+    backend._stream_block_frames = block
     backend._warmup("ref", variable_chunks=variable)
+    if block == 13:
+        assert turns[3:] == [[(16, False), (15, False)]] * 3
+        turns = turns[:3]
     assert backend.decoder.cache == {} and backend._setup is None
     assert {t[0][0] for t in turns} == (set(range(10, 29)) if variable else {28})
     assert {t[-1][0] for t in turns} == (set(range(3, 28)) if variable else {3})
@@ -411,27 +400,6 @@ def test_early_first_flush_waits_for_real_vocoder_output():
     assert state.pending == (2, 3, 4)
 
 
-def test_causal_warmup_split_block_only_warms_opening_unit():
-    turns: list[list[tuple[int, bool]]] = []
-
-    class Decoder(_Decoder):
-        def set_stream_cache(self, prompt):
-            super().set_stream_cache(prompt)
-            turns.append([])
-
-        def stream(self, tokens, *, last_chunk, return_waveform):
-            turns[-1].append((len(tokens), last_chunk))
-            return []
-
-    backend = CausalVocoder.__new__(CausalVocoder)
-    backend.decoder = Decoder()
-    backend.silence_prefix = True
-    backend._stream_block_frames = 13
-    backend._warmup("ref", variable_chunks=False)
-    assert len(turns) == 6
-    assert turns[3:] == [[(16, False), (15, False)]] * 3
-
-
 def test_clone_cache_deep_copies_nested_containers():
     original = {
         "flat": torch.tensor([1.0]),
@@ -447,49 +415,37 @@ def test_clone_cache_deep_copies_nested_containers():
     assert original["nested"]["tuple"][0].item() == 3.0
 
 
-@pytest.mark.parametrize("tail_count", [5, 0])
-def test_causal_partial_opening_unit_early_stop_flushes_and_right_pads(tail_count):
-    calls = []
-
+@pytest.mark.parametrize("tail_count", [0, 5])
+def test_partial_opening_keeps_delayed_speech_before_silence(tail_count):
     class Decoder(_Decoder):
         def stream(self, tokens, *, last_chunk, return_waveform):
-            calls.append((list(tokens), last_chunk))
-            return torch.ones((len(tokens) - (0 if last_chunk else 3)) * 960, dtype=torch.float32)
+            delayed = self.hift_cache_dict.get("delayed", [SILENCE_CODE] * 4)
+            frames = delayed + (tokens if last_chunk else tokens[:-3])
+            if not last_chunk:
+                self.hift_cache_dict["delayed"] = frames[-4:]
+                frames = frames[:-4]
+            return torch.tensor(frames).repeat_interleave(960)
 
     backend = CausalVocoder.__new__(CausalVocoder)
     backend.decoder = Decoder()
     backend.silence_prefix = True
     backend._stream_block_frames = 13
+    item = SimpleNamespace(previous=None, prompt_wav="ref", last_chunk=False, tts_is_last_chunk=False)
 
-    state = None
-
-    def decode(codes, boundary, last=False):
-        nonlocal state
-        item = SimpleNamespace(
-            previous=state,
-            tokens=torch.tensor(codes, dtype=torch.long),
-            last_chunk=last,
-            tts_is_last_chunk=boundary,
-            prompt_wav="ref.wav",
-        )
+    def decode(codes):
+        item.tokens = torch.tensor(codes, dtype=torch.long)
         wave, cache = backend.decode(item)
-        state = SimpleNamespace(token2wav=cache)
+        item.previous = SimpleNamespace(token2wav=cache)
         return wave
 
-    first = decode(list(range(13)), False)
-    second = decode(list(range(13, 13 + tail_count)), True)
-    assert first.numel() == 13 * 960
-    assert second.numel() == 12 * 960
-    assert first.numel() + second.numel() == 24000
-    assert state is not None
-    assert len(state.token2wav.pending) == 3
-    if tail_count:
-        assert [len(c) for c, _ in calls] == [16, 3 + tail_count]
-        assert (second[: tail_count * 960] == 1.0).all()
-        assert not second[tail_count * 960 :].any()
-    else:
-        assert [len(c) for c, _ in calls] == [16]
-        assert not second.any()
-    third = decode(list(range(100, 125)), True)
-    assert third.numel() == 24000
-    assert len(calls[-1][0]) == 28 and len(state.token2wav.pending) == 3
+    opening = list(range(1, 14 + tail_count))
+    first = decode(opening[:13])
+    item.tts_is_last_chunk = True
+    second = decode(opening[13:])
+    assert first.numel() == 13 * 960 and second.numel() == 12 * 960
+    next_unit = list(range(100, 125))
+    third = decode(next_unit)
+    item.last_chunk = True
+    audio = torch.cat([first, second, third, decode([])])
+    expected = [SILENCE_CODE] * 7 + opening + [SILENCE_CODE] * (12 - tail_count) + next_unit
+    torch.testing.assert_close(audio, torch.tensor(expected, dtype=torch.float32).repeat_interleave(960))

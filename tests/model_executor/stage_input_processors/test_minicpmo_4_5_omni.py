@@ -83,8 +83,9 @@ def test_plain_chat_handoff_owns_talker_prompt_contract() -> None:
     assert info["meta"]["next_stage_prompt_len"] == 4
 
 
-@pytest.mark.parametrize("prompt_ids", [[101, 151703, 102], [101, 248100, 102], [101, 248100]])
-@pytest.mark.parametrize("stop", [248101, 248046])
+@pytest.mark.parametrize(
+    "prompt_ids,stop", [([101, 151703, 102], 248101), ([101, 248100, 102], 248046), ([101, 248100], 248101)]
+)
 def test_o55_turn_handoff_uses_only_current_reply(prompt_ids, stop):
     from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts as o55_handoff
 

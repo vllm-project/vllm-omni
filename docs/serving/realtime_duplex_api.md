@@ -708,9 +708,11 @@ repetition penalty only within the current unit.
 The vocoder keeps three codes of lookahead per turn. In the default deployment it can start
 synthesis after the first 13 codes while the Talker generates the rest
 of the opening unit. The connector then submits whole units at every
-concurrency level. A short opening unit may wait for more codes. The
-vocoder left-pads nonempty intermediate blocks to their target duration
-and flushes the final waveform without padding.
+concurrency level. Set `codec_first_chunk_frames` on the connector to
+choose the opening block size (13 to 25 codes). A short opening unit may
+wait for more codes. If an opening block has already been sent and speech
+continues, the vocoder fills any shortfall with silence codes before
+decoding the rest of the unit. It flushes the final waveform without padding.
 Stage 2 enables the three-code silence prefix and turn-start smoothing
 by default. For checkpoints trained with the earlier empty-buffer policy,
 set `additional_config.tts_silence_prefix` to `false` on that stage.

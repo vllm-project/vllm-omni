@@ -325,3 +325,38 @@ def test_private_marker_only_in_non_spoken(marker):
     assert sampler.text(scores, opts, [], (), None) == 11
     assert DECODER.sample(scores, [1], sampler, opts, None) == 11
     assert DECODER.sample(scores, [1, 2, 4, 5], sampler, opts, None) == 12
+
+
+@pytest.mark.parametrize("size,max_slices,expected", [((448, 224), 1, 66), ((896, 448), 9, 194)])
+def test_turn_image_placeholders_follow_processed_grids(model, mocker, size, max_slices, expected):
+    from PIL import Image
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PretrainedConfig, PreTrainedTokenizerFast
+    from vllm.config import ModelConfig
+    from vllm.config.multimodal import MultiModalConfig
+    from vllm.multimodal.processing import InputProcessingContext
+    from vllm.multimodal.processing.context import TimingContext
+    from vllm.multimodal.processing.inputs import ProcessorInputs
+
+    config = PretrainedConfig(
+        vision_config=PretrainedConfig(patch_size=14),
+        slice_config=PretrainedConfig(scale_resolution=448, max_slice_nums=9),
+        downsample_mode="16x",
+        insert_layer_id=1,
+        hidden_size=8,
+    )
+    mm = MultiModalConfig(limit_per_prompt={"image": 1})
+    mc = mocker.Mock(spec=ModelConfig, model="test", hf_config=config, multimodal_config=mm, dtype=torch.float32)
+    mc.get_multimodal_config.return_value = mm
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")))
+    marker = model.get_placeholder_str("image", 0)
+    tokenizer.add_tokens(
+        [marker, model.get_placeholder_str("video", 0), "<|image_pad|>", "<|video_pad|>"], special_tokens=True
+    )
+    proc = model._processor_factory.build_processor(InputProcessingContext(mc, tokenizer))
+    items = proc.info.parse_mm_data({"image": [Image.new("RGB", size)]}, validate=False)
+    inputs = ProcessorInputs(tokenizer.encode(marker), items, hf_processor_mm_kwargs={"max_slice_nums": max_slices})
+    result = proc.apply(inputs, TimingContext(enabled=False))
+    grids = result["mm_kwargs"]["image"][0]["tgt_sizes"].data
+    assert result["mm_placeholders"]["image"][0].get_num_embeds() == grids.prod(-1).sum().item() // 16 == expected
