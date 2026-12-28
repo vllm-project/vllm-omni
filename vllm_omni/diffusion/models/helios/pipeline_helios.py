@@ -68,6 +68,10 @@ def resolve_history_sizes(history_sizes: list[int], keep_first_frame: bool) -> i
     return sum(history_sizes)
 
 
+def _resolve_output_type(sampling: Any, extra: Mapping[str, Any], default: str | None) -> str:
+    return getattr(sampling, "output_type", None) or extra.get("output_type") or default or "np"
+
+
 def _resolve_helios_request_params(
     sampling: Any,
     extra: Mapping[str, Any],
@@ -100,7 +104,7 @@ def _resolve_helios_request_params(
     resolved_guidance_scale = float(extra.get("guidance_scale", guidance_scale))
     if getattr(sampling, "guidance_scale_provided", False) and getattr(sampling, "guidance_scale", None) is not None:
         resolved_guidance_scale = float(sampling.guidance_scale)
-    resolved_output_type = getattr(sampling, "output_type", None) or extra.get("output_type") or output_type or "np"
+    resolved_output_type = _resolve_output_type(sampling, extra, output_type)
     return {
         "height": resolved_height,
         "width": resolved_width,
@@ -339,8 +343,8 @@ def get_helios_post_process_func(
         output_type: str = "np",
         sampling_params: Any | None = None,
     ):
-        if sampling_params is not None and getattr(sampling_params, "output_type", None) is not None:
-            output_type = sampling_params.output_type
+        extra = getattr(sampling_params, "extra_args", None) or {}
+        output_type = _resolve_output_type(sampling_params, extra, output_type)
         if output_type == "latent":
             return video
         return video_processor.postprocess_video(video, output_type=output_type)

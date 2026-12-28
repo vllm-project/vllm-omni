@@ -93,7 +93,7 @@ def test_post_decode_latent_output_skips_vae_decode():
     pipeline = object.__new__(HeliosPipeline)
     pipeline.vae = _NoDecodeVAE()
     pipeline._current_timestep = None
-    pipeline.stage_durations = {}
+    pipeline.setup_diffusion_pipeline_profiler(enable_diffusion_pipeline_profiler=False)
     latent = torch.arange(1 * 16 * 2 * 2 * 2, dtype=torch.float32).reshape(1, 16, 2, 2, 2)
     state = SimpleNamespace(
         extra={
@@ -124,3 +124,19 @@ def test_postprocess_honors_sampling_output_type():
     latent = torch.zeros(1, 3, 2, 2, 2)
 
     assert postprocess(latent, sampling_params=SimpleNamespace(output_type="latent")) is latent
+
+
+def test_postprocess_preserves_latent_from_extra_args():
+    postprocess = get_helios_post_process_func(None)
+    latent = torch.randn(1, 16, 2, 4, 4)
+    sampling = SimpleNamespace(output_type=None, extra_args={"output_type": "latent"})
+
+    assert postprocess(latent, sampling_params=sampling) is latent
+
+
+def test_postprocess_prefers_sampling_over_extra_args():
+    postprocess = get_helios_post_process_func(None)
+    video = torch.zeros(1, 3, 2, 4, 4)
+    sampling = SimpleNamespace(output_type="np", extra_args={"output_type": "latent"})
+
+    assert postprocess(video, sampling_params=sampling).shape == (1, 2, 4, 4, 3)
