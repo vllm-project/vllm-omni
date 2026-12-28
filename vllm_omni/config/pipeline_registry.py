@@ -31,6 +31,7 @@ from transformers import PretrainedConfig
 from vllm.logger import init_logger
 
 from vllm_omni.config.stage_config import (
+    PipelineCapabilities,
     PipelineConfig,
 )
 from vllm_omni.diffusion.models.invoker_render.pipeline_config import INVOKER_RENDER_PIPELINE
@@ -363,6 +364,19 @@ def register_pipeline(pipeline: PipelineConfig | PipelineResolverFunc, model_typ
     if model_type in OMNI_PIPELINES:
         logger.warning(f"Model type {model_type} is already registered; the old mapping will be clobbered")
     OMNI_PIPELINES[model_type] = pipeline
+
+
+def legacy_pipeline_capabilities(model_arch: str | None) -> PipelineCapabilities:
+    """Use only unambiguous static declarations for clients without a resolved pipeline."""
+    if model_arch:
+        choices = {
+            pipeline.capabilities
+            for pipeline in OMNI_PIPELINES.values()
+            if isinstance(pipeline, PipelineConfig) and pipeline.model_arch == model_arch
+        }
+        if len(choices) == 1:
+            return choices.pop()
+    return PipelineCapabilities()
 
 
 def resolve_pipeline_config(

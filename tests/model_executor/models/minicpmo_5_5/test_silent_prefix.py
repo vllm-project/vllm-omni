@@ -144,7 +144,6 @@ def test_silent_prefix_stops_before_rollover_unit():
     assert len(prefix.units) == 29
     assert state.audio_encoder_chunk_idx == 29
     assert getattr(state, "_silent_prefix_cursor", None) is not None
-    # Unit 29 triggers Whisper's 1500-position cache reset and must bypass prefix reuse.
     _step(prefix, state)
     assert len(prefix.units) == 29
     assert getattr(state, "_silent_prefix_cursor", None) is None

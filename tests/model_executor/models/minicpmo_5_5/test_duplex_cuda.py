@@ -157,7 +157,6 @@ def test_vision_graph_captures_and_replays_with_cpu_merger_sizes():
 
         def forward(self, batch, *, patch_attention_mask, tgt_sizes):
             assert tgt_sizes.is_cuda
-            # (B, 3, 14, 14*H*W) -> (B, H*W, 8)
             projected = self.patch_embedding(batch).flatten(2).transpose(1, 2)
             pos = (tgt_sizes[:, :1] + tgt_sizes[:, 1:]).to(projected.dtype).unsqueeze(-1) * 0.01
             return projected + pos * patch_attention_mask.transpose(1, 2).to(projected.dtype)
@@ -182,7 +181,6 @@ def test_vision_graph_captures_and_replays_with_cpu_merger_sizes():
             self.proj = torch.nn.Linear(32, 6)
 
         def forward(self, hidden_states, tgt_sizes):
-            # Mirrors upstream MiniCPMV4_6Merger.forward calling .tolist() on tgt_sizes.
             out = []
             for b in range(len(tgt_sizes)):
                 h, w = tgt_sizes[b].tolist()

@@ -13,8 +13,6 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_omni.model_executor.models.minicpmo_4_5.config import minicpmo_pipeline_policy
-
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -49,9 +47,13 @@ class LocalPDRotator:
         if not split_prefill_decode:
             return None
         model = getattr(vllm_config, "model_config", None)
+        supports_rotation = getattr(model, "supports_local_pd_rotation", None)
+        if supports_rotation is None:
+            from vllm_omni.config.pipeline_registry import legacy_pipeline_capabilities
+
+            supports_rotation = legacy_pipeline_capabilities(getattr(model, "model_arch", None)).local_pd_rotation
         eligible = (
-            model is not None
-            and minicpmo_pipeline_policy(getattr(model, "model_arch", None)).pd_rotation
+            supports_rotation
             and getattr(model, "model_stage", None) == "llm"
             and getattr(model, "session_mode", None) == "duplex"
         )

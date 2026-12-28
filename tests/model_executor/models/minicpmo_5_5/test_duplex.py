@@ -667,7 +667,6 @@ def test_reference_cache_is_content_keyed_and_does_not_alias():
     worker._stage_ref_audio_embeddings(ref).zero_()
     assert worker._stage_ref_audio_embeddings(ref.copy()).sum() == 6
     assert len(calls) == 1
-    # Identical bytes with a different shape or dtype must not collide in the cache.
     worker._stage_ref_audio_embeddings(ref.reshape(2, -1))
     assert len(calls) == 2
     worker._stage_ref_audio_embeddings(ref.view(np.int32))
@@ -760,6 +759,7 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkp
     )
     actual = [_project_omni_stage_engine_args(structured.stage_by_id(i)) for i in range(3)]
     assert deploy.session_mode == "duplex"
+    assert [stage["supports_local_pd_rotation"] for stage in actual] == [True, False, False]
     capacity = deploy.duplex_session.max_sessions
     assert all(s["max_num_seqs"] == s["duplex_max_sessions"] == capacity for s in actual)
     assert max(actual[0]["compilation_config"].cudagraph_capture_sizes) == capacity

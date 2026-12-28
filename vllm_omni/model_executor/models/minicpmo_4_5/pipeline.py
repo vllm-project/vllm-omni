@@ -15,11 +15,12 @@ through its ``pipeline`` key; checkpoint auto-detection keeps the full pipeline.
 
 from vllm_omni.config.live_session import LiveSessionConfig
 from vllm_omni.config.stage_config import (
+    PipelineCapabilities,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO45_ARCH, MINICPMO_NPU_AR_WORKER
+from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NPU_AR_WORKER
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni"
 _DEPLOY_CONFIG_KEY_ALIASES = {
@@ -37,7 +38,11 @@ _STAGE_DEPLOY_CONFIG_KEY_ALIASES = {
 _SCHEDULER_WINDOW_POLICY = (
     "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
 )
+MINICPMO45_ARCH = "MiniCPMO45OmniForConditionalGeneration"
 MINICPMO45_REFERENCE_AUDIO_KEY = "_minicpmo45_reference_audio"
+_MINICPMO_CAPABILITIES = PipelineCapabilities(
+    local_pd_rotation=True, chat_reference_audio_key=MINICPMO45_REFERENCE_AUDIO_KEY, completion_audio_handoff=True
+)
 _CODEC_EOS_TOKEN_ID = 6561  # tts_config.num_audio_tokens - 1
 
 
@@ -62,6 +67,7 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5",
     default_deploy_config_name="minicpmo_4_5.yaml",
     model_arch=MINICPMO45_ARCH,
+    capabilities=_MINICPMO_CAPABILITIES,
     deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
     stage_deploy_config_key_aliases=_STAGE_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
@@ -155,6 +161,7 @@ MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5_thinker_only",
     default_deploy_config_name="minicpmo_4_5_duplex_thinker_only.yaml",
     model_arch=MINICPMO45_ARCH,
+    capabilities=_MINICPMO_CAPABILITIES,
     deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
     stages=(

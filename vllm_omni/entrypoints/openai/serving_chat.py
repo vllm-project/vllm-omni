@@ -30,6 +30,8 @@ from vllm.renderers.chat_utils import (
     make_tool_call_id,
 )
 
+from vllm_omni.config.pipeline_registry import legacy_pipeline_capabilities
+from vllm_omni.config.stage_config import PipelineCapabilities, PipelineConfig
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
 from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -53,8 +55,6 @@ from vllm_omni.metrics.modality import (
     observe_audio_first_packet,
     observe_audio_streaming_finalize,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.config import minicpmo_pipeline_policy
-from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO45_REFERENCE_AUDIO_KEY
 from vllm_omni.model_extras import (
     build_text_to_image_prompt,
     get_ar_max_tokens_builder,
@@ -337,12 +337,19 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_stage = cls._stage_get(engine_args, "model_stage")
         return model_arch, model_stage
 
-    def _supports_minicpmo_reference_audio(self) -> bool:
+    def _pipeline_capabilities(self, model_arch: str | None) -> PipelineCapabilities:
+        engine = getattr(self.engine_client, "engine", None)
+        pipeline = getattr(engine, "pipeline_config", None)
+        if isinstance(pipeline, PipelineConfig):
+            return pipeline.capabilities
+        return legacy_pipeline_capabilities(model_arch)
+
+    def _chat_reference_audio_key(self) -> str | None:
         for stage in getattr(self.engine_client, "stage_configs", []) or []:
             model_arch, _ = self._stage_model_metadata(stage)
-            if minicpmo_pipeline_policy(model_arch).reference_audio:
-                return True
-        return False
+            if key := self._pipeline_capabilities(model_arch).chat_reference_audio_key:
+                return key
+        return None
 
     def _has_ming3_talker_stage(self) -> bool:
         stages = getattr(self.engine_client, "stage_configs", []) or []
@@ -410,7 +417,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         engine_prompt: TokPrompt,
         request: ChatLikeRequest | ResponsesRequest,
     ) -> None:
-        if not self._supports_minicpmo_reference_audio():
+        reference_key = self._chat_reference_audio_key()
+        if reference_key is None:
             return
 
         reference_audio_source = getattr(request, "ref_audio", None)
@@ -438,7 +446,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         reference_waveform, reference_sample_rate = await media_connector.fetch_audio_async(reference_audio_source)
         # The renderer keeps processed Stage-0 features, not the source waveform.
         # Keep the decoded audio only on the original prompt for the downstream bridge.
-        cast(dict[str, object], engine_prompt)[MINICPMO45_REFERENCE_AUDIO_KEY] = (
+        cast(dict[str, object], engine_prompt)[reference_key] = (
             reference_waveform,
             reference_sample_rate,
         )
@@ -464,7 +472,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 continue
 
             model_arch, model_stage = self._stage_model_metadata(stage)
-            if minicpmo_pipeline_policy(model_arch).stream_output:
+            if self._pipeline_capabilities(model_arch).completion_audio_handoff:
                 if model_stage == "llm":
                     model_config = getattr(self.engine_client, "model_config", None)
                     if (

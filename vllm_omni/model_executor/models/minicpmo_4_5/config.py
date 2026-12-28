@@ -14,28 +14,6 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-MINICPMO45_ARCH = "MiniCPMO45OmniForConditionalGeneration"
-MINICPMO55_ARCH = "MiniCPMO55OmniForConditionalGeneration"
-
-
-@dataclass(frozen=True)
-class MiniCPMOPipelinePolicy:
-    pd_rotation: bool = False
-    reference_audio: bool = False
-    stream_output: bool = False
-
-
-_PIPELINE_POLICIES = {
-    MINICPMO45_ARCH: MiniCPMOPipelinePolicy(pd_rotation=True, reference_audio=True, stream_output=True),
-    MINICPMO55_ARCH: MiniCPMOPipelinePolicy(pd_rotation=True, reference_audio=True, stream_output=True),
-}
-_NO_POLICY = MiniCPMOPipelinePolicy()
-
-
-def minicpmo_pipeline_policy(model_arch: str | None) -> MiniCPMOPipelinePolicy:
-    return _PIPELINE_POLICIES.get(model_arch, _NO_POLICY) if model_arch else _NO_POLICY
-
-
 MINICPMO_NPU_AR_WORKER = "vllm_omni.platforms.npu.models.minicpmo_worker.MiniCPMONPUARWorker"
 MINICPMO_NATIVE_ROPE_CONTEXT = 10240
 DEFAULT_VISION_BATCH_SIZE = 16

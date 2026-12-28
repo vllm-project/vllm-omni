@@ -2887,9 +2887,12 @@ Only the final prompt token or a marker in the current reply can open a
 speech span. Plain chat without a marker uses the assistant reply.
 The default `duplex` mode
 reuses the MiniCPM-o 4.5 transport and session lifecycle.
-The two model versions declare local prefill/decode rotation, reference
-audio and chat streaming independently in the shared MiniCPM-o config.
-Only the duplex Thinker uses rotation.
+Both model versions declare rotation, the reference audio key and the
+chat audio handoff in `PipelineConfig.capabilities`. The chat handler reads
+the selected pipeline. Stage construction passes rotation support to the
+Thinker, where it still requires duplex mode and the deployment opt-in.
+For older clients with only an architecture name, the registry uses the
+capabilities only when all matching static pipelines agree.
 `MiniCPMO55DuplexPlugin.plan_append` reserves tokens for each unsliced
 frame grid and, when `slot_protocol` is enabled, for the slot boundaries
 that Stage 0 inserts. Consecutive frames share one video slot. Without
@@ -2949,7 +2952,10 @@ position tensor before graph replay. The eager forward also accepts
 unconsumed slices. The default CUDA profile enables decode-only CUDA graphs
 in vLLM and alternates prefill and decode in the local Thinker scheduler.
 The optional `minicpmo_duplex_vision_graphs` path replays the native vision
-tower for unpadded frames of one grid size. The separate
+tower for unpadded frames of one grid size. Patch embedding uses the
+device grid. The final merger reads each grid as a Python list, so its
+sizes stay on the CPU to avoid synchronizing the GPU during capture.
+The separate
 `minicpmo_duplex_prefill_graphs` path records short prefills on a single
 worker after Canvas preparation. A mixed batch requires the ordered row
 lengths from the scheduler. Distinct layouts get distinct graphs even if
@@ -3031,7 +3037,7 @@ the pitch predictor in its native precision.
 The Thinker admits one new prefill per scheduling step to limit the cost
 of uncommon batch layouts. Up to 32 sessions can remain active and
 share decode steps. Each worker caches one reference
-embedding keyed by the decoded reference waveform. Set
+embedding keyed by the decoded waveform’s bytes, shape and dtype. Set
 `duplex_cache_ref_audio` to `false` in the Thinker's `hf_overrides` to
 disable the reference cache.
 

@@ -107,6 +107,10 @@ def _make_book(seen: list[list[str]], *, include_waiting: bool = True):
         pytest.param(
             True, {"model_arch": "MiniCPMO55OmniForConditionalGeneration"}, True, False, id="duplex-thinker-55"
         ),
+        pytest.param(True, {"supports_local_pd_rotation": False}, False, True, id="pipeline-opt-out"),
+        pytest.param(
+            True, {"model_arch": "OtherModel", "supports_local_pd_rotation": True}, True, False, id="pipeline-opt-in"
+        ),
         pytest.param(None, {}, False, False, id="omitted"),
         pytest.param(False, {}, False, False, id="disabled"),
         pytest.param(True, {"session_mode": "turn"}, False, True, id="turn"),

@@ -151,7 +151,6 @@ def encode_uniform_frames(model, pixels, sizes, graphs):
             frame = frame + merger._apply_window_attention(merger.layer_norm1(frame), h, w)
             merged.append(merger._apply_mlp_downsample(frame, h, w))
         hidden = model._run_vpm_layers(layers[split:], torch.stack(merged), None, None)
-        # Keep sizes on CPU: upstream merger calls .tolist() per frame, so a CUDA tensor would sync during capture.
         return tuple(model.merger(model.vpm.post_layernorm(hidden), sizes // 2))
 
     return list(graphs.run((h, w), encode, torch.stack(pixels), sizes.to(pixels[0].device, non_blocking=True)))
