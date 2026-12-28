@@ -261,7 +261,10 @@ def test_dropped_yue2_batched_model_frees_queue_and_graphs_without_gc(mocker) ->
         speculative_config=None,
         kv_transfer_config=None,
     )
-    mocker.patch("vllm_omni.model_executor.models.yue2.runtime.Yue2Backbone.__init__", autospec=True, return_value=None)
+    mocker.patch(
+        "vllm_omni.model_executor.models.yue2.runtime.Yue2Backbone.__init__",
+        new=lambda self, *, vllm_config, prefix="": None,
+    )
     model = Yue2ForCausalLM(vllm_config=config)
     assert isinstance(model._synthesis, BatchedSynthesisQueue)
 
@@ -304,7 +307,10 @@ def test_batched_synthesis_queue_raises_reference_error_when_model_dropped(mocke
         speculative_config=None,
         kv_transfer_config=None,
     )
-    mocker.patch("vllm_omni.model_executor.models.yue2.runtime.Yue2Backbone.__init__", autospec=True, return_value=None)
+    mocker.patch(
+        "vllm_omni.model_executor.models.yue2.runtime.Yue2Backbone.__init__",
+        new=lambda self, *, vllm_config, prefix="": None,
+    )
     model = Yue2ForCausalLM(vllm_config=config)
     queue = model._synthesis
 
