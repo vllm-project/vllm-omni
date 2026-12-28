@@ -56,3 +56,57 @@ def test_camera_replay_after_bicubic_filter_eviction():
     worker._camera_graphs = None
     expected = upload(changed)
     assert torch.equal(actual, expected)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_prefill_graph_distinguishes_padding_alias_from_absent_mask():
+    from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import (
+        FlashAttentionMetadata,
+        GDNAttentionMetadata,
+        PrefillGraphs,
+    )
+
+    graphs = PrefillGraphs(256)
+    embeds = torch.ones(2, 4, device="cuda")
+    positions = torch.arange(2, device="cuda")
+    padding = torch.tensor([False, True], device="cuda")
+    flash = FlashAttentionMetadata(
+        num_actual_tokens=2,
+        max_query_len=2,
+        max_seq_len=2,
+        query_start_loc=torch.tensor([0, 2], device="cuda"),
+        seq_lens=torch.tensor([2], device="cuda"),
+        block_table=torch.zeros(1, 1, device="cuda"),
+        slot_mapping=positions,
+    )
+    gdn = GDNAttentionMetadata(
+        num_prefills=1,
+        num_prefill_tokens=2,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=2,
+        has_initial_state=padding,
+    )
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={"attn": flash, "gdn": gdn}, slot_mapping={})
+
+    def model(*, input_ids, positions, inputs_embeds):
+        mask = get_forward_context().is_padding
+        return inputs_embeds + 1 if mask is None else inputs_embeds.masked_fill(mask[:, None], 0)
+
+    with override_forward_context(ctx):
+        for _ in range(3):
+            graphs.run(model, embeds, positions)
+        ctx.is_padding = padding
+        for _ in range(3):
+            actual = graphs.run(model, embeds, positions)
+            torch.testing.assert_close(actual, embeds.masked_fill(padding[:, None], 0))
+        assert len(graphs.graphs._graphs) == 2
+        padding.logical_not_()
+        actual = graphs.run(model, embeds, positions)
+        torch.testing.assert_close(actual, embeds.masked_fill(padding[:, None], 0))
+        ctx.is_padding = None
+        torch.testing.assert_close(graphs.run(model, embeds, positions), embeds + 1)
