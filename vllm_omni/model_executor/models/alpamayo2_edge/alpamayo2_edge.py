@@ -25,15 +25,11 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 from vllm_omni.model_executor.models.alpamayo2_common.trajectory_stage import Alpamayo2TrajectoryStageMixin
-from vllm_omni.model_executor.models.alpamayo2_edge.configuration_alpamayo2_edge import Alpamayo2EdgeConfig
 from vllm_omni.model_executor.models.alpamayo2_edge.processing import CAMERA_PIXEL_BOUNDS
 
 
 class Alpamayo2EdgeProcessingInfo(Cosmos3EdgeProcessingInfo):
     """Keep the size of frames the prompt builder resized to their camera's pixel budget."""
-
-    def get_hf_config(self) -> Alpamayo2EdgeConfig:
-        return self.ctx.get_hf_config(Alpamayo2EdgeConfig)
 
     def get_hf_processor(self, **kwargs: object) -> ProcessorMixin:
         processor = super().get_hf_processor(**kwargs)

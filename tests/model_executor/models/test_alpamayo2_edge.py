@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 from vllm.model_executor.models.cosmos3_edge import Cosmos3EdgeForConditionalGeneration
+from vllm.multimodal.processing import InputProcessingContext
 
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import StageExecutionType
@@ -16,6 +19,7 @@ from vllm_omni.model_executor.models.alpamayo2_edge import Alpamayo2EdgeConfig
 from vllm_omni.model_executor.models.alpamayo2_edge import openpi as alpamayo_openpi
 from vllm_omni.model_executor.models.alpamayo2_edge.alpamayo2_edge import (
     Alpamayo2EdgePolicyForConditionalGeneration,
+    Alpamayo2EdgeProcessingInfo,
 )
 from vllm_omni.model_executor.models.alpamayo2_edge.processing import (
     CAMERA_FRAME_COUNTS,
@@ -53,6 +57,13 @@ class _Tokenizer:
 
     def encode(self, text):
         return [1] + [HISTORY_PAD] * text.count("<|traj_history|>") + [2]
+
+
+def test_processing_accepts_native_edge_config():
+    native = pytest.importorskip("vllm.transformers_utils.configs.alpamayo2_edge")
+    for config in (native.Alpamayo2EdgeConfig(), _config()):
+        ctx = InputProcessingContext(model_config=SimpleNamespace(hf_config=config), tokenizer=None)
+        assert Alpamayo2EdgeProcessingInfo(ctx).get_hf_config() is config
 
 
 def test_config_exposes_nested_cosmos3_edge_fields():
