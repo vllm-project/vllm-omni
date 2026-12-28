@@ -556,12 +556,22 @@ Hopper (SM90) GPUs; on other CUDA architectures, override
 `null`) in a deployment overlay.
 The same deployment serves up to 32 simultaneous sessions. Small and
 large batches share the same speech chunking and sampling settings.
-The default keeps BF16 Thinker weights. It uses a ten-step Flow
-solver and FP16 Flow and HiFT for speech, and can decode large JPEGs
-at a reduced scale before resizing to the full token grid. These choices
-can change the waveform and the image pixels. Validate quality and
-GPU memory on your workload. GPU 0 must fit the unsharded Thinker, its
-caches and the captured graphs.
+The default keeps BF16 Thinker weights and uses 0.91 of GPU 0's memory
+budget for the unsharded Thinker, caches and CUDA graphs. The maximum
+context is 98,304 tokens. On GPU 1, the Talker and vocoder have separate
+memory fractions of 0.25 and 0.58.
+
+The duplex vocoder runs ten Flow steps and uses FP32 for Flow and HiFT.
+To change the vocoder, edit the Code2Wav stage's `additional_config`
+in a copy of `minicpmo_5_5.yaml` and pass it to `--deploy-config`.
+Set `tts_flow_fp16: true` to use FP16 Flow. FP16 HiFT requires both
+`tts_causal_cuda_graphs: true` and `tts_hift_fp16: true`. Causal graphs
+and variable-length warmup are off by default because their buffers
+can exhaust GPU 1. Reduced precision can change the waveform.
+
+Large JPEGs may be decoded at a reduced scale
+before resizing to the full token grid, which can change image pixels.
+Validate quality and GPU memory on your workload.
 
 For an eight-session TP2 deployment, pass
 `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml` for speech or set

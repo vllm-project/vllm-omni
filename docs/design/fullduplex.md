@@ -3103,9 +3103,10 @@ codes of HiFT delay and one code of fresh audio.
 The StepAudio2 solver can return views into shared scratch buffers. Before serving another
 request the vocoder copies any such views into the current turn's state.
 The scratch buffers hold only the configured number of Euler steps.
-The unconfigured solver runs ten steps in FP32. The CUDA duplex
-deployment uses `tts_flow_steps: 10` and `tts_flow_fp16: true` to run
-the same number of steps in FP16. Its optional
+The CUDA duplex deployment keeps the ten-step FP32 Flow solver and
+FP32 HiFT convolutions. Set `tts_flow_fp16` to use FP16 Flow.
+The `tts_hift_fp16` option applies only to the causal CUDA graph path.
+The optional
 `tts_cache_setup` stores one reference setup snapshot. Each turn receives
 private Flow and HiFT state, and evicting the voice drops its snapshot.
 With `tts_causal_cuda_graphs` enabled, the worker captures recurring
@@ -3117,10 +3118,11 @@ the StepAudio2 chunk encoder to avoid retracing live input shapes.
 In the causal backend each stream owns its pitch history, source offsets
 and HiFT counters. Warmup runs three complete units after a partial first
 flush to fill both 100-frame histories before testing the final length.
-The CUDA deployment enables `tts_warmup_variable_chunks` to
-cover partial first and final blocks for the bundled voice. This
-consumes extra startup time and GPU memory. Other reference lengths
-may still need new graphs.
+Both causal graphs and variable-length warmup are off by default.
+With causal graphs enabled, `tts_warmup_variable_chunks` covers partial
+first and final blocks for the bundled voice. The extra graph buffers
+can exhaust the GPU shared with the Talker, especially in FP32.
+Other reference lengths may still need new graphs.
 On CUDA MRv2, the n-gram configuration on stage 1 reserves the output
 slots for the synchronous Talker loop. The Talker samples each frame
 autoregressively and stops at the first stop control.

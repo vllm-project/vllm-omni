@@ -179,7 +179,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
     def _preprocess_frames(self, frames: list[Image.Image]) -> list[dict]:
         device = torch.device(self.device) if getattr(self, "device", None) is not None else None
         ctx = (
-            torch.cuda.device(device)
+            torch.get_device_module(device.type).device(device)
             if self._pinned_camera_bytes and device is not None and device.type == "cuda"
             else nullcontext()
         )

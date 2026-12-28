@@ -481,6 +481,7 @@ def test_causal_partial_opening_unit_early_stop_flushes_and_right_pads(tail_coun
     assert first.numel() == 13 * 960
     assert second.numel() == 12 * 960
     assert first.numel() + second.numel() == 24000
+    assert state is not None
     assert len(state.token2wav.pending) == 3
     if tail_count:
         assert [len(c) for c, _ in calls] == [16, 3 + tail_count]

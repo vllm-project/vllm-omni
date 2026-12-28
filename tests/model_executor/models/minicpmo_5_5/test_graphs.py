@@ -116,6 +116,9 @@ def test_prefill_eligibility_requires_known_layout_and_stateless_metadata(prefil
     assert not _eligible_prefill([flash, replace(gdn, num_decode_tokens=1)], 48)
     assert not _eligible_prefill([flash, replace(gdn, num_spec_decode_tokens=1)], 48)
     if hasattr(flash, "max_dcp_context_kv_len"):
+        plain = replace(flash, max_dcp_context_kv_len=0)
+        assert _eligible_prefill([plain, gdn], 48)
+        assert not _eligible_prefill([replace(plain, dcp_context_kv_lens=torch.zeros_like(flash.seq_lens)), gdn], 48)
         assert not _eligible_prefill([replace(flash, max_dcp_context_kv_len=8), gdn], 48)
     if hasattr(flash, "rswa_prefix_lens"):
         assert not _eligible_prefill([replace(flash, rswa_prefix_lens=torch.zeros(2, dtype=torch.int32)), gdn], 48)
@@ -151,7 +154,7 @@ def test_prefill_key_distinguishes_aliased_padding(prefill_metadata, monkeypatch
 
 @pytest.mark.parametrize("fail_capture", [False, True])
 def test_unit_graph_fences_capture_and_restores_gc(monkeypatch, mocker, fail_capture):
-    order = []
+    order: list[tuple[object, ...]] = []
     caller, side, graph = mocker.Mock(), mocker.Mock(), mocker.Mock()
     caller.wait_stream.side_effect = lambda stream: order.append(("join", stream))
     side.wait_stream.side_effect = lambda stream: order.append(("wait", stream))
@@ -203,7 +206,7 @@ def test_unit_graph_fences_capture_and_restores_gc(monkeypatch, mocker, fail_cap
 
 def test_unit_graph_shares_pool_preserves_inner_error_and_checks_all_cuda_args(monkeypatch, mocker):
     caller, side = mocker.Mock(), mocker.Mock()
-    pools = []
+    pool_handle = mocker.Mock(return_value="pool0")
     graphs_created = []
 
     def make_graph():
@@ -216,7 +219,7 @@ def test_unit_graph_shares_pool_preserves_inner_error_and_checks_all_cuda_args(m
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: side)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
-    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (pools.append(f"p{len(pools)}"), pools[-1])[1])
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", pool_handle)
 
     class FakeCudaTensor(torch.Tensor):
         @property
@@ -234,7 +237,8 @@ def test_unit_graph_shares_pool_preserves_inner_error_and_checks_all_cuda_args(m
     for key in ("k1", "k2"):
         for _ in range(3):
             unit.run(key, lambda x: (x,), cuda_one())
-    assert pools == ["p0"] and len(unit._graphs) == 2
+    pool_handle.assert_called_once_with()
+    assert len(unit._graphs) == 2
 
     monkeypatch.setattr(torch.cuda, "CUDAGraph", make_graph)
     for _ in range(2):

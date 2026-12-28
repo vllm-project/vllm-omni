@@ -772,6 +772,8 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch):
     actual = [_project_omni_stage_engine_args(structured.stage_by_id(i)) for i in range(3)]
     assert deploy.duplex_session.max_sessions == 32
     assert all(s["max_num_seqs"] == s["duplex_max_sessions"] == deploy.duplex_session.max_sessions for s in actual)
+    assert actual[0]["max_model_len"] == 98304
+    assert [stage["gpu_memory_utilization"] for stage in actual] == [0.91, 0.25, 0.58]
     sizes = actual[0]["compilation_config"].cudagraph_capture_sizes
     assert sizes == [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32]
     opts = actual[0]["additional_config"]
@@ -792,8 +794,11 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch):
     assert codec["codec_first_chunk_frames"] == vocoder["tts_stream_block_frames"] == block == 13
     assert codec["codec_chunk_frames"] == 25
     assert vocoder["tts_first_flush_min"] == 8
-    assert vocoder["tts_causal_cuda_graphs"] and vocoder["tts_cache_setup"]
-    assert vocoder["tts_flow_fp16"] and vocoder["tts_hift_fp16"]
+    assert vocoder["tts_cache_setup"]
+    assert vocoder["tts_causal_cuda_graphs"] is False
+    assert vocoder["tts_warmup_variable_chunks"] is False
+    assert vocoder["tts_flow_fp16"] is False
+    assert vocoder["tts_hift_fp16"] is False
 
 
 def test_sampling_graph_keeps_policy_history_and_draw_order():

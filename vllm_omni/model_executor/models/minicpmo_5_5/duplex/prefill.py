@@ -48,7 +48,7 @@ def _eligible_prefill(groups, tokens, lengths=()):
             if (
                 group.causal is not True
                 or group.max_query_len != flash.max_query_len
-                or getattr(group, "max_dcp_context_kv_len", None) is not None
+                or getattr(group, "max_dcp_context_kv_len", None) not in (None, 0)
                 or group.dcp_context_kv_lens is not None
                 or group.mm_prefix_query_range_tensor is not None
                 or getattr(group, "rswa_prefix_lens", None) is not None

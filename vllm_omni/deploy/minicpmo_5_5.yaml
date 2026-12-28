@@ -91,7 +91,7 @@ modes:
       - <<: *thinker
         max_num_seqs: ${duplex_session.max_sessions}
         max_model_len: 98304
-        gpu_memory_utilization: 0.86
+        gpu_memory_utilization: 0.91
         compilation_config:
           mode: 0
           custom_ops: [all]
@@ -151,11 +151,11 @@ modes:
           tts_stream_block_frames: 13
           tts_first_flush_min: 8
           tts_flow_steps: 10
-          tts_flow_fp16: true
-          tts_hift_fp16: true
+          tts_flow_fp16: false
+          tts_hift_fp16: false
           tts_cache_setup: true
-          tts_causal_cuda_graphs: true
-          tts_warmup_variable_chunks: true
+          tts_causal_cuda_graphs: false
+          tts_warmup_variable_chunks: false
         max_num_seqs: ${duplex_session.max_sessions}
         gpu_memory_utilization: 0.58
         devices: '1'

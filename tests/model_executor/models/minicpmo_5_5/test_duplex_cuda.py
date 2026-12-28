@@ -76,6 +76,7 @@ def test_prefill_graph_distinguishes_padding_alias_from_absent_mask():
         num_actual_tokens=2,
         max_query_len=2,
         max_seq_len=2,
+        max_dcp_context_kv_len=0,
         query_start_loc=torch.tensor([0, 2], device="cuda"),
         seq_lens=torch.tensor([2], device="cuda"),
         block_table=torch.zeros(1, 1, device="cuda"),
