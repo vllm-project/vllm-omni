@@ -12,7 +12,10 @@ from vllm.logger import init_logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from vllm_omni.platforms.npu.attention import static_shape_decode
-from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+from vllm_omni.platforms.npu.attention.static_shape_backend import (
+    OmniStaticShapeAttentionBackendImpl,
+    new_talker_frame_mask,
+)
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
@@ -43,7 +46,7 @@ class CompactGraph:
         self.first_length = torch.empty_like(self.lengths)
         self.blocks = first.block_tables.new_empty((rows, capacity // runner.vllm_config.cache_config.block_size))
         heads = model._tts_config.num_attention_heads
-        self.bias = torch.empty((rows, heads, 1, capacity), dtype=embeds.dtype, device=embeds.device)
+        self.bias = new_talker_frame_mask(embeds, rows, heads, capacity)
         self.lse = torch.empty(1, dtype=embeds.dtype, device=embeds.device)
         static = copy(first)
         static.attn_state = AscendAttentionState.DecodeOnly
@@ -58,7 +61,7 @@ class CompactGraph:
         registered = runner.vllm_config.compilation_config.static_forward_context
         for name in metadata:
             impl = getattr(registered.get(name), "impl", None)
-            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_tnd_pse_shift:
+            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_fixed_kv_tnd:
                 raise ValueError("The narrow path needs static paged TND attention")
             for cache in (impl.key_cache, impl.value_cache):
                 if cache is None or cache.ndim != 4 or not cache.is_contiguous():

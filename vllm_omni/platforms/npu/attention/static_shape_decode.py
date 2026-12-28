@@ -33,9 +33,10 @@ short-context decoder that rebind is the step: measured 3.68 ms per step for the
 
 This module removes the rebind by making every host-side argument constant. The op
 declares a *fixed* KV capacity, and the real sequence length is carried instead by
-a device-resident ``pse_shift`` bias: ``0`` for valid positions and ``-inf`` past
-the end of each sequence. The captured graph refreshes that bias itself from the
-live ``seq_lens`` tensor, so a replay needs nothing from the host at all.
+a device-resident mask. Ascend 950 Talker graphs use a boolean attention mask
+shared across heads. Other devices use a per-head additive ``pse_shift`` bias.
+The captured graph refreshes the mask from the live ``seq_lens`` tensor, so a
+replay needs nothing from the host at all.
 
 The cost is that attention reads the whole declared capacity every step instead of
 the live prefix. Capacity *buckets* keep that honest: several graphs are captured
@@ -407,7 +408,8 @@ def prewarm(
         for q_len in q_lens:
             get_pse_buffer(max_rows, num_heads, capacity, dtype, device, q_len)
             _get_arange(num_heads, capacity, device, q_len)
-    _get_scalars(dtype, device)
+    if dtype != torch.bool:
+        _get_scalars(dtype, device)
 
 
 def emit_mask_refresh(
@@ -417,7 +419,7 @@ def emit_mask_refresh(
     capacity: int,
     q_len: int = 1,
 ) -> None:
-    """Record the bias refresh into the graph being captured.
+    """Refresh the captured mask in place. A boolean True blocks a key in FIA.
 
     Runs once per captured step, ahead of the attention layers. On replay it
     re-reads ``seq_lens_device`` in place, which is how a captured step learns
@@ -428,8 +430,11 @@ def emit_mask_refresh(
     ``_get_arange`` turns that back into one comparison per row.
     """
     ar = _get_arange(num_heads, capacity, pse.device, q_len)
-    neg, zero = _get_scalars(pse.dtype, pse.device)
     lens = (seq_lens_device - (q_len - 1)).clamp(min=_MIN_SEQ_LEN).to(torch.int32).view(-1, 1, 1, 1)
+    if pse.dtype == torch.bool:
+        torch.ge(ar, lens, out=pse)
+        return
+    neg, zero = _get_scalars(pse.dtype, pse.device)
     torch.where(ar >= lens, neg, zero, out=pse)
 
 

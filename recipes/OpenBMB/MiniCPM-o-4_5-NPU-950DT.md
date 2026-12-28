@@ -44,9 +44,9 @@ vllm serve "$MODEL" --omni --trust-remote-code \
 ```
 
 Keep graph capture enabled. Code2Wav limits FP32 CFM residual LayerNorm
-tiles to 16 rows on Ascend 950 to fit the unified buffer. The Talker uses
-per-frame graph replay because fused attention on this device rejects
-`pse_shift` with the TND layout.
+tiles to 16 rows on Ascend 950 to fit the unified buffer. The Talker uses a
+boolean attention mask for fixed-KV graph replay because the TND layout on
+this device rejects `pse_shift`. Other models keep updatable decode graphs.
 
 ## Verify text and speech
 

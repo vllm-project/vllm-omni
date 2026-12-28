@@ -143,6 +143,7 @@ steps:
             python3 -c "import torch; import torch_npu" &&
             exec pytest -s -v
             tests/diffusion/quantization/test_ascend_online_moe.py
+            tests/platforms/npu/test_minicpmo_talker_mask.py
             tests/diffusion/models/vidu_s3/test_kernels.py
             tests/diffusion/models/cosmos3/test_qkv_npu.py
             tests/diffusion/ar_diffusion/test_segmented_kv_npu.py
