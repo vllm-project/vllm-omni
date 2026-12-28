@@ -2080,6 +2080,7 @@ class DiffusionEngine:
                 sampling_params=OmniDiffusionSamplingParams(
                     height=height,
                     width=width,
+                    num_frames=1,
                     num_inference_steps=2,
                     seed=0,
                 ),

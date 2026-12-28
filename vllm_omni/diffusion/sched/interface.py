@@ -61,7 +61,7 @@ class StepBatchSamplingParamsKey:
     # Spatial / temporal shape.
     height: int | None = None
     width: int | None = None
-    num_frames: int = 1
+    num_frames: int | None = None
     resolution: int | str | None = None
     fps: int | None = None
     frame_rate: float | None = None
@@ -119,7 +119,7 @@ class RequestBatchSamplingParamsKey:
     # Spatial / temporal shape.
     height: int | None = None
     width: int | None = None
-    num_frames: int = 1
+    num_frames: int | None = None
     resolution: int = 640
     fps: int | None = None
     frame_rate: float | None = None
