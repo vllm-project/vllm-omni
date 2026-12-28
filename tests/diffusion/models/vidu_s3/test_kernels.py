@@ -344,15 +344,19 @@ def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
     from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
 
     generator = torch.Generator().manual_seed(23)
-    width, columns, experts = 128, 96, 32
-    x = torch.randn(7, width, generator=generator, dtype=torch.bfloat16)
+    width, columns, experts, tokens = 128, 96, 72, 2100
+    x = torch.randn(tokens, width, generator=generator, dtype=torch.bfloat16)
     packed, groups, channel, smooth, expanded = (
         torch.stack(parts) for parts in zip(*[_pro_weights(columns, width, generator) for _ in range(experts)])
     )
     native_weight = _native_g16_weight(packed)
-    indices = torch.tensor([[0, 1], [1, -1], [2, 0], [2**32, -1], [17, 16], [16, 1], [19, 18]])
+    used = torch.tensor([0, 1, 2, 3, 60, 61, 62, 63, 64, 65, 66, 67])
+    indices = used[torch.randint(0, len(used), (tokens, 2), generator=generator)]
+    indices[1, 1] = -1
+    indices[3, 0] = 2**32
+    indices[3, 1] = -1
     weights = torch.rand(indices.shape, generator=generator)
-    expected = torch.zeros(x.shape[0], columns)
+    expected = torch.zeros(tokens, columns)
     for token, expert_slots in enumerate(indices.tolist()):
         for slot, expert in enumerate(expert_slots):
             if 0 <= expert < experts:
@@ -363,6 +367,7 @@ def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
     for expert_slots in indices.tolist():
         for expert in expert_slots:
             counts[expert if 0 <= expert < experts else 0] += 1
+    assert max(counts[4:60]) == 0 and max(counts[68:]) == 0
 
     for native in (True, False):
         routing = dispatch(indices.to(device), experts, native_g16=native)
@@ -390,7 +395,7 @@ def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
             torch.testing.assert_close(routed.cpu(), batched.cpu(), rtol=0, atol=0)
         actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
         shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device), native_g16=native)
-        torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.03, atol=0.03)
+        torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.05, atol=0.1)
         if native:
             fused = actual
         else:

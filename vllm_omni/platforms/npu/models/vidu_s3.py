@@ -27,10 +27,10 @@ logger = init_logger(__name__)
 
 
 def supports_avatar_acceleration(device: torch.device) -> bool:
-    """Match the Ascend models validated with both accelerated Avatar variants."""
+    """Match the Ascend model validated with both accelerated Avatar variants."""
     import torch_npu
 
-    return torch_npu.npu.get_device_name(device).startswith(("Ascend910B3", "Ascend910B4"))
+    return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
 
 
 def _is_910b(device: torch.device) -> bool:
