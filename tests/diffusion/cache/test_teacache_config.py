@@ -3,6 +3,8 @@
 
 """CPU tests for TeaCache model-specific defaults (coefficients and estimator adapters)."""
 
+from typing import Any
+
 import pytest
 
 from vllm_omni.diffusion.cache.teacache.coefficient_estimator import (
@@ -42,3 +44,86 @@ def test_data_collection_hook_resolves_extractor_at_init():
 
     with pytest.raises(ValueError, match="Unknown model type"):
         DataCollectionHook("NotARegisteredTransformer")
+
+
+def test_default_adapter_load_pipeline_propagates_download_dir(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_omni.diffusion.cache.teacache import coefficient_estimator as module
+
+    seen: dict[str, Any] = {}
+
+    class _FakeConfig:
+        @classmethod
+        def from_kwargs(cls, **kwargs):
+            seen["config_kwargs"] = kwargs
+            return SimpleNamespace(**kwargs)
+
+    class _FakeLoadConfig:
+        def __init__(self, **kwargs):
+            self.download_dir = kwargs.get("download_dir")
+            seen["load_config_kwargs"] = kwargs
+
+    class _FakeLoader:
+        def __init__(self, load_config, od_config):
+            seen["loader_download_dir"] = load_config.download_dir
+            seen["loader_od_config"] = od_config
+
+        def load_model(self, *, load_device):
+            seen["load_device"] = load_device
+            return "pipeline"
+
+    class _TestAdapter(module.DefaultAdapter):
+        model_class_name = "TestPipeline"
+        uses_tf_config = False
+
+    monkeypatch.setattr(module, "OmniDiffusionConfig", _FakeConfig)
+    monkeypatch.setattr(module, "LoadConfig", _FakeLoadConfig)
+    monkeypatch.setattr(module, "DiffusersPipelineLoader", _FakeLoader)
+
+    pipeline = _TestAdapter.load_pipeline("repo/model", "cpu", torch.bfloat16, download_dir="/custom-hf-cache")
+
+    assert pipeline == "pipeline"
+    assert seen["config_kwargs"]["download_dir"] == "/custom-hf-cache"
+    assert seen["load_config_kwargs"] == {"download_dir": "/custom-hf-cache"}
+    assert seen["loader_download_dir"] == "/custom-hf-cache"
+    assert seen["loader_od_config"].download_dir == "/custom-hf-cache"
+
+
+def test_teacache_estimator_forwards_download_dir(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_omni.diffusion.cache.teacache import coefficient_estimator as module
+
+    seen: dict[str, Any] = {}
+
+    class _FakeAdapter:
+        @classmethod
+        def load_pipeline(cls, model_path, device, dtype, *, download_dir=None):
+            seen["load_pipeline"] = (model_path, device, dtype, download_dir)
+            return SimpleNamespace()
+
+        @staticmethod
+        def get_transformer(pipeline):
+            return pipeline, "FakeTransformer"
+
+        @staticmethod
+        def install_hook(transformer, hook):
+            pass
+
+    monkeypatch.setattr(module, "_MODEL_ADAPTERS", {"Fake": _FakeAdapter})
+    monkeypatch.setattr(module, "DataCollectionHook", lambda transformer_type: SimpleNamespace())
+
+    module.TeaCacheCoefficientEstimator(
+        "repo/model",
+        model_type="Fake",
+        device="cpu",
+        dtype=torch.float32,
+        download_dir="/custom-hf-cache",
+    )
+
+    assert seen["load_pipeline"] == ("repo/model", "cpu", torch.float32, "/custom-hf-cache")

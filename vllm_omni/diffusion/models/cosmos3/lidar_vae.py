@@ -1647,8 +1647,9 @@ class _LidarComponent(nn.Module):
         from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
         from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
-        load_config = load_config if load_config is not None else LoadConfig()
         od_config = od_config if od_config is not None else OmniDiffusionConfig(dtype=torch.float32)
+        if load_config is None:
+            load_config = LoadConfig(download_dir=getattr(od_config, "download_dir", None))
         checkpoint_path = Path(model_path)
         if not checkpoint_path.is_dir():
             # Fetch metadata only; weight discovery and downloads belong to the

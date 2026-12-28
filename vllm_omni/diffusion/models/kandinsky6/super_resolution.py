@@ -107,11 +107,18 @@ class Kandinsky6SuperResolution:
         from vllm_omni.diffusion.models.kandinsky6_sr import Kandinsky6SRRefiner
 
         if self._model != model:
+            pipeline = self._pipeline()
+            download_dir = getattr(getattr(pipeline, "od_config", None), "download_dir", None)
             self._refiner = None
             self._model = None
-            config = OmniDiffusionConfig(model=model, dtype=torch.bfloat16, enable_cpu_offload=True)
+            config = OmniDiffusionConfig(
+                model=model,
+                dtype=torch.bfloat16,
+                enable_cpu_offload=True,
+                download_dir=download_dir,
+            )
             refiner = Kandinsky6SRRefiner(od_config=config)
-            DiffusersPipelineLoader(LoadConfig(), config).load_weights(refiner)
+            DiffusersPipelineLoader(LoadConfig(download_dir=download_dir), config).load_weights(refiner)
             self._refiner = refiner.eval()
             self._model = model
         return self._refiner
