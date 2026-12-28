@@ -189,7 +189,10 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             except Exception:
                 pass
 
-    def _run_batched_eager(chunk_tiles: list[torch.Tensor], eager_batch: int) -> list[torch.Tensor]:
+    def _run_batched_eager(chunk_tiles: list[torch.Tensor]) -> list[torch.Tensor]:
+        # A graph failure can leave little free HBM. Limit both the retry and
+        # subsequent eager decodes to four tiles without increasing smaller batches.
+        eager_batch = min(batch_size, 4)
         outputs: list[torch.Tensor] = []
         for start in range(0, len(chunk_tiles), eager_batch):
             chunk = chunk_tiles[start : start + eager_batch]
@@ -246,7 +249,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
                 return [original_tile(tile) for tile in tiles]
             if graph_fallback:
-                return _run_batched_eager(tiles, max(1, min(batch_size, 4)))
+                return _run_batched_eager(tiles)
             if runner is None:
                 runner = NPUExactGraphRunner(
                     max_graphs=8,
@@ -277,7 +280,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     exc,
                 )
                 _clear_npu_cache()
-                return _run_batched_eager(tiles, max(1, min(batch_size, 4)))
+                return _run_batched_eager(tiles)
         if graph_fallback:
             return [original_tile(tile) for tile in tiles]
         if streams_runner is None:

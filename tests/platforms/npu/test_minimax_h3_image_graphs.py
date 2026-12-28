@@ -464,7 +464,10 @@ def test_pad_tail_skips_short_or_exact_multiple_batches(graph_runtime):
 
 
 @pytest.mark.parametrize("fallback_enabled", [False, True])
-def test_graph_safe_fallback_recovers_to_eager_batched_decode(monkeypatch, mocker, fallback_enabled):
+@pytest.mark.parametrize("batch_size,expected", [(8, [4, 4, 2]), (2, [2, 2, 2, 2, 2])])
+def test_graph_safe_fallback_recovers_to_eager_batched_decode(
+    monkeypatch, mocker, fallback_enabled, batch_size, expected
+):
     run_calls = []
 
     class FailingRunner:
@@ -495,7 +498,7 @@ def test_graph_safe_fallback_recovers_to_eager_batched_decode(monkeypatch, mocke
     adapter.apply_minimax_h3_image_graphs(
         model,
         _config(
-            npu_vae_tile_batch=8,
+            npu_vae_tile_batch=batch_size,
             npu_vae_tile_pad_tail=True,
             npu_vae_tile_graph_fallback=fallback_enabled,
         ),
@@ -508,6 +511,7 @@ def test_graph_safe_fallback_recovers_to_eager_batched_decode(monkeypatch, mocke
     first = model.vae._decode_tile.map(tiles)
     second = model.vae._decode_tile.map(tiles)
     assert len(run_calls) == 1
+    assert model.vae.decode_batches == expected * 2
     empty_cache.assert_called_once()
     for result_set in (first, second):
         assert len(result_set) == 10
@@ -526,64 +530,56 @@ def test_pad_tail_and_fallback_require_booleans(graph_runtime, option, value):
     assert model.vae._decode_tile == original_decoder
 
 
-def test_single_tile_and_streamed_fallback_recover_and_reset_on_prepare(monkeypatch, mocker):
-    single_calls = []
-
-    class FailingSingleRunner:
-        @staticmethod
-        def is_supported():
-            return True
-
-        def __init__(self, **kwargs):
-            pass
-
-        def run(self, operation, inputs, constants, compute):
-            single_calls.append(operation)
-            raise RuntimeError("simulated single-tile NPUGraph failure")
-
-    stream_calls = []
-
-    class FailingStreamGraphs:
-        def __init__(self, fn, autocast_dtype=None):
-            self.fn = fn
-            self.replicas = 1
-
-        def map(self, tiles):
-            stream_calls.append(len(tiles))
-            raise RuntimeError("simulated streamed NPUGraph failure")
-
-    empty_cache = mocker.Mock()
-    monkeypatch.setattr(adapter, "NPUExactGraphRunner", FailingSingleRunner)
-    monkeypatch.setattr(adapter, "_NPUTileGraphs", FailingStreamGraphs)
-    monkeypatch.setattr(
-        torch,
-        "npu",
-        SimpleNamespace(
-            set_compile_mode=mocker.Mock(),
-            config=SimpleNamespace(allow_internal_format=True),
-            empty_cache=empty_cache,
-        ),
-        raising=False,
-    )
-
-    m_single = _model()
-    adapter.apply_minimax_h3_image_graphs(m_single, _config(npu_vae_tile_batch=1, npu_vae_tile_graph_fallback=True))
+@pytest.mark.parametrize("fallback", [False, True])
+def test_single_tile_graph_failure(graph_runtime, mocker, fallback):
+    npu, _ = graph_runtime
+    npu.empty_cache = mocker.Mock()
+    run = mocker.patch.object(adapter.NPUExactGraphRunner, "run", side_effect=RuntimeError("single tile failed"))
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_graph_fallback=fallback))
+    vae = model.vae
+    vae.prepare_decoder_weights()
     tile = torch.full((1, 2, 2), 3.0).as_subclass(_NpuTensor)
-    assert torch.equal(m_single.vae._decode_tile(tile), tile * 2)
-    assert torch.equal(m_single.vae._decode_tile(tile), tile * 2)
-    assert len(single_calls) == 1
-    assert empty_cache.call_count == 1
-    m_single.vae.decoder.weight = torch.nn.Parameter(torch.zeros(2, 2))
-    m_single.vae.prepare_decoder_weights(torch.bfloat16)
-    assert torch.equal(m_single.vae._decode_tile(tile), tile * 2)
-    assert len(single_calls) == 2
+    if not fallback:
+        with pytest.raises(RuntimeError, match="single tile failed"):
+            vae._decode_tile(tile)
+        npu.empty_cache.assert_not_called()
+        assert not vae.decode_batches
+        return
 
-    m_stream = _model()
-    adapter.apply_minimax_h3_image_graphs(m_stream, _config(npu_vae_tile_streams=2, npu_vae_tile_graph_fallback=True))
+    assert torch.equal(vae._decode_tile(tile), tile * 2)
+    vae.prepare_decoder_weights()  # Same weights: do not retry the failed graph.
+    assert torch.equal(vae._decode_tile(tile), tile * 2)
+    run.assert_called_once()
+    npu.empty_cache.assert_called_once()
+    vae.prepare_decoder_weights(torch.float32)
+    assert torch.equal(vae._decode_tile(tile), tile * 2)
+    assert run.call_count == npu.empty_cache.call_count == 2
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_streamed_tile_graph_failure(graph_runtime, mocker, fallback):
+    npu, _ = graph_runtime
+    npu.empty_cache = mocker.Mock()
+    run = mocker.patch.object(adapter._NPUTileGraphs, "map", side_effect=RuntimeError("streamed tiles failed"))
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_streams=2, npu_vae_tile_graph_fallback=fallback))
+    vae = model.vae
+    vae.prepare_decoder_weights()
     tiles = [torch.full((1, 2, 2), float(i)).as_subclass(_NpuTensor) for i in range(4)]
-    first = m_stream.vae._decode_tile.map(tiles)
-    second = m_stream.vae._decode_tile.map(tiles)
-    assert len(stream_calls) == 1
-    for res_set in (first, second):
-        assert len(res_set) == 4
-        assert all(torch.equal(r, t * 2) for r, t in zip(res_set, tiles))
+    if not fallback:
+        with pytest.raises(RuntimeError, match="streamed tiles failed"):
+            vae._decode_tile.map(tiles)
+        npu.empty_cache.assert_not_called()
+        assert not vae.decode_batches
+        return
+
+    for _ in range(2):
+        outputs = vae._decode_tile.map(tiles)
+        assert len(outputs) == len(tiles)
+        assert all(torch.equal(out, tile * 2) for out, tile in zip(outputs, tiles))
+    run.assert_called_once()
+    npu.empty_cache.assert_called_once()
+    vae.prepare_decoder_weights(torch.float32)
+    assert len(vae._decode_tile.map(tiles)) == len(tiles)
+    assert run.call_count == npu.empty_cache.call_count == 2
