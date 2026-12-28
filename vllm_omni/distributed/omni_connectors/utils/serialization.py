@@ -122,12 +122,23 @@ class OmniMsgpackEncoder:
         arr = np.asarray(img, dtype=np.uint8)
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
-        return {
+        encoded: dict[str, Any] = {
             _PIL_IMAGE_MARKER: True,
             "mode": img.mode,
             "shape": list(arr.shape),
             "data": arr.tobytes(),
         }
+        # Mode P stores palette indexes in the pixel buffer. Without the color
+        # table (and optional transparency), decode reconstructs a default
+        # palette and the image colors change.
+        if img.mode == "P":
+            palette = img.getpalette()
+            if palette is not None:
+                encoded["palette"] = bytes(palette)
+                encoded["palette_mode"] = img.palette.mode if img.palette is not None else "RGB"
+            if "transparency" in img.info:
+                encoded["transparency"] = img.info["transparency"]
+        return encoded
 
     def _encode_request_output(self, obj: RequestOutput) -> dict[str, Any]:
         """Encode RequestOutput to dict.
@@ -309,7 +320,14 @@ class OmniMsgpackDecoder:
         shape = obj["shape"]
         data = obj["data"]
         arr = np.frombuffer(data, dtype=np.uint8).reshape(shape)
-        return Image.fromarray(arr, mode=mode)
+        image = Image.fromarray(arr, mode=mode)
+        if mode == "P":
+            palette = obj.get("palette")
+            if palette is not None:
+                image.putpalette(palette, rawmode=obj.get("palette_mode") or "RGB")
+            if "transparency" in obj:
+                image.info["transparency"] = obj["transparency"]
+        return image
 
     def _decode_completion_output(self, obj: dict[str, Any]) -> CompletionOutput:
         """Decode dict to CompletionOutput.
