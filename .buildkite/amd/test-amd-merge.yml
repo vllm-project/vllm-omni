@@ -119,10 +119,6 @@ steps:
           exit "$$status"
           RUN_ADVANCED
 
-    # Mirrors the CUDA MERGE "Entrypoint Test with H100" selection: the advanced
-    # Qwen3-Omni duplex-playback and /v1/realtime cases (23 + 9). CUDA runs them
-    # in about 31 minutes on H100; MI300 also pays cold AITER compilation.
-    # Blocking after 23 consecutive green main runs.
     # CUDA MERGE "Entrypoint Test with L4 · 2-GPU": joint sleep/wake of a small
     # AR stage and a small DiT stage on two GPUs.
     - label: "MERGE · Advanced Entrypoint Sleep/Wake · 2-GPU"
@@ -165,7 +161,7 @@ steps:
         - mkdir -p "$$ROCM_MERGE_ARTIFACT_DIR"
         - |
           set -euo pipefail
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 32 \
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 33 \
             tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py \
             tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py \
             -m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only' \
@@ -195,8 +191,8 @@ steps:
           skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
           failures = sum(int(suite.attrib.get("failures", "0")) for suite in suites)
           errors = sum(int(suite.attrib.get("errors", "0")) for suite in suites)
-          if tests != 32 or skipped != 0 or failures != 0 or errors != 0:
-              print("Expected exactly 32 executed Qwen3-Omni realtime and duplex entrypoint tests; "
+          if tests != 33 or skipped != 0 or failures != 0 or errors != 0:
+              print("Expected exactly 33 executed Qwen3-Omni realtime and duplex entrypoint tests; "
                     f"tests={tests}, skipped={skipped}, failures={failures}, errors={errors}", file=sys.stderr)
               raise SystemExit(5)
           ' "$$ROCM_MERGE_ARTIFACT_DIR/pytest.xml"; then
