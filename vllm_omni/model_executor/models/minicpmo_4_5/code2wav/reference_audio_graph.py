@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import weakref
+from collections.abc import Callable
 from copy import copy, deepcopy
 from typing import TYPE_CHECKING
 
@@ -56,6 +58,20 @@ def _precision_policy() -> tuple[bool, ...]:
     )
 
 
+def _weak_callback(owner: object, method_name: str) -> Callable[..., torch.Tensor]:
+    """Forward graph callbacks to ``owner`` without holding a strong reference back to it."""
+    owner_ref = weakref.ref(owner)
+    owner_type = type(owner).__name__
+
+    def _call(*args: torch.Tensor) -> torch.Tensor:
+        target = owner_ref()
+        if target is None:
+            raise ReferenceError(f"{owner_type} has been collected")
+        return getattr(target, method_name)(*args)
+
+    return _call
+
+
 class SpeakerCudaGraph:
     """Keep the shared eager model untouched and own this consumer's graphs.
 
@@ -69,7 +85,7 @@ class SpeakerCudaGraph:
         self.device = speaker.device
         config = _graph_config(vllm_config)
         self.fp16_encoder = _fp16_encoder(speaker.model, config)
-        self.graph = EncoderCudaGraph(self.encode_features, config, max_graphs=max_graphs)
+        self.graph = EncoderCudaGraph(_weak_callback(self, "encode_features"), config, max_graphs=max_graphs)
         self._policy: tuple[bool, ...] | None = None
 
     def encode_features(self, features: torch.Tensor) -> torch.Tensor:
@@ -118,7 +134,7 @@ class S3CudaGraph:
         self.tokenizer = tokenizer
         config = _graph_config(vllm_config)
         self.fp16_encoder = _fp16_encoder(tokenizer.encoder, config)
-        self.graph = EncoderCudaGraph(self._forward, config, max_graphs=max_graphs)
+        self.graph = EncoderCudaGraph(_weak_callback(self, "_forward"), config, max_graphs=max_graphs)
         self._policy: tuple[bool, ...] | None = None
 
     def encode_tokens(self, mels: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -181,7 +197,9 @@ class NormalizedReferenceCudaGraph:
         self._layout: tuple[int, int, int, torch.dtype, torch.dtype] | None = None
         self._replay_stream = torch.cuda.Stream(device=speaker.device)
         self._feature_stream = torch.cuda.Stream(device=speaker.device)
-        self.graph = EncoderCudaGraph(self._forward, tokenizer.graph.vllm_config, max_graphs=self.max_rows)
+        self.graph = EncoderCudaGraph(
+            _weak_callback(self, "_forward"), tokenizer.graph.vllm_config, max_graphs=self.max_rows
+        )
 
     def accepts(self, rows: int, samples: int) -> bool:
         return (

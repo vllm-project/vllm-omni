@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Adapt the MiniCPM duplex policy to MRv2's request slots and sampler output."""
 
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -41,19 +42,41 @@ class MiniCPMO45DuplexSampler(OmniSampler):
 
     def __init__(self, base_sampler: Any, model: Any) -> None:
         super().__init__(base_sampler)
-        self.model = model
+        # Keep a weak reference back to the owning model so dropping the model
+        # releases both without waiting for cyclic GC. Fall back only for
+        # non-weakrefable test doubles (e.g., SimpleNamespace on Python < 3.12).
+        try:
+            self._model_ref: weakref.ReferenceType[Any] | None = weakref.ref(model)
+            self._model_fallback: Any = None
+        except TypeError:
+            self._model_ref = None
+            self._model_fallback = model
         self.generators: dict[str, torch.Generator] = {}
         self._helper = DuplexSamplingHelper()
         self._histories: dict[str, tuple[tuple[int, int, int | None], list[int]]] = {}
         self._pending_history: Any = None
         model._mrv2_duplex_sampler = self
 
+    def _model_or_none(self) -> Any:
+        if self._model_ref is not None:
+            return self._model_ref()
+        return self._model_fallback
+
+    @property
+    def model(self) -> Any:
+        model = self._model_or_none()
+        if model is None:
+            raise ReferenceError("MiniCPMO45DuplexSampler's model has been collected")
+        return model
+
     def forget_requests(self, request_ids) -> None:
+        model = self._model_or_none()
+        sampling_infos = getattr(model, "_mrv2_sampling_infos", {}) if model is not None else {}
         for request_id in request_ids:
             self.generators.pop(request_id, None)
             self._histories.pop(request_id, None)
             self._helper.active_request_ids.discard(request_id)
-            getattr(self.model, "_mrv2_sampling_infos", {}).pop(request_id, None)
+            sampling_infos.pop(request_id, None)
 
     def _commit_history(self):
         pending, self._pending_history = self._pending_history, None
