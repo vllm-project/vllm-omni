@@ -29,5 +29,8 @@ class NPUARWorker(OmniWorkerMixin, OmniNPUWorkerBase):
         num_ubatches = 1
         init_workspace_manager(self.device, num_ubatches)
 
+        from vllm_omni.platforms.npu.attention import triton_paged_decode
+
+        triton_paged_decode.install_if_applicable(self.vllm_config)
         logger.info("Using MRv2 %s", self.model_runner_cls.__name__)
         self.model_runner = self.model_runner_cls(self.vllm_config, self.device)

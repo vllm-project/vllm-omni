@@ -43,7 +43,7 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.utils import is_950
 
-from vllm_omni.platforms.npu.attention import static_shape_decode, static_shape_prefill
+from vllm_omni.platforms.npu.attention import static_shape_decode, static_shape_prefill, triton_paged_decode
 
 logger = init_logger(__name__)
 
@@ -220,6 +220,14 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
                 self.vllm_config.model_config.dtype,
                 torch.device("npu", torch.npu.current_device()),
                 self._omni_q_lens,
+            )
+        else:
+            triton_paged_decode.prewarm_scratch(
+                self._omni_max_rows,
+                self.num_heads,
+                self.head_size,
+                self.vllm_config.model_config.dtype,
+                torch.device("npu", torch.npu.current_device()),
             )
 
     @staticmethod
@@ -478,6 +486,10 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
                     block_size,
                     attn_metadata.actual_seq_lengths_q[-1],
                 )
+        else:
+            result = triton_paged_decode.maybe_full_graph_decode(self, query, attn_metadata, output)
+            if result is not None:
+                return result
         # `_get_fia_params` only reshapes cache views, so recomputing it in the
         # base implementation costs nothing beyond two `view` calls, and only on
         # the paths static-shape declines.
