@@ -123,7 +123,9 @@ def run_worker(args):
     )
     runner = ARDiffusionModelRunner(None, config, get_local_device())
     runner.pipeline = pipeline
-    runner.ar_diffusion_kv_config = ARDiffusionKVConfig(enable=True, gpu_memory_fraction=0.01, warmup_cudagraph=False)
+    runner.od_config.ar_diffusion_kv_config = ARDiffusionKVConfig(
+        enable=True, gpu_memory_fraction=0.01, warmup_cudagraph=False
+    )
     runner._preallocate_kv_cache(
         available_bytes=min(current_omni_platform.mem_get_info()[0], args.admission_gib * 1024**3)
     )

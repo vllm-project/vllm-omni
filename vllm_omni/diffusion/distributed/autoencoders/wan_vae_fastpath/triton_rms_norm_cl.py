@@ -40,7 +40,7 @@ from vllm_omni.diffusion.layers import vae_norm_epilogue as rn
 from ._utils import on_kernel_device
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_MAX_CHANNELS = 1024
+_MAX_CHANNELS = 2048
 # Positions x channels per program. Autotuning on the first call picked one
 # position per program (512 bytes in flight per CTA, 0.8 TB/s on the 256-channel
 # stage); a fixed ~4096-element tile keeps enough bytes in flight to approach

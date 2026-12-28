@@ -61,10 +61,14 @@ def thinker2talker_async_chunk(
     """
     del multimodal_output
     request_id = request.external_req_id
-    states = getattr(transfer_manager, "_ming3_chunk_state", None)
-    if states is None:
-        states = {}
-        transfer_manager._ming3_chunk_state = states
+    get_state = getattr(transfer_manager, "get_processor_request_state", None)
+    if callable(get_state):
+        states = get_state("_ming3_chunk_state")
+    else:
+        states = getattr(transfer_manager, "_ming3_chunk_state", None)
+        if states is None:
+            states = {}
+            transfer_manager._ming3_chunk_state = states
     controls = deserialize_additional_information(request.additional_information)
     max_length = int(controls.get("max_text_length", 50))
     scrub_markup = controls.get("scrub_markup", True)
@@ -133,7 +137,10 @@ def thinker2talker_async_chunk(
     return OmniPayloadStruct(
         codes=CodesStruct(audio=torch.tensor([0] if fragments else [], dtype=torch.long)),
         additional_information=info,
-        meta=MetaStruct(replace_runtime_additional_information=True),
+        meta=MetaStruct(
+            finished=torch.tensor(bool(is_finished), dtype=torch.bool),
+            replace_runtime_additional_information=True,
+        ),
     )
 
 

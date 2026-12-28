@@ -30,12 +30,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 # Small enough to decode on CPU in a test, same architecture as the shipped
 # checkpoint: base_dim 96 / dim_mult [1,2,4,4] would be far too slow, so the
 # widths are scaled down while the causal structure is unchanged.
+TEMPORAL_DOWNSAMPLE = [True]
 VAE_CONFIG = {
     "base_dim": 8,
     "z_dim": 4,
     "dim_mult": [1, 2],
     "num_res_blocks": 1,
-    "temperal_downsample": [True],
+    "temperal_downsample": TEMPORAL_DOWNSAMPLE,
     "attn_scales": [],
     "dropout": 0.0,
 }
@@ -130,6 +131,69 @@ def test_distance_from_the_one_shot_path_is_a_post_quant_conv_artifact(vae, deco
         pytest.skip("backend batches post_quant_conv differently; the gap is that, not chunking")
 
 
+@pytest.fixture(scope="module")
+def grouped_vae():
+    diffusers = pytest.importorskip("diffusers")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        config = {**VAE_CONFIG, "dim_mult": [1, 2, 4], "temperal_downsample": [True, True]}
+        return diffusers.AutoencoderKLWan(**config).eval()
+
+
+@torch.no_grad()
+def test_grouped_continuation_preserves_history_and_frame_order(grouped_vae) -> None:
+    decoder = WanStreamingDecoder(grouped_vae)
+    reference, grouped = (decoder.new_decode_state(name) for name in ("reference", "grouped"))
+    calls = []
+    with grouped_vae.decoder.register_forward_pre_hook(lambda _, args: calls.append(args[0].shape[2])):
+        for index, frames in enumerate((9, 12, 12)):
+            latent = _latent(3, seed=index)
+            expected = decoder.decode_chunk(latent, reference)
+            calls.clear()
+            actual = decoder.decode_chunk(latent, grouped, group_continuation=index > 0)
+            assert calls == ([1, 1, 1] if index == 0 else [3])
+            assert actual.shape[2] == frames
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            assert (grouped.frames_decoded, grouped.chunks_decoded) == (3 * (index + 1), index + 1)
+            assert grouped.conv_idx == reference.conv_idx and grouped.nbytes() == reference.nbytes()
+            torch.testing.assert_close(grouped.feat_map, reference.feat_map, atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("prefix", [1, 2])
+def test_grouped_continuation_is_causal(grouped_vae, prefix: int) -> None:
+    decoder = WanStreamingDecoder(grouped_vae)
+    original, changed = (decoder.new_decode_state(name) for name in ("original", "changed"))
+    opening = _latent(3)
+    for state in (original, changed):
+        decoder.decode_chunk(opening, state)
+    latent = _latent(3, seed=1)
+    expected = decoder.decode_chunk(latent, original, group_continuation=True)
+    latent[:, :, prefix:] += 2
+    actual = decoder.decode_chunk(latent, changed, group_continuation=True)
+    boundary = 4 * prefix
+    assert torch.equal(actual[:, :, :boundary], expected[:, :, :boundary])
+    assert not torch.equal(actual[:, :, boundary:], expected[:, :, boundary:])
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    ("opening", "frames", "options"),
+    [(0, 3, {}), (2, 3, {}), (3, 2, {}), (3, 3, {"produce_output": False}), (3, 3, {"output_format": "planar_uint8"})],
+)
+def test_grouped_continuation_rejects_invalid_stream_without_mutation(decoder, opening, frames, options) -> None:
+    state = decoder.new_decode_state("invalid")
+    if opening:
+        decoder.decode_chunk(_latent(opening), state)
+    before = [slot.clone() if isinstance(slot, torch.Tensor) else slot for slot in state.feat_map]
+    cursor = state.conv_idx.copy()
+    with pytest.raises(ValueError, match="Grouped Wan decode requires"):
+        decoder.decode_chunk(_latent(frames), state, group_continuation=True, **options)
+    assert (state.frames_decoded, state.chunks_decoded) == (opening, int(opening > 0))
+    assert state.conv_idx == cursor
+    torch.testing.assert_close(state.feat_map, before, atol=0, rtol=0)
+
+
 @torch.no_grad()
 def test_a_restarted_stream_does_not_match_a_continued_one(decoder) -> None:
     """Negative control: the equivalence test above must be discriminating.
@@ -209,7 +273,7 @@ def test_the_module_cache_is_untouched_so_sessions_can_share_one_decoder(vae, de
 @torch.no_grad()
 def test_opening_chunk_is_shorter_and_later_chunks_are_full_length(vae, decoder) -> None:
     """(n - 1) * factor + 1 for the opening chunk, n * factor after it."""
-    factor = 2 ** sum(VAE_CONFIG["temperal_downsample"])
+    factor = 2 ** sum(TEMPORAL_DOWNSAMPLE)
     state = decoder.new_decode_state("s")
     first = decoder.decode_chunk(_latent(3), state)
     second = decoder.decode_chunk(_latent(3, seed=5), state)
@@ -248,7 +312,7 @@ def test_release_returns_the_session_to_its_pre_stream_state(vae, decoder) -> No
 
     # A released session restarts rather than resumes, so its first chunk is
     # short again -- the same semantics reset() has for AR KV.
-    factor = 2 ** sum(VAE_CONFIG["temperal_downsample"])
+    factor = 2 ** sum(TEMPORAL_DOWNSAMPLE)
     assert decoder.decode_chunk(_latent(3), state).shape[2] == (3 - 1) * factor + 1
 
 

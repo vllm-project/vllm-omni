@@ -13,13 +13,14 @@ from typing import cast
 
 import numpy as np
 import pytest
+from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.e2e.online_serving import personaplex_realtime_duplex as e2e_driver
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
 from vllm_omni.engine.arg_utils import OmniEngineArgs
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
 from vllm_omni.engine.duplex.plugin import (
     DefaultDuplexModelSessionState,
     DuplexDataPlaneContext,
@@ -38,6 +39,7 @@ from vllm_omni.model_executor.models.personaplex.duplex.plugin import (
     PersonaPlexSessionState,
 )
 from vllm_omni.model_executor.models.personaplex.pipeline import PERSONAPLEX_PIPELINE
+from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -109,24 +111,15 @@ def test_personaplex_deploy_is_duplex_and_propagates_capacity_to_all_model_stage
     assert "personaplex_codec_max_sessions" not in deploy.connectors["connector_of_shared_memory"]["extra"]
 
 
-def test_the_duplex_mrv2_deploy_carries_valid_stage0_perf_switches(monkeypatch) -> None:
+def test_personaplex_cuda_deploy_uses_valid_config_parameters(monkeypatch) -> None:
     import inspect
 
-    # This is explicitly the CUDA MRv2 profile. Keep the assertion independent
-    # of the host running the CPU suite, since non-CUDA platforms intentionally
-    # retain a rejecting V1 override and are covered in tests/config.
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
-    deploy = load_deploy_config(DEPLOY_PATH.with_name("personaplex_duplex_mrv2.yaml"))
-    overrides = deploy.stages[0].engine_extras["hf_overrides"]
-
     # PersonaPlexConfig takes **kwargs, so a misspelled switch would be ignored silently.
-    assert set(overrides) <= set(inspect.signature(PersonaPlexConfig.__init__).parameters)
-    assert overrides["mimi_cuda_graphs"] is True
-    assert overrides["depformer_cuda_graphs"] is True
-
-    stages = merge_pipeline_deploy(PERSONAPLEX_PIPELINE, deploy)
-    assert len(stages) == 2
-    assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
+    parameters = inspect.signature(PersonaPlexConfig.__init__).parameters.keys()
+    stages = merge_pipeline_deploy(PERSONAPLEX_PIPELINE, load_deploy_config(DEPLOY_PATH))
+    for stage in stages:
+        assert stage.yaml_engine_args["hf_overrides"].keys() <= parameters
 
 
 def test_personaplex_deploy_enables_mimi_cuda_graphs_on_both_stage_configs(tmp_path: Path) -> None:
@@ -159,14 +152,10 @@ def test_personaplex_deploy_enables_mimi_cuda_graphs_on_both_stage_configs(tmp_p
         assert resolve(model_arch, None).mimi_cuda_graphs is False
 
 
-@pytest.mark.parametrize("deploy", ["personaplex.yaml", "personaplex_duplex_mrv2.yaml"])
-def test_personaplex_deploy_config_keeps_context_past_the_sliding_window(tmp_path: Path, deploy: str) -> None:
-    """Both profiles configure an hour of 80 ms frames, past Helium's 3000-frame window."""
+def test_personaplex_deploy_config_keeps_context_past_the_sliding_window(tmp_path: Path) -> None:
+    """The default configures an hour of 80 ms frames, past Helium's 3000-frame window."""
     (tmp_path / "config.json").write_text("{}")
-    deploy_config = load_deploy_config(DEPLOY_PATH.with_name(deploy))
-    # The historical mixed-runner profile inherits the context length but
-    # replaces hf_overrides. Check the resolved settings before admission,
-    # which separately rejects its V1 Talker.
+    deploy_config = load_deploy_config(DEPLOY_PATH)
     stage0 = deploy_config.stages[0]
 
     model_config = OmniEngineArgs(
@@ -245,6 +234,7 @@ async def test_prepare_runtime_config_resolves_voice_and_prefill_slots_once(monk
         return 42
 
     monkeypatch.setattr(stage0, "personaplex_prefill_slots", fake_prefill_slots)
+    monkeypatch.setattr(PersonaPlexDataPlaneSession, "load_tokenizer", lambda self, path: None)
     plugin = _plugin()
     model_config = SimpleNamespace(model="/models/personaplex")
 
@@ -275,11 +265,23 @@ async def test_prepare_runtime_config_resolves_voice_and_prefill_slots_once(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached_prefill", [False, True])
+async def test_missing_caption_tokenizer_reports_its_own_error(tmp_path, cached_prefill) -> None:
+    plugin = _plugin()
+    if cached_prefill:
+        plugin._prefill_slots[str(tmp_path), "NATF2.pt", DEFAULT_PERSONA] = 17
+    with pytest.raises(DuplexRuntimeConfigError, match="caption tokenizer") as excinfo:
+        await plugin.prepare_runtime_config(DuplexSessionConfig(), model_config=SimpleNamespace(model=str(tmp_path)))
+    assert excinfo.value.code == "caption_tokenizer_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_prepare_runtime_config_reports_prefill_failures_as_runtime_config_errors(monkeypatch) -> None:
     def failing_prefill_slots(model_path: str, voice: str, persona: str) -> int:
         raise FileNotFoundError("voices.tgz missing")
 
     monkeypatch.setattr(stage0, "personaplex_prefill_slots", failing_prefill_slots)
+    monkeypatch.setattr(PersonaPlexDataPlaneSession, "load_tokenizer", lambda self, path: None)
 
     with pytest.raises(DuplexRuntimeConfigError, match="voices.tgz missing") as excinfo:
         await _plugin().prepare_runtime_config(DuplexSessionConfig(), model_config=SimpleNamespace(model="/m"))
@@ -357,6 +359,64 @@ def test_runtime_config_update_treats_a_blank_voice_as_a_clear() -> None:
         with pytest.raises(DuplexRuntimeConfigError, match="voice") as excinfo:
             plugin.runtime_config_for_update(config, current)
         assert excinfo.value.code == "voice_update_unsupported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_prefill", [False, True])
+async def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_session(
+    tmp_path, monkeypatch, cached_prefill
+) -> None:
+    import sentencepiece
+
+    model_prefix = str(tmp_path / "tokenizer_spm_32k_3")
+    sentencepiece.SentencePieceTrainer.train(
+        sentence_iterator=iter(["Hello world!"]),
+        model_prefix=model_prefix,
+        model_type="char",
+        byte_fallback=True,
+        vocab_size=288,
+        hard_vocab_limit=False,
+        pad_id=3,
+        minloglevel=2,
+    )
+    tokenizer = sentencepiece.SentencePieceProcessor(model_prefix + ".model")
+    ids = tokenizer.encode("Hello world!")
+    plugin = _plugin()
+    monkeypatch.setattr(stage0, "personaplex_prefill_slots", lambda *_: 42)
+    if cached_prefill:
+        plugin._prefill_slots[str(tmp_path), "NATF2.pt", DEFAULT_PERSONA] = 17
+    config = await plugin.prepare_runtime_config(
+        DuplexSessionConfig(), model_config=SimpleNamespace(model=str(tmp_path))
+    )
+    assert config["personaplex_prefill_slots"] == (17 if cached_prefill else 42)
+    plane = plugin.data_plane
+
+    def project(request_id, tokens):
+        completion = CompletionOutput(index=0, text="", token_ids=tokens[-1:], cumulative_logprob=None, logprobs=None)
+        completion.cumulative_token_ids = tokens
+        output = OmniRequestOutput(stage_id=0, request_id=request_id, outputs=[completion], finished=False)
+        return list(plane.project({"data_plane_outputs": [output]}))
+
+    first_id = duplex_resource_request_id(DuplexFence("first"), "stage0")
+    second_id = duplex_resource_request_id(DuplexFence("second"), "stage0")
+    tokens = [0, tokenizer.bos_id(), *ids, tokenizer.eos_id(), 3, tokenizer.piece_to_id("<0x0A>")]
+    caption = project(first_id, tokens)[0]
+    assert caption["text"] == " Hello world!"
+    assert caption["runtime_impl"] == plane.runtime_impl
+    assert "audio_duration_ms" not in caption
+    assert project(first_id, tokens) == []
+    assert project(second_id, ids)[0]["text"] == " Hello world!"
+    plane.close_session("first")
+    assert project(second_id, ids) == []
+    assert project(first_id, ids)[0]["text"] == " Hello world!"
+    plane.close_stream(first_id)
+    assert project(first_id, ids)[0]["text"] == " Hello world!"
+
+    invalid_id = duplex_resource_request_id(DuplexFence("invalid"), "stage0")
+    malformed = [-1, tokenizer.get_piece_size(), *ids]
+    assert project(invalid_id, malformed)[0]["text"] == " Hello world!"
+    assert project(invalid_id, malformed) == []
+    assert project(invalid_id, [*malformed, ids[-1]])[0]["text"] == "!"
 
 
 def test_data_plane_context_is_the_framework_default() -> None:

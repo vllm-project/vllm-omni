@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import vdnh3
 from vllm_omni.diffusion.models.minimax_h3.vdnh3 import (
     VDN_CHECKPOINT,
@@ -191,6 +193,43 @@ def test_vdn_checkpoint_validation(tmp_path):
     ckpt.check_request(OmniDiffusionSamplingParams(num_inference_steps=8, extra_args={"sampler": "euler"}), "t2va")
 
 
+def test_vdn_checkpoint_allows_dlo_with_the_fused_loader(tmp_path):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    od_config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="VDNH3_ATTN")),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=False,
+    )
+
+    ckpt.check_serving_contract(partition="fl2va", od_config=od_config)
+
+
+def test_vdn_checkpoint_rejects_dlo_allgather(tmp_path):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    od_config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="VDNH3_ATTN")),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+    )
+
+    with pytest.raises(ValueError, match="rank-local DLO"):
+        ckpt.check_serving_contract(partition="fl2va", od_config=od_config)
+
+
+def test_vdn_checkpoint_rejects_submodule_offload(tmp_path):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    od_config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="VDNH3_ATTN")),
+        enable_submodule_offload=True,
+    )
+
+    with pytest.raises(ValueError, match="non-distributed offload mode"):
+        ckpt.check_serving_contract(partition="fl2va", od_config=od_config)
+
+
 def test_vdn_checkpoint_detection(tmp_path):
     assert VDNCheckpoint.from_path(tmp_path, head_dim=4) is None
     _write_artifact(tmp_path / "unsupported", delta_rule="other")
@@ -217,3 +256,21 @@ def test_vdn_checkpoint_dir_resolution(tmp_path, monkeypatch):
     monkeypatch.setattr(vdnh3.hf_api(), "snapshot_download", lambda **_: str(release))
     assert _checkpoint_dir("OpenVDN/vdn-minimax-h3", from_hub=True) == release / VDN_CHECKPOINT
     assert prefetched == [("OpenVDN/vdn-minimax-h3", [VDN_CHECKPOINT])]
+
+
+def test_strategy_config_does_not_resolve_a_single_vdn_backend(monkeypatch):
+    from vllm_omni.diffusion.data import AttentionConfig
+
+    config = SimpleNamespace(
+        diffusion_attention_config=AttentionConfig(
+            presets={"dense": {"backend": "FLASH_ATTN"}}, layout={"default": "dense"}
+        ),
+        lora_path=None,
+    )
+    transformer = SimpleNamespace(arch=SimpleNamespace(attention_head_dim=128))
+    assert VDNCheckpoint.from_od_config(config, transformer) is None
+    config.lora_path = "local-vdn-checkpoint"
+    monkeypatch.setattr(vdnh3, "_checkpoint_dir", lambda *args, **kwargs: "local-vdn-checkpoint")
+    monkeypatch.setattr(VDNCheckpoint, "from_path", lambda *args, **kwargs: object())
+    with pytest.raises(ValueError, match="VDN-H3 checkpoints do not support attention strategies"):
+        VDNCheckpoint.from_od_config(config, transformer)

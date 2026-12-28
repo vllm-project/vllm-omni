@@ -62,6 +62,61 @@ cross-stage routing.
 
 **Rule:** Model directories SHOULD contain only genuine model differences.
 
+### DIFF-MODEL-INV-005: Rank-local work stays in step
+
+**Rule:** A pipeline that runs work on a subset of ranks MUST publish that
+work's failure to every rank before the next collective, so that no rank
+waits on a collective whose peer has already left. The publication reaches
+the peers only while every rank that ran the work can still get to the
+publication point.
+
+**Why:** The failure is not reported, it is only felt by the peers. The rank
+that failed returns to its caller, while its peers block in the next
+collective until the collective timeout expires, or - when the failed rank's
+process has already died - continue with an empty payload and report
+success. The process stays alive and keeps answering health checks, so the
+server keeps dispatching work that cannot finish, and every later request
+fails for the same reason.
+
+**How to apply:** Wrap rank-local work in a try, publish the exception through
+the pipeline's rank-failure helper, and call that helper on every rank
+immediately after the rank-local work and before the next collective. The
+helper is itself a collective, so every rank must call it even when it did no
+rank-local work; a rank that skips it desynchronizes the group.
+
+The publication is not unconditional. A failure that happens while a peer is
+still inside a collective strands that peer: the peer blocks in the collective
+until the timeout and never reaches the publication point, so the failure
+stays unreported. The same holds when the failing rank skips a collective its
+peers still have to run. A pipeline that has to publish such a failure has to
+exchange the peers' status before they enter the collective they would
+otherwise block in.
+
+MiniMax-H3's `encode_prompt` runs the text encoder on the first
+`text_encoder_tp_size` DiT ranks and broadcasts the result to the others. The
+preparation step already published its failures this way, but the encoder
+forward did not, so an encoder operator failure on rank 0 left the other
+ranks in the broadcast without the failure.
+
+The publishing helper has to match the set of ranks that ran the work. A
+rank-0-only broadcast carries rank 0's failure and ignores every other rank's
+payload, so it is the wrong helper as soon as more than one rank runs the
+work: with `text_encoder_tp_size > 1` a non-zero encoder rank can fail while
+rank 0 succeeds, and the rank-0 broadcast drops that failure. The surviving
+ranks then enter the output broadcast, which every DiT rank has to join,
+without the failure: they either wait there until the collective times out
+or, when the failed rank's process has already died, continue with an empty
+payload. That is the same divergence as the rank-0 case, not a smaller one.
+When the failing rank is not fixed, the helper has to collect the per-rank
+failure status and let every rank raise the same failure.
+
+The encoder's own collectives limit what the publication can reach. With
+`text_encoder_tp_size == 1` the encoder has no peer, so every failure of the
+encoder work is publishable. With more than one encoder rank only a failure
+that happens after the encoder ranks have completed their last internal
+collective reaches the peers; a failure that strands a peer inside one of
+those collectives, or between two of them, is not published.
+
 ## Safe-change guide
 
 Test registry selection, checkpoint loading, minimal inference, input and output
@@ -82,6 +137,14 @@ MiniMax-H3-Image resolves all requested release assets from the Hub, including
 the PDD configuration and fused heads, tokenizer, processor, and VAE. Finding
 `model_index.json` in a cold or partially populated cache does not establish
 that these other required assets are available.
+
+## Regenerate IC
+
+IC owns its Ref2VA checkpoint, HyperFlow endpoints, silence and window schedule.
+It shares the H3 draft, token budget, denoise and decode paths with the FL2VA
+refiner. Both the draft and aligned output count toward each window's budget.
+For variable-length MP4s, IC blends matching frames before the shared encoder
+and copies AAC once. The HTTP layer passes `output_size` separately from `size`.
 
 ## HunyuanImage3 AR KV token identity
 
@@ -110,6 +173,24 @@ output preserve the promoted dtype.
 Selection is automatic. Matching BF16 inputs use fusion, which can normalize
 the sum before BF16 rounding; this policy does not enforce the native rounding
 boundary for that case. Calls without a residual still use `npu_rms_norm`.
+
+## MAGI-2 TurboVAE on Ascend
+
+Acceleration requires a MindIE-SD build that includes
+[MindIE-SD !1174](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1174).
+The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
+`channel_rms_norm_act`, so a standard installation uses PyTorch.
+
+With a compatible build, eager NPU inference calls
+`channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects
+the fused kernel or its PyTorch implementation for each call. The kernel
+targets BF16 NCTHW tensors with 64, 128, 256 or 512 channels. It rounds
+normalized values to BF16 before optional SiLU or ReLU. Small numerical
+differences are possible.
+
+The decoder keeps its original PyTorch path when the operator cannot be
+imported, on other devices, with gradients enabled and during `torch.compile`
+tracing. Errors from the operator propagate.
 
 ## Weight reloading
 

@@ -8,14 +8,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_test
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [
-    pytest.mark.core_model,
-    pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1),
-]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+
+# The dispatch and install contract runs on any GPU. The bit-exact cases compare
+# the H3 VAE operator set, which only has a CUDA implementation.
+_ANY_GPU = {"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}
+_CUDA_OPERATORS = {"cuda": ["L4", "H100", "B200"]}
 
 
 def _selected_operators():
@@ -53,6 +54,12 @@ def _qk_reference(x, cos, sin):
     )
 
 
+def apply_rotary_pos_emb(x, rotary):
+    cos, sin = rotary
+    first, second = x.chunk(2, dim=-1)
+    return x * cos + torch.cat((-second, first), dim=-1) * sin
+
+
 def _vit_norm_input(_module, hidden_states):
     return hidden_states.float()
 
@@ -65,6 +72,7 @@ def _failing_norm_input(_module, _hidden_states):
     raise RuntimeError("unsupported remote normalization semantics")
 
 
+@hardware_test(res=_CUDA_OPERATORS, num_cards=1)
 @pytest.mark.parametrize(("batch", "sequence"), [(1, 1), (1, 195), (2, 1797)])
 def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     device, operators = _selected_operators()
@@ -93,6 +101,7 @@ def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     assert torch.equal(actual_k, expected_k)
 
 
+@hardware_test(res=_CUDA_OPERATORS, num_cards=1)
 def test_h3_vae_scaled_residual_is_bit_exact():
     device, operators = _selected_operators()
 
@@ -109,6 +118,7 @@ def test_h3_vae_scaled_residual_is_bit_exact():
     assert torch.equal(actual, expected)
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
 def test_h3_vae_exact_ops_reject_unsupported_inputs():
     from vllm_omni.diffusion.models.minimax_h3.ops.vae.qk_norm_rope import (
         try_qk_norm_rope_exact,
@@ -140,7 +150,15 @@ def _make_decoder():
             return query
 
         def forward(self, hidden_states, rotary_pos_emb=None, pack_info=None):
-            return hidden_states
+            b, s, _ = hidden_states.shape
+            q, k, v = self.to_qkv(hidden_states).view(b, s, -1, 3 * self.dim_head).chunk(3, dim=-1)
+            q = self.norm_q(_vit_norm_input(self.norm_q, q)).to(q.dtype)
+            k = self.norm_k(_vit_norm_input(self.norm_k, k)).to(k.dtype)
+            if rotary_pos_emb is not None:
+                q = apply_rotary_pos_emb(q, rotary_pos_emb)
+                k = apply_rotary_pos_emb(k, rotary_pos_emb)
+            attended = self.perform_attention(q, k, v, pack_info)
+            return self.to_out(attended.reshape(b, s, -1))
 
     class FeedForward(nn.Module):
         def __init__(self):
@@ -178,6 +196,7 @@ def _make_decoder():
     return decoder
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
 def test_video_vae_installs_exact_optimizations(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 
@@ -221,6 +240,7 @@ def test_video_vae_installs_exact_optimizations(monkeypatch):
     )
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
 def test_h3_vae_install_precasts_only_block_linears(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
@@ -241,7 +261,6 @@ def test_h3_vae_install_precasts_only_block_linears(monkeypatch):
         assert block.forward.__func__.__name__ == "_optimized_transformer_block"
         assert block.attn.forward.__func__.__name__ == "_optimized_attention"
         assert block.ff.forward.__func__.__name__ == "_optimized_feed_forward"
-        assert block.attn._omni_qk_norm_rope is operators.qk_norm_rope
         assert block._omni_scaled_residual is operators.scaled_residual
     assert decoder.proj_out.weight.dtype == torch.float32
 
@@ -252,6 +271,62 @@ def test_h3_vae_install_precasts_only_block_linears(monkeypatch):
     )
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
+@pytest.mark.parametrize("k_eps", [None, torch.finfo(torch.float32).eps])
+def test_shared_attention_reuses_projection_on_fallback(k_eps):
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+
+    attn = _make_decoder().transformer_blocks[0].attn.eval()
+    attn.norm_k.eps = k_eps
+    hidden = torch.randn(2, 5, 8)
+    rotary = (torch.randn(1, 5, 1, 8), torch.randn(1, 5, 1, 8))
+    metadata = {"tile": 1}
+    prepare = Mock(return_value=None)
+    attention = Mock(wraps=attn.perform_attention)
+    attn.perform_attention = attention
+    with torch.inference_mode():
+        expected = attn(hidden, rotary, metadata)
+        expected_qkv = attention.call_args.args[:3]
+        vae_ops._install_attention(attn, prepare)
+        projected = Mock(return_value=None)
+        handle = attn.to_qkv.register_forward_hook(projected)
+        try:
+            actual = attn(hidden, rotary, metadata)
+        finally:
+            handle.remove()
+    prepare.assert_called_once()
+    assert prepare.call_args.kwargs["eps"] == torch.finfo(torch.float32).eps
+    projected.assert_called_once()
+    assert attention.call_args.args[-1] is metadata
+    torch.testing.assert_close(attention.call_args.args[:3], expected_qkv, atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@hardware_test(res=_ANY_GPU, num_cards=1)
+@pytest.mark.parametrize("q_eps,k_eps", [(1e-6, 1e-5), (0.0, None)])
+def test_mismatched_norm_eps_keeps_checkpoint_attention(q_eps, k_eps):
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+
+    attn = _make_decoder().transformer_blocks[0].attn
+    attn.norm_q.eps = q_eps
+    attn.norm_k.eps = k_eps
+    original = attn.forward
+    vae_ops._install_attention(attn, Mock())
+    assert attn.forward == original
+
+
+@hardware_test(res=_ANY_GPU, num_cards=1)
+def test_spatial_parallel_keeps_checkpoint_attention():
+    from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
+
+    attn = _make_decoder().transformer_blocks[0].attn
+    attn.spatial_parallel = True
+    original = attn.forward
+    vae_ops._install_attention(attn, Mock())
+    assert attn.forward == original
+
+
+@hardware_test(res=_ANY_GPU, num_cards=1)
 def test_h3_vae_install_accepts_remote_integer_parallel_flag(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
@@ -272,6 +347,7 @@ def test_h3_vae_install_accepts_remote_integer_parallel_flag(monkeypatch):
     assert getattr(decoder, "_omni_h3_vae_optimizations_installed", False)
 
 
+@hardware_test(res=_CUDA_OPERATORS, num_cards=1)
 def test_h3_vae_swiglu_uses_post_linear_fp16_output(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
@@ -294,6 +370,7 @@ def test_h3_vae_swiglu_uses_post_linear_fp16_output(monkeypatch):
     assert torch.equal(actual, expected)
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
 def test_h3_vae_install_leaves_unsupported_target_untouched(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
@@ -312,6 +389,7 @@ def test_h3_vae_install_leaves_unsupported_target_untouched(monkeypatch):
         assert block.attn.forward.__func__.__name__ == "forward"
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
 @pytest.mark.parametrize("norm_input", [None, _same_dtype_norm_input, _failing_norm_input])
 def test_h3_vae_install_requires_fp32_attention_norm_semantics(monkeypatch, norm_input):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
@@ -333,6 +411,7 @@ def test_h3_vae_install_requires_fp32_attention_norm_semantics(monkeypatch, norm
     assert decoder.transformer_blocks[0].attn.to_qkv.weight.dtype == torch.float32
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
 @pytest.mark.parametrize(
     "break_contract",
     [
@@ -361,6 +440,7 @@ def test_h3_vae_install_rejects_incompatible_remote_contract(monkeypatch, break_
     assert decoder.transformer_blocks[0].attn.to_qkv.weight.dtype == torch.float32
 
 
+@hardware_test(res=_ANY_GPU, num_cards=1)
 def test_h3_vae_dispatch_is_extended_by_adding_an_operator_set(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops.vae import dispatch
 
@@ -372,6 +452,8 @@ def test_h3_vae_dispatch_is_extended_by_adding_an_operator_set(monkeypatch):
     assert dispatch.resolve_h3_vae_operators(torch.device("cpu")) is None
 
 
+@hardware_test(res=_CUDA_OPERATORS, num_cards=1)
+@pytest.mark.nvidia_only
 def test_h3_vae_dispatch_selects_supported_cuda_capabilities(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops.vae import dispatch
 

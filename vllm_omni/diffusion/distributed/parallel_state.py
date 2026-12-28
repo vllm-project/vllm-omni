@@ -610,12 +610,40 @@ def build_ulysses_allgather_rank_groups(
     return ulysses_groups, allgather_groups
 
 
+def validate_hccl_overlap_config(mode: int | None, chunks: int, device: torch.device) -> None:
+    """Reject the A5 AIV/chunking combination before creating communicators."""
+    if type(mode) is not int or mode != 3 or chunks <= 0 or not current_omni_platform.is_npu():
+        return
+    from vllm_omni.platforms.npu import is_a5
+
+    if is_a5(device):
+        raise ValueError(
+            "A5 hccl_expansion_mode=3 (AIV) is not performance-qualified with ulysses_overlap_chunks>0; "
+            "use mode 2 or disable native Ulysses chunking"
+        )
+
+
+def _new_sequence_parallel_group(ranks: list[int], kind: str, mode: int | None):
+    """Apply the selected HCCL engine to both Ulysses and AllGather-KV."""
+    if mode is None:
+        return torch.distributed.new_group(ranks)
+    if type(mode) is not int or mode not in (2, 3) or not current_omni_platform.is_npu():
+        raise ValueError("hccl_expansion_mode requires NPU and mode 2 (AICPU) or 3 (AIV)")
+    import torch_npu
+
+    options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+    options.hccl_config = {"hccl_op_expansion_mode": mode}
+    logger.debug("Creating %s HCCL group ranks=%s expansion_mode=%d", kind, ranks, mode)
+    return torch.distributed.new_group(ranks, backend="hccl", pg_options=options)
+
+
 def _set_ulysses_allgather_pg(
     sp_ulysses_degree: int,
     sp_allgather_degree: int,
     rank: int,
     world_size: int,
     sp_group_ranks: list[list[int]] | None,
+    hccl_expansion_mode: int | None = None,
 ) -> tuple[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup, torch.distributed.ProcessGroup]:
     """Build the orthogonal process groups of the Ulysses x AllGather-KV topology.
 
@@ -635,11 +663,11 @@ def _set_ulysses_allgather_pg(
         sp_allgather_degree,
     )
     for ranks in ulysses_groups:
-        group = torch.distributed.new_group(ranks)
+        group = _new_sequence_parallel_group(ranks, "Ulysses", hccl_expansion_mode)
         if rank in ranks:
             ulysses_pg = group
     for ranks in allgather_groups:
-        group = torch.distributed.new_group(ranks)
+        group = _new_sequence_parallel_group(ranks, "AllGather-KV", hccl_expansion_mode)
         if rank in ranks:
             allgather_pg = group
     for singleton_rank in range(world_size):
@@ -659,6 +687,7 @@ def set_seq_parallel_pg(
     use_ulysses_low: bool = True,
     sp_group_ranks: list[list[int]] | None = None,
     sp_allgather_degree: int = 1,
+    hccl_expansion_mode: int | None = None,
 ) -> tuple[torch.distributed.ProcessGroup, torch.distributed.ProcessGroup, torch.distributed.ProcessGroup]:
     """
     Initialize Ulysses, Ring, and AllGather-KV process groups.
@@ -718,6 +747,7 @@ def set_seq_parallel_pg(
                 rank=rank,
                 world_size=world_size,
                 sp_group_ranks=sp_group_ranks,
+                hccl_expansion_mode=hccl_expansion_mode,
             )
 
         sp_size = sp_allgather_degree
@@ -728,7 +758,7 @@ def set_seq_parallel_pg(
 
         ulysses_pg = ring_pg = allgather_pg = None
         for group_ranks in sp_group_ranks:
-            group = torch.distributed.new_group(group_ranks)
+            group = _new_sequence_parallel_group(group_ranks, "AllGather-KV", hccl_expansion_mode)
             if rank in group_ranks:
                 allgather_pg = group
         for singleton_rank in range(world_size):
@@ -773,7 +803,7 @@ def set_seq_parallel_pg(
                 # Ulysses groups are contiguous chunks; Ring groups are strided.
                 for i in range(num_ulysses_pgs):
                     ulysses_ranks = group_ranks[i * sp_ulysses_degree : (i + 1) * sp_ulysses_degree]
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
                         local_ulysses = list(ulysses_ranks)
@@ -793,7 +823,7 @@ def set_seq_parallel_pg(
                         local_ring = list(ring_ranks)
                 for i in range(num_ulysses_pgs):
                     ulysses_ranks = group_ranks[i::num_ulysses_pgs]
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
                         local_ulysses = list(ulysses_ranks)
@@ -816,7 +846,7 @@ def set_seq_parallel_pg(
                             (i + 1) * sp_ulysses_degree + offset,
                         )
                     )
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
 
@@ -837,7 +867,7 @@ def set_seq_parallel_pg(
 
                 for i in range(num_ulysses_pgs):
                     ulysses_ranks = list(range(i + offset, sp_size + offset, num_ulysses_pgs))
-                    group = torch.distributed.new_group(ulysses_ranks)
+                    group = _new_sequence_parallel_group(ulysses_ranks, "Ulysses", hccl_expansion_mode)
                     if rank in ulysses_ranks:
                         ulysses_pg = group
 
@@ -864,6 +894,7 @@ def _initialize_model_parallel(
     use_hsdp: bool = False,
     hsdp_data_parallel: bool = False,
     backend: str | None = None,
+    hccl_expansion_mode: int | None = None,
 ) -> None:
     global _FS, _HSDP_REPLICATE
 
@@ -1056,6 +1087,7 @@ def _initialize_model_parallel(
         rank=get_world_group().rank_in_group,
         world_size=world_size,
         sp_group_ranks=sp_group_ranks,
+        hccl_expansion_mode=hccl_expansion_mode,
     )
     _SP = init_model_parallel_group(  # type: ignore[assignment]
         group_ranks=sp_group_ranks,
@@ -1157,6 +1189,7 @@ def initialize_model_parallel(
     use_hsdp: bool = False,
     hsdp_data_parallel: bool = False,
     backend: str | None = None,
+    hccl_expansion_mode: int | None = None,
 ) -> None:
     """Atomically initialize diffusion parallel groups.
 
@@ -1196,10 +1229,66 @@ def initialize_model_parallel(
             use_hsdp=use_hsdp,
             hsdp_data_parallel=hsdp_data_parallel,
             backend=backend,
+            hccl_expansion_mode=hccl_expansion_mode,
         )
     except BaseException:
         destroy_model_parallel()
         raise
+
+
+def warmup_device_communicators() -> None:
+    """Create the device communicator of every multi-rank group now, in one fixed order on all ranks.
+
+    Called at worker startup where ``current_omni_platform.eager_device_communicator_init()`` holds.
+    Some backends build a group's communicator at the group's first collective; with CFG parallel
+    that is the distributed VAE's all_reduce in the middle of the first request, after the ring
+    buffers exist, and that lazy creation has hung on such a platform. Creating every communicator
+    at startup, before any ring buffer exists, avoids it.
+
+    Each rank belongs to exactly one group of each kind, so walking the kinds in the same order on
+    every rank cannot deadlock. Single-rank groups need no communicator and are skipped.
+    """
+    groups = []
+    seen: set[int] = set()
+
+    def add_group(group) -> None:
+        if group is not None and id(group) not in seen:
+            seen.add(id(group))
+            groups.append(group)
+
+    for coordinator in (
+        _WORLD,
+        _DP,
+        _CFG,
+        _PP,
+        _SP,
+        vllm_parallel_state._DP,
+        vllm_parallel_state._PP,
+        vllm_parallel_state._PCP,
+        vllm_parallel_state._TP,
+        vllm_parallel_state._EP,
+        _FS,
+        _HSDP_REPLICATE,
+    ):
+        if coordinator is not None:
+            add_group(coordinator.device_group)
+            for group in getattr(coordinator, "device_groups", ()):
+                add_group(group)
+            add_group(getattr(coordinator, "skip_device_group", None))
+        if coordinator is _SP and _SP is not None:
+            add_group(_SP.ulysses_group)
+            add_group(_SP.ring_group)
+            add_group(_SP.allgather_group)
+    device = current_omni_platform.get_torch_device(get_world_group().local_rank)
+    probe = torch.zeros(1, device=device)
+    created = 0
+    for group in groups:
+        if group is None or torch.distributed.get_world_size(group) < 2:
+            continue
+        torch.distributed.all_reduce(probe, group=group)
+        created += 1
+    current_omni_platform.synchronize()
+    logger.info("Created %d device communicators at startup.", created)
 
 
 def destroy_model_parallel():
@@ -1212,6 +1301,8 @@ def destroy_model_parallel():
     a2a_permute = sys.modules.get("vllm_omni.diffusion.distributed.a2a_permute")
     if a2a_permute is not None:
         a2a_permute.clear_a2a_permute_workspaces()
+
+    current_omni_platform.release_ring_kv_comms()
 
     if vllm_parallel_state._DP and vllm_parallel_state._DP is not _DP:
         vllm_parallel_state._DP.destroy()
@@ -1261,6 +1352,36 @@ def destroy_model_parallel():
     if _PP:
         _PP.destroy()
     _PP = None
+
+
+class BorrowedWorld:
+    """Track coordinators created while attaching to a caller's default process group."""
+
+    def __enter__(self):
+        self.omni = _WORLD
+        self.vllm = vllm_parallel_state._WORLD
+        self.node_count = vllm_parallel_state._NODE_COUNT
+        self.inner = vllm_parallel_state._INNER_DP_WORLD
+
+    def __exit__(self, *args):
+        self.created_omni = _WORLD if self.omni is None else None
+        self.created_vllm = vllm_parallel_state._WORLD if self.vllm is None else None
+        current = vllm_parallel_state._INNER_DP_WORLD
+        self.created_inner = current if current is not self.inner else None
+
+    def close(self) -> None:
+        global _WORLD
+        if self.created_inner is not None and vllm_parallel_state._INNER_DP_WORLD is self.created_inner:
+            vllm_parallel_state._INNER_DP_WORLD = self.inner
+            if self.created_inner is not vllm_parallel_state._WORLD:
+                self.created_inner.destroy()
+        if self.created_omni is not None and _WORLD is self.created_omni:
+            _WORLD = None
+            self.created_omni.destroy()
+        if self.created_vllm is not None and vllm_parallel_state._WORLD is self.created_vllm:
+            vllm_parallel_state._WORLD = None
+            vllm_parallel_state._NODE_COUNT = self.node_count
+            self.created_vllm.destroy()
 
 
 def destroy_distributed_environment():

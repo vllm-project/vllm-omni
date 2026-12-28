@@ -596,6 +596,7 @@ class _FakeLayerwiseHook:
         self.current_slot = 0
         self.dp_size = 1
         self.rank_local_mmap = False
+        self.cpu_shards: dict[torch.dtype, torch.Tensor] = {}
         self.prefetch_layer = Mock()
         self.get_weights = Mock()
 

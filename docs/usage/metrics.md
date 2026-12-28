@@ -163,3 +163,36 @@ the active turn context.
 
 No per-token or per-chunk spans, prompts, generated content or media are recorded
 by the pipeline instrumentation.
+
+## Execution summary
+
+`--enable-execution-summary` logs one `[OmniExecution]` JSON line per finished request, next to
+`[OmniTiming]`, so a benchmark can check what each request actually ran. Values the pipeline resolved
+or generated (e.g. size when only `aspect_ratio` was sent) are reported over the request's.
+
+| Field | Meaning |
+| --- | --- |
+| `request_id`, `engine_request_id` | Id the client sees (`POST /v1/videos` job id or `X-Request-Id`); internal id as in `[OmniTiming] req=`. |
+| `status`, `failure_reason` | `completed` or `failed`, with the reason as in `vllm_omni:requests_failed`. |
+| `stages[].diffusion` | `width`, `height`, `num_frames`, `fps`, `seed`, `num_inference_steps` (requested), `completed_steps` (denoising-loop iterations counted from the pipeline's progress bar in request mode or successful runner steps in stepwise mode; counts accumulate across chunks and pyramid stages), `cached_steps` (served by Cache-DiT), `guidance_scale`, `flow_shift`, `num_outputs_per_prompt`, `lora`, plus values the pipeline reports (e.g. MiniMax-H3 `audio_flow_shift`, `cfg`). |
+| `stages[].runtime` | Versions, `model` and `model_revision` (resolved from a hub snapshot), `configured_dtype`, `quantization`, `cache_backend`/`cache_config`, `prompt_embed_cache` (whether the worker has the cache enabled), `prompt_embed_cache_stats` (request-local cache activity), `parallel_config`, `device`, `world_size`, `attention` (base backend per layer role), `attention_schedule` (profiles selected during denoising), `weight_dtypes` (loaded weight elements per dtype on rank 0), plus pipeline facts (e.g. MiniMax-H3 `component_quantization`, `adaln_cache`, `compute_dtypes`). |
+
+`prompt_embed_cache_stats` counts `hits`, `misses`, and `bypassed` calls on the reporting
+worker for the request. A hit reuses cached embeddings. A miss encodes after a lookup
+found no entry. A bypass runs the usual encoding path without a lookup, for example
+when an argument cannot form a cache key. The counts are zero when the cache is
+disabled. If cache activity happened inside a batch and cannot be attributed to
+individual requests, the field is `null`.
+
+For MiniMax H3 video, the cache keys local text encoder outputs by prompt, task,
+and the prepared image and video presentation. Audio condition labels are part
+of that presentation. Reference audio samples go through the codec. Rank 0
+looks up the key and shares the result across ranks. The local encode path
+bypasses the cache when the text encoder uses distributed layerwise offload to
+preserve its phase order.
+
+`attention_schedule` is `null` when no profile was selected. It reports zero-based denoising
+ranges such as `[{"start": 0, "end": 10, "profile": "flash"}]`, including when profiles are
+selected by sigma. The end is exclusive. Gaps use the base backend. Step indices are local to each
+denoising sequence. When a pipeline denoises multiple clips or windows, the ranges for each
+sequence appear in execution order.

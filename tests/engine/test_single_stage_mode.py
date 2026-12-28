@@ -781,7 +781,7 @@ class TestSingleStageInitialization:
         [("0,1", 1, ["0", "1", None]), ("0,1,2,3", 2, ["0,1", "2,3", None]), ("0", 1, ["0", "1", None])],
     )
     def test_prepare_stage_plans_splits_only_local_device_pool(
-        self, mocker: MockerFixture, devices, tp_size, expected_devices
+        self, mocker: MockerFixture, tmp_path, devices, tp_size, expected_devices
     ):
         import vllm_omni.engine.stage_runtime as runtime_mod
 
@@ -798,7 +798,7 @@ class TestSingleStageInitialization:
         stage_cfgs[1].runtime_config.devices = "4,5,6"
         runtime = DistStageRuntime(
             stage_configs=stage_cfgs,
-            model="fake-model",
+            model=str(tmp_path),
             config_path="/fake/stages.yaml",
             stage_init_timeout=60,
             async_chunk=False,
@@ -1092,6 +1092,20 @@ class TestSingleStageInitialization:
         assert [replica.replica_id for replica in replicas] == [0, 1]
         assert [replica.stage_cfg.runtime.devices for replica in replicas] == ["0", "1"]
         assert [replica.metadata.runtime_cfg for replica in replicas] == [{"devices": "0"}, {"devices": "1"}]
+
+    def test_distributed_llm_allows_intra_replica_dp(self, mocker: MockerFixture):
+        runtime = self._build_runtime([_make_stage_cfg(0)], stage_id_filter=0)
+        config = mocker.Mock()
+        config.parallel_config.data_parallel_size = 2
+        plan = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=config)
+        mocker.patch.object(runtime, "_prepare_stage_plans", return_value=[plan])
+        mocker.patch.object(runtime, "_start_omni_master_server")
+        initialize = mocker.patch.object(runtime, "_initialize_stage_replicas", return_value={})
+        mocker.patch.object(runtime, "_finalize_initialized_stages")
+
+        runtime.initialize()
+
+        initialize.assert_called_once()
 
     def test_initialize_stages_calls_master_server_only_in_single_stage_mode(self, mocker: MockerFixture):
         import vllm_omni.engine.stage_runtime as runtime_mod
@@ -1804,6 +1818,9 @@ class TestLaunchOmniCoreEngines:
         assert manager_kwargs["start_index"] == 3
         assert manager_kwargs["local_start_index"] == 0
         assert manager_kwargs["handshake_address"] == "tcp://127.0.0.1:26001"
+        # Upstream CoreEngineProcManager takes collect_stats since vLLM v0.35.
+        assert manager_kwargs["collect_stats"] is False
+        assert "log_stats" not in manager_kwargs
 
     def test_registers_stage_with_coordinator_when_started(self, mocker: MockerFixture):
         parallel_config = mocker.Mock(

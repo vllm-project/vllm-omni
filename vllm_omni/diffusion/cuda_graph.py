@@ -44,6 +44,7 @@ import torch.nn as nn
 from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -93,7 +94,11 @@ def clone_static(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: clone_static(item) for key, item in value.items()}
     if isinstance(value, tuple):
-        return tuple(clone_static(item) for item in value)
+        items = tuple(clone_static(item) for item in value)
+        cls = type(value)
+        if isinstance(getattr(cls, "_fields", None), tuple) and hasattr(cls, "_make"):
+            return cls._make(items)
+        return items
     if isinstance(value, list):
         return [clone_static(item) for item in value]
     if isinstance(value, (*_PRIMITIVES, torch.device, torch.dtype, torch.Size)):
@@ -141,6 +146,28 @@ class _Entry:
     # Pinned entries (captured up front for a configured shape range) are
     # never evicted by later, unpinned shapes.
     pinned: bool = False
+    lifetime: object = dataclasses.field(default_factory=object, init=False, repr=False)
+    launches: int = 0
+
+
+@dataclass(frozen=True)
+class GraphReplaySnapshot:
+    """A process-local observation of one resident entry; not an IPC handle."""
+
+    lifetime: object
+    launches: int
+    eager_calls: int
+
+
+def evaluate_graph_replay_window(before: GraphReplaySnapshot | None, after: GraphReplaySnapshot | None) -> bool:
+    """Did a previously launched entry replay again without runner-level eager calls?"""
+    return (
+        before is not None
+        and after is not None
+        and before.lifetime is after.lifetime
+        and 0 < before.launches < after.launches
+        and before.eager_calls == after.eager_calls
+    )
 
 
 @contextmanager
@@ -154,7 +181,7 @@ def _sync_debug_mode(mode: str) -> Iterator[None]:
 
 
 class GraphedForward:
-    """Capture-and-replay wrapper around a keyword-only ``nn.Module`` forward.
+    """Capture-and-replay wrapper around a keyword-only callable or ``nn.Module`` forward.
 
     The device-specific steps are the hooks ``_graphs_supported``,
     ``_warmup_stream`` and ``_capture_graph`` (plus ``_sync_probe``); a
@@ -169,7 +196,7 @@ class GraphedForward:
 
     def __init__(
         self,
-        module: nn.Module,
+        module: nn.Module | Callable[..., Any],
         *,
         device: torch.device,
         max_entries: int = 16,
@@ -201,6 +228,9 @@ class GraphedForward:
 
     # -- public --------------------------------------------------------------
 
+    def _entry_key(self, kwargs: dict[str, Any], variant: Any) -> Any:
+        return (kwargs_signature(variant), kwargs_signature(kwargs))
+
     def __call__(
         self, *, variant: Any = None, keep_alive: tuple[Any, ...] = (), pin: bool = False, **kwargs: Any
     ) -> Any:
@@ -222,7 +252,7 @@ class GraphedForward:
         if not self.enabled:
             self.eager_calls += 1
             return self.module(**kwargs)
-        key = (kwargs_signature(variant), kwargs_signature(kwargs))
+        key = self._entry_key(kwargs, variant)
         entry = self._entries.get(key)
         if entry is None:
             entry = self._capture(key, kwargs, keep_alive, variant, pin=pin)
@@ -234,8 +264,16 @@ class GraphedForward:
             copy_into(entry.static_kwargs, kwargs)
             self._entries.move_to_end(key)
         entry.graph.replay()
+        entry.launches += 1
         self.replays += 1
         return _clone_outputs(entry.outputs)
+
+    def replay_snapshot(self, kwargs: dict[str, Any], *, variant: Any = None) -> GraphReplaySnapshot | None:
+        """Inspect one input signature between calls, without touching LRU order or synchronizing."""
+        entry = self._entries.get(self._entry_key(kwargs, variant))
+        if entry is None:
+            return None
+        return GraphReplaySnapshot(entry.lifetime, entry.launches, self.eager_calls)
 
     @property
     def num_graphs(self) -> int:
@@ -252,8 +290,13 @@ class GraphedForward:
         }
 
     def clear(self) -> None:
-        """Release captured graphs before their external weight buffers are freed."""
+        """Invalidate captured graphs but retain the pool handle for recapture."""
         self._entries.clear()
+
+    def release_captured_graphs(self) -> None:
+        """Drop this idle runner's graphs and pool handle without re-enabling capture."""
+        self.clear()
+        self._pool = None
 
     def disable(self, reason: str) -> None:
         if self.enabled:
@@ -339,7 +382,7 @@ class GraphedForward:
     def _capture_graph(self, body: Callable[[], Any]) -> tuple[Any, Any]:
         """Capture ``body`` into a graph; return the graph and the outputs it writes."""
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool):
+        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=self._pool):
             outputs = body()
         if self._pool is None:
             self._pool = graph.pool()
@@ -358,7 +401,11 @@ def _clone_outputs(outputs: Any) -> Any:
     if isinstance(outputs, torch.Tensor):
         return outputs.clone()
     if isinstance(outputs, tuple):
-        return tuple(_clone_outputs(item) for item in outputs)
+        items = tuple(_clone_outputs(item) for item in outputs)
+        cls = type(outputs)
+        if isinstance(getattr(cls, "_fields", None), tuple) and hasattr(cls, "_make"):
+            return cls._make(items)
+        return items
     if isinstance(outputs, list):
         return [_clone_outputs(item) for item in outputs]
     if isinstance(outputs, dict):
@@ -366,4 +413,11 @@ def _clone_outputs(outputs: Any) -> Any:
     return outputs
 
 
-__all__ = ["GraphedForward", "clone_static", "copy_into", "kwargs_signature"]
+__all__ = [
+    "GraphReplaySnapshot",
+    "GraphedForward",
+    "clone_static",
+    "copy_into",
+    "evaluate_graph_replay_window",
+    "kwargs_signature",
+]
