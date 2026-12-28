@@ -532,7 +532,7 @@ async_scheduling: false
 compilation_config:
   mode: 0
   cudagraph_mode: FULL_DECODE_ONLY
-  cudagraph_capture_sizes: [1, 2, 3, 4]
+  decode_cudagraph_capture_request_sizes: [1, 2, 3, 4]
   cudagraph_num_of_warmups: 1
 ```
 
