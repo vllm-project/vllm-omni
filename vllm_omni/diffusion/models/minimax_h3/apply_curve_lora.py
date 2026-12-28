@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Attach a pruned-base Turbo AdaLN LoRA to a curve-AdaLN H3 model.
+"""Attach a curve-native AdaLN LoRA to a curve-AdaLN H3 model.
 
 The LoRA targets ``transformer_blocks.N.adaln_proj.linear`` with
-A ``[rank, 2688]`` / B ``[96768, rank]``. The curve base consumes 8-dim rows,
-so the LoRA delta is computed from a separate ``silu_t_emb_grid [G, 2688]``
-and added to the FP32 projection output by ``MiniMaxH3AdalnProj``.
+A ``[rank, 8]`` / B ``[out, rank]`` (and optional ``diff_b``), matching the
+8-dim curve input consumed by the pruned FP32 AdaLN projection. The delta is
+added to the projection output by ``MiniMaxH3AdalnProj``.
 
 This module is a helper; call it after the model weights are loaded:
 
     from apply_curve_lora import apply_curve_adaln_lora
-    apply_curve_adaln_lora(model, lora_path, egrid_path, strength=1.0)
+    apply_curve_adaln_lora(model, lora_path, strength=1.0)
 """
 
 from __future__ import annotations
@@ -45,20 +45,9 @@ def _locate_adaln(base: str):
 def apply_curve_adaln_lora(
     model,
     lora_path: str,
-    egrid_path: str | None = None,
     strength: float = 1.0,
 ) -> int:
-    """Attach AdaLN LoRA(s) to a curve model.
-
-    Supports two checkpoint formats:
-    - 2688-dim (Turbo-Fusion): needs ``egrid_path``; A[B,2688].
-    - curve-native (Dasiwa/10ErosMax curveproj1025): A[B,8], optional `diff_b`.
-    """
-    egrid = None
-    if egrid_path is not None:
-        with safe_open(egrid_path, framework="pt", device="cpu") as f:
-            egrid = f.get_tensor("silu_t_emb_grid").float()
-
+    """Attach curve-native AdaLN LoRA(s) to a curve model (A [rank, 8], B [out, rank])."""
     applied = 0
     with safe_open(lora_path, framework="pt", device="cpu") as f:
         keys = set(f.keys())
@@ -86,32 +75,36 @@ def apply_curve_adaln_lora(
                 alpha = float(a.shape[0])
             rank = int(a.shape[0])
             module = model.final_layer.adaln_proj if kind == "final" else model.blocks[block].adaln_proj
-            expected_out = module.linear.out_features
+            linear = module.linear
+            output_size = getattr(linear, "output_size", None)
+            if output_size is None:
+                output_size = linear.weight.shape[0]
+            expected_out = int(output_size)
             if b.shape != (expected_out, rank):
                 raise ValueError(f"{base}: unexpected B shape {tuple(b.shape)} vs out={expected_out}")
-            if a.shape[1] == 8:
-                diff_b_key = base + ".diff_b"
-                diff_b = f.get_tensor(diff_b_key).float() if diff_b_key in keys else None
-                module.set_curve_lora_native(a, b, diff_b, strength * alpha / rank)
-            elif a.shape[1] == 2688:
-                if egrid is None:
-                    raise ValueError(f"{base}: 2688-dim AdaLN LoRA needs an egrid")
-                module.set_curve_lora(a, b, egrid, strength * alpha / rank)
-            else:
-                raise ValueError(f"{base}: unexpected A shape {tuple(a.shape)}")
+            if a.shape[1] != 8:
+                raise ValueError(f"{base}: expected an 8-dim curve-native AdaLN LoRA, got A{tuple(a.shape)}")
+            diff_b_key = base + ".diff_b"
+            diff_b = f.get_tensor(diff_b_key).float() if diff_b_key in keys else None
+            module.set_curve_lora_native(a, b, diff_b, strength * alpha / rank)
             applied += 1
     if applied == 0:
         raise ValueError(f"no curve AdaLN LoRA pairs found in {lora_path}")
     return applied
 
+
 def _self_test() -> int:
     """Shape-only test with dummy modules; does not need a full model."""
+    class DummyLinear:
+        output_size = 32
+
     class DummyAdaln:
         def __init__(self):
+            self.linear = DummyLinear()
             self.calls = []
 
-        def set_curve_lora(self, a, b, egrid, scale):
-            self.calls.append((tuple(a.shape), tuple(b.shape), tuple(egrid.shape), scale))
+        def set_curve_lora_native(self, a, b, diff_b, scale):
+            self.calls.append((tuple(a.shape), tuple(b.shape), None if diff_b is None else tuple(diff_b.shape), scale))
 
     class DummyBlock:
         def __init__(self):
@@ -123,10 +116,9 @@ def _self_test() -> int:
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--lora", required=True)
-    ap.add_argument("--egrid", required=True)
     args = ap.parse_args()
     model = DummyModel()
-    n = apply_curve_adaln_lora(model, args.lora, args.egrid)
+    n = apply_curve_adaln_lora(model, args.lora)
     print("applied", n, "first", model.blocks[0].adaln_proj.calls[0])
     return 0
 

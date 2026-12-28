@@ -123,16 +123,22 @@ _BYTE_VIEW_ALLGATHER_DTYPES = frozenset(
 # Map id(parameter-placeholder) -> full host view metadata for rank-local DLO
 # (dp_size == 1). LoRA folding reads/writes through these views because DLO
 # replaces every streamed block parameter with a zero-element placeholder
-# after copying its host master into hook.cpu_shards.
+# after copying its host master into hook.cpu_shards. Hook and target are
+# weak references so the registry does not retain torn-down hooks or weights.
 _DLO_HOST_TARGET_REGISTRY: dict[int, tuple] = {}
 
 
 def lookup_dlo_host_view(target: torch.Tensor) -> torch.Tensor | None:
     """Return the full host-master view backing a cleared DLO parameter."""
-    record = _DLO_HOST_TARGET_REGISTRY.get(id(target))
+    key = id(target)
+    record = _DLO_HOST_TARGET_REGISTRY.get(key)
     if record is None:
         return None
-    hook, dtype, offset, numel, shape, stride = record
+    hook_ref, target_ref, dtype, offset, numel, shape, stride = record
+    hook = hook_ref()
+    if hook is None or target_ref() is not target:
+        _DLO_HOST_TARGET_REGISTRY.pop(key, None)
+        return None
     flat = hook.cpu_shards.get(dtype)
     if flat is None:
         return None
@@ -371,6 +377,13 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         self._cached_repoint: tuple[tuple[Any, ...], ...] = ()
 
+    def unregister_host_views(self) -> None:
+        """Drop host-view registry entries owned by this hook."""
+        for key, record in list(_DLO_HOST_TARGET_REGISTRY.items()):
+            hook_ref, target_ref = record[0], record[1]
+            if hook_ref() is self or hook_ref() is None or target_ref() is None:
+                _DLO_HOST_TARGET_REGISTRY.pop(key, None)
+
     # ------------------------------------------------------------------ #
     #  DTensor helpers (shared with LayerwiseOffloadHook)                 #
     # ------------------------------------------------------------------ #
@@ -378,6 +391,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
     def initialize_hook(self, module: nn.Module) -> nn.Module:
         module = super().initialize_hook(module)
 
+        self.unregister_host_views()
         current = self._tensor_inventory.owned(module)
         self.block_parameters = current.parameters
         self.block_buffers = current.buffers
@@ -458,24 +472,29 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 shard_numel = self.cpu_shards[dtype].numel()
                 self._ag_output_sizes[dtype] = shard_numel * self.dp_size
 
-        # Register host-master views before the parameters are cleared to
-        # placeholders. Only rank-local (dp_size == 1) hooks keep the full
-        # flattened block tensor in cpu_shards, so only they can expose a
-        # direct tensor view for request-time LoRA folding.
+        # Commit the storage mutation only after every allocation and metadata
+        # calculation above has succeeded. Until here, hook setup is retryable.
+        clear_tensor_storage(chain(self.next_block_parameters.values(), self.next_block_buffers.values()))
+
+        # Register host-master views for rank-local (dp_size == 1) rings. Only
+        # these hooks keep the full flattened block tensor in cpu_shards, so
+        # only they can expose a direct view for request-time LoRA folding.
+        # Entries hold weak references and are also removed on hook teardown.
         if not self.rank_local_mmap and self.dp_size <= 1:
+            for key, record in list(_DLO_HOST_TARGET_REGISTRY.items()):
+                if record[0]() is None or record[1]() is None:
+                    _DLO_HOST_TARGET_REGISTRY.pop(key, None)
+            hook_ref = weakref.ref(self)
             for target, dtype, offset, numel, shape, stride in self._cached_repoint:
                 _DLO_HOST_TARGET_REGISTRY[id(target)] = (
-                    self,
+                    hook_ref,
+                    weakref.ref(target),
                     dtype,
                     offset,
                     numel,
                     shape,
                     stride,
                 )
-
-        # Commit the storage mutation only after every allocation and metadata
-        # calculation above has succeeded. Until here, hook setup is retryable.
-        clear_tensor_storage(chain(self.next_block_parameters.values(), self.next_block_buffers.values()))
 
         return module
 
@@ -1112,6 +1131,9 @@ def remove_distributed_block_hook(module: nn.Module) -> None:
     """Remove the distributed layerwise offload hook from *module*."""
     registry: HookRegistry | None = getattr(module, "_hook_registry", None)
     if registry is not None:
+        hook = registry.get_hook(DistributedLayerwiseOffloadHook._HOOK_NAME)
+        if hook is not None:
+            hook.unregister_host_views()
         registry.remove_hook(DistributedLayerwiseOffloadHook._HOOK_NAME)
         logger.debug("Removed distributed offload hook from %s", module.__class__.__name__)
 

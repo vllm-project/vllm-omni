@@ -90,6 +90,45 @@ def test_curve_adaln_projection_skips_silu_and_stays_fp32():
         torch.testing.assert_close(part, want, rtol=0, atol=1e-6)
 
 
+def test_curve_adaln_projection_applies_and_clears_curve_native_lora():
+    arch = _arch(adaln_curve=True, adaln_table_dim=2, time_embed_dim=2)
+    proj = blocks.MiniMaxH3AdalnProj(
+        arch,
+        out_features=2 * 4,
+        quant_config=None,
+        expand_ratio=2,
+        modality_num=1,
+        prefix="test",
+    )
+    proj.linear.weight.data.copy_(torch.arange(16, dtype=torch.float32).view(8, 2) / 16)
+    proj.linear.bias.data.copy_(torch.arange(8, dtype=torch.float32) / 8)
+    embedding = torch.tensor([[-2.0, 1.0], [0.5, 2.0]], dtype=torch.float32)
+    base = torch.nn.functional.linear(embedding, proj.linear.weight, proj.linear.bias)
+
+    a = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.float32)
+    b = torch.arange(16, dtype=torch.float32).view(8, 2) / 32
+    diff_b = torch.arange(8, dtype=torch.float32) / 16
+    proj.set_curve_lora_native(a, b, diff_b, scale=0.5)
+    delta = (torch.nn.functional.linear(torch.nn.functional.linear(embedding, a), b) + diff_b) * 0.5
+    torch.testing.assert_close(torch.cat(proj(embedding), dim=-1), base + delta, rtol=0, atol=1e-6)
+
+    proj.clear_curve_lora_native()
+    torch.testing.assert_close(torch.cat(proj(embedding), dim=-1), base, rtol=0, atol=1e-6)
+
+
+def test_dense_adaln_projection_rejects_curve_native_lora():
+    arch = _arch()
+    proj = blocks.MiniMaxH3AdalnProj(
+        arch, out_features=2 * 4, quant_config=None, expand_ratio=2, modality_num=1, prefix="test"
+    )
+    with pytest.raises(ValueError, match="curve AdaLN checkpoint"):
+        proj.set_curve_lora_native(
+            torch.zeros(2, 8),
+            torch.zeros(8, 2),
+            torch.zeros(8),
+        )
+
+
 def test_dense_adaln_projection_keeps_the_bf16_silu_path():
     arch = _arch()
     proj = blocks.MiniMaxH3AdalnProj(

@@ -77,7 +77,12 @@ def _fold_mode() -> str:
         )
     if raw in ("", "0", "false", "off", "no", "none"):
         return "off"
-    return "sr"  # "1", "on", "true", "yes", "sr", "new"
+    if raw in ("1", "on", "true", "yes", "sr", "new"):
+        return "sr"
+    raise ValueError(
+        f"Unsupported U24_LORA_FOLD value {raw!r}; use sr/1/on/true/yes to enable "
+        "stochastic-rounding fold or 0/off/false/no to disable it."
+    )
 
 
 def _enabled() -> bool:
@@ -129,9 +134,33 @@ def _slice_lora_ab(layer, slice_idx: int):
 
 
 class _Entry:
-    __slots__ = ("kind", "weight", "scale", "orig_w", "orig_s", "folded_w", "folded_s")
+    __slots__ = (
+        "kind",
+        "weight",
+        "scale",
+        "orig_w",
+        "orig_s",
+        "folded_w",
+        "folded_s",
+        "weight_restore_device",
+        "scale_restore_device",
+        "fold_device",
+    )
 
-    def __init__(self, kind, weight, scale, orig_w, orig_s, folded_w, folded_s):
+    def __init__(
+        self,
+        kind,
+        weight,
+        scale,
+        orig_w,
+        orig_s,
+        folded_w,
+        folded_s,
+        *,
+        weight_restore_device=None,
+        scale_restore_device=None,
+        fold_device=None,
+    ):
         self.kind = kind
         self.weight = weight
         self.scale = scale
@@ -139,6 +168,9 @@ class _Entry:
         self.orig_s = orig_s
         self.folded_w = folded_w
         self.folded_s = folded_s
+        self.weight_restore_device = weight_restore_device
+        self.scale_restore_device = scale_restore_device
+        self.fold_device = fold_device
 
 
 class HybridInt8MergedBank:
@@ -146,6 +178,7 @@ class HybridInt8MergedBank:
 
     def __init__(self, modules, log=None):
         self._entries: dict[str, _Entry] = {}
+        self._pending_moves: list[list] = []
         self._state = "folded"  # constructor writes folded values into live weights
         self._log = log or logger
         try:
@@ -203,6 +236,10 @@ class HybridInt8MergedBank:
                 lora_device = tensor.device
                 break
 
+        weight_restore_device = None
+        scale_restore_device = None
+        fold_device = None
+        pending_index = None
         if host_weight is not None:
             # DLO path: the parameter is a zero-element placeholder; read/write
             # the host-master view and compute the merge on the adapter device.
@@ -211,12 +248,22 @@ class HybridInt8MergedBank:
             # CPU-offload path (e.g. text_encoder module offload): base weights
             # may sit on CPU while the LoRA buffers are on the execution device.
             # Move the base slice (and its int8 scale) onto the adapter device
-            # before folding so the merge matches the resident-weight path.
-            if lora_device is not None and weight.device != lora_device:
-                weight.data = weight.data.to(lora_device)
-                scale_param = getattr(base, "weight_scale", None)
+            # before folding so the merge matches the resident-weight path, and
+            # remember the original devices so suspend/close can restore them.
+            scale_param = getattr(base, "weight_scale", None)
+            if lora_device is not None:
+                if weight.device != lora_device:
+                    weight_restore_device = weight.device
+                    weight.data = weight.data.to(lora_device)
                 if isinstance(scale_param, torch.Tensor) and scale_param.device != lora_device:
+                    scale_restore_device = scale_param.device
                     scale_param.data = scale_param.data.to(lora_device)
+            if weight_restore_device is not None or scale_restore_device is not None:
+                fold_device = lora_device
+                self._pending_moves.append(
+                    [weight, weight_restore_device, scale_param, scale_restore_device, fold_device]
+                )
+                pending_index = len(self._pending_moves) - 1
             compute_device = weight.device
 
         is_int8 = weight.dtype == torch.int8
@@ -296,6 +343,9 @@ class HybridInt8MergedBank:
                 scale_target.detach().to("cpu", copy=True),
                 new_w.to("cpu", copy=True),
                 new_s.to("cpu", copy=True),
+                weight_restore_device=weight_restore_device,
+                scale_restore_device=scale_restore_device,
+                fold_device=fold_device,
             )
             if host_weight is not None:
                 host_weight.copy_(new_w.to("cpu"))
@@ -330,6 +380,8 @@ class HybridInt8MergedBank:
                 None,
                 new_w.to("cpu", copy=True),
                 None,
+                weight_restore_device=weight_restore_device,
+                fold_device=fold_device,
             )
             if host_weight is not None:
                 host_weight.copy_(new_w.to("cpu"))
@@ -338,21 +390,55 @@ class HybridInt8MergedBank:
         else:
             raise RuntimeError(f"{name}: unsupported base weight dtype {weight.dtype}")
         self._entries[name] = entry
+        if pending_index is not None:
+            self._pending_moves.pop(pending_index)
 
     # -- lifecycle ----------------------------------------------------------
+    def _restore_pending_moves(self) -> None:
+        for weight, weight_dev, scale, scale_dev, _fold_dev in self._pending_moves:
+            if weight_dev is not None and weight.device != weight_dev:
+                weight.data = weight.data.to(weight_dev)
+            if isinstance(scale, torch.Tensor) and scale_dev is not None and scale.device != scale_dev:
+                scale.data = scale.data.to(scale_dev)
+        self._pending_moves.clear()
+
     @torch.no_grad()
     def _install(self, state: str) -> None:
         if self._state == state:
             return
         for entry in self._entries.values():
             if state == "folded":
+                if (
+                    entry.fold_device is not None
+                    and entry.weight_restore_device is not None
+                    and entry.weight.device != entry.fold_device
+                ):
+                    entry.weight.data = entry.weight.data.to(entry.fold_device)
+                if (
+                    entry.scale is not None
+                    and entry.fold_device is not None
+                    and entry.scale_restore_device is not None
+                    and entry.scale.device != entry.fold_device
+                ):
+                    entry.scale.data = entry.scale.data.to(entry.fold_device)
                 entry.weight.data.copy_(entry.folded_w.to(entry.weight.device, non_blocking=True))
                 if entry.scale is not None:
-                    entry.scale.data.copy_(entry.folded_s.to(entry.weight.device).reshape(entry.scale.shape))
+                    entry.scale.data.copy_(entry.folded_s.to(entry.scale.device).reshape(entry.scale.shape))
             else:
+                if (
+                    entry.weight_restore_device is not None
+                    and entry.weight.device != entry.weight_restore_device
+                ):
+                    entry.weight.data = entry.weight.data.to(entry.weight_restore_device)
+                if (
+                    entry.scale is not None
+                    and entry.scale_restore_device is not None
+                    and entry.scale.device != entry.scale_restore_device
+                ):
+                    entry.scale.data = entry.scale.data.to(entry.scale_restore_device)
                 entry.weight.data.copy_(entry.orig_w.to(entry.weight.device, non_blocking=True))
                 if entry.scale is not None:
-                    entry.scale.data.copy_(entry.orig_s.to(entry.weight.device).reshape(entry.scale.shape))
+                    entry.scale.data.copy_(entry.orig_s.to(entry.scale.device).reshape(entry.scale.shape))
         self._state = state
 
     def activate(self) -> None:
@@ -365,6 +451,7 @@ class HybridInt8MergedBank:
         try:
             self._install("orig")
         finally:
+            self._restore_pending_moves()
             self._entries.clear()
 
 
@@ -416,13 +503,17 @@ class CurveNativeBank:
     def _detach(self) -> None:
         for name in self._payload:
             module = _resolve_adaln_module(self._transformer, name)
-            module._curve_native_a = None
-            module._curve_native_b = None
-            module._curve_native_diff_b = None
-            module._curve_native_scale = 0.0
-            cache = getattr(module, "_adaln_cache", None)
-            if cache is not None:
-                cache.clear()
+            clear = getattr(module, "clear_curve_lora_native", None)
+            if callable(clear):
+                clear()
+            else:
+                module._curve_native_a = None
+                module._curve_native_b = None
+                module._curve_native_diff_b = None
+                module._curve_native_scale = 0.0
+                cache = getattr(module, "_adaln_cache", None)
+                if cache is not None:
+                    cache.clear()
 
     def activate(self) -> None:
         if self._state == "attached":
@@ -501,34 +592,6 @@ def install_manager_hook() -> None:
     except BaseException:
         logger.exception("CurveNativeBank compose hook: LoRAManager import failed")
         return
-    # r2: 4-LoRA stack + a 128-rank turbo LoRA (comfy-layout qkv fused to rank 384)
-    # compose to rank 544, above vLLM's MaxLoRARanks literal max (512). Extend the
-    # allowed rank ladder and bypass the pydantic literal check for the derived
-    # per-layer buffers (the fold bank only needs the stacked buffer long enough to
-    # upload the composed adapter once, then suspends it).
-    try:
-        ranks = list(getattr(LoRAManager, "_VALID_MAX_RANKS", []))
-        if ranks and max(ranks) < 1024:
-            LoRAManager._VALID_MAX_RANKS = sorted(set(ranks) | {640, 1024})
-        import vllm_omni.lora.manager as _manager_mod
-
-        if not getattr(_manager_mod, "_u24_rank_ext_patched", False):
-            _orig_lora_config = _manager_mod.LoRAConfig
-
-            def _lora_config_ext(**kw):
-                mlr = int(kw.get("max_lora_rank", 16))
-                if mlr <= 512:
-                    return _orig_lora_config(**kw)
-                kw2 = dict(kw)
-                kw2["max_lora_rank"] = 512
-                cfg = _orig_lora_config(**kw2)
-                cfg.max_lora_rank = mlr
-                return cfg
-
-            _manager_mod.LoRAConfig = _lora_config_ext
-            _manager_mod._u24_rank_ext_patched = True
-    except BaseException:
-        logger.exception("u24 LoRA rank extension (up to 1024) failed to install")
     if getattr(LoRAManager, "_h3_curve_compose_hooked", False):
         return
     original = LoRAManager._compose_lora_models

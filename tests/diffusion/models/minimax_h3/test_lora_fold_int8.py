@@ -11,6 +11,7 @@ from safetensors.torch import save_file
 from vllm_omni.diffusion.models.minimax_h3.apply_curve_lora import _locate_adaln
 from vllm_omni.diffusion.models.minimax_h3.lora import load_minimax_h3_native_adapter
 from vllm_omni.diffusion.models.minimax_h3.lora_fold_int8 import (
+    CurveNativeBank,
     HybridInt8MergedBank,
     _fold_mode,
     try_create_bank,
@@ -32,6 +33,10 @@ def test_fold_mode_accepts_off_and_sr_only(monkeypatch: pytest.MonkeyPatch) -> N
     for value in ("det", "rr", "round", "old", "deterministic"):
         monkeypatch.setenv("U24_LORA_FOLD", value)
         with pytest.raises(ValueError, match="Deterministic LoRA folding was removed"):
+            _fold_mode()
+    for value in ("maybe", "2", "enabled"):
+        monkeypatch.setenv("U24_LORA_FOLD", value)
+        with pytest.raises(ValueError, match="Unsupported U24_LORA_FOLD value"):
             _fold_mode()
 
 
@@ -114,6 +119,17 @@ def test_fold_disabled_returns_no_bank(monkeypatch: pytest.MonkeyPatch) -> None:
     assert try_create_bank(modules={}) is None
 
 
+def test_serialized_convrot_runtime_lora_gate_follows_fold_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.qat import h3_quantization_lora_error
+    from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
+
+    config = SerializedConvRotInt8Config({"blocks.0.attn.qkv_proj": 256})
+    monkeypatch.delenv("U24_LORA_FOLD", raising=False)
+    assert h3_quantization_lora_error(config) is not None
+    monkeypatch.setenv("U24_LORA_FOLD", "sr")
+    assert h3_quantization_lora_error(config) is None
+
+
 def test_curve_sidecar_rejects_curve_only_adapter(tmp_path: Path) -> None:
     path = tmp_path / "curve_only.safetensors"
     save_file(
@@ -140,3 +156,44 @@ def test_curve_lora_adaln_key_mapping() -> None:
     assert _locate_adaln("norm_out.linear") == ("final", None)
     assert _locate_adaln("final_layer.adaln_proj.linear") == ("final", None)
     assert _locate_adaln("unrelated") == (None, None)
+
+
+def test_curve_native_bank_attaches_suspends_and_clears() -> None:
+    class _Adaln:
+        def __init__(self) -> None:
+            self.calls: list[tuple] = []
+            self.cleared = 0
+
+        def set_curve_lora_native(self, a, b, diff_b, scale) -> None:
+            self.calls.append((tuple(a.shape), tuple(b.shape), diff_b, scale))
+
+        def clear_curve_lora_native(self) -> None:
+            self.cleared += 1
+
+    class _Block:
+        def __init__(self) -> None:
+            self.adaln_proj = _Adaln()
+
+    class _Transformer:
+        def __init__(self) -> None:
+            self.blocks = [_Block(), _Block()]
+
+    transformer = _Transformer()
+    a = torch.zeros(2, 8)
+    b = torch.zeros(8, 2)
+    diff_b = torch.zeros(8)
+    payload = {
+        "blocks.0.adaln_proj.linear": (a, b, diff_b, 0.25),
+        "blocks.1.adaln_proj.linear": (a, b, None, 0.5),
+    }
+    bank = CurveNativeBank(transformer, payload, 2.0)
+    assert transformer.blocks[0].adaln_proj.calls == [((2, 8), (8, 2), diff_b, 0.5)]
+    assert transformer.blocks[1].adaln_proj.calls == [((2, 8), (8, 2), None, 1.0)]
+    bank.suspend()
+    assert transformer.blocks[0].adaln_proj.cleared == 1
+    assert transformer.blocks[1].adaln_proj.cleared == 1
+    bank.activate()
+    assert len(transformer.blocks[0].adaln_proj.calls) == 2
+    bank.close()
+    assert transformer.blocks[0].adaln_proj.cleared == 2
+    assert transformer.blocks[1].adaln_proj.cleared == 2

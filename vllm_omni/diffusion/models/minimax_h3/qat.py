@@ -98,10 +98,13 @@ def h3_quantization_lora_error(config: "QuantizationConfig | None") -> str | Non
         )
     if config is not None:
         if config.get_name() == "serialized_convrot_int8":
-            return (
-                "MiniMax-H3 serialized INT8-ConvRot checkpoint does not support runtime LoRA; "
-                "remove runtime LoRA options"
-            )
+            from .lora_fold_int8 import _fold_mode
+
+            if _fold_mode() == "off":
+                return (
+                    "MiniMax-H3 serialized INT8-ConvRot checkpoint does not support runtime LoRA; "
+                    "remove runtime LoRA options or enable LORA folding (U24_LORA_FOLD=sr)"
+                )
         if config.get_name() == "mxfp4_fake":
             return "MiniMax-H3 fake quantization requires LoRA to be merged before loading"
         if config.get_name() == "mxfp4" and getattr(config, "mxfp4_recipe", None) == "mxfp4_c7":

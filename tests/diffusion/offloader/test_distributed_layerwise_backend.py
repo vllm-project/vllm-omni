@@ -42,6 +42,7 @@ from vllm_omni.diffusion.offloader.distributed_layerwise_backend import (
     DistributedLayerwiseOffloadBackend,
     DistributedLayerwiseOffloadHook,
     PinnedResidentLayerGroup,
+    lookup_dlo_host_view,
 )
 from vllm_omni.diffusion.offloader.host_registration import (
     HostRegistrationCleanupError,
@@ -530,6 +531,45 @@ class TestDistributedLayerwiseOffloadHook:
         assert hook.is_materialized
         hook.offload_layer()
         assert not hook.is_materialized
+
+    def test_rank_local_host_views_are_weak_and_cleared_with_hook(self, patched_offload_runtime):
+        current_block = nn.Linear(2, 2, bias=False)
+        next_block = nn.Linear(2, 2, bias=False)
+        expected = next_block.weight.detach().clone()
+        hook = DistributedLayerwiseOffloadHook(
+            next_block=next_block,
+            device=torch.device("cpu"),
+            dp_group=None,
+            dp_size=1,
+            rank=0,
+            pin_memory=False,
+        )
+        hook.initialize_hook(current_block)
+        view = lookup_dlo_host_view(next_block.weight)
+        assert view is not None
+        torch.testing.assert_close(view, expected)
+        hook_ref = weakref.ref(hook)
+        del hook
+        gc.collect()
+        assert hook_ref() is None
+        assert lookup_dlo_host_view(next_block.weight) is None
+
+    def test_host_views_unregistered_on_hook_removal(self, patched_offload_runtime):
+        current_block = nn.Linear(2, 2, bias=False)
+        next_block = nn.Linear(2, 2, bias=False)
+        dist_backend_module.apply_distributed_block_hook(
+            current_block,
+            next_block,
+            device=torch.device("cpu"),
+            dp_group=None,
+            dp_size=1,
+            rank=0,
+            pin_memory=False,
+        )
+        assert lookup_dlo_host_view(next_block.weight) is not None
+        dist_backend_module.remove_distributed_block_hook(current_block)
+        assert lookup_dlo_host_view(next_block.weight) is None
+        assert id(next_block.weight) not in dist_backend_module._DLO_HOST_TARGET_REGISTRY
 
     def test_initialize_failure_keeps_next_block_materialized(self, monkeypatch, patched_offload_runtime):
         current_block = nn.Linear(2, 2)
@@ -4056,6 +4096,10 @@ class TestDistributedComponentSelection:
             registry = getattr(block, "_hook_registry", None)
             assert registry is None or registry.get_hook("distributed_layerwise_offload") is None
             torch.testing.assert_close(block.weight, expected)
+        registered = {
+            id(param) for block in pipeline.transformer.blocks for param in block.parameters()
+        } & set(dist_backend_module._DLO_HOST_TARGET_REGISTRY)
+        assert not registered
 
     @pytest.mark.parametrize(
         ("pin_cpu_memory", "is_cuda", "configured"),
