@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from itertools import chain
 from typing import Any
 
@@ -59,7 +59,7 @@ class LayerwiseOffloadHook(ModelHook):
         self,
         next_block: nn.Module,
         device: torch.device,
-        stream: current_omni_platform.Stream | None = None,
+        stream: torch.Stream | None = None,
         pin_memory: bool = True,
         materialization_probe_tensor: torch.Tensor | None = None,
     ):
@@ -71,7 +71,7 @@ class LayerwiseOffloadHook(ModelHook):
         self.pin_memory = pin_memory
 
         # Per-block synchronization primitive: set after H2D copy completes.
-        self._prefetch_done: current_omni_platform.Event | None = None
+        self._prefetch_done: torch.Event | None = None
 
         # Backward link to the hook that is responsible for prefetching *this* block's weights
         self._prev_hook: LayerwiseOffloadHook | None = None
@@ -92,8 +92,8 @@ class LayerwiseOffloadHook(ModelHook):
         if self._materialization_probe is None:
             self._materialization_probe = materialization_probe(self.block_parameters, self.block_buffers)
 
-        self.next_block_parameters: dict[str, nn.Parameter] = dict(self.next_block.named_parameters())
-        self.next_block_buffers: dict[str, torch.Tensor] = dict(self.next_block.named_buffers())
+        self.next_block_parameters = dict(self.next_block.named_parameters())
+        self.next_block_buffers = dict(self.next_block.named_buffers())
 
         # Pre-allocate gpu tensors in a flattened way
         self.dtype_cpu_flattened_weights, self.dtype_metadata = LayerwiseOffloadHook._to_cpu(
@@ -246,7 +246,7 @@ def apply_block_hook(
     module: nn.Module,
     next_block: nn.Module,
     device: torch.device,
-    stream: current_omni_platform.Stream | None = None,
+    stream: torch.Stream | None = None,
     pin_memory: bool = True,
     *,
     materialization_probe_tensor: torch.Tensor | None = None,
@@ -269,6 +269,17 @@ def remove_block_hook(module: nn.Module) -> None:
     if registry is not None:
         registry.remove_hook(LayerwiseOffloadHook._HOOK_NAME)
         logger.debug("Removed offload hook from %s", module.__class__.__name__)
+
+
+def find_layerwise_offload_hook(module: nn.Module) -> LayerwiseOffloadHook | None:
+    """The layerwise offload hook registered on ``module`` itself, if any.
+
+    Layerwise hooks sit on each block's own registry, so presence checks walk
+    the tree and ask this function per module.
+    """
+    registry: HookRegistry | None = getattr(module, "_hook_registry", None)
+    hook = registry.get_hook(LayerwiseOffloadHook._HOOK_NAME) if registry is not None else None
+    return hook if isinstance(hook, LayerwiseOffloadHook) else None
 
 
 def _install_layerwise_hook_group(
@@ -323,7 +334,7 @@ def enable_plan_encoder_layerwise_offload(
     component: ResolvedComponent,
     *,
     device: torch.device,
-    stream: current_omni_platform.Stream,
+    stream: torch.Stream,
     pin_memory: bool,
 ) -> bool:
     """Apply rank-local layerwise hooks to the encoder's resolved stacks."""
@@ -379,7 +390,7 @@ def disable_plan_encoder_layerwise_offload(
         return
     hooks = getattr(module, "_omni_layerwise_hooks", [])
     block_groups = getattr(module, "_omni_layerwise_block_groups", [])
-    steps = []
+    steps: list[tuple[str, Callable[..., None]]] = []
     if restore_weights:
         steps.extend(("restoring an encoder block", hook.restore_next_block) for hook in hooks)
     steps.extend(
@@ -489,7 +500,7 @@ class LayerWiseOffloadBackend(OffloadBackend):
         ):
             return
 
-        steps = []
+        steps: list[tuple[str, Callable[..., None]]] = []
         if restore_weights:
             steps.extend(("restoring a DiT block", hook.restore_next_block) for hook in self._dit_hooks)
         steps.extend(
