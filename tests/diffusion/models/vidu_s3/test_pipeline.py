@@ -159,7 +159,8 @@ def test_online_mxfp8_weight_format(od_config, monkeypatch):
         ViduS3Pipeline(od_config=od_config)
 
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
-    od_config.quantization_config = build_quant_config("mxfp8")
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    od_config.quantization_config = build_quant_config({key: {"method": "mxfp8"} for key in ("transformer", "refiner")})
     pack = Mock()
     monkeypatch.setattr(vidu_s3, "pack_mxfp8_weights_nz", pack)
     model = torch.nn.Identity()
@@ -174,10 +175,29 @@ def test_online_mxfp8_weight_format(od_config, monkeypatch):
     pack.reset_mock()
     pipe.od_config.step_execution = True
     pipe.stage_residency = "cpu_offload"
-    pipe.load_backbone()
+    pipe.backbone = pipe.load_backbone()
+    pipe.refiner = torch.nn.Identity()
     pack.assert_not_called()
-    pipe._prepare_mxfp8_weights(model, from_cpu=True)
-    pack.assert_called_once_with(model)
+
+    def compute(stage):
+        pack.assert_called_once_with(stage)
+        pack.reset_mock()
+        return torch.zeros(1, 3, 1, 1, 1)
+
+    pipe._bound_ar_kv = object()
+    rollout = SimpleNamespace(num_frames=1, emitted_frames=0, output_rank=True, soundtrack=None)
+    state = Mock(
+        extra={"vidu_s3": rollout},
+        interaction_sessions={},
+        chunk_index=0,
+        total_chunks=1,
+        step_index=0,
+        step_in_chunk=0,
+    )
+    monkeypatch.setattr(pipe, "_denoise_window", lambda *args: compute(pipe.backbone))
+    monkeypatch.setattr(pipe, "_refine_window", lambda *args, **kwargs: compute(pipe.refiner))
+    pipe.denoise_step(None, states=[state])
+    pipe.post_decode(state)
 
 
 def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
