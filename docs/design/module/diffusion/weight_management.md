@@ -60,6 +60,17 @@ branches must be registered under
 `tests/diffusion/weight_management/coexistence/sites/` without expanding frozen
 allowlists.
 
+## Host descriptor handoff
+
+`host.protocol` exchanges versioned messages over Linux Unix-domain
+`SOCK_SEQPACKET` sockets. The sender retains its file descriptors. The
+receiver owns newly received descriptors and must close them when done.
+A handoff or producer grant uses ordered batches of up to 64 files. Invalid
+batches release partial results. Forked children close their inherited copies.
+The transport does not elect a writer, verify file contents or map weights.
+
+See `tests/diffusion/weight_management/host/test_protocol.py`.
+
 ## Offload policy and legacy translation
 
 `weight_management/policy.py` parses a preset or a policy document into
