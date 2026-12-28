@@ -156,6 +156,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     """Accumulates short native-duplex PCM chunks into model-sized appends."""
 
     supports_silent_tail_padding = True
+    _align_buffered_frames = False
 
     def __init__(self) -> None:
         self._buffer = bytearray()
@@ -328,6 +329,10 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             frame_group = [frame for frame in frames_in if isinstance(frame, str) and frame]
             if frame_group:
                 if raw:
+                    if self._align_buffered_frames and not allow_emit:
+                        unit = max(1, sample_rate_hz * chunk_period_ms // 1000) * 4
+                        offset = (len(self._buffer) - len(raw)) // unit
+                        self._frame_queue.extend([] for _ in range(offset - len(self._frame_queue)))
                     self._frame_queue.append(frame_group)
                 else:
                     just_queued = dict(payload, audio="", video_frames=frame_group)
@@ -442,7 +447,8 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
 
     def can_pad_silent_tail(self, *, chunk_period_ms: int) -> bool:
         return (
-            bool(self._buffer)
+            self.supports_silent_tail_padding
+            and bool(self._buffer)
             and self._sample_rate_hz == 16_000
             and self._audio_window_started
             and not self._reservations
@@ -565,7 +571,11 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             if not item._raw and item._video_frames and item.payload is not None
         ]
         self._vision_queue[:0] = restored_vision
-        restored_groups = [list(item._video_frames) for item in rolled_back if item._raw and item._video_frames]
+        restored_groups = [
+            list(item._video_frames)
+            for item in rolled_back
+            if item._raw and (item._video_frames or (item.payload is not None and "video_frames" in item.payload))
+        ]
         if restored_groups:
             self._frame_queue[:0] = restored_groups
         self._sample_rate_hz = self._sample_rate_hz or reservation._sample_rate_hz

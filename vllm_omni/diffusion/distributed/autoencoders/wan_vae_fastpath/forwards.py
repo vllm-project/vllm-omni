@@ -34,7 +34,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -68,6 +68,10 @@ CFG_ATTR = "_vllm_omni_wan_fastpath_cfg"
 _NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
+class _ProbeScope:
+    """Identity shared by the layers of one installation, not its device-specific probe results."""
+
+
 @dataclass(frozen=True)
 class FastPathConfig:
     """Per-installation switches read by the bound forwards.
@@ -96,9 +100,12 @@ class FastPathConfig:
     # Single-frame ``Conv2d`` causal convs under channels_last: keep the output channels-last for the next consumer
     # (decoder), or return it contiguous (encoder, whose strided downsample convs are slower on channels-last input).
     keep_channels_last: bool = True
+    single_frame_conv2d: bool = False
+    implicit_spatial_padding: bool = False
     channels_first_tail: bool = False
     fuse_conv_residual: bool = False
     channels_first_activations: bool = False
+    probe_scope: _ProbeScope = field(default_factory=_ProbeScope, init=False, compare=False, repr=False)
 
     @property
     def channels_last_activations(self) -> bool:
@@ -231,6 +238,40 @@ def _norm_act(
 
 def causal_conv_forward(self: WanCausalConv3d, x: torch.Tensor, cache_x: torch.Tensor | None = None) -> torch.Tensor:
     padding = self._padding
+    cfg = getattr(self, CFG_ATTR, None)
+    if (
+        cfg is not None
+        and (cfg.single_frame_conv2d or cfg.implicit_spatial_padding)
+        and x.ndim == 5
+        and x.dtype in _NORM_DTYPES
+        and self.padding_mode == "zeros"
+        and self.padding == (0, 0, 0)
+    ):
+        left, right, top, bottom, history, end = padding
+        if (
+            cfg.single_frame_conv2d
+            and cache_x is None
+            and x.shape[2] == 1
+            and self.stride[0] == self.dilation[0] == 1
+            and (history, end) == (self.kernel_size[0] - 1, 0)
+        ):
+            return _current_frame_conv2d(self, x, self.bias, channels_last=False)
+        if (
+            cfg.implicit_spatial_padding
+            and left == right
+            and top == bottom
+            and (left or top)
+            and not end
+            and self.stride == self.dilation == (1, 1, 1)
+            and (cache_x is None or cache_x.shape[2] <= history)
+        ):
+            if cache_x is not None and history:
+                x = torch.cat((cache_x.to(x.device), x), dim=2)
+                history -= cache_x.shape[2]
+            if history:
+                x = F.pad(x, (0, 0, 0, 0, history, 0))
+            candidate, _, _ = _spatial_padding_forms(self, self.bias)
+            return candidate(x, self.weight)
     if not any(padding):
         # 1x1x1 convolutions: upstream still runs ``F.pad(x, [0] * 6)``, a full
         # fill + copy. Skipping it is the identity.
@@ -291,10 +332,12 @@ _SPATIAL_PAD_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKey
 # Per conv module: {(x.shape, cache_frames, dtype): the convolution of the channels-last
 # assembled input is bitwise identical to the channels-first one}.
 _CONV_OUT_LAYOUT_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKeyDictionary()
+# Keep device verdicts out of serialized/deep-copied VAEs and release them on uninstall.
+_SHARED_SPATIAL_VERDICTS: WeakKeyDictionary[_ProbeScope, dict[tuple, bool]] = WeakKeyDictionary()
 
 
 def _record_verdict(verdicts: dict[tuple, bool], key: tuple, verdict: bool) -> None:
-    """Remember a verdict, evicting the oldest entry when the per-conv cache is full."""
+    """Remember a verdict, evicting the oldest entry when the cache is full."""
     verdicts[key] = verdict
     if len(verdicts) > _MAX_VERDICTS_PER_CONV:
         del verdicts[next(iter(verdicts))]
@@ -309,14 +352,8 @@ def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 _PROBE_SEED = 0
-# One Gaussian draw is not a bitwise proof. On sm_90 with cuDNN 9.24, implicit
-# spatial padding and an explicit pad are each deterministic, and fp32 matches,
-# but bf16/fp16 still differ by one ulp on a minority of inputs. Seed 0 can
-# match every element (fp16 2x2 with 32 channels, bf16 6x10 with a cached
-# frame) while the next seed does not; that false accept is then reused for
-# every later activation of the shape. Eight fixed seeds caught every such
-# shape exercised by the lossless decoder tests. Trials stay sequential so a
-# probe still holds one input, the reference copy, and two outputs.
+# On SM90 with cuDNN 9.24, implicit and explicit spatial padding can agree on
+# eight Gaussian draws but differ by an ulp on a later BF16 or FP16 frame.
 _PROBE_TRIALS = 8
 
 
@@ -324,6 +361,17 @@ def _random_like(t: torch.Tensor, generator: torch.Generator, std: float = 1.0) 
     """Gaussian tensor with ``t``'s shape, dtype and strides on the generator's device (``t`` may be on ``meta``)."""
     out = torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=generator.device)
     return out.normal_(0.0, std, generator=generator)
+
+
+def _probe_input(x: torch.Tensor, generator: torch.Generator, cancel: bool) -> torch.Tensor:
+    if not cancel:
+        return _random_like(x, generator)
+    # Scale the cancelling products by a power of two so the convolution bias
+    # does not round away small differences in the accumulator.
+    probe = _random_like(x, generator, std=4096.0)
+    first, second = probe.chunk(2, dim=1)
+    second.copy_(first)
+    return probe
 
 
 # Process-global and written without a lock, like the verdict caches below: a VAE is driven by one thread per
@@ -421,6 +469,55 @@ def _spatial_padding_forms(conv: nn.Module, bias: torch.Tensor | None):
     return candidate, pad, padded
 
 
+def _probe_spatial_padding(
+    conv: nn.Module, template: torch.Tensor, bias: torch.Tensor | None, key: tuple
+) -> bool | None:
+    """Reuse identical seeded Conv3d comparisons on the cold path only.
+
+    The probe draws its own input and weight. A bias, in contrast, comes from
+    the real layer and can hide differences through rounding. Only a call
+    without a bias (including a deferred bias) can reuse another layer's work.
+    """
+    cfg = getattr(conv, CFG_ATTR, None)
+    shared = None
+    if (
+        cfg is not None
+        and bias is None
+        and conv.weight.device.type == "cuda"
+        and torch.backends.cudnn.is_available()
+        and torch.backends.cudnn.enabled
+        and not torch.backends.cudnn.benchmark
+    ):
+        # The template fully describes the input after temporal assembly,
+        # including the layout chosen from both the current and cached frames.
+        # Keep dtype, weight stride, device, autocast and backend settings.
+        signature = (
+            type(conv),
+            tuple(conv.weight.shape),
+            conv.stride,
+            tuple(conv._padding),
+            conv.dilation,
+            conv.groups,
+            tuple(template.shape),
+            template.stride(),
+            key[2:],
+        )
+        shared = _SHARED_SPATIAL_VERDICTS.setdefault(cfg.probe_scope, {})
+        cached = shared.get(signature)
+        if cached is not None:
+            # The next layer can have less workspace available. Retain
+            # the per-layer memory fallback even on a shared hit.
+            if not _probe_fits(template, conv.weight):
+                _PROBE_STATS["declined_memory"] += 1
+                return None
+            return cached
+    candidate, pad, padded = _spatial_padding_forms(conv, bias)
+    verdict = _equal_on_random_operands(template, conv.weight, candidate, padded, pad)
+    if shared is not None and verdict is not None:
+        _record_verdict(shared, signature, verdict)
+    return verdict
+
+
 def _time_assembly_allowed(
     conv: nn.Module,
     x: torch.Tensor,
@@ -440,9 +537,8 @@ def _time_assembly_allowed(
     cfg = getattr(conv, CFG_ATTR, None)
     if key in verdicts or (cfg is not None and cfg.channels_last and not cfg.verify_spatial_padding):
         return verdicts.get(key, True)
-    candidate, pad, padded = _spatial_padding_forms(conv, bias)
     template = _assembly_template(x, history, conv._padding[4] + x.shape[2], channels_last=channels_last)
-    verdict = _equal_on_random_operands(template, conv.weight, candidate, padded, pad)
+    verdict = _probe_spatial_padding(conv, template, bias, key)
     if verdict is None:
         _log_probe_skipped(conv, x)
         return False
@@ -493,16 +589,29 @@ def _equal_on_random_operands(
         _PROBE_STATS["declined_memory"] += 1
         return None
     fan_in_std = weight[0].numel() ** -0.5
+    # For ungrouped low-precision Conv3d, use the last trial to expose
+    # different accumulation orders. Equal input halves and opposite weight
+    # halves sum to zero in exact arithmetic, even at the padded edges.
+    can_cancel = (
+        x.ndim == 5
+        and x.shape[1] == weight.shape[1]
+        and x.shape[1] % 2 == 0
+        and (x.dtype in (torch.float16, torch.bfloat16) or torch.is_autocast_enabled(weight.device.type))
+    )
     try:
         equal = True
-        for seed in range(_PROBE_SEED, _PROBE_SEED + _PROBE_TRIALS):
+        for trial in range(_PROBE_TRIALS):
             # ``x`` may be a ``meta`` template: the probe operands live on the weight's device.
-            generator = torch.Generator(device=weight.device).manual_seed(seed)
+            generator = torch.Generator(device=weight.device).manual_seed(_PROBE_SEED + trial)
             probe_weight = _random_like(weight, generator, std=fan_in_std)
+            cancel = can_cancel and trial == _PROBE_TRIALS - 1
+            if cancel:
+                first, second = probe_weight.chunk(2, dim=1)
+                second.copy_(first).neg_()
             state = generator.get_state()
-            reference_out = reference(reference_input(_random_like(x, generator)), probe_weight)
+            reference_out = reference(reference_input(_probe_input(x, generator, cancel)), probe_weight)
             generator.set_state(state)
-            if not _bitwise_equal(candidate(_random_like(x, generator), probe_weight), reference_out):
+            if not _bitwise_equal(candidate(_probe_input(x, generator, cancel), probe_weight), reference_out):
                 equal = False  # one mismatch rejects the shape
                 break
     except (torch.OutOfMemoryError, RuntimeError) as exc:
@@ -543,7 +652,7 @@ def _conv_with_spatial_padding(
     verdict = verdicts.get(key)
     if verdict is None:
         # The decoder's callers probe before assembling (``_time_assembly_allowed``); this is for direct use.
-        verdict = _equal_on_random_operands(assembled, conv.weight, candidate, padded, pad)
+        verdict = _probe_spatial_padding(conv, assembled, bias, key)
         if verdict is None:
             _log_probe_skipped(conv, assembled)
             return padded(pad(assembled), conv.weight)
@@ -581,6 +690,21 @@ def _conv_verdict_key(conv: nn.Module, x: torch.Tensor, cache_frames: int) -> tu
         torch.backends.cudnn.benchmark,
         torch.are_deterministic_algorithms_enabled(),
     )
+
+
+def _current_frame_conv2d(
+    conv: WanCausalConv3d, x: torch.Tensor, bias: torch.Tensor | None, *, channels_last: bool
+) -> torch.Tensor:
+    weight = conv.weight[:, :, -1]
+    image = x[:, :, 0]
+    if channels_last:
+        weight = weight.contiguous(memory_format=torch.channels_last)
+        image = image.contiguous(memory_format=torch.channels_last)
+        padding = (conv._padding[2], conv._padding[0])
+    else:
+        image = F.pad(image, conv._padding[:4])
+        padding = (0, 0)
+    return F.conv2d(image, weight, bias, conv.stride[1:], padding, conv.dilation[1:], conv.groups).unsqueeze(2)
 
 
 def _first_frame_conv2d(
@@ -622,10 +746,7 @@ def _first_frame_conv2d(
         _, next_cache = pair
     # Materialize only the current weight slice; retaining a packed copy could
     # become stale after weight loading or keep offloaded weights on the GPU.
-    weight = conv.weight[:, :, 2].contiguous(memory_format=torch.channels_last)
-    image = x[:, :, 0].contiguous(memory_format=torch.channels_last)
-    out = F.conv2d(image, weight, bias, padding=(conv._padding[2], conv._padding[0]))
-    return out.unsqueeze(2), next_cache
+    return _current_frame_conv2d(conv, x, bias, channels_last=True), next_cache
 
 
 def _run_cached_causal_conv(

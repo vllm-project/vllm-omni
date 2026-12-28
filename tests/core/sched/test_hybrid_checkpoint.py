@@ -18,7 +18,7 @@ from vllm_omni.core.sched.hybrid_checkpoint import (
     HybridCheckpointError,
     truncate_hybrid_kv_blocks,
 )
-from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import (
+from vllm_omni.worker.model_states.omni_mamba_hybrid import (
     HybridCheckpointPool,
     apply_hybrid_checkpoint_ops,
 )
@@ -456,7 +456,7 @@ def test_two_tick_pause_and_park_deferred_restore_and_mm_features_truncation():
 
 
 def test_omni_mamba_hybrid_auto_binds_live_gdn_tensors_without_prefix_caching():
-    from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+    from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
     class _FakeMambaSpec:
         pass
@@ -499,7 +499,7 @@ def test_omni_mamba_hybrid_auto_binds_live_gdn_tensors_without_prefix_caching():
 
 def test_omni_mamba_hybrid_auto_binds_kv_cache_specs_dict():
     """Verify real vLLM KVCacheGroup.kv_cache_specs dict (upstream #61452) binds all GDN tensors."""
-    from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+    from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
     class _MambaSpec:
         pass
@@ -634,7 +634,6 @@ def test_scheduler_pause_and_park_preempts_running_and_avoids_double_enqueue():
     sched._hybrid_checkpoint_coordinator = coord
     sched.kv_cache_manager = kv_mgr
     sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
-    sched.chunk_transfer_adapter = None
     sched._new_prompt_len_snapshot = {}
 
     enqueued: list[Any] = []
@@ -752,7 +751,6 @@ def test_scheduler_missing_checkpoint_restore_fails_only_its_own_session():
         sched._hybrid_checkpoint_coordinator = HybridCheckpointCoordinator(max_slots=4)
         sched.kv_cache_manager = kv_mgr
         sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
-        sched.chunk_transfer_adapter = None
         sched._new_prompt_len_snapshot = {}
 
         finished_calls: list[tuple[tuple[str, ...], RequestStatus]] = []
