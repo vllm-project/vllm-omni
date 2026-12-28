@@ -76,8 +76,8 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 from vllm_omni.utils.seeded_exponential import fill_exponential_rows, fill_exponential_steps
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.omni_sampler import OmniSampler
+from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 
@@ -148,9 +148,7 @@ def _native_duplex_chunk_budget(meta: Mapping[str, Any] | None) -> tuple[int, in
     """Return ``(max_tokens, min_tokens)`` for one native-duplex Talker request."""
     turn_start = isinstance(meta, Mapping) and bool(meta.get("turn_start"))
     turn_end = isinstance(meta, Mapping) and bool(meta.get("turn_end"))
-    if isinstance(meta, Mapping) and meta.get(SPEECH_FLUSH_KEY):
-        # A delegated unit flushes one last Venus codec chunk, without the
-        # extended MiniCPM sentence-end drain or a new text condition.
+    if isinstance(meta, Mapping) and (meta.get(SPEECH_FLUSH_KEY) or (turn_end and meta.get("unit_aligned"))):
         return _DUPLEX_CODEC_TOKENS_PER_CHUNK, 0
     if turn_end:
         # The turn-end chunk drains the text the Talker still owes: no floor
@@ -235,7 +233,9 @@ _CODEC_CLASS_QUIET = 2
 
 def _turn_end_drain_kind(native_duplex: bool, meta: Mapping[str, Any] | None) -> int:
     """How the condition described by ``meta`` may stop (see ``_DRAIN_*``)."""
-    if not native_duplex or not isinstance(meta, Mapping) or not meta.get("turn_end") or meta.get(SPEECH_FLUSH_KEY):
+    if not native_duplex or not isinstance(meta, Mapping) or not meta.get("turn_end"):
+        return _DRAIN_NONE
+    if meta.get(SPEECH_FLUSH_KEY) or meta.get("unit_aligned"):
         return _DRAIN_NONE
     return _DRAIN_UNTIL_SILENT if meta.get("turn_text_ends_sentence") else _DRAIN_BOUNDARY_MASK
 
@@ -1150,9 +1150,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed = logits if logits.dtype == torch.float32 else logits.float()
             sampler.sampling_states.apply_temperature(processed, expanded, idx_np)
             sampler.sampling_states.apply_min_p(processed, expanded, idx_np)
-        top_k, top_p, has_topp_only_rows = sampler.sampling_states.get_top_k_top_p(
-            expanded, idx_np, processed.shape[-1]
-        )
+        top_k, top_p = sampler.sampling_states.get_top_k_top_p(expanded, idx_np)
         temperature = sampler.sampling_states.temperature.gpu.index_select(0, expanded.long())
         # One logit row per request here, so expanded_idx_mapping equals the
         # host-side idx_mapping_np and the slot ids need no device read.
@@ -1177,7 +1175,6 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed,
             top_k=top_k,
             top_p=top_p,
-            has_topp_only_rows=has_topp_only_rows,
             temperature=temperature,
             # The host copy is the source of temperature.gpu. Only add_request
             # writes it, before this step's apply_staged_writes, and the next
@@ -1766,6 +1763,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if is_prefill or first_call:
             live = info_dict.get("minicpmo_live")
             live_budget: tuple[int, int] | None = None
+            unit_aligned = False
             if isinstance(live, Mapping):
                 # /v1/live/sessions: one unit's condition and codec budget per
                 # handoff (stage_input_processors llm2tts).
@@ -1800,21 +1798,23 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 native_duplex = bool(info_dict.get("native_duplex", False))
                 meta = info_dict.get("meta")
                 speech_flush = native_duplex and isinstance(meta, Mapping) and bool(meta.get(SPEECH_FLUSH_KEY))
-                empty_condition = (token_ids.numel() == 0 or hidden_states.numel() == 0) and not speech_flush
+                unit_aligned = native_duplex and isinstance(meta, Mapping) and bool(meta.get("unit_aligned"))
+                empty = token_ids.numel() == 0 or hidden_states.numel() == 0
+                empty_condition = empty and not (speech_flush or unit_aligned)
                 if empty_condition:
                     logger.warning_once(
                         "MiniCPM-o Talker received an empty condition (request %s); this request produces no audio.",
                         info_dict.get("request_id"),
                     )
                 drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
-                if speech_flush:
+                if speech_flush or (unit_aligned and empty):
                     full_embeds = self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
                 else:
                     full_embeds = self._build_condition_embeddings(
                         token_ids,
                         hidden_states,
                         native_duplex=native_duplex,
-                        close_text=drain_kind == _DRAIN_UNTIL_SILENT,
+                        close_text=(unit_aligned and bool(meta.get("turn_end"))) or drain_kind == _DRAIN_UNTIL_SILENT,
                     )
             if native_duplex:
                 full_embeds = self._build_streaming_recompute_embeddings(
@@ -1825,7 +1825,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 )
             retained_codes: list[int] = []
             condition_seq = meta.get("streaming_condition_seq") if isinstance(meta, Mapping) else None
-            if native_duplex and isinstance(condition_seq, int) and not isinstance(condition_seq, bool):
+            if (
+                native_duplex
+                and not unit_aligned
+                and isinstance(condition_seq, int)
+                and not isinstance(condition_seq, bool)
+            ):
                 condition_state = self._request_condition_states.get(request_id)
                 base_recent_codes = (
                     condition_state.get("base_recent_codes") if isinstance(condition_state, dict) else None

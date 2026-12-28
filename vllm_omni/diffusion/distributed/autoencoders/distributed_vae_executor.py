@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.distributed as dist
@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
+from vllm_omni.diffusion.vae_tile_backend import packed_signature
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.vae_tile_runner import VaeTileRunner
@@ -41,7 +42,7 @@ class TileTask:
 @dataclass
 class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
-    exec: Callable[[TileTask], torch.Tensor]
+    exec: Callable[[TileTask], torch.Tensor] | None
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
     runner: VaeTileRunner | None = None
 
@@ -52,13 +53,15 @@ def is_image_tile(tensor: torch.Tensor) -> bool:
 
 def dispatch_tiles(
     tasks: list[TileTask],
-    exec_one: Callable[[TileTask], torch.Tensor],
+    exec_one: Callable[[TileTask], torch.Tensor] | None,
     runner: VaeTileRunner | None = None,
 ) -> list[tuple[int, torch.Tensor]]:
     if not tasks:
         return []
     if runner is not None:
         return runner.run(tasks)
+    if exec_one is None:
+        raise ValueError("Native tiling requires a tile callback")
     return [(task.tile_id, exec_one(task)) for task in tasks]
 
 
@@ -236,7 +239,88 @@ class DistributedVaeExecutor:
         return sync_result
 
 
+ImageForward = Callable[[torch.Tensor], torch.Tensor]
+
+
 class DistributedVaeMixin:
+    supports_tile_batch_decode = False
+    supports_tile_batch_encode = False
+    tile_input_ndim = 5
+    vae_tile_runner: VaeTileRunner | None = None
+    vae_tile_encode_runner: VaeTileRunner | None = None
+
+    def tile_input_dtype(self, direction, config, autocast_dtype):
+        return None
+
+    def attach_vae_tile_runner(self, runner: VaeTileRunner) -> None:
+        if runner.contract.operation == "encode":
+            self.vae_tile_encode_runner = runner
+        else:
+            self.vae_tile_runner = runner
+
+    def tile_batch_input(self, tensor: torch.Tensor, operation: str) -> torch.Tensor | None:
+        return tensor if is_image_tile(tensor) else None
+
+    def execute_tiled_encode(self, x: torch.Tensor, native: ImageForward | None = None) -> torch.Tensor:
+        return self._execute_image_tiles(x, "encode", native)
+
+    def execute_tiled_decode(self, z: torch.Tensor, native: ImageForward | None = None) -> torch.Tensor:
+        return self._execute_image_tiles(z, "decode", native)
+
+    def _execute_image_tiles(
+        self, tensor: torch.Tensor, operation: Literal["encode", "decode"], native: ImageForward | None
+    ) -> torch.Tensor:
+        encode = operation == "encode"
+        runner = self.vae_tile_encode_runner if encode else self.vae_tile_runner
+        image = self.tile_batch_input(tensor, operation) if runner else None
+        distributed = self.is_distributed_enabled()
+        profile = getattr(self, f"_tile_{operation}_profile", None)
+        if (
+            runner is not None
+            and profile is not None
+            and (runner.prepared_report is None or image is None or packed_signature(image) != profile)
+        ):
+            image = None
+
+        def check_native_fallback() -> None:
+            if runner is not None:
+                runner.check_live()
+                runner.last_run = dict(
+                    mode="native",
+                    fallback_reason="unprepared" if runner.prepared_report is None else "profile_miss",
+                    graph_batches=0,
+                    eager_batches=0,
+                    units=0,
+                )
+
+        if image is None and not distributed and native is not None:
+            check_native_fallback()
+            return native(tensor)
+
+        prefix = "encode_tile" if encode else "tile"
+
+        def split(value: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
+            if image is None:
+                check_native_fallback()
+            return getattr(self, f"{prefix}_split")(value)
+
+        exec_one = getattr(self, f"{prefix}_exec", None)
+        if exec_one is None and image is None:
+            raise ValueError(f"Native tiling requires {prefix}_exec")
+        op = DistributedOperator(
+            split=split,
+            exec=exec_one,
+            merge=getattr(self, f"{prefix}_merge"),
+            runner=runner if image is not None else None,
+        )
+        if image is not None:
+            tensor = image
+        if distributed:
+            return self.distributed_executor.execute(tensor, op, broadcast_result=True)
+        tasks, grid = op.split(tensor)
+        outputs = dict(dispatch_tiles(tasks, op.exec, op.runner))
+        return op.merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
+
     def init_distributed(self):
         self.distributed_executor = DistributedVaeExecutor()
 
@@ -250,7 +334,8 @@ class DistributedVaeMixin:
         assigned image chunk keep the native tiling/slicing settings.
         """
         if (
-            self.distributed_executor.parallel_size <= 1
+            getattr(self, "distributed_executor", None) is None
+            or self.distributed_executor.parallel_size <= 1
             or self.distributed_executor.parallel_mode == "batch"
             or not dist.is_initialized()
         ):

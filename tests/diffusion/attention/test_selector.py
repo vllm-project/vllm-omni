@@ -186,6 +186,8 @@ def sparse_platform(monkeypatch):
     calls = []
 
     class Adapter:
+        supported_platforms = ("cuda", "xpu")
+
         @staticmethod
         def validate_selection(implementation, head_size):
             calls.append((implementation, head_size))
@@ -281,7 +283,7 @@ def test_sparse_exact_role_resolution_with_production_keywords(
     assert calls == [("future-provider-id", selector.HEAD_SIZE_UNKNOWN if capability_query else 128)]
 
 
-@pytest.mark.parametrize("platform_name", ["ROCM", "NPU", "XPU", "MUSA", "UNSPECIFIED"])
+@pytest.mark.parametrize("platform_name", ["ROCM", "NPU", "MUSA", "UNSPECIFIED"])
 def test_sparse_platform_rejects_before_loading_provider(monkeypatch, sparse_platform, platform_name):
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
     from vllm_omni.platforms.interface import OmniPlatformEnum
@@ -293,7 +295,33 @@ def test_sparse_platform_rejects_before_loading_provider(monkeypatch, sparse_pla
         pytest.fail("Unsupported method/platform must fail before importing a provider")
 
     monkeypatch.setattr(DiffusionAttentionBackendEnum, "get_class", unexpected_load)
-    with pytest.raises(ValueError, match="block_sparse requires CUDA"):
+    with pytest.raises(ValueError, match="block_sparse requires CUDA or XPU"):
+        platform.resolve_diffusion_attn_backend("FLASH_ATTN", 128, method="block_sparse")
+    assert calls == []
+
+
+@pytest.mark.parametrize("platform_name", ["CUDA", "XPU"])
+def test_sparse_platform_admits_cuda_and_xpu(monkeypatch, sparse_platform, platform_name):
+    from vllm_omni.platforms.interface import OmniPlatformEnum
+
+    platform, _, _, calls = sparse_platform
+    monkeypatch.setattr(platform, "_omni_enum", OmniPlatformEnum[platform_name])
+
+    path = platform.resolve_diffusion_attn_backend(
+        "FLASH_ATTN", 128, method="block_sparse", implementation="future-provider-id"
+    )
+    assert path == "fake.module.Backend"
+    assert calls == [("future-provider-id", 128)]
+
+
+def test_sparse_platform_rejects_provider_on_other_platform(monkeypatch, sparse_platform):
+    from vllm_omni.platforms.interface import OmniPlatformEnum
+
+    platform, _, adapter, calls = sparse_platform
+    monkeypatch.setattr(platform, "_omni_enum", OmniPlatformEnum.XPU)
+    monkeypatch.setattr(adapter, "supported_platforms", ("cuda",))
+
+    with pytest.raises(ValueError, match="adapter supports cuda only"):
         platform.resolve_diffusion_attn_backend("FLASH_ATTN", 128, method="block_sparse")
     assert calls == []
 

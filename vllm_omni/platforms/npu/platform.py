@@ -89,6 +89,12 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     dist_backend: str = "hccl"
 
     @classmethod
+    def get_vae_tile_backend_cls(cls) -> type:
+        from vllm_omni.platforms.npu.vae_tile_backend import NpuVaeTileBackend
+
+        return NpuVaeTileBackend
+
+    @classmethod
     def prepare_model_quant_config(cls, quant_config, *, model_config=None):
         from vllm.config.quantization import QuantizationConfigArgs
         from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
@@ -319,6 +325,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         from vllm_omni.platforms.npu.models.minimax_h3_image import apply_minimax_h3_image_graphs
 
         apply_minimax_h3_image_graphs(model, od_config)
+        if od_config.model_class_name == "ViduS3Pipeline":
+            from vllm_omni.platforms.npu.models.vidu_s3 import apply_vidu_s3_patches
+
+            apply_vidu_s3_patches(model, od_config)
         if od_config.model_class_name == "QwenImage21Pipeline" and is_310p():
             from vllm_omni.platforms.npu._310p.patch.qwen_image_21 import apply_qwen_image_21_patches
 
@@ -427,6 +437,14 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         model_class: type[nn.Module],
     ) -> dict[str, list[str]] | None:
         return _DIFFUSION_PACKED_MODULES_MAPPING.get(model_class.__name__, None)
+
+    @classmethod
+    def validate_diffusion_attn_backend(cls, selected_backend: str) -> None:
+        from vllm_omni.platforms.npu._310p import is_310p
+
+        if selected_backend.upper() in ("FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB") and is_310p():
+            raise ValueError("FLASH_ATTN is not supported on Ascend 310P; select TORCH_SDPA instead.")
+        super().validate_diffusion_attn_backend(selected_backend)
 
     @classmethod
     def get_diffusion_attn_backend_cls(

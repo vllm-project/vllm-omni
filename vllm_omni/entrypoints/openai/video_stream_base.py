@@ -45,6 +45,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, ValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
+from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.entrypoints.openai import video_stream_envs
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
@@ -984,7 +985,11 @@ class OmniStreamingVideoHandler:
             # Count emitted tensors only to identify the first audio emission.
             # Default and explicit sampling parameters use DELTA audio outputs.
             audio_chunks_drained = 0
-            previous_text = ""
+            cumulative_text = {
+                stage_id: ""
+                for stage_id, constraints in enumerate(getattr(engine_client, "sampling_constraints_list", ()))
+                if constraints.get("output_kind") == RequestOutputKind.CUMULATIVE
+            }
             interrupted = False
             frames_consumed_sent = False
             t_start = _time.monotonic()
@@ -1078,10 +1083,7 @@ class OmniStreamingVideoHandler:
                                 else:
                                     audio_tail_tensors.append(audio_data)
                     else:
-                        delta_text, previous_text = self._extract_text_delta(
-                            output,
-                            previous_text,
-                        )
+                        delta_text = self._extract_text_delta(output, cumulative_text)
                         if delta_text:
                             if t_first_text is None:
                                 t_first_text = _time.monotonic()
@@ -1288,29 +1290,25 @@ class OmniStreamingVideoHandler:
         return resp.audio_data
 
     @staticmethod
-    def _extract_text_delta(
-        result: OmniRequestOutput,
-        previous_text: str,
-    ) -> tuple[str, str]:
-        """Extract incremental text delta from OmniRequestOutput."""
+    def _extract_text_delta(result: OmniRequestOutput, cumulative_text: dict[int, str]) -> str:
+        """Only stages constrained to cumulative output need a previous snapshot."""
         if result.final_output_type != "text":
-            return "", previous_text
+            return ""
 
-        request_output = result
-        if request_output is None:
-            return "", previous_text
-
-        outputs = getattr(request_output, "outputs", None)
+        outputs = getattr(result, "outputs", None)
         if not isinstance(outputs, list) or not outputs:
-            return "", previous_text
+            return ""
 
         text = getattr(outputs[0], "text", None)
         if not isinstance(text, str) or not text:
-            return "", previous_text
+            return ""
 
-        if text.startswith(previous_text):
-            return text[len(previous_text) :], text
-        return text, text
+        stage_id = result.stage_id or 0
+        if stage_id not in cumulative_text:
+            return text
+        previous = cumulative_text[stage_id]
+        cumulative_text[stage_id] = text
+        return text.removeprefix(previous)
 
     # ------------------------------------------------------------------
     # Incremental prefill (context warmup)

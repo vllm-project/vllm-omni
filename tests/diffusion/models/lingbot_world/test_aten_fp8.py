@@ -14,7 +14,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 def _model(sp_size=2):
     method_type = type("Fp8PerTensorOnlineLinearMethod", (), {})
-    kernel_type = type("CutlassFP8ScaledMMLinearKernel", (), {})
+    kernel_type = type("CutlassFp8LinearKernel", (), {})
 
     def linear(k=5120, n=5120):
         layer = torch.nn.Module()
