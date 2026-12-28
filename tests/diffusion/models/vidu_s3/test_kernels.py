@@ -387,6 +387,34 @@ def online_config(request):
     return build
 
 
+def _check_nz_projection(model, projection, excluded, forward, baseline):
+    import torch_npu
+
+    from vllm_omni.platforms.npu import npu_runtime_settings
+    from vllm_omni.platforms.npu.models.vidu_s3 import pack_mxfp8_weights_nz
+
+    with npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+        scale_name = "weight_scale" if hasattr(projection, "weight_scale") else "scale"
+        scale = getattr(projection, scale_name)
+        excluded_ptr = excluded.weight.data_ptr()
+        weight = projection.weight
+        original = weight.detach().cpu().view(torch.uint8)
+        pack_mxfp8_weights_nz(model)
+        assert projection.weight is weight and torch_npu.get_npu_format(weight) == 29
+        assert torch.equal(weight.detach().cpu().view(torch.uint8), original)
+        assert torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"disable"
+        assert excluded.weight.data_ptr() == excluded_ptr
+        assert getattr(projection, scale_name) is scale and torch_npu.get_npu_format(scale) != 29
+        packed_ptr = projection.weight.data_ptr()
+        pack_mxfp8_weights_nz(model)
+        assert projection.weight.data_ptr() == packed_ptr
+        torch.testing.assert_close(forward(), baseline, rtol=0, atol=0)
+        projection.cpu().to(baseline.device)
+        pack_mxfp8_weights_nz(model)
+        assert torch_npu.get_npu_format(projection.weight) == 29
+        torch.testing.assert_close(forward(), baseline, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", [_A5], indirect=True)
 def test_online_backbone_linear(device, monkeypatch, tmp_path, online_config):
     from types import SimpleNamespace
@@ -434,6 +462,7 @@ def test_online_backbone_linear(device, monkeypatch, tmp_path, online_config):
     actual = proj(values)
     assert actual.dtype == reference.dtype
     _assert_mxfp8_close(actual, reference)
+    _check_nz_projection(block, proj, block.self_attention.c_qkv, lambda: proj(values), actual)
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
@@ -472,6 +501,7 @@ def test_online_refiner_converts_groupwise_weights(device, monkeypatch, online_c
     result = fc1(x)
     reference = torch.nn.functional.linear(x, expected[0].to(device))
     _assert_mxfp8_close(result, reference)
+    _check_nz_projection(refiner, fc1, fc2, lambda: fc1(x), result)
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
@@ -512,6 +542,9 @@ def test_online_pro_mxfp8_experts(device, tmp_path, online_config):
     actual = experts.linear_fc1(x, routing, gather=True)
     _assert_mxfp8_close(actual, reference)
     assert experts.linear_fc1(x[:0], routing).shape == (0, 128)
+    _check_nz_projection(
+        experts, experts.linear_fc1, experts.linear_fc2, lambda: experts.linear_fc1(x, routing, gather=True), actual
+    )
 
 
 def _torch_rotary_reference(

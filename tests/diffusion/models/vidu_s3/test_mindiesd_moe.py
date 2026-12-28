@@ -195,6 +195,17 @@ def test_four_rank_exact_gelu(tmp_path, monkeypatch, backend, mode, counts):
     torch.testing.assert_close(torch.stack(partials).sum(0), expected)
 
 
+def test_fused_moe_rejects_partial_mxfp8_experts(monkeypatch, backend):
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    config = DiffusionMXFP8Config(ignored_layers=["block.x_mlp.experts.linear_fc2"])
+    projections = ViduProjections(config, prefix="block.x_mlp")
+    with pytest.raises(ValueError, match="matching FC1 and FC2 precision"):
+        moe_backbone.MoE(64, 8, 128, 2, object(), quantized=False, parallel_mode="ep", projections=projections)
+
+
 @pytest.mark.parametrize("rank", range(4))
 def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_backend, rank):
     from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
