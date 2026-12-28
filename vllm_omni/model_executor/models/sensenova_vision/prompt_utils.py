@@ -151,14 +151,26 @@ def bridge_think_text_to_image(
     should be surfaced, e.g. dense_perception / recon3d), this is a no-op that
     still passes ``prompt`` through.
     """
-    text = _extract_stage0_text(source_outputs)
-    if text and sampling_params is not None and resolve_mode(prompt, sampling_params) in THINK_TEXT_MODES:
+    if sampling_params is None or resolve_mode(prompt, sampling_params) not in THINK_TEXT_MODES:
+        return prompt
+    outputs = getattr(source_outputs[0], "outputs", None) if source_outputs else None
+    if not outputs:
+        return prompt
+    completion = outputs[0]
+    text = getattr(completion, "text", None)
+    if isinstance(text, str) and text.strip():
         extra = getattr(sampling_params, "extra_args", None)
         if extra is None:
             extra = {}
             sampling_params.extra_args = extra  # type: ignore[attr-defined]
         # Do not clobber an explicitly supplied value.
         extra.setdefault("text_output", text)
+        # The sampled stop token is part of the completion but may not have
+        # reached the AR cache. Preserve token counts without re-tokenizing text.
+        extra.pop("sensenova_ar_stop", None)
+        token_ids = getattr(completion, "token_ids", None)
+        if getattr(completion, "finish_reason", None) == "stop" and token_ids:
+            extra["sensenova_ar_stop"] = {"token_id": token_ids[-1], "output_length": len(token_ids)}
         logger.debug(
             "bridge_think_text_to_image: staged stage-0 text (len=%d) into diffusion extra_args['text_output']",
             len(text),
@@ -178,24 +190,6 @@ def resolve_mode(prompt: Any, sampling_params: Any) -> str:
         return modes[0]
     modalities = fields.get("modalities") or ()
     return "understanding" if "text" in modalities and "image" not in modalities else "generate"
-
-
-def _extract_stage0_text(source_outputs: list[Any]) -> str | None:
-    """Return the decoded text of the first AR stage output, or ``None``.
-
-    ``source_outputs`` are :class:`~vllm_omni.outputs.OmniRequestOutput`
-    instances; the AR stage exposes its generated text via ``outputs[0].text``
-    (a :class:`~vllm.transformers_utils...CompletionOutput`).
-    """
-    if not source_outputs:
-        return None
-    output = getattr(source_outputs[0], "outputs", None)
-    if not output:
-        return None
-    text = getattr(output[0], "text", None)
-    if isinstance(text, str) and text.strip():
-        return text
-    return None
 
 
 __all__ = [

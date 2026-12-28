@@ -26,7 +26,8 @@ pytestmark = [pytest.mark.core_model]
 
 
 @pytest.mark.cpu
-def test_bagel_img2img_kv_transfer_preserves_compressed_rope(monkeypatch):
+@pytest.mark.parametrize("decoded", [0, 4])
+def test_bagel_img2img_kv_transfer_preserves_compressed_rope(monkeypatch, decoded):
     from vllm_omni.diffusion.models.bagel.bagel_transformer import Bagel, get_flattened_position_ids_extrapolate
     from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelPipeline
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import KVCacheTransferData, OmniKVTransferManager
@@ -85,6 +86,7 @@ def test_bagel_img2img_kv_transfer_preserves_compressed_rope(monkeypatch):
     runner.execute_model(SimpleNamespace(finished_requests_needing_kv_transfer={}))
     # Transfer order differs from the forward order. Metadata must remain request-local.
     finished = {rid: {"seq_len": n, "block_ids": [0]} for rid, n in zip(req_ids, lengths)}
+    finished["gen"]["seq_len"] += decoded
     runner._handle_kv_transfer_pre(
         SimpleNamespace(finished_requests_needing_kv_transfer={rid: finished[rid] for rid in reversed(req_ids)})
     )
@@ -108,10 +110,10 @@ def test_bagel_img2img_kv_transfer_preserves_compressed_rope(monkeypatch):
         setattr(sampling, role + "_past_key_values", SimpleNamespace(**received[role]["layer_blocks"]))
         setattr(sampling, role + "_kv_metadata", received[role]["metadata"])
     prepared = pipeline._forward_single({"prompt": "edit", "modalities": ["img2img"]}, sampling, prepare_only=True)
-    assert prepared["gen_context"]["ropes"] == [5]
+    assert prepared["gen_context"]["ropes"] == [5 + decoded]
     assert prepared["cfg_text_context"]["ropes"] == [3]
     assert prepared["cfg_img_context"]["ropes"] == [3]
-    assert prepared["generation_input"]["packed_position_ids"].tolist() == [5] * 6
+    assert prepared["generation_input"]["packed_position_ids"].tolist() == [5 + decoded] * 6
     assert prepared["cfg_text_packed_position_ids"].tolist() == [3] * 6
     assert sampling.kv_metadata["image_shape"] == [32, 32]
 

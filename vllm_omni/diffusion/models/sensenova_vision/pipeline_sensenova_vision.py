@@ -224,8 +224,40 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         self._apply_mode_defaults(req)
         if self._is_recon3d(req):
             return self._forward_recon3d(req)
+        if injected_kv is not None:
+            self._complete_caption_cache(req.sampling_params)
         output = super().forward(req)
         return self._merge_mixed_task_text(req, output)
+
+    @torch.inference_mode()
+    def _complete_caption_cache(self, params: OmniDiffusionSamplingParams) -> None:
+        """Include the caption EOS in the positive context, as in local text prefill."""
+        extra = params.extra_args or {}
+        stop = extra.get("sensenova_ar_stop")
+        if not extra.get("think") or not stop or stop["token_id"] != self.new_token_ids["eos_token_id"]:
+            return
+
+        metadata = params.kv_metadata or {}
+        prefill = metadata.get("prefill_position_count")
+        ropes = metadata.get("ropes")
+        if prefill is None or not ropes or stop["output_length"] <= 1:
+            return
+        cache = NaiveCache.from_object(params.past_key_values)
+        # Only complete a known one-token gap. A fully cached EOS, a partial
+        # transfer or a delta-only completion must not advance the context.
+        if cache.seq_lens != prefill + stop["output_length"] - 1:
+            return
+
+        position = ropes[0]
+        with self._single_stage_autocast():
+            cache = self.bagel.forward_cache_update_text(
+                cache,
+                packed_text_ids=torch.tensor([stop["token_id"]], device=self.device),
+                packed_text_position_ids=torch.tensor([position], device=self.device),
+                text_token_lens=torch.tensor([1], dtype=torch.int, device=self.device),
+            )
+        params.past_key_values = cache
+        params.kv_metadata = dict(metadata, ropes=[position + 1], seq_len=cache.seq_lens)
 
     @staticmethod
     def _should_return_raw_tensor(params: OmniDiffusionSamplingParams) -> bool:

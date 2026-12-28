@@ -499,6 +499,59 @@ def _config() -> SimpleNamespace:
     return SimpleNamespace(model_class_name="SenseNovaVisionPipeline")
 
 
+@pytest.mark.parametrize(
+    ("mode", "finish", "tokens", "cached", "append"),
+    [
+        ("caption_generate", "stop", [1, 2, 3], 16, True),
+        ("caption_generate", "stop", [1, 2, 3], 17, False),  # EOS already cached
+        ("caption_generate", "stop", [1, 2, 3], 15, False),  # missing more than EOS
+        ("caption_generate", "length", [1, 2, 3], 16, False),
+        ("caption_generate", "stop", [1, 2, 4], 16, False),
+        ("caption_generate", "stop", [3], 14, False),
+        ("dense_perception", "stop", [1, 2, 3], 16, False),
+    ],
+)
+def test_transferred_caption_eos(monkeypatch, mode, finish, tokens, cached, append):
+    pipeline = _pipeline()
+    pipeline.device = torch.device("cpu")
+    pipeline.od_config = SimpleNamespace(dtype=torch.bfloat16)
+    pipeline.new_token_ids = {"eos_token_id": 3}
+    request = _request()
+    params = request.sampling_params
+    prefix = torch.zeros(cached, 1, 2)
+    params.past_key_values = SimpleNamespace(key_cache=[prefix], value_cache=[prefix])
+    params.kv_metadata = {"prefill_position_count": 14, "ropes": [7], "seq_len": cached}
+    params.cfg_text_kv_metadata = {"ropes": [2]}
+    prompt = {"mode": mode}
+    outputs = _source_outputs("caption")
+    outputs[0].outputs[0].finish_reason = finish
+    outputs[0].outputs[0].token_ids = tokens
+    bridge_think_text_to_image(outputs, prompt=prompt, sampling_params=params)
+    batch = SimpleNamespace(prompts=[prompt], requests=[request], sampling_params=params)
+
+    def update(cache, packed_text_ids, packed_text_position_ids, text_token_lens):
+        assert append and cache.seq_lens == cached
+        assert packed_text_ids.tolist() == [3]
+        assert packed_text_position_ids.tolist() == [7]
+        assert text_token_lens.tolist() == [1]
+        cache.key_cache[0] = cache.value_cache[0] = torch.zeros(cached + 1, 1, 2)
+        return cache
+
+    pipeline.bagel = SimpleNamespace(forward_cache_update_text=update)
+    monkeypatch.setattr(
+        BagelPipeline, "forward", lambda self, req: build_sensenova_vision_diffusion_output(image=_image())
+    )
+    pipeline.forward(batch)
+    pipeline._complete_caption_cache(params)  # Reusing a completed cache must not append twice.
+    assert params.past_key_values.key_cache[0].shape[0] == cached + int(append)
+    assert params.kv_metadata == {
+        "prefill_position_count": 14,
+        "ropes": [7 + int(append)],
+        "seq_len": cached + int(append),
+    }
+    assert params.cfg_text_kv_metadata == {"ropes": [2]}
+
+
 def test_long_caption_survives_ar_bridge_and_offline_formatting(monkeypatch):
     from examples.offline_inference.sensenova_vision.end2end import _extract_text
 
