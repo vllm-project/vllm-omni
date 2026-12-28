@@ -24,6 +24,8 @@ import torch.nn.functional as F
 from einops import rearrange
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
 logger = init_logger(__name__)
 
 CACHE_T = 2
@@ -796,13 +798,19 @@ class LanceWanVAE(nn.Module):
             temperal_downsample=(False, True, True),
             dropout=0.0,
         )
-        logger.info("Loading Wan2.2 VAE state dict from %s", self._vae_path)
-        state = torch.load(self._vae_path, map_location="cpu", weights_only=True)
-        missing, unexpected = model.load_state_dict(state, strict=False)
-        if missing:
-            logger.warning("Wan2.2 VAE missing keys (%d): %s", len(missing), missing[:5])
-        if unexpected:
-            logger.warning("Wan2.2 VAE unexpected keys (%d): %s", len(unexpected), unexpected[:5])
+        if using_unified_weights():
+            from .unified_build import declare_wan_vae
+
+            declare_wan_vae(model, self._vae_path)
+            device = torch.device("cpu")
+        else:
+            logger.info("Loading Wan2.2 VAE state dict from %s", self._vae_path)
+            state = torch.load(self._vae_path, map_location="cpu", weights_only=True)
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            if missing:
+                logger.warning("Wan2.2 VAE missing keys (%d): %s", len(missing), missing[:5])
+            if unexpected:
+                logger.warning("Wan2.2 VAE unexpected keys (%d): %s", len(unexpected), unexpected[:5])
         model = model.to(device=device, dtype=self._dtype).eval()
         model.requires_grad_(False)
         # Register as submodule so .to() / .parameters() pick it up.
@@ -825,6 +833,8 @@ class LanceWanVAE(nn.Module):
             std = torch.exp(0.5 * log_var)
             mu = mu + std * torch.randn_like(std)
         return mu
+
+    forward = encode_video
 
     @torch.inference_mode()
     def decode_video(self, latent: torch.Tensor) -> torch.Tensor:

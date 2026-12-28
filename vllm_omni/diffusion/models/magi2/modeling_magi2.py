@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
@@ -705,6 +706,7 @@ class Magi2PreviewTransformer(nn.Module):
     # ``block`` is the registered child module containing the repeated
     # layers, exposed as the streamable blocks container for layerwise offload.
     _layerwise_offload_blocks_attrs = ["block"]
+    _align_module_offload_tensors = True
     _hsdp_shard_conditions = [_is_magi2_transformer_layer]
     _hsdp_preserve_parameter_dtypes = True
     _EP_SHARDED_SUFFIXES = (
@@ -718,6 +720,7 @@ class Magi2PreviewTransformer(nn.Module):
 
     def __init__(self, config: Magi2PreviewConfig | None = None) -> None:
         super().__init__()
+        self._unified_weights = using_unified_weights()
         self.config = config or Magi2PreviewConfig()
         self.config.validate()
         self.pre_adapter = Magi2PreAdapter(self.config)
@@ -833,6 +836,12 @@ class Magi2PreviewTransformer(nn.Module):
 
         targets = self.state_dict(keep_vars=True)
         loaded: set[str] = set()
+        use_ema = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main"
+        unified = self._unified_weights
+        if unified:
+            from .unified_build import prepare_dit_weights
+
+            weights, loaded = prepare_dit_weights(self, weights, use_ema=use_ema)
         for raw_name, checkpoint_tensor in weights:
             name = raw_name.removeprefix("transformer.")
             if name not in targets:
@@ -849,19 +858,23 @@ class Magi2PreviewTransformer(nn.Module):
                     f"MAGI-2 weight {name!r} has shape {tuple(checkpoint_tensor.shape)}, expected {tuple(target.shape)}"
                 )
             with torch.no_grad():
-                target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
+                if unified:
+                    target.copy_(checkpoint_tensor)
+                else:
+                    target.copy_(checkpoint_tensor.to(device=target.device, dtype=target.dtype))
             loaded.add(name)
 
-        if (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() != "main":
+        if use_ema and not unified:
             for module_name, module in self.named_modules():
                 if not isinstance(module, Magi2MultiHeadMoE):
                     continue
                 module.router.expert_bias.copy_(module.router.expert_bias_ema)
                 loaded.add(f"{module_name}.router.expert_bias")
 
-        for module in self.modules():
-            if isinstance(module, Magi2MultiHeadMoE):
-                module.prepare_bf16_weights()
+        if not unified:
+            for module in self.modules():
+                if isinstance(module, Magi2MultiHeadMoE):
+                    module.prepare_bf16_weights()
 
         missing = set(targets) - loaded
         if missing:

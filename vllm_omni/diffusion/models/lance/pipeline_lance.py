@@ -64,6 +64,7 @@ from vllm_omni.diffusion.offloader.config import (
     OffloadStrategy,
     resolve_offload_strategy,
 )
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.model_executor.model_loader.weight_utils import (
     download_weights_from_hf_specific,
 )
@@ -208,6 +209,7 @@ class LancePipeline(BagelPipeline):
 
         nn.Module.__init__(self)
         self.od_config = od_config
+        self._unified_weights = using_unified_weights()
         self.device = get_local_device()
         self.scheduler = None
         self.scheduler_kwargs = {}
@@ -406,7 +408,11 @@ class LancePipeline(BagelPipeline):
                 )
             )
 
-        if quant_config is None and not (
+        if self._unified_weights:
+            from .unified_build import declare_lance_components
+
+            declare_lance_components(self)
+        elif quant_config is None and not (
             resolve_offload_strategy(od_config) is OffloadStrategy.LAYER_WISE or od_config.parallel_config.use_hsdp
         ):
             self.to(self.device)
@@ -419,6 +425,11 @@ class LancePipeline(BagelPipeline):
         # treats the latter's embedding as an alias and skips its checkpoint key.
         # Route that one key through the first registered name; the other Lance
         # weights keep their ``bagel.`` prefix and the existing strict load scope.
+        if getattr(self, "_unified_weights", False):
+            from .unified_build import resolve_vision_weights, restore_rotary_buffers
+
+            restore_rotary_buffers(self)
+            weights = resolve_vision_weights(weights)
         alias = "bagel.language_model.model.embed_tokens.weight"
         canonical = "language_model.model.embed_tokens.weight"
         return super().load_weights(((canonical if name == alias else name, weight) for name, weight in weights))

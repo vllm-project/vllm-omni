@@ -55,6 +55,7 @@ from vllm_omni.diffusion.offloader.config import (
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
 )
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
@@ -342,12 +343,15 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         raise ValueError(f"MAGI-2 tensor_parallel_size={tp_size} does not divide: " + ", ".join(invalid_tp_dimensions))
 
     configured_world_size = dp_size * cfg_size * tp_size * sp_size
-    resolved_offload = resolve_offload(od_config)
-    strategy = resolved_offload.strategy
+    unified = using_unified_weights()
+    resolved_offload = None if unified else resolve_offload(od_config)
+    strategy = OffloadStrategy.NONE if resolved_offload is None else resolved_offload.strategy
     layerwise_offload = strategy is OffloadStrategy.LAYER_WISE
     distributed_offload = strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
     magi_settings = resolve_magi2_compiler_settings(od_config)
     magi_cpu_offload = magi_settings.cpu_offload
+    if unified and magi_cpu_offload:
+        raise ValueError("MAGI-2 MagiCompiler CPU offload cannot own unified weights")
     magi_whole_block = is_magi2_whole_block_enabled(magi_settings, od_config)
     raw_cache_backend = str(getattr(od_config, "cache_backend", "none") or "none").strip().lower()
     if (magi_cpu_offload or magi_whole_block) and raw_cache_backend != "none":
@@ -355,7 +359,9 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
             f"cache_backend={getattr(od_config, 'cache_backend', None)!r}"
         )
-    if (magi_cpu_offload or magi_whole_block) and strategy is not OffloadStrategy.NONE:
+    if (magi_cpu_offload or magi_whole_block) and (
+        od_config.offload_enabled if unified else strategy is not OffloadStrategy.NONE
+    ):
         raise ValueError(
             "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
             "vLLM-Omni offload strategies"
@@ -389,6 +395,8 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             f"world_size={dist.get_world_size()}, DP={dp_size}, CFG={cfg_size}, TP={tp_size}, SP={sp_size}."
         )
 
+    if vae_pp_size > 1 and dp_size > 1:
+        raise ValueError("MAGI-2 VAE patch parallelism requires data_parallel_size=1 across the decode group")
     if vae_pp_size not in (1, configured_world_size):
         raise ValueError(
             "MAGI-2 VAE patch parallelism currently uses the complete DiT group; "
@@ -399,11 +407,11 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         raise ValueError("MAGI-2 CFG parallelism is not yet combined with DLO data parallelism")
     if distributed_offload and getattr(parallel, "use_hsdp", False):
         raise ValueError("MAGI-2 HSDP and distributed layerwise offload are alternative transformer memory modes")
-    if dp_size > 1 and not distributed_offload:
+    if not unified and dp_size > 1 and not distributed_offload:
         raise ValueError("MAGI-2 data parallelism currently requires distributed layerwise offload")
     if dp_size > 1 and tp_size > 1:
-        raise ValueError("MAGI-2 DLO data-parallel replicas currently require tensor_parallel_size=1")
-    if distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT):
+        raise ValueError("MAGI-2 data-parallel replicas currently require tensor_parallel_size=1")
+    if distributed_offload and resolved_offload is not None and resolved_offload.uses_allgather(DIT_COMPONENT):
         if dp_size <= 1:
             raise ValueError(
                 "MAGI-2 DLO AllGather requires data_parallel_size > 1. SP ranks "
@@ -419,7 +427,7 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             "MAGI2_ALLOW_UNSUPPORTED_TOPOLOGY",
         )
     )
-    supported_single_worker = layerwise_offload and configured_world_size == 1
+    supported_single_worker = (unified or layerwise_offload) and configured_world_size == 1
     supported_magi_offload = magi_cpu_offload and configured_world_size in {1, 2, 4, 8}
     if (
         configured_world_size not in {4, 8}
@@ -522,6 +530,8 @@ class _Magi2StagedComponent(nn.Module):
     co-residing roughly 60 GiB of auxiliary weights on the output rank.
     """
 
+    _align_module_offload_tensors = True
+
     def __init__(
         self,
         module: nn.Module,
@@ -531,17 +541,23 @@ class _Magi2StagedComponent(nn.Module):
     ) -> None:
         super().__init__()
         self.module = module
-        self._stager = PinnedModuleStager(
-            module,
-            torch.device(device),
-            pin_memory=pin_memory,
+        self._stager = (
+            None
+            if using_unified_weights()
+            else PinnedModuleStager(
+                module,
+                torch.device(device),
+                pin_memory=pin_memory,
+            )
         )
 
     def load_to_device(self) -> None:
-        self._stager.load()
+        if self._stager is not None:
+            self._stager.load()
 
     def offload_to_cpu(self) -> None:
-        self._stager.offload()
+        if self._stager is not None:
+            self._stager.offload()
 
     def to(self, *_args: object, **_kwargs: object) -> _Magi2StagedComponent:
         """Keep lifecycle-managed auxiliaries on the host between stages.
@@ -575,8 +591,10 @@ class Magi2Pipeline(
 
     support_image_input: ClassVar[bool] = True
     support_audio_output: ClassVar[bool] = True
+    handles_vae_patch_parallel: ClassVar[bool] = True
     audio_sample_rate: ClassVar[int] = MAGI2_AUDIO_SAMPLE_RATE
     dummy_run_num_frames: ClassVar[int] = 0
+    _unified_weights: bool = False
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = [
@@ -646,8 +664,9 @@ class Magi2Pipeline(
         # Qwen3.5 encoder TP: every rank of the TP group holds a shard and encodes in lockstep, so
         # the output rank no longer has to stage its DiT shard out to make room for the encoder.
         self._text_encoder_tp = int(getattr(od_config.parallel_config, "text_encoder_tp_size", 1) or 1)
-        self._offload_aux_after_use = True
-        self._transformer_is_layerwise_offloaded = offload_streams_blocks(od_config)
+        self._unified_weights = using_unified_weights()
+        self._offload_aux_after_use = not self._unified_weights
+        self._transformer_is_layerwise_offloaded = not self._unified_weights and offload_streams_blocks(od_config)
         self._transformer_is_hsdp = bool(getattr(od_config.parallel_config, "use_hsdp", False))
         self._magi_compiler_settings = resolve_magi2_compiler_settings(od_config)
         self._transformer_is_magi_offloaded = self._magi_compiler_settings.cpu_offload
@@ -658,19 +677,17 @@ class Magi2Pipeline(
         from .modeling_magi2 import Magi2PreviewTransformer
 
         MAGI2_PREVIEW_CONFIG.validate()
-        resolved_offload = resolve_offload(od_config)
+        resolved_offload = None if self._unified_weights else resolve_offload(od_config)
         mmap_dlo = (
-            resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            resolved_offload is not None
+            and resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
         model_config = MAGI2_PREVIEW_CONFIG
         if current_omni_platform.is_npu():
             group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
             model_config = replace(model_config, npu=_npu_options(od_config, group, self.device_str))
-        if mmap_dlo:
-            # AllGather DLO binds checkpoint tensors as mmap views and copies
-            # only this rank's orthogonal DP shard.  Constructing the 212-GiB
-            # Preview transformer on CPU first would defeat that memory model.
+        if mmap_dlo or self._unified_weights:
             with torch.device("meta"):
                 self.transformer = Magi2PreviewTransformer(model_config)
             # The mmap path is inference-only. Removing autograd ownership here
@@ -767,6 +784,10 @@ class Magi2Pipeline(
                 fall_back_to_pt=False,
             )
         ]
+        if self._unified_weights:
+            from .unified_build import declare_magi2_components
+
+            declare_magi2_components(self)
         self.setup_diffusion_pipeline_profiler(
             profiler_targets=[
                 "_encode_prompts",
@@ -836,10 +857,13 @@ class Magi2Pipeline(
         return {prefix + name for name in loaded}
 
     @contextmanager
-    def _component_on_device(self, component: _Magi2StagedComponent):
+    def _component_on_device(self, component: _Magi2StagedComponent, method: str):
+        if self._unified_weights:
+            yield component
+            return
         component.load_to_device()
         try:
-            yield component.module
+            yield getattr(component.module, method)
         finally:
             if self._offload_aux_after_use:
                 component.offload_to_cpu()
@@ -855,6 +879,9 @@ class Magi2Pipeline(
         Captured collectives must be recaptured on every rank after staging.
         """
 
+        if self._unified_weights:
+            yield
+            return
         stages_output_shard = (
             not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)
@@ -905,14 +932,12 @@ class Magi2Pipeline(
     def _encode_prompts(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
         if self._text_encoder_tp > 1:
             # Sharded encoder: all ranks encode the same prompts and each ends up with the full output.
-            with self._component_on_device(self.text_encoder) as text_encoder:
-                return tuple(text_encoder.encode(prompt).to(self.dtype) for prompt in prompts)
+            with self._component_on_device(self.text_encoder, "encode") as encode:
+                return tuple(encode(prompt).to(self.dtype) for prompt in prompts)
         encoded: list[torch.Tensor | None] = [None] * len(prompts)
         if self._is_output_rank:
-            with self._component_on_device(self.text_encoder) as text_encoder:
-                # Call ``encode`` directly so framework on-demand hooks do not
-                # evict the encoder between the positive and negative prompt.
-                encoded = [text_encoder.encode(prompt).to(self.dtype) for prompt in prompts]
+            with self._component_on_device(self.text_encoder, "encode") as encode:
+                encoded = [encode(prompt).to(self.dtype) for prompt in prompts]
         return tuple(self._broadcast_tensor(value) for value in encoded)
 
     def encode_prompt(self, prompt: str) -> torch.Tensor:
@@ -952,8 +977,8 @@ class Magi2Pipeline(
                 width=target_width,
             )
             pixels = pixels[:, :3].to(torch.float32).unsqueeze(2)
-            with self._component_on_device(self.image_vae) as image_vae:
-                latent = image_vae.encode_video(
+            with self._component_on_device(self.image_vae, "encode_video") as encode_video:
+                latent = encode_video(
                     pixels.to(self.device_str),
                     use_sample=False,
                 )
@@ -988,8 +1013,8 @@ class Magi2Pipeline(
         distributed_video_decode = getattr(self, "_distributed_video_decode", False)
         if not self._is_output_rank and not distributed_video_decode:
             return None
-        with self._component_on_device(self.video_decoder) as video_decoder:
-            decoded = video_decoder.decode(
+        with self._component_on_device(self.video_decoder, "decode") as decode:
+            decoded = decode(
                 latent.to(self.device_str, dtype=self.dtype),
                 output_offload=True,
             )
@@ -1003,8 +1028,8 @@ class Magi2Pipeline(
     def _decode_audio(self, latent: torch.Tensor) -> np.ndarray | None:
         if not self._is_output_rank:
             return None
-        with self._component_on_device(self.audio_decoder) as audio_decoder:
-            waveform = audio_decoder.decode(latent.transpose(1, 2).to(self.device_str))
+        with self._component_on_device(self.audio_decoder, "decode") as decode:
+            waveform = decode(latent.transpose(1, 2).to(self.device_str))
         audio = waveform.squeeze(0).transpose(0, 1).float().cpu().numpy()
         # MAGI emits 25 latent frames/s while Stable Audio's native latent
         # rate is 44,100/2,048. Preserve the reference Fourier resampling.
