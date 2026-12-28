@@ -278,6 +278,7 @@ The following tables show which models support each feature:
 | **Cosmos3-Nano-Transfer-Auto**      |     ❌     |     ❌      | ✅ (strict Ulysses) | ✅ (2-way) | ❓ | ❌ | ❓ | ❓ | ❌ | ❓ | ❌ |
 | **Cosmos3-Nano-Sim-Transfer**       |     ❌     |     ❌      | ❌ | ❌ | ❓ | ❌ | ❓ | ❓ | ❌ | ❓ | ❌ |
 | **LingBot-Video**            |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ✅             |          ❌           |       ❌        |        ❌         |
+| **LingBot-World 2.0 1.3B causal-fast** | ❌ | ❌ | ❓ (Ulysses only, no SP8) | ❌ | ❓ | ❌ | ❌ | ❓ | ❌ | ❓ | ✅ (one H200, BF16, one request) |
 | **LongCat-Video-Avatar-1.5** |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
 | **MiniMax-H3** ([FastH3 single-card guide](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/FastH3%20RefOmni%20Single%20Card.md)) | ✅ (FL2VA) | ✅ | ✅ | ❌ | ✅ (DiT/TE) | ❌ | ✅ | ✅ | ✅ (tile) | ✅ (DiT) | ❌ |
 | **[Regenerate IC](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md)** | ❌ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ | ❌ (DiT) | ❓ | ❌ | ❌ |

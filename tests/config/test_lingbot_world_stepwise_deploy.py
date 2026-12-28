@@ -80,12 +80,14 @@ def test_auto_profile_checks_checkpoint_geometry(deploy, tmp_path, monkeypatch, 
     config = tmp_path / "transformer" / "config.json"
     config.parent.mkdir()
     cli = {"model": str(tmp_path)}
-    config.write_text(json.dumps({"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}))
-    (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
-    assert stage.devices == "0"
-    assert stage.enforce_eager is True
-    assert stage.engine_extras.get("quantization_config") is None
-    assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
+    for single_device_config in (None, {"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}):
+        if single_device_config is not None:
+            config.write_text(json.dumps(single_device_config))
+        (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
+        assert stage.devices == "0"
+        assert stage.enforce_eager is True
+        assert stage.engine_extras.get("quantization_config") is None
+        assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
 
     for checkpoint in (
         {"num_layers": 40, "num_attention_heads": 40, "ffn_dim": 13824},
