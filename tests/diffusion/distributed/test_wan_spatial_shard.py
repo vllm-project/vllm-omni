@@ -755,6 +755,14 @@ def _spatial_shard_encode_cpu_worker(rank, world_size, kind, split_dim, shape, a
             repeated = wan_spatial_shard.spatial_shard_encode(vae, x, group=dist.group.WORLD, split_dim=split_dim)
             # The original encoder must stay untouched for the tile-parallel fallback.
             unsharded_after = vae._encode(pixels)
+        # Like the decoder, the copy is bound to its group: a new one must fail loudly rather
+        # than keep exchanging halos on the group it was built for.
+        other_group = dist.new_group(list(range(world_size)))
+        try:
+            wan_spatial_shard.install_wan_spatial_shard_encode(vae, other_group, split_dim=split_dim)
+            rejects_new_group = False
+        except ValueError as exc:
+            rejects_new_group = "different process group" in str(exc)
         sharded_encoder = vae.__dict__["_vllm_omni_wan_spatial_shard_encoder"]
         shared = {id(p) for p in vae.encoder.parameters()}
         return_dict[rank] = {
@@ -765,6 +773,7 @@ def _spatial_shard_encode_cpu_worker(rank, world_size, kind, split_dim, shape, a
             "original_unchanged": torch.equal(unsharded_after, reference),
             "state_keys_unchanged": list(vae.state_dict()) == state_keys,
             "params_shared": all(id(p) in shared for p in sharded_encoder.parameters()),
+            "rejects_new_group": rejects_new_group,
         }
     finally:
         dist.destroy_process_group()
@@ -799,6 +808,7 @@ def test_spatial_shard_encode_matches_untiled_encode(world_size, kind, split_dim
         assert result["original_unchanged"]
         assert result["state_keys_unchanged"]
         assert result["params_shared"]
+        assert result["rejects_new_group"]
 
 
 @pytest.mark.core_model
@@ -853,6 +863,9 @@ def test_encode_dispatches_to_spatial_shard_without_tiling(monkeypatch: pytest.M
     object.__setattr__(vae, "_internal_dict", SimpleNamespace(patch_size=None, scale_factor_spatial=8))
     vae.use_tiling = False
     calls = []
+    # The parent _encode installs the attention alignment first; the sharded path must too, before
+    # the encoder copy is built from the encoder.
+    object.__setattr__(vae, "_install_attention_alignment", lambda: calls.append("align"))
 
     def record(vae, x, *, group, split_dim):
         calls.append(split_dim)
@@ -862,7 +875,43 @@ def test_encode_dispatches_to_spatial_shard_without_tiling(monkeypatch: pytest.M
 
     x = torch.zeros((1, 3, 5, 16, 32))
     assert DistributedAutoencoderKLWan._encode(vae, x) is x
-    assert calls == ["width"]
+    assert calls == ["align", "width"]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "shape, expected",
+    [
+        ((1, 3, 5, 16, 64), True),  # 64 raw = 32 patchified columns, 32 % (2 ranks * stride 8) == 0
+        ((1, 3, 5, 16, 48), False),  # 24 patchified columns: not stride-aligned
+        ((1, 3, 5, 15, 64), False),  # odd height cannot be patchified at all
+    ],
+)
+def test_spatial_shard_encode_gate_reads_the_unpatchified_input(monkeypatch: pytest.MonkeyPatch, shape, expected):
+    """For a patchified VAE the gate decides on the raw input, so a decline never runs ``patchify``."""
+    vae = _encode_gate_vae(monkeypatch, mode="spatial_shard_width")
+    # Wan2.2 TI2V layout: patch 2, spatial compression 16 -> encoder stride 8 on the patchified input.
+    object.__setattr__(vae, "_internal_dict", SimpleNamespace(patch_size=2, scale_factor_spatial=16))
+    vae.use_tiling = False
+    object.__setattr__(vae, "_install_attention_alignment", lambda: None)
+    patchified = []
+
+    def record_patchify(x, patch_size):
+        patchified.append(patch_size)
+        return x
+
+    monkeypatch.setattr("vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.patchify", record_patchify)
+    monkeypatch.setattr(wan_spatial_shard, "spatial_shard_encode", lambda vae, x, *, group, split_dim: "sharded")
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan.OmniAutoencoderKLWan._encode",
+        lambda self, x: "regular",
+    )
+
+    x = torch.zeros(shape)
+    assert vae._spatial_shard_encode_enabled(x) is expected
+    assert DistributedAutoencoderKLWan._encode(vae, x) == ("sharded" if expected else "regular")
+    assert patchified == ([2] if expected else [])
 
 
 @pytest.mark.core_model

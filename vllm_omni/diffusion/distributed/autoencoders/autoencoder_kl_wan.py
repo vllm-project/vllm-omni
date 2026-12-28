@@ -791,6 +791,10 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         return True
 
     def _spatial_shard_encode_enabled(self, x: torch.Tensor) -> bool:
+        """Whether ``_encode`` shards the raw, not yet patchified, input ``x``.
+
+        Decided on the unpatchified extent so a declined input never pays for ``patchify``.
+        """
         split_dim = self._spatial_shard_decode_split_dim()
         if split_dim is None or x.ndim != 5 or not self.is_distributed_enabled():
             return False
@@ -801,7 +805,10 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         if not self._spatial_shard_group_matches("encode", split_dim):
             return False
         world_size = dist.get_world_size(group=self.distributed_executor.group)
-        if not wan_spatial_shard.can_spatial_shard_encode(self, x, split_dim=split_dim, world_size=world_size):
+        patch_size = self.config.patch_size or 1
+        if not wan_spatial_shard.can_spatial_shard_encode(
+            self, x, split_dim=split_dim, world_size=world_size, patch_size=patch_size
+        ):
             logger.info_once(
                 "Wan VAE spatial sharded encode needs the %s extent to split into equal, stride-aligned "
                 "shards across %s ranks; falling back to the unsharded encode path for input shape %s.",
@@ -847,10 +854,13 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
             and x.ndim == 5
             and self._spatial_shard_decode_split_dim()
         ):
-            patched = x if self.config.patch_size is None else patchify(x, patch_size=self.config.patch_size)
-            if self._spatial_shard_encode_enabled(patched):
+            if self._spatial_shard_encode_enabled(x):
                 split_dim = self._spatial_shard_decode_split_dim()
                 assert split_dim is not None
+                # The parent _encode installs this before its first encode; the sharded copy is
+                # deep-copied from the encoder, so install it first for the copy to inherit it.
+                self._install_attention_alignment()
+                patched = x if self.config.patch_size is None else patchify(x, patch_size=self.config.patch_size)
                 logger.debug("Encode running with Wan VAE spatial_shard_%s mode", split_dim)
                 return wan_spatial_shard.spatial_shard_encode(
                     self, patched, group=self.distributed_executor.group, split_dim=split_dim

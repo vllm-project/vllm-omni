@@ -1327,10 +1327,19 @@ def _encode_cache_contract_holds(vae: Any, encoder: nn.Module) -> bool:
     return True
 
 
-def can_spatial_shard_encode(vae: Any, x: torch.Tensor, *, split_dim: str, world_size: int) -> bool:
-    """Whether ``x`` (already patchified) splits into exact, stride-aligned encoder shards."""
+def can_spatial_shard_encode(
+    vae: Any, x: torch.Tensor, *, split_dim: str, world_size: int, patch_size: int = 1
+) -> bool:
+    """Whether ``x`` splits into exact, stride-aligned encoder shards.
+
+    ``x`` is already patchified when ``patch_size`` is 1. Otherwise it is the raw input that
+    ``patchify(x, patch_size)`` would turn into the encoder input; only its shape is read, so a
+    caller can decide before paying for the patchified copy.
+    """
     encoder = getattr(vae, "encoder", None)
-    if encoder is None or x.ndim != 5 or world_size <= 1:
+    if encoder is None or x.ndim != 5 or world_size <= 1 or patch_size < 1:
+        return False
+    if x.shape[-2] % patch_size or x.shape[-1] % patch_size:
         return False
     if not _quant_conv_is_pointwise(vae):
         return False
@@ -1339,7 +1348,7 @@ def can_spatial_shard_encode(vae: Any, x: torch.Tensor, *, split_dim: str, world
     stride = _encoder_shard_stride(vae, encoder)
     if stride is None:
         return False
-    return x.shape[_spatial_dim(split_dim)] % (world_size * stride) == 0
+    return x.shape[_spatial_dim(split_dim)] % (world_size * stride * patch_size) == 0
 
 
 def install_wan_spatial_shard_encode(vae: Any, group: dist.ProcessGroup, split_dim: str = "height") -> nn.Module:
@@ -1348,7 +1357,7 @@ def install_wan_spatial_shard_encode(vae: Any, group: dist.ProcessGroup, split_d
     The copy shares every parameter with ``vae.encoder``, so it costs no weight
     memory and follows device moves of the VAE. It is kept outside the module
     tree so ``state_dict`` and ``named_modules`` are unchanged. A given VAE
-    instance is bound to a single ``split_dim``.
+    instance is bound to a single ``split_dim`` and process group, as the decoder is.
     """
     _spatial_dim(split_dim)
     sharded = vae.__dict__.get("_vllm_omni_wan_spatial_shard_encoder")
@@ -1358,6 +1367,12 @@ def install_wan_spatial_shard_encode(vae: Any, group: dist.ProcessGroup, split_d
             raise ValueError(
                 "Wan spatial-shard VAE encoder was already built for "
                 f"{installed_split_dim!r} split; create a fresh VAE instance to use {split_dim!r} split."
+            )
+        # The halo modules and the moments all-gather are bound to the group the copy was built for.
+        if vae.__dict__["_vllm_omni_wan_spatial_shard_encode_group"] is not group:
+            raise ValueError(
+                "Wan spatial-shard VAE encoder was already built for a different process group; "
+                "create a fresh VAE instance to change groups."
             )
         return sharded
     encoder = getattr(vae, "encoder", None)
@@ -1388,6 +1403,7 @@ def install_wan_spatial_shard_encode(vae: Any, group: dist.ProcessGroup, split_d
 
     vae.__dict__["_vllm_omni_wan_spatial_shard_encoder"] = sharded
     vae.__dict__["_vllm_omni_wan_spatial_shard_encode_split_dim"] = split_dim
+    vae.__dict__["_vllm_omni_wan_spatial_shard_encode_group"] = group
     logger.info("Installed Wan VAE %s-sharded encode.", split_dim)
     return sharded
 
