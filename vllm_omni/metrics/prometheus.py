@@ -195,7 +195,7 @@ class OmniPrometheusMetrics:
             return
         _completion_family.labels(
             model_name=self._model_name,
-            finished_reason=finished_reason,
+            finished_reason=defs.normalize_bounded_label(finished_reason, defs.FINISHED_REASONS),
         ).inc()
         self._e2e_latency.observe(e2e_seconds)
 
@@ -213,7 +213,7 @@ class OmniPrometheusMetrics:
         _stage_gen_time_family.labels(
             model_name=self._model_name,
             stage=str(stage),
-            stage_type=stage_type,
+            stage_type=defs.normalize_bounded_label(stage_type, defs.STAGE_TYPES),
         ).observe(max(gen_time_s, 0.0))
 
     def observe_stage_in_queue(self, stage: int, in_queue_s: float) -> None:
@@ -253,7 +253,7 @@ class OmniPrometheusMetrics:
         _, family = _duplex_metric_families()
         family.labels(
             model_name=self._model_name,
-            reason=reason if reason in defs.DUPLEX_ADMISSION_REJECT_REASONS else "unknown",
+            reason=defs.normalize_bounded_label(reason, defs.DUPLEX_ADMISSION_REJECT_REASONS),
         ).inc()
 
     def observe_num_inference_steps(self, n_steps: int) -> None:
@@ -284,7 +284,7 @@ class OmniPrometheusMetrics:
             return
         _requests_failed_family.labels(
             model_name=self._model_name,
-            reason=reason or "unknown",
+            reason=defs.normalize_bounded_label(reason, defs.FAILURE_REASONS),
         ).inc()
 
     def observe_kv_wait(self, connector_type: str, kv_wait_s: float) -> None:

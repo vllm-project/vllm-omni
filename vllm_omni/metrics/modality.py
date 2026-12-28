@@ -169,9 +169,12 @@ class OmniModalityMetrics:
     def inc_speech_stream_aborted(self, reason: str) -> None:
         if not self._log_stats:
             return
-        if reason not in {"cancelled", "closed", "engine_dead", "error"}:
-            reason = "error"
-        _speech_stream_aborted_family.labels(model_name=self._model_name, reason=reason).inc()
+        bounded_reason = defs.normalize_bounded_label(
+            reason,
+            defs.SPEECH_STREAM_ABORT_REASONS,
+            default="error",
+        )
+        _speech_stream_aborted_family.labels(model_name=self._model_name, reason=bounded_reason).inc()
 
     def inc_speech_stream_completed(self) -> None:
         if self._log_stats:
@@ -223,7 +226,7 @@ class OmniModalityMetrics:
             model_name=self._model_name,
             stage=stage,
             replica=replica,
-            reason=reason or "unknown",
+            reason=defs.normalize_bounded_label(reason, defs.AUDIO_SKIPPED_REASONS),
         ).inc()
 
     # ---- Diffusion --------------------------------------------------------

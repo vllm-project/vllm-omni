@@ -57,4 +57,7 @@ class RealtimeVADMetrics:
 
     def error(self, reason: str) -> None:
         if self._log_stats:
-            _errors.labels(model_name=self._model_name, reason=reason).inc()
+            _errors.labels(
+                model_name=self._model_name,
+                reason=defs.normalize_bounded_label(reason, defs.REALTIME_VAD_ERROR_REASONS),
+            ).inc()

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from vllm_omni.metrics.prometheus import OmniPrometheusMetrics
     from vllm_omni.metrics.stats import StageRequestStats
 
-FAILURE_REASONS = frozenset({"client_abort", "client_disconnect", "stage_error", "unknown"})
+FAILURE_REASONS = metric_defs.FAILURE_REASONS
 DIFFUSION_METRICS_ONLY_REQUEST_ID = "__vllm_omni_diffusion_metrics__"
 
 
@@ -181,7 +181,7 @@ def observe_diffusion_finalize(
 
 def normalize_failure_reason(reason: str | None) -> str:
     """Map request failure details to the bounded metrics taxonomy."""
-    return reason if reason in FAILURE_REASONS else "unknown"
+    return metric_defs.normalize_bounded_label(reason, FAILURE_REASONS)
 
 
 def diffusion_scheduler_waiting_metrics(n_waiting: int) -> dict[str, int]:
