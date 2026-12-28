@@ -686,19 +686,23 @@ def test_get_diffusion_od_config_respects_revision_offline(tmp_path, monkeypatch
     monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
     monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
 
-    # Simulate an out-of-process stage without starting a worker or loading weights.
-    def mark_ready(_engine, _stage_init_timeout, startup_future):
+    def mark_ready(engine, _stage_init_timeout, startup_future):
+        engine.stage_metadata = DIFFUSION_ONLY_META
+        engine.stage_vllm_configs = [None]
         startup_future.set_result(None)
 
+    download = MagicMock(return_value=model_id)
+    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", download)
     monkeypatch.setattr(AsyncOmniEngine, "_bootstrap_orchestrator", mark_ready)
-    omni = object.__new__(AsyncOmni)
-    omni.engine = AsyncOmniEngine(model_id, revision=pinned_revision if pin_revision else None)
+    revision = pinned_revision if pin_revision else None
+    omni = AsyncOmni(model_id, revision=revision)
     try:
+        download.assert_called_once_with(model_id, revision=revision)
         od_config = omni.get_diffusion_od_config()
         assert od_config.model_class_name == ("QwenImageEditPlusPipeline" if pin_revision else "QwenImagePipeline")
         assert od_config.supports_multimodal_inputs is pin_revision
     finally:
-        omni.engine.shutdown()
+        omni.shutdown()
 
 
 @pytest.mark.asyncio
