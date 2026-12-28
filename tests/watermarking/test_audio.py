@@ -11,6 +11,7 @@ import soundfile
 import torch
 from vllm.utils.import_utils import PlaceholderModule
 
+from tests.helpers.media import get_asset_path
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_modality import OutputModalityNames
 from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor, AudioWatermarkerBase, audio_seal
@@ -311,6 +312,34 @@ def test_audioseal_rejects_unsupported_channel_layout() -> None:
         )
 
     watermarker.close()
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+@pytest.mark.parametrize("length", [24_000, 24_001], ids=["aligned", "partial-frame"])
+def test_audioseal_detects_completed_diffusion_audio(length: int) -> None:
+    """Detect the watermark on the returned clip, after any final padding is removed."""
+    pytest.importorskip("audioseal")
+    samples, rate = soundfile.read(get_asset_path("cosyvoice3/zero_shot_prompt.wav"), frames=length, dtype="float32")
+    assert rate == 24_000 and samples.shape == (length,)
+    output = OmniRequestOutput.from_diffusion(
+        request_id="clip",
+        images=[],
+        multimodal_output={"audio": samples.copy(), "audio_sample_rate": rate},
+        final_output_type="audio",
+        finished=True,
+    )
+    watermarker = AudioSealWatermarker()
+    try:
+        assert not watermarker.is_watermarked(AudioTensor(torch.from_numpy(samples)[None, None, :], rate))
+        assert watermark_outputs([output], {"audio": watermarker}) == set()
+        returned = output.multimodal_output["audio"]
+        assert returned.shape == samples.shape
+        assert output.multimodal_output["audio_sample_rate"] == rate
+        assert watermarker.is_watermarked(AudioTensor(torch.from_numpy(returned)[None, None, :], rate))
+    finally:
+        watermarker.close()
 
 
 @pytest.mark.local_model
