@@ -99,7 +99,7 @@ def test_thinker_capture_opt_out_from_deploy(thinker_runner, tmp_path, monkeypat
     thinker_runner._dummy_run.assert_not_called()
 
 
-@pytest.mark.parametrize(("stage", "value"), [("llm", "flase"), ("tts", False), ("code2wav", False)])
+@pytest.mark.parametrize(("stage", "value"), [("llm", "invalid"), ("tts", False), ("code2wav", False)])
 def test_invalid_prefill_graph_startup(thinker_runner, stage, value):
     from vllm_omni.platforms.npu.models import minicpmo_4_5_code2wav
 
