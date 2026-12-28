@@ -1979,14 +1979,52 @@ class MiniCPMO45Stage0DuplexRuntime:
         streams: tuple[torch.Stream, torch.Stream] | None = None,
     ) -> list[torch.Tensor | None]:
         """Encode one unit per request (distinct sessions); those the batched encoder takes share one pass."""
-        from ..minicpmo_whisper_paged import PagedWhisperPoolFullError, PagedWhisperSession
-
         results: list[torch.Tensor | None] = [None] * len(requests)
         encoder = self._batched_audio_encoder()
-        batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
         native_cache = getattr(self, "_colocated_npu_duplex", False)
-        legacy = native_cache and not self._whisper_paged_kv
-        for index, request in enumerate(requests):
+        overflow: list[tuple[int, _MiniCPMO45AudioEncodeRequest]] = []
+        self._encode_ready_audio(
+            list(enumerate(requests)),
+            results,
+            encoder,
+            streams,
+            legacy=native_cache and not self._whisper_paged_kv,
+            overflow=overflow,
+        )
+        if overflow:
+            native = self._native_audio_batch if len(overflow) > 1 else None
+            self._encode_ready_audio(overflow, results, native, None, legacy=True, overflow=None)
+        return results
+
+    def _native_audio_batch(self, chunks):
+        return self.thinker.get_audio_embedding_streaming_batch(chunks, native_cache=True)
+
+    def _encode_ready_audio(
+        self,
+        requests: list[tuple[int, _MiniCPMO45AudioEncodeRequest]],
+        results: list[torch.Tensor | None],
+        encoder: Callable | None,
+        streams: tuple[torch.Stream, torch.Stream] | None,
+        *,
+        legacy: bool,
+        overflow: list[tuple[int, _MiniCPMO45AudioEncodeRequest]] | None,
+    ) -> None:
+        from transformers.cache_utils import EncoderDecoderCache
+
+        from ..minicpmo_whisper_paged import PagedWhisperPoolFullError, PagedWhisperSession
+
+        native_cache = getattr(self, "_colocated_npu_duplex", False)
+        batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
+        for index, request in requests:
+            if (
+                native_cache
+                and not legacy
+                and encoder is not None
+                and isinstance(getattr(request.state, "audio_past_key_values", None), EncoderDecoderCache)
+            ):
+                assert overflow is not None
+                overflow.append((index, request))
+                continue
             chunk = (
                 self._batched_audio_chunk(request, native_cache=native_cache, legacy=legacy)
                 if encoder is not None and (not legacy or len(requests) > 1)
@@ -1997,7 +2035,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             else:
                 batched.append((index, request, chunk))
         if not batched:
-            return results
+            return
         groups = [batched]
         if native_cache:
             compatible: dict[tuple[object, ...], list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]]] = {}
@@ -2026,9 +2064,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                 except (RuntimeError, ValueError, TypeError, AttributeError) as exc:
                     if not native_cache or isinstance(exc, NPUGraphCaptureError):
                         raise
-                    if not isinstance(exc, PagedWhisperPoolFullError):
-                        self._batched_audio_encoder_fn = encoder = None
-                    logger.warning("MiniCPM-o paged Whisper batch failed; encoding per session", exc_info=True)
+                    if isinstance(exc, PagedWhisperPoolFullError) and not legacy and overflow is not None:
+                        overflow.extend((index, request) for index, request, _ in group)
+                        continue
+                    if overflow is not None:
+                        self._batched_audio_encoder_fn = None
+                    encoder = None
+                    logger.warning("MiniCPM-o Whisper batch failed; encoding per session", exc_info=True)
                 else:
                     for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
                         assert request.state is not None
@@ -2042,7 +2084,6 @@ class MiniCPMO45Stage0DuplexRuntime:
                     continue
             for index, request, _ in group:
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
-        return results
 
     def _batched_audio_encoder(self) -> Callable[[list[Any]], tuple[list[Any], list[Any]]] | None:
         encoder = getattr(self, "_batched_audio_encoder_fn", False)
@@ -2056,10 +2097,8 @@ class MiniCPMO45Stage0DuplexRuntime:
             if callable(batch) and callable(supported):
                 if getattr(self, "_colocated_npu_duplex", False):
                     if not self._whisper_paged_kv:
-                        from functools import partial
-
                         if supported(native_cache=True):
-                            encoder = partial(batch, native_cache=True)
+                            encoder = self._native_audio_batch
                     elif not getattr(thinker, "_enforce_eager", False) and supported(native_cache=True):
                         from vllm_omni.platforms.npu.models.minicpmo_whisper_paged_graph import (
                             PAGED_GRAPH_BATCHES,
@@ -2123,7 +2162,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         if legacy:
             from transformers.cache_utils import EncoderDecoderCache
 
-            expected_cache = EncoderDecoderCache
+            expected_cache = (EncoderDecoderCache, PagedWhisperSession)
         else:
             expected_cache = PagedWhisperSession if native_cache else StreamingAudioKVCache
         if request.state is None or (
@@ -2145,6 +2184,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         prefix = 0 if int(getattr(feature, "chunk_idx", 0)) == 0 else 2
         if legacy and (features.shape[-1] + 1) // 2 - prefix // 2 - 1 != 50:
             return None
+        if legacy and isinstance(cache, PagedWhisperSession):
+            cache = cache.to_legacy_cache()
         # Same extra-context frames the per-session call passes.
         return StreamingAudioChunk(
             features=features,

@@ -590,14 +590,19 @@ def test_paged_pool_pressure_only_falls_back_for_affected_group(mocker):
 
 
 @pytest.mark.cpu
-def test_disabled_paging_keeps_native_batch_across_chunks(mocker):
+@pytest.mark.parametrize("pool_full", [True, False])
+def test_native_batch_across_chunks_without_free_pages(mocker, pool_full):
     from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 
     from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_whisper_paged
 
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = True
-    runtime._whisper_paged_kv = False
+    runtime._whisper_paged_kv = pool_full
+    if pool_full:
+        paged = runtime._batched_audio_encoder_fn = mocker.Mock(
+            side_effect=minicpmo_whisper_paged.PagedWhisperPoolFullError()
+        )
     runtime._audio_graph_attempted = True
     pool = mocker.patch.object(minicpmo_whisper_paged, "PagedWhisperHistory")
     single = mocker.patch.object(runtime, "_stage_audio_embeddings")
@@ -615,3 +620,6 @@ def test_disabled_paging_keeps_native_batch_across_chunks(mocker):
     assert [c.cache for c in batch.call_args.args[0]] == caches
     single.assert_not_called()
     pool.assert_not_called()
+    if pool_full:
+        paged.assert_called_once()
+        assert runtime._batched_audio_encoder_fn is paged
