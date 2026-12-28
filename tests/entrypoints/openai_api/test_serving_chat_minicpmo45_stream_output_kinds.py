@@ -51,10 +51,11 @@ def test_thinker_forced_final_only_talker_stays_delta(serving_chat):
     assert out[1].output_kind is RequestOutputKind.DELTA
 
 
-def test_typed_stages_force_thinker_final_only(serving_chat):
+@pytest.mark.parametrize("arch", [MINICPMO45_ARCH, "MiniCPMO55OmniForConditionalGeneration"])
+def test_typed_stages_force_thinker_final_only(serving_chat, arch):
     serving_chat.engine_client = SimpleNamespace(
         stage_configs=[
-            _typed_stage(MINICPMO45_ARCH, "llm"),
+            _typed_stage(arch, "llm"),
             _typed_stage(MINICPMO45_ARCH, "tts"),
         ]
     )

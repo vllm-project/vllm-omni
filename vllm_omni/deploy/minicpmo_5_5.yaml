@@ -1,4 +1,3 @@
-# Select the deployment at startup. The thinker profile is text-only duplex.
 profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,duplex}
 session_mode: ${modes.${profile}.session_mode}
 pipeline: ${modes.${profile}.pipeline}
@@ -131,7 +130,6 @@ modes:
             rope_parameters:
               mrope_section: null
           duplex_talker_nonterminal_graph: true
-          # Optional early-stop replay for opening and closing blocks.
           duplex_talker_unit_graph: false
           duplex_talker_backbone_graph: true
         max_num_seqs: ${duplex_session.max_sessions}
@@ -277,7 +275,6 @@ modes:
         env:
           CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: '50'
 
-  # The original TP2 Thinker remains available on smaller GPUs.
   thinker:
     session_mode: duplex
     pipeline: minicpmo_5_5_thinker_only

@@ -13,6 +13,8 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.request import Request, RequestStatus
 
+from vllm_omni.model_executor.models.minicpmo_4_5.config import minicpmo_pipeline_policy
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
@@ -24,7 +26,6 @@ logger = init_logger(__name__)
 _HELD_DECODE_STEP = sys.maxsize
 _ROTATION_CONFIG_KEY = "minicpmo_duplex_split_prefill_decode"
 _ADMISSION_CONFIG_KEY = "minicpmo_duplex_max_prefill_admissions"
-_DUPLEX_THINKERS = frozenset({"MiniCPMO45OmniForConditionalGeneration", "MiniCPMO55OmniForConditionalGeneration"})
 
 
 class LocalPDRotator:
@@ -50,7 +51,7 @@ class LocalPDRotator:
         model = getattr(vllm_config, "model_config", None)
         eligible = (
             model is not None
-            and getattr(model, "model_arch", None) in _DUPLEX_THINKERS
+            and minicpmo_pipeline_policy(getattr(model, "model_arch", None)).pd_rotation
             and getattr(model, "model_stage", None) == "llm"
             and getattr(model, "session_mode", None) == "duplex"
         )

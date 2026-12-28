@@ -53,6 +53,7 @@ from vllm_omni.metrics.modality import (
     observe_audio_first_packet,
     observe_audio_streaming_finalize,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.config import minicpmo_pipeline_policy
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO45_REFERENCE_AUDIO_KEY
 from vllm_omni.model_extras import (
     build_text_to_image_prompt,
@@ -336,10 +337,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_stage = cls._stage_get(engine_args, "model_stage")
         return model_arch, model_stage
 
-    def _has_minicpmo45_stage(self) -> bool:
+    def _supports_minicpmo_reference_audio(self) -> bool:
         for stage in getattr(self.engine_client, "stage_configs", []) or []:
             model_arch, _ = self._stage_model_metadata(stage)
-            if model_arch in ("MiniCPMO45OmniForConditionalGeneration", "MiniCPMO55OmniForConditionalGeneration"):
+            if minicpmo_pipeline_policy(model_arch).reference_audio:
                 return True
         return False
 
@@ -409,7 +410,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         engine_prompt: TokPrompt,
         request: ChatLikeRequest | ResponsesRequest,
     ) -> None:
-        if not self._has_minicpmo45_stage():
+        if not self._supports_minicpmo_reference_audio():
             return
 
         reference_audio_source = getattr(request, "ref_audio", None)
@@ -426,7 +427,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if reference_audio_source is None:
             return
         if not isinstance(reference_audio_source, str):
-            raise ValueError("MiniCPM-o 4.5 chat ref_audio must be a URI string")
+            raise ValueError("MiniCPM-o chat ref_audio must be a URI string")
 
         model_config = self.model_config
         media_connector = MediaConnector(
@@ -463,7 +464,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 continue
 
             model_arch, model_stage = self._stage_model_metadata(stage)
-            if model_arch in ("MiniCPMO45OmniForConditionalGeneration", "MiniCPMO55OmniForConditionalGeneration"):
+            if minicpmo_pipeline_policy(model_arch).stream_output:
                 if model_stage == "llm":
                     model_config = getattr(self.engine_client, "model_config", None)
                     if (

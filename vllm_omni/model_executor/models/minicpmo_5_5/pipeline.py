@@ -9,6 +9,7 @@ from vllm_omni.config.stage_config import (
     StagePipelineConfig,
 )
 from vllm_omni.config.yaml_util import load_yaml_config
+from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO55_ARCH
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 
 
@@ -18,7 +19,7 @@ def _is_o55(config: object) -> bool:
 
 MINICPMO_5_5_THINKER_ONLY_PIPELINE = PipelineConfig(
     model_type="minicpmo_5_5_thinker_only",
-    model_arch="MiniCPMO55OmniForConditionalGeneration",
+    model_arch=MINICPMO55_ARCH,
     hf_config_predicate=_is_o55,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin.MiniCPMO55DuplexPlugin",
     stages=(
@@ -98,6 +99,6 @@ def resolve_minicpmo_5_5_pipeline(hf_config: object | None) -> PipelineConfig | 
     }[selected]
     return replace(
         pipeline,
-        hf_architectures=("MiniCPMO", "MiniCPMO5_5", "MiniCPMO55OmniForConditionalGeneration"),
+        hf_architectures=("MiniCPMO", "MiniCPMO5_5", MINICPMO55_ARCH),
         default_deploy_config_name=name,
     )

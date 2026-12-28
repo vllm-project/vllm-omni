@@ -95,10 +95,15 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def _stage_audio_embeddings_batch(self, requests, *, streams=None):
         encode = super()._stage_audio_embeddings_batch
-        if self._silent_prefix is not None and len(requests) == 1 and self._batched_audio_encoder() is not None:
+        prefix = self._silent_prefix
+        if prefix is None:
+            return encode(requests, streams=streams)
+        if len(requests) == 1 and self._batched_audio_encoder() is not None:
             chunk = self._batched_audio_chunk(requests[0])
             if chunk is not None:
-                return self._silent_prefix.encode(requests[0], chunk, lambda: encode(requests, streams=streams))
+                return prefix.encode(requests[0], chunk, lambda: encode(requests, streams=streams))
+        for request in requests:
+            prefix.take_cursor(request.state)
         return encode(requests, streams=streams)
 
     def _sync_session_runtime_config(self, state, runtime_config):

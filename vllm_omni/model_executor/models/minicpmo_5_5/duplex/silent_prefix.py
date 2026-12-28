@@ -28,20 +28,26 @@ class SilentPrefix:
     def __init__(self):
         self.units: list[_Unit] = []
 
+    @staticmethod
+    def take_cursor(state):
+        cursor = getattr(state, "_silent_prefix_cursor", None)
+        if cursor is not None:
+            state._silent_prefix_cursor = None
+        return cursor
+
     def encode(self, request, chunk, encode):
         state = request.state
         index = state.audio_encoder_chunk_idx
         kv = chunk.cache
+        cursor = self.take_cursor(state)
         if index == 0:
             if kv is not None:
                 return encode()
             start = 0
         else:
-            cursor = getattr(state, "_silent_prefix_cursor", None)
             if kv is None or not cursor or cursor != (kv, index, kv.length):
                 return encode()
             start = kv.length
-        state._silent_prefix_cursor = None
         x = chunk.features
         if (
             index >= 30

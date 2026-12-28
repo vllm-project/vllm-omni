@@ -2880,6 +2880,9 @@ the selected pipeline from the same file as an explicit launch.
 The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
 The default `duplex` mode
 reuses the MiniCPM-o 4.5 transport and session lifecycle.
+The two model versions declare local prefill/decode rotation, reference
+audio and chat streaming independently in the shared MiniCPM-o config.
+Only the duplex Thinker uses rotation.
 `MiniCPMO55DuplexPlugin.plan_append` reserves tokens for each unsliced
 frame grid and, when `slot_protocol` is enabled, for the slot boundaries
 that Stage 0 inserts. Consecutive frames share one video slot. Without
@@ -3021,8 +3024,10 @@ exactly matching silent log-mel frames, the worker can copy the stored
 embedding and new KV rows into the session's own buffers. Every unit
 still advances the streaming processor and the Thinker. After any
 non-silent input, cache discontinuity or different layout, the session
-uses the normal encoder. Conversation and synthesis state stay local
-to each session.
+uses the normal encoder. A batched call clears the prefix cursor for
+each participating session before encoding. A singleton consumes its
+cursor even on a miss, so it cannot keep a retired KV buffer alive.
+Conversation and synthesis state stay local to each session.
 
 In tool sessions a spoken slot with no condition ends at the Thinker.
 The `<|tts_pad|>` token is a Talker condition. It travels with its own

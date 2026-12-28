@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -60,8 +61,10 @@ def test_speech_or_untracked_history_stops_reuse():
     _step(prefix, b, speech=True)
     _step(prefix, b)
     _step(prefix, c, expect_hit=True)
+    previous = weakref.ref(c.audio_past_key_values._buffer)
     c.audio_past_key_values = b.audio_past_key_values
     _step(prefix, c)
+    assert previous() is None
     assert c.audio_past_key_values.length == 200
     assert len(prefix.units) == 3
 
@@ -90,10 +93,15 @@ def test_worker_only_reuses_matching_singleton_features():
         features = {"audio_features": torch.full((1, 80, 102), -1.5), "audio_feature_lens": [torch.tensor([length])]}
         return SimpleNamespace(state=_state(), batch_feature=features)
 
-    worker._stage_audio_embeddings_batch([request()])
-    hit = request()
+    first, hit = request(), request()
+    worker._stage_audio_embeddings_batch([first])
     worker._stage_audio_embeddings_batch([hit])
     assert hit.state.audio_past_key_values.length == 50
     worker._stage_audio_embeddings_batch([request(101)])
-    worker._stage_audio_embeddings_batch([request(), request()])
+    batch = [first, hit]
+    previous = [weakref.ref(req.state.audio_past_key_values._buffer) for req in batch]
+    for req in batch:
+        req.state.audio_encoder_chunk_idx += 1
+    worker._stage_audio_embeddings_batch(batch)
+    assert all(buffer() is None for buffer in previous)
     assert calls == [1, 1, 2]

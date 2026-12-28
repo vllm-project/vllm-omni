@@ -336,8 +336,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 return sampler.listen
             if not state.current_turn_ended:
                 return sampler.speak
-            # Camera frames with silent audio must not reopen an idle turn.
-            # Stage 0 marks speech and standalone vision as pending until answered.
             if (
                 payload.get("is_speech") is False
                 and not state.tools_enabled
