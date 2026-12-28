@@ -110,6 +110,60 @@ def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
     assert run.call_args.kwargs["run_model"] is replay
 
 
+def test_static_shape_backend_blocks_talker_fused_frame_without_tnd_pse_shift():
+    import torch
+
+    from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+    from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
+
+    impl = object.__new__(OmniStaticShapeAttentionBackendImpl)
+    impl._omni_capacity = 4096
+    impl.use_bnsd_kv_cache = False
+    assert impl.supports_tnd_pse_shift is True
+
+    impl.use_bnsd_kv_cache = True
+    assert impl.supports_tnd_pse_shift is False
+
+    impl.use_bnsd_kv_cache = False
+    impl._omni_capacity = 0
+    assert impl.supports_tnd_pse_shift is False
+
+    metadata = types.SimpleNamespace(talker_fused_frame=(None, None, 512))
+    with pytest.raises(RuntimeError, match=r"TND\+pse_shift"):
+        impl.forward_impl(None, None, None, None, metadata, None)
+
+    first = types.SimpleNamespace(
+        slot_mapping=torch.zeros(16, dtype=torch.long),
+        seq_lens_device=torch.ones(2, dtype=torch.int32),
+        block_tables=torch.zeros((2, 4), dtype=torch.int32),
+    )
+    runner = types.SimpleNamespace(
+        vllm_config=types.SimpleNamespace(
+            cache_config=types.SimpleNamespace(block_size=128),
+            compilation_config=types.SimpleNamespace(
+                static_forward_context={"layer": types.SimpleNamespace(impl=impl)}
+            ),
+        )
+    )
+    talker = types.SimpleNamespace(_tts_config=types.SimpleNamespace(num_attention_heads=4), _codec_eos_id=1)
+    embeds = torch.zeros(32, 8, dtype=torch.bfloat16)
+    positions = torch.zeros(32, dtype=torch.long)
+    with pytest.raises(ValueError, match="static paged TND"):
+        minicpmo_talker_batched_decode.CompactGraph(
+            runner, talker, first, {"layer": first}, embeds, positions, 2, 512, 32
+        )
+    live = types.SimpleNamespace(
+        embeds=embeds[:16],
+        positions=positions[:16],
+        slots=first.slot_mapping[:16],
+        lengths=first.seq_lens_device[:1],
+        blocks=first.block_tables[:1],
+        metadata={"layer": first},
+    )
+    with pytest.raises(ValueError, match="static FIA"):
+        minicpmo_talker_fused_decode.TalkerFusedGraph(runner, talker, live, capacity=512)
+
+
 def test_decode_width_outside_k_window_declines():
     # Uniform 8x1024 batch (warmup/sizing booked at prompt length): benign.
     spans = [(i * 1024, (i + 1) * 1024) for i in range(8)]

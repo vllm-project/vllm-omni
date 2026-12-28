@@ -780,6 +780,7 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
 
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     sources = (
+        "vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py",
         "vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py",
         "vllm_omni/platforms/npu/models/minicpmo_worker.py",
         "vllm_omni/platforms/npu/models/minicpmo_runner.py",

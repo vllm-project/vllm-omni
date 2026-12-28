@@ -45,6 +45,8 @@ _RETIRED_PREFILL_DECODE_OPTIONS = {
 
 
 def _supports_talker_fused_frame(config: VllmConfig) -> bool:
+    """Return True when the Talker can capture TND attention with ``pse_shift``."""
+    # Ascend 950 FIA rejects pse_shift with the TND layout (EZ0037); keep per-frame replay there.
     return is_minicpmo_talker(config) and not is_a5()
 
 

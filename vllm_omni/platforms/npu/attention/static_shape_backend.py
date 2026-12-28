@@ -41,8 +41,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
 )
-from vllm_ascend.utils import is_950
 
+from vllm_omni.platforms.npu import is_a5
 from vllm_omni.platforms.npu.attention import static_shape_decode, static_shape_prefill
 
 logger = init_logger(__name__)
@@ -61,9 +61,8 @@ class OmniStaticShapeMetadataBuilder(AscendAttentionMetadataBuilder):
             self.vllm_config.cache_config.block_size,
         )
         spec = getattr(self.vllm_config, "speculative_config", None)
-        self._omni_max_q_len = 1
-        if spec is not None and getattr(spec, "num_speculative_tokens", 0):
-            self._omni_max_q_len = 1 + int(spec.num_speculative_tokens)
+        num_spec = getattr(spec, "num_speculative_tokens", None) if spec is not None else None
+        self._omni_max_q_len = 1 + int(num_spec) if num_spec else 1
         # The runtime bucket is part of the dispatch key: it is only answerable
         # where decode steps run as one FULL graph (FULL / FULL_DECODE_ONLY /
         # FULL_AND_PIECEWISE), because those are the only modes that capture
@@ -184,7 +183,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         # ordinary ACL decode graphs for this platform so their attention
         # parameters are updated for every replay instead of selecting the
         # unsupported fixed-KV path.
-        if self._omni_capacity and is_950():
+        if self._omni_capacity and is_a5():
             logger.info_once(
                 "Ascend 950: fixed-KV TND+pse_shift attention is unavailable; "
                 "using ordinary updatable ACL decode graphs"
@@ -206,9 +205,8 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         # does not already exist cannot be allocated during capture -- it would
         # come out of the graph's private pool.
         spec = getattr(self.vllm_config, "speculative_config", None)
-        max_q_len = 1
-        if spec is not None and getattr(spec, "num_speculative_tokens", 0):
-            max_q_len = 1 + int(spec.num_speculative_tokens)
+        num_spec = getattr(spec, "num_speculative_tokens", None) if spec is not None else None
+        max_q_len = 1 + int(num_spec) if num_spec else 1
         self._omni_q_lens = tuple(range(1, max_q_len + 1))
         if self._omni_capacity:
             # At model load, not during capture: an allocation made while a graph
@@ -271,6 +269,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         if _EXTRA_CTX.is_draft_model:
             return False
         capacity = static_shape_decode.current_capacity()
+        assert capacity is not None
         if capacity is None or capacity not in self._omni_buckets:
             return False
         if block_size * block_table.shape[1] < capacity:
@@ -326,6 +325,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         graph refreshes for itself.
         """
         capacity = static_shape_decode.current_capacity()
+        assert capacity is not None
         rows = len(attn_metadata.actual_seq_lengths_q)
         q_len = self._uniform_query_len(attn_metadata) or 1
         pse_all = static_shape_decode.get_pse_buffer(
@@ -424,6 +424,11 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         torch_npu.npu_fused_infer_attention_score.out(workspace=workspace, out=[output, lse], **fia_kwargs)
         return output.view(bucket, self.num_heads, self.head_size), bucket
 
+    @property
+    def supports_tnd_pse_shift(self) -> bool:
+        """Whether this layer supports paged TND FIA with a ``pse_shift`` bias."""
+        return bool(self._omni_capacity) and not self.use_bnsd_kv_cache
+
     def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
         if getattr(attn_metadata, "talker_prefill_exact", False):
             hidden, _ = self._static_shape_prefill_fia(
@@ -433,6 +438,10 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         fused = getattr(attn_metadata, "talker_fused_frame", None)
         if fused is None:
             return super().forward_impl(query, key, value, kv_cache, attn_metadata, output)
+        if not self.supports_tnd_pse_shift:
+            raise RuntimeError(
+                "talker_fused_frame requires static paged TND+pse_shift attention support on this device"
+            )
         bias, lse, capacity = fused
         rows = int(query.shape[0])
         key, value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata, kv_cache)

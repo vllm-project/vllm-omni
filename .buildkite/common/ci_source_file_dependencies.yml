@@ -344,6 +344,7 @@ x-minicpmo-4-5-perf: &minicpmo_perf
 
 x-minicpmo-4-5-ascend: &minicpmo_4_5_ascend
   - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
+  - vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py
   - vllm_omni/platforms/npu/minicpmo_shared_kv.py
   - vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py
   - vllm_omni/platforms/npu/models/minicpmo_worker.py

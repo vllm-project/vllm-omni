@@ -20,7 +20,7 @@ replica per stage and supports both endpoints on the same server.
 | PyTorch and torch-npu | 2.13.0+cpu and 2.13.0.post1+dev20261216 |
 | Triton-Ascend and Transformers | 3.6.0+dev20261215 and 5.19.0 |
 | vLLM and vLLM-Ascend | 0.36.0 (`770a0d5ea`) and the A5 build (`3f7a35b5c`) |
-| vLLM-Omni | Runtime tested at `4a6afac0e` |
+| vLLM-Omni | `main` (including [PR #13116](https://github.com/vllm-project/vllm-omni/pull/13116)) |
 
 Follow the [NPU installation guide](../../docs/getting_started/installation/npu/npu.inc.md)
 and install the [Code2Wav dependencies](../../examples/online_serving/minicpmo/README.md#installation).
@@ -30,11 +30,14 @@ shards at revision `57e2a63b47677b063558c717054de405d88a43d1`.
 
 ## Start the server
 
-Expose one NPU and run from the repository root. The timeouts allow for
-first-start compilation. With `--omni`, vLLM delegates to the same CLI as
-the tested `vllm-omni serve` entry point.
+Expose one NPU (for example via `ASCEND_RT_VISIBLE_DEVICES=0`) and run from the
+repository root. The timeouts allow for first-start compilation. With `--omni`,
+vLLM delegates to the same CLI as the tested `vllm-omni serve` entry point.
 
 ```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+export MODEL=/path/to/MiniCPM-o-4_5
+
 vllm serve "$MODEL" --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml \
   --host 127.0.0.1 --port 19356 --stage-init-timeout 1200 --init-timeout 1600 --log-stats
