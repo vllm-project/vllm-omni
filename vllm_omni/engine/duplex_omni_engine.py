@@ -43,6 +43,7 @@ from vllm_omni.engine.duplex.plugin import (
     load_duplex_plugin,
     validate_duplex_replica_policy,
 )
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.messages import EngineQueueMessage
 from vllm_omni.engine.orchestrator import OrchestratorBase
 from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
@@ -73,6 +74,8 @@ class DuplexOmniEngine(AsyncOmniEngine):
     #: Local startup warmup uses the same ownership and budget as session admission.
     duplex_frontend_group_count: int
     duplex_frontend_max_sessions: int
+    #: The sessions' weight-sync fence, armed by the frontend around a weight update.
+    duplex_weight_sync_fence: DuplexWeightSyncFence
 
     # Any: **kwargs is forwarded verbatim to ``OmniEngineBase.__init__``.
     def __init__(self, model: str, *, duplex_audio_encoder: EncodeAudio, **kwargs: Any) -> None:
@@ -141,6 +144,7 @@ class DuplexOmniEngine(AsyncOmniEngine):
             frontend_index=int(client_config.get("client_index", 0)),
             **orchestrator_kwargs,
         )
+        self.duplex_weight_sync_fence = orchestrator.session_manager.weight_sync_fence
         placement = orchestrator.replica_placement
         self.duplex_frontend_group_count = placement.live_group_count if placement is not None else 1
         self.duplex_frontend_max_sessions = orchestrator.session_manager.admission_limit

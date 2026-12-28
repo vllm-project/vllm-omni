@@ -23,7 +23,7 @@ def validate_worker_omni_connector(
     from vllm_omni.worker.omni_connector_model_runner_mixin import (
         OmniConnectorModelRunnerMixin,
     )
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
     if not isinstance(model_runner_cls, type) or not issubclass(
         model_runner_cls,

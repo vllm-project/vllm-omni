@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
+import vllm.envs as envs
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.model_executor.determinism.batch_invariant import addmm_out_batch_invariant, mm_batch_invariant
 
 
 class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
@@ -24,6 +28,8 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
 
     lora_a_stacked: tuple[torch.Tensor, ...]
     lora_b_stacked: tuple[torch.Tensor, ...]
+
+    _omni_lora_expand: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None
 
     # Mask saved while the adapter is suspended; None means "not suspended".
     _diffusion_lora_suspended_slices: tuple[bool, ...] | None = None
@@ -58,6 +64,7 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         modules = object.__getattribute__(self, "_modules")
         base_layer = modules.get("base_layer") or object.__getattribute__(self, "__dict__").get("base_layer")
         object.__setattr__(self, "_diffusion_base_layer_ref", base_layer)
+        self._omni_lora_expand = vars(base_layer).get("_omni_lora_expand") if base_layer is not None else None
         n_slices = getattr(self, "n_slices", 1)
         self._diffusion_lora_active_slices = (False,) * int(n_slices)
         self._diffusion_lora_suspended_slices = None
@@ -163,6 +170,13 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
                 f"lora_b_stacked={len(self.lora_b_stacked)}"
             )
 
+        # cuBLAS picks its kernel from the row count, so the same row can round
+        # differently when a call carries fewer rows, for example a forward
+        # that reuses cached condition tokens. VLLM_BATCH_INVARIANT switches
+        # both GEMMs to fixed-tile kernels whose result per row does not
+        # depend on the row count.
+        batch_invariant = envs.VLLM_BATCH_INVARIANT and x_flat.is_cuda
+
         offset = 0
         for slice_idx, slice_size in enumerate(output_slices):
             if active_slices is not None and slice_idx < len(active_slices) and not active_slices[slice_idx]:
@@ -180,7 +194,14 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
             #   buffer = (x @ A.T)
             #   y += buffer @ B.T
             epilogue_scale = getattr(self, "_diffusion_lora_epilogue_scale", None)
-            buffer = (x_flat if epilogue_scale is None else x_flat.to(A.dtype)) @ A.t()
+            if epilogue_scale is None:
+                shrink_input = x_flat
+            else:
+                shrink_input = x_flat.to(A.dtype)
+            if batch_invariant:
+                buffer = mm_batch_invariant(shrink_input, A.t())
+            else:
+                buffer = shrink_input @ A.t()
             y_slice = y_flat[:, offset : offset + slice_size]
 
             # In inference, accumulate the expand GEMM directly into the base
@@ -188,12 +209,22 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
             # result of the following elementwise addition. ``out=`` does not
             # support autograd, so training keeps the functional fallback.
             if not torch.is_grad_enabled() and y_slice.dtype == buffer.dtype == B.dtype:
-                if epilogue_scale is None:
+                if batch_invariant:
+                    if epilogue_scale is None:
+                        addmm_out_batch_invariant(y_slice, buffer, B.t(), out=y_slice)
+                    else:
+                        addmm_out_batch_invariant(y_slice, buffer, B.t(), alpha=epilogue_scale, out=y_slice)
+                elif epilogue_scale is None and self._omni_lora_expand is not None:
+                    self._omni_lora_expand(y_slice, buffer, B)
+                elif epilogue_scale is None:
                     torch.addmm(y_slice, buffer, B.t(), out=y_slice)
                 else:
                     torch.addmm(y_slice, buffer, B.t(), alpha=epilogue_scale, out=y_slice)
             else:
-                delta = buffer @ B.t()
+                if batch_invariant:
+                    delta = mm_batch_invariant(buffer, B.t())
+                else:
+                    delta = buffer @ B.t()
                 if epilogue_scale is not None:
                     if epilogue_scale != 1.0:
                         delta = delta * epilogue_scale

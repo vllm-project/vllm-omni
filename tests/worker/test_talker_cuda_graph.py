@@ -407,6 +407,44 @@ def test_capture_gc_guard_preserves_state_without_collecting(monkeypatch, enable
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("fail", [False, True])
+def test_capture_after_warmup_pauses_gc(monkeypatch, mocker, fail: bool):
+    import gc
+
+    from vllm_omni.worker.talker_cuda_graph import capture_after_warmup
+
+    monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *_a, **_k: nullcontext())
+
+    gc_states: list[bool] = []
+
+    def forward():
+        gc_states.append(gc.isenabled())
+        if fail and len(gc_states) == 2:
+            raise RuntimeError("capture failed")
+        return "ok"
+
+    initial = gc.isenabled()
+    try:
+        gc.enable()
+        if fail:
+            with pytest.raises(RuntimeError, match="capture failed"):
+                capture_after_warmup(torch.device("cpu"), forward, lambda _s: None, None)
+        else:
+            _, output = capture_after_warmup(torch.device("cpu"), forward, lambda _s: None, None)
+            assert output == "ok"
+        gc_after = gc.isenabled()
+    finally:
+        gc.enable() if initial else gc.disable()
+
+    assert gc_states == [True, False]
+    assert gc_after
+
+
+@pytest.mark.cpu
 def test_fused_rejects_invalid_frame_count_without_advancing_state():
     state = _State()
     narrow = _narrow(state, frames=0)

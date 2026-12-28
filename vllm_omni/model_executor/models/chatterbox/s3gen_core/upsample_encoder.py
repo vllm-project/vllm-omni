@@ -275,7 +275,7 @@ class UpsampleConformerEncoder(torch.nn.Module):
         """The encoder's output width, which the flow's projection reads."""
         return self._output_size
 
-    def forward(self, xs: torch.Tensor, xs_lens: torch.Tensor) -> torch.Tensor:
+    def forward(self, xs: torch.Tensor, xs_lens: torch.Tensor, *, all_valid: bool = False) -> torch.Tensor:
         """Upstream's ``forward`` with the padding zeroed.
 
         Upstream masks the token embeddings but not the encoder's own input
@@ -292,10 +292,24 @@ class UpsampleConformerEncoder(torch.nn.Module):
         Args:
             xs (torch.Tensor): Shape (B, T, 512), the token embeddings; padded positions are zeroed after ``embed``.
             xs_lens (torch.Tensor): Shape (B,), each row's token count.
+            all_valid (bool): True when every row has length ``xs.shape[1]`` (no padding).
 
         Returns:
             torch.Tensor: Shape (B, 2T, 512).
         """
+        if all_valid:
+            empty_mask = torch.ones((0, 0, 0), dtype=torch.bool, device=xs.device)
+            xs, pos_emb, _ = self.embed(xs, empty_mask)
+            xs = self.pre_lookahead_layer(xs)
+            for layer in self.encoders:
+                xs, _, _, _ = layer(xs, empty_mask, pos_emb, empty_mask)
+            xs, xs_lens = self.up_layer(xs.transpose(1, 2).contiguous(), xs_lens)
+            xs = xs.transpose(1, 2).contiguous()
+            xs, pos_emb, _ = self.up_embed(xs, empty_mask)
+            for layer in self.up_encoders:
+                xs, _, _, _ = layer(xs, empty_mask, pos_emb, empty_mask)
+            return self.after_norm(xs)
+
         masks = ~make_pad_mask(xs_lens, xs.shape[1]).unsqueeze(1)
         xs, pos_emb, masks = self.embed(xs, masks)
         xs = self.pre_lookahead_layer(xs * masks.transpose(1, 2).to(xs))
