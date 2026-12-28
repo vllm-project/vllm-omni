@@ -203,13 +203,10 @@ class HiggsAudioV3TalkerForConditionalGeneration(nn.Module):
     with MusicGen-style delay pattern sampling and audio feedback embedding.
     """
 
-    # Tell the AR runner to call model.sample() instead of the stock sampler.
-    prefer_model_sampler: bool = True
     # Tell the runner to call postprocess() to emit per-step audio codes.
     have_multimodal_outputs: bool = True
     mrv2_forward_returns_tensor = True
     has_postprocess: bool = False
-    skips_model_sampler_output_token_history: bool = True
     postprocess_uses_hidden_states: bool = False
     postprocess_uses_multimodal_outputs: bool = False
     postprocess_uses_req_infos: bool = False

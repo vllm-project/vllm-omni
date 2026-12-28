@@ -46,6 +46,7 @@ def producer(monkeypatch, mooncake_clock):
     # Drained by get_transfer_results alongside finished_sending_reqs.
     worker.finished_recving_reqs = set()
     worker._failed_recv_reqs = queue.Queue()
+    worker._received_kv_checksums = queue.Queue()
     worker.transfer_topo = SimpleNamespace(
         handshake_target_ranks=lambda size: list(range(size)),
         total_num_kv_heads=1,
@@ -58,6 +59,9 @@ def producer(monkeypatch, mooncake_clock):
     worker.region_shared_groups = []
     worker.region_row_offsets = []
     worker.use_mla = False
+    # The pin reports whether the speculator projects context KV in the layout
+    # it sends to D; this producer runs no speculator.
+    worker.projects_draft_context_kv = False
     worker.kv_cache_config = SimpleNamespace(has_mamba_layers=False)
     worker._validate_head_resharding_layout = Mock(return_value=None)
     worker.reqs_need_send, worker.finished_sending_reqs = {}, set()

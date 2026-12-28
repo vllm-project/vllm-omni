@@ -43,18 +43,10 @@ def make_kv_cache_manager(block_size: int) -> KVCacheManager:
 
 
 def bind_omits_transfer_helpers(sched) -> None:
-    """Bind the real omit helpers so a MagicMock scheduler does not skip save_async.
-
-    MagicMock is truthy, so an unbound ``_request_omits_chunk_transfer_to_next_stage``
-    silently skips the chunk put.
-    """
+    """Use the actual stage-final metadata when evaluating KV transfer."""
     sched._omits_kv_transfer_cache = {}
     sched._omni_final_stage_flags = MethodType(OmniARScheduler._omni_final_stage_flags, sched)
     sched._request_omits_kv_transfer_to_next_stage = MethodType(
         OmniARScheduler._request_omits_kv_transfer_to_next_stage,
-        sched,
-    )
-    sched._request_omits_chunk_transfer_to_next_stage = MethodType(
-        OmniARScheduler._request_omits_chunk_transfer_to_next_stage,
         sched,
     )

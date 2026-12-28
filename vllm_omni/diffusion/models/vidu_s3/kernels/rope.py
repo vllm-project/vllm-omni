@@ -17,7 +17,7 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_device, is_gpu_tensor
+from ..utils import is_accelerator_device
 
 
 class RotaryPhases(NamedTuple):
@@ -328,7 +328,7 @@ def video_rotary(
     pinned: bool = False,
 ) -> RotaryPhases:
     """Build all T/H/W tables in one launch, in frame/row/column raster order."""
-    if device.type != "npu" and not is_gpu_device(device):
+    if not is_accelerator_device(device):
         raise ValueError("RoPE requires a GPU device or an Ascend NPU device")
     if head_dim <= 0 or head_dim % 16:
         raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
@@ -381,7 +381,7 @@ def temporal_rotary(
     dtype: torch.dtype = torch.float32,
 ) -> RotaryPhases:
     """Build an audio interval or a one-row full-head segment table."""
-    if device.type != "npu" and not is_gpu_device(device):
+    if not is_accelerator_device(device):
         raise ValueError("RoPE requires a GPU device or an Ascend NPU device")
     if dim <= 0 or dim % 2:
         raise ValueError("Temporal RoPE requires a positive even width")
@@ -457,7 +457,7 @@ def apply_rotary(
     executed directly in-place only when ``x`` is contiguous and each row fits within
     one Triton block (``BLOCK % D == 0``), falling back to a temporary buffer otherwise.
     """
-    if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.ndim not in (3, 4):
+    if not is_accelerator_device(x.device) or x.ndim not in (3, 4):
         raise ValueError("RoPE requires an accelerator tensor shaped [T,H,D] or [B,H,T,D]")
     dim = x.shape[-1]
     tokens = x.shape[0] if x.ndim == 3 else x.shape[2]
