@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -68,11 +69,35 @@ def test_build_app_serves_health_and_injected_client_config():
     assert "__FULL_DUPLEX_CONFIG__" not in index.text
 
 
-def test_qwen_semantic_vad_mode_is_injected_and_restricted_to_qwen():
-    client = TestClient(build_app(profile="qwen3-turn", turn_mode="semantic_vad"))
-    assert '"turnMode": "semantic_vad"' in client.get("/").text
-    with pytest.raises(ValueError, match="requires --profile qwen3-turn"):
+@pytest.mark.parametrize(
+    ("default_profile", "args", "expected"),
+    [
+        ("aura-ptt", [], "vad"),
+        ("minicpm-native", ["--profile", "aura-ptt"], "vad"),
+        ("aura-ptt", ["--manual"], "manual"),
+        ("aura-ptt", ["--vad"], "vad"),
+        ("aura-ptt", ["--semantic-vad"], "semantic_vad"),
+        ("aura-ptt", ["--profile", "qwen3-turn"], "manual"),
+        ("minicpm-native", [], "manual"),
+    ],
+)
+def test_realtime_cli_turn_mode(default_profile, args, expected):
+    from examples.online_serving.realtime_web.server import main
+
+    with patch.object(sys, "argv", ["realtime_web", *args]), patch("uvicorn.run") as run:
+        main(default_profile=default_profile)
+    client = TestClient(run.call_args.args[0])
+    assert f'"turnMode": "{expected}"' in client.get("/").text
+
+
+def test_semantic_vad_mode_is_injected_for_qwen_and_aura():
+    for profile in ("qwen3-turn", "aura-ptt"):
+        client = TestClient(build_app(profile=profile, turn_mode="semantic_vad"))
+        assert '"turnMode": "semantic_vad"' in client.get("/").text
+    with pytest.raises(ValueError, match="requires --profile qwen3-turn or aura-ptt"):
         build_app(profile="minicpm-native", turn_mode="semantic_vad")
+    with pytest.raises(ValueError, match="requires --profile qwen3-turn or aura-ptt"):
+        build_app(profile="joyai-turn", turn_mode="semantic_vad")
 
 
 def test_build_app_injects_public_realtime_url():

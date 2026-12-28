@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from uuid import uuid4
 
+import numpy as np
 import pytest
 import pytest_asyncio
 import torch
@@ -55,8 +56,7 @@ from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_think
 )
 from vllm_omni.model_executor.models.nemotron_voicechat.pipeline import NEMOTRON_VOICECHAT_PIPELINE
 from vllm_omni.protocol.realtime.items import normalize_conversation_item
-from vllm_omni.utils.mm_outputs import build_mm_cpu
-from vllm_omni.worker.output.payload_build import build_omni_mm_payload
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner, _client_multimodal_output_keys
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -191,6 +191,30 @@ async def test_frame_buffering_prefill_and_resumable_append(harness):
 
 
 @pytest.mark.asyncio
+async def test_nemotron_codec_drain_budget_is_larger_but_still_finishes_incomplete(monkeypatch):
+    async with open_nemotron_harness(monkeypatch, extra_body={"silence_continuation": False}) as h:
+        await h.run(append_audio(samples=1280))
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=1764, text="answer"), stage_id=2, segment_finished=False
+        )
+        rid = h.session.active_response_id
+        assert rid is not None
+        state = h.runner.model_state
+        state.continuation_owner_id = f"response:{rid}"
+        for count in (64, 127):
+            state.continuation_units = count
+            assert h.runner.model.response_continuations_remaining(rid)
+        state.continuation_units = 128
+        assert not h.runner.model.response_continuations_remaining(rid)
+        assert h.runner.model._response_continuation_limit(auto_response=False) == 8
+        events = await deliver(h)
+        done = next(event for event in events if event.type == "response.done")
+        assert done.status == "incomplete"
+        assert done.response["status_details"] == {"type": "incomplete", "reason": "continuation_limit"}
+        assert h.session.active_response_id is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("request_ids", [("active",), ("other", "active"), ("active", "other")])
 async def test_tool_batches_reach_worker_and_drain_before_ninth_result(harness, request_ids):
     h = harness
@@ -226,19 +250,20 @@ async def test_tool_batches_reach_worker_and_drain_before_ninth_result(harness, 
         assert worker_state["forced_function_tokens"] == [42] * generation
         assert worker_state["function_response_generation"] == generation
         output = thinker.make_omni_output(hidden, model_intermediate_buffer=infos)
-        for idx, rid in enumerate(request_ids):
-            payload = build_omni_mm_payload(
-                combined_multimodal_outputs=None,
-                mm_cpu=build_mm_cpu(output.multimodal_outputs),
-                rid=rid,
-                idx=idx,
-                start=0 if idx == 0 else 2,
-                end=2 if idx == 0 else 3,
-                audio_sparse_output=False,
-                sparse_mm_index={},
-                hidden_seq_len=len(hidden),
-                scheduled_seq_len=len(hidden),
-            )
+        counts = np.array([2] + [1] * (len(request_ids) - 1))
+        _, payloads = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+            output.multimodal_outputs,
+            query_start_loc_np=np.cumsum([0, *counts]),
+            num_scheduled_tokens=counts,
+            num_reqs=len(request_ids),
+            total_tokens=len(hidden),
+            req_ids=list(request_ids),
+            engine_output_type="latent",
+            client_output_keys=_client_multimodal_output_keys(thinker),
+        )
+        assert payloads is not None
+        for rid, payload in zip(request_ids, payloads, strict=True):
+            assert payload is not None
             assert int(payload[key]) == (generation if rid == "active" else 2)
             if rid == "active":
                 await deliver(h, **payload)
@@ -754,7 +779,8 @@ def test_retirement_names_the_generation_even_when_no_batch_is_left_to_drop():
     )
 
 
-def test_a_client_cannot_inject_the_runtime_owned_function_response_floor():
+@pytest.mark.parametrize("key", ["nvc_function_response_floor_generation", "nvc_function_response_token_count"])
+def test_a_client_cannot_inject_runtime_owned_function_response_accounting(key):
     """The floor is the server's checkpoint, not a client knob.
 
     A client that could raise its own floor could excuse a batch the runtime
@@ -762,15 +788,13 @@ def test_a_client_cannot_inject_the_runtime_owned_function_response_floor():
     that names it before it can reach a live session.
     """
     plugin = load_duplex_plugin(NEMOTRON_VOICECHAT_PIPELINE.duplex_plugin, _fake_encode_audio)
-    assert "nvc_function_response_floor_generation" in plugin.private_runtime_config_keys
+    assert key in plugin.private_runtime_config_keys
     config = DuplexSessionConfig(
         model="nemotron",
         instructions="hi",
-        extra_body={"auto_response": True, "nvc_function_response_floor_generation": 9},
+        extra_body={"auto_response": True, key: 9},
     )
-    with pytest.raises(
-        plugin_module.NemotronVoiceChatClientRuntimeConfigError, match="nvc_function_response_floor_generation"
-    ):
+    with pytest.raises(plugin_module.NemotronVoiceChatClientRuntimeConfigError, match=key):
         plugin.runtime_config_for_update(config, {"nvc_function_response_generation": 1})
 
 

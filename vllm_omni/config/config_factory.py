@@ -97,6 +97,21 @@ def _name_match_candidate(model: str) -> str:
     return model.rstrip("/").rsplit("/", 1)[-1]
 
 
+def _is_removed_chatterbox_turbo_name(model: str) -> bool:
+    """True when the basename contains ``chatterbox-turbo`` or ``chatterbox_turbo`` as a token."""
+    name = _name_match_candidate(model).lower()
+    for marker in ("chatterbox-turbo", "chatterbox_turbo"):
+        start = 0
+        while (index := name.find(marker, start)) != -1:
+            before = index == 0 or not name[index - 1].isalnum()
+            end = index + len(marker)
+            after = end == len(name) or not name[end].isalnum()
+            if before and after:
+                return True
+            start = index + 1
+    return False
+
+
 def _match_pipeline_key(model: str, keys: Iterable[str]) -> str | None:
     model_lower = _name_match_candidate(model).lower().replace("-", "").replace("_", "")
     best: str | None = None
@@ -364,7 +379,10 @@ class StageConfigFactory:
         # so "cosyvoice3" (length 10) beats "cosyvoice" (length 9). Only
         # the basename is scanned so URI segments such as the bucket name
         # cannot select an unrelated pipeline.
-        return _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        matched = _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        if matched == "chatterbox" and _is_removed_chatterbox_turbo_name(model):
+            return None
+        return matched
 
     @classmethod
     def get_pipeline_config(
