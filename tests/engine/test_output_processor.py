@@ -12,7 +12,7 @@ import pytest
 import torch
 from vllm.outputs import PoolingRequestOutput, RequestError, RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.sampling_params import RequestOutputKind
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreEvent, EngineCoreEventType, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
@@ -937,6 +937,29 @@ def test_pooling_completion_uses_upstream_output_and_finishes_request(cache_miss
         torch.testing.assert_close(output.outputs.data, timestamps)
     assert request.request_id not in processor.request_states
     assert request.external_req_id not in processor.external_req_ids
+
+
+@pytest.mark.parametrize(
+    ("engine_interval", "request_interval", "expected"),
+    [(5, 20, 20), (20, 1, 20), (5, None, 5)],
+)
+def test_add_request_clamps_stream_interval_to_engine_value(engine_interval, request_interval, expected):
+    """Per-request stream_interval clamps against the engine interval, as in vLLM (#13203)."""
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, stream_interval=engine_interval)
+    request = OmniEngineCoreRequest(
+        request_id="clamp",
+        external_req_id="clamp",
+        prompt_token_ids=[10],
+        mm_features=None,
+        sampling_params=SamplingParams(stream_interval=request_interval),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    processor.add_request(request, prompt=None, parent_req=None, request_index=0, queue=None)
+    assert processor.request_states["clamp"].stream_interval == expected
 
 
 def test_add_request_normalizes_numpy_prompt_ids_before_upstream_detokenizer(monkeypatch):

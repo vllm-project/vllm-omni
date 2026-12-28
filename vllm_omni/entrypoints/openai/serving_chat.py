@@ -1636,6 +1636,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         "frequency_penalty",
         "presence_penalty",
         "n",
+        "stream_interval",
     }
 
     def _request_sampling_overrides(self, request: ChatCompletionRequest) -> dict[str, Any]:
