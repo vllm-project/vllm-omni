@@ -222,3 +222,14 @@ def test_save_budget_smaller_than_one_block_does_not_affect_output():
     assert not state.save_enabled
     assert state.buffered_bytes == 0
     assert state.pop_blocks() == []
+
+
+def test_chunk_split_inside_unsavable_tail_does_not_raise():
+    # prompt=22, block=16: only [0, 16) can be staged; a chunk boundary
+    # inside the unsavable tail (20 + 2) must not look like a save gap.
+    state = RequestHS(22, 16, 65536)
+    state.append(0, captures(0, 20))
+    assert [(start, end) for start, end, _ in state.pop_blocks()] == [(0, 16)]
+    output = state.append(20, captures(20, 22))
+    assert torch.equal(output["hidden"], captures(20, 22)["hidden"])
+    assert not state.save_enabled

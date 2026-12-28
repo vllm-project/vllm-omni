@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+import weakref
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 MINIMAX_H3_IMAGE_VAE_RATIO = 16
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -405,6 +407,7 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__()
+        self.assemble_tiles = _assemble_tiles
         if config.get("_class_name") != "MiniMaxH3ImageVAE" or not config.get("vit_decoder_2d"):
             raise ValueError("expected a MiniMaxH3ImageVAE config with vit_decoder_2d=true")
         channels = int(config["latent_channels"])
@@ -477,9 +480,10 @@ class MiniMaxH3ImageVAE(nn.Module):
         outputs = _run_tiles(tiles, fn, group, tile_batch_size=tile_batch_size, error_group=self.tile_error_group)
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
-        if latent_in:
-            return _assemble_tiles(rows, y_overlap, x_overlap)
-        return _assemble_tiles(rows, [o // ratio for o in y_overlap], [o // ratio for o in x_overlap])
+        if not latent_in:
+            y_overlap = [overlap // ratio for overlap in y_overlap]
+            x_overlap = [overlap // ratio for overlap in x_overlap]
+        return self.assemble_tiles(rows, y_overlap, x_overlap)
 
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:
         return self.quant_conv(self.encoder(x))
@@ -534,10 +538,19 @@ class MiniMaxH3ImageVAE(nn.Module):
                 if id(t) not in rope_buffers
             ) or any(m.inv_freq.dtype != torch.float32 for m in ropes)
             if stale:
+                self.release_cuda_graphs()
                 module.to(dtype)
                 for m in ropes:
                     m.restore_fp32_inv_freq()
-                self._decode_graphs = None
+
+    def release_cuda_graphs(self) -> None:
+        """Reset and drop cached single-tile decode CUDA graphs outside capture."""
+        graphs = getattr(self, "_decode_graphs", None)
+        self._decode_graphs = None
+        if graphs is not None:
+            clear = getattr(graphs, "clear", None)
+            if callable(clear):
+                clear()
 
     @torch.inference_mode()
     def decode_latent(self, latent: torch.Tensor, *, group: Any = None, use_cuda_graph: bool = False) -> torch.Tensor:
@@ -629,19 +642,44 @@ class _TileGraphs:
     # Concurrent replica replay can hang on ROCm (gfx950); one replica does not.
     replicas = 1 if torch.version.hip else 6
 
-    def __init__(self, fn, *, autocast_dtype: torch.dtype) -> None:
-        self.fn = fn
+    def __init__(self, fn: Callable[[torch.Tensor], torch.Tensor], *, autocast_dtype: torch.dtype) -> None:
+        self._fn_ref: weakref.WeakMethod[Callable[[torch.Tensor], torch.Tensor]] = weakref.WeakMethod(fn)
         self.autocast_dtype = autocast_dtype
         self.entries: dict[tuple, list[tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.cuda.Stream]]] = {}
 
+    @property
+    def fn(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Return the live decode callback or raise if its owner was collected."""
+        fn = self._fn_ref()
+        if fn is None:
+            raise RuntimeError("MiniMaxH3ImageVAE decode callback was collected before graph capture")
+        return fn
+
+    @staticmethod
+    def _reset_replicas(
+        replicas: list[tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.cuda.Stream]],
+    ) -> None:
+        for _, _, _, stream in replicas:
+            stream.synchronize()
+        for graph, _, _, _ in replicas:
+            graph.reset()
+
+    def clear(self) -> None:
+        """Reset and drop all captured CUDA graphs (call outside graph capture)."""
+        entries = list(self.entries.values())
+        self.entries.clear()
+        for replicas in entries:
+            self._reset_replicas(replicas)
+
     def _capture(self, z: torch.Tensor):
+        fn = self.fn
         static_in = z.clone()
         stream = torch.cuda.Stream(device=z.device)
         stream.wait_stream(torch.cuda.current_stream(z.device))
         with torch.cuda.stream(stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
             # Warm up outside the graph (lazy allocations, kernel selection).
             for _ in range(2):
-                self.fn(static_in)
+                fn(static_in)
         torch.cuda.current_stream(z.device).wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
         # Capture on the replica's own stream. torch.cuda.graph() otherwise
@@ -649,8 +687,12 @@ class _TileGraphs:
         # in that stream's cuBLAS workspace and race on it when replayed
         # concurrently in map() (nondeterministic pixels; NCCL hangs observed on
         # 4x RTX PRO 6000).
-        with torch.cuda.graph(graph, stream=stream), torch.autocast(z.device.type, dtype=self.autocast_dtype):
-            static_out = self.fn(static_in)
+        with (
+            pause_gc_during_capture(),
+            torch.cuda.graph(graph, stream=stream),
+            torch.autocast(z.device.type, dtype=self.autocast_dtype),
+        ):
+            static_out = fn(static_in)
         return graph, static_in, static_out, stream
 
     def _replicas(self, z: torch.Tensor, count: int):
@@ -658,7 +700,7 @@ class _TileGraphs:
         entries = self.entries.get(key)
         if entries is None:
             if len(self.entries) >= self.max_shapes:
-                self.entries.pop(next(iter(self.entries)))
+                self._reset_replicas(self.entries.pop(next(iter(self.entries))))
             entries = self.entries[key] = []
         while len(entries) < count:
             entries.append(self._capture(z))

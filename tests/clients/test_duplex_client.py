@@ -50,6 +50,7 @@ from vllm_omni.clients.inline_duplex import InlineDuplexClient
 from vllm_omni.engine.duplex import commands as duplex_commands
 from vllm_omni.engine.duplex import events as duplex_events
 from vllm_omni.engine.duplex.messages import DuplexSessionError
+from vllm_omni.engine.duplex.realtime_events import RealtimeProjectionState, project_internal_event
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -696,6 +697,47 @@ async def test_terminal_listen_keeps_spoken_decision(make_rig):
             assert response.decision == "speak"
             assert response.finished
             break
+        rig.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt,rate,width", [("pcm16", 16_000, 2), ("g711_ulaw", 8_000, 1), ("g711_alaw", 8_000, 1)])
+async def test_terminal_listen_flushes_resampled_audio(make_rig, fmt, rate, width):
+    rig = make_rig()
+    rig.client.config.output_audio = AudioFormat(fmt, rate)
+    payload = rig.client.config.to_session_payload(model=rig.client.model)
+    state = RealtimeProjectionState(session_id=SESSION_ID, default_payload=payload)
+    response_id = "resp-1"
+    events = project_internal_event(state, {"type": "response.created", "response_id": response_id})
+    events += project_internal_event(
+        state,
+        {
+            "type": "response.output_audio.delta",
+            "response_id": response_id,
+            "model_speak": True,
+            "format": "pcm16",
+            "sample_rate_hz": 24_000,
+            "audio": _b64(b"\x00\x01" * 2400),
+        },
+    )
+    standalone = project_internal_event(state, {"type": "response.listen"})
+    assert [event.type for event in standalone] == ["response.listen"]
+    events += standalone
+    events += project_internal_event(
+        state, {"type": "response.listen", "response_id": response_id, "reason": "continuation_limit"}
+    )
+    done = project_internal_event(state, {"type": "response.done", "response_id": response_id, "status": "incomplete"})
+
+    async with rig.client as client:
+        for seq, event in enumerate(events + done, start=2):
+            rig.feed({**event.to_realtime(), "server_event_seq": seq})
+        response = await anext(client.responses())
+        assert response.response_id == response_id
+        audio = b"".join([piece async for piece in response.audio()])
+        assert len(audio) == rate // 10 * width  # 100 ms, including the resampler tail.
+        assert response.played_ms == pytest.approx(100)
+        assert sum(isinstance(event, duplex_events.AudioDone) for event in done) == 1
+        assert not any(isinstance(event, duplex_events.AudioDelta) for event in done)
         rig.feed(SESSION_CLOSED)
 
 

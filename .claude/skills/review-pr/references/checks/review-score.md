@@ -4,6 +4,23 @@ Use this score on request after the normal review workflow. Base each rating on
 the pinned diff and evidence from that review. Apply the existing blocker and
 review verdict rules independently of the score.
 
+Apply the [implementation boundary checks](implementation-boundaries.md)
+before rating production changes. For each gap cite the decision, consumer
+and consequence. Count each cause once in the first matching dimension
+below. Stricter rules still apply.
+
+- **Correctness and safety** scores zero for a confirmed material contract
+  break, even if the recommended model or device works. Keep the blocker
+  regardless of the total.
+- **Simplicity** has a material gap when an unnecessary device or config gate
+  makes independent optimizations inseparable or excludes an otherwise
+  eligible caller. Duplicated logic with a proven maintenance cost is at
+  least a bounded gap. Justified specialization carries no deduction.
+- **Validation** has at least a bounded gap for a missing regression case
+  that protects a changed fallback, override or shared caller. Identify the
+  assertion that would catch the regression. Do not deduct again for the
+  same defect.
+
 | Dimension | Weight | What to assess |
 | --- | ---: | --- |
 | Scope and intent | 15 | User outcome, boundaries, affected models and entry points, and the match between the diff and the stated goal. |

@@ -11,12 +11,12 @@ from tests.diffusion.weight_management.fakes import (
     FakeHostLayout,
     FakeMemoryPools,
     FakePlacementPlan,
+    FakeRuntimeFactory,
     FakeSharePlan,
-    FakeStackFactory,
     make_startup_context,
-    run_stack,
+    run_startup,
 )
-from vllm_omni.diffusion.weight_management.errors import LifecycleError, StackUnavailableError
+from vllm_omni.diffusion.weight_management.errors import BackendUnavailableError, LifecycleError
 from vllm_omni.diffusion.weight_management.interfaces import (
     LoadState,
     RankFingerprints,
@@ -29,10 +29,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 def test_unified_startup_happy_path_states_pools_and_close(monkeypatch):
     pools = FakeMemoryPools()
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     ctx = make_startup_context(compile_enabled=True, pools=pools)
 
-    handle = run_stack(ctx, factory=factory)
+    handle = run_startup(ctx, factory=factory)
     assert handle.state is LoadState.COMMITTED
     assert handle.model is not None
     assert handle.catalog is not None
@@ -72,7 +72,7 @@ def test_unified_startup_happy_path_states_pools_and_close(monkeypatch):
 
 def test_unavailable_loader_reports_legacy_fix():
     ctx = make_startup_context(stage_id=2)
-    with pytest.raises(StackUnavailableError) as exc_info:
+    with pytest.raises(BackendUnavailableError) as exc_info:
         run_unified_startup(ctx)
     message = str(exc_info.value)
     assert "[stage 2][rank 0/1][construct_modules]" in message

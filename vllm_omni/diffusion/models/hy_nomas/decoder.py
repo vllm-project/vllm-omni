@@ -28,7 +28,7 @@ import torch.distributed as dist
 from diffusers.models.autoencoders.vae import DecoderOutput
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
+from vllm.model_executor.kernels.linear.fp8 import Fp8BlockLinearKernel
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -879,7 +879,7 @@ class PixelUMMDecoder(nn.Module):
                 method = getattr(module, "quant_method", None)
                 if not isinstance(method, Fp8LinearMethod):
                     continue
-                if not isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
+                if not isinstance(method.fp8_linear, Fp8BlockLinearKernel):
                     raise ValueError(f"PixelUMM requires block-FP8 compute, got {type(method.fp8_linear).__name__}")
                 module._quant_weight_postprocess_device = self.device
         self.temporal_window_latents = temporal_window_latents
