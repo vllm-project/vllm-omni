@@ -877,6 +877,7 @@ class MoE(nn.Module):
                 hidden_size=hidden,
                 intermediate_size=expert_hidden,
                 activation="gelu_no_mul",
+                renormalize=False,
                 reduce_results=False,
                 local_weights=LocalExpertWeights(up, down, tp_group, self.expert_parallel, quant_mode=up.quant_mode),
             )

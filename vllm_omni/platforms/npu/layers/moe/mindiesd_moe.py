@@ -97,12 +97,13 @@ class MindIESDExpertMethod(QuantizeMethodBase):
 
         if isinstance(layer, LocalExpertWeights):
             w1, w2 = layer.up.weight, layer.down.weight
-            expected = torch.float8_e4m3fn if self.mode else torch.bfloat16
+            mxfp8 = self.mode == "mxfp8"
+            expected = torch.float8_e4m3fn if mxfp8 else torch.bfloat16
             if w1.dtype != expected or w2.dtype != expected:
                 raise ValueError(f"Unsupported expert precision pair: {w1.dtype}, {w2.dtype}")
-            s1 = getattr(layer.up, "scale", None) if self.mode else None
-            s2 = getattr(layer.down, "scale", None) if self.mode else None
-            if self.mode and (s1 is None or s2 is None):
+            s1 = getattr(layer.up, "scale", None) if mxfp8 else None
+            s2 = getattr(layer.down, "scale", None) if mxfp8 else None
+            if mxfp8 and (s1 is None or s2 is None):
                 raise ValueError("Local MXFP8 weights require both expert scales")
         else:
             w1, w2 = layer.w13_weight, layer.w2_weight
@@ -200,6 +201,25 @@ class MindIESDRoutedExperts(nn.Module):
         return True if return_success else None
 
 
+def _validate_local_shards(
+    weights: LocalExpertWeights, num_experts: int, hidden_size: int, intermediate_size: int
+) -> None:
+    if weights.group is None:
+        raise ValueError("Local expert weights require a process group")
+    size = torch.distributed.get_world_size(weights.group)
+    ep = weights.expert_parallel
+    if size < 1 or (num_experts if ep else intermediate_size) % size:
+        raise ValueError("Local expert weights require evenly partitioned experts or intermediate channels")
+    experts = num_experts // size if ep else num_experts
+    width = intermediate_size if ep else intermediate_size // size
+    up, down = weights.up.weight.shape, weights.down.weight.shape
+    if up != (experts, hidden_size, width) or down != (experts, width, hidden_size):
+        raise ValueError(
+            f"Expected local FC1/FC2 shapes {(experts, hidden_size, width)} and {(experts, width, hidden_size)}, "
+            f"got {tuple(up)} and {tuple(down)}"
+        )
+
+
 class MindIESDFusedMoE(nn.Module):
     """Route local diffusion tokens over framework-owned TP and EP groups."""
 
@@ -251,8 +271,13 @@ class MindIESDFusedMoE(nn.Module):
                 raise ValueError("Pre-routed local experts own their quantization, placement and scoring")
             if reduce_results or shared_experts is not None or custom_routing_function is not None:
                 raise ValueError("Pre-routed local experts require external routing and output reduction")
+            if renormalize is not False:
+                raise ValueError("Pre-routed local experts require renormalize=False")
+            if any(size is not None for size in (tp_size, dp_size, pcp_size)):
+                raise ValueError("Local expert weights do not accept tp_size, dp_size or pcp_size overrides")
             if local_weights.quant_mode not in (None, "mxfp8"):
                 raise ValueError(f"Unsupported local expert quantization: {local_weights.quant_mode!r}")
+            _validate_local_shards(local_weights, num_experts, hidden_size, intermediate_size)
             self.local_method = MindIESDExpertMethod(local_weights.quant_mode, prefix)
             return
         if _normalize_activation(activation) != MoEActivation.SILU:

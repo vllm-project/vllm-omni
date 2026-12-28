@@ -69,6 +69,7 @@ def test_mindiesd_reuses_routes_and_reduces_once(monkeypatch, sharded, mode, bac
     monkeypatch.setattr(fused_moe.current_omni_platform, "create_diffusion_fused_moe", factory)
     model = moe_backbone.MoE(8, 8, 16, 2, group, quantized=False, parallel_mode=mode, moe_backend="fused")
     assert factory.call_args.kwargs["intermediate_size"] == 16
+    assert factory.call_args.kwargs["renormalize"] is False
     x = torch.randn(4, 8, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 4], [7, 1], [3, 5], [1, 0]])
     scores = torch.rand(4, 2)
@@ -253,6 +254,30 @@ def test_ep_online_weights_reach_routed_kernel(tmp_path, monkeypatch, mxfp8_back
         torch.testing.assert_close(args[key + "_scale"], scales.to(torch.uint8))
 
 
+@pytest.mark.parametrize(
+    "change, error",
+    [
+        ({"renormalize": True}, "renormalize=False"),
+        ({"tp_size": 1}, "tp_size"),
+        ({"dp_size": 1}, "dp_size"),
+        ({"pcp_size": 1}, "pcp_size"),
+        ({"group": None}, "process group"),
+        ({"num_experts": 9}, "evenly partitioned"),
+        ({"ep": False, "intermediate_size": 17}, "evenly partitioned"),
+        ({"hidden_size": 16}, "FC1/FC2 shapes"),
+        ({"intermediate_size": 16}, "FC1/FC2 shapes"),
+        ({"down": (2, 8, 4)}, "FC1/FC2 shapes"),
+    ],
+)
+def test_local_expert_contract(backend, change, error):
+    options = {"num_experts": 8, "hidden_size": 8, "intermediate_size": 4, "renormalize": False, **change}
+    up = SimpleNamespace(weight=torch.empty(2, 8, 4))
+    down = SimpleNamespace(weight=torch.empty(options.pop("down", (2, 4, 8))))
+    local = fused_moe.LocalExpertWeights(up, down, options.pop("group", object()), options.pop("ep", True))
+    with pytest.raises(ValueError, match=error):
+        fused_moe.FusedMoE(top_k=2, activation="gelu_no_mul", reduce_results=False, local_weights=local, **options)
+
+
 @pytest.mark.parametrize("activation", ["gelu_no_mul", MoEActivation.GELU_NO_MUL])
 def test_bf16_experts_ignore_unrelated_scale(backend, activation):
     projection = SimpleNamespace(weight=torch.zeros(2, 4, 4, dtype=torch.bfloat16), scale=1.0)
@@ -260,8 +285,9 @@ def test_bf16_experts_ignore_unrelated_scale(backend, activation):
         num_experts=2,
         top_k=1,
         hidden_size=4,
-        intermediate_size=4,
+        intermediate_size=16,
         activation=activation,
+        renormalize=False,
         reduce_results=False,
         local_weights=fused_moe.LocalExpertWeights(projection, projection, object(), False),
     )
@@ -274,14 +300,16 @@ def test_bf16_experts_ignore_unrelated_scale(backend, activation):
 def test_mindiesd_mxfp8_scales_and_activation(ep, mxfp8_backend):
     backend = mxfp8_backend
     group = object()
-    up = SimpleNamespace(weight=torch.empty(2, 8, 4, dtype=torch.float8_e4m3fn))
-    down = SimpleNamespace(weight=torch.empty(2, 4, 8, dtype=torch.float8_e4m3fn))
+    experts, width = (2, 16) if ep else (8, 4)
+    up = SimpleNamespace(weight=torch.empty(experts, 8, width, dtype=torch.float8_e4m3fn))
+    down = SimpleNamespace(weight=torch.empty(experts, width, 8, dtype=torch.float8_e4m3fn))
     runner = fused_moe.FusedMoE(
         num_experts=8,
         top_k=2,
         hidden_size=8,
-        intermediate_size=4,
+        intermediate_size=16,
         activation="gelu_no_mul",
+        renormalize=False,
         reduce_results=False,
         local_weights=fused_moe.LocalExpertWeights(up, down, group, ep, quant_mode="mxfp8"),
     )
