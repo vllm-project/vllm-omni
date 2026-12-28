@@ -18,10 +18,10 @@ from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.model_executor.models.moss_tts.local_model_state import MossLocalModelState
 from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_talker import MossTTSLocalTalkerForGeneration
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot
-from vllm_omni.worker_v2.model_states import init_omni_model_state
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states import init_omni_model_state
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.mtp_model_state import MTPState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = pytest.mark.core_model
 

@@ -4,6 +4,7 @@
 
 import asyncio
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ import pytest
 from PIL import Image
 from vllm.config import ModelConfig
 
+from tests.model_executor.models.qwen3_omni.test_history_compression import StructuredMemoryPolicy
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import (
     IdleHistoryPolicy,
@@ -23,6 +25,13 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     sync_history,
 )
 from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
+    CompressionPrompt,
+    HistoryLimits,
+    QwenHistoryPolicy,
+)
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import QwenHistoryRuntime
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
@@ -120,6 +129,157 @@ def test_old_history_overlay_points_to_migration(tmp_path, options, key):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     with pytest.raises(ValueError, match=rf"{key}.*fullduplex.md#migrating-qwen-history-settings"):
         plugin.configure_server(deploy.duplex_session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy, expected_prompt",
+    [
+        ("incremental", "at most 768 tokens"),
+        (f"{StructuredMemoryPolicy.__module__}:StructuredMemoryPolicy", "Return a JSON object with a facts list"),
+    ],
+    ids=["builtin", "external"],
+)
+async def test_incremental_deployment_defaults(tmp_path, policy, expected_prompt):
+    config_path = tmp_path / "incremental.yaml"
+    base = Path(__file__).resolve().parents[4] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
+    config_path.write_text(
+        f"base_config: {base}\nduplex_session:\n  model_custom_options:\n    history_policy: {policy}\n"
+    )
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    plugin.configure_server(load_deploy_config(config_path).duplex_session)
+    owner = plugin._history_runtime
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    state = owner.create_state()
+    limits = state.limits
+    assert limits == HistoryLimits()
+    assert limits.compression_trigger_tokens == 15360
+    assert limits.recent_messages is limits.chunk_messages is None
+    assert (limits.keep_recent_dialogue_tokens, limits.keep_recent_image_tokens) == (8192, 2048)
+    assert state.visual.memory.mid_group == 3
+
+    history = turn(32000) + turn(32000)
+    sync_history(state, history[:2])
+    assert await owner.prepare(state) is None
+    sync_history(state, history)
+    request = await owner.prepare(state)
+    assert request is not None and request.model_source.end == 2
+    assert request.sampling_params.max_tokens == 4096
+    assert expected_prompt in request.prompt["prompt"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(compression_trigger_tokens=15360),
+        dict(compression_trigger_tokens=20000),
+        dict(compression_trigger_tokens=10241),
+        dict(keep_recent_image_tokens=None),
+        dict(compression_trigger_tokens=6000, keep_recent_dialogue_tokens=3000),
+    ],
+)
+def test_incremental_overrides_only_change_requested_fields(overrides):
+    assert HistoryLimits.from_options(overrides) == replace(HistoryLimits(), **overrides)
+
+
+def test_token_batch_replaces_only_dialogue_retention():
+    assert HistoryLimits.from_options({"dialogue_input_tokens_per_summary": 500}) == replace(
+        HistoryLimits(), keep_recent_dialogue_tokens=None, dialogue_input_tokens_per_summary=500
+    )
+
+
+class AllCompletedPolicy(QwenHistoryPolicy):
+    """Propose all completed turns independently of the built-in window."""
+
+    def select(self, state, limits):
+        return list(state.turns)
+
+    def next_batch(self, state, limits, *, max_audio):
+        if state.processed < state.completed_end:
+            return state.processed, state.completed_end
+        return None
+
+    def build_compression(self, batch, previous_memory, limits):
+        return CompressionPrompt("Summarize.", tuple(part for message in batch for part in message.content))
+
+    def parse_compression(self, text):
+        return text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options, first, second", [({}, None, 2), ({"compression_trigger_tokens": None}, 2, 4)])
+async def test_custom_batch_respects_runtime_token_window(options, first, second):
+    owner = QwenHistoryRuntime(__name__ + ":AllCompletedPolicy", options)
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    for turns, expected in [(1, first), (2, second)]:
+        state = owner.create_state()
+        sync_history(state, [message for _ in range(turns) for message in turn(32000)])
+        request = await owner.prepare(state)
+        assert (request.model_source.end if request else None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turns, expected", [(2, 2), (4, 4)])
+async def test_chunk_messages_caps_only_eligible_turns(turns, expected):
+    owner = QwenHistoryRuntime("incremental", {"chunk_messages": 4})
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    state = owner.create_state()
+    sync_history(state, [message for _ in range(turns) for message in turn(32000)])
+    request = await owner.prepare(state)
+    assert request is not None and request.model_source.end == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({"recent_messages": 8}, 12),
+        ({"recent_messages": 8, "chunk_messages": 4}, 4),
+        (
+            {"compression_trigger_tokens": 200, "keep_recent_dialogue_tokens": None, "keep_recent_image_tokens": None},
+            20,
+        ),
+    ],
+)
+async def test_message_window_and_batch_are_opt_in(options, expected):
+    owner = QwenHistoryRuntime("incremental", options)
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    state = owner.create_state()
+    sync_history(state, [message for _ in range(10) for message in turn(100)])
+    request = await owner.prepare(state)
+    assert request is not None and request.model_source.end == expected
+
+
+def test_trigger_must_exceed_retention_unless_disabled():
+    with pytest.raises(ValueError, match="combined retention targets"):
+        HistoryLimits.from_options({"compression_trigger_tokens": 10240})
+    disabled = HistoryLimits.from_options({"compression_trigger_tokens": None})
+    assert disabled.keep_recent_dialogue_tokens is disabled.keep_recent_image_tokens is None
+    assert disabled.message_cutoff(20) == 0
+
+
+@pytest.mark.parametrize("cap, expected", [(512, 384), (768, 576), (769, 576), (800, 600), (1024, 768)])
+def test_implicit_summary_target_leaves_headroom(cap, expected):
+    assert HistoryLimits.from_options({"max_dialogue_summary_tokens": cap}).dialogue_target_tokens == expected
+
+
+def test_explicit_summary_target_takes_precedence():
+    assert (
+        HistoryLimits.from_options(
+            {"max_dialogue_summary_tokens": 800, "summary_target_tokens": 700}
+        ).dialogue_target_tokens
+        == 700
+    )
+    with pytest.raises(ValueError, match="summary_target_tokens"):
+        HistoryLimits.from_options({"max_dialogue_summary_tokens": 512, "summary_target_tokens": 768})
+
+
+def test_bind_validates_capacity_without_changing_limits():
+    owner = QwenHistoryRuntime("incremental", {"max_visual_summary_tokens": 512})
+    with pytest.raises(DuplexRuntimeConfigError, match="max_dialogue_summary_tokens"):
+        owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None))
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=8192, multimodal_config=None))
+    assert owner.create_state().limits == HistoryLimits(max_visual_summary_tokens=512)
 
 
 @pytest.mark.asyncio

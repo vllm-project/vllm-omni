@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""L2 CUDA sleep-pool verification for unified weight stack (RFC 01-6)."""
+"""L2 CUDA sleep-pool verification for unified weight management (RFC 01-6)."""
 
 from __future__ import annotations
 
