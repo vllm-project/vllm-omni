@@ -80,7 +80,7 @@ def test_dropped_generator_frees_cuda_graphs_without_gc(monkeypatch: pytest.Monk
     assert gen._cuda_graph_fwd is not None
 
     cpu = torch.device("cpu")
-    gen.warmup_cuda_graphs(cpu)
+    gen._cuda_graph_fwd.warmup(cpu)
     assert (1, 8) in gen._cuda_graph_fwd._graphs
 
     # Trigger lazy capture outside warmup buckets as well.
