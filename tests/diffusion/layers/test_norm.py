@@ -205,6 +205,18 @@ def test_layernorm_matches_diffusers_fp32layernorm():
 
 
 @pytest.mark.cpu
+def test_rmsnorm_eps_is_read_only_alias():
+    from vllm_omni.diffusion.layers.norm import RMSNorm
+
+    norm = RMSNorm(4, eps=1e-4)
+    assert norm.eps == 1e-4
+    norm.variance_epsilon = 1e-5
+    assert norm.eps == 1e-5
+    with pytest.raises(AttributeError):
+        norm.eps = 0.0
+
+
+@pytest.mark.cpu
 def test_rmsnorm_forward_shape():
     """RMSNorm produces correct output shapes."""
     from vllm_omni.diffusion.layers.norm import RMSNorm
@@ -792,12 +804,12 @@ def test_rmsnorm_with_single_element_batch():
 # ── Fused vs Native correctness tests ──
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_rmsnorm_fused_native_parity_cuda():
-    """Verify fused and native RMSNorm produce identical results on CUDA.
+    """Verify fused and native RMSNorm parity on CUDA and ROCm.
 
-    The fused kernel uses vllm._custom_ops.rms_norm while native uses pure PyTorch.
-    Both should produce numerically equivalent results.
+    Call the fused kernel directly so the runtime fallback to forward_native
+    cannot hide a missing or failing vllm._custom_ops.rms_norm kernel.
     """
     from vllm_omni.diffusion.layers.norm import RMSNorm
 
@@ -818,7 +830,7 @@ def test_rmsnorm_fused_native_parity_cuda():
         torch.testing.assert_close(out_fused, out_native, atol=1e-3, rtol=1e-3)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_rmsnorm_fused_native_parity_large_tensor():
     """Verify fused and native RMSNorm parity with large tensors.
 
@@ -844,7 +856,7 @@ def test_rmsnorm_fused_native_parity_large_tensor():
         torch.testing.assert_close(out_fused, out_native, atol=1e-2, rtol=1e-2)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_rmsnorm_fused_native_parity_2d_input():
     """Verify fused and native RMSNorm parity with 2D input tensors."""
     from vllm_omni.diffusion.layers.norm import RMSNorm
@@ -866,7 +878,7 @@ def test_rmsnorm_fused_native_parity_2d_input():
         torch.testing.assert_close(out_fused, out_native, atol=1e-3, rtol=1e-3)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_rmsnorm_fused_native_parity_custom_weight():
     """Verify fused and native RMSNorm parity with non-default weights.
 
@@ -958,7 +970,7 @@ def test_layernorm_forward_npu_falls_back_to_native_on_cpu_tensor(monkeypatch: p
     def _boom(*_args, **_kwargs):
         raise AssertionError("mindiesd.fast_layernorm must not be called on CPU tensors")
 
-    fake_mindiesd.fast_layernorm = _boom
+    setattr(fake_mindiesd, "fast_layernorm", _boom)
     monkeypatch.setattr(norm_mod, "_HAS_MINDIESD", True)
     monkeypatch.setitem(sys.modules, "mindiesd", fake_mindiesd)
 
@@ -1005,7 +1017,7 @@ def test_wan_rmsnorm_vae_forward_npu_uses_current_gamma_after_offload(monkeypatc
         out = torch.nn.functional.rms_norm(x.data, (gamma.shape[0],), gamma, eps=epsilon)
         return (out,)
 
-    fake_torch_npu.npu_rms_norm = _fake_npu_rms_norm
+    setattr(fake_torch_npu, "npu_rms_norm", _fake_npu_rms_norm)
     monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
 
     layer = RMSNormVAE(16, channel_first=True, images=False, bias=False)

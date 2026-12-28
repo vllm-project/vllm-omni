@@ -354,7 +354,9 @@ class QwenImage21Resample(nn.Module):
         else:
             self.resample = nn.Identity()
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=None):
+        if feat_idx is None:
+            feat_idx = [0]
         b, c, t, h, w = x.size()
         if self.mode == "upsample3d":
             if feat_cache is not None:
@@ -431,7 +433,9 @@ class QwenImage21ResidualBlock(nn.Module):
         self.conv2 = QwenImage21CausalConv3d(out_dim, out_dim, 3, padding=1)
         self.conv_shortcut = QwenImage21CausalConv3d(in_dim, out_dim, 1) if in_dim != out_dim else nn.Identity()
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=None):
+        if feat_idx is None:
+            feat_idx = [0]
         # Apply shortcut connection
         h = self.conv_shortcut(x)
 
@@ -544,7 +548,9 @@ class QwenImage21MidBlock(nn.Module):
 
         self.gradient_checkpointing = False
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=None):
+        if feat_idx is None:
+            feat_idx = [0]
         # First residual block
         x = self.resnets[0](x, feat_cache=feat_cache, feat_idx=feat_idx)
 
@@ -584,7 +590,9 @@ class QwenImage21ResidualDownBlock(nn.Module):
         else:
             self.downsampler = None
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=None):
+        if feat_idx is None:
+            feat_idx = [0]
         x_copy = x.clone()
         for resnet in self.resnets:
             x = resnet(x, feat_cache=feat_cache, feat_idx=feat_idx)
@@ -675,7 +683,9 @@ class QwenImage21Encoder3d(nn.Module):
 
         self.gradient_checkpointing = False
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=None):
+        if feat_idx is None:
+            feat_idx = [0]
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -772,7 +782,7 @@ class QwenImage21ResidualUpBlock(nn.Module):
 
         self.gradient_checkpointing = False
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
+    def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=False):
         """
         Forward pass through the upsampling block.
 
@@ -784,6 +794,8 @@ class QwenImage21ResidualUpBlock(nn.Module):
         Returns:
             torch.Tensor: Output tensor
         """
+        if feat_idx is None:
+            feat_idx = [0]
         x_copy = x.clone()
 
         for resnet in self.resnets:
@@ -847,7 +859,7 @@ class QwenImage21UpBlock(nn.Module):
 
         self.gradient_checkpointing = False
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=None):
+    def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=None):
         """
         Forward pass through the upsampling block.
 
@@ -859,6 +871,8 @@ class QwenImage21UpBlock(nn.Module):
         Returns:
             torch.Tensor: Output tensor
         """
+        if feat_idx is None:
+            feat_idx = [0]
         for resnet in self.resnets:
             if feat_cache is not None:
                 x = resnet(x, feat_cache=feat_cache, feat_idx=feat_idx)
@@ -963,7 +977,9 @@ class QwenImage21Decoder3d(nn.Module):
 
         self.gradient_checkpointing = False
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
+    def forward(self, x, feat_cache=None, feat_idx=None, first_chunk=False):
+        if feat_idx is None:
+            feat_idx = [0]
         ## conv1
         if feat_cache is not None:
             idx = feat_idx[0]

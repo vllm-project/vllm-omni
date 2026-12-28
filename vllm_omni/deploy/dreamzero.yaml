@@ -25,6 +25,8 @@ stages:
         needs_stereo_camera: false
         needs_session_id: true
         action_space: joint_position
+        action_horizon: 24
+        action_dim: 8
     cache_backend: step_cache
     cache_config:
       step_cache_dit_enabled: true
