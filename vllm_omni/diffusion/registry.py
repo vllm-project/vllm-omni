@@ -298,6 +298,7 @@ _DIFFUSION_MODELS = {
         "pipeline_gr00t",
         "Gr00tN1d7Pipeline",
     ),
+    "DM1FlashPipeline": ("dm1_flash", "pipeline_dm1_flash", "DM1FlashPipeline"),
     "Pi0Pipeline": (
         "pi.pi0",
         "pipeline_pi0",
@@ -627,6 +628,7 @@ _NO_CACHE_ACCELERATION = {
     # DiT-style ``.transformer`` block list, so cache_dit / tea_cache cannot apply
     # to it; list it here so a stray cache_backend override disables gracefully
     # instead of erroring.
+    "DM1FlashPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     # SAM3 is a single forward pass with no denoising steps to cache.
@@ -922,6 +924,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "MingImagePipeline": "get_ming_image_post_process_func",
     "MingImageDiffusionPipeline": "get_ming_image_post_process_func",
     "InternVLAA1Pipeline": "get_internvla_a1_post_process_func",
+    "DM1FlashPipeline": "get_dm1_flash_post_process_func",
     "Pi0Pipeline": "get_pi0_post_process_func",
     "Pi05Pipeline": "get_pi05_post_process_func",
     "LongCatImageEditPipeline": "get_longcat_image_post_process_func",
