@@ -15,6 +15,7 @@ meta:
     b200: default
     b300: default
     rtx_pro_6000_8x: nvfp4
+    intel_d_series_8x: default
   supported_variants:
     h100: &hopper [default, fp8, mxfp8]
     h200: *hopper
@@ -30,11 +31,15 @@ meta:
     mi325x: *native
     mi350x: *native
     mi355x: *native
+    intel_d_series_8x: [default, xpu_mxfp8]
+    mtt_s5000_8x: *native
     ascend_910b: *native
     ascend_950dt: *native
     ascend_950pr_8x: *native
   hardware:
     b300: verified
+    intel_d_series_8x: verified
+    mtt_s5000_8x: verified
     ascend_910b: supported
     ascend_950dt: supported
     h100: verified
@@ -278,6 +283,8 @@ variants:
       - mi325x
       - mi350x
       - mi355x
+      - intel_d_series_8x
+      - mtt_s5000_8x
       - ascend_910b
       - ascend_950dt
       - ascend_950pr_8x
@@ -339,6 +346,43 @@ variants:
           - "--dlo-no-use-allgather"
           - "--dlo-resident-layers"
           - "0"
+      intel_d_series_8x:
+        vram_minimum_gb: 1280
+        install: &xpu_install
+          docker: false
+          pip:
+            command: "uv pip install -e ."
+            note: "Use vLLM 0.35.0 for XPU and vllm-xpu-kernels with the Xe3P fused gate/up MoE kernel."
+        extra_args:
+          - "--enable-distributed-layerwise-offload"
+          - "--dlo-no-use-allgather"
+          - "--dlo-resident-layers"
+          - "24"
+          - "--custom-pipeline-args"
+          - '{"magi2_dlo_cache_gib":48}'
+      mtt_s5000_8x:
+        vram_minimum_gb: 640
+        install:
+          docker: false
+          pip:
+            command: "uv pip install -e ."
+            note: "Run from the vLLM-Omni checkout with torch-musa and Triton installed."
+        extra_env:
+          VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "21600"
+        extra_args:
+          - "--text-encoder-tp-size"
+          - "1"
+          - "--vae-patch-parallel-size"
+          - "1"
+          - "--enable-distributed-layerwise-offload"
+          - "--dlo-no-use-allgather"
+          - "--custom-pipeline-args"
+          - '{"magi2_dlo_cache_gib":72}'
+          - "--init-timeout"
+          - "1800"
+          - "--stage-init-timeout"
+          - "1200"
       ascend_950dt:
         vram_minimum_gb: 768
         extra_env:
@@ -431,11 +475,47 @@ variants:
       nvidia: *cuda_container
       rtx_pro_6000_8x: *cuda_dlo
 
+  xpu_mxfp8:
+    precision: mxfp8
+    label: "Online MXFP8"
+    description: "Quantize the routed experts on load. Use DeepSymm for Ulysses 4 with Ring 2 and keep the entire DiT on the GPUs."
+    vram_minimum_gb: 1280
+    supported_hardware: [intel_d_series_8x]
+    hardware_overrides:
+      intel_d_series_8x:
+        install: *xpu_install
+    extra_args:
+      - "--ulysses-degree"
+      - "4"
+      - "--ring-degree"
+      - "2"
+      - "--diffusion-quantization-config"
+      - '{"transformer":{"method":"mxfp8"}}'
+
 hardware_overrides:
+  intel_d_series_8x:
+    extra_env:
+      CCL_SYCL_CCL_BARRIER: "1"
+      VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "7200"
+    extra_args:
+      - "--text-encoder-tp-size"
+      - "1"
+      - "--vae-patch-parallel-size"
+      - "1"
+      - "--init-timeout"
+      - "3600"
+      - "--stage-init-timeout"
+      - "3500"
   nvidia:
     extra_args: ["--host", "0.0.0.0"]
 
 hardware_notes:
+  intel_d_series_8x:
+    title: "Intel GPU D-series · one VAE decoder"
+    body: "The BF16 setup needs 384 GiB of pinned host cache plus staging space. Online MXFP8 keeps the DiT on the GPUs. Only text requests have been tested."
+  mtt_s5000_8x:
+    title: "MTT S5000 · BF16 layer offload"
+    body: "The tested 10-second text run needs 576 GiB of pinned host cache across eight workers. Leave additional room for staging."
   ascend_950dt:
     title: "Ascend 950DT · BF16 routed experts"
     body: "Keep BF16 for this Magi2VideoPipeline launch. The linked NPU recipe targets builds with Magi2BasePipeline."
