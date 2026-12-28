@@ -18,7 +18,6 @@ _ATTENTION_LAYER = "vllm_omni/diffusion/attention/layer.py"
 _CONNECTOR_ROOT = "vllm_omni/distributed/omni_connectors/"
 _CONNECTOR_CALLERS = {
     _CONNECTOR_ROOT + "kv_transfer_manager.py",
-    _CONNECTOR_ROOT + "transfer_adapter/chunk_transfer_adapter.py",
 }
 _CONNECTOR_CLASSES = {
     "SharedMemoryConnector",

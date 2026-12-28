@@ -263,7 +263,14 @@ def shm_pipeline(cache_pipeline, monkeypatch, request):
         feature = result.mm_features[0]
         for _ in range(readers):
             received = SimpleNamespace(
-                mm_hash=feature.mm_hash, identifier=feature.identifier, data=feature.data, skip_mm_cache=False
+                mm_hash=feature.mm_hash,
+                identifier=feature.identifier,
+                data=feature.data,
+                skip_mm_cache=False,
+                # Upstream MultiModalFeatureSpec gained this field and the SHM
+                # receiver cache reads it unconditionally; None is its real
+                # "no encoder-cache source" default.
+                shm_encoder_input_source=None,
             )
             p.receiver.get_and_update_features([received])
             assert received.data == {"pixel_values": bytes(400 * 1024)}
@@ -315,7 +322,14 @@ async def test_shm_failed_retries_preserve_unread_older_media(shm_pipeline, path
     await p.submit("retry", path)
     assert "address" in p.processed[-1][1]
     for _ in range(storage.n_readers):
-        feature = SimpleNamespace(mm_hash="older", identifier="older", data=outstanding, skip_mm_cache=False)
+        feature = SimpleNamespace(
+            mm_hash="older",
+            identifier="older",
+            data=outstanding,
+            skip_mm_cache=False,
+            # See shm_pipeline.receive: read unconditionally by the SHM receiver.
+            shm_encoder_input_source=None,
+        )
         p.receiver.get_and_update_features([feature])
         assert feature.data == original
     for i in range(5):

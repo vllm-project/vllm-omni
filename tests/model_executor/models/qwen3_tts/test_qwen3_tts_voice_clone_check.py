@@ -33,7 +33,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     Qwen3TTSPromptEmbedsBuilder,
 )
 from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -734,6 +734,7 @@ def _cached_voice_builder(mode):
     builder._text_tokenizer = lambda *_a, **_k: {"input_ids": torch.arange(8).reshape(1, -1)}
     builder._generate_icl_prompt = lambda **_kw: (torch.ones((1, 2, 4)), torch.ones((1, 4)))
     builder._speaker_cache = SpeakerEmbeddingCache()
+    builder.speaker_generation = object()
     icl = mode == "icl"
     key = builder._speaker_cache.make_cache_key("stored", model_type=f"qwen3_tts_{mode}", created_at=7)
     builder._speaker_cache.put(
