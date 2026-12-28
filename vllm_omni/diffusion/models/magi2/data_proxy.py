@@ -6,7 +6,7 @@
 
 Adapted from SandAI's MAGI-2 inference implementation.
 
-Rows:   [video] [audio] [text] [ref audios] [ref images] [ref videos] [pad]
+Row order: `[video] [audio] [text] [ref audios] [ref images] [ref videos] [pad]`
 
 Every latent is patchified with patch size 1, i.e. a ``[C, T, H, W]`` latent
 becomes ``T * H * W`` rows of ``C`` channels in (t, h, w) order. The sequence
