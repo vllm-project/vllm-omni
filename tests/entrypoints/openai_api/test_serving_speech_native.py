@@ -9,6 +9,7 @@ import asyncio
 import json
 import threading
 from contextlib import aclosing
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -777,6 +778,21 @@ def test_native_rejects_unsupported_session_options(native_app, overrides):
         ws.send_json({**_NATIVE_CONFIG, **overrides})
         assert ws.receive_json()["type"] == "error"
     assert not native_app.engine.submissions
+
+
+def test_default_voice_incremental_temperature(native_app):
+    adapter = native_app.server._adapter
+    adapter.capabilities = replace(adapter.capabilities, default_speaker="vivian")
+    with TestClient(native_app.app) as client, client.websocket_connect("/v1/audio/speech/stream") as ws:
+        ws.send_json({**_NATIVE_CONFIG, "voice": "default", "temperature": 0.7})
+        ws.send_json({"type": "input.text", "text": "Hello "})
+        ws.send_json({"type": "input.done"})
+        events, audio = _finish_utterance(ws)
+        assert not any(event["type"] == "error" or event.get("error") for event in events)
+        assert audio
+    submission = native_app.engine.submissions[0]
+    assert submission["sampling_params_list"][0].temperature == pytest.approx(0.7)
+    assert submission["prompt"]["additional_information"]["speaker"] == ["vivian"]
 
 
 def test_native_preserves_normal_sampling_options(native_app):

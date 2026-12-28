@@ -1468,9 +1468,15 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
         logger.info("Deleted voice '%s'", name)
 
+    def _normalize_default_voice(self, request: OpenAICreateSpeechRequest) -> None:
+        if request.voice is None:
+            self._refresh_uploaded_speakers()
+        elif _is_default_voice(request.voice.lower(), self._get_available_speakers()):
+            request.voice = None
+
     def _validate_tts_request(self, request: OpenAICreateSpeechRequest) -> str | None:
         """Validate TTS request parameters. Returns error message or None."""
-        self._refresh_uploaded_speakers()
+        self._normalize_default_voice(request)
         sample_rate_error = self._validate_speech_sample_rate(request)
         if sample_rate_error is not None:
             return sample_rate_error
@@ -2413,7 +2419,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         if self.engine_client.errored:
             raise self.engine_client.dead_error
         # Voices may have been uploaded or deleted through another API process.
-        self._refresh_uploaded_speakers()
+        self._normalize_default_voice(request)
 
         sample_rate_error = self._validate_speech_sample_rate(request)
         if sample_rate_error is not None:
@@ -3088,9 +3094,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         Raw audio streaming yields each Code2Wav chunk as raw bytes as soon as it is
         decoded. Raw WAV streaming emits a header with placeholder size values first.
         """
-        if request.voice is not None:
-            if _is_default_voice(request.voice.lower(), self._get_available_speakers()):
-                request.voice = None
+        self._normalize_default_voice(request)
 
         sample_rate_error = self._validate_speech_sample_rate(request)
         if sample_rate_error is not None:

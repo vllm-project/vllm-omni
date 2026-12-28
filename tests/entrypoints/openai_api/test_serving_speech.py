@@ -70,6 +70,7 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _audio_format_headers,
     _coerce_sample_rate,
 )
+from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     DEFAULT_TTS_LANGUAGES,
     PreparedRequest,
@@ -7261,6 +7262,86 @@ class TestTTSAsyncOffloading:
         assert stage0_params.extra_args["tts_local_seed"] == 42
         assert "omni_user_seed" not in stage0_params.extra_args
         assert voxtral_server.engine_client.default_sampling_params_list[0].extra_args is None
+
+    @pytest.fixture
+    def voice_server(self, qwen3_tts_server, mocker, tmp_path):
+        server = qwen3_tts_server
+        server.uploaded_speakers_dir = tmp_path
+        server.uploaded_speakers = {}
+        server._adapter.capabilities = replace(
+            server._adapter.capabilities, supported_speakers=frozenset({"ryan", "vivian"}), default_speaker="vivian"
+        )
+        server._adapter._estimate_prompt_len_async = mocker.AsyncMock(return_value=32)
+        server.engine_client.default_sampling_params_list = [SamplingParams(max_tokens=2048)]
+
+        async def generate(request_id, **kwargs):
+            yield create_mock_audio_output_for_test(request_id=request_id)
+
+        server.engine_client.generate.side_effect = generate
+        return server
+
+    async def test_default_voice_single(self, voice_server):
+        response = await voice_server.create_speech(OpenAICreateSpeechRequest(input="Hello", voice="default"))
+        assert response.status_code == 200
+        prompt = voice_server.engine_client.generate.call_args.kwargs["prompt"]
+        assert prompt["additional_information"]["speaker"] == ["vivian"]
+
+    @pytest.mark.parametrize(("voice", "inherited"), [("Ryan", "ryan"), ("default", "vivian")])
+    async def test_default_voice_batch(self, voice_server, voice, inherited):
+        batch = BatchSpeechRequest(
+            voice=voice,
+            items=[
+                SpeechBatchItem(input="inherit"),
+                SpeechBatchItem(input="override", voice="DEFAULT"),
+                SpeechBatchItem(input="named", voice="Ryan"),
+                SpeechBatchItem(input="invalid", voice="unknown"),
+            ],
+        )
+        response = await voice_server.create_speech_batch(batch)
+        assert [item.status for item in response.results] == ["success", "success", "success", "error"]
+        assert "Invalid voice 'unknown'" in response.results[3].error
+        calls = voice_server.engine_client.generate.call_args_list
+        assert len(calls) == 3
+        prompts = [call.kwargs["prompt"]["additional_information"] for call in calls]
+        assert {p["text"][0]: p["speaker"] for p in prompts} == {
+            "inherit": [inherited],
+            "override": ["vivian"],
+            "named": ["ryan"],
+        }
+
+    @pytest.mark.parametrize("stream_audio", [False, True])
+    async def test_default_voice_websocket(self, voice_server, mocker, stream_audio):
+        handler = OmniStreamingSpeechHandler(voice_server)
+        config = StreamingSpeechSessionConfig(voice="default", stream_audio=stream_audio, response_format="wav")
+        assert await handler._generate_and_send(
+            mocker.AsyncMock(), config, "Hello", utterance_index=0, sentence_index=0
+        )
+        prompt = voice_server.engine_client.generate.call_args.kwargs["prompt"]
+        assert prompt["additional_information"]["speaker"] == ["vivian"]
+
+    @pytest.mark.parametrize("uploaded", [False, True])
+    async def test_default_voice_real_speaker(self, voice_server, uploaded, tmp_path):
+        if uploaded:
+            from safetensors.torch import save_file
+
+            path = tmp_path / "default.safetensors"
+            save_file({"speaker_embedding": torch.ones(4)}, str(path))
+            voice_server.uploaded_speakers["default"] = {
+                "name": "default",
+                "file_path": str(path),
+                "embedding_source": "direct",
+                "created_at": 123,
+            }
+        else:
+            voice_server._adapter.capabilities = replace(
+                voice_server._adapter.capabilities, supported_speakers=frozenset({"default", "vivian"})
+            )
+        request = OpenAICreateSpeechRequest(input="Hello", voice="Default")
+        assert voice_server._validate_tts_request(request) is None
+        await voice_server._prepare_speech_generation(request)
+        params = voice_server.engine_client.generate.call_args.kwargs["prompt"]["additional_information"]
+        assert params["speaker"] == ["default"]
+        assert params["task_type"] == ["Base" if uploaded else "CustomVoice"]
 
     def test_prepare_speech_generation_awaits_qwen3_tts_async(self, qwen3_tts_server, mocker: MockerFixture):
         """Qwen3 TTS path should call _estimate_prompt_len_async."""
