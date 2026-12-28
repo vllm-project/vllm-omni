@@ -194,3 +194,51 @@ def test_direct_cleanup_handles_plane_without_native_requests() -> None:
 
     plane.cleanup_finished_request("r1")
     assert "ext-1" not in plane._put_req_chunk
+
+
+def test_cleanup_concurrent_with_register_receivers_no_dict_mutation_error() -> None:
+    plane = _make_real_cleanup_plane(stage_id=1)
+    plane._async_chunk = True
+    plane._native_resumable = False
+    plane._recv_wait_since = lambda: {}
+    for i in range(512):
+        plane._request_ids_mapping[f"live-{i}"] = f"ext-live-{i}"
+
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def register_loop() -> None:
+        idx = 0
+        try:
+            while not stop.is_set():
+                handle = SimpleNamespace(
+                    request_id=f"reg-{idx}",
+                    external_req_id=f"ext-reg-{idx}",
+                    payload_sender_info=None,
+                )
+                plane.register_receivers([handle])
+                idx += 1
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    def cleanup_loop() -> None:
+        try:
+            for i in range(512):
+                req_id = f"clean-{i}"
+                ext_id = f"ext-clean-{i}"
+                plane._request_ids_mapping[req_id] = ext_id
+                plane._put_req_chunk[ext_id] = 1
+                plane.cleanup_finished_request(req_id)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    t_reg = threading.Thread(target=register_loop, daemon=True)
+    t_clean = threading.Thread(target=cleanup_loop, daemon=True)
+    t_reg.start()
+    t_clean.start()
+    t_clean.join(timeout=15.0)
+    stop.set()
+    t_reg.join(timeout=5.0)
+
+    assert not t_clean.is_alive()
+    assert errors == []

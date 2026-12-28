@@ -403,7 +403,7 @@ class _OmniConnectorRuntimeMixin:
         """Return True when another live internal request still maps to *ext_id*."""
         return any(
             req_id != exclude_req_id and mapped_ext == ext_id
-            for req_id, mapped_ext in self._request_ids_mapping.items()
+            for req_id, mapped_ext in self._request_ids_mapping.copy().items()
         )
 
     def _release_send_state_keys(self, keys: Sequence[str]) -> None:
