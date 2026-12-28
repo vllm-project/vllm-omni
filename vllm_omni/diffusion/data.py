@@ -2945,7 +2945,8 @@ class AttentionSpec:
                 f"backend={self.backend!r}. Remove block_sparse or set a supported backend."
             )
         if self.block_sparse.sparse_type not in _BLOCK_SPARSE_TYPES[backend]:
-            raise ValueError(f"Unsupported block_sparse.sparse_type={self.block_sparse.sparse_type!r} for {backend}")
+            sparse_type = self.block_sparse.sparse_type or "rf_v2"
+            raise ValueError(f"Unsupported block_sparse.sparse_type={sparse_type!r} for {backend}")
         if backend == "FASTVIDEO_VSA" and (
             self.fastvideo_vsa_topk is not None
             or self.fastvideo_vsa_provider != "auto"
@@ -3014,7 +3015,7 @@ class AttentionSpec:
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
-            if bs.sparse_type is not None:
+            if bs.sparse_type in ("rf_v2", "rf_v3"):
                 kw["sparse_type"] = bs.sparse_type
             if bs.bsa_backend is not None:
                 kw["bsa_backend"] = bs.bsa_backend
