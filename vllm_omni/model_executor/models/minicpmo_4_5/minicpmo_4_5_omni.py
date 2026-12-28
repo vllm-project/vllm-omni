@@ -255,6 +255,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     "minicpmo_duplex_early_cpu_preprocessing applies only to the MiniCPM-o 4.5 "
                     "native-duplex Thinker (model_stage='llm', session_mode='duplex'); ignoring option."
                 )
+        paging = additional_config.get("enable_whisper_paged_kv", True)
+        if not isinstance(paging, bool):
+            raise ValueError("enable_whisper_paged_kv must be a boolean")
+        self._whisper_paged_kv = paging and has_colocated_npu_duplex_placement(additional_config)
         dedicated = additional_config.get("duplex_dedicated_preparation", False)
         if not isinstance(dedicated, bool):
             raise ValueError("duplex_dedicated_preparation must be a boolean")
@@ -2679,7 +2683,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     @torch.inference_mode()
     def prepare_duplex_audio_before_kv_sizing(self) -> int:
         """Keep the actual pool, packed projections and replay buffers in the model budget."""
-        if not self._colocated_npu_duplex or getattr(self.thinker, "uses_encoder_engine", False):
+        if (
+            not self._colocated_npu_duplex
+            or not self._whisper_paged_kv
+            or getattr(self.thinker, "uses_encoder_engine", False)
+        ):
             return 0
         device = self._module_device(self.thinker)
         before = torch.npu.memory_allocated(device)

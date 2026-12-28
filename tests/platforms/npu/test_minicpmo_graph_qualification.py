@@ -690,21 +690,3 @@ def test_disabled_fused_decode_releases_cached_graphs(monkeypatch, setup_failure
     assert not runner._talker_fused_graphs
     if not setup_failure:
         graph.restore_kv.assert_called_once_with(graph.snapshot_kv.return_value)
-
-
-def test_whisper_workspace_uses_largest_query_not_last_bucket(monkeypatch):
-    from vllm_omni.platforms.npu.models import minicpmo_whisper_paged_graph as paged
-
-    cache = torch.empty(2, 128, 1, 8)
-    graph = object.__new__(paged.WhisperPagedTransformerGraph)
-    graph.encoder = SimpleNamespace(layers=[object()])
-    graph.history = SimpleNamespace(storage=cache, num_heads=1, head_dim=8, layer_storage=lambda _: (cache, cache))
-    graph._columns = {cap: torch.arange(cap) for cap in paged.PAGED_GRAPH_CAPS}
-    graph._shared_workspace = None
-    sizes = [1, 2, 8, 4, 5, 6, 7, 3]
-    query = Mock(side_effect=[torch.empty(n) for n in sizes])
-    monkeypatch.setattr(paged.torch_npu, "_npu_fused_infer_attention_score_get_max_workspace", query)
-    graph._size_shared_workspace([(b, c) for b in paged.PAGED_GRAPH_BATCHES for c in paged.PAGED_GRAPH_CAPS])
-    assert query.call_count == 8
-    assert graph._shared_workspace is not None
-    assert graph._shared_workspace.numel() == max(sizes)

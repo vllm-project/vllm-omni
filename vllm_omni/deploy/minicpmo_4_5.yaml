@@ -282,6 +282,9 @@ platforms:
         engine_extras:
           additional_config:
             # Single-card 910B1 Duplex: quantize large Thinker gate/up prefills (BF16 by default).
+            # Reserve 1440 MiB for paged Whisper KV and enable graph replay on a single 910B1.
+            # Set false to keep the legacy batched encoder without the pool.
+            enable_whisper_paged_kv: true
             # Online W8A8 adds ~1.69 GiB of weights and can change outputs.
             enable_prefill_w8a8: false
             encoder_max_npu_graphs: 4  # Per encoder (vision/audio).

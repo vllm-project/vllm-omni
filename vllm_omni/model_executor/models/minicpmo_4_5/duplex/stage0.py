@@ -347,6 +347,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         self.model_path = model_path
         self.device = device
         self._colocated_npu_duplex = colocated_npu_duplex
+        self._whisper_paged_kv = colocated_npu_duplex and getattr(stage_model, "_whisper_paged_kv", False)
         self.sessions: dict[tuple[str, int], _MiniCPMO45Stage0SessionState] = {}
         # (session_id, epoch, seq) -> (frame payload, per-frame embeddings) of this runner step.
         self._prefetched_vision: dict[tuple[str, int | None, int], tuple[tuple[object, ...], list[Any]]] = {}
@@ -1984,8 +1985,13 @@ class MiniCPMO45Stage0DuplexRuntime:
         encoder = self._batched_audio_encoder()
         batched: list[tuple[int, _MiniCPMO45AudioEncodeRequest, Any]] = []
         native_cache = getattr(self, "_colocated_npu_duplex", False)
+        legacy = native_cache and not self._whisper_paged_kv
         for index, request in enumerate(requests):
-            chunk = self._batched_audio_chunk(request, native_cache=native_cache) if encoder is not None else None
+            chunk = (
+                self._batched_audio_chunk(request, native_cache=native_cache, legacy=legacy)
+                if encoder is not None and (not legacy or len(requests) > 1)
+                else None
+            )
             if chunk is None:
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
             else:
@@ -2002,7 +2008,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             # Packing more than two units can select a different BF16 linear kernel on Ascend.
             groups = [group[i : i + 2] for group in compatible.values() for i in range(0, len(group), 2)]
         for group in groups:
-            if encoder is not None:
+            if encoder is not None and (not legacy or len(group) == 2):
                 chunks = [chunk for _, _, chunk in group]
                 try:
                     if streams is not None and len(requests) == 1 and chunks[0].features.device.type == "cpu":
@@ -2049,7 +2055,12 @@ class MiniCPMO45Stage0DuplexRuntime:
             encoder = None
             if callable(batch) and callable(supported):
                 if getattr(self, "_colocated_npu_duplex", False):
-                    if not getattr(thinker, "_enforce_eager", False) and supported(native_cache=True):
+                    if not self._whisper_paged_kv:
+                        from functools import partial
+
+                        if supported(native_cache=True):
+                            encoder = partial(batch, native_cache=True)
+                    elif not getattr(thinker, "_enforce_eager", False) and supported(native_cache=True):
                         from vllm_omni.platforms.npu.models.minicpmo_whisper_paged_graph import (
                             PAGED_GRAPH_BATCHES,
                             PAGED_GRAPH_CAPS,
@@ -2073,10 +2084,9 @@ class MiniCPMO45Stage0DuplexRuntime:
                             )
                         else:
                             logger.info(
-                                "MiniCPM-o paged Whisper graphs ready: %s, pool=%.1f MiB, workspaces=%d",
+                                "MiniCPM-o paged Whisper graphs ready: %s, pool=%.1f MiB",
                                 graph.runner.stats,
                                 pool.storage.nbytes / (1 << 20),
-                                len({id(work) for work, _, _ in graph._workspaces.values()}),
                             )
 
                             def encoder(chunks):
@@ -2098,7 +2108,7 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     @staticmethod
     def _batched_audio_chunk(
-        request: _MiniCPMO45AudioEncodeRequest, *, native_cache: bool = False
+        request: _MiniCPMO45AudioEncodeRequest, *, native_cache: bool = False, legacy: bool = False
     ) -> Any | None:  # Any: StreamingAudioChunk
         import torch
 
@@ -2110,7 +2120,12 @@ class MiniCPMO45Stage0DuplexRuntime:
         from ..minicpmo_whisper_paged import PagedWhisperSession
 
         cache = getattr(request.state, "audio_past_key_values", None)
-        expected_cache = PagedWhisperSession if native_cache else StreamingAudioKVCache
+        if legacy:
+            from transformers.cache_utils import EncoderDecoderCache
+
+            expected_cache = EncoderDecoderCache
+        else:
+            expected_cache = PagedWhisperSession if native_cache else StreamingAudioKVCache
         if request.state is None or (
             cache is not None
             and (not isinstance(cache, expected_cache) or (not native_cache and isinstance(cache, PagedWhisperSession)))
@@ -2128,6 +2143,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not isinstance(lengths, torch.Tensor) or lengths.numel() != 1:
             return None
         prefix = 0 if int(getattr(feature, "chunk_idx", 0)) == 0 else 2
+        if legacy and (features.shape[-1] + 1) // 2 - prefix // 2 - 1 != 50:
+            return None
         # Same extra-context frames the per-session call passes.
         return StreamingAudioChunk(
             features=features,

@@ -180,6 +180,7 @@ def test_stage0_ascend_audio_pairs_and_fallback(mocker, batch_fails):
     """Keep the odd row on the paged path and retry all remaining rows after a failure."""
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
     states = [_MiniCPMO45Stage0SessionState(session_id=str(index)) for index in range(5)]
     requests = [
         _MiniCPMO45AudioEncodeRequest(
@@ -476,6 +477,7 @@ def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
 def test_ascend_eager_skips_paged_graph(mocker):
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
     runtime._audio_graph_attempted = True
     runtime.thinker = mocker.Mock(_enforce_eager=True)
     assert runtime._batched_audio_encoder() is None
@@ -488,6 +490,7 @@ def test_ascend_capture_failure_is_not_retried_as_ordinary_audio(mocker):
 
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
     runtime._batched_audio_encoder_fn = mocker.Mock(side_effect=NPUGraphCaptureError("restart"))
     request = _MiniCPMO45AudioEncodeRequest(
         {"audio_features": torch.zeros(1, N_MELS, 102), "audio_feature_lens": torch.tensor([102])},
@@ -503,8 +506,9 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
 
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
     thinker = _thinker()
-    pool = PagedWhisperHistory(thinker.apm)
+    pool = PagedWhisperHistory(thinker.apm, slots=18)
     graph = SimpleNamespace(history=pool, run=lambda hidden, lengths, batch: hidden)
 
     def encode(chunks):
@@ -571,6 +575,7 @@ def test_paged_pool_pressure_only_falls_back_for_affected_group(mocker):
 
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = True
     batch = runtime._batched_audio_encoder_fn = mocker.Mock(
         side_effect=[PagedWhisperPoolFullError(), ([torch.tensor(3)], [object()])]
     )
@@ -582,3 +587,31 @@ def test_paged_pool_pressure_only_falls_back_for_affected_group(mocker):
     assert runtime._stage_audio_embeddings_batch(requests) == [1, 1, 3]
     assert single.call_count == 2
     assert runtime._batched_audio_encoder_fn is batch
+
+
+@pytest.mark.cpu
+def test_disabled_paging_keeps_native_batch_across_chunks(mocker):
+    from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+
+    from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_whisper_paged
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = True
+    runtime._whisper_paged_kv = False
+    runtime._audio_graph_attempted = True
+    pool = mocker.patch.object(minicpmo_whisper_paged, "PagedWhisperHistory")
+    single = mocker.patch.object(runtime, "_stage_audio_embeddings")
+    caches = [EncoderDecoderCache(DynamicCache(), DynamicCache()) for _ in range(2)]
+    runtime.thinker = mocker.Mock(_enforce_eager=False)
+    batch = runtime.thinker.get_audio_embedding_streaming_batch
+    batch.return_value = ([1, 2], caches)
+    feature = {"audio_features": torch.zeros(1, N_MELS, 102), "audio_feature_lens": torch.tensor([102])}
+    requests = [
+        _MiniCPMO45AudioEncodeRequest(feature, _MiniCPMO45Stage0SessionState(session_id=str(i))) for i in range(2)
+    ]
+    for _ in range(2):
+        assert runtime._stage_audio_embeddings_batch(requests) == [1, 2]
+    assert batch.call_count == 2 and batch.call_args.kwargs == {"native_cache": True}
+    assert [c.cache for c in batch.call_args.args[0]] == caches
+    single.assert_not_called()
+    pool.assert_not_called()

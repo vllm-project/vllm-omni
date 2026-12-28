@@ -12,7 +12,7 @@ import torch
 from .streaming_audio_encoder import StreamingAudioKVCache
 
 BLOCK_SIZE = 128
-PAGED_SESSION_SLOTS = 18
+PAGED_SESSION_SLOTS = 10
 
 
 class PagedWhisperPoolFullError(RuntimeError):
