@@ -1859,8 +1859,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         tool_choice_function_name = named_tool if self._tool_parser_supports_required_and_named() else None
 
         tool_choice_auto = not tool_choice_function_name and self._should_use_tool_parser(request)
-        named_tool_call_index: list[int | None] = [None] * num_choices
-        held_tool_calls: list[list[DeltaToolCall]] = [[] for _ in range(num_choices)]
+        streamed_contents = [""] * num_choices
 
         all_previous_token_ids: list[list[int]] | None
         function_name_returned = [False] * num_choices
@@ -2530,26 +2529,34 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                             finish_reason_sent[i] = True
 
-                        if named_tool and tools_streamed[i]:
-                            held_tool_calls[i].extend(delta_message.tool_calls)
-                            if named_tool_call_index[i] is None:
-                                for tool_call in delta_message.tool_calls:
-                                    if tool_call.function and (tool_call.function.name or "").strip() == named_tool:
-                                        tool_call.function.name = named_tool
-                                        named_tool_call_index[i] = tool_call.index
-                                        break
+                        if named_tool and tool_parser:
                             delta_message.tool_calls = []
-                            if named_tool_call_index[i] is not None:
-                                delta_message.tool_calls = [
-                                    tool_call.model_copy(update={"index": 0})
-                                    for tool_call in held_tool_calls[i]
-                                    if tool_call.index == named_tool_call_index[i]
-                                ]
-                                held_tool_calls[i].clear()
-                            elif output.finish_reason == "stop":
-                                raise GenerationError(
-                                    f"The model did not call the function {named_tool!r} named in tool_choice."
+                            streamed_contents[i] += delta_message.content or ""
+                            if output.finish_reason is not None and (
+                                choice_reasoning_parser is None or reasoning_end_arr[i]
+                            ):
+                                info = self.parser_cls.tool_parser_cls(tokenizer, request.tools).extract_tool_calls(
+                                    previous_texts[i], request=request
                                 )
+                                calls = info.tool_calls if info.tools_called else []
+                                call = self._select_named_tool_call(calls, named_tool, output.finish_reason)
+                                if call:
+                                    delta_message.tool_calls = [
+                                        DeltaToolCall(
+                                            index=0,
+                                            id=call.id,
+                                            type="function",
+                                            function=DeltaFunctionCall(
+                                                name=call.function.name, arguments=call.function.arguments
+                                            ),
+                                        )
+                                    ]
+                                elif not info.tools_called:
+                                    content = info.content or previous_texts[i]
+                                    if content.startswith(streamed_contents[i]):
+                                        unsent = content[len(streamed_contents[i]) :]
+                                        if unsent:
+                                            delta_message.content = (delta_message.content or "") + unsent
                         choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
                         chunk = OmniChatCompletionStreamResponse(
                             id=request_id,
@@ -3023,6 +3030,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         return response
 
+    @staticmethod
+    def _select_named_tool_call(calls, named_tool: str, finish_reason: str | None):
+        call = next((c for c in calls if c.function.name.strip() == named_tool), None)
+        if call:
+            call.function.name = named_tool
+        elif calls and finish_reason == "stop":
+            raise GenerationError(f"The model did not call the function {named_tool!r} named in tool_choice.")
+        return call
+
     def _create_text_choice(
         self,
         request: ChatCompletionRequest,
@@ -3203,13 +3219,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     tool_calls = tool_call_info.tool_calls
                     if tool_calls and isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam):
                         named_tool = request.tool_choice.function.name
-                        tool_calls = [call for call in tool_calls if call.function.name.strip() == named_tool][:1]
-                        if tool_calls:
-                            tool_calls[0].function.name = named_tool
-                        elif output.finish_reason == "stop":
-                            raise GenerationError(
-                                f"The model did not call the function {named_tool!r} named in tool_choice."
-                            )
+                        call = self._select_named_tool_call(tool_calls, named_tool, output.finish_reason)
+                        tool_calls = [call] if call else []
                     message = ChatMessage(
                         role=role,
                         reasoning=reasoning,

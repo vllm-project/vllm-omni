@@ -12,9 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import jinja2
 import pytest
 from vllm.entrypoints.generate.base.protocol import (
-    DeltaFunctionCall,
     DeltaMessage,
-    DeltaToolCall,
     ExtractedToolCallInformation,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
@@ -866,30 +864,104 @@ async def test_named_tool_choice_ignores_spaces_around_the_name():
 
 
 @pytest.mark.asyncio
-async def test_named_tool_choice_keeps_arguments_streamed_before_the_name():
-    deltas = [
-        DeltaToolCall(index=0, id="time", type="function", function=DeltaFunctionCall(arguments='{"city": "Rome"}')),
-        DeltaToolCall(index=0, function=DeltaFunctionCall(name="get_time")),
-        DeltaToolCall(index=1, id="weather", type="function"),
-        DeltaToolCall(index=1, function=DeltaFunctionCall(arguments='{"city": ')),
-        DeltaToolCall(index=1, function=DeltaFunctionCall(name="get_weather")),
-        DeltaToolCall(index=1, function=DeltaFunctionCall(arguments='"Paris"}')),
-    ]
-
-    class _ArgumentsFirstToolParser(ToolParser):
-        supports_required_and_named = False
-
-        def extract_tool_calls_streaming(self, *args, delta_text: str, **kwargs):
-            return DeltaMessage(tool_calls=[deltas[int(delta_text)]])
+@pytest.mark.parametrize("delta_size", [1, 7, 1000])
+@pytest.mark.parametrize(
+    "call",
+    [
+        '{"arguments":{"city":"Paris"},"name":"get_weather"}',
+        '{"name":"get_weather","arguments":{"city":"Paris"},"id":"x"}',
+        '{"arguments":{"name":"Alice","city":"Paris"},"name":"get_weather"}',
+    ],
+    ids=["arguments_first", "key_after_arguments", "name_inside_arguments"],
+)
+async def test_named_tool_choice_streams_the_same_arguments_as_the_full_response(call: str, delta_size: int):
+    text = f"<tool_call>{call}</tool_call>"
+    (expected,) = _full_choice(text, _NAMED_TOOL_CHOICE).message.tool_calls
 
     chunks = await _stream(
-        _text_outputs([str(position) for position in range(len(deltas))]),
-        tool_choice=_NAMED_TOOL_CHOICE,
-        parser_cls=SimpleNamespace(tool_parser_cls=_ArgumentsFirstToolParser, reasoning_parser_cls=None),
+        _text_outputs(_split(text, delta_size)), tool_choice=_NAMED_TOOL_CHOICE, parser_cls=_HERMES_PARSER
     )
-    assert _assemble_tool_calls(chunks) == [
-        {"ids": ["weather"], "names": ["get_weather"], "arguments": '{"city": "Paris"}'}
-    ]
+    (streamed,) = _assemble_tool_calls(chunks)
+    assert (streamed["names"], streamed["arguments"]) == (["get_weather"], expected.function.arguments)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delta_size", [1, 7, 1000])
+@pytest.mark.parametrize(
+    ("text", "finish_reason"),
+    [
+        ('<tool_call>{"name":"get_weather","arguments":{"city":"Paris",}}</tool_call>', "stop"),
+        ('Ok <tool_call>{"name":"get_weather","arguments":{"city":"Par', "length"),
+        (_hermes_call("get_weather") + '<tool_call>{"name":"get_time","argu', "length"),
+    ],
+    ids=["bad_json", "cut_off", "second_call_cut_off"],
+)
+async def test_named_tool_choice_streams_the_text_when_no_call_can_be_parsed(
+    text: str, finish_reason: str, delta_size: int
+):
+    choice = _full_choice(text, _NAMED_TOOL_CHOICE, finish_reason=finish_reason)
+
+    chunks = await _stream(
+        _text_outputs(_split(text, delta_size), final_finish_reason=finish_reason),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+    )
+    assert _assemble_tool_calls(chunks) == []
+    assert "".join(delta["delta"].get("content") or "" for delta in _choices(chunks)) == choice.message.content
+    assert _finish_reasons(chunks) == [finish_reason]
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_returns_no_call_when_reasoning_never_ends():
+    chunks = await _stream(
+        [
+            make_text_omni_output(
+                text=_hermes_call("get_weather"), token_ids=[7], finish_reason="length", num_prompt_tokens=0
+            )
+        ],
+        reasoning_parser=_StatefulThinkReasoningParser(MagicMock()),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+    )
+    assert _assemble_tool_calls(chunks) == []
+    assert _finish_reasons(chunks) == ["length"]
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_ignores_a_call_drafted_while_reasoning():
+    chunks = await _stream(
+        [
+            make_text_omni_output(text=_hermes_call("get_weather", "Rome"), token_ids=[7], num_prompt_tokens=0),
+            make_text_omni_output(text="</think>", token_ids=[0], num_prompt_tokens=0),
+            make_text_omni_output(
+                text=_hermes_call("get_weather"), token_ids=[8], finish_reason="stop", num_prompt_tokens=0
+            ),
+        ],
+        reasoning_parser=_StatefulThinkReasoningParser(MagicMock()),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=_HERMES_PARSER,
+    )
+    (streamed,) = _assemble_tool_calls(chunks)
+    assert json.loads(streamed["arguments"]) == {"city": "Paris"}
+
+
+@pytest.mark.asyncio
+async def test_named_tool_choice_adds_no_text_when_the_streamed_text_differs_from_the_full_text():
+    class _SkippingToolParser(ToolParser):
+        supports_required_and_named = False
+
+        def extract_tool_calls_streaming(self, *args, **kwargs):
+            return DeltaMessage(content="Done.")
+
+        def extract_tool_calls(self, *args, **kwargs):
+            return ExtractedToolCallInformation(tools_called=False, tool_calls=[], content="Skipped. Done.")
+
+    chunks = await _stream(
+        _text_outputs(["Skipped. Done."]),
+        tool_choice=_NAMED_TOOL_CHOICE,
+        parser_cls=SimpleNamespace(tool_parser_cls=_SkippingToolParser, reasoning_parser_cls=None),
+    )
+    assert "".join(choice["delta"].get("content") or "" for choice in _choices(chunks)) == "Done."
 
 
 @pytest.mark.parametrize("tool_choice", ["auto", _NAMED_TOOL_CHOICE])
