@@ -498,13 +498,14 @@ class AuKCUDAGraphWrapper:
                             exc_info=True,
                         )
                 else:
-                    self._oom_loop_failed_gen.pop(key, None)
-                    self._uncapturable_loop_keys.add(key)
-                    logger.warning(
-                        "AuK DiT multi-step CUDA graph capture failed for key=%s; falling back to eager loop.",
+                    self._oom_loop_failed_gen.clear()
+                    self.enabled = False
+                    logger.exception(
+                        "Disabling AuK DiT CUDA graphs after loop capture failure for key=%s; "
+                        "subsequent requests will use eager execution.",
                         key,
-                        exc_info=True,
                     )
+                    raise
                 cur_exc: BaseException | None = exc
                 seen_exc: set[int] = set()
                 while cur_exc is not None and id(cur_exc) not in seen_exc:
@@ -697,7 +698,7 @@ class AuKCUDAGraphWrapper:
         if self._pool_handle is None:
             self._pool_handle = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool_handle):
+        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=self._pool_handle):
             static_x_out = run_loop(static_x_in)
 
         logger.info(

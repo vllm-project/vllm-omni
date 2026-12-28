@@ -195,17 +195,22 @@ def test_graph_capture_failure_falls_back_to_eager(mocker) -> None:
         cfg_strength=0.0,
     )
 
-    # First attempt: capture fails, warning logged, falls back to genuine eager execution
-    # (without attempting single-step capture which would re-raise).
-    res1 = sample_latents(
-        dit,
-        **common,
-        generator=torch.Generator(device="cuda").manual_seed(7),
-        sampler=wrapper,
-    )
-    assert res1 is not None
+    # First attempt: deterministic capture failure clears caches, disables wrapper,
+    # and propagates the error (without attempting single-step capture).
+    with pytest.raises(RuntimeError, match="loop capture failed"):
+        sample_latents(
+            dit,
+            **common,
+            generator=torch.Generator(device="cuda").manual_seed(7),
+            sampler=wrapper,
+        )
 
-    # Second attempt: key is uncapturable, bypasses capture immediately and runs eagerly.
+    assert not wrapper.enabled
+    assert capture_loop.call_count == 1
+    capture_single.assert_not_called()
+    assert not wrapper._loop_cache
+
+    # Second attempt: wrapper is disabled, bypasses capture immediately and runs eagerly.
     res2 = sample_latents(
         dit,
         **common,
@@ -213,14 +218,11 @@ def test_graph_capture_failure_falls_back_to_eager(mocker) -> None:
         sampler=wrapper,
     )
     assert res2 is not None
-
-    assert wrapper.enabled
     assert capture_loop.call_count == 1
     capture_single.assert_not_called()
-    assert not wrapper._loop_cache
 
-    # Mixed-length batch fallback: verify _run_eager_loop receives unbucketed x_mask (shape [2, 9])
-    # and matches serial execution for the shorter row.
+    # Subsequent different shape / mixed-length batch also stays eager without retrying
+    # capture, and _run_eager_loop receives unbucketed x_mask (shape [2, 9]) matching serial.
     eager_loop_spy = mocker.spy(wrapper, "_run_eager_loop")
     batched_inputs = {name: torch.cat([tensor, tensor]) for name, tensor in inputs.items()}
     x_mask_mixed = torch.tensor([[True] * 6 + [False] * 3, [True] * 9], device="cuda")
@@ -246,6 +248,7 @@ def test_graph_capture_failure_falls_back_to_eager(mocker) -> None:
         ],
         sampler=wrapper,
     )
+    assert capture_loop.call_count == 1
     assert eager_loop_spy.call_args.kwargs["x_mask"].shape == (2, 9)
     torch.testing.assert_close(fallback_batch[:1, :6], serial_short[:, :6], atol=1e-5, rtol=1e-5)
 
