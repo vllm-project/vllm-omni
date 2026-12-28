@@ -1547,7 +1547,9 @@ async def test_stage_work_reaches_the_ledger_before_any_session_output() -> None
         state = orchestrator.request_states[_stage0_request_id()]
         start = ledger.opened_at_ns + 5
         # A step that produces no session output (e.g. a forwarded Talker step).
-        orchestrator._collect_duplex_stage_work(1, SimpleNamespace(stage_work=[[0, 1, start, 10]]), state)
+        orchestrator._collect_duplex_stage_work(
+            1, SimpleNamespace(stage_work=[[0, 1, start, 10]], new_token_ids=[]), state
+        )
         (turn,) = ledger.snapshot()["turns"]
         assert turn["chunks"][0]["stage_work"] == [{"stage_id": 1, "spans": [[5, 10]]}]
         # The next session output of that stage still marks the chunk handled.

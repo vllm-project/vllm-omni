@@ -1702,7 +1702,12 @@ for queue updates and the final validity check before delivery.
   Stage schedulers (`DuplexStageWorkRecorder`) time
   every step of a request that carries a chunk and return the spans on
   `OmniEngineCoreOutput.stage_work`, which the orchestrator hands to the
-  session as it collects them. For MiniCPM-o 4.5 duplex, early audio and vision
+  session as it collects them. An optional observer,
+  `DuplexSessionRunner.on_stage_step`, receives each measured raw output as a
+  `StageStepTrace`: its tokens, and its spans as the stage reported them, not
+  joined. Records are numbered per session and stage, so an observer that
+  queues them can tell that one was dropped. The observer is unset by default.
+  For MiniCPM-o 4.5 duplex, early audio and vision
   work can run on a separate encoder before Stage 0 schedules the append.
   The encoder measures host-side model dispatch with the same monotonic clock,
   excluding RPC queueing and embedding transfer. Stage 0 reports those spans

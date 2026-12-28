@@ -374,7 +374,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         runner = self.session_manager.runners.get(req_state.session_id)
         if runner is not None:
             # Now, not with a later session output: the step may never produce one.
-            runner.on_stage_work([(stage_id, *row) for row in rows])
+            runner.on_stage_work([(stage_id, *row) for row in rows], token_ids=eco.new_token_ids)
         req_state.pending_perf_chunks.setdefault(stage_id, set()).update((row[0], row[1]) for row in rows)
         # The recorder puts the producing step's chunk last.
         req_state.stage_output_chunks[stage_id] = (rows[-1][0], rows[-1][1])

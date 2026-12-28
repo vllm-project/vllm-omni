@@ -105,6 +105,40 @@ class TurnPerfRecord:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StageStepTrace:
+    """The tokens of one measured raw stage output and the work reported with it.
+
+    ``record_seq`` counts the session's records for the stage from 0, across
+    epochs and including those the observer refused. A gap means that a record was
+    lost, for example in a full queue. Turns can overlap on a stage, so the lost
+    record may belong to any chunk that was unfinished at the gap or that first
+    appears after it. Nothing marks a loss after the last record or an output from
+    before the observer was set, so set the observer before the first append.
+
+    ``spans`` holds ``(epoch, seq, start_ns, duration_ns)`` rows, the producing
+    step's chunk last. ``(epoch, seq)`` is the performance chunk ID and
+    ``start_ns`` is an absolute ``CLOCK_MONOTONIC`` time.
+
+    A stage that emits an output for every step yields one record per step. A
+    stage that withholds outputs reports their spans with its next one, so those
+    steps can't be told apart. A final audio stage reports their tokens too, but a
+    stage that only feeds a connector, such as the MiniCPM-o Talker, does not. If a
+    request has two outputs in one step, only the first carries spans and the
+    second yields no record.
+
+    Passed to ``DuplexSessionRunner.on_stage_step`` on the orchestrator loop, so
+    an observer should enqueue it without blocking. ``dropped_stage_steps`` counts
+    the records it refused. Stages measure only with ``duplex_session.collect_stats``.
+    """
+
+    session_id: str
+    stage_id: int
+    record_seq: int
+    token_ids: tuple[int, ...]
+    spans: tuple[tuple[int, int, int, int], ...]
+
+
 class SessionPerfLedger:
     """Bounded per-session store of turns and their chunks."""
 
