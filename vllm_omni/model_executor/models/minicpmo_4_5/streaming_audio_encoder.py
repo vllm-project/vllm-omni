@@ -1700,7 +1700,19 @@ class StreamingAudioGraphEncoder:
             raise RuntimeError("cannot capture the streaming audio encoder graph mid-capture")
         with self._exclusive_submission():
             try:
-                self._capture()
+                try:
+                    self._capture()
+                except RuntimeError as exc:
+                    if not self._use_paged_flash_pool or isinstance(exc, torch.OutOfMemoryError):
+                        raise
+                    # The paged pool passed _paged_flash_eligible() but failed to run, for example when this
+                    # driver cannot load the FA2 kernels. Keep the SDPA graphs instead of leaving the encoder eager.
+                    logger.warning(
+                        "Paged FlashAttention Whisper KV pool failed during capture; capturing the non-paged graphs",
+                        exc_info=True,
+                    )
+                    self._paged_flash_pool_requested = False
+                    self._capture()
             finally:
                 if self._replay_done is not None and self.device.type == "cuda":
                     torch.accelerator.current_stream(self.device).record_event(self._replay_done)
