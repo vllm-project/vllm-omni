@@ -2162,3 +2162,43 @@ def test_positions_updated_after_preprocess_batch_mrv2_on_mixed_batch():
     torch.testing.assert_close(positions[:, :3], torch.cat([prefill_pos, decode_pos], dim=1))
     assert (positions[:, 3:] == -1).all()
     assert all("canvas_positions" not in row for row in buffers)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("use_gpu_qsl", [False, True])
+def test_run_postprocess_excludes_rejected_draft_rows(batched: bool, use_gpu_qsl: bool) -> None:
+    state = _make_state(max_num_reqs=3, has_postprocess=True)
+    _fill_buffers(state, "prefill", "partial-reject", "all-reject")
+    state.model.gpu_resident_buffer_keys = {("hidden_states", "last"), "hidden_states"}
+
+    hidden = torch.arange(13 * 2, dtype=torch.float32).reshape(13, 2)
+    batch = _DummyInputBatch([0, 1, 2], req_ids=["prefill", "partial-reject", "all-reject"])
+    batch.num_scheduled_tokens = [5, 4, 4]
+    batch.query_start_loc_np = np.array([0, 5, 9, 13], dtype=np.int32)
+    if use_gpu_qsl:
+        batch.query_start_loc = torch.tensor([0, 5, 9, 13], dtype=torch.long)
+
+    seen_slices: list[torch.Tensor] = []
+    if batched:
+        state.model.postprocess_batch_mrv2 = lambda *, hidden_states, last_token_indices: (
+            ("hidden_states", "last"),
+            OwnedBatchTensor(hidden_states.index_select(0, last_token_indices)),
+        )
+    else:
+
+        def postprocess(h_slice: torch.Tensor, **_info: object) -> dict[str, dict[str, torch.Tensor]]:
+            seen_slices.append(h_slice)
+            return {"hidden_states": {"last": h_slice[-1].detach()}}
+
+        state.model.postprocess = postprocess
+
+    state.run_postprocess(hidden, batch, num_rejected=torch.tensor([0, 2, 9], dtype=torch.int32))
+
+    expected_tails = [hidden[4], hidden[6], hidden[9]]
+    for slot, expected in enumerate(expected_tails):
+        torch.testing.assert_close(state.intermediate_buffer.buffers[slot]["hidden_states"]["last"], expected)
+    if not batched:
+        assert [s.shape[0] for s in seen_slices] == [5, 2, 1]
+        torch.testing.assert_close(seen_slices[0], hidden[0:5])
+        torch.testing.assert_close(seen_slices[1], hidden[5:7])
+        torch.testing.assert_close(seen_slices[2], hidden[9:10])

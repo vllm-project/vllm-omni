@@ -1100,14 +1100,18 @@ class OmniModelState(DefaultModelState):
         self,
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
-        multimodal_outputs: Any | None = None,
+        multimodal_outputs: object | None = None,
+        *,
+        num_rejected: torch.Tensor | None = None,
     ) -> None:
         """Per-request postprocess after model forward.
 
         Extracts per-request updates from hidden_states and writes them
         back to the intermediate buffer (e.g. ``last_talker_hidden``).
         Models that declare ``postprocess_requires_multimodal_outputs`` also
-        receive the current step's structured output.
+        receive the current step's structured output. When ``num_rejected`` is
+        provided after speculative verification, trailing rejected draft rows
+        are excluded before indexing or slicing each request's span.
         """
         if not self.has_postprocess:
             return
@@ -1121,11 +1125,13 @@ class OmniModelState(DefaultModelState):
             buffers = [self.intermediate_buffer.buffers[req_idx] for req_idx in req_indices]
             if all(buf and "req_id" in buf and not is_warmup_request(buf["req_id"]) for buf in buffers):
                 query_start_loc = getattr(input_batch, "query_start_loc", None)
+                row_starts: torch.Tensor | None = None
                 if (
                     isinstance(query_start_loc, torch.Tensor)
                     and query_start_loc.device == hidden_states.device
                     and query_start_loc.shape[0] >= input_batch.num_reqs + 1
                 ):
+                    row_starts = query_start_loc[: input_batch.num_reqs]
                     last_token_indices = query_start_loc[1 : input_batch.num_reqs + 1] - 1
                 else:
                     last_token_indices = torch.as_tensor(
@@ -1135,6 +1141,22 @@ class OmniModelState(DefaultModelState):
                         ],
                         device=hidden_states.device,
                         dtype=torch.long,
+                    )
+                if num_rejected is not None:
+                    if row_starts is None:
+                        row_starts = torch.as_tensor(
+                            [int(input_batch.query_start_loc_np[i]) for i in range(input_batch.num_reqs)],
+                            device=hidden_states.device,
+                            dtype=last_token_indices.dtype,
+                        )
+                    rejected = num_rejected[: input_batch.num_reqs].to(
+                        device=last_token_indices.device,
+                        dtype=last_token_indices.dtype,
+                    )
+                    last_token_indices = torch.clamp(
+                        last_token_indices - rejected,
+                        min=row_starts,
+                        max=last_token_indices,
                     )
                 output_key, values = batch_postprocess(
                     hidden_states=hidden_states,
@@ -1171,6 +1193,9 @@ class OmniModelState(DefaultModelState):
                         keepdim=False,
                     )
                 return
+        rejected_list: list[int] | None = (
+            num_rejected[: input_batch.num_reqs].tolist() if num_rejected is not None else None
+        )
         for i in range(input_batch.num_reqs):
             req_idx = int(input_batch.idx_mapping_np[i])
             buf = self.intermediate_buffer.buffers[req_idx]
@@ -1180,7 +1205,8 @@ class OmniModelState(DefaultModelState):
                 continue
             start = int(input_batch.query_start_loc_np[i])
             n_tok = int(input_batch.num_scheduled_tokens[i])
-            h_slice = hidden_states[start : start + n_tok]
+            kept_tok = n_tok if rejected_list is None else min(max(1, n_tok - int(rejected_list[i])), n_tok)
+            h_slice = hidden_states[start : start + kept_tok]
             info = {key: value for key, value in buf.items() if isinstance(key, str) and key != "hidden_states"}
             if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
                 info["multimodal_outputs"] = multimodal_outputs
