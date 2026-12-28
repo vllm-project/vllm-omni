@@ -277,6 +277,119 @@ def test_vae_tile_split(length, starts):
         assert all(o >= 64 and o % 16 == 0 for o in overlaps)
 
 
+@pytest.mark.parametrize("value", [0, -1, True, 2.5, "8", None])
+def test_vae_batch_config_rejects_invalid_values_before_loading(monkeypatch, tmp_path, value):
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path), additional_config={"minimax_h3_vae_decode_tile_batch_size": value}
+    )
+    with pytest.raises(ValueError, match="minimax_h3_vae_decode_tile_batch_size must be a positive integer"):
+        h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+
+@pytest.mark.parametrize("platform", ["cuda", "xpu", "cpu", "rocm"])
+@pytest.mark.parametrize("batch_size", [1, 8])
+def test_vae_batch_config_platform_gate(monkeypatch, tmp_path, platform, batch_size):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        h3i,
+        "current_omni_platform",
+        SimpleNamespace(is_cuda=lambda: platform == "cuda", is_xpu=lambda: platform == "xpu"),
+    )
+
+    class ReachedModelLoadingError(Exception):
+        pass
+
+    def resolve(*args):
+        raise ReachedModelLoadingError
+
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_resolve_model_root", resolve)
+    config = OmniDiffusionConfig(
+        model=str(tmp_path), additional_config={"minimax_h3_vae_decode_tile_batch_size": batch_size}
+    )
+    if batch_size > 1 and platform not in ("cuda", "xpu"):
+        with pytest.raises(ValueError, match="requires CUDA or XPU"):
+            h3i.MiniMaxH3ImagePipeline(od_config=config)
+    else:
+        with pytest.raises(ReachedModelLoadingError):
+            h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+
+def test_vae_ffn_keeps_per_tile_w2_batch_shape():
+    ff = image_vae._FeedForward(32)
+    shapes = []
+    handle = ff.w2.register_forward_pre_hook(lambda module, args: shapes.append(tuple(args[0].shape)))
+    try:
+        x = torch.randn(6, 17, 32)
+        output = ff(x, linear_batch_size=2)
+        reference = torch.cat([ff(chunk) for chunk in x.split(2, dim=0)], dim=0)
+    finally:
+        handle.remove()
+    assert output.shape == (6, 17, 32)
+    assert shapes[:3] == [(2, 17, 128)] * 3
+    torch.testing.assert_close(output, reference)
+
+
+def test_vae_attention_keeps_per_tile_to_out_batch_shape():
+    attn = image_vae._Attention(heads=2, dim_head=16, eps=1e-6)
+    shapes = []
+    handle = attn.to_out.register_forward_pre_hook(lambda module, args: shapes.append(tuple(args[0].shape)))
+    x = torch.randn(6, 17, 32)
+    rope = (torch.ones(17, 1, 8), torch.zeros(17, 1, 8))
+    try:
+        output = attn(x, rope, linear_batch_size=2)
+    finally:
+        handle.remove()
+    assert output.shape == (6, 17, 32)
+    assert shapes == [(2, 17, 32)] * 3
+    torch.testing.assert_close(output, torch.cat([attn(chunk, rope) for chunk in x.split(2, dim=0)], dim=0))
+
+
+def test_vae_batched_tile_decode_with_per_tile_projections_matches_single_tiles():
+    # The XPU path decodes a tile batch in one pass with linear_batch_size set
+    # to the per-tile batch; its pixels must match decoding each tile alone.
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    for parameter in vae.decoder.parameters():
+        parameter.data.normal_(0, 0.02)
+    tiles = [torch.randn(2, 24, 1, 2, 2) for _ in range(3)]
+    with torch.no_grad():
+        reference = torch.cat([vae._decode_tile(tile) for tile in tiles], dim=0)
+        batched = vae._decode_tile(torch.cat(tiles, dim=0), linear_batch_size=2)
+    torch.testing.assert_close(batched, reference, rtol=1e-5, atol=1e-5)
+
+
+def test_vae_xpu_tiles_pass_per_tile_linear_batch_size(monkeypatch):
+    # _run_tiles hands XPU decoders the per-tile batch and runs a one-tile
+    # tail without concatenation; CPU tiles keep the plain call.
+    tiles = [torch.full((2, 1), float(index)) for index in range(5)]
+    calls = []
+
+    def decode(batch, **kwargs):
+        calls.append((batch.shape[0], kwargs))
+        return batch
+
+    assert all(torch.equal(a, b) for a, b in zip(image_vae._run_tiles(tiles, decode, None, tile_batch_size=4), tiles))
+    assert calls == [(8, {}), (2, {})]
+
+    calls.clear()
+    real_type = torch.Tensor.device
+
+    class _FakeDevice:
+        type = "xpu"
+
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: _FakeDevice()))
+    try:
+        got = image_vae._run_tiles(tiles, decode, None, tile_batch_size=4)
+    finally:
+        monkeypatch.setattr(torch.Tensor, "device", real_type)
+    assert calls == [(8, {"linear_batch_size": 2}), (2, {"linear_batch_size": 2})]
+    assert got[-1] is tiles[-1]
+
+
 def test_vae_batches_tiles_in_order_with_a_short_final_batch():
     tiles = [torch.full((2, 1, 1, 1), value) for value in range(5)]
     batch_sizes = []

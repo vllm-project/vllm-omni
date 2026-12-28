@@ -195,6 +195,19 @@ def _apply_rope(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
     return torch.cat((rotated, t_pass), dim=-1)
 
 
+def _linear_per_batch(linear: nn.Linear, x: torch.Tensor, batch_size: int | None) -> torch.Tensor:
+    """Run ``linear`` on ``batch_size`` rows of ``x`` at a time.
+
+    On XPU a batched BF16 GEMM with the decoder's N = dim output can pick a
+    different reduction order than the per-tile GEMM, so batched tile decode
+    keeps the projections back to ``dim`` (attention ``to_out`` and FFN ``w2``)
+    at the per-tile batch shape to reproduce the single-tile pixels exactly.
+    """
+    if batch_size is None or x.shape[0] <= batch_size:
+        return linear(x)
+    return torch.cat([linear(chunk) for chunk in x.split(batch_size, dim=0)], dim=0)
+
+
 def _fp32_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     # The released decoder runs its ViT norms in FP32 and casts back.
     return norm(x.float()).to(x.dtype)
@@ -211,7 +224,9 @@ class _Attention(nn.Module):
         self.to_qkv = nn.Linear(dim, 3 * dim)
         self.to_out = nn.Linear(dim, dim)
 
-    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor], *, linear_batch_size: int | None = None
+    ) -> torch.Tensor:
         batch, seq, _ = x.shape
         # Per-head interleaved [q | k | v] layout.
         qkv = self.to_qkv(x).view(batch, seq, self.heads, 3 * self.dim_head)
@@ -219,7 +234,7 @@ class _Attention(nn.Module):
         q = _apply_rope(_fp32_norm(self.norm_q, q), *rope)
         k = _apply_rope(_fp32_norm(self.norm_k, k), *rope)
         out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return self.to_out(out.transpose(1, 2).reshape(batch, seq, -1))
+        return _linear_per_batch(self.to_out, out.transpose(1, 2).reshape(batch, seq, -1), linear_batch_size)
 
 
 class _FeedForward(nn.Module):
@@ -229,9 +244,9 @@ class _FeedForward(nn.Module):
         self.w1 = nn.Linear(dim, inner * 2)
         self.w2 = nn.Linear(inner, dim)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, linear_batch_size: int | None = None) -> torch.Tensor:
         gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate).mul_(up))
+        return _linear_per_batch(self.w2, F.silu(gate).mul_(up), linear_batch_size)
 
 
 class _TransformerBlock(nn.Module):
@@ -245,9 +260,11 @@ class _TransformerBlock(nn.Module):
         self.ff = _FeedForward(dim)
         self.scale2 = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        x = x + self.attn(_fp32_norm(self.norm1, x), rope) * self.scale1
-        return x + self.ff(_fp32_norm(self.norm2, x)) * self.scale2
+    def forward(
+        self, x: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor], *, linear_batch_size: int | None = None
+    ) -> torch.Tensor:
+        x = x + self.attn(_fp32_norm(self.norm1, x), rope, linear_batch_size=linear_batch_size) * self.scale1
+        return x + self.ff(_fp32_norm(self.norm2, x), linear_batch_size=linear_batch_size) * self.scale2
 
 
 class _ViT2dDecoder(nn.Module):
@@ -286,7 +303,7 @@ class _ViT2dDecoder(nn.Module):
         with torch.autocast(x.device.type, enabled=False):
             return linear(x.to(linear.weight.dtype)).to(out_dtype)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, linear_batch_size: int | None = None) -> torch.Tensor:
         """``[B, C, h, w]`` latents to ``[B, 3, 16h, 16w]`` normalized pixels."""
         batch, _, height, width = x.shape
         tokens = x.flatten(2).transpose(1, 2).contiguous()
@@ -302,7 +319,7 @@ class _ViT2dDecoder(nn.Module):
         cos, sin = self.pos_embed(ids)
         rope = (cos.to(rope_dtype), sin.to(rope_dtype))
         for block in self.transformer_blocks:
-            hidden = block(hidden, rope)
+            hidden = block(hidden, rope, linear_batch_size=linear_batch_size)
         hidden = self.norm_out(hidden)
         out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype)[:, :num_patches]
         patch = self.patch_size
@@ -523,8 +540,8 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     # -- decode -------------------------------------------------------------
 
-    def _decode_tile(self, z: torch.Tensor) -> torch.Tensor:
-        return self.decoder(self.post_quant_conv(z.squeeze(2))).unsqueeze(2)
+    def _decode_tile(self, z: torch.Tensor, *, linear_batch_size: int | None = None) -> torch.Tensor:
+        return self.decoder(self.post_quant_conv(z.squeeze(2)), linear_batch_size=linear_batch_size).unsqueeze(2)
 
     def prepare_decoder_weights(self, dtype: torch.dtype = torch.bfloat16) -> None:
         """Cast the decoder weights to ``dtype``; the RoPE bases stay FP32 because
@@ -612,7 +629,14 @@ def _run_tiles(
             local = []
             for start in range(0, len(mine), tile_batch_size):
                 batch = mine[start : start + tile_batch_size]
-                decoded = fn(torch.cat(batch, dim=0))
+                if len(batch) == 1 and batch[0].device.type == "xpu":
+                    local.append(fn(batch[0], linear_batch_size=batch[0].shape[0]))
+                    continue
+                batched = torch.cat(batch, dim=0)
+                if batched.device.type == "xpu":
+                    decoded = fn(batched, linear_batch_size=batch[0].shape[0])
+                else:
+                    decoded = fn(batched)
                 local.extend(decoded.split(batch[0].shape[0], dim=0))
         else:
             local = fn.map(mine) if hasattr(fn, "map") else [fn(tile) for tile in mine]

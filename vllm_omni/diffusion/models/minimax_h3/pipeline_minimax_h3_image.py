@@ -383,6 +383,12 @@ class MiniMaxH3ImagePipeline(
         if od_config.enable_sleep_mode:
             validate_diffusion_sleep("MiniMaxH3ImagePipeline", additional)
 
+        decode_batch_size = additional.get("minimax_h3_vae_decode_tile_batch_size", 1)
+        if type(decode_batch_size) is not int or decode_batch_size < 1:
+            raise ValueError("minimax_h3_vae_decode_tile_batch_size must be a positive integer")
+        if decode_batch_size > 1 and not (current_omni_platform.is_cuda() or current_omni_platform.is_xpu()):
+            raise ValueError("MiniMax-H3-Image batched VAE decode requires CUDA or XPU")
+
         root = self._resolve_model_root(str(od_config.model), od_config.revision)
         self.model_root = root
         model_index = json.loads((root / "model_index.json").read_text(encoding="utf-8"))
@@ -516,11 +522,6 @@ class MiniMaxH3ImagePipeline(
         if type(tile_parallel) is not bool:
             raise ValueError(f"vae_tile_parallel must be a bool, got {tile_parallel!r}")
         self._vae_group = dit_group if dit_world > 1 and tile_parallel else None
-        decode_batch_size = additional.get("minimax_h3_vae_decode_tile_batch_size", 1)
-        if type(decode_batch_size) is not int or decode_batch_size < 1:
-            raise ValueError("minimax_h3_vae_decode_tile_batch_size must be a positive integer")
-        if decode_batch_size > 1 and not current_omni_platform.is_cuda():
-            raise ValueError("MiniMax-H3-Image batched VAE decode requires CUDA")
         # decode_latent only captures graphs on a cuda-like platform (CUDA and
         # MUSA); elsewhere the tiles decode eagerly. ROCm decodes eagerly too: a
         # resident one-GPU server stopped in CUDAGraph.replay of the tile graph
