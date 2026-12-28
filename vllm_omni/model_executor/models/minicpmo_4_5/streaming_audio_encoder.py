@@ -45,8 +45,10 @@ logger = init_logger(__name__)
 
 
 if HAS_TRITON:
-
-    @triton.jit
+    # The per-row metadata pointers are slices of one int64 tensor, so their
+    # 16-byte alignment changes with the batch size. Specializing on it compiles
+    # a new variant on the first multi-session batch, after warmup.
+    @triton.jit(do_not_specialize_on_alignment=["src_ptrs_ptr", "src_caps_ptr", "pasts_ptr", "pads_ptr"])
     def _fused_kv_gather_kernel(
         cache_ptr,
         src_ptrs_ptr,
@@ -86,7 +88,12 @@ if HAS_TRITON:
         val = tl.load(s_base + src_off, mask=mask)
         tl.store(cache_ptr + dst_off, val, mask=mask)
 
-    @triton.jit
+    # Same for the commit metadata pointers. cache_len also changes its value
+    # modulo 16 with the cache bucket, which compiled another variant.
+    @triton.jit(
+        do_not_specialize=["cache_len"],
+        do_not_specialize_on_alignment=["dst_ptrs_ptr", "dst_caps_ptr", "pasts_ptr"],
+    )
     def _fused_kv_commit_kernel(
         cache_ptr,
         dst_ptrs_ptr,
