@@ -22,7 +22,13 @@ import vllm_omni.diffusion.cuda_graph as cuda_graph_mod
 import vllm_omni.diffusion.distributed.utils as dist_utils
 import vllm_omni.diffusion.graph as graph_mod
 from vllm_omni.diffusion.cuda_graph import GraphedForward, copy_into
-from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, AttentionSpec, SkipSoftmaxSpec
+from vllm_omni.diffusion.data import (
+    AttentionConfig,
+    AttentionScheduleConfig,
+    AttentionSpec,
+    AttnQuantSpec,
+    SkipSoftmaxSpec,
+)
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.graph import (
     DENOISE_GRAPH_MAX_ENTRIES,
@@ -30,6 +36,7 @@ from vllm_omni.diffusion.graph import (
     invalidate_denoise_graphs,
     release_denoise_graphs_after_denoise,
 )
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -109,6 +116,63 @@ def test_a_changed_flag_captures_its_own_graph(platform):
     assert runner.stats()["captures"] == 2
 
 
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [("KJ", True), ("JJ", False), ("KCKJJJK", True), ("JCJKKKK", False)],
+)
+def test_replay_window_requires_the_original_entry(platform, route, expected):
+    runner = build_denoise_graph_runner(_od_config(), _affine, "T")
+    assert runner is not None
+
+    def run(key, value):
+        x = torch.full((3 if key == "C" else 2,), float(value))
+        torch.testing.assert_close(runner(variant="K" if key == "C" else key, x=x), _affine(x=x))
+
+    target = {"x": torch.ones(2)}
+    run("K", 1)
+    run("J", 2)
+    before = runner.replay_snapshot(target, variant="K")
+    for i, key in enumerate(route, 3):
+        run(key, i)
+    after = runner.replay_snapshot(target, variant="K")
+    assert runner.replays == 2 + len(route)
+    assert runner.evictions == (0 if len(route) == 2 else 2)
+    assert cuda_graph_mod.evaluate_graph_replay_window(before, after) is expected
+
+
+def test_replay_window_rejects_cold_missing_and_eager(platform):
+    runner = build_denoise_graph_runner(_od_config(), _affine, "T")
+    assert runner is not None
+    inputs = {"x": torch.ones(2)}
+    check = cuda_graph_mod.evaluate_graph_replay_window
+    assert runner.replay_snapshot(inputs) is None
+    runner(**inputs)
+    warm = runner.replay_snapshot(inputs)
+    assert not check(None, warm) and not check(warm, warm)
+    platform.outer_capture = True
+    runner(**inputs)
+    platform.outer_capture = False
+    runner(**inputs)
+    assert not check(warm, runner.replay_snapshot(inputs))
+    runner.clear()
+    assert not check(warm, runner.replay_snapshot(inputs))
+
+
+def test_replay_snapshot_is_non_owning_and_runner_local(platform):
+    inputs = {"x": torch.ones(2)}
+    runner = build_denoise_graph_runner(_od_config(), _affine, "T")
+    peer = build_denoise_graph_runner(_od_config(), _affine, "T")
+    assert runner is not None and peer is not None
+    runner(**inputs)
+    entry = weakref.ref(next(iter(runner._entries.values())))
+    warm = runner.replay_snapshot(inputs)
+    runner.clear()
+    assert entry() is None
+    peer(**inputs)
+    peer(**inputs)
+    assert not cuda_graph_mod.evaluate_graph_replay_window(warm, peer.replay_snapshot(inputs))
+
+
 def test_list_inputs_and_outputs_replay_per_item(platform):
     # Z-Image's step takes and returns per-sample lists, which may differ in length.
     runner = build_denoise_graph_runner(_od_config(), lambda *, xs: [x * 2 for x in xs], "T")
@@ -144,6 +208,38 @@ def test_invalidate_denoise_graphs_drops_every_runner_and_keeps_capturing(platfo
     torch.testing.assert_close(runners[0](x=torch.ones(2)), torch.full((2,), 3.0))
     assert runners[0].stats()["captures"] == 2
     assert runners[0].enabled
+
+
+@pytest.mark.parametrize("state", ["resident", "cleared", "disabled"])
+def test_model_release_only_retires_its_own_denoise_graphs(platform, state):
+    """Model teardown must drop even an empty runner's pool without flushing a sibling."""
+    owned = build_denoise_graph_runner(_od_config(), _affine, "owned")
+    sibling = build_denoise_graph_runner(_od_config(), _affine, "sibling")
+    assert owned is not None and sibling is not None
+    for runner in (owned, sibling):
+        runner(x=torch.ones(2), pin=True)
+        assert runner.num_graphs == 1
+        runner._pool = object()
+    sibling_pool = sibling._pool
+    if state == "cleared":
+        owned.clear()
+    elif state == "disabled":
+        owned.disable("capture failed")
+    assert owned.num_graphs == (1 if state == "resident" else 0)
+    assert owned._pool is not None
+
+    model = object.__new__(DiffusionModelRunner)
+    model.pipeline = SimpleNamespace(_denoise_graph_runner=owned)
+    for _ in range(2):
+        model.release_captured_graphs()
+        assert owned.num_graphs == 0
+        assert owned._pool is None
+        assert owned.enabled is (state != "disabled")
+        assert sibling.num_graphs == 1 and sibling._pool is sibling_pool
+
+    x = torch.full((2,), 2.0)
+    torch.testing.assert_close(sibling(x=x), _affine(x=x))
+    assert (sibling.captures, sibling.replays, sibling.eager_calls) == (1, 2, 0)
 
 
 @pytest.mark.parametrize("release", [True, False])
@@ -247,6 +343,36 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
 )
 def test_build_runner_allows_step_independent_attention(platform, overrides):
     assert build_denoise_graph_runner(_od_config(**overrides), _affine, "T") is not None
+
+
+@pytest.mark.parametrize("scope", ["default", "per_role"])
+@pytest.mark.parametrize("precision", ["fp8", "mxfp8", "mxfp4"])
+@pytest.mark.parametrize("global_dtype", [None, "auto", "float"])
+@pytest.mark.parametrize("skip_steps", [(), (1,)])
+def test_build_runner_respects_spec_quant_skip_steps(platform, scope, precision, global_dtype, skip_steps):
+    spec = AttentionSpec(backend="FLASH_ATTN", quant=AttnQuantSpec(precision=precision))
+    attention_config = AttentionConfig(**{scope: spec if scope == "default" else {"self": spec}})
+    config = _od_config(
+        diffusion_attention_config=attention_config,
+        diffusion_kv_cache_dtype=global_dtype,
+        diffusion_kv_cache_skip_step_indices=skip_steps,
+    )
+
+    runner = build_denoise_graph_runner(config, _affine, "T")
+
+    assert (runner is None) == bool(skip_steps)
+
+
+@pytest.mark.parametrize("scope", ["default", "per_role"])
+def test_build_runner_allows_quant_options_without_precision(platform, scope):
+    spec = AttentionSpec(backend="FLASH_ATTN", quant=AttnQuantSpec(fp8_fa_mode="C8V16_TILING512"))
+    attention_config = AttentionConfig(**{scope: spec if scope == "default" else {"self": spec}})
+    config = _od_config(
+        diffusion_attention_config=attention_config,
+        diffusion_kv_cache_skip_step_indices=(1,),
+    )
+
+    assert build_denoise_graph_runner(config, _affine, "T") is not None
 
 
 @pytest.mark.parametrize(

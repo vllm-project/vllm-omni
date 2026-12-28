@@ -38,8 +38,9 @@ case "${QWEN3_OMNI_ARTIFACT_DIR}" in
 esac
 
 artifact_dir="${QWEN3_OMNI_ARTIFACT_DIR}"
-benchmark_dir="${artifact_dir}/benchmark-results"
-mkdir -p "${artifact_dir}" "${benchmark_dir}"
+benchmark_root="${artifact_dir}/benchmark-results"
+mkdir -p "${artifact_dir}" "${benchmark_root}"
+benchmark_dir=""
 
 baseline_ready=0
 test_started_epoch=0
@@ -144,6 +145,8 @@ baseline_ready=1
 pytest_args=("${QWEN3_OMNI_TEST_TARGET}")
 if [[ -n "${QWEN3_OMNI_CONFIG_FILE:-}" ]]; then
     pytest_args+=(--test-config-file "${QWEN3_OMNI_CONFIG_FILE}")
+    # A retry or a reused checkout must only count this invocation's measurements.
+    benchmark_dir="$(mktemp -d "${benchmark_root}/run-XXXXXX")"
     export BENCHMARK_DIR="${benchmark_dir}"
 fi
 if [[ "${QWEN3_OMNI_REQUIRE_BASELINE:-0}" == 1 ]]; then

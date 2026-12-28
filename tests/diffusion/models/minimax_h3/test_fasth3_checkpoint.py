@@ -234,6 +234,17 @@ def test_v2_serving_contract_rejects_incompatible_runtime(kwargs, partition, mat
         spec.check_serving_contract(partition=partition, od_config=_od_config(**kwargs))
 
 
+def test_v2_serving_contract_rejects_attention_strategy_before_backend_resolution():
+    config = _od_config()
+    config.diffusion_attention_config = AttentionConfig(
+        presets={"dense": {"backend": "FLASH_ATTN"}},
+        layout={"default": "dense"},
+    )
+    spec = FastH3CheckpointSpec.from_metadata(_fastvideo_metadata())
+    with pytest.raises(ValueError, match="Remove the attention strategy and use --diffusion-attention-backend"):
+        spec.check_serving_contract(partition="fl2va", od_config=config)
+
+
 def test_v2_serving_contract_rejects_a_base_precision_the_device_cannot_run():
     # H3 skips warm-up, so the base provider has to resolve at startup rather than on the first request.
     spec = FastH3CheckpointSpec.from_metadata(_fastvideo_metadata())

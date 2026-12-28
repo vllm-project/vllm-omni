@@ -7,9 +7,12 @@ from transformers.configuration_utils import PretrainedConfig
 class CosyVoice3Config(PretrainedConfig):
     model_type = "cosyvoice3"
 
-    def __init__(self, cosyvoice3_compile_dit: bool = False, **kwargs):
+    def __init__(self, cosyvoice3_compile_dit: bool = False, cosyvoice3_trt_bf16_attention: bool = False, **kwargs):
         if not isinstance(cosyvoice3_compile_dit, bool):
             raise ValueError("cosyvoice3_compile_dit must be a boolean")
+        if not isinstance(cosyvoice3_trt_bf16_attention, bool):
+            raise ValueError("cosyvoice3_trt_bf16_attention must be a boolean")
+        self.cosyvoice3_trt_bf16_attention = cosyvoice3_trt_bf16_attention
         # Set primary speech EOS so vLLM stops generation at the right token.
         # The official CosyVoice3 treats ALL tokens >= speech_token_size
         # (6561-6760) as stop signals; see stop_token_ids in the YAML configs.

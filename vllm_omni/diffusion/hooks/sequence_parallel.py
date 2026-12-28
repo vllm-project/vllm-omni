@@ -56,6 +56,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 )
 from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -487,6 +488,18 @@ class SequenceParallelSplitHook(ModelHook):
             # Keyed groups record their length even when no padding is needed.
             return sp_shard(x, dim, validate=False)
 
+        ring_attention = get_ring_parallel_world_size() > 1
+        # A platform ring kernel may take each rank's valid K/V length instead of an attention mask.
+        supports_padded_ring = ring_attention and current_omni_platform.supports_padded_ring_attention()
+
+        # Without a padded-ring kernel, ring attention takes no attention_mask; checked first, as before.
+        if ring_attention and not supports_padded_ring:
+            raise ValueError(
+                f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
+                f"Cannot use Ring attention which does not support attention_mask. "
+                f"Please switch to Ulysses SP only."
+            )
+
         if not mask_free_padding:
             # Check backend compatibility
             attention_config = None
@@ -502,20 +515,12 @@ class SequenceParallelSplitHook(ModelHook):
             attention_spec = None
             if attention_config is not None:
                 attention_spec, _ = attention_config.resolve_with_source(role="self")
-            if not attn_backend.supports_attention_mask(attention_spec):
+            if not supports_padded_ring and not attn_backend.supports_attention_mask(attention_spec):
                 raise ValueError(
                     f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
                     f"Cannot use {attn_backend.get_name()} which does not support attention_mask. "
                     f"Please switch to SDPA or Ascend attention backend."
                 )
-
-        # Ring attention does not support attention_mask
-        if get_ring_parallel_world_size() > 1:
-            raise ValueError(
-                f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
-                f"Cannot use Ring attention which does not support attention_mask. "
-                f"Please switch to Ulysses SP only."
-            )
 
         # Calculate padding
         pad_size = world_size - remainder

@@ -79,3 +79,13 @@ def test_flux3_i2i(omni_runner_handler: OmniRunnerHandler):
             "sampling_params": _sampling(512, 512),
         }
     )
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_flux3_multiple_outputs(omni_runner_handler: OmniRunnerHandler):
+    sampling = _sampling(512, 512)
+    sampling.num_outputs_per_prompt = 2
+    response = omni_runner_handler.send_diffusion_request(
+        {"model": MODEL, "prompt": PROMPT, "sampling_params": sampling}
+    )
+    assert response.images is not None and len(response.images) == 2

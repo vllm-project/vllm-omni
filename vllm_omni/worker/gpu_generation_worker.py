@@ -9,7 +9,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import current_stream, set_random_seed
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.gpu_worker import (
     CompilationTimes,
@@ -21,7 +21,7 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.base import OmniGPUWorkerBase
 from vllm_omni.worker.memory_utils import request_memory_tolerant
 from vllm_omni.worker.mixins import OmniWorkerMixin
-from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
+from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 
 logger = init_logger(__name__)
 
@@ -68,6 +68,9 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
                 )
             self.device = current_omni_platform.get_torch_device(self.local_rank)
             torch.accelerator.set_device_index(self.device)
+            # Move to the dedicated per-process stream before any work, so streams
+            # cached later (e.g. main_stream) are the one the model runs on.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -92,6 +95,11 @@ class GPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase):
 
             # take current memory snapshot
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+            if self.cache_config.enable_extensible_kv_cache:
+                # Upstream GPUWorker reads this back in
+                # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
+                # here so the attribute always exists when the cache is enabled.
+                self.init_free_memory = current_platform.free_device_memory(self.device)
             self.requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug("worker requested memory: %sGiB", format_gib(self.requested_memory))

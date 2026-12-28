@@ -720,11 +720,14 @@ def test_draft_verification_at_forced_rows_with_the_rejection_kernels():
         logits[1:, _EOS] = float("-inf")
         return logits
 
+    # Greedy target: a draft is accepted only if it is the row's argmax.
+    # SamplingStates keeps draft_temperature as the same buffer as temperature at scale 1.0.
+    temperature = SimpleNamespace(gpu=torch.zeros(8, device=dev))
     sampler = SimpleNamespace(
         req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=prefill_len), device=dev, max_num_reqs=8),
         sampling_states=SimpleNamespace(
-            # Greedy target: a draft is accepted only if it is the row's argmax.
-            temperature=SimpleNamespace(gpu=torch.zeros(8, device=dev)),
+            temperature=temperature,
+            draft_temperature=temperature,
             seeds=SimpleNamespace(gpu=torch.zeros(8, dtype=torch.int64, device=dev)),
             max_num_logprobs=lambda idx: NO_LOGPROBS,
         ),
@@ -776,9 +779,10 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
     assert rejection.talker is talker
     # Any draft method is refused at load where draft codes can't be verified.
     monkeypatch.setattr(module.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(module.current_omni_platform, "is_npu", lambda: False)
     for session, k_step, pattern in (
         ("duplex", 0, "turn sessions only"),
-        ("turn", 2, "K-step frames require session_mode: duplex"),
+        ("turn", 2, "K-step frames in turn sessions require CUDA or Ascend"),
     ):
         talker.vllm_config = SimpleNamespace(
             speculative_config=spec_config, model_config=SimpleNamespace(session_mode=session)
@@ -792,11 +796,13 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
         speculative_config=spec_config, model_config=SimpleNamespace(session_mode="turn")
     )
     talker._k_step_frames = 2
-    monkeypatch.setattr(module.current_omni_platform, "is_cuda", lambda: True)
-    assert talker.mrv2_custom_sampler(sampler) == ("talker-sampler", None)
+    for platform in ("cuda", "npu"):
+        monkeypatch.setattr(module.current_omni_platform, "is_cuda", lambda enabled=platform == "cuda": enabled)
+        monkeypatch.setattr(module.current_omni_platform, "is_npu", lambda enabled=platform == "npu": enabled)
+        assert talker.mrv2_custom_sampler(sampler) == ("talker-sampler", None)
 
 
-def test_drafter_loading_finds_the_codec_table_and_no_head(mocker):
+def test_drafter_loading_finds_the_codec_table_and_no_head():
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     talker = object.__new__(MiniCPMO45OmniTTSForConditionalGeneration)
@@ -809,7 +815,7 @@ def test_drafter_loading_finds_the_codec_table_and_no_head(mocker):
     assert not hasattr(view, "lm_head")
     # The MRv2 EAGLE / DFlash / DSpark loaders look both up with these helpers.
     assert eagle_utils.get_target_lm_head(talker, view) is None
-    mocker.patch.object(eagle_utils, "get_pp_group", return_value=SimpleNamespace(world_size=1))
+    # The pinned helper shares the target embedding without consulting the PP group.
     draft = torch.nn.Module()
     draft.model = torch.nn.Module()
     draft.model.embed_tokens = torch.nn.Embedding(10, 4)

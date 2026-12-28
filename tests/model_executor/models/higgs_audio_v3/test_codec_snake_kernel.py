@@ -152,6 +152,7 @@ def test_fused_decoder_graph_replays_changed_inputs(dtype, with_deterministic_cu
         assert torch.equal(output, reference(x))
 
 
+@pytest.mark.nvidia_only
 @requires_cuda_or_xpu
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @torch.inference_mode()

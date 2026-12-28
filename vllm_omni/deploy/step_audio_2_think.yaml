@@ -1,0 +1,9 @@
+base_config: step_audio_2.yaml
+pipeline: step_audio_2_think
+
+stages:
+  - stage_id: 0
+    hf_overrides:
+      step_audio2_variant: think
+    default_sampling_params:
+      max_tokens: 2048

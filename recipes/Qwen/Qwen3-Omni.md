@@ -49,6 +49,9 @@ Notes:
 - Platform deltas under `platforms:` (NPU/ROCm/XPU) are merged automatically on
   matching runtimes.
 
+For the three-NPU layout and a speech check on Ascend A5, see the
+[950DT recipe](./Qwen3-Omni-NPU-950DT.md).
+
 For advanced customization, pass an overlay YAML:
 
 ```bash

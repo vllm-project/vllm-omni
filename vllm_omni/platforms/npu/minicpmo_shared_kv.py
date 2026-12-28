@@ -13,7 +13,7 @@ from functools import wraps
 import torch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 logger = init_logger(__name__)
 
@@ -34,8 +34,14 @@ def can_share_minicpmo_kv(config: VllmConfig, specs: Iterable[KVCacheSpec]) -> b
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import MiniCPMO45DuplexWindowSpec
 
     specs = tuple(specs)
-    if {type(spec) for spec in specs} != {FullAttentionSpec, MiniCPMO45DuplexWindowSpec}:
-        return False
+    types = {type(spec) for spec in specs}
+    if types != {AttentionSpec, MiniCPMO45DuplexWindowSpec}:
+        try:
+            from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+        except ImportError:
+            return False
+        if types != {FullAttentionSpec, MiniCPMO45DuplexWindowSpec}:
+            return False
     if config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
     if config.kv_transfer_config is not None:

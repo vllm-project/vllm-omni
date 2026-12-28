@@ -64,6 +64,7 @@ _UNSUPPORTED_OPTIONAL_FIELDS = (
     "ambient_sound",
     "initial_codec_chunk_frames",
     "non_streaming_mode",
+    "text_lead",
 )
 
 _EXTRA_PARAMS_KEYS = ("cot", "abc", "abc_max_tokens", "cfg_scale")

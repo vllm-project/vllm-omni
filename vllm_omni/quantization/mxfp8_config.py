@@ -134,18 +134,21 @@ class DiffusionMXFP8Config(QuantizationConfig):
         "or use online MXFP8 mode without is_checkpoint_mxfp8_serialized."
     )
 
+    def _skips_layer(self, prefix: str) -> bool:
+        return is_layer_skipped(
+            prefix=prefix,
+            ignored_layers=self.ignored_layers,
+            fused_mapping=self.packed_modules_mapping,
+            match_mode=self.ignored_layers_match_mode,
+        )
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
         prefix: str,
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, LinearBase):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-                match_mode=self.ignored_layers_match_mode,
-            ):
+            if self._skips_layer(prefix):
                 return UnquantizedLinearMethod()
             if current_omni_platform.is_npu():
                 if self.is_checkpoint_mxfp8_serialized:
@@ -169,12 +172,7 @@ class DiffusionMXFP8Config(QuantizationConfig):
                 "on CUDA (Blackwell/Rubin), NPU (Ascend) and XPU (Intel) platforms."
             )
         if isinstance(layer, RoutedExperts):
-            if is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-                match_mode=self.ignored_layers_match_mode,
-            ):
+            if self._skips_layer(prefix):
                 if current_omni_platform.is_npu():
                     from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 
@@ -190,6 +188,9 @@ class DiffusionMXFP8Config(QuantizationConfig):
 
                 return AscendOnlineMoEMethod("mxfp8", layer.moe_config)
             return None
+        create_expert_quant_method = getattr(layer, "create_expert_quant_method", None)
+        if create_expert_quant_method is not None and not self._skips_layer(prefix):
+            return create_expert_quant_method("mxfp8", prefix, offline=self.is_checkpoint_mxfp8_serialized)
         return None
 
 

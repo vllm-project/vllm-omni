@@ -14,6 +14,36 @@ Please refer to [README.md](../../../README.md)
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
+The default two-GPU CUDA launch enables high-concurrency speech tuning.
+The Thinker and Code2Wav share GPU 0 through MPS. The Talker runs on GPU 1.
+The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
+codec history. All stages need a shared Linux `/dev/shm` tmpfs with
+`O_TMPFILE` support and access to `/proc/self/fd`.
+
+An overlay can set the Talker's `compilation_config` and Code2Wav's device
+and memory budget directly under `stages`. For example, this overlay disables
+Talker graphs and moves Code2Wav to GPU 1.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 1
+    compilation_config:
+      cudagraph_mode: NONE
+      custom_ops: ["+rotary_embedding"]
+  - stage_id: 2
+    devices: "1"
+    gpu_memory_utilization: 0.10
+```
+
+An explicit Talker compilation block replaces its default prefill sizes.
+Use `platforms.cuda.stages` for CUDA-only overrides. If you raise the Thinker
+budget, account for Code2Wav's 0.06 on GPU 0 unless you also move it.
+
+For a single H200, use `--deploy-config vllm_omni/deploy/qwen3_omni_moe_h200.yaml`
+with an external MPS daemon. The CUDA memory fractions are 0.60 for the
+Thinker, 0.22 for the Talker and 0.06 for Code2Wav.
+
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:
 
@@ -81,7 +111,7 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
 ### Launch individual stages (stage-based CLI)
 
 Use the stage-based CLI when you want to run one stage per process.
-The example below pins Stage 0 to GPU 0 and Stage 1/2 to GPU 1 via
+The example below pins stages 0 and 2 to GPU 0 and stage 1 to GPU 1 via
 `CUDA_VISIBLE_DEVICES`.
 
 #### 1. Stage 0 (Thinker + API server)
@@ -107,7 +137,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 #### 3. Stage 2 (Code2Wav)
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --stage-id 2 \
     --headless \
     --omni-master-address 127.0.0.1 \
@@ -173,7 +203,7 @@ parser defaults). If you don't pass a flag, the YAML value wins.
 > automatically based on that bool — no extra flag or variant yaml is
 > needed.
 >
-> Stage 1 and stage 2 share cuda:1 by default. Assign a memory budget to
+> Stage 0 and stage 2 share cuda:0 by default. Assign a memory budget to
 > each stage so the combined allocation fits the shared device.
 
 #### 2. Per-stage overrides via `--stage-overrides`

@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from vllm_omni.diffusion.attention.backends.abstract import VideoTokenLayout, VideoTokenSpan
+from vllm_omni.diffusion.attention.backends.abstract import ImageTokenSpan, VideoTokenLayout, VideoTokenSpan
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.forward_context import (
     set_forward_context_denoise_sigma,
@@ -27,13 +27,13 @@ from vllm_omni.diffusion.forward_context import (
     start_attention_schedule_sequence,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
-from vllm_omni.diffusion.sampler import SamplingState, sampler_object
+from vllm_omni.diffusion.sampler import RENOISE_SAMPLER, RenoiseNoiseSource, SamplingState, sampler_object
 from vllm_omni.platforms import current_omni_platform
 
 from .latent_mask import MiniMaxH3LatentEdit
 from .packed_sequence import MINIMAX_H3_SEQ_ALIGN
 from .reference_isolation import MiniMaxH3ReferenceIsolation, reference_isolation_enabled
-from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch, X0Pins
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
 # ref2va audio reference anchor timestep
@@ -178,6 +178,10 @@ class MiniMaxH3DenoiseBranch:
             self.static_kwargs["video_token_layout"] = VideoTokenLayout(
                 used_len=int(cu[1]),
                 video_spans=spans,
+                image_spans=tuple(
+                    ImageTokenSpan(start=int(span["start"]), latent_grid=tuple(span["latent_grid"]))
+                    for span in packed.get("image_spans", ())
+                ),
             )
             # FastH3-specific prefix geometry belongs to MiniMax-H3's packed
             # attention contract, not the shared VideoTokenLayout interface.
@@ -293,7 +297,7 @@ class MiniMaxH3DenoiseBranch:
         audio_x = self.audio_x_base.clone()
         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if video_target_timesteps is None and audio_target_timesteps is None:
-            unique_timesteps, inverse_indices = self._unique_step_timesteps(
+            unique_timesteps, inverse_indices = self.unique_step_timesteps(
                 t_video=t_video,
                 t_audio=t_audio,
                 imgvid_cond_timestep=imgvid_cond_timestep,
@@ -319,7 +323,7 @@ class MiniMaxH3DenoiseBranch:
             "inverse_indices": inverse_indices,
         }
 
-    def _unique_step_timesteps(
+    def unique_step_timesteps(
         self,
         *,
         t_video: float,
@@ -327,7 +331,11 @@ class MiniMaxH3DenoiseBranch:
         imgvid_cond_timestep: float,
         audio_ref_cond_timestep: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync."""
+        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync.
+
+        The unique tensor carries ``_h3_host_key`` so the AdaLN projection cache
+        can name the step without hashing the embedding on the host.
+        """
         audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
         sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
         values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
@@ -335,6 +343,7 @@ class MiniMaxH3DenoiseBranch:
         lookup = [unique.index(value) if value in unique else 0 for value in values]
         unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
         lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
+        setattr(unique_dev, "_h3_host_key", repr(unique))
         return unique_dev, lookup_dev[self.timestep_group_dev]
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:
@@ -486,11 +495,14 @@ def minimax_h3_denoise_loop(
     imgvid_cond_noise_aug_for_inference: float = MINIMAX_H3_IMGVID_COND_TIMESTEP,
     audio_cond_noise_aug_for_inference: float = MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
     update_progress: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
+    begin_step: Callable[[int, int], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     sampler: str = "euler",
     base: MiniMaxH3DenoiseBranch | None = None,
     keep_steps: int | None = None,
     base_cond_rows: torch.Tensor | None = None,
+    noise_source: RenoiseNoiseSource | None = None,
+    pins: X0Pins | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -505,7 +517,16 @@ def minimax_h3_denoise_loop(
     running target rows onto the image-only ``base`` branch and continues with
     the image-only presentation for the remaining steps. ``None`` disables the
     switch and reproduces the historical full-video behaviour.
+
+    ``noise_source`` is required exactly when ``sampler`` is the re-noise sampler
+    (``ValueError`` otherwise). It becomes the sampling state's history, and the
+    model adapter then takes x0 at the grid sigmas, which rules out latent edits.
+    ``pins`` (each stream ``None`` or ``(target row indices, held rows)``) replace
+    those rows of every step's x0 before re-noising; they need the re-noise
+    sampler, and held rows that do not fit raise ``ValueError``.
     """
+    if (sampler == RENOISE_SAMPLER) != (noise_source is not None):
+        raise ValueError("the renoise sampler requires a request noise source, and only it uses one")
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
     if len(sigmas_video) < 2:
@@ -590,8 +611,12 @@ def minimax_h3_denoise_loop(
             (video_rows, audio_rows),
             (video_edit, audio_edit),
             (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
+            grid_sigma_x0=noise_source is not None,
+            pins=pins,
         )
-        state = SamplingState((video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio))
+        state = SamplingState(
+            (video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio), history=noise_source
+        )
 
         def write_back_and_update_progress(state):
             nonlocal video_rows, audio_rows, positive
@@ -623,7 +648,10 @@ def minimax_h3_denoise_loop(
 
         def step_context(states):
             check_request_cancellation()
-            return step_profiler(states[0].step_index) if step_profiler is not None else nullcontext()
+            step = states[0].step_index
+            if begin_step is not None:
+                begin_step(step, num_steps - step)
+            return step_profiler(step) if step_profiler is not None else nullcontext()
 
         with torch.inference_mode():
             sampler_object(sampler).sample(

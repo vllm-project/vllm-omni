@@ -22,10 +22,11 @@ from tests.distributed.weight_sharing.helpers import spawn_workers as spawn_work
 def require_cuda(num_devices=0):
     # The import-time check must not initialize CUDA: spawned workers can have
     # different CUDA_VISIBLE_DEVICES settings, installed before Process.start().
-    if sys.platform != "linux" or torch.version.cuda is None or torch.version.hip is not None:
-        pytest.skip("CUDA IPC requires Linux and NVIDIA CUDA", allow_module_level=True)
+    # ROCm builds expose HIP IPC through the same torch.cuda API.
+    if sys.platform != "linux" or (torch.version.cuda is None and torch.version.hip is None):
+        pytest.skip("CUDA IPC requires Linux and CUDA or ROCm", allow_module_level=True)
     if num_devices and torch.accelerator.device_count() < num_devices:
-        pytest.skip(f"CUDA IPC test requires {num_devices} NVIDIA GPU(s)")
+        pytest.skip(f"CUDA IPC test requires {num_devices} GPU(s)")
 
 
 def runtime(*, device_index=0, rank=0, tp_size=1, session_id="session"):
