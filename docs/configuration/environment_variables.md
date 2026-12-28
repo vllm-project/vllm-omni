@@ -257,6 +257,13 @@ model-owner-reviewed follow-up changes with validation and model-page updates.
 The family-sized migration packages and their ownership gate are tracked in
 [#6232](https://github.com/vllm-project/vllm-omni/issues/6232).
 
+Model-specific switches are documented with their owning integration instead of
+as public options. For example, MiniMax-H3 `U24_LORA_FOLD` is an experimental
+default-off gate for folding runtime LoRA into serialized INT8-ConvRot weights:
+`sr`/`1`/`on`/`true`/`yes` selects seeded stochastic rounding, off spellings
+disable folding, and unknown values raise an error. Its Promote entry tracks
+moving this behavior into typed model configuration.
+
 ## Environment collection and troubleshooting
 
 Run the repository collector when preparing a bug report:

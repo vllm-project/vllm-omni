@@ -13,6 +13,7 @@ from vllm_omni.diffusion.models.minimax_h3.lora import load_minimax_h3_native_ad
 from vllm_omni.diffusion.models.minimax_h3.lora_fold_int8 import (
     CurveNativeBank,
     HybridInt8MergedBank,
+    _Entry,
     _fold_mode,
     try_create_bank,
 )
@@ -128,6 +129,67 @@ def test_serialized_convrot_runtime_lora_gate_follows_fold_mode(monkeypatch: pyt
     assert h3_quantization_lora_error(config) is not None
     monkeypatch.setenv("U24_LORA_FOLD", "sr")
     assert h3_quantization_lora_error(config) is None
+
+
+def test_fold_entry_restores_cpu_offloaded_device_on_suspend_and_close() -> None:
+    class _FakeTensor:
+        def __init__(self, device: torch.device) -> None:
+            self.device = device
+            self.shape = (1,)
+            self.copies = 0
+
+        def to(self, device, *args, **kwargs):
+            del args, kwargs
+            return _FakeTensor(torch.device(device))
+
+        def reshape(self, *shape):
+            del shape
+            return self
+
+        def copy_(self, source, *args, **kwargs):
+            del source, args, kwargs
+            self.copies += 1
+            return self
+
+    class _FakeParam:
+        def __init__(self, device: torch.device) -> None:
+            self.data = _FakeTensor(device)
+
+        @property
+        def device(self) -> torch.device:
+            return self.data.device
+
+        @property
+        def shape(self):
+            return self.data.shape
+
+    cpu = torch.device("cpu")
+    adapter_device = torch.device("cuda:0")
+    weight = _FakeParam(adapter_device)
+    scale = _FakeParam(adapter_device)
+    entry = _Entry(
+        "int8",
+        weight,
+        scale,
+        _FakeTensor(cpu),
+        _FakeTensor(cpu),
+        _FakeTensor(cpu),
+        _FakeTensor(cpu),
+        weight_restore_device=cpu,
+        scale_restore_device=cpu,
+        fold_device=adapter_device,
+    )
+    bank = HybridInt8MergedBank.__new__(HybridInt8MergedBank)
+    bank._entries = {"layer": entry}
+    bank._pending_moves = []
+    bank._state = "folded"
+
+    bank.suspend()
+    assert weight.device == cpu and scale.device == cpu
+    bank.activate()
+    assert weight.device == adapter_device and scale.device == adapter_device
+    bank.close()
+    assert weight.device == cpu and scale.device == cpu
 
 
 def test_curve_sidecar_rejects_curve_only_adapter(tmp_path: Path) -> None:
