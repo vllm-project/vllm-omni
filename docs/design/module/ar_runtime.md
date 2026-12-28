@@ -154,6 +154,33 @@ native kernels explicitly. AR workers also warm the existing fused-MoE prefill
 batch sizes on the V2 runner before CUDA graph capture and JIT
 monitoring. These startup passes leave EPLB load recording disabled.
 
+## MiniCPM-o native duplex turn-end experiment
+
+Stage 0 can propose one `<|turn_eos|>` token after committed text ends in
+sentence punctuation. The native duplex verifier commits the target token
+on a mismatch and can also commit the next target token on a match. MRv2
+uses the verifier's sample and rejection counts to retain the matching
+Thinker rows for the Talker.
+
+To opt in on a MiniCPM-o 4.5 duplex deploy, set the top-level
+`duplex_session.max_sessions` to `1` and set these fields on Stage 0:
+
+```yaml
+max_num_seqs: 1
+async_scheduling: false
+enforce_eager: true
+enable_prefix_caching: false
+additional_config:
+  minicpmo_duplex_turn_end: true
+speculative_config:
+  method: ngram
+  num_speculative_tokens: 1
+```
+
+Use single-device CUDA MRv2 with one session, greedy Stage 0 sampling and no
+tools. The scheduler strips candidates from ineligible steps before booking
+tokens. The experiment is disabled by default.
+
 ## MiniCPM-o native duplex phase rotation
 
 The opt-in boolean `minicpmo_duplex_split_prefill_decode` (implemented in

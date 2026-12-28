@@ -1315,7 +1315,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
 
             verifier = verifier_cls(sampler, spec, sampler.req_states.draft_tokens.device)
-            if spec.method == "dspark":
+            from vllm_omni.worker.ngram_adapter import use_duplex_turn_end
+
+            duplex_sampler.turn_end_enabled = use_duplex_turn_end(self.vllm_config)
+            if spec.method == "dspark" or duplex_sampler.turn_end_enabled:
                 from .duplex.sampling import DuplexDSparkVerifier
 
                 verifier = DuplexDSparkVerifier(duplex_sampler, verifier, spec.num_speculative_tokens)

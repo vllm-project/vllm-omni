@@ -3,6 +3,7 @@
 
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -11,6 +12,7 @@ from vllm_omni.worker.ngram_adapter import (
     allow_ascend_scheduler_ngram,
     is_thinker_ngram,
     scheduler_ngram_factory,
+    use_duplex_turn_end,
     use_scheduler_ngram,
 )
 
@@ -290,3 +292,133 @@ def test_ascend_ngram_accepts_versions_with_or_without_v1_fallback(monkeypatch, 
         assert mrv2_utils._v2_blacklist(thinker_config) == ["ngram speculative decoding", "other reason"]
     else:
         assert not hasattr(mrv2_utils, "_v2_blacklist")
+
+
+@pytest.mark.parametrize("unsupported", [None, "async", "prefix", "batch", "sessions", "method", "device"])
+def test_turn_end_experiment_requires_fixed_single_request_cuda(thinker_config, unsupported):
+    config = thinker_config
+    assert not use_duplex_turn_end(config)
+    config.additional_config = {"minicpmo_duplex_turn_end": True}
+    config.device_config.device_type = "cuda"
+    config.model_config.session_mode = "duplex"
+    config.model_config.duplex_max_sessions = 1
+    config.model_config.enforce_eager = True
+    config.speculative_config.num_speculative_tokens = 1
+    config.speculative_config.uses_dynamic_speculative_decoding = lambda: False
+    config.scheduler_config.max_num_seqs = 1
+    config.parallel_config.world_size = 1
+    config.parallel_config.data_parallel_size = 1
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    if unsupported is None:
+        assert use_duplex_turn_end(config)
+        return
+    if unsupported == "async":
+        config.scheduler_config.async_scheduling = True
+    elif unsupported == "prefix":
+        config.cache_config.enable_prefix_caching = True
+    elif unsupported == "batch":
+        config.scheduler_config.max_num_seqs = 2
+    elif unsupported == "sessions":
+        config.model_config.duplex_max_sessions = 2
+    elif unsupported == "method":
+        config.speculative_config.method = "dspark"
+    else:
+        config.device_config.device_type = "npu"
+    with pytest.raises(ValueError, match="duplex turn-end proposals require"):
+        use_duplex_turn_end(config)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "eligible",
+        "disabled",
+        "chat",
+        "mixed",
+        "capture",
+        "force_listen",
+        "interruption",
+        "replay",
+        "prefill",
+        "non_greedy",
+        "budget",
+        "context",
+        "tools",
+    ],
+)
+def test_turn_end_draft_width_is_normalized_before_booking(case):
+    from vllm.sampling_params import SamplingParams
+
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+    from vllm_omni.engine.duplex.intermediate import build_duplex_append_prompt
+
+    payload: dict[str, object] = {}
+    prompt = build_duplex_append_prompt(
+        request_id="speech",
+        fence=SimpleNamespace(session_id="session", epoch=1, turn_id=1),
+        session_config={},
+        runtime_config={},
+        seq=1,
+        turn_seq=1,
+        payload=payload,
+        final=False,
+        prompt_token_ids=[0] * 10,
+        model_fields={},
+    )
+    intermediate_buffer = cast(dict, prompt["model_intermediate_buffer"])
+    duplex = intermediate_buffer["duplex"]
+    request = SimpleNamespace(
+        resumable=True,
+        additional_information=prompt.get("additional_information"),
+        model_intermediate_buffer=intermediate_buffer,
+        sampling_params=SamplingParams(temperature=0),
+        is_prefill_chunk=False,
+        num_computed_tokens=11,
+        num_prompt_tokens=10,
+        num_tokens=12,
+        num_output_tokens=2,
+        max_tokens=10,
+    )
+    scheduler = object.__new__(OmniARScheduler)
+    scheduler._duplex_turn_end = case != "disabled"
+    scheduler._scheduler_ngram = None
+    scheduler.requests = {"speech": request}
+    scheduler.max_model_len = 100
+    output = SimpleNamespace(
+        num_scheduled_tokens={"speech": 2},
+        scheduled_spec_decode_tokens={"speech": [-1]},
+        total_num_scheduled_tokens=2,
+        num_spec_tokens_to_schedule=1,
+    )
+    if case == "chat":
+        duplex["data_plane"] = False
+    elif case == "mixed":
+        scheduler.requests["chat"] = request
+        output.num_scheduled_tokens["chat"] = 1
+        output.total_num_scheduled_tokens += 1
+    elif case == "capture":
+        duplex["action_capture"] = {"enabled": True}
+    elif case == "force_listen":
+        payload["force_listen"] = True
+    elif case == "interruption":
+        payload["duplex_interruption"] = True
+    elif case == "tools":
+        duplex["session_config"] = {"tools": [{"name": "example"}]}
+    elif case == "replay":
+        duplex["stage0_window"] = {"replay_cut": "old-request"}
+    elif case == "prefill":
+        request.num_computed_tokens = 9
+        request.is_prefill_chunk = True
+    elif case == "non_greedy":
+        request.sampling_params = SamplingParams(temperature=0.5)
+    elif case == "budget":
+        request.max_tokens = 3
+    elif case == "context":
+        scheduler.max_model_len = 13
+
+    scheduler._limit_thinker_drafts(output)
+
+    kept = case == "eligible"
+    assert output.scheduled_spec_decode_tokens == ({"speech": [-1]} if kept else {})
+    assert output.num_scheduled_tokens["speech"] == (2 if kept else 1)
+    assert output.total_num_scheduled_tokens == sum(output.num_scheduled_tokens.values())

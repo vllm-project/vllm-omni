@@ -52,7 +52,12 @@ from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import CONTINUE_TOKEN_ID
-from vllm_omni.worker.ngram_adapter import is_thinker_ngram, use_scheduler_ngram
+from vllm_omni.worker.ngram_adapter import (
+    duplex_turn_end_allowed,
+    is_thinker_ngram,
+    use_duplex_turn_end,
+    use_scheduler_ngram,
+)
 
 logger = init_logger(__name__)
 
@@ -271,6 +276,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if isinstance(policy_path, str) and policy_path:
             self._window_policy = resolve_obj_by_qualname(policy_path)()
         self._thinker_ngram = is_thinker_ngram(self.vllm_config)
+        self._duplex_turn_end = use_duplex_turn_end(self.vllm_config)
         self._scheduler_ngram: Callable[..., np.ndarray] | None = None
         if use_scheduler_ngram(self.vllm_config):
             from vllm_omni.core.sched.ngram_lookup import find_longest_matched_ngram_and_propose_tokens
@@ -1081,6 +1087,28 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         model = getattr(config, "model_config", None)
         return method is not None and method == getattr(model, "duplex_verifier_method", None)
 
+    def _can_book_duplex_turn_end(self, req_id: str, output: SchedulerOutput, drafts: list[int]) -> bool:
+        request = self.requests[req_id]
+        params = request.sampling_params
+        info = getattr(request, "model_intermediate_buffer", None)
+        return (
+            len(output.num_scheduled_tokens) == 1
+            and output.num_spec_tokens_to_schedule == 1
+            and len(drafts) == 1
+            and output.num_scheduled_tokens[req_id] == 2
+            and not request.is_prefill_chunk
+            and request.num_computed_tokens == request.num_tokens - 1
+            and request.num_computed_tokens >= request.num_prompt_tokens
+            and request.num_output_tokens + 2 <= request.max_tokens
+            and request.num_tokens + 1 < self.max_model_len
+            and params is not None
+            and params.sampling_type == SamplingType.GREEDY
+            and params.logprobs is None
+            and params.prompt_logprobs is None
+            and params.structured_outputs is None
+            and duplex_turn_end_allowed(info.get("duplex") if isinstance(info, dict) else None)
+        )
+
     def _limit_thinker_drafts(self, scheduler_output: SchedulerOutput) -> None:
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         if not spec_tokens:
@@ -1095,6 +1123,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # Native duplex needs one logit row per request. On the MRv2
             # scheduler Ngram path, also keep non-greedy requests on the
             # ordinary sampler when they share a step with greedy requests.
+            if (
+                getattr(self, "_duplex_turn_end", False)
+                and req_id in spec_tokens
+                and self._can_book_duplex_turn_end(req_id, scheduler_output, spec_tokens[req_id])
+            ):
+                return
             if self._uses_native_duplex_sampler(request) or (
                 scheduler_ngram and params is not None and params.sampling_type != SamplingType.GREEDY
             ):
