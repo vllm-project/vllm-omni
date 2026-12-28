@@ -255,7 +255,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     "minicpmo_duplex_early_cpu_preprocessing applies only to the MiniCPM-o 4.5 "
                     "native-duplex Thinker (model_stage='llm', session_mode='duplex'); ignoring option."
                 )
-        paging = additional_config.get("enable_whisper_paged_kv", True)
+        paging = getattr(vllm_config.model_config, "enable_whisper_paged_kv", False)
         if not isinstance(paging, bool):
             raise ValueError("enable_whisper_paged_kv must be a boolean")
         self._whisper_paged_kv = paging and has_colocated_npu_duplex_placement(additional_config)

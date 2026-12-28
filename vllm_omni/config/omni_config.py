@@ -227,6 +227,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
+    enable_whisper_paged_kv: bool
     use_v2_model_runner: bool
     supports_native_mrv2_data_plane: bool
     supports_duplex_mrv2: bool
@@ -687,6 +688,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     active_stream_window: int = Field(default=0, ge=0)
     session_mode: str = "turn"
     duplex_max_sessions: int = Field(default=1, ge=1)
+    enable_whisper_paged_kv: bool = False
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False

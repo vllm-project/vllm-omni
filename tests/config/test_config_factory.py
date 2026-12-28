@@ -1756,6 +1756,8 @@ class TestDeployConfigLoading:
         deploy_stage1 = next(stage for stage in deploy.stages if stage.stage_id == 1)
         stages = merge_pipeline_deploy(resolve_pipeline_config("minicpmo_4_5"), deploy)
 
+        assert stages[0].yaml_engine_args.get("enable_whisper_paged_kv", False) is (platform == "npu")
+        assert all("enable_whisper_paged_kv" not in stage.yaml_engine_args for stage in stages[1:])
         assert deploy_stage1.default_sampling_params["stop_token_ids"] == [1]
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [1, 6561]
         assert stages[0].yaml_engine_args.get("enable_prefix_caching") is not True

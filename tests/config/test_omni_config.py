@@ -2483,6 +2483,7 @@ def test_sub_config_fields_match_structured_scopes():
         "active_stream_window",
         "session_mode",
         "duplex_max_sessions",
+        "enable_whisper_paged_kv",
         "use_v2_model_runner",
         "enable_sleep_mode",
         "default_sampling_params",

@@ -2370,12 +2370,12 @@ PCM. Whisper encodes one or two ready units without waiting for another session.
 After a weight reload, the worker uses ordinary vision and per-session audio
 instead of replaying graphs that captured projections from the previous weights.
 Restart the worker to restore those optimizations.
-On this placement, `enable_whisper_paged_kv` defaults to `true` in the NPU
-Thinker stage's `engine_extras.additional_config`. Ten slots reserve 1,440 MiB
+The bundled NPU Thinker stage sets `enable_whisper_paged_kv: true` directly
+on the stage. Custom stages that omit the field default to `false`. Ten slots reserve 1,440 MiB
 for BF16 Whisper history before automatic KV sizing. Steady 50-position
 units replay SDPA graphs with separate Q, K and V projections. The admission
-limit remains 16. When slots run out, affected requests use per-session
-encoding with committed history. Set the option to `false` to use the
+limit remains 16. When slots run out, compatible requests use native pairs.
+Only the active pair copies unexpired history. Unpaired requests run individually. Set the option to `false` to use the
 legacy batched encoder without the pool or Whisper graph capture. Dedicated
 preparation alone does not enable paging.
 

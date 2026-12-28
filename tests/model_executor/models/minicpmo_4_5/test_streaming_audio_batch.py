@@ -623,3 +623,56 @@ def test_native_batch_across_chunks_without_free_pages(mocker, pool_full):
     if pool_full:
         paged.assert_called_once()
         assert runtime._batched_audio_encoder_fn is paged
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("count", "mixed"), [(9, False), (10, False), (10, True)])
+@torch.inference_mode()
+def test_native_rollover_reuses_pages_without_copying_expired_kv(mocker, count, mixed):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import (
+        PagedWhisperHistory,
+        PagedWhisperSession,
+    )
+
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = runtime._whisper_paged_kv = True
+    thinker = runtime.stage_model = runtime.thinker = _thinker()
+    thinker.apm.embed_positions = nn.Embedding(1500, 32)
+    pool = PagedWhisperHistory(thinker.apm)
+    pool.storage.normal_()
+    graph = SimpleNamespace(history=pool)
+    runtime._batched_audio_encoder_fn = lambda chunks: streaming_audio_encoder.encode_streaming_audio_batch(
+        thinker.apm, thinker.audio_projection_layer, thinker.audio_avg_pooler, chunks, pool_step=POOL, paged_graph=graph
+    )
+    slots = [pool.new_session() for _ in range(10)]
+    requests = []
+    expected = []
+    for i, slot in enumerate(slots[:count]):
+        slot.length = 300 if mixed and i % 2 else 1450
+        state = _MiniCPMO45Stage0SessionState(session_id=str(i))
+        state.audio_past_key_values = slot
+        feature = {"audio_features": torch.randn(1, N_MELS, 102), "audio_feature_lens": [torch.tensor([102])]}
+        requests.append(_MiniCPMO45AudioEncodeRequest(feature, state))
+        expected.append(slot.to_legacy_cache())
+
+    convert = mocker.spy(PagedWhisperSession, "to_legacy_cache")
+    native = mocker.spy(runtime, "_native_audio_batch")
+    for step in (1, 2):
+        outputs = runtime._stage_audio_embeddings_batch(requests)
+        assert native.call_count == step * (count // 2)
+        assert convert.call_count == (5 if mixed else 0)
+        for i, request in enumerate(requests):
+            thinker.audio_past_key_values = expected[i]
+            reference = thinker.get_audio_embedding_streaming(
+                request.batch_feature, use_extra_context=True, prefix_extra_frames=0, suffix_extra_frames=2
+            )
+            expected[i] = thinker.audio_past_key_values
+            torch.testing.assert_close(outputs[i], reference[0][0], atol=1e-5, rtol=1e-4)
+            actual = request.state.audio_past_key_values.self_attention_cache
+            for layer, ref in zip(actual.layers, expected[i].self_attention_cache.layers, strict=True):
+                torch.testing.assert_close(layer.keys, ref.keys, atol=1e-5, rtol=1e-4)
+                torch.testing.assert_close(layer.values, ref.values, atol=1e-5, rtol=1e-4)
+        if step == 1:
+            reused = [pool.new_session() for _ in requests]
+            assert {s.slot for s in reused} == set(range(count))
+            pool.storage.zero_()

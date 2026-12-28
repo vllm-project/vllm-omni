@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
@@ -1992,11 +1992,19 @@ class MiniCPMO45Stage0DuplexRuntime:
             overflow=overflow,
         )
         if overflow:
-            native = self._native_audio_batch if len(overflow) > 1 else None
-            self._encode_ready_audio(overflow, results, native, None, legacy=True, overflow=None)
+            self._encode_ready_audio(overflow, results, self._native_audio_batch, None, legacy=True, overflow=None)
         return results
 
     def _native_audio_batch(self, chunks):
+        from ..minicpmo_whisper_paged import PagedWhisperSession
+
+        # Only the active pair needs dense history. Keep queued rows in their original slots.
+        chunks = [
+            replace(chunk, cache=chunk.cache.to_legacy_cache())
+            if isinstance(chunk.cache, PagedWhisperSession)
+            else chunk
+            for chunk in chunks
+        ]
         return self.thinker.get_audio_embedding_streaming_batch(chunks, native_cache=True)
 
     def _encode_ready_audio(
@@ -2027,7 +2035,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 continue
             chunk = (
                 self._batched_audio_chunk(request, native_cache=native_cache, legacy=legacy)
-                if encoder is not None and (not legacy or len(requests) > 1)
+                if encoder is not None
                 else None
             )
             if chunk is None:
@@ -2082,8 +2090,19 @@ class MiniCPMO45Stage0DuplexRuntime:
                             previous.pool.release(previous)
                         results[index] = embed
                     continue
-            for index, request, _ in group:
-                results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
+            for index, request, chunk in group:
+                state = request.state
+                assert state is not None
+                previous = state.audio_past_key_values
+                if legacy and isinstance(previous, PagedWhisperSession):
+                    pending = copy.copy(state)
+                    pending.audio_past_key_values = chunk.cache
+                    results[index] = self._stage_audio_embeddings(request.batch_feature, state=pending)
+                    if results[index] is not None:
+                        state.audio_past_key_values = pending.audio_past_key_values
+                        previous.pool.release(previous)
+                else:
+                    results[index] = self._stage_audio_embeddings(request.batch_feature, state=state)
 
     def _batched_audio_encoder(self) -> Callable[[list[Any]], tuple[list[Any], list[Any]]] | None:
         encoder = getattr(self, "_batched_audio_encoder_fn", False)
@@ -2184,8 +2203,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         prefix = 0 if int(getattr(feature, "chunk_idx", 0)) == 0 else 2
         if legacy and (features.shape[-1] + 1) // 2 - prefix // 2 - 1 != 50:
             return None
-        if legacy and isinstance(cache, PagedWhisperSession):
-            cache = cache.to_legacy_cache()
+        if legacy and isinstance(cache, PagedWhisperSession) and cache.length + 50 >= cache.max_positions:
+            cache = None
         # Same extra-context frames the per-session call passes.
         return StreamingAudioChunk(
             features=features,
