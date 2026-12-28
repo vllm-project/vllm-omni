@@ -81,6 +81,25 @@ def record_turn_sample(
         state.current_turn_ended = False
 
 
+def accepted_tool_spans(total: int, lengths: tuple[int, ...], start: int, stop: int) -> list[tuple[int, int]]:
+    """Intersect the accepted rows with whole backend frames at the end of a prefill."""
+    cursor = total - sum(lengths)
+    spans = []
+    for size in lengths:
+        if start <= cursor and cursor + size <= stop:
+            spans.append((cursor, cursor + size))
+        cursor += size
+    return spans
+
+
+def retained_tool_lengths(lengths: list[int]) -> list[int]:
+    """Keep whole result frames, bounded independently of the media stream."""
+    retained = lengths[-8:]
+    while sum(retained) > 1024:
+        retained.pop(0)
+    return retained
+
+
 @dataclass(frozen=True, slots=True)
 class MiniCPMO45DuplexWindowConfig:
     """Stage-0 window settings.

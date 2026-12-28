@@ -2,7 +2,31 @@
 
 Diffusion models can call the shared `Attention` layer with a single video sequence, `AttentionMetadata.video_layout` and the RainFusion parallel configuration below. The layer checks eligibility before native sequence-parallel communication. MiniMax-H3 additionally supports moving token reordering before sharding. Other models must supply globally reordered shards to use CP.
 
-Use a matching MindIE-SD dev build and native plugin/OPP exposing `mindiesd.build_rf_attention_plan` and `mindiesd.parallel.{ParallelState, distributed_sparse_attention}`. A2/A3: `rf_v2` BF16/FP16 with `cann`, or `rf_v3` BF16/FP16 with `eagle`; communication uses the selected precision. A5: `rf_v3` with `mix`/`eagle` or `mxfp8`/`cann`; communication defaults to BF16. Admission requires equal `[1,S_local,H,D]` Q/K/V on NPU, strict Ulysses and divisible heads. CP requires U>1, CP>1, hoisting, one complete sequence world and D128; pure-Ulysses MXFP8 also requires D128. The installed SDK validates degree support; rejection propagates after RF reordering without fallback or replay. Ring, paged/reference KV, reference isolation, joint attention, VDN and gate compression decline delegation. Hoisting requires compatible main-DiT layers, no schedule, one request and no reference isolation/reuse. Pass the [RainFusion configuration](../attention_backends/rainfusion.md) through `--diffusion-attention-config`; include `block_sparse.parallel: {}` for this executor, or omit it for ordinary Omni attention. `overlap_comm=false` selects serial SDK execution; `optimize_attention_pipeline` reuses preparation/buffers, and `rainfusion_reorder_hoist=true` relabels rows/timestep caches before sharding. `quantized_comm=true` sends INT8 Q/K and FP8 V for mix, or MXFP8 Q/K/V and E8M0 scales; enable consistently on all workers. Confirm SDK rank/world/mode logs at a sparse step and follow the [benchmark contract](../../../design/feature/attention_backend_selection.md#mindie-sd-benchmarking).
+Use a matching MindIE-SD dev build and native plugin/OPP exposing `mindiesd.build_rf_attention_plan` and `mindiesd.parallel.{ParallelState, distributed_sparse_attention}`. A2/A3: `rf_v2` BF16/FP16 with `cann`, or `rf_v3` BF16/FP16 with `eagle`; communication uses the selected precision. A5: `rf_v3` with `mix`/`eagle` or `mxfp8`/`cann`; communication defaults to BF16. Admission requires equal `[1,S_local,H,D]` Q/K/V on NPU, strict Ulysses and divisible heads. CP requires U>1, CP>1, hoisting, one complete sequence world and D128; pure-Ulysses MXFP8 also requires D128. The installed SDK validates degree support; rejection propagates after RF reordering without fallback or replay. Ring, paged KV, reference isolation, joint attention, VDN and gate compression decline delegation. Hoisting requires compatible main-DiT layers, no schedule, one request and no reference isolation. Pass the [RainFusion configuration](../attention_backends/rainfusion.md) through `--diffusion-attention-config`; include `block_sparse.parallel: {}` for this executor, or omit it for ordinary Omni attention. `overlap_comm=false` selects serial SDK execution; `optimize_attention_pipeline` reuses preparation/buffers, and `rainfusion_reorder_hoist=true` relabels rows/timestep caches before sharding. `quantized_comm=true` sends INT8 Q/K and FP8 V for mix, or MXFP8 Q/K/V and E8M0 scales; enable consistently on all workers. Confirm SDK rank/world/mode logs at a sparse step and follow the [benchmark contract](../../../design/feature/attention_backend_selection.md#mindie-sd-benchmarking).
+
+## MiniMax-H3 reference images and packet KV
+
+Set `block_sparse.image_sparsity` independently of video sparsity. For example,
+the following options use an eight-step refresh interval and keep each rank's
+reference heads on its device.
+
+```bash
+--diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"sparse_type":"rf_v3","precision":"mix","sparsity":0.8,"image_sparsity":0.9,"parallel":{"overlap_comm":true,"rainfusion_reorder_hoist":true}}}}' \
+--kv-offload-config '{"mode":"on","kv_refresh_interval":8,"kv_packet_io":true,"kv_packet_resident":true}'
+```
+
+Use A5, pure Ulysses, BF16 communication and a MindIE-SD build supporting
+`image_spans` and `post_ulysses_attention`. Each head packet stores the
+reference rows on refresh and prepends them to the target KV on reuse. A5
+pads target queries for the sparse kernel and discards the extra outputs.
+The cache and the reverse collective use the physical row order.
+
+Both packet options default to false. Packet IO alone uses host storage.
+Device residence requires `kv_packet_io=true` and `kv_host_quantization=none`.
+Allow space per rank for two tensors of shape
+`[layers, reference rows, local heads, head dimension]` in the input dtype.
+Disable residence if device memory is limited. Without packet IO, reference
+reuse stays on the ordinary attention path.
 
 ## MiniMax-H3 fixed-mask ordering regression
 

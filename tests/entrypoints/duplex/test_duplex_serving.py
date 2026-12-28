@@ -268,8 +268,7 @@ async def _open(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route_name", ["realtime_websocket", "duplex_websocket"])
-async def test_transport_accepts_before_warmup_but_session_open_waits(route_name: str) -> None:
+async def test_transport_accepts_before_warmup_but_session_open_waits() -> None:
     from vllm_omni.entrypoints.openai import api_server
 
     accepted = asyncio.Event()
@@ -285,7 +284,7 @@ async def test_transport_accepts_before_warmup_but_session_open_waits(route_name
     ws.app.state.duplex_warmup_done = warmup_done
     ws.app.state.openai_serving_duplex = _handler(omni)
     ws.feed(_session_update())
-    task = asyncio.create_task(getattr(api_server, route_name)(ws))
+    task = asyncio.create_task(api_server.realtime_websocket(ws))
     try:
         await asyncio.wait_for(accepted.wait(), timeout=1.0)
         assert not omni.handles

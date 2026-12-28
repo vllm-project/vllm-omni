@@ -73,6 +73,7 @@ from benchmarks.duplex_mpe.realtime_session import (  # noqa: E402
     build_openai_turn_session_payload,
     compute_effective_scenario_timeout_seconds,
     decode_output_audio_delta_to_float32,
+    derive_realtime_urls,
     encode_audio_file_as_data_url,
     encode_float32_to_pcm16_base64,
     infer_model_audio_defaults,
@@ -529,6 +530,29 @@ def test_launch_command_sanitization_accepts_vllm_serve_and_redacts_secrets(
     assert sanitize_launch_command(raw_cmd) == expected_sanitized
     with pytest.raises(ValueError):
         sanitize_launch_command("vllm serve openbmb/MiniCPM-o-4_5 && cat /etc/passwd")
+
+
+def test_removed_duplex_url_reports_realtime_replacement() -> None:
+    with pytest.raises(ValueError, match=r"/v1/realtime\?duplex=1"):
+        derive_realtime_urls("wss://example.org/proxy/v1/duplex/?model=test")
+
+
+@pytest.mark.parametrize(("suffix", "preference"), [("", "auto"), ("/v1", "auto"), ("/v1/realtime?duplex=1", "duplex")])
+def test_duplex_urls_use_realtime_under_proxy_prefix(suffix: str, preference: str) -> None:
+    assert derive_realtime_urls(f"https://example.org/proxy{suffix}") == (
+        "wss://example.org/proxy/v1/realtime?duplex=1&autostart=0",
+        "wss://example.org/proxy/v1/realtime",
+        "https://example.org/proxy/v1/models",
+        preference,
+        None,
+    )
+
+
+@pytest.mark.parametrize("flag", ["0", "false", "off", "no"])
+def test_realtime_url_preserves_explicit_duplex_opt_out(flag: str) -> None:
+    _, turn_url, _, preference, _ = derive_realtime_urls(f"https://example.org/proxy/v1/realtime?duplex={flag}")
+    assert preference == "openai_turn"
+    assert turn_url == "wss://example.org/proxy/v1/realtime?duplex=0"
 
 
 def test_long_scenario_timeout_scaling() -> None:
@@ -1805,6 +1829,12 @@ async def test_openai_turn_model_forwarding_and_temperature_rejection() -> None:
         )
         assert "model=Qwen%2FQwen3-Omni-30B-A3B-Instruct" in spec.websocket_url
         assert any("model=Qwen%2FQwen3-Omni-30B-A3B-Instruct" in q for q in seen_queries)
+
+        opt_out_path = "/proxy/v1/realtime?duplex=0&model=Qwen%2FQwen3-Omni-30B-A3B-Instruct"
+        spec = await negotiate_realtime_endpoint(f"http://127.0.0.1:{port}{opt_out_path}")
+        assert spec.wire_mode == "openai_turn"
+        assert seen_queries[-1] == opt_out_path
+        assert spec.websocket_url == f"ws://127.0.0.1:{port}{opt_out_path}"
 
         with pytest.raises(ProtocolSessionError, match="unsupported_model"):
             await negotiate_realtime_endpoint(

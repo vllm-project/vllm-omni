@@ -166,6 +166,7 @@ class RealtimeDuplexClient:
         self,
         *,
         timeout_s: float = 10.0,
+        send_timeout_s: float | None = None,
         event_id: str | None = None,
     ) -> dict[str, object]:
         """Fetch the server's per-turn stage work and audio (``session.stats``, RFC #8325)."""
@@ -175,7 +176,7 @@ class RealtimeDuplexClient:
         try:
             await asyncio.wait_for(
                 self.send({"type": "session.stats.get", "event_id": request_id}),
-                timeout=timeout_s,
+                timeout=timeout_s if send_timeout_s is None else min(timeout_s, send_timeout_s),
             )
         except TimeoutError as exc:
             raise TimeoutError("Timed out sending session.stats.get") from exc
@@ -207,6 +208,8 @@ class RealtimeDuplexClient:
 
     async def send(self, event: dict[str, object]) -> None:
         await self._ws.send(json.dumps(event))
+        if event.get("type") == "input_audio_buffer.commit":
+            self.events.commit_sent_at_s = time.monotonic()
         if event.get("type") != "input_audio_buffer.append":
             return
         event_id = event.get("event_id")

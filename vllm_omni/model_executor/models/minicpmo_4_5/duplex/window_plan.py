@@ -251,7 +251,10 @@ def stage0_unit_closure_tokens(duplex: dict[str, object]) -> int:
 
 
 def carried_unit_record(unit: dict[str, Any]) -> dict[str, Any]:
-    return {"length": unit["length"], "generated_token_ids": unit["generated_token_ids"], "turn_closed": True}
+    carried = {"length": unit["length"], "generated_token_ids": unit["generated_token_ids"], "turn_closed": True}
+    if unit.get("tool_lengths"):
+        carried["tool_lengths"] = unit["tool_lengths"]
+    return carried
 
 
 def closed_unit_record(
@@ -567,6 +570,8 @@ def prepare_stage0_window(
         preserve_len = int(runtime_config.get("duplex_first_append_context_tokens", 0) or 0)
     except (TypeError, ValueError):
         return False
+    previous_tool_lengths = getattr(session, "_duplex_open_tool_lengths", ())
+    session._duplex_open_tool_lengths = tuple(runtime_config.get("duplex_tool_frame_lengths", ()))
     if seq <= 1:
         return False
 
@@ -626,6 +631,8 @@ def prepare_stage0_window(
             special_ids=special_ids,
         )
     )
+    if previous_tool_lengths:
+        units[-1]["tool_lengths"] = previous_tool_lengths
     if window.get("basic_dual_span"):
         from .dual_span import score_unit
 
@@ -691,7 +698,14 @@ def prepare_stage0_window(
         session._minicpmo45_window_open_start = boundary
         return False
 
-    replacement_len = projected_len - dropped_len
+    archive = list(getattr(session, "_duplex_archived_tool_lengths", ()))
+    old_length = sum(archive)
+    archive.extend(size for unit in units[:drop_count] for size in unit.get("tool_lengths", ()))
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
+
+    session._duplex_archived_tool_lengths = retained_tool_lengths(archive)
+    archive_length = sum(session._duplex_archived_tool_lengths)
+    replacement_len = projected_len - dropped_len + archive_length - old_length
     if replacement_len <= 0:
         return False
     scheduler_token_id = runtime_config.get("duplex_scheduler_token_id", 0)
@@ -735,5 +749,7 @@ def prepare_stage0_window(
     suffix_len = len(runtime_config.get("duplex_window_suffix_token_ids", ()) or ())
     previous_len = int(getattr(session, "_minicpmo45_window_previous_len", 0) or 0)
     new_preserve_len = prefix_len + previous_len + suffix_len if mode == "context" else preserve_len
-    session._minicpmo45_window_open_start = new_preserve_len + sum(int(unit["length"]) for unit in retained_units)
+    session._minicpmo45_window_open_start = (
+        new_preserve_len + archive_length + sum(int(unit["length"]) for unit in retained_units)
+    )
     return True

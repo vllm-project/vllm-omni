@@ -356,6 +356,9 @@ def test_mini_backbone_gets_its_own_communicator_only_for_overlap(tmp_path, monk
     pipe.variant, pipe.task = "mini", "avatar"
     pipe.device = torch.device("cpu")
     pipe.checkpoint = SimpleNamespace(backbone=tmp_path, backbone_precision="int8")
+    pipe.backbone_quant_config = None
+    pipe.fp8_linear = "off"
+    pipe.sm90_int8_kernel = pipe.avatar_cuda_graph = False
     pipe.overlap_chunks = overlap
     pipe._backbone_lane = None
 
