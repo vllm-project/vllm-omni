@@ -149,6 +149,7 @@ the local URL printed in the terminal.
 | [`NetEase-Youdao/Confucius4-TTS-H200.md`](./NetEase-Youdao/Confucius4-TTS-H200.md) | Online + offline multilingual voice-cloned TTS | 1x NVIDIA H200 141GB |
 | [`krea/Krea-2.md`](./krea/Krea-2.md) | Text-to-image (Turbo + Raw), offline + online, with LoRA | 1x H100 80GB / 1x Intel Arc Pro B70 32GB |
 | [`Kandinsky/Kandinsky6-TI2VA.md`](./Kandinsky/Kandinsky6-TI2VA.md) | Text/image-to-video-and-audio, offline and `/v1/videos` | 1x H100 80GB with CPU offload; 2x H100 for parallel modes |
+| [`Kandinsky/Kandinsky-S2V-H100.md`](./Kandinsky/Kandinsky-S2V-H100.md) | Speech-to-video avatar (Kandinsky S2V 1.0 Lite/Pro base and distilled), offline and `/v1/videos` | 1x-8x H100 80GB |
 | [`LTX/LTX-2.md`](./LTX/LTX-2.md) | LTX-2/LTX-2.3 text-to-video and image-to-video with synchronized audio | H200 141GB / 96GB-class GPU / 1x Intel Arc Pro B70 32GB |
 | [`LTX/LTX-2.5.md`](./LTX/LTX-2.5.md) | LTX-2.5-Diffusers: Full/SFT one-stage and distilled two-stage T2V/I2V with synchronized audio | NVIDIA B300; cuDNN-qualified / 1x Intel Arc Pro B70 32GB |
 | [`m-a-p/SheetSage2-H200.md`](./m-a-p/SheetSage2-H200.md) | Official audio-to-score preprocessing and YuE2 request export | 1x H200 141GB |

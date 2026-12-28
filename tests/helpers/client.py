@@ -134,6 +134,7 @@ class DiffusionResponse:
     #: ``chat.completions.create`` through local image / audio decode.
     e2e_latency: float | None = None
     success: bool = False
+    multimodal_output: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1973,6 +1974,7 @@ class OfflineOmniClient:
         else:
             # Returning actual images
             result.images = output.images
+        result.multimodal_output = getattr(output, "multimodal_output", None)
         # [TODO] Add audio processing when tests are introduced
         result.success = True
         return result
