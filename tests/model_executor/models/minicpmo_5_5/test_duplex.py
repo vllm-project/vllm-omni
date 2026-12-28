@@ -576,11 +576,12 @@ def test_integer_camera_resize_matches_pillow(width, height, target_width, targe
     import numpy as np
     from PIL import Image
 
-    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import resize_rgb
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import resize_filters, resize_rgb
 
     data = np.random.default_rng(22).integers(0, 256, size=(height, width, 3), dtype=np.uint8)
     expected = Image.fromarray(data).resize((target_width, target_height), Image.Resampling.BICUBIC)
-    actual = resize_rgb(torch.from_numpy(data), target_height, target_width)
+    pixels = torch.from_numpy(data)
+    actual = resize_rgb(pixels, target_height, target_width, resize_filters(pixels, target_height, target_width))
     np.testing.assert_array_equal(actual.numpy(), np.asarray(expected))
 
 
@@ -752,18 +753,18 @@ def test_camera_graph_uses_target_grid_and_exact_pixels():
     pixels = torch.arange(56 * 56 * 3).byte().view(56, 56, 3)
     keys = []
 
-    def run(key, operation, rgb):
-        keys.append(key)
-        return operation(rgb)
+    def run(key, operation, rgb, *filters):
+        keys.append((key, len(filters)))
+        return operation(rgb, *filters)
 
-    for grid in [(4, 4), (2, 4)]:
+    for grid in [(4, 4), (2, 4), (2, 2)]:
         frame = {"pixel_values": [[pixels]], "camera_grid": grid, "tgt_sizes": [torch.tensor([grid])]}
         worker._camera_graphs = None
         eager = worker._upload_camera_frame(frame)["pixel_values"][0][0]
         worker._camera_graphs = SimpleNamespace(run=run)
         actual = worker._upload_camera_frame(frame)["pixel_values"][0][0]
         assert torch.equal(eager, actual)
-    assert keys == [(4, 4), (2, 4)]
+    assert keys == [((4, 4), 0), ((2, 4), 2), ((2, 2), 4)]
 
 
 def test_duplex_sampler_uses_session_policy_in_batch_order():

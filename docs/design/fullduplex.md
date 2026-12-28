@@ -2975,7 +2975,8 @@ that would otherwise be available for the Thinker's KV cache.
 With vision graphs enabled, repeated camera sizes also reuse a graph for
 bicubic resizing, patch packing and byte normalization. The resize uses Pillow's 22-bit fixed-point coefficients. It rounds
 to bytes after each axis and falls back to Pillow for unsupported sizes
-and axis orders. The GPU normalizer indexes a table computed on the CPU
+and axis orders. A camera graph owns its index and filter buffers, so
+evicting a resolution from the coefficient cache cannot invalidate replay. The GPU normalizer indexes a table computed on the CPU
 to avoid rounding differences at BF16 boundaries. The incremental
 filterbank reuses unchanged STFT frames after a bitwise self-check against
 the checkpoint processor. If that check fails, it recomputes the window.

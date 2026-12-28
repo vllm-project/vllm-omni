@@ -18,7 +18,7 @@ from ..graphs import UnitGraphs
 from .config import OPTIONS_KEY, DuplexOptions
 from .geometry import vision_embedding_count
 from .tools import CONTEXT
-from .vision import normalize_pixels, prepare_frame, resize_rgb
+from .vision import normalize_pixels, prepare_frame, resize_filters, resize_rgb
 
 
 @dataclass(frozen=True)
@@ -185,15 +185,17 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         if "camera_grid" in frame:
             rows, cols = frame["camera_grid"]
 
-            def pack(rgb):
-                image = resize_rgb(rgb, rows * 14, cols * 14)
+            filters = resize_filters(pixels, rows * 14, cols * 14)
+
+            def pack(rgb, *axes):
+                image = resize_rgb(rgb, rows * 14, cols * 14, axes)
                 packed = image.view(rows, 14, cols, 14, 3).permute(4, 1, 0, 2, 3).reshape(3, 14, -1)
                 return (self._camera_lut[packed.int()],)
 
             if self._camera_graphs is None:
-                (normalized,) = pack(pixels)
+                (normalized,) = pack(pixels, *filters)
             else:
-                (normalized,) = self._camera_graphs.run((rows, cols), pack, pixels)
+                (normalized,) = self._camera_graphs.run((rows, cols), pack, pixels, *filters)
         else:
             normalized = self._camera_lut[pixels.int()]
         return {"tgt_sizes": frame["tgt_sizes"], "pixel_values": [[normalized]]}

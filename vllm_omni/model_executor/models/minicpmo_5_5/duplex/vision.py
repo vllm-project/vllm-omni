@@ -36,11 +36,22 @@ def _bicubic_axis(source: int, target: int, device: torch.device):
     return torch.from_numpy(index.clip(max=source - 1).reshape(-1)).to(device), torch.from_numpy(weights).to(device)
 
 
-def resize_rgb(pixels: torch.Tensor, height: int, width: int) -> torch.Tensor:
+def resize_filters(pixels: torch.Tensor, height: int, width: int) -> tuple[torch.Tensor, ...]:
+    """Resolve axis tensors before capture so graph inputs outlive the coefficient cache."""
+    return tuple(
+        tensor
+        for dim, target in ((1, width), (0, height))
+        if pixels.shape[dim] != target
+        for tensor in _bicubic_axis(pixels.shape[dim], target, pixels.device)
+    )
+
+
+def resize_rgb(pixels: torch.Tensor, height: int, width: int, filters: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    axes = iter(filters)
     for dim, target in ((1, width), (0, height)):
         if pixels.shape[dim] == target:
             continue
-        indices, coeff = _bicubic_axis(pixels.shape[dim], target, pixels.device)
+        indices, coeff = next(axes), next(axes)
         samples = pixels.index_select(dim, indices).unflatten(dim, coeff.shape)
         weights = coeff[:, :, None] if dim == 1 else coeff[:, :, None, None]
         result = (samples * weights).sum(dim=dim + 1, dtype=torch.int32)
