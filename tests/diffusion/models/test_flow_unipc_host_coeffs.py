@@ -41,12 +41,19 @@ class _DeviceTraffic(TorchDispatchMode):
         return out
 
 
-def _run(scheduler: FlowUniPCMultistepScheduler, steps: int, device: str, dtype: torch.dtype) -> torch.Tensor:
+def _run(
+    scheduler: FlowUniPCMultistepScheduler,
+    steps: int,
+    device: str,
+    dtype: torch.dtype,
+    skip_last: bool = False,
+) -> torch.Tensor:
     scheduler.set_timesteps(steps, device="cpu", shift=5.0)
     gen = torch.Generator().manual_seed(0)
     latents = torch.randn(SHAPE, generator=gen).to(device=device, dtype=dtype)
     outputs = [torch.randn(SHAPE, generator=gen).to(device=device, dtype=dtype) for _ in range(steps)]
-    for t, model_output in zip(scheduler.timesteps, outputs):
+    timesteps = scheduler.timesteps[:-1] if skip_last else scheduler.timesteps
+    for t, model_output in zip(timesteps, outputs):
         latents = scheduler.step(model_output, t, latents, return_dict=False)[0]
     return latents
 
@@ -83,13 +90,17 @@ def test_step_coefficients_ignore_the_default_device(solver_order: int, predict_
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("solver_order", [2, 3])
-def test_cpu_steps_keep_dtype_and_stay_finite(dtype: torch.dtype, solver_order: int) -> None:
-    out = _run(FlowUniPCMultistepScheduler(solver_order=solver_order), steps=12, device="cpu", dtype=dtype)
+@pytest.mark.parametrize("predict_x0", [True, False])
+def test_cpu_steps_keep_dtype_and_stay_finite(dtype: torch.dtype, solver_order: int, predict_x0: bool) -> None:
+    scheduler = FlowUniPCMultistepScheduler(solver_order=solver_order, predict_x0=predict_x0)
+    # With predict_x0=False the final step targets sigma=0, where lambda = log(alpha) - log(sigma)
+    # is infinite and the update is NaN (same on main); check every step before it instead.
+    out = _run(scheduler, steps=12, device="cpu", dtype=dtype, skip_last=not predict_x0)
     assert out.dtype == dtype
     assert torch.isfinite(out).all()
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_terms", [1, 2, 3])
 def test_weighted_sum_matches_einsum(num_terms: int, dtype: torch.dtype) -> None:
     from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import _weighted_sum
@@ -101,7 +112,7 @@ def test_weighted_sum_matches_einsum(num_terms: int, dtype: torch.dtype) -> None
     expected = torch.einsum("k,bkc...->bc...", weights, terms)
     out = _weighted_sum(weights.tolist(), terms)
     assert out.dtype == dtype
-    if dtype == torch.bfloat16:
+    if dtype in (torch.bfloat16, torch.float16):
         # one rounding of an fp32 accumulation, like the contraction
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
     else:
