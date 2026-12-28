@@ -2595,6 +2595,8 @@ class MiniCPMOAudioProcessingInfo(BaseProcessingInfo):
         self,
         mm_items: MultiModalDataItems,
         hf_kwargs: Mapping[str, object],
+        *,
+        chunk_input: bool = False,
     ) -> PromptReplacement:
         """Align MiniCPM-o audio placeholders with pooled features or precomputed embeddings."""
         tokenizer = self.get_tokenizer()
@@ -2608,7 +2610,7 @@ class MiniCPMOAudioProcessingInfo(BaseProcessingInfo):
             else:
                 audio_len = audios.get_audio_length(item_idx)
 
-            text = self.get_audio_placeholder(audio_len, chunk_input=False)
+            text = self.get_audio_placeholder(audio_len, chunk_input=chunk_input)
             if hf_kwargs.get("live_duplex_unit"):
                 text = text.replace("<|audio_start|>", "").replace("<|audio_end|>", "")
             return PromptUpdateDetails.select_token_id(tokenizer.encode(text, add_special_tokens=False), unk_id)

@@ -112,7 +112,10 @@ class MiniCPMO55Processor(MiniCPMO5_5MultiModalProcessor):
         vision = MiniCPMV4_7MultiModalProcessor._get_prompt_updates(
             self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs
         )
-        return [*vision, self.info.get_audio_prompt_update(mm_items, hf_processor_mm_kwargs)]
+        audio = self.info.get_audio_prompt_update(
+            mm_items, hf_processor_mm_kwargs, chunk_input=self.info.get_audio_chunk_input(hf_processor_mm_kwargs)
+        )
+        return [*vision, audio]
 
 
 @MULTIMODAL_REGISTRY.register_processor(
