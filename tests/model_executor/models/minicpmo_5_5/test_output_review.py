@@ -151,10 +151,10 @@ def test_length_cap_recovery(plugin):
     assert listen["model_listen"] and "function_call" in call
 
 
-def test_talker_decodes_only_spoken_rows():
-    source = snapshot(LISTEN + SPEAK)
+def _talker_source(history, unit, tools):
+    source = snapshot(history.copy())
     source.prompt_token_ids = [101]
-    rows = [101, *SPEAK[:-1]]
+    rows = [101, *unit[:-1]]
     latent = torch.arange(len(rows) * 4, dtype=torch.float32).reshape(-1, 4)
     source.outputs[0].text = "private"
     source.outputs[0].multimodal_output = {
@@ -163,6 +163,7 @@ def test_talker_decodes_only_spoken_rows():
         "latent_input_ids": torch.tensor(rows).reshape(-1, 1),
         "latent_positions": torch.arange(len(rows)).reshape(-1, 1),
         "meta": {
+            "duplex_tools_enabled": int(tools),
             "tts_bos_token_id": 10,
             "tts_eos_token_id": 11,
             "listen_token_id": 1,
@@ -173,6 +174,12 @@ def test_talker_decodes_only_spoken_rows():
             "non_spoken_end_token_id": torch.tensor([7]),
         },
     }
+    return source
+
+
+def test_talker_decodes_only_spoken_rows():
+    source = _talker_source(LISTEN + SPEAK, SPEAK, True)
+    latent = source.outputs[0].multimodal_output["latent"]
     decoded = []
 
     def decode(ids, **kwargs):
@@ -206,3 +213,26 @@ def test_tool_handoff_rejects_unframed_tokens():
     with pytest.raises(ValueError, match="metadata"):
         spoken_tokens([2, 20, 6, 99], {"duplex_tools_enabled": 1})
     assert spoken_tokens([2, 20, 3], {"duplex_tools_enabled": 0}) == [2, 20, 3]
+
+
+@pytest.mark.parametrize("tools", [False, True])
+def test_spoken_utf8_across_talker_units(tools):
+    tokenizer = Tokenizer(models.WordLevel({"<0xE4>": 20, "<0xB8>": 21, "<0xAD>": 22}))
+    tokenizer.decoder = decoders.ByteFallback()
+    context = SimpleNamespace(bridge_states={"duplex": {"turn_id": 0}}, source_token_decoder=tokenizer.decode)
+    history = []
+
+    def send(tokens):
+        unit = [2, *tokens, 3]
+        if tools:
+            unit.extend([5, 6, 99, 7])
+        history.extend(unit)
+        source = _talker_source(history, unit, tools)
+        (prompt,) = llm2tts([source], prompt=[{}], _streaming_context=context)
+        return prompt["model_intermediate_buffer"]["meta"]["native_duplex_segment_text"]
+
+    assert send([20]) == ""
+    assert send([21, 22]) == "中"
+    assert send([20]) == ""
+    context.bridge_states["duplex"]["model_turn_id"] = 1
+    assert "中" not in send([21, 22])

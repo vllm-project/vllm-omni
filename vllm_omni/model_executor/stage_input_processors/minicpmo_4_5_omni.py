@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
+from tokenizers import Tokenizer
+from tokenizers.decoders import DecodeStream
 from vllm.inputs import TextPrompt
 from vllm.logger import init_logger
 
@@ -484,9 +486,11 @@ def tts2code2wav_async_chunk(
         output_codes = []
     state["codec_end"] = codec_end
     code_flat_numel = len(output_codes)
-    if native_duplex and (code_flat_numel > 0 or (text_without_audio and finished)):
+    if native_duplex and (code_flat_numel > 0 or (unit_aligned and last_chunk) or (text_without_audio and finished)):
         segment_text_utf8 = torch.tensor(pending_text_utf8, dtype=torch.uint8)
         pending_text_utf8.clear()
+    elif native_duplex and unit_aligned:
+        segment_text_utf8 = None
     if native_duplex and finished:
         state["segment_text_recorded"] = False
     if flush_pending and code_flat_numel == 0 and (not last_chunk or (native_duplex and not request_terminal)):
@@ -731,11 +735,22 @@ def _decode_native_duplex_token_ids(
     *,
     request_id: str,
     special_token_ids: Mapping[str, int] | None = None,
+    incremental: bool = False,
 ) -> str | None:
     decode_token_ids = getattr(streaming_context, "source_token_decoder", None)
     if not callable(decode_token_ids):
         return None
     decode_ids = [int(token_id) for token_id in token_ids]
+    if incremental:
+        owner = getattr(decode_token_ids, "__self__", None)
+        backend = getattr(owner, "backend_tokenizer", owner)
+        states = getattr(streaming_context, "bridge_states", None)
+        state = states.get("minicpmo45_tts_handoff") if isinstance(states, dict) else None
+        if isinstance(backend, Tokenizer) and isinstance(state, dict):
+            decoder = state.get("spoken_decoder")
+            if decoder is None:
+                state["spoken_decoder"] = decoder = DecodeStream(skip_special_tokens=True)
+            return "".join(decoder.step(backend, token_id) or "" for token_id in decode_ids)
 
     def decode(ids: list[int]) -> str:
         try:
@@ -830,6 +845,7 @@ def _native_duplex_segment_output_ids(
     state["sent_output_ids"] = list(output_ids)
     state["turn_id"] = turn_id
     if turn_start:
+        state.pop("spoken_decoder", None)
         # The text handed to the Talker in this turn starts over (see
         # _native_duplex_append_turn_text).
         state["turn_text_tail"] = ""
@@ -1445,6 +1461,7 @@ def llm2tts(
                 _streaming_context,
                 request_id=str(llm_output.request_id),
                 special_token_ids=special_token_ids,
+                incremental=unit_aligned,
             )
             if handoff_text is not None:
                 # Match the released streaming_generate contract: transcript

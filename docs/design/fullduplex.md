@@ -2922,6 +2922,22 @@ finishes within one codec unit. The Talker retains its KV cache across units
 and starts a fresh repetition window for each unit. The causal vocoder owns
 the lookahead, so the connector forwards only fresh codes. Empty initial
 chunks advance the sequence number without starting the vocoder.
+If a Talker unit has no codes, the connector keeps its transcript for the
+next unit with codes or the final flush, whichever comes first.
+If the vocoder needs more codes before it can emit
+audio, it holds the corresponding text and emits it once with the next
+waveform. If a turn closes without producing audio, Code2Wav marks the
+remaining transcript for delivery once. The speech bridge uses the fast
+tokenizer's incremental decoder across spoken units so a UTF-8 sequence
+can span two units. Each request and turn starts with fresh decoder state.
+
+The MiniCPM and generic presets in `barge_in_client.py` write audio to files.
+The client reserves the first response before sending the interruption
+and updates the acknowledgement if additional audio arrives. It sets
+`silence_continuation_max_lead_units` to zero so a long reply can finish
+before the next acknowledgement. Live clients should acknowledge
+playback as audio plays.
+
 The StepAudio2 solver can return views into shared scratch buffers.
 Before serving another
 request the vocoder copies any such views into the current turn's state.

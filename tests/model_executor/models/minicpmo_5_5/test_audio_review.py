@@ -34,6 +34,7 @@ def test_empty_initial_chunks_do_not_start_stream():
     model.backend.decode.side_effect = AssertionError("unexpected stream")
     item = SimpleNamespace(
         has_payload=True,
+        segment_text_utf8=torch.empty(0, dtype=torch.uint8),
         tokens=torch.empty(0),
         last_chunk=False,
         previous=None,
@@ -112,3 +113,94 @@ async def test_tool_budget_uses_resampled_count_once(monkeypatch):
     assert decode.call_count == 0
     count.assert_called_once_with(16000)
     assert runtime["duplex_first_append_context_tokens"] == expected
+
+
+def _work_item(previous, seq, text_utf8, tokens, final):
+    return code2wav._WorkItem(
+        output_index=0,
+        state_id="s",
+        request_id="r",
+        cache_epoch=0,
+        chunk_seq=seq,
+        prompt_cache_id="p",
+        prompt_wav="ref",
+        last_chunk=final,
+        tokens=tokens,
+        previous=previous,
+        runtime_prompt_key=None,
+        duplex_epoch=0,
+        duplex_turn_id=0,
+        segment_text_utf8=text_utf8,
+        tts_is_last_chunk=final,
+        segment_end=final,
+        turn_end=final,
+    )
+
+
+def test_buffered_codes_preserve_text_until_audio_is_ready():
+    model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    model.backend = Mock()
+
+    def step(previous, seq, text, samples, *, final=False):
+        item = _work_item(previous, seq, torch.tensor(list(text.encode()), dtype=torch.uint8), torch.tensor([1]), final)
+        model.backend.decode.return_value = torch.ones(samples), code2wav._TurnState({}, {})
+        items = [item]
+        pending = model._synthesize(items, [torch.empty(0)])
+        return pending["s"], bytes(items[0].segment_text_utf8.tolist()).decode()
+
+    state, text = step(None, 0, "The", 0)
+    assert text == ""
+    state, text = step(state, 1, " sky", 0)
+    assert text == ""
+    state, text = step(state, 2, " is", 24000)
+    assert text == "The sky is"
+    state, text = step(state, 3, " blue.", 24000, final=True)
+    assert state is None and text == " blue."
+    state, text = step(None, 0, "你好", 0)
+    state, text = step(state, 1, "", 12000, final=True)
+    assert state is None and text == "你好"
+
+
+def test_final_empty_codec_delivers_text_once():
+    from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import tts2code2wav
+
+    request = SimpleNamespace(request_id="r", sampled_token_ids=[])
+    payload = {
+        "codes": {"audio": torch.empty(0, dtype=torch.long)},
+        "meta": {
+            "native_duplex": True,
+            "turn_end": True,
+            "llm_output_text_utf8": torch.tensor(list("结束".encode()), dtype=torch.uint8),
+        },
+    }
+    meta = tts2code2wav(SimpleNamespace(), payload, request, is_finished=True).meta
+    assert meta.last_chunk and meta.turn_end and meta.tts_is_last_chunk and not meta.text_without_audio
+    item = _work_item(None, 0, meta.llm_output_text_utf8, torch.empty(0), meta.last_chunk)
+    model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    items = [item]
+    audio = [torch.empty(0)]
+    assert model._synthesize(items, audio) == {"s": None}
+    final = items[0]
+    output = SimpleNamespace(
+        request_id="r",
+        stage_id=2,
+        finished=False,
+        outputs=[SimpleNamespace(text=bytes(final.segment_text_utf8.tolist()).decode(), token_ids=[])],
+        multimodal_output={
+            "audio": audio[0],
+            "sr": 24000,
+            "meta.duplex_turn_id": 0,
+            "meta.duplex_epoch": 0,
+            "meta.tts_is_last_chunk": final.tts_is_last_chunk,
+            "meta.duplex_audio_chunk_seq": 0,
+            "meta.duplex_audio_cache_epoch": 0,
+            "meta.text_without_audio": final.text_without_audio,
+            "meta.turn_end": final.turn_end,
+        },
+    )
+    ctx = DuplexDataPlaneContext(auto_responds=True, active_response_id="resp", active_response_turn_id=0)
+    plane = duplex.MiniCPMO55DuplexPlugin(lambda *args: "").data_plane
+    (event,) = plane.project_output(output, context=ctx)
+    assert event["end_of_turn"] and event["text"] == "结束" and not event["audio_data"]
+    assert not list(plane.project_output(output, context=ctx))

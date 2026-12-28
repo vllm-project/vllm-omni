@@ -19,6 +19,8 @@ from .tools import ToolProtocol, ToolStream
 
 
 class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
+    _audio_can_open_turn = True
+
     def __init__(self, encode_audio):
         super().__init__(encode_audio)
         self.streams: dict[str, ToolStream] = {}

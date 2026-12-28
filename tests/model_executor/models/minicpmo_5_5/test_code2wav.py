@@ -194,3 +194,29 @@ def test_causal_prompt_preserves_duration(length):
     wave, rate = model._prepare_reference(original, 16000)
     assert rate == 16000
     torch.testing.assert_close(wave, original)
+
+
+def test_unit_aligned_empty_boundary_only_queues_transcript_once():
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import tts2code2wav
+
+    manager = SimpleNamespace()
+    request = SimpleNamespace(request_id="r1", sampled_token_ids=[])
+
+    def send(n, text, turn_end=False):
+        meta = {
+            "turn_end": turn_end,
+            "native_duplex": True,
+            "llm_output_text_utf8": torch.tensor(list(text.encode()), dtype=torch.uint8),
+        }
+        payload = {"codes": {"audio": torch.arange(n)}, "meta": meta}
+        return tts2code2wav(manager, payload, request, is_finished=True).meta
+
+    empty = send(0, " Two")
+    assert empty.code_flat_numel == 0
+    assert empty.llm_output_text_utf8 is None
+    assert bytes(send(5, " plus").llm_output_text_utf8.tolist()) == b" Two plus"
+    assert bytes(send(4, " two").llm_output_text_utf8.tolist()) == b" two"
+    assert send(0, " is").llm_output_text_utf8 is None
+    final = send(0, " four.", turn_end=True)
+    assert final.last_chunk and final.code_flat_numel == 0
+    assert bytes(final.llm_output_text_utf8.tolist()) == b" is four."

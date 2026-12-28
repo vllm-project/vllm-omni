@@ -3,7 +3,7 @@
 """Streaming S3 codes to 24 kHz speech using the MiniCPM-o 5.5 causal HiFT weights."""
 
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -26,6 +26,7 @@ FIRST_FLUSH_MIN = 10
 @dataclass(frozen=True)
 class _TurnState(BatchedToken2WavState):
     pending: tuple[int, ...] = ()
+    pending_text: torch.Tensor | None = None
     flushed: bool = False
     mel_floor: int = 0
     started: bool = True
@@ -152,13 +153,24 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:
         pending = {}
-        for item in items:
+        for index, item in enumerate(items):
             if not item.has_payload:
                 continue
             if not item.tokens.numel() and (item.previous is None or not item.previous.token2wav.started):
                 state = _TurnState({}, {}, started=False)
             else:
                 outputs[item.output_index], state = self.backend.decode(item)
+            previous = item.previous.token2wav if item.previous is not None else None
+            text = item.segment_text_utf8
+            if previous is not None and previous.pending_text is not None:
+                text = torch.cat((previous.pending_text, text))
+            if text.numel() and not item.last_chunk and not outputs[item.output_index].numel():
+                state = replace(state, pending_text=text)
+                text = text[:0]
+            if item.last_chunk and text.numel() and not outputs[item.output_index].numel():
+                items[index] = replace(item, segment_text_utf8=text, text_without_audio=True)
+            elif text is not item.segment_text_utf8:
+                items[index] = replace(item, segment_text_utf8=text)
             pending[item.state_id] = (
                 None
                 if item.last_chunk

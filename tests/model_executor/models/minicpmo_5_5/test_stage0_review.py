@@ -10,7 +10,14 @@ import pytest
 import torch
 from PIL import Image
 
-from tests.engine.duplex.test_session_runner import append_audio, close_harness, open_harness
+from tests.engine.duplex.test_session_runner import (
+    _fake_encode_audio,
+    append_audio,
+    close_harness,
+    open_harness,
+    tts_output,
+    types,
+)
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY
@@ -228,3 +235,62 @@ def test_backend_text_turn_policy(worker, ended):
             assert state.current_turn_ended is ended
         else:
             assert not state.current_turn_ended
+
+
+@pytest.fixture
+def bundled_voice(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.resolve_default_ref_audio",
+        AsyncMock(return_value=(np.zeros(1600), 16000)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_split_text_first_audio(bundled_voice):
+    plugin = MiniCPMO55DuplexPlugin(_fake_encode_audio)
+    h = await open_harness(plugin=plugin, auto_response=True, modalities=("audio", "text"), stage_count=3)
+    try:
+        await h.run(append_audio())
+        rid = h.stage0_request_id()
+        delivered = []
+        for seq, text in enumerate(("", "龘")):
+            out = tts_output(rid, samples=12000 * (seq + 1), text=text, tts_is_last_chunk=True, turn_end=bool(seq))
+            out.multimodal_output.update({"meta.duplex_audio_chunk_seq": seq, "meta.duplex_audio_cache_epoch": 0})
+            events = await h.deliver_and_settle(out, stage_id=2)
+            delivered.extend(events)
+            if not seq:
+                assert "response.done" not in types(events)
+        assert types(events).count("response.done") == 1, types(events)
+        assert [e.delta for e in delivered if e.type == "response.output_audio.delta"] == ["wav-12000", "wav-12000"], (
+            types(delivered)
+        )
+        assert "".join(e.delta for e in delivered if e.type == "response.output_audio_transcript.delta") == "龘"
+        assert types(delivered).count("response.created") == 1
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_empty_final_transcript_session(bundled_voice):
+    h = await open_harness(
+        plugin=MiniCPMO55DuplexPlugin(_fake_encode_audio),
+        auto_response=True,
+        modalities=("audio", "text"),
+        stage_count=3,
+    )
+    try:
+        await h.run(append_audio())
+        rid = h.stage0_request_id()
+        out = tts_output(rid, samples=0, text="结束", tts_is_last_chunk=True, turn_end=True)
+        out.multimodal_output.update(
+            {"meta.duplex_audio_chunk_seq": 0, "meta.duplex_audio_cache_epoch": 0, "meta.text_without_audio": True}
+        )
+        events = await h.deliver_and_settle(out, stage_id=2)
+        events += await h.deliver_and_settle(out, stage_id=2)
+        assert [e.delta for e in events if e.type == "response.output_audio_transcript.delta"] == ["结束"], types(
+            events
+        )
+        assert types(events).count("response.done") == 1
+        assert "response.output_audio.delta" not in types(events)
+    finally:
+        await close_harness(h)
