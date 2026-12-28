@@ -281,10 +281,6 @@ class HaruRuntime:
 
     @property
     def _model(self) -> HaruForConditionalGeneration:
-        if self._model_ref is None:
-            if self._model_fallback is None:
-                raise ReferenceError("HaruRuntime has no owning HaruForConditionalGeneration")
-            return self._model_fallback
         model = self._model_ref()
         if model is None:
             raise ReferenceError("Owning HaruForConditionalGeneration has already been garbage-collected")
@@ -292,12 +288,7 @@ class HaruRuntime:
 
     @_model.setter
     def _model(self, model: HaruForConditionalGeneration) -> None:
-        try:
-            self._model_ref: weakref.ReferenceType[HaruForConditionalGeneration] | None = weakref.ref(model)
-            self._model_fallback: HaruForConditionalGeneration | None = None
-        except TypeError:
-            self._model_ref = None
-            self._model_fallback = model
+        self._model_ref: weakref.ReferenceType[HaruForConditionalGeneration] = weakref.ref(model)
 
     @property
     def use_gpu_fast_path(self) -> bool:

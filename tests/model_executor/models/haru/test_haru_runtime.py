@@ -321,3 +321,9 @@ def test_haru_runtime_raises_reference_error_when_model_dropped(monkeypatch) -> 
 
     with pytest.raises(ReferenceError):
         _ = runtime._model
+
+    class _NoWeakRef:
+        __slots__ = ()
+
+    with pytest.raises(TypeError):
+        HaruRuntime(_NoWeakRef(), model_path="unused")
