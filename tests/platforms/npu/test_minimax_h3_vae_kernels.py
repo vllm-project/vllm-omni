@@ -10,12 +10,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import image_vae
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.platforms.npu.models import minimax_h3_vae_kernels as vae_k
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
 def _tiny_decoder(num_layers: int = 2) -> image_vae._ViT2dDecoder:
@@ -47,6 +49,7 @@ def _cfg(**additional) -> OmniDiffusionConfig:
     return OmniDiffusionConfig(additional_config=additional)
 
 
+@pytest.mark.cpu
 def test_default_off_leaves_vae_decoder_untouched():
     dec = _tiny_decoder()
     model = _pipeline(dec)
@@ -62,6 +65,7 @@ def test_default_off_leaves_vae_decoder_untouched():
         ({"npu_vae_vit_num_progs": True}, "npu_vae_vit_num_progs must be a positive int"),
     ],
 )
+@pytest.mark.cpu
 def test_invalid_vae_vit_config_rejected(additional, match):
     dec = _tiny_decoder()
     model = _pipeline(dec)
@@ -70,6 +74,7 @@ def test_invalid_vae_vit_config_rejected(additional, match):
     assert not getattr(dec, "_npu_vit_fused_installed", False)
 
 
+@pytest.mark.cpu
 def test_triton_guards_return_none_on_cpu_or_invalid_shapes():
     qkv = torch.randn(2, 8, 3072, dtype=torch.bfloat16)
     cos = torch.randn(1, 8, 1, 32, dtype=torch.bfloat16)
@@ -83,13 +88,13 @@ def test_triton_guards_return_none_on_cpu_or_invalid_shapes():
     assert vae_k.triton_vae_scale_add_rmsnorm(res, br, sc, nw, eps=1e-5) is None
 
 
-def test_fused_vit_block_loop_and_kernel_math_match_native_decoder(monkeypatch):
+@pytest.mark.cpu
+def test_fused_vit_block_loop_wiring_matches_native_decoder(monkeypatch):
     torch.manual_seed(7)
     dec_ref = _tiny_decoder(num_layers=2).to(torch.bfloat16)
     dec_ref.pos_embed.restore_fp32_inv_freq()
     dec_fused = copy.deepcopy(dec_ref)
 
-    # Exact mathematical reference mirroring _vae_scale_add_rmsnorm_kernel
     calls = {"scale_add_norm": 0}
 
     def fake_scale_add_rmsnorm(residual, branch, scale, norm_weight, eps, *, num_progs=40):
@@ -119,33 +124,8 @@ def test_fused_vit_block_loop_and_kernel_math_match_native_decoder(monkeypatch):
     assert calls["scale_add_norm"] == 3
     assert torch.allclose(fused_out.float(), ref_out.float(), atol=5e-2, rtol=2e-2)
 
-    # Also verify exact 2D-RoPE split-norm arithmetic of _vae_qkv_bnsd_persist_kernel vs _Attention.
-    blk0 = dec_ref.transformer_blocks[0]
-    with torch.no_grad():
-        qkv = blk0.attn.to_qkv(hidden)
-        qkv_v = qkv.view(2, 9, 16, 192)
-        q_ref, k_ref, v_ref = torch.chunk(qkv_v, 3, dim=-1)
-        q_ref = image_vae._apply_rope(image_vae._fp32_norm(blk0.attn.norm_q, q_ref), *rope).transpose(1, 2)
-        k_ref = image_vae._apply_rope(image_vae._fp32_norm(blk0.attn.norm_k, k_ref), *rope).transpose(1, 2)
-        v_ref = v_ref.transpose(1, 2)
 
-        c0, c1 = rope[0][0, :, 0, :16].float(), rope[0][0, :, 0, 16:].float()
-        s0, s1 = rope[1][0, :, 0, :16].float(), rope[1][0, :, 0, 16:].float()
-        qf = qkv_v[..., :64].float()
-        qrstd = torch.rsqrt((qf * qf).mean(dim=-1, keepdim=True) + float(blk0.attn.norm_q.eps))
-        qn = qf * qrstd
-        q_kern = torch.cat(
-            [
-                (qn[..., :16] * c0[None, :, None, :] - qn[..., 16:32] * s0[None, :, None, :]).to(torch.bfloat16),
-                (qn[..., 16:32] * c1[None, :, None, :] + qn[..., :16] * s1[None, :, None, :]).to(torch.bfloat16),
-                qn[..., 32:].to(torch.bfloat16),
-            ],
-            dim=-1,
-        ).transpose(1, 2)
-    assert torch.allclose(q_kern.float(), q_ref.float(), atol=3e-2, rtol=1e-2)
-    assert torch.equal(qkv_v[..., 128:].transpose(1, 2), v_ref)
-
-
+@pytest.mark.cpu
 def test_install_is_idempotent_and_cpu_forward_falls_back_cleanly():
     dec = _tiny_decoder(num_layers=1)
     model = _pipeline(dec)
@@ -160,6 +140,7 @@ def test_install_is_idempotent_and_cpu_forward_falls_back_cleanly():
     assert out.shape == (1, 3, 32, 32)
 
 
+@pytest.mark.cpu
 def test_swiglu_runtime_error_falls_back_without_recomputing_w1(monkeypatch):
     import sys
     from types import ModuleType
@@ -187,7 +168,7 @@ def test_swiglu_runtime_error_falls_back_without_recomputing_w1(monkeypatch):
     def boom_swiglu(t, dim=-1):
         raise RuntimeError("aclnn swiglu rejected shape")
 
-    fake_npu.npu_swiglu = boom_swiglu
+    monkeypatch.setattr(fake_npu, "npu_swiglu", boom_swiglu, raising=False)
     monkeypatch.setitem(sys.modules, "torch_npu", fake_npu)
 
     x_cpu = torch.randn(1, 4, 1024, dtype=torch.bfloat16)
@@ -200,6 +181,7 @@ def test_swiglu_runtime_error_falls_back_without_recomputing_w1(monkeypatch):
     assert torch.allclose(got.float(), expected.float(), atol=1e-3, rtol=1e-3)
 
 
+@pytest.mark.cpu
 def test_installed_decoder_matches_native_decoder_via_run_blocks_hook():
     torch.manual_seed(11)
     dec_ref = _tiny_decoder(num_layers=2)
@@ -210,3 +192,68 @@ def test_installed_decoder_matches_native_decoder_via_run_blocks_hook():
         out_ref = dec_ref(z)
         out_fused = dec_fused(z)
     assert torch.equal(out_fused, out_ref)
+
+
+@pytest.mark.cpu
+@torch.no_grad()
+def test_installed_attention_consumes_bnsd_and_restores_token_order(monkeypatch):
+    class FakeNpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu", index=0)
+
+    decoder = _tiny_decoder(num_layers=1).bfloat16()
+    vae_k.apply_minimax_h3_image_vae_kernels(_pipeline(decoder), _cfg(npu_vae_vit_fused=True, npu_vae_vit_num_progs=7))
+    attn = decoder.transformer_blocks[0].attn
+    x = torch.randn(2, 9, 1024, dtype=torch.bfloat16)
+    expected_qkv = attn.to_qkv(x)
+    cos, sin = torch.randn(1, 9, 1, 64, dtype=x.dtype).chunk(2, dim=-1)
+    values = torch.randn(2, 16, 9, 64, dtype=x.dtype)
+    q = torch.randn_like(values)
+    k = torch.randn_like(values)
+    expected = attn.to_out(torch.nn.functional.scaled_dot_product_attention(q, k, values).transpose(1, 2).reshape_as(x))
+    calls = []
+
+    def fake_qkv(packed, c, s, heads, eps, *, num_progs):
+        calls.append((heads, eps, num_progs))
+        assert torch.equal(packed, expected_qkv)
+        assert c.is_contiguous() and s.is_contiguous()
+        assert torch.equal(c, cos) and torch.equal(s, sin)
+        return q, k, values
+
+    monkeypatch.setattr(vae_k, "triton_vae_qkv_norm_rope_bnsd", fake_qkv)
+    actual = attn(x.as_subclass(FakeNpuTensor), (cos, sin))
+    assert calls == [(16, attn.norm_q.eps, 7)]
+    assert torch.equal(actual, expected)
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
+@torch.no_grad()
+def test_vae_triton_kernels_on_a3():
+    torch.manual_seed(7)
+    decoder = _tiny_decoder(num_layers=1).to(device="npu", dtype=torch.bfloat16)
+    decoder.pos_embed.restore_fp32_inv_freq()
+    block = decoder.transformer_blocks[0]
+    block.norm2.weight.uniform_(0.5, 1.5)
+    hidden = torch.randn(2, 261, 1024, device="npu", dtype=torch.bfloat16)
+    ids = image_vae._token_ids_2d(16, 16, hidden.device, torch.float32)
+    ids = torch.cat((ids, ids.new_zeros(1, 5, 2)), dim=1)
+    cos, sin = (t.bfloat16().contiguous() for t in decoder.pos_embed(ids))
+    qkv = block.attn.to_qkv(hidden)
+    outputs = vae_k.triton_vae_qkv_norm_rope_bnsd(qkv, cos, sin, 16, block.attn.norm_q.eps)
+    assert outputs is not None, "the A3 test must launch the QKV kernel"
+    q, k, v = outputs
+    q_ref, k_ref, v_ref = qkv.view(2, 261, 16, 192).chunk(3, dim=-1)
+    for actual, raw, norm in ((q, q_ref, block.attn.norm_q), (k, k_ref, block.attn.norm_k)):
+        expected = image_vae._apply_rope(image_vae._fp32_norm(norm, raw), cos, sin).transpose(1, 2)
+        torch.testing.assert_close(actual, expected, atol=3e-2, rtol=1e-2)
+    torch.testing.assert_close(v, v_ref.transpose(1, 2), atol=0, rtol=0)
+
+    branch = torch.randn_like(hidden)
+    pair = vae_k.triton_vae_scale_add_rmsnorm(hidden, branch, block.scale1, block.norm2.weight, block.norm2.eps)
+    assert pair is not None, "the A3 test must launch the scale-add kernel"
+    updated, normalized = pair
+    expected_residual = (hidden.float() + branch.float() * block.scale1.float()).bfloat16()
+    torch.testing.assert_close(updated, expected_residual, atol=0, rtol=0)
+    torch.testing.assert_close(normalized, image_vae._fp32_norm(block.norm2, expected_residual), atol=2e-2, rtol=1e-2)

@@ -43,8 +43,10 @@ Pass these options through `--additional-config`:
 | `npu_deterministic` | `true` | Enable deterministic PyTorch algorithms during each forward; restore caller settings afterward. |
 | `npu_disable_internal_format` | `false` | Disable NPU internal formats even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
 | `npu_disable_jit_compile` | `false` | Disable NPU JIT compilation even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
-| `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false for native VAE execution. |
+| `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false to disable graph replay. |
 | `npu_vae_tile_streams` | `1` | Independent decoder graph streams, from 1 to 8. |
+| `npu_vae_vit_fused` | `false` | Opt into experimental BF16 ViT decoder fusion on Ascend. Changes rounding; compare outputs against the native path before deployment. |
+| `npu_vae_vit_num_progs` | `40` | Positive integer controlling the Triton launch grid for the two fused decoder kernels. |
 | `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32. |
 | `npu_vae_encoder_precision` | `fp32` | Encoder graph autocast: `fp16` or `bf16`; `fp32` retains the native encoder. |
 | `npu_vae_encoder_batch` | `1` | Encode tiles in batches of 1, 2, 4, 8 or 16; batching requires reduced encoder precision. |
