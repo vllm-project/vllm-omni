@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -157,30 +158,24 @@ class _Magi2DirectMmapAdapter:
         )
 
 
-def get_direct_mmap_adapter(pipeline: nn.Module) -> DirectMmapAdapter | None:
-    """Return a loader-owned adapter without requiring a pipeline flag."""
-    from vllm_omni.diffusion.models.magi2.modeling_magi2 import (
-        Magi2PreviewTransformer,
-    )
+def _has_loaded_model(pipeline: nn.Module, module_name: str, class_name: str) -> bool:
+    """Match a live authoritative class without importing unrelated model packages."""
+    module = sys.modules.get(module_name)
+    model_type = None if module is None else module.__dict__.get(class_name)
+    return isinstance(model_type, type) and any(isinstance(child, model_type) for child in pipeline.modules())
 
-    if any(isinstance(module, Magi2PreviewTransformer) for module in pipeline.modules()):
+
+def get_direct_mmap_adapter(pipeline: nn.Module) -> DirectMmapAdapter | None:
+    """Select policies from already-loaded class identities, including subclasses."""
+    if _has_loaded_model(pipeline, "vllm_omni.diffusion.models.magi2.modeling_magi2", "Magi2PreviewTransformer"):
         return _Magi2DirectMmapAdapter()
 
-    from vllm_omni.diffusion.models.minimax_h3.encoder import (
-        MiniMaxH3Qwen3VLEncoder,
-    )
-    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
-        MiniMaxH3DiTModel,
-    )
-
-    if any(isinstance(module, (MiniMaxH3DiTModel, MiniMaxH3Qwen3VLEncoder)) for module in pipeline.modules()):
+    if _has_loaded_model(
+        pipeline, "vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer", "MiniMaxH3DiTModel"
+    ) or _has_loaded_model(pipeline, "vllm_omni.diffusion.models.minimax_h3.encoder", "MiniMaxH3Qwen3VLEncoder"):
         return _MiniMaxH3DirectMmapAdapter(pipeline)
 
-    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import (
-        Cosmos3VFMTransformer,
-    )
-
-    if any(isinstance(module, Cosmos3VFMTransformer) for module in pipeline.modules()):
+    if _has_loaded_model(pipeline, "vllm_omni.diffusion.models.cosmos3.transformer_cosmos3", "Cosmos3VFMTransformer"):
         return _Cosmos3DirectMmapAdapter()
     return None
 
