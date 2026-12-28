@@ -34,7 +34,7 @@ require_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1),
+    *hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=1),
 ]
 
 DEVICE = torch.device("cuda")
@@ -185,9 +185,17 @@ class TestShapeInvariants:
             Flux3Transformer2DModel,
         )
 
-        with pytest.raises(ValueError, match="does not support quantized checkpoints"):
+        with pytest.raises(ValueError, match="only supports online MXFP8"):
             kwargs = {k: v for k, v in _TINY_KWARGS.items() if k != "dtype"}
             Flux3Transformer2DModel(**kwargs, quant_config=object())
+
+    def test_rejects_serialized_mxfp8_checkpoint(self):
+        from vllm_omni.quantization import build_quant_config
+
+        config = build_quant_config({"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True})
+        kwargs = {k: v for k, v in _TINY_KWARGS.items() if k != "dtype"}
+        with pytest.raises(ValueError, match="only supports online MXFP8"):
+            Flux3Transformer2DModel(**kwargs, quant_config=config)
 
     def test_channel_counts(self):
         """Image stream channel counts."""

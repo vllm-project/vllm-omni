@@ -199,8 +199,6 @@ def test_response_metrics_include_engine_tpot_and_stream_window():
         "tpot_ms": {"count": 2, "mean": 15.0, "p50": 10.0, "p99": 20.0},
         "ttfp_ms": {"count": 2, "mean": 300.0, "p50": 200.0, "p99": 400.0},
         "rtf": {"count": 2, "mean": 2.0, "p50": 2.0, "p99": 2.0},
-        # Without server request metrics, TTFT already starts at response.created.
-        "client_ttft_ms": {"count": 2, "mean": 100.0, "p50": 100.0, "p99": 100.0},
         "stages": {
             "0": {
                 "ttft_ms": {"count": 2, "mean": 0.0, "p50": 0.0, "p99": 0.0},
@@ -581,6 +579,18 @@ def test_media_commands_are_bounded(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("x", 3)))
     with pytest.raises(TimeoutError, match="timed out"):
         bounded_run(["ffmpeg"], timeout_s=3.0)
+
+
+def test_media_commands_do_not_read_the_terminal(monkeypatch: pytest.MonkeyPatch):
+    seen: dict[str, object] = {}
+
+    def run(command, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    oi._run_media_command(["ffmpeg"], timeout_s=3.0)
+    assert seen["stdin"] is subprocess.DEVNULL
 
 
 def test_media_duration_is_bounded_before_decode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -1199,7 +1209,7 @@ def test_standard_sample_loading_prepares_media_before_timing(tmp_path: Path, mo
 
 
 def _request(case: data.OmniInteractCase, options: data.OmniInteractSessionOptions) -> RequestFuncInput:
-    request = RequestFuncInput(
+    request = benchmark_patch.MixRequestFuncInput(
         model=MODEL,
         model_name=MODEL,
         prompt="",

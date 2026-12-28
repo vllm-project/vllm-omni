@@ -20,6 +20,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     PackedPaddingMetadata,
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.attention.schedule import block_sparse_step_enabled
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.data import MindIEParallelConfig, resolve_mindie_sparse_backend
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
@@ -104,6 +105,7 @@ class RainFusionConfig:
     """
 
     sparsity: float = 0.0
+    image_sparsity: float = 0.0
     start_step: int = 0
     end_step: int = 0
     precision: str = "bf16"
@@ -123,7 +125,11 @@ class RainFusionConfig:
         backend = bk.get("bsa_backend")
         if parallel is not None:
             backend = resolve_mindie_sparse_backend(sparse_type, precision, backend)
+        image_sparsity = float(bk.get("image_sparsity", 0.0))
+        if not 0.0 <= image_sparsity <= 1.0:
+            raise ValueError("RainFusion image_sparsity must be within [0, 1]")
         return cls(
+            image_sparsity=image_sparsity,
             sparsity=float(bk.get("sparsity", 0.0)),
             start_step=int(bk.get("start_step", 0)),
             end_step=int(bk.get("end_step", 0)),
@@ -136,7 +142,7 @@ class RainFusionConfig:
 
     @property
     def enabled(self) -> bool:
-        return self.sparsity > 0.0
+        return self.sparsity > 0.0 or self.image_sparsity > 0.0
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,7 @@ class RainFusionPlan:
     prefix_len: int | None = None
     latent_shape: list[int] | None = None
     video_spans: list[dict[str, object]] | None = None
+    image_spans: list[dict[str, object]] | None = None
 
 
 class RainFusionAttentionBackend(AttentionBackend):
@@ -289,7 +296,7 @@ class RainFusionAttentionImpl(AttentionImpl):
         reference_rows = (
             int(attn_metadata.extra.get("minimax_h3_compact_reference_rows", 0)) if attn_metadata is not None else 0
         )
-        if reference_rows:
+        if attn_metadata is not None and reference_rows:
             if self.qkv_layout != _INPUT_LAYOUT:
                 raise ValueError("RainFusion reference-KV reuse requires BSND layout")
             if key.shape != value.shape or key.shape[1] != query.shape[1] + reference_rows:
@@ -321,7 +328,7 @@ class RainFusionAttentionImpl(AttentionImpl):
                 )
                 plan = self._resolve_plan(sparse_metadata)
                 if plan is not None:
-                    if self._can_use_hybrid(query, attn_metadata):
+                    if not plan.image_spans and self._can_use_hybrid(query, attn_metadata):
                         q_spans = tuple((span.start, tuple(span.latent_grid)) for span in layout.video_spans)
                         return self._forward_hybrid_npu(
                             query, key, value, attn_metadata, plan, reference_rows, q_spans=q_spans
@@ -448,18 +455,9 @@ class RainFusionAttentionImpl(AttentionImpl):
             return None
         if self.layer_idx is not None and self.layer_idx in rf.skip_layers:
             return None
-        step_idx = total_steps = None
-        if is_forward_context_available():
-            step_idx = get_forward_context().denoise_step_idx
-            total_steps = get_forward_context().total_denoise_steps
-        if (rf.start_step and step_idx is None) or (rf.end_step and (step_idx is None or total_steps is None)):
+        ctx = get_forward_context() if is_forward_context_available() else None
+        if not block_sparse_step_enabled(rf.start_step, rf.end_step, ctx):
             return None
-        if step_idx is not None:
-            if step_idx < rf.start_step:
-                return None
-            # Tail fallback: keep the last ``end_step`` denoise steps dense.
-            if rf.end_step > 0 and total_steps is not None and step_idx >= total_steps - rf.end_step:
-                return None
         return self._resolve_layout_plan(attn_metadata)
 
     def _resolve_layout_plan(self, attn_metadata: AttentionMetadata | None) -> RainFusionPlan | None:
@@ -641,7 +639,13 @@ class RainFusionAttentionImpl(AttentionImpl):
             dense_context_seqlen,
             int(used_len),
         )
-        return RainFusionPlan(used_len=int(used_len), video_spans=spans)
+        image_spans = None
+        if self.rainfusion.image_sparsity > 0 and layout.image_spans:
+            image_spans = [
+                {"start": span.start, "latent_shape": list(span.latent_grid)}
+                for span in sorted(layout.image_spans, key=lambda item: item.start)
+            ]
+        return RainFusionPlan(used_len=int(used_len), video_spans=spans, image_spans=image_spans)
 
     def _forward_sparse_npu(
         self,
@@ -710,6 +714,8 @@ class RainFusionAttentionImpl(AttentionImpl):
         }
         if common_kwargs["sparse_type"] == "rf_v3" and self.rainfusion.bsa_backend is not None:
             common_kwargs["bsa_backend"] = self.rainfusion.bsa_backend
+        if plan.image_spans:
+            common_kwargs.update(image_spans=plan.image_spans, image_sparsity=self.rainfusion.image_sparsity)
         if plan.video_spans is not None:
             out = sparse_attention(
                 q,

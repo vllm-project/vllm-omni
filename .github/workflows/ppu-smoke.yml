@@ -1,0 +1,80 @@
+name: PPU smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full SHA of a reviewed Omni commit. Defaults to the selected workflow ref's commit.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: sail-vllm-omni-cluster
+    timeout-minutes: 45
+    steps:
+      - name: Resolve source and runner settings
+        id: settings
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::source_sha must be a full Git commit SHA."
+            exit 1
+          fi
+          if [[ -z "${PPU_CI_RUNTIME_IMAGE:-}" ]]; then
+            echo "::error::The runner must set PPU_CI_RUNTIME_IMAGE."
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$PPU_CI_RUNTIME_IMAGE"
+          log_dir=$(mktemp -d "$RUNNER_TEMP/ppu-smoke.XXXXXX")
+          printf '::add-mask::%s\n' "$log_dir"
+          printf 'sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          printf 'PPU_IMAGE=%s\nPPU_SMOKE_LOG_DIR=%s\n' "$PPU_CI_RUNTIME_IMAGE" "$log_dir" >> "$GITHUB_ENV"
+
+      - name: Check out the commit under test
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ steps.settings.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build and test Omni on two 810E PPUs
+        id: cluster
+        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        with:
+          nnodes: 0
+          nproc_per_node: 2
+          node_selector: board-type=OAM-810E
+          image: ${{ env.PPU_IMAGE }}
+          timeout_minutes: 35
+          execution_timeout_minutes: 25
+          log_dir: ${{ env.PPU_SMOKE_LOG_DIR }}
+          default_nas_mounts: none
+          container_options: |
+            shm_size: 8Gi
+          command: bash "$SOURCE_DIR/.github/scripts/ppu_smoke/run.sh"
+
+      - name: Summarize PPU smoke
+        if: always() && steps.settings.outcome == 'success'
+        shell: bash
+        env:
+          LOG_DIR: ${{ env.PPU_SMOKE_LOG_DIR }}
+          JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+          SOURCE_SHA: ${{ steps.settings.outputs.sha }}
+          JOB_STATUS: ${{ steps.cluster.outputs.job_status }}
+        run: |
+          {
+            printf '### SAIL PPU smoke\n\n- Source %s\n- Cluster status %s\n' "$SOURCE_SHA" "${JOB_STATUS:-unknown}"
+            monitor_log="$LOG_DIR/$JOB_NAME/monitor.log"
+            if [[ "$JOB_STATUS" == succeeded && -f "$monitor_log" ]]; then
+              result=$(grep -Eo 'PPU_SMOKE_RESULT rgb_max=[0-9]+ rgb_mean=[0-9]+\.[0-9]+' "$monitor_log" | tail -n 1 || true)
+              if [[ -n "$result" ]]; then
+                printf -- '- Both Ring ranks verified for FA3 and SDPA\n- %s\n' "$result"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

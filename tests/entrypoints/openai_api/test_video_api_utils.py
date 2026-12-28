@@ -1241,14 +1241,24 @@ def test_finalize_streaming_mp4_bytes_produces_progressive_mp4():
     assert streamed_info[2] == pytest.approx(expected_duration, rel=0.05)
 
 
-def test_rife_model_inference_runs_on_dummy_tensors():
+@pytest.mark.parametrize(
+    ("height", "width", "scale"),
+    [
+        (32, 32, 1.0),
+        (32, 32, 0.5),
+        (63, 95, 0.5),  # Padded to 64x96, only the width needs correction.
+        (32, 64, 0.75),
+        (32, 32, 0.125),  # The coarsest scale would round down to zero.
+    ],
+)
+def test_rife_model_inference_runs_on_dummy_tensors(height, width, scale):
     model = rife_interpolator.Model().eval()
-    img0 = torch.rand(1, 3, 32, 32)
-    img1 = torch.rand(1, 3, 32, 32)
+    img0 = torch.rand(1, 3, height, width)
+    img1 = torch.rand_like(img0)
 
-    output = model.inference(img0, img1, scale=1.0)
+    output = model.inference(img0, img1, scale=scale)
 
-    assert output.shape == (1, 3, 32, 32)
+    assert output.shape == img0.shape
     assert torch.isfinite(output).all()
 
 

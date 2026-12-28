@@ -11,15 +11,22 @@ import torch
 from vllm_omni import platforms
 from vllm_omni.diffusion.attention import distributed_sparse_attention as module
 from vllm_omni.diffusion.attention.backends import rainfusion_attn
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
+from vllm_omni.diffusion.attention.backends.abstract import (
+    AttentionMetadata,
+    ImageTokenSpan,
+    VideoTokenLayout,
+    VideoTokenSpan,
+)
 from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionImpl
-from vllm_omni.diffusion.attention.layer import Attention, AttentionComputation
+from vllm_omni.diffusion.attention.layer import Attention, AttentionComputation, StrategyAttention
 from vllm_omni.diffusion.data import MindIEParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelResources
-from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
+from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION, parse_reference_kv_config
 from vllm_omni.diffusion.models.minimax_h3.attention import rf_reorder_hoist as helper
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reference_kv_video_layout
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence
+from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.parallel, pytest.mark.cpu]
 
@@ -59,8 +66,10 @@ def adapter(monkeypatch):
         _gather_idx=1,
         _ulysses_a2a_permute=False,
     )
-    adapter.plan = SimpleNamespace(used_len=14, video_spans=None, prefix_len=6, latent_shape=(2, 2, 2))
-    rf = SimpleNamespace(precision="bf16", sparse_type="rf_v3", bsa_backend="eagle", sparsity=0.8)
+    adapter.plan = SimpleNamespace(
+        used_len=14, video_spans=None, image_spans=None, prefix_len=6, latent_shape=(2, 2, 2)
+    )
+    rf = SimpleNamespace(precision="bf16", sparse_type="rf_v3", bsa_backend="eagle", sparsity=0.8, image_sparsity=0.0)
     rf.parallel = MindIEParallelConfig()
     adapter.impl = SimpleNamespace(rainfusion=rf, softmax_scale=0.125, _resolve_plan=lambda metadata: adapter.plan)
     adapter.attention = Attention.__new__(Attention)
@@ -163,6 +172,15 @@ def use_cp(adapter, ulysses_size, cp_size=2):
     )
     sizes = {None: ulysses_size * cp_size, adapter.coordinator.allgather_group: cp_size, adapter.group: ulysses_size}
     module.dist.get_world_size = lambda group=None: sizes[group]
+
+
+def test_rf_hoist_skips_strategy_attention(mocker):
+    layout = VideoTokenLayout()
+    branch = SimpleNamespace(static_kwargs={"video_token_layout": layout})
+    block = SimpleNamespace(attn=SimpleNamespace(attention=mocker.Mock(spec=StrategyAttention)))
+
+    assert not helper.maybe_hoist_branch(branch, SimpleNamespace(blocks=[block]))
+    assert branch.static_kwargs["video_token_layout"] is layout
 
 
 def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, monkeypatch):
@@ -342,3 +360,107 @@ def test_nonmember_encoder_rank_joins_creation_without_coordinator(monkeypatch):
     group = pipeline._build_text_encoder_group(8)
     assert calls == [(list(range(8)), pipeline_module.current_omni_platform.dist_backend), (list(range(8)), "gloo")]
     assert group.world_size == 1
+
+
+def test_image_sparsity_reaches_sdk(adapter):
+    adapter.impl.rainfusion.image_sparsity = 0.9
+    adapter.plan.image_spans = [{"start": 1, "latent_shape": [2, 2]}]
+    run(adapter)
+    options = adapter.calls[0][-1]
+    assert options["image_spans"] == adapter.plan.image_spans
+    assert options["image_sparsity"] == 0.9
+
+
+def test_reordered_packet_restores_physical_rows(adapter, monkeypatch):
+    monkeypatch.setitem(sys.modules, "mindiesd.utils.get_platform", SimpleNamespace(is_a5_device=lambda: True))
+    adapter.impl.rainfusion.precision = "mix"
+    state = MiniMaxH3ReferenceKVTier2State(
+        num_layers=1,
+        global_reference_rows=2,
+        device=torch.device("cpu"),
+        refresh_interval=8,
+        packet_io=True,
+        packet_resident=True,
+    )
+    state.set_global_reference_mask(torch.tensor([False, True, False, True]))
+    state.begin_step(0)
+    adapter.metadata.extra["minimax_h3_reference_kv_post_parallel"] = (state, 0, False)
+    adapter.metadata.video_layout = VideoTokenLayout(pre_rearranged=True, rf_permutation=(2, 0, 3, 1))
+    adapter.plan.used_len = 4
+    run(adapter)
+    callback = adapter.calls[0][-1]["post_ulysses_attention"]
+    q = torch.arange(4).reshape(1, 4, 1, 1)
+
+    def attend(query, key, value, metadata):
+        assert not metadata.video_layout.pre_rearranged
+        assert query.flatten().tolist() == [1, 3, 0, 2]
+        return query + key + value
+
+    adapter.impl.forward_npu = attend
+    assert torch.equal(callback(0, 1, q, q, q), 3 * q)
+    state.end_step()
+    state.close()
+
+
+def test_compact_image_spans_bypass_video_only_hybrid(adapter):
+    adapter.plan.image_spans = [{"start": 0, "latent_shape": [1, 2]}]
+    adapter.impl.qkv_layout = "BSND"
+    adapter.impl._can_use_hybrid = lambda *_: True
+    adapter.impl._forward_sparse_npu = lambda q, k, v, plan, metadata: q + k
+    adapter.metadata.extra.update(minimax_h3_compact_reference_rows=2, max_seqlen_q=4, max_seqlen_k=6)
+    adapter.metadata.video_layout = VideoTokenLayout(
+        used_len=4, video_spans=(VideoTokenSpan(start=0, latent_grid=(1, 2, 2), role="target"),)
+    )
+    key = torch.arange(6).reshape(1, 6, 1, 1)
+    query = key[:, 2:]
+    result = RainFusionAttentionImpl.forward_npu(adapter.impl, query, key, key, adapter.metadata)
+    assert torch.equal(result, 2 * query)
+
+
+def test_reference_image_layout_requires_whole_spans():
+    layout = VideoTokenLayout(image_spans=(ImageTokenSpan(1, (1, 2)), ImageTokenSpan(4, (1, 2))))
+    compact = VideoTokenLayout(used_len=4)
+    mapped = _reference_kv_video_layout(layout, torch.tensor([4, 5]), compact)
+    assert mapped.image_spans == (ImageTokenSpan(0, (1, 2)), ImageTokenSpan(3, (1, 2)))
+    with pytest.raises(ValueError, match="image span"):
+        _reference_kv_video_layout(layout, torch.tensor([4]), compact)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_packet_cache_refresh_and_reuse(resident):
+    config = parse_reference_kv_config({"mode": "on", "kv_packet_io": True, "kv_packet_resident": resident})
+    state = MiniMaxH3ReferenceKVTier2State.from_config(
+        config=config, num_layers=1, global_reference_rows=2, device=torch.device("cpu")
+    )
+    state.pin_memory = False
+    state.set_global_reference_mask(torch.tensor([False, True, False, True]))
+    source = torch.arange(16, dtype=torch.float32).reshape(1, 4, 2, 2)
+    for step in range(4):
+        state.begin_step(step)
+        compact = bool(step % 2)
+        for packet in range(2):
+            full = source[:, :, packet : packet + 1] + (step // 2) * 100
+            key = full[:, ::2] if compact else full
+            k, v = state.process_post_ulysses_packet(0, packet, 2, key, -key, compact=compact)
+            expected = full[:, [1, 3, 0, 2]] if compact else full
+            assert torch.equal(k, expected) and torch.equal(v, -expected)
+        state.end_step()
+    assert state.stats.captured_layers == state.stats.substituted_layers == 2
+    assert (state.host_bytes == 0) == resident
+    if resident:
+        assert state.stats.h2d_steps == state.stats.h2d_bytes == 0
+    order, kv_order, inverse = state.attention_row_orders((3, 0, 1, 2), True, padding=1)
+    assert order.tolist() == [1, 0, 2] and kv_order.tolist() == [0, 1, 3, 2, 4]
+    assert order[inverse].tolist() == [0, 1, 2]
+    with pytest.raises(ValueError, match="padding must be non-negative"):
+        state.attention_row_orders((3, 0, 1, 2), True, padding=-1)
+    with pytest.raises(ValueError, match="permutation"):
+        state.attention_row_orders((0, 1, 2, 3), True, padding=1)
+    state.close()
+    assert state._resident_pool is None and not state._attention_row_orders
+
+
+@pytest.mark.parametrize("options", [{}, {"kv_packet_io": True, "kv_host_quantization": "int8"}])
+def test_resident_packet_cache_requires_unquantized_packets(options):
+    with pytest.raises(ValueError, match="kv_packet_resident"):
+        parse_reference_kv_config({"mode": "on", "kv_packet_resident": True, **options})

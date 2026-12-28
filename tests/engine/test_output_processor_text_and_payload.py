@@ -59,7 +59,7 @@ def _make_processor(output_modality, detokenizer=None):
         max_tokens_param=None,
         arrival_time=0.0,
         queue=None,
-        log_stats=False,
+        collect_stats=False,
         stream_interval=1,
     )
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=output_modality)
@@ -92,6 +92,10 @@ def _rehydrated_output(*, pooling_output=None, finish_reason=FinishReason.STOP):
         finished=True,
         # Upstream EngineCoreOutput.error is read before any other field.
         error=None,
+        # Upstream EngineCoreOutput.aux_objects is read unconditionally and
+        # mm_cache_miss_hashes on the no-detokenizer path; both default to None.
+        aux_objects=None,
+        mm_cache_miss_hashes=None,
     )
 
 

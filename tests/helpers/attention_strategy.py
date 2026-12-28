@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Full-forward capture, compilation and replay with CPU or real CUDA providers."""
 
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,7 +22,7 @@ def configure_strategy_test(monkeypatch, device, role):
     from vllm_omni.diffusion.attention import layer as layer_mod
     from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
     from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
-    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.data import AttentionConfig, DiffusionParallelConfig
 
     for module in (linear, parameter):
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
@@ -74,7 +73,7 @@ def configure_strategy_test(monkeypatch, device, role):
     )
     common = dict(
         diffusion_attention_config=attention_config,
-        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1),
+        parallel_config=DiffusionParallelConfig(data_parallel_size=1),
         dtype=torch.bfloat16 if device == "cuda" else torch.float32,
         diffusion_kv_cache_dtype=None,
     )

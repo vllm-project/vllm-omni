@@ -109,8 +109,7 @@ class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
 
     @property
     def byte_count(self) -> int:
-        # A VISION unit that waited in the queue was already charged through
-        # ``pending_byte_count``. Its reservation carries that charge out.
+        # Release retained frames together with the PCM when submission succeeds.
         images = _frame_group_bytes(self._video_frames) if self._account_image_bytes else 0
         return len(self._raw) + images
 
@@ -206,11 +205,16 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     def has_reserved(self) -> bool:
         return bool(self._reservations)
 
+    def joint_frame_bytes(self, frames: object) -> int:
+        return _frame_group_bytes(frames)
+
     @property
     def pending_byte_count(self) -> int:
-        # Frame-only units carry no PCM, so the byte limit has to see the
-        # base64 that is actually retained.
-        return len(self._buffer) + sum(_frame_group_bytes(item.get("video_frames")) for item in self._vision_queue)
+        return (
+            len(self._buffer)
+            + sum(_frame_group_bytes(group) for group in self._frame_queue)
+            + sum(_frame_group_bytes(item.get("video_frames")) for item in self._vision_queue)
+        )
 
     def _append_span(self, span: _PcmSpan) -> None:
         if span.byte_count <= 0:
@@ -407,6 +411,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             spans=reserved_spans,
             turn_had_speech=self._turn_had_speech,
             video_frames=attached_frames,
+            account_image_bytes=True,
         )
         self._reservations.append(reservation)
         return reservation

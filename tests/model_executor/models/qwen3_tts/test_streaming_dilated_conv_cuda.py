@@ -14,6 +14,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.inference_mode()
 def test_dilated_unit_conv_matches_patch_matrix_path():

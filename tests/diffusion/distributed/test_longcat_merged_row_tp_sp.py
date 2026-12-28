@@ -30,7 +30,7 @@ from vllm_omni.diffusion.data import (
 # Selected by the CUDA Ready lane "Diffusion · Distributed & Attention Test · 4-GPU"
 # (`core_model and cuda and L4 and cards_4`). No ROCm or XPU lane runs 4-card
 # diffusion tests at the core_model level, so those platforms are not marked.
-_FOUR_CARD = hardware_marks(res={"cuda": "L4"}, num_cards=4)
+_FOUR_CARD = hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 
 # Heads divide by TP x Ulysses; attention_head_dim == sum(axes_dims_rope).
 _CONFIG: dict[str, Any] = dict(
