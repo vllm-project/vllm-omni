@@ -46,6 +46,7 @@ HIGH_TOLERANCE = dict(rtol=2e-2, atol=2e-2)
 HUNYUAN_FP8 = os.environ.get("HUNYUAN_IMAGE3_FP8_MODEL", "feizhai123/hunyuan-image3-modelopt-fp8")
 
 
+@pytest.mark.full_model
 @hardware_test(res={"cuda": ["H100", "B200"]})
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="Requires CUDA")
 @pytest.mark.parametrize("contiguous", [True, False])
