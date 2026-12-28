@@ -168,8 +168,8 @@ def _ensure_thinker_architecture(config: PretrainedConfig) -> None:
         config.architectures = [_THINKER_ARCHITECTURE]
 
 
-# Eager video attention runs one temporal chunk at a time. Frames do not attend
-# to each other, so this matches a single full-video forward. 8192 patches keep
+# Eager ViT attention runs one temporal chunk at a time. Frames do not attend
+# to each other, so this matches a single full-video forward. 8192 patches keeps
 # the FlashAttention workspace inside the activation headroom left after KV cache
 # (a 60x22x40 video is 52800 patches and does not).
 _MAX_EAGER_VISION_TOKENS = 8192
@@ -289,13 +289,9 @@ class Qwen3Omni_VisionTransformer(_Qwen3Omni_VisionTransformer):
         covered = sum(count for _, count, _, _, _ in chunks)
         if covered != x.shape[0]:
             raise RuntimeError(f"vision grid covers {covered} patches, input has {x.shape[0]}")
-        # cu_seqlens keeps each image independent in a packed forward. A
-        # single-frame video can have the same grid, so use the input modality.
         if len(chunks) <= 1 or (is_image and covered <= _MAX_EAGER_VISION_TOKENS):
             return self.forward_with_encoder_metadata(x, self.prepare_encoder_metadata(grid_thw))
 
-        # Pack consecutive images without copying or reordering pixels. Keep
-        # oversized images and individual video chunks in their own forwards.
         outputs = []
         start = 0
         grid = []

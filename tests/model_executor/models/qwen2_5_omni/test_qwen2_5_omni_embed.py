@@ -192,6 +192,24 @@ def build_mm_embeds(audio_n, image_n, video_n, hidden, audio_val=10.0, image_val
     return embs
 
 
+def test_embed_multimodal_splits_images_with_qwen2_5_visual_signature(mocker: MockerFixture):
+    from vllm.config import get_current_vllm_config
+
+    model = object.__new__(_omni_qwen2_5_thinker_cls())
+    torch.nn.Module.__init__(model)
+    model.vllm_config = get_current_vllm_config()
+    pixels = torch.arange(48, dtype=torch.float32).reshape(12, 4)
+    grid = torch.tensor([[1, 2, 2], [1, 2, 4]])
+    embeddings = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    model.visual = mocker.Mock(dtype=pixels.dtype, spatial_merge_size=2, return_value=embeddings)
+
+    first, second = model.embed_multimodal(pixel_values=pixels, image_grid_thw=grid)
+
+    model.visual.assert_called_once_with(pixels, grid_thw=grid)
+    torch.testing.assert_close(first, embeddings[:1])
+    torch.testing.assert_close(second, embeddings[1:])
+
+
 class TestEmbedInputIds:
     def _run(self, mocker: MockerFixture, audio_n, image_n, video_n, hidden=8):
         """

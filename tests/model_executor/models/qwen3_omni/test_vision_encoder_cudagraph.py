@@ -312,10 +312,10 @@ class _Rotary:
         (24, [[1, 2, 4], [1, 6, 2]], [20], [20]),
         (20, [[1, 2, 4], [1, 6, 2]], [20], [20]),
         (19, [[1, 2, 4], [1, 6, 2]], [8, 12], [12, 8]),
-        # The 24-patch image must run alone, then packing resumes.
         (20, [[1, 2, 4], [1, 6, 2], [1, 2, 2], [1, 4, 6], [1, 4, 2], [1, 2, 4]], [20, 4, 24, 16], [24, 20, 20]),
         (8192, [[1, 14, 14]] * 57, [8036, 3136], [8036, 3136]),
     ],
+    ids=["below-budget", "exact-budget", "sorted-fallback", "resume-after-oversized-image", "57-images"],
 )
 def test_eager_image_batch_respects_patch_budget(monkeypatch, budget, grids, expected_rows, fallback_rows):
     model = _thinker()
@@ -335,7 +335,6 @@ def test_eager_image_batch_respects_patch_budget(monkeypatch, budget, grids, exp
     for actual, expected in zip(outputs, reference, strict=True):
         torch.testing.assert_close(actual, expected)
 
-    # The manager sorts by descending token count before the eager fallback.
     rows.clear()
     outputs = manager.execute(inputs)
     assert manager.graph_misses == len(grids)
