@@ -6,6 +6,7 @@ fake OpenPI server."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import sys
 from pathlib import Path
@@ -344,6 +345,40 @@ def test_closed_loop_run_with_episodes():
     assert actions["r1/i3/actions"][0, 0] == bench_robot.request_seed(5, 1, 3)
     assert len(actions) == 10
     assert actions["r0/planned"] == 4
+
+
+@pytest.mark.parametrize("enabled_before", [True, False])
+@pytest.mark.parametrize("aborts", [False, True])
+def test_gc_is_off_only_while_timing(monkeypatch, enabled_before, aborts):
+    warmup, timed = [], []
+    send_warmup, after_reply = bench_robot.RobotClient._warmup, Pacing.after_reply
+
+    async def record_warmup(self, *args):
+        warmup.append(gc.isenabled())
+        await send_warmup(self, *args)
+
+    def record_reply(self, *args, **kwargs):
+        timed.append(gc.isenabled())
+        if aborts:
+            raise RuntimeError("robot failed")
+        return after_reply(self, *args, **kwargs)
+
+    monkeypatch.setattr(bench_robot.RobotClient, "_warmup", record_warmup)
+    monkeypatch.setattr(Pacing, "after_reply", record_reply)
+    argv = ["--profile", "pi05", "--num-robots", "2", "--num-requests", "3", "--warmup", "1"]
+    was_enabled = gc.isenabled()
+    try:
+        (gc.enable if enabled_before else gc.disable)()
+        if aborts:
+            with pytest.raises(bench_robot.SweepAbortedError, match="robot failed"):
+                _run(argv)
+        else:
+            _run(argv)
+        assert gc.isenabled() is enabled_before
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+    assert warmup == [enabled_before] * 2
+    assert timed and not any(timed)
 
 
 def test_paced_run_records_stall(tmp_path):

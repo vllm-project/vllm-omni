@@ -56,6 +56,10 @@ Per robot count:
   server evicted a session and rebuilt it.
 - reset latency (with `--episode-length`)
 
+All robots run in one Python process, so automatic garbage collection is off
+during the timed phase of each robot count: a full collection would pause every
+robot at once and be counted as late replies.
+
 ## Examples
 
 Start a server, e.g. π0.5:

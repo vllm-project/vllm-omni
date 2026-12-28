@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import json
 import math
 import sys
@@ -299,8 +300,15 @@ async def run_once(
 
     tasks = [asyncio.create_task(robot.run(url, num_robots, ready, start)) for robot in robots]
 
+    gc_was_enabled = gc.isenabled()
+
     async def release() -> None:
         await ready.wait()
+        # All robots share this process, so a full collection would pause every
+        # one of them at once and show up as late replies. Collect now, before
+        # the start time is set, and keep automatic GC off while timing.
+        gc.collect()
+        gc.disable()
         start.set_result(loop.time() + 0.05)
 
     starter = asyncio.create_task(release())
@@ -313,6 +321,9 @@ async def run_once(
         if isinstance(exc, Exception):
             raise SweepAbortedError(f"{type(exc).__name__}: {exc}") from exc
         raise
+    finally:
+        if gc_was_enabled:
+            gc.enable()
     await starter
 
     records = [record for robot in robots for record in robot.records]
