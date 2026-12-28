@@ -2137,3 +2137,166 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_gen_aclose_preserves_item() -> None:
+    """Cancel arriving while gen.aclose() suspends must wait cleanly and preserve the item."""
+    aclose_started = asyncio.Event()
+    release_aclose = asyncio.Event()
+    abort_calls: list[str] = []
+
+    class _SuspendingAcloseGen:
+        def __init__(self) -> None:
+            self._yielded = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._yielded:
+                raise StopAsyncIteration
+            self._yielded = True
+            return SimpleNamespace(
+                final_output_type="text",
+                prompt_token_ids=None,
+                outputs=[SimpleNamespace(text="hello", token_ids=[1, 2], finish_reason="stop")],
+            )
+
+        async def aclose(self) -> None:
+            aclose_started.set()
+            await release_aclose.wait()
+
+    async def abort(request_id: str) -> None:
+        abort_calls.append(request_id)
+
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
+        default_sampling_params_list=[],
+        generate=lambda **_kwargs: _SuspendingAcloseGen(),
+        abort=abort,
+    )
+    websocket = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=websocket, engine=engine)
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_aclose", request_id="req_aclose")
+    connection.session.active_response = active
+    response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": []})
+    )
+    connection._response_task = response_task
+
+    await asyncio.wait_for(aclose_started.wait(), timeout=2.0)
+    cancel_task = asyncio.create_task(
+        connection._handle_response_cancel(
+            types.ResponseCancelEvent(
+                type="response.cancel",
+                event_id="evt_cancel_aclose",
+                response_id=active.response_id,
+            )
+        )
+    )
+    await asyncio.sleep(0)
+    assert not cancel_task.done()
+    assert abort_calls == []
+
+    release_aclose.set()
+    await asyncio.wait_for(asyncio.gather(cancel_task, response_task), timeout=2.0)
+
+    assert abort_calls == []
+    assert len(connection.session.items) == 1
+    events = _websocket_events(websocket)
+    assert any(event["type"] == "conversation.item.done" for event in events)
+    assert any(event["type"] == "response.done" and event["response"]["status"] == "cancelled" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_closing_events_timeout_does_not_hang_or_clobber_active_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stalled send_text during closing must time out without cancelling or clobbering newer turns."""
+    monkeypatch.setattr(OpenAIFullDuplexConnection, "_CLOSING_CANCEL_WAIT_TIMEOUT_S", 0.05)
+    stalled_send = asyncio.Event()
+    release_send = asyncio.Event()
+    abort_calls: list[str] = []
+
+    websocket = _FakeWebSocket()
+    orig_send_text = websocket.send_text
+
+    async def stalled_send_text(data: str) -> None:
+        payload = json.loads(data)
+        if payload.get("type") == "conversation.item.done":
+            stalled_send.set()
+            await release_send.wait()
+        await orig_send_text(data)
+
+    monkeypatch.setattr(websocket, "send_text", stalled_send_text)
+
+    async def generate(**_kwargs: Any):
+        yield SimpleNamespace(
+            final_output_type="text",
+            prompt_token_ids=None,
+            outputs=[SimpleNamespace(text="hello", token_ids=[1, 2], finish_reason="stop")],
+        )
+
+    async def abort(request_id: str) -> None:
+        abort_calls.append(request_id)
+
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
+        default_sampling_params_list=[],
+        generate=generate,
+        abort=abort,
+    )
+    connection, _ = _make_connection(websocket=websocket, engine=engine)
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    old_active = ActiveResponse(response_id="resp_stalled", request_id="req_stalled")
+    connection.session.active_response = old_active
+    response_task = asyncio.create_task(
+        connection._run_response(old_active.response_id, response, {"prompt_token_ids": []})
+    )
+    connection._response_task = response_task
+
+    await asyncio.wait_for(stalled_send.wait(), timeout=2.0)
+    await asyncio.wait_for(
+        connection._handle_response_cancel(
+            types.ResponseCancelEvent(
+                type="response.cancel",
+                event_id="evt_cancel_stalled",
+                response_id=old_active.response_id,
+            )
+        ),
+        timeout=1.0,
+    )
+
+    assert abort_calls == []
+    assert not response_task.done()
+
+    newer_active = ActiveResponse(response_id="resp_newer", request_id="req_newer")
+    connection.session.active_response = newer_active
+    release_send.set()
+    await asyncio.wait_for(response_task, timeout=2.0)
+
+    assert connection.session.active_response is newer_active
+    assert len(connection.session.items) == 1
+    events = _websocket_events(websocket)
+    assert any(event["type"] == "conversation.item.done" for event in events)
+    assert any(
+        event["type"] == "response.done" and event["response"]["id"] == old_active.response_id for event in events
+    )

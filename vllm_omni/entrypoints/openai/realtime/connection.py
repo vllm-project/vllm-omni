@@ -211,6 +211,8 @@ class _ResolvedResponse:
 class OpenAIFullDuplexConnection:
     """Handle one OpenAI Realtime WebSocket session."""
 
+    _CLOSING_CANCEL_WAIT_TIMEOUT_S = 5.0
+
     def __init__(
         self,
         websocket: WebSocket,
@@ -1356,19 +1358,24 @@ class OpenAIFullDuplexConnection:
         finally:
             try:
                 if not completed:
-                    await self._fail_response(s, response_id, response, active.item_id)
-                s.active_response = None
+                    await self._fail_response(s, response_id, response, active.item_id, active)
+                if s.active_response is active:
+                    s.active_response = None
             finally:
                 if self._session_trace is not None:
                     self._session_trace.finish_turn(response_id, outcome)
                 if token is not None:
                     context.detach(token)
 
-    def _mark_terminal_response(self, response_id: str) -> bool:
-        active = self.session.active_response
-        if active is None or active.response_id != response_id or active.terminal_event_sent:
+    def _mark_terminal_response(
+        self,
+        response_id: str,
+        active: ActiveResponse | None = None,
+    ) -> bool:
+        target = active if active is not None else self.session.active_response
+        if target is None or target.response_id != response_id or target.terminal_event_sent:
             return False
-        active.terminal_event_sent = True
+        target.terminal_event_sent = True
         return True
 
     async def _finish_cancelled_response(
@@ -1381,7 +1388,7 @@ class OpenAIFullDuplexConnection:
         if active.item_id is not None and s.item_in_progress.pop(active.item_id, False):
             s.pending_truncations_ms.pop(active.item_id, None)
             s.remove_item(active.item_id)
-        if not self._mark_terminal_response(response_id):
+        if not self._mark_terminal_response(response_id, active):
             return
         await self._send_event(
             types.ResponseDoneEvent(
@@ -1402,11 +1409,12 @@ class OpenAIFullDuplexConnection:
         response_id: str,
         response: _ResolvedResponse,
         item_id: str | None,
+        active: ActiveResponse | None = None,
     ) -> None:
         if item_id is not None and s.item_in_progress.pop(item_id, False):
             s.pending_truncations_ms.pop(item_id, None)
             s.remove_item(item_id)
-        if not self._mark_terminal_response(response_id):
+        if not self._mark_terminal_response(response_id, active):
             return
         try:
             await self._send_event(
@@ -1726,6 +1734,7 @@ class OpenAIFullDuplexConnection:
         except asyncio.CancelledError:
             cancelled = True
         finally:
+            active.closing = True
             aclose = getattr(gen, "aclose", None)
             if aclose is not None:
                 try:
@@ -1735,7 +1744,6 @@ class OpenAIFullDuplexConnection:
 
         if self._response_cancel_event.is_set():
             cancelled = True
-        active.closing = True
 
         if parser is not None and not stream_finished and not cancelled:
             # Engine-based parsers hold back trailing content until the stream
@@ -1991,7 +1999,7 @@ class OpenAIFullDuplexConnection:
             },
         )
 
-        if not self._mark_terminal_response(response_id):
+        if not self._mark_terminal_response(response_id, active):
             return
         await self._send_event(
             types.ResponseDoneEvent(
@@ -2024,6 +2032,20 @@ class OpenAIFullDuplexConnection:
             return
         await self._cancel_active_response()
 
+    async def _wait_for_closing_response(self) -> None:
+        if not self._response_task or self._response_task.done():
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(self._response_task),
+                timeout=self._CLOSING_CANCEL_WAIT_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Timed out waiting %.1fs for closing response task during cancellation",
+                self._CLOSING_CANCEL_WAIT_TIMEOUT_S,
+            )
+
     async def _cancel_active_response(self) -> None:
         active = self.session.active_response
         if active is None:
@@ -2033,8 +2055,7 @@ class OpenAIFullDuplexConnection:
             # Generation already finished and closing events are being flushed;
             # cancelling the task now would jump to _finish_cancelled_response
             # and remove the item that the client has already received.
-            if self._response_task and not self._response_task.done():
-                await asyncio.shield(self._response_task)
+            await self._wait_for_closing_response()
             return
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
         # the request, but never pushes a completion sentinel through the
@@ -2049,7 +2070,7 @@ class OpenAIFullDuplexConnection:
             logger.exception("Failed to abort request %s", active.request_id)
         if self._response_task and not self._response_task.done():
             if getattr(active, "closing", False) and self._connected:
-                await asyncio.shield(self._response_task)
+                await self._wait_for_closing_response()
             else:
                 self._response_task.cancel()
                 try:
