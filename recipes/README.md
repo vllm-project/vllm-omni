@@ -166,7 +166,7 @@ the local URL printed in the terminal.
 | [`SandAI/MAGI-2/MAGI-2-CUDA.md`](./SandAI/MAGI-2/MAGI-2-CUDA.md) | MAGI-2 serving configurations and latency by request type | 8x H100, H200, RTX PRO 6000 Blackwell Server Edition, B200 or B300 |
 | [`SandAI/MAGI-2/MAGI-2-B300.md`](./SandAI/MAGI-2/MAGI-2-B300.md) | MAGI-2 online serving and offline generation | 8x NVIDIA B300, native BF16 and Ulysses 8 |
 | [`SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md`](./SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | MAGI-2 BF16 and W8A8-FP8 (Block-128) generation on Moore Threads MUSA | MTT S5000 |
-| [`SandAI/MAGI-2/MAGI-2-NPU.md`](./SandAI/MAGI-2/MAGI-2-NPU.md) | MAGI-2 online serving with synchronous text, first-frame and video reference requests | 8x Ascend 950DT or 910B |
+| [`SandAI/MAGI-2/MAGI-2-NPU.md`](./SandAI/MAGI-2/MAGI-2-NPU.md) | MAGI-2 online serving for builds with `Magi2BasePipeline` | 8x Ascend 950DT |
 | [`SandAI/MAGI-2/MAGI-2-XPU.md`](./SandAI/MAGI-2/MAGI-2-XPU.md) | MAGI-2 T2VA with BF16 offload or online MXFP8 experts | 8x Intel® GPU D-series, 160 GB each |
 | [`SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md`](./SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md) | Native Preview-stage text/image-to-video-and-audio generation | 1x/4x NVIDIA L20X 140 GiB qualified |
 | [`SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md`](./SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md) | Online Preview-stage T2VA at 272p | 4x NPU, 112 GiB each; TP1/SP4 eager |
