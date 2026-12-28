@@ -9,7 +9,6 @@ import queue
 import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -654,9 +653,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         for output in connector_outputs:
             for req_id, update in output.request_metadata.items():
                 previous = request_metadata.get(req_id)
-                if previous is not None and previous.replace_prompt:
-                    update = replace(update, replace_prompt=True, resize_prompt_to=previous.resize_prompt_to)
-                request_metadata[req_id] = update
+                request_metadata[req_id] = update if previous is None else previous.merge(update)
             chunk_ready_req_ids.update(output.chunk_ready_req_ids)
             chunk_finished_req_ids.update(output.chunk_finished_req_ids)
             stage_recv_req_ids.update(output.stage_recv_req_ids)

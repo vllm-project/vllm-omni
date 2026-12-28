@@ -596,7 +596,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
 
         with self._lock:
             self._apply_staged_payloads_locked(results)
-            self._local_request_metadata.update(request_metadata)
+            for req_id, update in request_metadata.items():
+                previous = self._local_request_metadata.get(req_id)
+                self._local_request_metadata[req_id] = update if previous is None else previous.merge(update)
             self._stage_recv_req_ids.update(results)
             if is_data_transfer_rank:
                 self._full_payload_pending_broadcast_req_ids.difference_update(results)
@@ -1583,9 +1585,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     update = replace(update or SchedulingMetadataUpdate(), prompt_token_ids=())
                 if update is not None:
                     previous = self._local_request_metadata.get(req_id)
-                    if previous is not None and previous.replace_prompt:
-                        update = replace(update, replace_prompt=True, resize_prompt_to=previous.resize_prompt_to)
-                    self._local_request_metadata[req_id] = update
+                    self._local_request_metadata[req_id] = update if previous is None else previous.merge(update)
                 # A finish-only sentinel still needs one terminal wake-up so
                 # the downstream stage can sync the merged local payload and
                 # flush/finish even when the last recv carries no new
