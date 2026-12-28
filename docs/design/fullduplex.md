@@ -2872,9 +2872,13 @@ cancels its tasks and releases its recordings.
 
 ## MiniCPM-o 5.5 duplex
 
-The [opt-in CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
-uses `minicpmo_5_5_cuda.yaml` for both session modes. It selects the pipeline,
-connectors and stage placement at startup. The default `duplex` mode
+The [default CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
+uses `minicpmo_5_5.yaml` for both session modes. Checkpoint discovery reads
+the selected pipeline from the same file as an explicit launch.
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` selects three-stage speech
+(`duplex`), turn-based speech (`turn`) or TP2 text-only duplex (`thinker`).
+The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
+The default `duplex` mode
 reuses the MiniCPM-o 4.5 transport and session lifecycle.
 `MiniCPMO55DuplexPlugin.plan_append` reserves tokens for each unsliced
 frame grid and, when `slot_protocol` is enabled, for the slot boundaries
@@ -2924,7 +2928,7 @@ the position delta into decode. During preprocessing it stores the
 scheduled positions in each request's buffer. The native runner consumes
 those slices in batch order using `seq_token_counts` and updates the static
 position tensor before graph replay. The eager forward also accepts
-unconsumed slices. The CUDA profile enables decode-only CUDA graphs
+unconsumed slices. The default CUDA profile enables decode-only CUDA graphs
 in vLLM and alternates prefill and decode in the local Thinker scheduler.
 The optional `minicpmo_duplex_vision_graphs` path replays the native vision
 tower for unpadded frames of one grid size. The separate
@@ -2959,7 +2963,7 @@ The prefill admission limit bounds new prefills per scheduling step.
 Paused streams retain their slots, and the scheduler restores the original
 capacity before the next step. It does not cap the number of decodes.
 
-The CUDA profile also overlaps the encoders and prepares camera frames
+The default CUDA profile also overlaps the encoders and prepares camera frames
 on the CPU as soon as they arrive. Early preprocessing is limited to TP1.
 The streaming audio encoder uses pinned host transfers and captures its
 CUDA graphs during model loading, before KV cache sizing. It captures
@@ -2983,7 +2987,7 @@ the checkpoint processor. If that check fails, it recomputes the window.
 For a new accelerator, check the selected MoE kernel and compare response
 accuracy and busy RTF on the same sessions.
 
-For live camera input, the CUDA profile keeps the 448² target
+For live camera input, the default CUDA profile keeps the 448² target
 area and all input frames. Scaled JPEG decoding can change pixel values.
 The camera thread stages decoded RGB bytes in pinned host memory. For
 bounded frame sizes, the GPU worker applies separable bicubic filters
@@ -3047,8 +3051,8 @@ Changing block boundaries can change the waveform and the measured
 interval between packets. Compare playback deadlines and audio duration
 alongside packet latency.
 
-`minicpmo_5_5_cuda.yaml` uses the same speech and sampling settings for all
-duplex sessions. All three stages share the 32-session limit. The
+The default duplex profile uses the same speech and sampling settings for all
+sessions. All three stages share the 32-session limit. The
 Thinker captures decode graphs for batches of one through eight and
 for larger batches up to 32. For repeated sampling policies it replays
 temperature, top-k, top-p and softmax in a CUDA graph. Random draws and

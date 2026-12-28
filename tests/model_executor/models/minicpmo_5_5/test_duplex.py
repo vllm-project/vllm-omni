@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.helpers.stage_config import get_deploy_config_path
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexFence
@@ -22,17 +22,16 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_pipeline():
-    pipeline = OMNI_PIPELINES["minicpmo_5_5"]
     cfg = SimpleNamespace(text_model_type="qwen3_5_moe_text")
+    pipeline = resolve_pipeline_config("minicpmo_5_5", cfg)
+    assert resolve_pipeline_config("minicpmo_5_5", SimpleNamespace(text_model_type="qwen3")) is None
     assert pipeline.hf_config_predicate(cfg)
     assert not pipeline.hf_config_predicate(SimpleNamespace(text_model_type="qwen3"))
     assert {"MiniCPMO", "MiniCPMO5_5"}.issubset(pipeline.hf_architectures)
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5.yaml"))
-    assert len(merge_pipeline_deploy(pipeline, deploy)) == 1
 
 
-@pytest.mark.parametrize("mode", [None, "duplex", "turn"])
-def test_cuda_pipeline(monkeypatch, mode):
+@pytest.mark.parametrize("mode", [None, "duplex", "turn", "thinker"])
+def test_default_pipeline(monkeypatch, mode):
     from vllm_omni.config.config_factory import StageConfigFactory
 
     key = "VLLM_OMNI_MINICPMO_5_5_SESSION_MODE"
@@ -44,18 +43,25 @@ def test_cuda_pipeline(monkeypatch, mode):
     cfg = SimpleNamespace(text_model_type="qwen3_5_moe_text", architectures=["MiniCPMO"])
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **kw: cfg)
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **kw: "minicpmo")
-    explicit_path = get_deploy_config_path("minicpmo_5_5_cuda.yaml")
+    path = get_deploy_config_path("minicpmo_5_5.yaml")
     pipeline = StageConfigFactory.get_pipeline_config("checkpoint", True)
-    explicit = StageConfigFactory.get_pipeline_config("checkpoint", True, explicit_path)
+    explicit = StageConfigFactory.get_pipeline_config("checkpoint", True, path)
+    deploy = load_deploy_config(path)
     assert pipeline.default_deploy_config_name == "minicpmo_5_5.yaml"
-    assert len(pipeline.stages) == 1
-    pipeline = explicit
-    deploy = load_deploy_config(explicit_path)
-    assert deploy.session_mode == mode
-    assert deploy.pipeline == pipeline.model_type
-    assert (pipeline.duplex_plugin is not None) == (mode == "duplex")
+    assert deploy.pipeline == pipeline.model_type == explicit.model_type
+    assert pipeline.stages == explicit.stages
+    assert (pipeline.duplex_plugin is not None) == (mode != "turn")
     assert deploy.cuda_mps == (mode == "turn")
     stages = merge_pipeline_deploy(pipeline, deploy)
+    if mode == "thinker":
+        assert deploy.session_mode == "duplex"
+        assert not deploy.async_chunk and not deploy.connectors
+        assert len(stages) == 1
+        assert stages[0].yaml_engine_args["max_num_seqs"] == deploy.duplex_session.max_sessions == 8
+        assert stages[0].yaml_engine_args["tensor_parallel_size"] == 2
+        return
+
+    assert deploy.session_mode == mode
     assert len(stages) == 3
     assert all(stage.session_mode == mode for stage in stages)
     assert all(stage.yaml_engine_args["max_num_seqs"] == (64 if mode == "turn" else 32) for stage in stages)
@@ -64,8 +70,15 @@ def test_cuda_pipeline(monkeypatch, mode):
     assert stages[0].yaml_engine_args["enable_flashinfer_autotune"] is True
     assert stages[0].yaml_engine_args.get("quantization") is None
     assert "moe" not in (stages[0].yaml_engine_args.get("quantization_config") or {})
+    talker = stages[1].yaml_engine_args
+    assert deploy.stages[1].default_sampling_params["stop_token_ids"] == [1]
+    assert talker["async_scheduling"] is False
+    assert talker["speculative_config"]["method"] == "ngram"
+    assert stages[2].yaml_engine_args["model_arch"] == "MiniCPMO55Code2Wav"
     graphs = stages[0].yaml_engine_args["compilation_config"]
     if mode == "turn":
+        assert deploy.stages[2].devices == "1,1"
+        assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
         assert graphs["cudagraph_mode"] == "FULL_AND_PIECEWISE"
         assert max(graphs["decode_cudagraph_capture_request_sizes"]) == 64
         assert max(graphs["prefill_cudagraph_capture_token_sizes"]) == 2048
@@ -79,7 +92,12 @@ def test_cuda_pipeline(monkeypatch, mode):
         assert extra["token2wav_n_timesteps"] == 8
         assert extra["token2wav_cfg_rate"] == 0.25
     else:
+        assert [stage.yaml_runtime["devices"] for stage in stages] == ["0", "1", "1"]
+        assert stages[0].yaml_engine_args["tensor_parallel_size"] == 1
         assert graphs["cudagraph_mode"] == "FULL_DECODE_ONLY"
+        assert talker["hf_overrides"]["duplex_talker_backbone_graph"] is True
+        assert talker["hf_overrides"]["duplex_talker_nonterminal_graph"] is True
+        assert talker["hf_overrides"]["duplex_talker_unit_graph"] is False
         assert deploy.duplex_session.max_sessions == 32
         assert stages[2].yaml_engine_args["additional_config"]["tts_flow_steps"] == 3
         assert stages[0].yaml_engine_args["additional_config"]["minicpmo_duplex_prefill_graphs"]
@@ -337,13 +355,11 @@ def test_text_top_k_includes_tied_tokens(sampling_draws):
 
 
 @pytest.mark.parametrize("audio", [False, True])
-def test_deployment_modalities(audio):
-    from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO_5_5_PIPELINE
-
-    pipeline = OMNI_PIPELINES["minicpmo_5_5_audio"] if audio else MINICPMO_5_5_PIPELINE
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5_audio.yaml"))
-    if not audio:
-        deploy.stages = deploy.stages[:1]
+def test_deployment_modalities(monkeypatch, audio):
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "thinker")
+    path = get_deploy_config_path("minicpmo_5_5_audio.yaml" if audio else "minicpmo_5_5.yaml")
+    deploy = load_deploy_config(path)
+    pipeline = OMNI_PIPELINES[deploy.pipeline]
     stages = merge_pipeline_deploy(pipeline, deploy)
     expected_devices = ["0,1", "0", "1"] if audio else ["0,1"]
     assert [stage.yaml_runtime["devices"] for stage in stages] == expected_devices
@@ -471,19 +487,6 @@ async def test_reject_initial_user_text_with_tools(legacy):
         await plugin.prepare_runtime_config(config)
 
 
-def test_turn_deployment_keeps_causal_duplex_transport_separate():
-    pipeline = OMNI_PIPELINES["minicpmo_5_5_turn"]
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5_turn.yaml"))
-    stages = merge_pipeline_deploy(pipeline, deploy)
-    assert len(stages) == 3
-    assert all(s.session_mode == "turn" for s in stages)
-    assert pipeline.duplex_plugin is None
-    assert stages[0].yaml_engine_args["enforce_eager"] is False
-    assert stages[0].yaml_engine_args["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
-    assert stages[0].sampling_constraints["stop_token_ids"] == [248101, 248046]
-    assert stages[2].yaml_engine_args["model_arch"] == "MiniCPMO55Code2Wav"
-
-
 @pytest.mark.parametrize(("second_width", "grid_device"), [(224, "cpu"), (448, "meta")])
 def test_vision_merger_grid_device_for_padded_batches(monkeypatch, second_width, grid_device):
     from vllm_omni.model_executor.models.minicpmo_5_5.thinker import DuplexThinker, MiniCPMO5_5
@@ -502,51 +505,6 @@ def test_vision_merger_grid_device_for_padded_batches(monkeypatch, second_width,
     thinker = DuplexThinker.__new__(DuplexThinker)
     assert thinker.get_vision_hidden_states(data) == []
     assert data["tgt_sizes"] is grids
-
-
-def test_duplex_fast_profile_uses_causal_vocoder_and_decode_graphs():
-    pipeline = OMNI_PIPELINES["minicpmo_5_5_audio"]
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5_audio_fast.yaml"))
-    stages = merge_pipeline_deploy(pipeline, deploy)
-    assert all(stage.session_mode == "duplex" for stage in stages)
-    assert [stage.yaml_runtime["devices"] for stage in stages] == ["0", "1", "1"]
-    thinker = stages[0].yaml_engine_args
-    assert thinker["tensor_parallel_size"] == 1
-    assert thinker["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
-    assert thinker["additional_config"]["minicpmo_duplex_split_prefill_decode"] is True
-    assert thinker["additional_config"]["minicpmo_duplex_vision_graphs"] is True
-    assert thinker["additional_config"]["minicpmo_duplex_prefill_graphs"] is True
-    vocoder = stages[2].yaml_engine_args["additional_config"]
-    assert vocoder["tts_flow_steps"] == 5
-    assert vocoder["tts_causal_cuda_graphs"] is True
-    assert vocoder["tts_flow_fp16"] and vocoder["tts_cache_setup"]
-
-
-@pytest.mark.parametrize("profile", ["minicpmo_5_5_turn", "minicpmo_5_5_audio_fast"])
-def test_fast_talker_reserves_a_full_unit_and_stops_on_control(profile):
-    deploy = load_deploy_config(get_deploy_config_path(f"{profile}.yaml"))
-    talker = deploy.stages[1]
-    assert talker.default_sampling_params["stop_token_ids"] == [1]
-    assert talker.async_scheduling is False
-    assert talker.engine_extras["speculative_config"]["method"] == "ngram"
-    assert talker.engine_extras["speculative_config"]["num_speculative_tokens"] == 24
-
-
-def test_high_concurrency_turn_profile():
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5_turn_throughput.yaml"))
-    assert deploy.cuda_mps
-    assert deploy.stages[2].num_replicas == 2
-    assert deploy.stages[2].devices == "1,1"
-    spec = deploy.stages[0].engine_extras["speculative_config"]
-    assert spec["method"] == "ngram"
-    width = 1 + spec["num_speculative_tokens"]
-    assert width == 16
-    assert deploy.stages[1].engine_extras["speculative_config"]["num_speculative_tokens"] == 24
-    thinker, talker, vocoder = merge_pipeline_deploy(OMNI_PIPELINES["minicpmo_5_5_turn"], deploy)
-    sizes = thinker.yaml_engine_args["compilation_config"]["cudagraph_capture_sizes"]
-    assert all(size % width == 0 for size in sizes)
-    assert max(sizes) == width * thinker.yaml_engine_args["max_num_seqs"]
-    assert talker.session_mode == vocoder.session_mode == "turn"
 
 
 @pytest.mark.parametrize("mode", ["RGB", "L", "RGBA"])
@@ -694,20 +652,6 @@ def test_reference_cache_is_content_keyed_and_does_not_alias():
     assert len(calls) == 2
 
 
-def test_video_profile_keeps_early_preprocessing_and_graphs():
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5_audio_low_latency.yaml"))
-    stages = merge_pipeline_deploy(OMNI_PIPELINES["minicpmo_5_5_audio"], deploy)
-    thinker = stages[0].yaml_engine_args
-    assert stages[2].yaml_engine_args["additional_config"]["tts_hift_fp16"] is True
-    assert stages[2].yaml_engine_args["additional_config"]["tts_flow_steps"] == 3
-    assert thinker["hf_overrides"]["duplex_scaled_jpeg"] is True
-    assert thinker["additional_config"]["minicpmo_duplex_max_prefill_admissions"] == 1
-    assert thinker["hf_overrides"]["duplex_cache_ref_audio"] is True
-    assert thinker["hf_overrides"]["duplex_cache_silent_prefix"] is True
-    assert thinker["additional_config"]["minicpmo_duplex_early_cpu_preprocessing"] is True
-    assert thinker["additional_config"]["minicpmo_duplex_prefill_graphs"] is True
-
-
 def test_boundary_embeddings_only_cache_reserved_markers(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
@@ -777,14 +721,17 @@ def test_duplex_sampler_uses_session_policy_in_batch_order():
 
 
 def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch):
-    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.config_factory import StageConfigFactory
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
 
     monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
-    pipeline = OMNI_PIPELINES["minicpmo_5_5_audio"]
-    path = get_deploy_config_path("minicpmo_5_5_cuda.yaml")
-    deploy = load_deploy_config(path)
-    structured = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=path)
+    cfg = SimpleNamespace(text_model_type="qwen3_5_moe_text", architectures=["MiniCPMO"])
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **kw: cfg)
+    monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **kw: "minicpmo")
+    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5.yaml"))
+    structured = StageConfigFactory.create_from_model(
+        "checkpoint", trust_remote_code=True, cli_overrides={}, deploy_config_path=None
+    )
     actual = [_project_omni_stage_engine_args(structured.stage_by_id(i)) for i in range(3)]
     assert deploy.duplex_session.max_sessions == 32
     assert all(s["max_num_seqs"] == s["duplex_max_sessions"] == deploy.duplex_session.max_sessions for s in actual)
@@ -797,7 +744,10 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch):
     )
     assert opts["minicpmo_duplex_max_prefill_admissions"] == 1
     assert opts["minicpmo_duplex_sampling_graphs"] is True
-    assert actual[0]["hf_overrides"]["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2]
+    overrides = actual[0]["hf_overrides"]
+    assert overrides["duplex_audio_encoder_cuda_graph_batch_sizes"] == [1, 2]
+    assert overrides["duplex_scaled_jpeg"] and overrides["duplex_overlap_encoders"]
+    assert overrides["duplex_cache_ref_audio"] and overrides["duplex_cache_silent_prefix"]
     assert not actual[0].get("quantization")
     vocoder = actual[2]["additional_config"]
     codec = deploy.connectors["connector_of_shared_memory"]["extra"]
@@ -805,6 +755,8 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch):
     assert codec["codec_first_chunk_frames"] == vocoder["tts_stream_block_frames"] == block == 13
     assert codec["codec_chunk_frames"] == 25
     assert vocoder["tts_first_flush_min"] == 8
+    assert vocoder["tts_causal_cuda_graphs"] and vocoder["tts_cache_setup"]
+    assert vocoder["tts_flow_fp16"] and vocoder["tts_hift_fp16"]
 
 
 def test_sampling_graph_keeps_policy_history_and_draw_order():

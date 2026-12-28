@@ -3,10 +3,12 @@
 from dataclasses import replace
 
 from vllm_omni.config.stage_config import (
+    _DEPLOY_DIR,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.config.yaml_util import load_yaml_config
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
 
 
@@ -14,12 +16,10 @@ def _is_o55(config: object) -> bool:
     return getattr(config, "text_model_type", "") == "qwen3_5_moe_text"
 
 
-MINICPMO_5_5_PIPELINE = PipelineConfig(
-    model_type="minicpmo_5_5",
+MINICPMO_5_5_THINKER_ONLY_PIPELINE = PipelineConfig(
+    model_type="minicpmo_5_5_thinker_only",
     model_arch="MiniCPMO55OmniForConditionalGeneration",
-    hf_architectures=("MiniCPMO", "MiniCPMO5_5", "MiniCPMO55OmniForConditionalGeneration"),
     hf_config_predicate=_is_o55,
-    default_deploy_config_name="minicpmo_5_5.yaml",
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin.MiniCPMO55DuplexPlugin",
     stages=(
         StagePipelineConfig(
@@ -46,12 +46,11 @@ MINICPMO_5_5_PIPELINE = PipelineConfig(
 
 
 MINICPMO_5_5_AUDIO_PIPELINE = replace(
-    MINICPMO_5_5_PIPELINE,
+    MINICPMO_5_5_THINKER_ONLY_PIPELINE,
     model_type="minicpmo_5_5_audio",
-    hf_architectures=(),
     default_deploy_config_name="minicpmo_5_5_audio.yaml",
     stages=(
-        MINICPMO_5_5_PIPELINE.stages[0],
+        MINICPMO_5_5_THINKER_ONLY_PIPELINE.stages[0],
         replace(
             MINICPMO_4_5_PIPELINE.stages[1],
             model_arch=MINICPMO_4_5_PIPELINE.model_arch,
@@ -67,7 +66,7 @@ MINICPMO_5_5_AUDIO_PIPELINE = replace(
 MINICPMO_5_5_TURN_PIPELINE = replace(
     MINICPMO_5_5_AUDIO_PIPELINE,
     model_type="minicpmo_5_5_turn",
-    default_deploy_config_name="minicpmo_5_5_turn.yaml",
+    default_deploy_config_name=None,
     duplex_plugin=None,
     stages=(
         replace(
@@ -83,3 +82,22 @@ MINICPMO_5_5_TURN_PIPELINE = replace(
         MINICPMO_5_5_AUDIO_PIPELINE.stages[2],
     ),
 )
+
+
+def resolve_minicpmo_5_5_pipeline(hf_config: object | None) -> PipelineConfig | None:
+    """Discover the same topology as an explicit launch of the default YAML."""
+    if hf_config is not None and not _is_o55(hf_config):
+        return None
+
+    name = "minicpmo_5_5.yaml"
+    selected = load_yaml_config(_DEPLOY_DIR / name).pipeline
+    pipeline = {
+        "minicpmo_5_5_audio": MINICPMO_5_5_AUDIO_PIPELINE,
+        "minicpmo_5_5_turn": MINICPMO_5_5_TURN_PIPELINE,
+        "minicpmo_5_5_thinker_only": MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+    }[selected]
+    return replace(
+        pipeline,
+        hf_architectures=("MiniCPMO", "MiniCPMO5_5", "MiniCPMO55OmniForConditionalGeneration"),
+        default_deploy_config_name=name,
+    )

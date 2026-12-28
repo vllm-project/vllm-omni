@@ -547,24 +547,27 @@ confirmed fix for recognition errors or post-commit drain timeouts.
 
 Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
 Set `MODEL_PATH` to a checkpoint with
-`text_model_type="qwen3_5_moe_text"`. The default `minicpmo_5_5.yaml` runs the Thinker alone with TP2.
-Use `minicpmo_5_5_audio.yaml` for the eight-session TP2 speech profile.
-
-The opt-in `minicpmo_5_5_cuda.yaml` deployment uses two
-large-memory CUDA GPUs with BF16 support. In duplex mode the
+`text_model_type="qwen3_5_moe_text"`. The default `minicpmo_5_5.yaml` starts a three-stage
+speech pipeline on two large-memory CUDA GPUs with BF16 support. The
 Thinker runs on GPU 0 and the Talker and causal vocoder share GPU 1.
 The same deployment serves up to 32 simultaneous sessions. Small and
 large batches share the same speech chunking and sampling settings.
-The CUDA profile keeps BF16 Thinker weights. It uses a three-step Flow
+The default keeps BF16 Thinker weights. It uses a three-step Flow
 solver and FP16 Flow and HiFT for speech, and can decode large JPEGs
 at a reduced scale before resizing to the full token grid. These choices
 can change the waveform and the image pixels. Validate quality and
-GPU memory on your workload before switching from the TP2 profile.
+GPU memory on your workload. GPU 0 must fit the unsharded Thinker, its
+caches and the captured graphs.
+
+For an eight-session TP2 deployment, pass
+`--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml` for speech or set
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker` for text-only duplex.
+The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
+both layouts. To launch the default speech pipeline, run
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
-    --stage-init-timeout 1800 --init-timeout 1800 \
-    --deploy-config vllm_omni/deploy/minicpmo_5_5_cuda.yaml
+    --stage-init-timeout 1800 --init-timeout 1800
 ```
 
 In the [client example](#open-a-session), pass the served model name to
@@ -679,7 +682,7 @@ unit in a turn. The Talker can stop early on the first or last unit.
 It carries the attention cache across units and applies the codec
 repetition penalty only within the current unit.
 
-The vocoder keeps three codes of lookahead per turn. In the CUDA profile it can start
+The vocoder keeps three codes of lookahead per turn. In the default deployment it can start
 synthesis after the first 13 codes while the Talker generates the rest
 of the opening unit. The connector then submits whole units at every
 concurrency level. A short opening unit may wait for more codes. The
@@ -691,7 +694,7 @@ set `additional_config.tts_silence_prefix` to `false` on that stage.
 
 #### Switching to turn-based speech
 
-The same `minicpmo_5_5_cuda.yaml` also serves turn-based chat completions and TTS.
+The same `minicpmo_5_5.yaml` also serves turn-based chat completions and TTS.
 Select one mode at startup and restart the server to switch modes. The
 default is `duplex`. For `turn`, install `s3tokenizer==0.3.0` and make
 `nvidia-cuda-mps-control` available on the executable path.
@@ -699,8 +702,7 @@ default is `duplex`. For `turn`, install `s3tokenizer==0.3.0` and make
 ```bash
 VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
     vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
-    --api-server-count 4 \
-    --deploy-config vllm_omni/deploy/minicpmo_5_5_cuda.yaml
+    --api-server-count 4
 ```
 
 For high concurrency this command starts four API processes sharing one

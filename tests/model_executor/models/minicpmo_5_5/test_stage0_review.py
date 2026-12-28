@@ -35,7 +35,10 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import DuplexSlo
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tool_sampling import SlotDecoder
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import EVENTS, TOOLS
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import prepare_frame
-from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO_5_5_AUDIO_PIPELINE, MINICPMO_5_5_PIPELINE
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+    MINICPMO_5_5_AUDIO_PIPELINE,
+    MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -65,7 +68,7 @@ def test_stage0_disables_window_with_boundary_ids(worker):
 
 
 def test_stage0_fails_recompute_preemption():
-    for pipeline in (MINICPMO_5_5_PIPELINE, MINICPMO_5_5_AUDIO_PIPELINE):
+    for pipeline in (MINICPMO_5_5_THINKER_ONLY_PIPELINE, MINICPMO_5_5_AUDIO_PIPELINE):
         assert pipeline.stages[0].recompute_preemption == "fail"
 
 
