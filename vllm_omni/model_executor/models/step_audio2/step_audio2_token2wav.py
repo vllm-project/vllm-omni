@@ -314,8 +314,10 @@ class StepAudio2Token2WavCore(nn.Module):
         device: str = "cuda",
         n_timesteps: int = DEFAULT_TOKEN2WAV_CONFIG.n_timesteps,
         drop_upstream_chunk_att_buffers: bool = False,
+        original_hift: bool = False,
     ):
         super().__init__()
+        self._hift_file = "hift_original.pt" if original_hift else "hift.pt"
         self.model_path = model_path
         # A backend that never runs ``flow.setup_cache`` / ``flow.inference_chunk``
         # (MiniCPM-o's ``BatchedToken2Wav``) can drop their 2.1 GiB of buffers.
@@ -416,7 +418,9 @@ class StepAudio2Token2WavCore(nn.Module):
 
         hift_state_dict = {
             k.replace("generator.", ""): v
-            for k, v in torch.load(f"{self.model_path}/hift.pt", map_location="cpu", weights_only=True).items()
+            for k, v in torch.load(
+                f"{self.model_path}/{self._hift_file}", map_location="cpu", weights_only=True
+            ).items()
         }
         self._hift.load_state_dict(hift_state_dict, strict=True)
         self._hift.to(self.device).eval()

@@ -68,7 +68,7 @@ def test_backend_without_additional_config(tmp_path, monkeypatch):
     model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
     model.backend = model._model_revision = model._prompt_wav_override = None
     model.model_path = str(tmp_path)
-    model.vllm_config = SimpleNamespace(additional_config=None)
+    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"), additional_config=None)
     factory = Mock()
     monkeypatch.setattr(code2wav, "CausalVocoder", factory)
     model._build_backend()

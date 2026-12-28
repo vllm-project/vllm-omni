@@ -63,3 +63,23 @@ MINICPMO_5_5_AUDIO_PIPELINE = replace(
         replace(MINICPMO_4_5_PIPELINE.stages[2], model_arch="MiniCPMO55Code2Wav"),
     ),
 )
+
+MINICPMO_5_5_TURN_PIPELINE = replace(
+    MINICPMO_5_5_AUDIO_PIPELINE,
+    model_type="minicpmo_5_5_turn",
+    default_deploy_config_name="minicpmo_5_5_turn.yaml",
+    duplex_plugin=None,
+    stages=(
+        replace(
+            MINICPMO_5_5_AUDIO_PIPELINE.stages[0],
+            sampling_constraints={"detokenize": True, "stop_token_ids": [248101, 248046]},
+        ),
+        replace(
+            MINICPMO_5_5_AUDIO_PIPELINE.stages[1],
+            async_chunk_process_next_stage_input_func=(
+                MINICPMO_4_5_PIPELINE.stages[1].async_chunk_process_next_stage_input_func
+            ),
+        ),
+        MINICPMO_5_5_AUDIO_PIPELINE.stages[2],
+    ),
+)

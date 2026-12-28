@@ -1,0 +1,165 @@
+pipeline: minicpmo_5_5_turn
+async_chunk: true
+session_mode: turn
+trust_remote_code: true
+enable_prefix_caching: false
+dtype: bfloat16
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      connector_get_sleep_s: 0.01
+      connector_get_max_wait_first_chunk: 3000
+      connector_get_max_wait: 300
+      codec_chunk_frames: 25
+      codec_left_context_frames: 3
+      enable_hift_graph: true
+      cfm_cross_bucket_merge: true
+      hift_graph_continuation_frames:
+      - 3
+      - 43
+      hift_graph_exact_batch_sizes:
+      - 1
+      - 2
+      enable_cfm_graph: true
+      cfm_fused_body: true
+      cfm_npu_cross_reference_batching: true
+      enable_code2wav_encoder_graph: true
+      code2wav_encoder_graph_rows: 8
+      code2wav_encoder_max_graphs: 26
+      code2wav_encoder_capture_after: 8
+      max_graph_batch: 32
+      micro_batch_size: 8
+      cfm_precapture_empty_cache: true
+      cfm_max_graphs: 32
+      cfm_graph_precapture_at_init: true
+      token2wav_n_timesteps: 5
+      token2wav_setup_cache_size: 16
+      flow_cache_suffix_frames: 50
+      hift_graph_capture_batch_sizes:
+      - 1
+      - 2
+      - 4
+      - 8
+      - 16
+      token2wav_cuda_fp16_reference_encoders: false
+      token2wav_spk_cpu_reference: false
+      token2wav_spk_cuda_graph: true
+      token2wav_s3_cuda_graph: true
+      token2wav_precapture_reference_tokenizer: true
+      token2wav_capture_reference_frontend: true
+      ref_setup_batch_size: 4
+      token2wav_float16: true
+      hift_cuda_fp16_convolutions: true
+      hift_cuda_channels_last_resblocks: true
+      token2wav_runtime_prompt_cache_size: 16
+      cfm_drop_upstream_att_buffer: true
+      flow_reference_max_codec_frames: 50
+      flow_cuda_relative_sdpa: true
+stages:
+- stage_id: 0
+  max_num_seqs: 64
+  max_model_len: 4096
+  enable_flashinfer_autotune: false
+  max_num_batched_tokens: 8192
+  gpu_memory_utilization: 0.65
+  enforce_eager: false
+  compilation_config:
+    mode: 0
+    custom_ops:
+    - all
+    cudagraph_mode: FULL_DECODE_ONLY
+    cudagraph_capture_sizes:
+    - 1
+    - 2
+    - 4
+    - 8
+    - 12
+    - 16
+    - 24
+    - 32
+    - 40
+    - 48
+    - 56
+    - 64
+  async_scheduling: false
+  mamba_ssm_cache_dtype: float32
+  tensor_parallel_size: 1
+  mm_encoder_tp_mode: data
+  attention_config:
+    flash_attn_version: 3
+  devices: '0'
+  limit_mm_per_prompt:
+    image: 1
+    audio: 1
+  default_sampling_params:
+    temperature: 0.0
+    top_p: 1.0
+    top_k: -1
+    max_tokens: 512
+    repetition_penalty: 1.0
+    detokenize: true
+  renderer_num_workers: 1
+  additional_config:
+    ar_prefill_admission_min_batch: 4
+    ar_prefill_admission_max_wait_ms: 40
+- stage_id: 1
+  hf_overrides:
+    rope_parameters:
+      rope_type: default
+    text_config:
+      rope_parameters:
+        mrope_section: null
+  max_num_seqs: 64
+  gpu_memory_utilization: 0.15
+  enforce_eager: false
+  max_num_batched_tokens: 8192
+  max_model_len: 4096
+  devices: '0'
+  output_connectors:
+    to_stage_2: connector_of_shared_memory
+  default_sampling_params:
+    temperature: 0.8
+    top_p: 1.0
+    top_k: -1
+    repetition_penalty: 1.05
+    min_tokens: 0
+    max_tokens: 4096
+    seed: 42
+    detokenize: false
+    stop_token_ids:
+    - 1
+  async_scheduling: false
+  attention_backend: FLASH_ATTN
+  max_logprobs: 0
+  kv_cache_memory_bytes: 4294967296
+  speculative_config:
+    method: ngram
+    num_speculative_tokens: 24
+    prompt_lookup_min: 1
+    prompt_lookup_max: 1
+  compilation_config:
+    mode: 0
+    cudagraph_mode: FULL_DECODE_ONLY
+  additional_config:
+    ar_prefill_admission_min_batch: 4
+    ar_prefill_admission_max_wait_ms: 70
+- stage_id: 2
+  additional_config:
+    generation_max_wait_ms: 10
+    generation_min_batch_size: auto
+  max_num_seqs: 64
+  gpu_memory_utilization: 0.85
+  enforce_eager: true
+  enable_chunked_prefill: false
+  max_num_batched_tokens: 65536
+  max_model_len: 65536
+  devices: '1'
+  input_connectors:
+    from_stage_1: connector_of_shared_memory
+  default_sampling_params:
+    temperature: 0.0
+    top_p: 1.0
+    top_k: -1
+    max_tokens: 65536
+    detokenize: true

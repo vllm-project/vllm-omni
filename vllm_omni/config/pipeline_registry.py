@@ -140,7 +140,11 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
     MINICPMO_4_5_PIPELINE,
     MINICPMO_4_5_THINKER_ONLY_PIPELINE,
 )
-from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO_5_5_AUDIO_PIPELINE, MINICPMO_5_5_PIPELINE
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+    MINICPMO_5_5_AUDIO_PIPELINE,
+    MINICPMO_5_5_PIPELINE,
+    MINICPMO_5_5_TURN_PIPELINE,
+)
 from vllm_omni.model_executor.models.minimax_h3.pipeline import (
     MINIMAX_H3_DECODE_PIPELINE,
     MINIMAX_H3_PIPELINE,
@@ -281,6 +285,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "minicpmo_4_5_thinker_only": MINICPMO_4_5_THINKER_ONLY_PIPELINE,
     "minicpmo_5_5": MINICPMO_5_5_PIPELINE,
     "minicpmo_5_5_audio": MINICPMO_5_5_AUDIO_PIPELINE,
+    "minicpmo_5_5_turn": MINICPMO_5_5_TURN_PIPELINE,
     "minimax_h3_disaggregated": MINIMAX_H3_PIPELINE,
     "minimax_h3_disaggregated_decode": MINIMAX_H3_DECODE_PIPELINE,
     "minimax_h3_s0_only": MINIMAX_H3_S0_ONLY_PIPELINE,

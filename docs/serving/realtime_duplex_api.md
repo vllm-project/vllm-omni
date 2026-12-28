@@ -547,25 +547,35 @@ confirmed fix for recognition errors or post-commit drain timeouts.
 
 Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
 Set `MODEL_PATH` to a checkpoint with
-`text_model_type="qwen3_5_moe_text"`. The Thinker-only profile uses two GPUs
-and returns text over the duplex endpoint.
+`text_model_type="qwen3_5_moe_text"`. The default `minicpmo_5_5.yaml` runs the Thinker alone with TP2.
+Use `minicpmo_5_5_audio.yaml` for the eight-session TP2 speech profile.
+
+The opt-in `minicpmo_5_5_cuda.yaml` deployment uses two
+large-memory CUDA GPUs with BF16 support. In duplex mode the
+Thinker runs on GPU 0 and the Talker and causal vocoder share GPU 1.
+The same deployment serves up to 32 simultaneous sessions. Small and
+large batches share the same speech chunking and sampling settings.
+The CUDA profile keeps BF16 Thinker weights. It uses a three-step Flow
+solver and FP16 Flow and HiFT for speech, and can decode large JPEGs
+at a reduced scale before resizing to the full token grid. These choices
+can change the waveform and the image pixels. Validate quality and
+GPU memory on your workload before switching from the TP2 profile.
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
     --stage-init-timeout 1800 --init-timeout 1800 \
-    --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
+    --deploy-config vllm_omni/deploy/minicpmo_5_5_cuda.yaml
 ```
 
 In the [client example](#open-a-session), pass the served model name to
-`DuplexClient` and use `create_duplex_session_config(modalities=("text",))`.
-This deployment supports realtime duplex only. Send 16 kHz audio in
+`DuplexClient` and request `("text", "audio")` for speech or `("text",)`
+for text. Send 16 kHz audio in
 one-second units. Each unit can include a video frame. The session accepts
 audio and video inputs. It rejects `input.text.append`.
 With tools enabled, omit `initial_user_text` and its legacy alias
 `extra_body.duplex_initial_user_text`. Both are rejected in this mode.
 The deployment uses unsliced frames with 16x downsampling and Canvas M-RoPE.
-Keep `enforce_eager: true` on stage 0 so the Thinker applies the current
-Canvas positions on every forward pass.
+The native runner refreshes Canvas positions before replaying a graph.
 Keep a session within the configured context length. Sliding-window eviction
 is disabled for the hybrid attention and recurrent state. Omit
 `sliding_window_mode` or set it to `"off"`. The session uses the checkpoint's
@@ -647,9 +657,7 @@ its own spoken and non-spoken decoding steps, so speech and unfinished
 tool calls can continue across units. Committing a long recording at once
 can delay the final response.
 
-For speech output, select `minicpmo_5_5_audio.yaml` and request both
-`audio` and `text`. The Thinker spans both GPUs. The Talker shares GPU 0
-and the vocoder shares GPU 1. This profile needs the checkpoint's
+Speech output needs the checkpoint's
 `assets/token2wav_causal_vocoder` directory
 and the causal StepAudio2 implementation from `minicpmo-utils[tts]>=2.0.2`. Pass a WAV in
 `ref_audio` to override the default voice. The server searches the checkpoint
@@ -671,13 +679,35 @@ unit in a turn. The Talker can stop early on the first or last unit.
 It carries the attention cache across units and applies the codec
 repetition penalty only within the current unit.
 
-The vocoder keeps three codes of lookahead per turn. A short first unit
-can produce no audio until more codes arrive. Nonempty, nonfinal units
-shorter than one second are left-padded with silence. The final unit
-flushes all remaining speech without padding the waveform to one second.
+The vocoder keeps three codes of lookahead per turn. In the CUDA profile it can start
+synthesis after the first 13 codes while the Talker generates the rest
+of the opening unit. The connector then submits whole units at every
+concurrency level. A short opening unit may wait for more codes. The
+vocoder left-pads nonempty intermediate blocks to their target duration
+and flushes the final waveform without padding.
 Stage 2 enables the three-code silence prefix and turn-start smoothing
 by default. For checkpoints trained with the earlier empty-buffer policy,
 set `additional_config.tts_silence_prefix` to `false` on that stage.
+
+#### Switching to turn-based speech
+
+The same `minicpmo_5_5_cuda.yaml` also serves turn-based chat completions and TTS.
+Select one mode at startup and restart the server to switch modes. The
+default is `duplex`. For `turn`, install `s3tokenizer==0.3.0` and make
+`nvidia-cuda-mps-control` available on the executable path.
+
+```bash
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --api-server-count 4 \
+    --deploy-config vllm_omni/deploy/minicpmo_5_5_cuda.yaml
+```
+
+For high concurrency this command starts four API processes sharing one
+set of stage workers. Keep one API process for the default duplex layout.
+Turn mode places the Talker beside the Thinker on GPU 0. Two Code2Wav
+replicas share GPU 1. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
+for the graph and synthesis settings.
 
 ### Multiple Frontends
 

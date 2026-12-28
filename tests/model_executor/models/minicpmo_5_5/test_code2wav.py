@@ -220,3 +220,192 @@ def test_unit_aligned_empty_boundary_only_queues_transcript_once():
     final = send(0, " four.", turn_end=True)
     assert final.last_chunk and final.code_flat_numel == 0
     assert bytes(final.llm_output_text_utf8.tolist()) == b" is four."
+
+
+def test_shared_prompt_setup_is_private_and_evicted():
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = _Decoder()
+    backend._cache_setup = True
+    backend.silence_prefix = False
+    item = SimpleNamespace(previous=None, tokens=torch.tensor([9, 10]), last_chunk=True, prompt_wav="shared")
+    first, state = backend.decode(item)
+    state.flow_cache["offset"].fill_(90)
+    saved = backend._setup
+    second, other = backend.decode(item)
+    assert backend._setup is saved
+    torch.testing.assert_close(first, second)
+    assert other.flow_cache["offset"].item() == 2
+    backend.evict_prompt("id", "shared")
+    assert backend._setup is None
+
+
+def test_batched_turn_stage_uses_original_hift(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
+    from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+        MINICPMO_5_5_AUDIO_PIPELINE,
+        MINICPMO_5_5_TURN_PIPELINE,
+    )
+
+    model = MiniCPMO55Code2Wav.__new__(MiniCPMO55Code2Wav)
+    model.backend = None
+    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="turn"))
+    calls = []
+    monkeypatch.setattr(MiniCPMO45Code2Wav, "_build_backend", lambda m: calls.append(m._token2wav_asset_dir))
+    monkeypatch.setattr(MiniCPMO45Code2Wav, "_synthesize", lambda m, items, outputs: {"turn": None})
+    model._build_backend()
+    assert calls == ["token2wav_causal_vocoder"]
+    assert model._original_hift and model._synthesize([], []) == {"turn": None}
+    assert MINICPMO_5_5_TURN_PIPELINE.stages[1].async_chunk_process_next_stage_input_func.endswith(
+        ".tts2code2wav_async_chunk"
+    )
+    assert MINICPMO_5_5_AUDIO_PIPELINE.stages[1].async_chunk_process_next_stage_input_func.endswith(".tts2code2wav")
+    assert MINICPMO_5_5_AUDIO_PIPELINE.stages[0].sampling_constraints["ignore_eos"]
+    assert "ignore_eos" not in MINICPMO_5_5_TURN_PIPELINE.stages[0].sampling_constraints
+
+
+def test_batched_turn_prompt_respects_explicit_override(tmp_path):
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
+
+    model = MiniCPMO55Code2Wav.__new__(MiniCPMO55Code2Wav)
+    model.model_path = str(tmp_path)
+    model._batched_turn = True
+    model._prompt_wav_override = None
+    assert model._default_prompt_wav == str(tmp_path / "assets" / "ref_audio_en.wav")
+    model._prompt_wav_override = "custom.wav"
+    assert model._default_prompt_wav == "custom.wav"
+    model._batched_turn = False
+    model._prompt_wav_override = None
+    assert model._default_prompt_wav == str(tmp_path / "assets" / "ref_audio_en.wav")
+
+
+@pytest.mark.parametrize("variable", [False, True])
+def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable):
+    turns: list[list[tuple[int, bool]]] = []
+
+    class Decoder(_Decoder):
+        def set_stream_cache(self, prompt):
+            super().set_stream_cache(prompt)
+            turns.append([])
+
+        def stream(self, tokens, *, last_chunk, return_waveform):
+            turns[-1].append((len(tokens), last_chunk))
+            return []
+
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = Decoder()
+    backend.silence_prefix = True
+    backend._warmup("ref", variable_chunks=variable)
+    assert backend.decoder.cache == {} and backend._setup is None
+    assert {t[0][0] for t in turns} == (set(range(10, 29)) if variable else {28})
+    assert {t[-1][0] for t in turns} == (set(range(3, 28)) if variable else {3})
+    for turn in turns:
+        assert turn[1:-1] == [(28, False)] * 3
+        assert not turn[0][1] and turn[-1][1]
+
+
+def test_streaming_codec_block_overlaps_talker_and_preserves_tail():
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import tts2code2wav
+
+    manager = SimpleNamespace(connector=SimpleNamespace(config={"codec_chunk_frames": 13}))
+    request = SimpleNamespace(request_id="s", sampled_token_ids=[], sampling_params=SimpleNamespace(stop_token_ids=[1]))
+
+    def send(codes, stop):
+        request.sampled_token_ids = [1] if stop else []
+        meta = {
+            "native_duplex": True,
+            "duplex_epoch": 0,
+            "duplex_turn_id": 1,
+            "turn_end": True,
+            "streaming_condition_seq": 2,
+            "llm_output_text_utf8": torch.tensor([98], dtype=torch.uint8),
+        }
+        return tts2code2wav(manager, {"codes": {"audio": torch.tensor(codes)}, "meta": meta}, request)
+
+    assert send(list(range(12)), False) is None
+    block = send([12, 13], False)
+    assert block.codes.audio.tolist() == list(range(13))
+    assert block.meta.chunk_seq == 0 and not block.meta.last_chunk and not block.meta.turn_end
+    assert block.meta.llm_output_text_utf8.tolist() == [98]
+    assert send(list(range(14, 25)), False) is None
+    tail = send([], True)
+    assert tail.meta.chunk_seq == 1 and tail.meta.last_chunk and tail.meta.turn_end
+    assert tail.codes.audio.tolist() == list(range(13, 25))
+    assert not tail.meta.llm_output_text_utf8.numel()
+    assert send([], True) is None
+
+
+@pytest.mark.parametrize("empty_start", [True, False])
+def test_causal_partial_units_keep_lookahead_and_one_second_cadence(empty_start):
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import _TurnState
+
+    calls = []
+
+    class Decoder(_Decoder):
+        def stream(self, tokens, *, last_chunk, return_waveform):
+            calls.append((tokens, last_chunk))
+            return super().stream(tokens, last_chunk=last_chunk, return_waveform=return_waveform)
+
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = Decoder()
+    backend.silence_prefix = True
+    backend._stream_block_frames = 13
+    state = SimpleNamespace(token2wav=_TurnState({}, {}, started=False)) if empty_start else None
+
+    def decode(codes, boundary, last=False):
+        nonlocal state
+        item = SimpleNamespace(
+            previous=state,
+            tokens=torch.tensor(codes),
+            last_chunk=last,
+            tts_is_last_chunk=boundary,
+            prompt_wav="ref.wav",
+        )
+        wave, cache = backend.decode(item)
+        state = SimpleNamespace(token2wav=cache)
+        return wave.numel()
+
+    for offset in (0, 25):
+        first = decode(list(range(offset, offset + 13)), False)
+        second = decode(list(range(offset + 13, offset + 25)), True)
+        assert first == 13 * 960 and first + second == 24000
+    decode([], True, True)
+    assert [len(codes) for codes, _ in calls] == [16, 15, 16, 15, 3]
+    assert [code for codes, last in calls for code in (codes if last else codes[:-3])] == [SILENCE_CODE] * 3 + list(
+        range(50)
+    )
+    assert state is not None and not state.token2wav.pending
+
+
+def test_only_opening_unit_overlaps_talker_with_first_chunk_override():
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import tts2code2wav
+
+    manager = SimpleNamespace(
+        connector=SimpleNamespace(config={"extra": {"codec_first_chunk_frames": 13, "codec_chunk_frames": 25}})
+    )
+    request = SimpleNamespace(request_id="s", sampled_token_ids=[])
+
+    def send(n, finished):
+        data = {"codes": {"audio": torch.arange(n)}, "meta": {"native_duplex": True}}
+        return tts2code2wav(manager, data, request, is_finished=finished)
+
+    assert send(13, False).meta.code_flat_numel == 13
+    assert send(12, True).meta.code_flat_numel == 12
+    assert send(13, False) is None
+    assert send(12, True).meta.code_flat_numel == 25
+
+
+def test_early_first_flush_waits_for_real_vocoder_output():
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = _Decoder()
+    backend.silence_prefix = True
+    backend._first_flush_min = 8
+    item = SimpleNamespace(previous=None, tokens=torch.arange(4), last_chunk=False, prompt_wav="ref")
+    wave, state = backend.decode(item)
+    assert not wave.numel() and not state.flushed
+    item.previous = SimpleNamespace(token2wav=state)
+    item.tokens = torch.tensor([4])
+    wave, state = backend.decode(item)
+    assert wave.numel() == 24000 and state.flushed
+    assert wave[-2] == 8
+    assert state.pending == (2, 3, 4)

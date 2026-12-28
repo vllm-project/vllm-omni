@@ -339,7 +339,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _has_minicpmo45_stage(self) -> bool:
         for stage in getattr(self.engine_client, "stage_configs", []) or []:
             model_arch, _ = self._stage_model_metadata(stage)
-            if model_arch == "MiniCPMO45OmniForConditionalGeneration":
+            if model_arch in ("MiniCPMO45OmniForConditionalGeneration", "MiniCPMO55OmniForConditionalGeneration"):
                 return True
         return False
 
@@ -463,7 +463,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 continue
 
             model_arch, model_stage = self._stage_model_metadata(stage)
-            if model_arch == "MiniCPMO45OmniForConditionalGeneration":
+            if model_arch in ("MiniCPMO45OmniForConditionalGeneration", "MiniCPMO55OmniForConditionalGeneration"):
                 if model_stage == "llm":
                     model_config = getattr(self.engine_client, "model_config", None)
                     if (

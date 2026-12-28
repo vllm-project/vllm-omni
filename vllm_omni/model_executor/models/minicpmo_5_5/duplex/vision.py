@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Worker-side patch packing and position buckets for MiniCPM-o 5.5."""
 
+from functools import lru_cache
+
 import numpy as np
 import torch
 from PIL import Image
@@ -10,19 +12,76 @@ from vllm.model_executor.models.idefics2_vision_model import Idefics2VisionEmbed
 from .geometry import frame_grid
 
 
-def prepare_frame(frame: Image.Image) -> dict:
-    """Pack one RGB frame in row-major NaViT patch order.
+def normalize_pixels(pixels: torch.Tensor) -> torch.Tensor:
+    """Normalize a private float32 buffer in the same order as the CPU processor."""
+    return pixels.div_(255).sub_(0.5).div_(0.5)
 
-    Match the checkpoint's PIL bicubic resampling. Tensor interpolation can
-    differ by two RGB levels and alter MoE routing even with the same grid.
+
+_BITS = 22
+
+
+@lru_cache(maxsize=32)
+def _bicubic_axis(source: int, target: int, device: torch.device):
+    """Pillow bicubic (a = -0.5), with truncated and renormalized edge filters."""
+    scale = source / target
+    width = max(scale, 1.0)
+    center = (np.arange(target) + 0.5) * scale
+    start = np.maximum((center - 2 * width + 0.5).astype(np.int64), 0)
+    index = start[:, None] + np.arange(int(np.ceil(4 * width)))
+    x = np.abs((index - center[:, None] + 0.5) * (1.0 / width))
+    coeff = np.where(x < 1, (1.5 * x - 2.5) * x * x + 1, -0.5 * (((x - 5) * x + 8) * x - 4))
+    coeff[(index >= source) | (x >= 2)] = 0
+    coeff /= coeff.cumsum(axis=1)[:, -1:]
+    weights = (coeff * (1 << _BITS) + np.copysign(0.5, coeff)).astype(np.int32)
+    return torch.from_numpy(index.clip(max=source - 1).reshape(-1)).to(device), torch.from_numpy(weights).to(device)
+
+
+def resize_rgb(pixels: torch.Tensor, height: int, width: int) -> torch.Tensor:
+    for dim, target in ((1, width), (0, height)):
+        if pixels.shape[dim] == target:
+            continue
+        indices, coeff = _bicubic_axis(pixels.shape[dim], target, pixels.device)
+        samples = pixels.index_select(dim, indices).unflatten(dim, coeff.shape)
+        weights = coeff[:, :, None] if dim == 1 else coeff[:, :, None, None]
+        result = (samples * weights).sum(dim=dim + 1, dtype=torch.int32)
+        pixels = result.add_(1 << (_BITS - 1)).bitwise_right_shift_(_BITS).clamp_(0, 255).byte()
+    return pixels
+
+
+def prepare_frame(frame: Image.Image, *, scaled_jpeg: bool = False, pinned_bytes: bool = False) -> dict:
+    """Prepare a camera frame for NaViT, deferring small RGB resizes to the worker.
+
+    Keep the checkpoint's PIL bicubic resampling. Scaled JPEG decoding
+    trades exact pixel values for lower processing latency.
     """
     rows, cols = frame_grid(*frame.size)
     patch = 14
-    image = frame.convert("RGB").resize((cols * patch, rows * patch), Image.Resampling.BICUBIC)
-    pixels = torch.from_numpy(np.array(image, dtype=np.float32))
-    pixels.div_(255).sub_(0.5).div_(0.5)
-    pixels = pixels.reshape(rows, patch, cols, patch, 3).permute(4, 1, 0, 2, 3)
-    grid = torch.tensor([[rows, cols]], dtype=torch.long)
+    target = (cols * patch, rows * patch)
+    if scaled_jpeg and frame.format == "JPEG":
+        frame.draft("RGB", target)
+    if frame.mode != "RGB":
+        frame = frame.convert("RGB")
+    grid = torch.tensor([[rows, cols]], dtype=torch.long, device="cpu")
+    horizontal_first = frame.height - target[1] <= max(0, 2 * (frame.width - target[0]))
+    if (
+        pinned_bytes
+        and horizontal_first
+        and frame.width <= 2 * target[0]
+        and frame.height <= 2 * target[1]
+        and max(target) <= 2048
+    ):
+        rgb = np.asarray(frame)
+        pixels = torch.empty(rgb.shape, device="cpu", dtype=torch.uint8, pin_memory=True)
+        np.copyto(pixels.numpy(), rgb)
+        return {"pixel_values": [[pixels]], "tgt_sizes": [grid], "camera_grid": (rows, cols)}
+
+    image = frame.resize(target, Image.Resampling.BICUBIC)
+    patches = np.asarray(image).reshape(rows, patch, cols, patch, 3).transpose(4, 1, 0, 2, 3)
+    if pinned_bytes:
+        pixels = torch.empty(patches.shape, device="cpu", dtype=torch.uint8, pin_memory=True)
+        np.copyto(pixels.numpy(), patches)
+    else:
+        pixels = normalize_pixels(torch.from_numpy(patches.astype(np.float32, order="C")))
     return {"pixel_values": [[pixels.reshape(3, patch, -1)]], "tgt_sizes": [grid]}
 
 
@@ -39,3 +98,26 @@ class DuplexVisionEmbeddings(Idefics2VisionEmbeddings):
         rows = (indices // w) * side // h
         cols = (indices % w) * side // w
         return torch.where(mask, rows * side + cols, 0)
+
+
+def encode_uniform_frames(model, pixels, sizes, graphs):
+    """Run the native ViT with a fixed grid. All patches are valid, including after merging."""
+    h, w = sizes[0].tolist()
+    split = model.config.insert_layer_id + 1
+    if split <= 0 or sizes.tolist() != [[h, w]] * len(pixels) or any(p.shape[-1] != 14 * h * w for p in pixels):
+        return None
+
+    def encode(batch, grid):
+        mask = torch.ones((len(batch), 1, h * w), dtype=torch.bool, device=batch.device)
+        hidden = model.vpm.embeddings(batch, patch_attention_mask=mask, tgt_sizes=grid)
+        layers = model.vpm.encoder.layers
+        hidden = model._run_vpm_layers(layers[:split], hidden, None, None)
+        merger = model.vit_merger
+        merged = []
+        for frame in hidden:
+            frame = frame + merger._apply_window_attention(merger.layer_norm1(frame), h, w)
+            merged.append(merger._apply_mlp_downsample(frame, h, w))
+        hidden = model._run_vpm_layers(layers[split:], torch.stack(merged), None, None)
+        return tuple(model.merger(model.vpm.post_layernorm(hidden), sizes // 2))
+
+    return list(graphs.run((h, w), encode, torch.stack(pixels), sizes.to(pixels[0].device, non_blocking=True)))

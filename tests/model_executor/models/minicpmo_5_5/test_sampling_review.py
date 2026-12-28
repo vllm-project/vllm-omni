@@ -29,6 +29,9 @@ def model():
 
     model = Thinker.__new__(Thinker)
     torch.nn.Module.__init__(model)
+    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"))
+    model._sampling_graphs = None
+    model._prefill_graphs = None
     model.unit_sampler = SAMPLER
     model.slot_decoder = DECODER
     model._minicpmo45_native_duplex_token_ids_cache = dict(

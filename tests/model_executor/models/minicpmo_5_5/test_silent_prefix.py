@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import (
+    StreamingAudioChunk,
+    StreamingAudioKVCache,
+)
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.silent_prefix import SilentPrefix
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def _state():
+    return SimpleNamespace(audio_past_key_values=None, audio_encoder_chunk_idx=0)
+
+
+def _step(prefix, state, *, speech=False, expect_hit=False):
+    index = state.audio_encoder_chunk_idx
+    features = torch.full((1, 80, 104 if index else 102), -1.5)
+    if speech:
+        features[0, 0, -1] += 0.001
+    chunk = StreamingAudioChunk(features, state.audio_past_key_values, 2 if index else 0, 2)
+
+    def encode():
+        assert not expect_hit
+        kv = chunk.cache or StreamingAudioKVCache(2, 4, 2, 1500, 50)
+        kv.reserve(kv.length + 50, dtype=torch.float32, device=torch.device("cpu"))
+        kv.commit(kv.length, torch.full((2, 2, 50, 4), float(index + 1)))
+        kv.length += 50
+        state.audio_past_key_values = kv
+        return [torch.full((12, 4), float(index))]
+
+    result = prefix.encode(SimpleNamespace(state=state), chunk, encode)
+    state.audio_encoder_chunk_idx += 1
+    return result[0]
+
+
+def test_silent_prefix_matches_and_isolates_kv_and_output():
+    prefix, a, b = SilentPrefix(), _state(), _state()
+    for _ in range(3):
+        _step(prefix, a).fill_(42)
+    a.audio_past_key_values.history(150).fill_(-99)
+    for i in range(3):
+        assert (_step(prefix, b, expect_hit=True) == i).all()
+    assert b.audio_past_key_values.length == 150
+    for i, part in enumerate(b.audio_past_key_values.history(150).split(50, dim=2)):
+        assert (part == i + 1).all()
+    assert all(unit.template.capacity == 0 for unit in prefix.units)
+
+
+def test_speech_or_untracked_history_stops_reuse():
+    prefix, a, b, c = SilentPrefix(), _state(), _state(), _state()
+    for _ in range(3):
+        _step(prefix, a)
+    _step(prefix, b, expect_hit=True)
+    _step(prefix, b, speech=True)
+    _step(prefix, b)
+    _step(prefix, c, expect_hit=True)
+    c.audio_past_key_values = b.audio_past_key_values
+    _step(prefix, c)
+    assert c.audio_past_key_values.length == 200
+    assert len(prefix.units) == 3
+
+
+def test_worker_only_reuses_matching_singleton_features():
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+
+    worker = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+    worker._silent_prefix = SilentPrefix()
+    calls = []
+
+    def encode(chunks):
+        calls.append(len(chunks))
+        caches = []
+        for _ in chunks:
+            kv = StreamingAudioKVCache(2, 4, 2, 1500)
+            kv.reserve(50, dtype=torch.float32, device=torch.device("cpu"))
+            kv.commit(0, torch.ones((2, 2, 50, 4)))
+            kv.length = 50
+            caches.append(kv)
+        return [torch.ones(12, 4) for _ in chunks], caches
+
+    worker._batched_audio_encoder_fn = encode
+
+    def request(length=102):
+        features = {"audio_features": torch.full((1, 80, 102), -1.5), "audio_feature_lens": [torch.tensor([length])]}
+        return SimpleNamespace(state=_state(), batch_feature=features)
+
+    worker._stage_audio_embeddings_batch([request()])
+    hit = request()
+    worker._stage_audio_embeddings_batch([hit])
+    assert hit.state.audio_past_key_values.length == 50
+    worker._stage_audio_embeddings_batch([request(101)])
+    worker._stage_audio_embeddings_batch([request(), request()])
+    assert calls == [1, 1, 2]
