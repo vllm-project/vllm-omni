@@ -1573,6 +1573,61 @@ async def test_run_response_accepts_named_tool_choice(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_response_create_preserves_session_tool_choice_after_overrides(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
+    requests: list[ChatCompletionRequest] = []
+
+    def build(request: ChatCompletionRequest):
+        requests.append(request)
+        return _StubResponseParser()
+
+    async def generate(**kwargs):
+        yield _text_output("Hello", [_StubResponseParser.END_TOKEN_ID, 7], finish_reason="stop")
+
+    monkeypatch.setattr(connection, "_build_response_parser", build)
+    connection.engine.generate = generate
+    choice = {"type": "function", "name": "get_time"}
+    session = {"type": "realtime", "output_modalities": ["text"], "tools": [choice], "tool_choice": choice}
+    await connection._dispatch_event(_parse_client_event(json.dumps({"type": "session.update", "session": session})))
+    assert _websocket_events(websocket)[-1]["type"] == "session.updated"
+
+    async def turn(**overrides):
+        websocket.messages.clear()
+        event = _parse_client_event(json.dumps({"type": "response.create", "response": {"input": [], **overrides}}))
+        await connection._dispatch_event(event)
+        assert connection._response_task is not None
+        await connection._response_task
+        (done,) = [event["response"] for event in _websocket_events(websocket) if event["type"] == "response.done"]
+        return done
+
+    for mode in ("auto", "none", "required"):
+        assert (await turn(tool_choice=mode))["status"] == "completed"
+        assert requests[-1].tool_choice == mode
+        assert requests[-1].tools[0].function.name == "get_time"
+
+    assert (await turn(tools=[]))["status"] == "completed"
+    cleared = requests[-1]
+    assert cleared.tools is None
+    assert cleared.tool_choice == "none"
+
+    weather = {"type": "function", "name": "get_weather"}
+    assert (await turn(tools=[weather], tool_choice=weather))["status"] == "completed"
+    assert requests[-1].tool_choice.function.name == "get_weather"
+    assert requests[-1].tools[0].function.name == "get_weather"
+
+    before = len(requests)
+    failed = await turn(tool_choice={"type": "function", "name": "unknown"})
+    assert failed["status"] == "failed"
+    assert len(requests) == before
+    assert (await turn())["status"] == "completed"
+    assert len(requests) == before + 1
+    assert requests[-1].tool_choice.function.name == "get_time"
+    assert requests[-1].tools[0].function.name == "get_time"
+
+
+@pytest.mark.asyncio
 async def test_run_response_strips_reasoning_from_audio_transcripts(monkeypatch) -> None:
     websocket = _FakeWebSocket()
     connection = _make_run_connection(websocket)
