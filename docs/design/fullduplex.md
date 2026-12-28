@@ -2962,7 +2962,9 @@ GDN convolution launch metadata points to the same live batch and token
 offset buffers as the recurrent kernels. Only buffers that already alias
 each other can share a graph input.
 
-The worker captures recurring signatures after two eager calls. The
+The worker captures recurring signatures after two eager calls, warming
+the capture stream on the second call and sharing one CUDA graph memory
+pool per cache. The
 capture stream waits for the caller before recording, with automatic
 garbage collection paused during capture. The caller waits for that
 stream before either replay or eager fallback. The worker copies
@@ -3032,7 +3034,8 @@ embedding keyed by the decoded reference waveform. Set
 disable the reference cache.
 
 The profile also enables `duplex_cache_silent_prefix` for a single
-streaming audio input per encoder call. For up to 30 initial units with
+streaming audio input per encoder call. For up to 29 initial units
+before the 1500-position cache reset with
 exactly matching silent log-mel frames, the worker can copy the stored
 embedding and new KV rows into the session's own buffers. Every unit
 still advances the streaming processor and the Thinker. After any

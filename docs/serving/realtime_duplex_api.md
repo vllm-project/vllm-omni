@@ -550,6 +550,10 @@ Set `MODEL_PATH` to a checkpoint with
 `text_model_type="qwen3_5_moe_text"`. The default `minicpmo_5_5.yaml` starts a three-stage
 speech pipeline on two large-memory CUDA GPUs with BF16 support. The
 Thinker runs on GPU 0 and the Talker and causal vocoder share GPU 1.
+It selects `attention_config.flash_attn_version: 3` on the Thinker for
+Hopper (SM90) GPUs; on other CUDA architectures, override
+`stages[0].attention_config.flash_attn_version` (for example to `2` or
+`null`) in a deployment overlay.
 The same deployment serves up to 32 simultaneous sessions. Small and
 large batches share the same speech chunking and sampling settings.
 The default keeps BF16 Thinker weights. It uses a ten-step Flow

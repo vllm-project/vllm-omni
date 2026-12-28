@@ -409,3 +409,86 @@ def test_early_first_flush_waits_for_real_vocoder_output():
     assert wave.numel() == 24000 and state.flushed
     assert wave[-2] == 8
     assert state.pending == (2, 3, 4)
+
+
+def test_causal_warmup_split_block_only_warms_opening_unit():
+    turns: list[list[tuple[int, bool]]] = []
+
+    class Decoder(_Decoder):
+        def set_stream_cache(self, prompt):
+            super().set_stream_cache(prompt)
+            turns.append([])
+
+        def stream(self, tokens, *, last_chunk, return_waveform):
+            turns[-1].append((len(tokens), last_chunk))
+            return []
+
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = Decoder()
+    backend.silence_prefix = True
+    backend._stream_block_frames = 13
+    backend._warmup("ref", variable_chunks=False)
+    assert len(turns) == 6
+    assert turns[3:] == [[(16, False), (15, False)]] * 3
+
+
+def test_clone_cache_deep_copies_nested_containers():
+    original = {
+        "flat": torch.tensor([1.0]),
+        "nested": {"list": [torch.tensor([2.0])], "tuple": (torch.tensor([3.0]), 4)},
+    }
+    cloned = CausalVocoder._clone_cache(original)
+    cloned["flat"].fill_(9.0)
+    cloned["nested"]["list"][0].fill_(8.0)
+    cloned["nested"]["list"].append(torch.tensor([7.0]))
+    cloned["nested"]["tuple"][0].fill_(6.0)
+    assert original["flat"].item() == 1.0
+    assert len(original["nested"]["list"]) == 1 and original["nested"]["list"][0].item() == 2.0
+    assert original["nested"]["tuple"][0].item() == 3.0
+
+
+@pytest.mark.parametrize("tail_count", [5, 0])
+def test_causal_partial_opening_unit_early_stop_flushes_and_right_pads(tail_count):
+    calls = []
+
+    class Decoder(_Decoder):
+        def stream(self, tokens, *, last_chunk, return_waveform):
+            calls.append((list(tokens), last_chunk))
+            return torch.ones((len(tokens) - (0 if last_chunk else 3)) * 960, dtype=torch.float32)
+
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = Decoder()
+    backend.silence_prefix = True
+    backend._stream_block_frames = 13
+
+    state = None
+
+    def decode(codes, boundary, last=False):
+        nonlocal state
+        item = SimpleNamespace(
+            previous=state,
+            tokens=torch.tensor(codes, dtype=torch.long),
+            last_chunk=last,
+            tts_is_last_chunk=boundary,
+            prompt_wav="ref.wav",
+        )
+        wave, cache = backend.decode(item)
+        state = SimpleNamespace(token2wav=cache)
+        return wave
+
+    first = decode(list(range(13)), False)
+    second = decode(list(range(13, 13 + tail_count)), True)
+    assert first.numel() == 13 * 960
+    assert second.numel() == 12 * 960
+    assert first.numel() + second.numel() == 24000
+    assert len(state.token2wav.pending) == 3
+    if tail_count:
+        assert [len(c) for c, _ in calls] == [16, 3 + tail_count]
+        assert (second[: tail_count * 960] == 1.0).all()
+        assert not second[tail_count * 960 :].any()
+    else:
+        assert [len(c) for c, _ in calls] == [16]
+        assert not second.any()
+    third = decode(list(range(100, 125)), True)
+    assert third.numel() == 24000
+    assert len(calls[-1][0]) == 28 and len(state.token2wav.pending) == 3

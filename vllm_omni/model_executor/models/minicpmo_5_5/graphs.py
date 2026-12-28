@@ -13,6 +13,7 @@ from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 Tensors = tuple[torch.Tensor, ...]
+_CUDA_STREAM_TYPE = torch.cuda.Stream
 
 
 @dataclass
@@ -37,10 +38,11 @@ class UnitGraphs:
         self._graphs: dict[Hashable, _Replay] = {}
         self._seen: Counter = Counter()
         self._stream = None
+        self._pool = None
         self._capture_disabled = False
 
     def run(self, key: Hashable, fn: Callable[..., Tensors], *args: torch.Tensor) -> Tensors:
-        if not args[0].is_cuda or torch.cuda.is_current_stream_capturing():
+        if not args or any(not x.is_cuda for x in args) or torch.cuda.is_current_stream_capturing():
             return fn(*args)
         signature = (key, tuple((x.shape, x.dtype, x.device) for x in args))
         entry = self._graphs.get(signature)
@@ -50,30 +52,63 @@ class UnitGraphs:
             if len(self._seen) >= 256:
                 self._seen.clear()
             self._seen[signature] += 1
-            if self._seen[signature] <= 2:
+            count = self._seen[signature]
+            if count == 1:
                 return fn(*args)
+            device = args[0].device
+            current = torch.cuda.current_stream(device)
             if self._stream is None:
-                self._stream = torch.cuda.Stream(device=args[0].device)
+                self._stream = torch.cuda.Stream(device=device)
+            if count == 2:
+                self._stream.wait_stream(current)
+                try:
+                    with torch.cuda.stream(self._stream):
+                        if isinstance(self._stream, _CUDA_STREAM_TYPE):
+                            for arg in args:
+                                arg.record_stream(self._stream)
+                        outputs = fn(*args)
+                        if isinstance(current, _CUDA_STREAM_TYPE):
+                            for out in outputs:
+                                if isinstance(out, torch.Tensor) and out.is_cuda:
+                                    out.record_stream(current)
+                finally:
+                    current.wait_stream(self._stream)
+                return outputs
+            if self._pool is None:
+                self._pool = torch.cuda.graph_pool_handle()
             buffers = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in args)
             graph = torch.cuda.CUDAGraph()
-            current = torch.cuda.current_stream(args[0].device)
             self._stream.wait_stream(current)
+            inner_exc: BaseException | None = None
             try:
-                with torch.cuda.stream(self._stream), pause_gc_during_capture():
-                    graph.capture_begin(capture_error_mode="thread_local")
-                    try:
-                        outputs = fn(*buffers)
-                    finally:
-                        graph.capture_end()
+                try:
+                    with torch.cuda.stream(self._stream), pause_gc_during_capture():
+                        graph.capture_begin(pool=self._pool, capture_error_mode="thread_local")
+                        try:
+                            outputs = fn(*buffers)
+                        except BaseException as exc:
+                            inner_exc = exc
+                            raise
+                        finally:
+                            try:
+                                graph.capture_end()
+                            except RuntimeError:
+                                if inner_exc is None:
+                                    raise
+                finally:
+                    current.wait_stream(self._stream)
             except RuntimeError as exc:
+                if hasattr(graph, "reset"):
+                    graph.reset()
                 if "captur" not in str(exc).lower():
                     raise
                 self._capture_disabled = True
                 logger.warning("Disabling MiniCPM-o 5.5 %s graph capture: %s", self.name, exc)
-            finally:
-                current.wait_stream(self._stream)
-            if self._capture_disabled:
                 return fn(*args)
+            except BaseException:
+                if hasattr(graph, "reset"):
+                    graph.reset()
+                raise
             entry = self._graphs[signature] = _Replay(graph, buffers, outputs)
             logger.info(
                 "Captured MiniCPM-o 5.5 %s graph %s (%d/%d)",

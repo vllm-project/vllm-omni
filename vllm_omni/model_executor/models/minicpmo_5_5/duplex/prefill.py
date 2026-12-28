@@ -32,19 +32,28 @@ def _eligible_prefill(groups, tokens, lengths=()):
                 group.num_prefills != batch
                 or group.num_prefill_tokens != tokens
                 or group.num_decodes
+                or getattr(group, "num_decode_tokens", 0)
                 or group.num_spec_decodes
+                or getattr(group, "num_spec_decode_tokens", 0)
                 or group.checkpoint is not None
                 or getattr(group, "flashinfer_checkpoint_plan", None) is not None
                 or group.aiter_prefill_metadata is not None
                 or group.write_pos_d is not None
+                or getattr(group, "is_flush_d", None) is not None
+                or getattr(group, "replayssm_seq_lens_d", None) is not None
+                or getattr(group, "non_spec_query_lens_cpu", None) is not None
             ):
                 return False
         elif isinstance(group, FlashAttentionMetadata):
             if (
                 group.causal is not True
                 or group.max_query_len != flash.max_query_len
+                or getattr(group, "max_dcp_context_kv_len", None) is not None
                 or group.dcp_context_kv_lens is not None
                 or group.mm_prefix_query_range_tensor is not None
+                or getattr(group, "rswa_prefix_lens", None) is not None
+                or getattr(group, "rswa_window", None) is not None
+                or getattr(group, "rswa_window_tensor", None) is not None
             ):
                 return False
         else:

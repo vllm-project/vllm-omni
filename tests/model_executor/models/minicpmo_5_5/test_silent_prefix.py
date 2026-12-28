@@ -105,3 +105,22 @@ def test_worker_only_reuses_matching_singleton_features():
     worker._stage_audio_embeddings_batch(batch)
     assert all(buffer() is None for buffer in previous)
     assert calls == [1, 1, 2]
+
+
+def test_silent_prefix_enabled_without_early_cpu_preprocessing(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+
+    def fake_init(self, stage_model, *, model_path, device, early_cpu_preprocessing=False):
+        self.processor = object()
+        self.thinker = SimpleNamespace()
+        self.device = device
+
+    monkeypatch.setattr(MiniCPMO45Stage0DuplexRuntime, "__init__", fake_init)
+    stage_model = SimpleNamespace(
+        vllm_config=SimpleNamespace(lora_config=None),
+        config=SimpleNamespace(duplex_cache_silent_prefix=True),
+    )
+    runtime = MiniCPMO55Stage0DuplexRuntime(stage_model, model_path="m", device="cpu", early_cpu_preprocessing=False)
+    assert runtime._cache_markers is False
+    assert runtime._silent_prefix is not None

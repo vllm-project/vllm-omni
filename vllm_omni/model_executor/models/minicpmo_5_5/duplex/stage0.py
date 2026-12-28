@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import astuple, dataclass
 from typing import Any
 
@@ -77,9 +78,8 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             raise ValueError("MiniCPM-o 5.5 requires a streaming processor")
         self.slot_ids = None
         self._marker_embeddings = {}
-        self._cache_markers = (
-            early_cpu_preprocessing and getattr(getattr(stage_model, "vllm_config", None), "lora_config", None) is None
-        )
+        no_lora = getattr(getattr(stage_model, "vllm_config", None), "lora_config", None) is None
+        self._cache_markers = early_cpu_preprocessing and no_lora
         config = getattr(stage_model, "config", None)
         self._scaled_jpeg = getattr(config, "duplex_scaled_jpeg", False) is True
         self._overlap_camera_decode = self._scaled_jpeg
@@ -88,7 +88,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._camera_graphs = UnitGraphs("camera resize", 8)
         self._cache_ref_audio = getattr(config, "duplex_cache_ref_audio", False) is True
 
-        if self._cache_markers and getattr(config, "duplex_cache_silent_prefix", False) is True:
+        if no_lora and getattr(config, "duplex_cache_silent_prefix", False) is True:
             from .silent_prefix import SilentPrefix
 
             self._silent_prefix = SilentPrefix()
@@ -177,10 +177,17 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         return super()._decode_video_frames_payload(payload, lazy_jpeg=self._scaled_jpeg)
 
     def _preprocess_frames(self, frames: list[Image.Image]) -> list[dict]:
-        return [
-            prepare_frame(frame, scaled_jpeg=self._scaled_jpeg, pinned_bytes=self._pinned_camera_bytes)
-            for frame in frames
-        ]
+        device = torch.device(self.device) if getattr(self, "device", None) is not None else None
+        ctx = (
+            torch.cuda.device(device)
+            if self._pinned_camera_bytes and device is not None and device.type == "cuda"
+            else nullcontext()
+        )
+        with ctx:
+            return [
+                prepare_frame(frame, scaled_jpeg=self._scaled_jpeg, pinned_bytes=self._pinned_camera_bytes)
+                for frame in frames
+            ]
 
     def _upload_camera_frame(self, frame):
         if self._camera_lut is None:

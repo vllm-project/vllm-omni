@@ -31,10 +31,21 @@ def _istft(magnitude: torch.Tensor, phase: torch.Tensor, window: torch.Tensor, h
 class _Flow:
     def __init__(self, flow):
         self.flow = flow
-        self.graphs = UnitGraphs("causal Flow", 96)
+        self.graphs = UnitGraphs("causal Flow", 192)
 
     def inference_chunk(self, token, spk, cache, last_chunk, n_timesteps):
         names = tuple(cache)
+        values = tuple(cache.values())
+        if not (
+            isinstance(token, torch.Tensor)
+            and token.is_cuda
+            and isinstance(spk, torch.Tensor)
+            and spk.is_cuda
+            and all(isinstance(v, torch.Tensor) and v.is_cuda for v in values)
+        ):
+            return self.flow.inference_chunk(
+                token=token, spk=spk, cache=cache, last_chunk=last_chunk, n_timesteps=n_timesteps
+            )
 
         def forward(ids, speaker, *history):
             mel, updated = self.flow.inference_chunk(
@@ -46,7 +57,7 @@ class _Flow:
             )
             return mel, *(updated[name] for name in names)
 
-        mel, *history = self.graphs.run((names, last_chunk, n_timesteps), forward, token, spk, *cache.values())
+        mel, *history = self.graphs.run((names, last_chunk, n_timesteps), forward, token, spk, *values)
         return mel, dict(zip(names, history, strict=True))
 
 

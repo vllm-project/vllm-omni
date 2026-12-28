@@ -121,15 +121,31 @@ def encode_uniform_frames(model, pixels, sizes, graphs):
     """Run the native ViT with a fixed grid. All patches are valid, including after merging."""
     h, w = sizes[0].tolist()
     split = model.config.insert_layer_id + 1
-    if split <= 0 or sizes.tolist() != [[h, w]] * len(pixels) or any(p.shape[-1] != 14 * h * w for p in pixels):
+    merger = getattr(model, "vit_merger", None)
+    if (
+        split <= 0
+        or h <= 0
+        or w <= 0
+        or h % 4 != 0
+        or w % 4 != 0
+        or getattr(merger, "window_kernel_size", (2, 2)) != (2, 2)
+        or sizes.tolist() != [[h, w]] * len(pixels)
+        or any(p.shape[-1] != 14 * h * w for p in pixels)
+        or merger is None
+    ):
         return None
+    patch_weight = getattr(
+        getattr(getattr(getattr(model, "vpm", None), "embeddings", None), "patch_embedding", None), "weight", None
+    )
+    target_dtype = patch_weight.dtype if isinstance(patch_weight, torch.Tensor) else None
 
     def encode(batch, grid):
+        if target_dtype is not None and batch.dtype != target_dtype:
+            batch = batch.to(dtype=target_dtype)
         mask = torch.ones((len(batch), 1, h * w), dtype=torch.bool, device=batch.device)
         hidden = model.vpm.embeddings(batch, patch_attention_mask=mask, tgt_sizes=grid)
         layers = model.vpm.encoder.layers
         hidden = model._run_vpm_layers(layers[:split], hidden, None, None)
-        merger = model.vit_merger
         merged = []
         for frame in hidden:
             frame = frame + merger._apply_window_attention(merger.layer_norm1(frame), h, w)

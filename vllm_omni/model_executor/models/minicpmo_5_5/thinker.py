@@ -94,7 +94,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     supports_mrv2_prefix_cache_outputs = False
     supports_encoder_tp_data = True
     _colocated_npu_duplex = False
-    _listen_at_unit_start_only = True
     talker = None
     prefer_model_sampler = True
     have_multimodal_outputs = True

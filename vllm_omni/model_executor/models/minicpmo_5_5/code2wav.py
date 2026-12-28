@@ -108,10 +108,12 @@ class CausalVocoder:
             for _ in range(3):
                 self._start_turn(decoder, reference)
                 pending = [SILENCE_CODE] * lookahead
-                for i in range(4):
-                    for n in (self._stream_block_frames, CODES_PER_SECOND - self._stream_block_frames):
-                        pending.extend([SILENCE_CODE] * n)
-                        self._render(decoder, pending, i > 0 or n != self._stream_block_frames, False, unit_frames=n)
+                for flushed, n in (
+                    (False, self._stream_block_frames),
+                    (True, CODES_PER_SECOND - self._stream_block_frames),
+                ):
+                    pending.extend([SILENCE_CODE] * n)
+                    self._render(decoder, pending, flushed, False, unit_frames=n)
         self.evict_prompt("", reference)
 
     def _size_solver_workspace(self) -> None:
@@ -128,12 +130,21 @@ class CausalVocoder:
         if self._setup is not None and self._setup[0] == path:
             self._setup = None
 
-    @staticmethod
-    def _clone_cache(cache):
-        return {
-            name: value.clone(memory_format=torch.contiguous_format) if isinstance(value, torch.Tensor) else copy(value)
-            for name, value in cache.items()
-        }
+    @classmethod
+    def _clone_value(cls, value):
+        if isinstance(value, torch.Tensor):
+            return value.clone(memory_format=torch.contiguous_format)
+        if isinstance(value, dict):
+            return {k: cls._clone_value(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [cls._clone_value(v) for v in value]
+        if type(value) is tuple:
+            return tuple(cls._clone_value(v) for v in value)
+        return copy(value)
+
+    @classmethod
+    def _clone_cache(cls, cache):
+        return {name: cls._clone_value(value) for name, value in cache.items()}
 
     def _start_turn(self, decoder, prompt: str) -> None:
         if self._cache_setup and self._setup is not None and self._setup[0] == prompt:
@@ -167,12 +178,16 @@ class CausalVocoder:
         pending.extend(item.tokens.tolist())
         partial = 0
         unit_frames = CODES_PER_SECOND
+        flush_partial = False
         if self._stream_block_frames < CODES_PER_SECOND:
             if item.previous is not None and item.previous.token2wav.partial_frames:
                 unit_frames -= item.previous.token2wav.partial_frames
+                flush_partial = bool(getattr(item, "tts_is_last_chunk", False)) and not item.last_chunk
             elif not item.last_chunk and not item.tts_is_last_chunk and len(item.tokens) == self._stream_block_frames:
                 partial = unit_frames = self._stream_block_frames
-        audio = self._render(decoder, pending, flushed, item.last_chunk, unit_frames=unit_frames)
+        audio = self._render(
+            decoder, pending, flushed, item.last_chunk, unit_frames=unit_frames, flush_partial=flush_partial
+        )
         if not item.last_chunk:
             self._isolate_flow_cache(decoder)
         state = _TurnState(
@@ -201,12 +216,22 @@ class CausalVocoder:
                 decoder.stream_cache[key] = value.clone(memory_format=torch.contiguous_format)
 
     def _render(
-        self, decoder, pending: list[int], flushed: bool, final: bool, *, unit_frames: int = CODES_PER_SECOND
+        self,
+        decoder,
+        pending: list[int],
+        flushed: bool,
+        final: bool,
+        *,
+        unit_frames: int = CODES_PER_SECOND,
+        flush_partial: bool = False,
     ) -> torch.Tensor:
         lookahead = decoder.flow.pre_lookahead_len
         block = unit_frames + lookahead
         parts = []
-        while len(pending) >= (block if flushed or final or parts else self._first_flush_min):
+        threshold = lookahead + 1 if flush_partial else None
+        while len(pending) >= (
+            threshold if threshold is not None else (block if flushed or final or parts else self._first_flush_min)
+        ):
             codes = pending[:block]
             parts.append(decoder.stream(codes, last_chunk=False, return_waveform=True))
             del pending[: len(codes) - lookahead]
@@ -215,12 +240,15 @@ class CausalVocoder:
                 pending.extend([SILENCE_CODE] * (8 - len(pending)))
             parts.append(decoder.stream(pending.copy(), last_chunk=True, return_waveform=True))
             pending.clear()
+        target = unit_frames * (SAMPLE_RATE // CODES_PER_SECOND)
         if not parts:
+            if flush_partial and flushed:
+                return torch.zeros(target, dtype=torch.float32)
             return torch.empty(0, dtype=torch.float32)
         audio = torch.cat([torch.as_tensor(wave, dtype=torch.float32).flatten() for wave in parts])
-        target = unit_frames * (SAMPLE_RATE // CODES_PER_SECOND)
         if not final and 0 < audio.numel() < target:
-            audio = torch.nn.functional.pad(audio, (target - audio.numel(), 0))
+            pad = (0, target - audio.numel()) if flush_partial else (target - audio.numel(), 0)
+            audio = torch.nn.functional.pad(audio, pad)
         return audio
 
 

@@ -110,3 +110,34 @@ def test_prefill_graph_distinguishes_padding_alias_from_absent_mask():
         torch.testing.assert_close(actual, embeds.masked_fill(padding[:, None], 0))
         ctx.is_padding = None
         torch.testing.assert_close(graphs.run(model, embeds, positions), embeds + 1)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_unit_graphs_cuda_shared_pool_and_stream_isolation():
+    graphs = UnitGraphs("cuda unit test", 4)
+    x = torch.arange(16, dtype=torch.float32, device="cuda")
+    y = torch.arange(32, dtype=torch.float32, device="cuda")
+
+    def scale(t, factor):
+        return (t * factor + 1.0,)
+
+    for step in range(4):
+        src = x + step
+        (out,) = graphs.run("a", lambda t: scale(t, 2.0), src)
+        torch.testing.assert_close(out, src * 2.0 + 1.0)
+    pool_after_first = graphs._pool
+    assert pool_after_first is not None and len(graphs._graphs) == 1
+
+    for step in range(4):
+        src = y + step
+        (out,) = graphs.run("b", lambda t: scale(t, 3.0), src)
+        torch.testing.assert_close(out, src * 3.0 + 1.0)
+    assert graphs._pool is pool_after_first and len(graphs._graphs) == 2
+
+    for step in range(2):
+        graphs.run("fail", lambda t: (t + 1.0,), x)
+    with pytest.raises(ValueError, match="boom"):
+        graphs.run("fail", lambda t: (_ for _ in ()).throw(ValueError("boom")), x)
+    assert not graphs._capture_disabled
+    (replayed,) = graphs.run("a", lambda t: scale(t, 2.0), x + 10.0)
+    torch.testing.assert_close(replayed, (x + 10.0) * 2.0 + 1.0)

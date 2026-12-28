@@ -113,6 +113,14 @@ def test_prefill_eligibility_requires_known_layout_and_stateless_metadata(prefil
     assert not _eligible_prefill([mixed, gdn], 48, (17, 31))
     assert not _eligible_prefill([mixed, gdn], 48, (17, 32))
     assert not _eligible_prefill([replace(mixed, max_query_len=47), gdn], 48, (1, 47))
+    assert not _eligible_prefill([flash, replace(gdn, num_decode_tokens=1)], 48)
+    assert not _eligible_prefill([flash, replace(gdn, num_spec_decode_tokens=1)], 48)
+    if hasattr(flash, "max_dcp_context_kv_len"):
+        assert not _eligible_prefill([replace(flash, max_dcp_context_kv_len=8), gdn], 48)
+    if hasattr(flash, "rswa_prefix_lens"):
+        assert not _eligible_prefill([replace(flash, rswa_prefix_lens=torch.zeros(2, dtype=torch.int32)), gdn], 48)
+    if hasattr(flash, "rswa_window"):
+        assert not _eligible_prefill([replace(flash, rswa_window=64), gdn], 48)
 
 
 def test_prefill_key_distinguishes_aliased_padding(prefill_metadata, monkeypatch, mocker):
@@ -147,7 +155,7 @@ def test_unit_graph_fences_capture_and_restores_gc(monkeypatch, mocker, fail_cap
     caller, side, graph = mocker.Mock(), mocker.Mock(), mocker.Mock()
     caller.wait_stream.side_effect = lambda stream: order.append(("join", stream))
     side.wait_stream.side_effect = lambda stream: order.append(("wait", stream))
-    graph.capture_begin.side_effect = lambda **kwargs: order.append(("begin", gc.isenabled()))
+    graph.capture_begin.side_effect = lambda **kwargs: order.append(("begin", gc.isenabled(), kwargs.get("pool")))
 
     def end():
         order.append(("end", gc.isenabled()))
@@ -161,6 +169,7 @@ def test_unit_graph_fences_capture_and_restores_gc(monkeypatch, mocker, fail_cap
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: side)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: "pool0")
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
     graphs = UnitGraphs("test", 1)
 
@@ -179,11 +188,120 @@ def test_unit_graph_fences_capture_and_restores_gc(monkeypatch, mocker, fail_cap
         (gc.enable if enabled else gc.disable)()
     assert order == [
         ("forward", True),
-        ("forward", True),
         ("wait", caller),
-        ("begin", False),
+        ("forward", True),
+        ("join", side),
+        ("wait", caller),
+        ("begin", False, "pool0"),
         ("forward", False),
         ("end", False),
         ("join", side),
         ("forward" if fail_capture else "replay", True),
     ]
+    assert graph.reset.call_count == (1 if fail_capture else 0)
+
+
+def test_unit_graph_shares_pool_preserves_inner_error_and_checks_all_cuda_args(monkeypatch, mocker):
+    caller, side = mocker.Mock(), mocker.Mock()
+    pools = []
+    graphs_created = []
+
+    def make_graph():
+        g = mocker.Mock()
+        g.capture_end.side_effect = lambda: (_ for _ in ()).throw(RuntimeError("previous error during capture"))
+        graphs_created.append(g)
+        return g
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: side)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (pools.append(f"p{len(pools)}"), pools[-1])[1])
+
+    class FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    def cuda_one():
+        return torch.ones(1).as_subclass(FakeCudaTensor)
+
+    unit = UnitGraphs("test", 4)
+    assert unit.run("cpu", lambda a, b: (a,), cuda_one(), torch.ones(1))[0].item() == 1.0
+    assert not unit._seen
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: mocker.Mock())
+    for key in ("k1", "k2"):
+        for _ in range(3):
+            unit.run(key, lambda x: (x,), cuda_one())
+    assert pools == ["p0"] and len(unit._graphs) == 2
+
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", make_graph)
+    for _ in range(2):
+        unit.run("err", lambda x: (x,), cuda_one())
+    with pytest.raises(ValueError, match="inner failure"):
+        unit.run("err", lambda x: (_ for _ in ()).throw(ValueError("inner failure")), cuda_one())
+    assert not unit._capture_disabled
+    assert graphs_created[-1].reset.call_count == 1
+
+
+def test_flow_graph_limit_and_non_tensor_cache_fallback():
+    from vllm_omni.model_executor.models.minicpmo_5_5.causal_graphs import _Flow
+
+    eager_calls = []
+
+    class FakeFlow:
+        def inference_chunk(self, *, token, spk, cache, last_chunk, n_timesteps):
+            eager_calls.append((cache, last_chunk, n_timesteps))
+            return torch.zeros(1), cache
+
+    wrapped = _Flow(FakeFlow())
+    assert wrapped.graphs.limit >= 192
+    cache = {"a": torch.zeros(1), "step": 3}
+    mel, updated = wrapped.inference_chunk(torch.zeros(1), torch.zeros(1), cache, False, 10)
+    assert mel.shape == (1,) and updated == cache
+    assert len(eager_calls) == 1 and not wrapped.graphs._seen
+
+
+def test_vision_graph_guards_grid_divisibility_and_casts_dtype():
+    frames = [torch.zeros(3, 14, 14 * 6 * 8, dtype=torch.float32)]
+    model = SimpleNamespace(
+        config=SimpleNamespace(insert_layer_id=0),
+        vit_merger=SimpleNamespace(window_kernel_size=(2, 2)),
+    )
+    assert encode_uniform_frames(model, frames, torch.tensor([[6, 8]]), UnitGraphs("test", 1)) is None
+
+    frames4 = [torch.zeros(3, 14, 14 * 4 * 4, dtype=torch.float32)]
+    bad_kernel = SimpleNamespace(
+        config=SimpleNamespace(insert_layer_id=0),
+        vit_merger=SimpleNamespace(window_kernel_size=(4, 4)),
+    )
+    assert encode_uniform_frames(bad_kernel, frames4, torch.tensor([[4, 4]]), UnitGraphs("test", 1)) is None
+
+    seen_dtypes = []
+
+    class Embeddings:
+        patch_embedding = SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16))
+
+        def __call__(self, batch, *, patch_attention_mask, tgt_sizes):
+            seen_dtypes.append(batch.dtype)
+            return torch.zeros((len(batch), 16, 4), dtype=batch.dtype)
+
+    full_model = SimpleNamespace(
+        config=SimpleNamespace(insert_layer_id=0),
+        vpm=SimpleNamespace(
+            embeddings=Embeddings(),
+            encoder=SimpleNamespace(layers=[object(), object()]),
+            post_layernorm=lambda x: x,
+        ),
+        vit_merger=SimpleNamespace(
+            window_kernel_size=(2, 2),
+            layer_norm1=lambda x: x,
+            _apply_window_attention=lambda x, h, w: x,
+            _apply_mlp_downsample=lambda x, h, w: x,
+        ),
+        _run_vpm_layers=lambda layers, x, mask, varlen: x,
+        merger=lambda x, sizes: [x[0]],
+    )
+    out = encode_uniform_frames(full_model, frames4, torch.tensor([[4, 4]]), UnitGraphs("test", 1))
+    assert out is not None and seen_dtypes == [torch.bfloat16]

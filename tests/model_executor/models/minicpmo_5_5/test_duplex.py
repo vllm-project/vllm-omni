@@ -836,3 +836,28 @@ def test_graph_sampler_keeps_tool_tokens_private_and_rejects_overflow(with_graph
     values[5] = torch.finfo(values.dtype).max
     with pytest.raises(FloatingPointError, match="sampling"):
         sampler.text(values, DuplexOptions(temperature=0.5), [], (), None, graphs)
+
+
+def test_preprocess_frames_binds_cuda_device_for_pinned_bytes(monkeypatch):
+    from contextlib import contextmanager
+
+    from PIL import Image
+
+    import vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 as stage0_mod
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+
+    bound = []
+
+    @contextmanager
+    def fake_cuda_device(dev):
+        bound.append(dev)
+        yield
+
+    worker = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+    worker._scaled_jpeg = True
+    worker._pinned_camera_bytes = True
+    worker.device = "cuda:1"
+    monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(stage0_mod, "prepare_frame", lambda frame, **kw: {"ok": True})
+    assert worker._preprocess_frames([Image.new("RGB", (64, 64))]) == [{"ok": True}]
+    assert bound == [torch.device("cuda:1")]
