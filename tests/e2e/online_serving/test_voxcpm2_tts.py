@@ -30,6 +30,10 @@ _MIN_AUDIO_BYTES = 40_000
 TRANSCRIPT_MODEL = os.environ.get("VOXCPM2_TRANSCRIPT_MODEL", "small")
 
 
+def _dummy_decode_budget(run_level: str) -> dict[str, int]:
+    return {"max_new_tokens": 64} if run_level == "core_model" else {}
+
+
 def get_prompt(prompt_type="text"):
     """English prompt for zero-shot TTS (Whisper-friendly for advanced_model accuracy)."""
     prompts = {
@@ -54,7 +58,7 @@ tts_server_params = [
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
-def test_text_to_audio_001(omni_server, online_client) -> None:
+def test_text_to_audio_001(omni_server, online_client, run_level: str) -> None:
     """
     Test zero-shot text-to-audio via OpenAI API.
     Deploy Setting: voxcpm2.yaml
@@ -72,6 +76,7 @@ def test_text_to_audio_001(omni_server, online_client) -> None:
         "voice": "default",
         "min_audio_bytes": _MIN_AUDIO_BYTES,
         "transcript_model": TRANSCRIPT_MODEL,
+        **_dummy_decode_budget(run_level),
     }
     responses = online_client.send_audio_speech_request(request_config, request_num=MAX_CONCURRENT)
     for response in responses:
@@ -82,7 +87,7 @@ def test_text_to_audio_001(omni_server, online_client) -> None:
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
-def test_text_to_audio_002(omni_server, online_client) -> None:
+def test_text_to_audio_002(omni_server, online_client, run_level: str) -> None:
     """
     Test zero-shot streaming text-to-audio via OpenAI API.
     Deploy Setting: voxcpm2.yaml
@@ -101,6 +106,7 @@ def test_text_to_audio_002(omni_server, online_client) -> None:
         "voice": "default",
         "min_audio_bytes": _MIN_AUDIO_BYTES,
         "transcript_model": TRANSCRIPT_MODEL,
+        **_dummy_decode_budget(run_level),
     }
     responses = online_client.send_audio_speech_request(request_config)
     for response in responses:
