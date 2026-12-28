@@ -592,11 +592,27 @@ def native_g16_moe(
 
     if gather:
         x = x.index_select(0, routing.token_indices.long())
-    inverse = inv_smooth.index_select(0, routing.expert_indices.long())[:, : x.shape[-1]]
-    values = (x.float() * inverse).bfloat16().contiguous()
-    if values.shape[-1] != inv_smooth.shape[-1]:
-        values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
-    scale = (group_scale.float() * channel_scale[..., None]).transpose(1, 2).contiguous().bfloat16()
+    hidden = x.shape[-1]
+    padded_hidden = inv_smooth.shape[-1]
+    values = torch.empty((x.shape[0], padded_hidden), dtype=torch.bfloat16, device=x.device)
+    for start in range(0, x.shape[0], 4096):
+        stop = min(start + 4096, x.shape[0])
+        inverse = inv_smooth.index_select(0, routing.expert_indices[start:stop].long())[:, :hidden]
+        values[start:stop, :hidden] = (x[start:stop].float() * inverse).bfloat16()
+    if padded_hidden != hidden:
+        values[:, hidden:] = 0
+    experts = group_scale.shape[0]
+    scale = torch.empty(
+        (experts, group_scale.shape[-1], channel_scale.shape[-1]), dtype=torch.bfloat16, device=x.device
+    )
+    for first in range(0, experts, 64):
+        stop = min(first + 64, experts)
+        scale[first:stop] = (
+            (group_scale[first:stop].float() * channel_scale[first:stop][..., None])
+            .transpose(1, 2)
+            .contiguous()
+            .bfloat16()
+        )
     return torch_npu.npu_grouped_matmul(
         [values],
         [weight],
