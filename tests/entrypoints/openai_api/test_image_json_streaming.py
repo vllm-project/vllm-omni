@@ -94,20 +94,37 @@ def test_framed_image_json_response_streams_chunks_and_matches_orjson():
 
 def test_framed_image_json_response_falls_back_on_duplicate_marker():
     orjson = pytest.importorskip("orjson")
+    from starlette.responses import Response
+
     b64 = base64.b64encode(b"payload")
     marker = "__dup_marker__"
     model = ImageGenerationResponse(
         created=1700000000,
-        data=[ImageData(b64_json=marker, revised_prompt=f"contains {marker}")],
+        data=[ImageData(b64_json=marker, revised_prompt=marker)],
         output_format="png",
         size="16x16",
     )
+    plain_model = ImageGenerationResponse(
+        created=1700000000,
+        data=[ImageData(b64_json=b64.decode("ascii"), revised_prompt=marker)],
+        output_format="png",
+        size="16x16",
+    )
+    expected = orjson.dumps(plain_model.model_dump(mode="json"))
+
+    assert orjson.dumps(model.model_dump(mode="json")).count(b'"' + marker.encode("ascii") + b'"') == 2
     resp = api_server._image_json_response(model, b64_payloads={marker: b64}, chunk_bytes=16)
+    assert isinstance(resp, Response)
+    assert not isinstance(resp, api_server._FramedImageJsonResponse)
+    assert model.data[0].b64_json == b64.decode("ascii")
+
     status, _, chunks = asyncio.run(_collect_asgi_response(resp))
+    body = b"".join(chunks)
     assert status == 200
-    parsed = orjson.loads(b"".join(chunks))
+    assert body == expected
+    parsed = orjson.loads(body)
     assert parsed["data"][0]["b64_json"] == b64.decode("ascii")
-    assert parsed["data"][0]["revised_prompt"] == f"contains {marker}"
+    assert parsed["data"][0]["revised_prompt"] == marker
 
 
 def test_framed_image_json_response_head_request_sends_empty_body():
