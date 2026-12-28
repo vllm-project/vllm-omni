@@ -279,7 +279,7 @@ async def test_build_prompt_tags_live_anchor_and_skips_prime_and_own_reference(m
         return {"additional_information": {}}
 
     fake_talker = types.ModuleType("vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker")
-    fake_talker.build_voxcpm2_prompt = fake_build_voxcpm2_prompt
+    setattr(fake_talker, "build_voxcpm2_prompt", fake_build_voxcpm2_prompt)
     monkeypatch.setitem(sys.modules, "vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker", fake_talker)
 
     class _Server:
