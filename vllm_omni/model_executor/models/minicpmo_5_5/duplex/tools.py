@@ -51,8 +51,12 @@ class ToolProtocol:
     def __init__(self, tokenizer, codec):
         self.tokenizer = tokenizer
         self.codec = codec
-        self.serializer = codec.get_o5_tool_serializer("minicpm4_xml")
-        self.ordinary = codec.O5OrdinaryTokenizer(tokenizer)
+        if hasattr(codec, "get_tool_serializer"):
+            self.serializer = codec.get_tool_serializer("minicpm4_xml")
+            self.ordinary = codec.OrdinaryTokenizer(tokenizer)
+        else:
+            self.serializer = codec.get_o5_tool_serializer("minicpm4_xml")
+            self.ordinary = codec.O5OrdinaryTokenizer(tokenizer)
         self.start = self.token("<tool_call>")
         self.end = self.token("</tool_call>")
         try:

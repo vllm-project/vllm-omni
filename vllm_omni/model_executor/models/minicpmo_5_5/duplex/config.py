@@ -17,7 +17,7 @@ class DuplexOptions(BaseModel):
     repetition_penalty: float = Field(1.05, gt=0)
     repetition_window_size: int = Field(512, ge=0)
     length_penalty: float = Field(1.0, gt=0)
-    max_new_speak_tokens_per_chunk: int = Field(20, ge=2)
+    max_new_speak_tokens_per_chunk: int = Field(20, ge=3)
     force_listen_count: int = Field(0, ge=0)
     ls_decision_mode: Literal["binary", "binary_sample"] = "binary"
     ls_speak_threshold: float = Field(0.3, ge=0, le=1)

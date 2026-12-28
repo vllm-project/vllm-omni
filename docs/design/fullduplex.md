@@ -2878,7 +2878,8 @@ reuse the MiniCPM-o 4.5 transport and session lifecycle.
 frame grid and, when `slot_protocol` is enabled, for the slot boundaries
 that Stage 0 inserts. Consecutive frames share one video slot. Without
 tools, the next append closes the previous spoken slot. Forced listening
-counts from the start of the session across turn boundaries.
+counts from the start of the current epoch across natural turn boundaries.
+A forced interruption starts a fresh epoch and restarts the count.
 
 MiniCPM-o 5.5 advertises `tool_mode: declared`. Tool sessions require
 `slot_protocol`. The Thinker closes the spoken slot within the unit and
@@ -2887,7 +2888,10 @@ Talker. Repetition and length penalties apply only to spoken text.
 `ToolStream` carries unfinished XML into the next unit only when the
 non-spoken budget runs out. It discards incomplete calls on abort,
 no-action or EOS and validates completed calls against the declared
-schema before the session publishes them. The next accepted
+schema before the session publishes them. The tool adapter loads
+`get_tool_serializer` and `OrdinaryTokenizer` from the trusted checkpoint.
+It also accepts the earlier `get_o5_tool_serializer` and
+`O5OrdinaryTokenizer` exports. The next accepted
 observation carries queued tool events after the user input
 slots. `reconcile_submitted_runtime` removes only the events in that append.
 
@@ -2897,6 +2901,10 @@ same request. Each unit gets its own decode. When enabled, the input
 clock counts only the original samples in each unit, excluding padding.
 The original commit retains the byte reservation until the last unit
 settles or a submission fails. Only the last unit carries the commit ID.
+
+Tool start and result events supply context for the next decision. They
+preserve an ongoing spoken turn and leave Listen available after a closed
+turn. MiniCPM-o 4.5 retains its delegated backend response policy.
 
 The Thinker maps each frame grid to three Canvas M-RoPE axes and carries
 the position delta into decode. During preprocessing it stores the

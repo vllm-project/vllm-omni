@@ -44,6 +44,10 @@ def _grid_from_frame(frame: str) -> tuple[int, int]:
 
 
 def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) -> DuplexOptions:
+    if config.extra_body.get("realtime_tools") and (
+        config.initial_user_text or config.extra_body.get("duplex_initial_user_text")
+    ):
+        raise DuplexRuntimeConfigError("MiniCPM-o 5.5 tools do not support initial_user_text")
     if config.extra_body.get("sliding_window_mode", "off") != "off":
         raise DuplexRuntimeConfigError(
             "MiniCPM-o 5.5 hybrid attention requires sliding_window_mode=off",

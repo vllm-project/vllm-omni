@@ -55,6 +55,8 @@ class DuplexSlotTokenIds:
 
 
 class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
+    _backend_text_opens_turn = False
+
     def __init__(self, stage_model, *, model_path: str, device: str):
         super().__init__(stage_model, model_path=model_path, device=device)
         if self.processor is None:

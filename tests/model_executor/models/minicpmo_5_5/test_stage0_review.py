@@ -14,7 +14,10 @@ from tests.engine.duplex.test_session_runner import append_audio, close_harness,
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    MiniCPMO45Stage0DuplexRuntime,
+    _MiniCPMO45Stage0SessionState,
+)
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY, DuplexOptions
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.geometry import frame_grid, merged_grid, vision_embedding_count
@@ -29,8 +32,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.fixture
-def worker():
-    runtime = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+def worker(request):
+    runtime = object.__new__(getattr(request, "param", MiniCPMO55Stage0DuplexRuntime))
     runtime.stage_model = runtime.thinker = runtime.tokenizer = None
     runtime.processor = object()
     runtime.unit_token_id, runtime.unit_end_token_id = 1, 2
@@ -200,3 +203,28 @@ def test_frame_embedding_geometry(worker, size, shape):
     assert count == vision_embedding_count(grid) == shape[0] * shape[1]
     canvas = Canvas.build(0, 0, [3, *([0] * count), 4], [grid], 3, 4)
     assert canvas.positions[1:, -1].tolist() == list(shape)
+
+
+@pytest.mark.parametrize("ended", [False, True])
+@pytest.mark.parametrize("worker", [MiniCPMO45Stage0DuplexRuntime, MiniCPMO55Stage0DuplexRuntime], indirect=True)
+def test_backend_text_turn_policy(worker, ended):
+    state = _MiniCPMO45Stage0SessionState(session_id="s")
+    state.options = DuplexOptions()
+    state.tools_enabled = True
+    state.current_turn_ended = ended
+    worker._model_device = lambda: "cpu"
+    worker._token_embedder = lambda: lambda ids: ids[:, None]
+    worker._streaming_chunk_size = lambda processor: 16560 if state.audio_encoder_chunk_idx == 0 else 16000
+    for seq, events in enumerate(([20, 21], [], [20, 22]), 1):
+        payload = {"audio": pybase64.b64encode(bytes(16000 * 4)).decode(), "format": "pcm_f32le"}
+        steps = worker._stage_prefill_steps(
+            state, worker._decode_audio_payload(payload), seq=seq, text_token_ids=events
+        )
+        next(steps)
+        with pytest.raises(StopIteration) as done:
+            steps.send(torch.full((10, 1), 7))
+        if isinstance(worker, MiniCPMO55Stage0DuplexRuntime):
+            assert done.value.value["input_token_ids"][-len(events) - 1 :] == [*events, 15]
+            assert state.current_turn_ended is ended
+        else:
+            assert not state.current_turn_ended

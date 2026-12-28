@@ -40,8 +40,8 @@ def plugin():
         deserialize_tool_call=lambda *args: SimpleNamespace(function=SimpleNamespace(arguments={}))
     )
     codec = SimpleNamespace(
-        get_o5_tool_serializer=lambda _: serializer,
-        O5OrdinaryTokenizer=lambda _: SimpleNamespace(
+        get_tool_serializer=lambda _: serializer,
+        OrdinaryTokenizer=lambda _: SimpleNamespace(
             decode_ordinary=lambda ids: bytes(ids).decode(), is_ordinary_token_id=lambda i: 32 <= i < 256
         ),
     )
@@ -49,6 +49,17 @@ def plugin():
     plugin.protocol = ToolProtocol(tokenizer, codec)
     plugin.data_plane.streams["r"] = ToolStream(plugin.protocol, {"lookup": object()})
     return plugin
+
+
+def test_legacy_tool_codec(plugin):
+    protocol = plugin.protocol
+    legacy = SimpleNamespace(
+        get_o5_tool_serializer=protocol.codec.get_tool_serializer,
+        O5OrdinaryTokenizer=protocol.codec.OrdinaryTokenizer,
+    )
+    restored = ToolProtocol(protocol.tokenizer, legacy)
+    assert restored.serializer is protocol.serializer
+    assert restored.ordinary.decode_ordinary([65]) == "A"
 
 
 def snapshot(ids, reason=None):

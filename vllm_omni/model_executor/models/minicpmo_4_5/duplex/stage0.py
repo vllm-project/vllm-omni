@@ -317,6 +317,7 @@ class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
     _reuse_running_vision = False
+    _backend_text_opens_turn = True
     unit_token_id: int = -1
     unit_end_token_id: int = -1
     listen_token_id: int = -1
@@ -1166,11 +1167,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         # frames accompanying silent audio must retain the OMNI speech gate:
         # otherwise every frame can re-open a completed conversation turn.
         if append_identity is None or state.pending_speech_append_identity != append_identity:
-            if has_text or text_token_ids:
+            if has_text or (text_token_ids and self._backend_text_opens_turn):
                 # Restore the previous window first, then apply this unit's text once.
                 state.observe_text_prefill(force_listen=force_listen, backend_result=bool(text_token_ids))
                 state.pending_speech_append_identity = append_identity
-            elif is_speech or (vision_only and num_frames) or prepend_text_token_ids:
+            elif is_speech or (vision_only and num_frames) or prepend_text_token_ids or text_token_ids:
                 state.pending_speech_context = True
                 state.pending_speech_append_identity = append_identity
         if interruption:

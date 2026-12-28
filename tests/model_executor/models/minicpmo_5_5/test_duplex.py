@@ -46,7 +46,7 @@ def test_canvas_chunked_prefill_and_decode():
 
 
 def test_canvas_positions_follow_batch_order_and_expire_after_forward():
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
     canvas = Canvas.build(0, 0, [2, 0, 0, 0, 0, 3], [(8, 8)], 2, 3)
     cache = OmniIntermediateBuffer(max_num_reqs=3)
@@ -168,11 +168,24 @@ async def test_session_sampling_overrides_and_reset():
     check(plugin.runtime_config_for_update(config, runtime), 4, 0.9)
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        DuplexSessionConfig(modalities=("text",), max_tokens=2),
+        DuplexSessionConfig(modalities=("text",), extra_body={"max_new_speak_tokens_per_chunk": 2}),
+    ],
+)
+async def test_reject_spoken_budget_without_room_for_turn_eos(config):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    with pytest.raises(DuplexRuntimeConfigError, match="max_new_speak_tokens_per_chunk"):
+        await plugin.prepare_runtime_config(config)
+
+
 @pytest.mark.parametrize("reset", [None, "inf"])
 @pytest.mark.parametrize("with_tools,default,overhead", [(False, 20, 0), (True, 24, 50)])
 async def test_session_token_budget_reset(reset, with_tools, default, overhead):
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
-    config = DuplexSessionConfig(modalities=("text",), max_tokens=2)
+    config = DuplexSessionConfig(modalities=("text",), max_tokens=3)
     runtime = await plugin.prepare_runtime_config(config)
     if with_tools:
         tools = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
@@ -180,7 +193,7 @@ async def test_session_token_budget_reset(reset, with_tools, default, overhead):
         runtime[TOOLS] = tool_definitions(tools)
 
     for update, expected in [
-        ({"temperature": 0.5}, 2),
+        ({"temperature": 0.5}, 3),
         ({"max_output_tokens": reset}, default),
         ({"max_output_tokens": 4, "extra_body": {"max_new_speak_tokens_per_chunk": 7}}, 7),
     ]:
@@ -388,3 +401,14 @@ def test_slot_boundaries_preserve_embeddings(ids, expected):
     assert result["inputs_embeds"].flatten().tolist() == expected
     assert state.prepared_inputs_embeds is result["inputs_embeds"]
     assert state.prepared_result["num_input_tokens"] == len(expected)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_reject_initial_user_text_with_tools(legacy):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    extra: dict[str, object] = {"realtime_tools": [{"type": "function", "name": "ask"}]}
+    if legacy:
+        extra["duplex_initial_user_text"] = "hello"
+    config = DuplexSessionConfig(modalities=("text",), initial_user_text=None if legacy else "hello", extra_body=extra)
+    with pytest.raises(DuplexRuntimeConfigError, match="initial_user_text"):
+        await plugin.prepare_runtime_config(config)

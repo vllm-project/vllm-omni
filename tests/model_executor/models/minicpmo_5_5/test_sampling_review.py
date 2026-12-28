@@ -51,7 +51,7 @@ def model():
     return model
 
 
-@pytest.mark.parametrize("budget", [2, 24])
+@pytest.mark.parametrize("budget", [3, 24])
 def test_spoken_budget(budget):
     ids = [1]
     opts = DuplexOptions(temperature=0, max_new_speak_tokens_per_chunk=budget)
@@ -70,6 +70,11 @@ def test_same_spoken_limit_with_and_without_tools(model, row):
     scores[11] = 20
     assert model._sample_unit(scores, meta, row) == 11
     meta.output_token_ids[row].append(11)
+    assert model._sample_unit(scores, meta, row) == SAMPLER.chunk_eos
+    meta.output_token_ids[row] = [SAMPLER.speak]
+    scores[SAMPLER.turn_eos] = 200
+    assert model._sample_unit(scores, meta, row) == SAMPLER.turn_eos
+    meta.output_token_ids[row].append(SAMPLER.turn_eos)
     assert model._sample_unit(scores, meta, row) == SAMPLER.chunk_eos
 
 
