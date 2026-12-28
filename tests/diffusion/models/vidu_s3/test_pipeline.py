@@ -2826,15 +2826,29 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
     assert default_pipe.sm90_int8_kernel is False
 
 
-def test_dac_dilated_cpu_conv_matches_reference():
-    from vllm_omni.diffusion.models.vidu_s3.conditioning import ResidualUnit
+@pytest.mark.parametrize("arch", ["aarch64", "x86_64"])
+def test_dac_dilated_cpu_conv_matches_reference(monkeypatch, arch):
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning
 
-    layer = ResidualUnit(128, dilation=9).block[1].eval()
-    x = torch.randn(1, 128, 8000, generator=torch.Generator().manual_seed(42))
+    monkeypatch.setattr(conditioning.platform, "machine", lambda: arch)
+    native = torch.ops.aten.slow_conv_dilated2d.default
+    native_calls = []
+
+    def record_native(*args):
+        native_calls.append(torch.backends.mkldnn.enabled)
+        return native(*args)
+
+    monkeypatch.setattr(torch.ops.aten.slow_conv_dilated2d, "default", record_native)
+    layer = conditioning.ResidualUnit(128, dilation=9).block[1].eval()
+    length = 8000 if arch == "aarch64" else 128
+    x = torch.randn(1, 128, length, generator=torch.Generator().manual_seed(42))
     with torch.inference_mode():
-        actual = layer(x)
+        with torch.backends.mkldnn.flags(enabled=True):
+            actual = layer(x)
+            assert torch.backends.mkldnn.enabled
         with torch.backends.mkldnn.flags(enabled=False):
             expected = torch.nn.functional.conv1d(x, layer.weight, layer.bias, padding=27, dilation=9)
+    assert native_calls == ([True] if arch == "aarch64" else [])
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
 
@@ -3354,11 +3368,11 @@ def test_is_a3_resolves_only_the_selected_npu(monkeypatch):
         ("Ascend910B4", False, True, True, True),
         ("Ascend910B2", False, True, True, True),
         ("Ascend950DT", True, True, False, False),
-        ("Ascend910_9381", True, True, True, False),
+        ("Ascend910_9381", True, True, False, False),
         ("Ascend910_9382", True, True, True, False),
-        ("Ascend910_9391", True, True, True, False),
-        ("Ascend910_9392", True, True, True, False),
-        (" ASCEND910C ", True, True, True, False),
+        ("Ascend910_9391", True, True, False, False),
+        ("Ascend910_9392", True, True, False, False),
+        (" ASCEND910C ", True, True, False, False),
         ("Ascend910_9382", False, True, False, False),
         ("Ascend910_9382", True, False, False, False),
     ],
@@ -3396,6 +3410,7 @@ def test_npu_int8_dispatch(
     container.add_module("eligible", layer)
     container.add_module("ineligible", ineligible)
 
+    weight, weight_scale = layer.weight, layer.weight_scale
     before_bytes = sum(t.nbytes for t in layer.buffers())
     device = _DeviceDouble("npu", 0)
     gemm.prepare_quantized_weights(container, device, offline=offline)
@@ -3409,6 +3424,7 @@ def test_npu_int8_dispatch(
         assert layer(torch.zeros((0, 128), dtype=torch.bfloat16)).shape == (0, 64)
     else:
         assert layer._native_weight_t is None and layer._native_weight_scale is None
+        assert layer.weight is weight and layer.weight_scale is weight_scale
     assert ineligible._native_weight_scale is None
 
     layer(torch.zeros((2, 128), dtype=torch.bfloat16))
@@ -3427,7 +3443,7 @@ def test_npu_int8_dispatch(
 
 
 @pytest.mark.parametrize("placement", ["explicit_cpu", "load_oom", "encode_oom"])
-def test_avatar_dac_one_dnn_after_split_device_fallback(avatar_audio_pipeline, monkeypatch, placement):
+def test_avatar_dac_preserves_one_dnn_setting_after_fallback(avatar_audio_pipeline, monkeypatch, placement):
     from vllm_omni.diffusion.models.vidu_s3 import conditioning
 
     pipeline, _ = avatar_audio_pipeline
@@ -3471,7 +3487,7 @@ def test_avatar_dac_one_dnn_after_split_device_fallback(avatar_audio_pipeline, m
     assert loads == {"explicit_cpu": [cpu], "load_oom": [split, cpu], "encode_oom": [split]}[placement]
     pipeline.device = cpu
     pipeline.speech_encoder = lambda wave: wave.new_zeros((1, 33, 768))
-    expected_cpu = (cpu, False)
+    expected_cpu = (cpu, True)
     with torch.backends.mkldnn.flags(enabled=True):
         with pytest.raises(RuntimeError, match="CPU DAC failed"):
             pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)

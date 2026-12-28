@@ -27,7 +27,6 @@ import subprocess
 from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
-from threading import Lock
 
 import numpy as np
 import torch
@@ -526,9 +525,21 @@ class Snake1d(nn.Module):
 
 
 class _ExplicitPadConv1d(nn.Conv1d):
+    """Work around incorrect dilation-9 CPU convolution results on ARM64."""
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type != "cpu":
             return super().forward(x)
+        if x.dtype == torch.float32 and self.groups == 1 and torch.backends.mkldnn.enabled:
+            return torch.ops.aten.slow_conv_dilated2d.default(
+                x.unsqueeze(-2),
+                self.weight.unsqueeze(-2),
+                (1, self.kernel_size[0]),
+                self.bias,
+                (1, self.stride[0]),
+                (0, self.padding[0]),
+                (1, self.dilation[0]),
+            ).squeeze(-2)
         pad = self.padding[0]
         return F.conv1d(F.pad(x, (pad, pad)), self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
 
@@ -614,9 +625,6 @@ class DACEncoderWrapper(nn.Module):
         return self.proj_out(self.encoder(x))
 
 
-_CPU_DAC_BACKEND_LOCK = Lock()
-
-
 class DacAudioVAE(nn.Module):
     """48 kHz DAC audio VAE encoder for Vidu S3 Avatar conditioning."""
 
@@ -680,10 +688,6 @@ class DacAudioVAE(nn.Module):
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
         with ExitStack() as backend:
-            if self.device.type == "cpu":
-                backend.enter_context(_CPU_DAC_BACKEND_LOCK)
-                if torch.backends.mkldnn.enabled:
-                    backend.enter_context(torch.backends.mkldnn.flags(enabled=False))
             if current_omni_platform is not None and current_omni_platform.is_rocm():
                 backend.enter_context(
                     torch.backends.cudnn.flags(

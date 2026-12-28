@@ -40,15 +40,19 @@ def log_ascend_runtime_build() -> None:
     )
 
 
-def is_a3(device: torch.device) -> bool:
-    """Return whether the selected NPU reports an Ascend 910C family name."""
+def get_npu_device_name(device: torch.device) -> str:
+    """Return the normalized runtime name of the selected NPU."""
     if device.type != "npu":
-        return False
+        return ""
     import torch_npu
 
     index = torch_npu.npu.current_device() if device.index is None else device.index
-    name = str(torch_npu.npu.get_device_name(index)).strip().lower()
-    return name.startswith(("ascend910_93", "ascend910c"))
+    return str(torch_npu.npu.get_device_name(index)).strip().lower()
+
+
+def is_a3(device: torch.device) -> bool:
+    """Return whether the selected NPU reports an Ascend 910C family name."""
+    return get_npu_device_name(device).startswith(("ascend910_93", "ascend910c"))
 
 
 def is_a5(device: torch.device | None = None) -> bool:

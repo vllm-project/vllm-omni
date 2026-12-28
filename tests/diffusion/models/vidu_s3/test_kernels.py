@@ -103,10 +103,13 @@ def test_vidu_a3_int8_dispatch_on_device(device, monkeypatch, group_size, column
 
     native_calls = []
     fallback_calls = []
-    native = torch_npu.npu_weight_quant_batchmatmul
+    native = getattr(torch_npu, "npu_weight_quant_batchmatmul", None)
     fallback = torch_npu.npu_quant_matmul
+    name = torch_npu.npu.get_device_name(device.index).strip().lower()
+    expect_native = expect_native and name == "ascend910_9382" and callable(native)
 
     def record_native(*args, **kwargs):
+        assert callable(native)
         output = native(*args, **kwargs)
         native_calls.append(kwargs["antiquant_group_size"])
         return output
@@ -116,7 +119,8 @@ def test_vidu_a3_int8_dispatch_on_device(device, monkeypatch, group_size, column
         fallback_calls.append(kwargs["output_dtype"])
         return output
 
-    monkeypatch.setattr(torch_npu, "npu_weight_quant_batchmatmul", record_native)
+    if callable(native):
+        monkeypatch.setattr(torch_npu, "npu_weight_quant_batchmatmul", record_native)
     monkeypatch.setattr(torch_npu, "npu_quant_matmul", record_fallback)
     generator = torch.Generator().manual_seed(57)
     layer = Int8Linear(512, columns, group_size=group_size)

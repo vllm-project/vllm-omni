@@ -209,14 +209,17 @@ Inspect the frames for the reference character and beach background.
 
 ### Offline Avatar on 910C
 
-Set `task = "avatar"`. For offline Avatar and Editing on A3,
+Set `task = "avatar"`. For offline Avatar and Editing on `Ascend910_9382`,
 eligible INT8 projections in the Mini backbone and the Mini and Pro refiners
 use Ascend weight-quantized matmul with group size 64 or 128. The Pro backbone
-uses W4A8. The optional G16 cache is available on 910B only.
+uses W4A8. Other A3 device names use the groupwise INT8 path with the
+original checkpoint weights and scales. The optional G16 cache is available
+on 910B only.
 On the tested A3 host, oneDNN dilated CPU convolutions in the DAC audio
-encoder could produce non-finite values even on silence. The DAC encoder
-uses native convolutions when it runs on CPU and restores the process-wide
-oneDNN setting when encoding finishes.
+encoder could produce non-finite values even on silence. The affected
+dilation-9 FP32 convolutions on ARM64 CPUs use the native CPU kernel,
+including after a DAC fallback to CPU. The process-wide oneDNN setting is
+preserved.
 
 With the [official example assets](https://github.com/shengshu-ai/Vidu-S3/tree/main/assets)
 (`avatar_example_image.png` and `avatar_example_audio.wav`), the plain prompt
