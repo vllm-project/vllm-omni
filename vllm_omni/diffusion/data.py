@@ -48,7 +48,6 @@ from vllm_omni.diffusion.diffusion_kv.config import (
 from vllm_omni.diffusion.lora.manager import LoRABackend
 from vllm_omni.diffusion.media import DiffusionMediaOutput
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
-from vllm_omni.diffusion.models.dm1_flash import is_dm1_flash_config
 from vllm_omni.diffusion.utils.flow_matching import normalize_shift
 from vllm_omni.diffusion.utils.network_utils import is_port_available
 from vllm_omni.errors import client_error_metadata
@@ -970,7 +969,7 @@ def resolve_model_class_name(
     model_type = cfg.get("model_type")
     architectures = cfg.get("architectures") or []
 
-    from vllm_omni.diffusion.utils.hf_utils import _looks_like_flux3, _looks_like_hidream_o1
+    from vllm_omni.diffusion.utils.hf_utils import _looks_like_flux3, _looks_like_hidream_o1, is_dm1_flash_config
 
     if is_dm1_flash_config(cfg):
         return "DM1FlashPipeline"
@@ -2049,6 +2048,7 @@ class OmniDiffusionConfig:
         from vllm_omni.diffusion.utils.hf_utils import (
             _looks_like_flux3,
             get_diffusion_model_index,
+            is_dm1_flash_config,
             resolve_native_diffusion_model_class,
         )
 

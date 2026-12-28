@@ -9,8 +9,6 @@ from functools import lru_cache
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_file_to_dict
 
-from vllm_omni.diffusion.models.dm1_flash import is_dm1_flash_config
-
 logger = init_logger(__name__)
 
 DIFFUSION_MODEL_INDEX_FILES = (
@@ -109,6 +107,16 @@ def _looks_like_stable_audio_3(model_name: str) -> bool:
         return any(cond.get("type") == "t5gemma" for cond in model["conditioning"]["configs"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
+
+
+def is_dm1_flash_config(cfg: Mapping[str, object]) -> bool:
+    """Recognize the released policy without importing its model implementation."""
+    architectures = cfg.get("architectures")
+    return (
+        cfg.get("model_type") == "dm1_flash"
+        and isinstance(architectures, (list, tuple))
+        and "DM1FlashForCausalLM" in architectures
+    )
 
 
 def _looks_like_native_policy_or_praxis(model_name: str, *, revision: str | None = None) -> bool:

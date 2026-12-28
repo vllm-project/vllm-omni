@@ -9,7 +9,8 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
-from . import is_dm1_flash_config
+from vllm_omni.diffusion.utils.hf_utils import is_dm1_flash_config
+
 from .backbone import Backbone, rotary
 from .expert import Expert
 from .vision import Vision
