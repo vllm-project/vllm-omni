@@ -37,18 +37,34 @@ def test_profiler_endpoint_forwards_selected_stages(path: str, engine_method: st
     getattr(engine_client, engine_method).assert_awaited_once_with(stages=[1])
 
 
-def test_start_profile_endpoint_rejects_invalid_prefix_with_400() -> None:
-    engine_client = SimpleNamespace(start_profile=AsyncMock(side_effect=ValueError("bad profile_prefix")))
+@pytest.mark.parametrize(
+    "controls", [{"profile_prefix": "../outside"}, {"delay_iterations": -1}, {"max_iterations": -1}]
+)
+def test_start_profile_endpoint_rejects_invalid_controls_with_400(controls) -> None:
+    engine_client = SimpleNamespace(start_profile=AsyncMock())
 
     app = FastAPI()
     app.include_router(api_server.profiler_router)
     app.state.engine_client = engine_client
 
-    response = TestClient(app).post("/start_profile", json={"profile_prefix": "../outside"})
+    response = TestClient(app).post("/start_profile", json=controls)
 
     assert response.status_code == 400
-    assert response.json() == {"detail": "bad profile_prefix"}
-    engine_client.start_profile.assert_awaited_once_with(stages=None, profile_prefix="../outside")
+    assert next(iter(controls)) in response.json()["detail"]
+    engine_client.start_profile.assert_not_awaited()
+
+
+def test_start_profile_endpoint_reports_engine_value_error_with_500() -> None:
+    engine_client = SimpleNamespace(start_profile=AsyncMock(side_effect=ValueError("stage failed")))
+
+    app = FastAPI()
+    app.include_router(api_server.profiler_router)
+    app.state.engine_client = engine_client
+
+    response = TestClient(app).post("/start_profile", json={"profile_prefix": "trace"})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Failed to start profiler: stage failed"}
 
 
 @pytest.mark.parametrize("endpoint", ["start_profile", "stop_profile"])
