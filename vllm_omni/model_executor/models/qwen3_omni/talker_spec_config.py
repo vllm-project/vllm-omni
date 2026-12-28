@@ -7,6 +7,7 @@ vLLM loads this in every process, so it must not import the speculator.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar
 
 from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
@@ -30,3 +31,11 @@ class Qwen3OmniTalkerSpeculatorConfig(SpeculatorConfig):
             spec.prompt_lookup_max = max(3, spec.prompt_lookup_min)
         spec.draft_model_config = spec.target_model_config
         spec.draft_parallel_config = spec.target_parallel_config
+
+    @classmethod
+    def get_request_admission_validator(cls) -> Callable[..., None]:
+        from vllm_omni.model_executor.models.qwen3_omni.talker_spec_adapter import (
+            validate_talker_spec_request,
+        )
+
+        return validate_talker_spec_request

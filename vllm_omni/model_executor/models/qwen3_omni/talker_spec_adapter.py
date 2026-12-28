@@ -329,39 +329,6 @@ def validate_talker_spec_default_sampling_params(defaults: Mapping[str, object])
             )
 
 
-def validate_stage_speculative_sampling_params(
-    request_id: str,
-    sampling_params_list: Sequence[object],
-    *,
-    stage_vllm_configs: Sequence[object] = (),
-    stage_configs: Sequence[object] = (),
-    entry_stage_id: int = 0,
-    final_stage_id: int = 0,
-    resumable: bool = False,
-) -> None:
-    """Reject speculative-stage incompatible sampling params before worker admission."""
-    max_stage = max(len(stage_vllm_configs), len(stage_configs))
-    if max_stage == 0:
-        return
-    end_stage = max(entry_stage_id, final_stage_id)
-    for stage_id in range(entry_stage_id, min(end_stage + 1, max_stage, len(sampling_params_list))):
-        method: object = None
-        if stage_id < len(stage_vllm_configs) and stage_vllm_configs[stage_id] is not None:
-            spec_cfg = getattr(stage_vllm_configs[stage_id], "speculative_config", None)
-            method = getattr(spec_cfg, "method", None)
-        if method is None and stage_id < len(stage_configs) and stage_configs[stage_id] is not None:
-            yaml_args = getattr(stage_configs[stage_id], "yaml_engine_args", None)
-            spec_raw = yaml_args.get("speculative_config") if isinstance(yaml_args, Mapping) else None
-            if isinstance(spec_raw, Mapping):
-                method = spec_raw.get("method")
-            elif spec_raw is not None:
-                method = getattr(spec_raw, "method", None)
-        if method == QWEN3_OMNI_TALKER_SPEC_METHOD:
-            stage_params = sampling_params_list[stage_id]
-            if isinstance(stage_params, SamplingParams):
-                validate_talker_spec_request(request_id, stage_params, resumable=resumable)
-
-
 def validate_talker_spec_request(req_id: str, sampling_params: SamplingParams, *, resumable: bool = False) -> None:
     """Reject stochastic or unsupported request sampling parameters at admission."""
     if is_warmup_request(req_id):

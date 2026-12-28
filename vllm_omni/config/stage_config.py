@@ -8,7 +8,7 @@ import functools
 import math
 import re
 import warnings
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
@@ -641,6 +641,8 @@ class PipelineConfig:
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
+    # Optional pipeline-owned validator invoked once after merging stages and CLI overrides.
+    validate_merged_stages: Callable[[Sequence[StageConfig], Mapping[str, Any] | None], None] | None = None
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -1588,6 +1590,46 @@ def get_unsupported_mrv2_sampling_params(
     return tuple(sorted(set(bad)))
 
 
+def resolve_stage_speculative_request_validators(
+    stage_vllm_configs: Sequence[Any] = (),
+    stage_configs: Sequence[Any] = (),
+) -> tuple[Callable[..., None] | None, ...]:
+    """Resolve optional per-stage speculative request validators once at setup.
+
+    Non-speculative stages resolve to ``None`` without importing any model
+    adapter. Speculative stages resolve an optional
+    ``get_request_admission_validator`` hook from their configured
+    ``SpeculatorConfig`` (or registered custom speculative method).
+    """
+    max_stage = max(len(stage_vllm_configs), len(stage_configs))
+    if max_stage == 0:
+        return ()
+    validators: list[Callable[..., None] | None] = []
+    for stage_id in range(max_stage):
+        spec_cfg: Any = None
+        if stage_id < len(stage_vllm_configs) and stage_vllm_configs[stage_id] is not None:
+            spec_cfg = getattr(stage_vllm_configs[stage_id], "speculative_config", None)
+        if spec_cfg is None and stage_id < len(stage_configs) and stage_configs[stage_id] is not None:
+            yaml_args = getattr(stage_configs[stage_id], "yaml_engine_args", None)
+            if isinstance(yaml_args, Mapping):
+                spec_cfg = yaml_args.get("speculative_config")
+        if spec_cfg is None:
+            validators.append(None)
+            continue
+        speculator_cfg = getattr(spec_cfg, "speculator_config", None)
+        if speculator_cfg is None:
+            method = spec_cfg.get("method") if isinstance(spec_cfg, Mapping) else getattr(spec_cfg, "method", None)
+            if isinstance(method, str) and method:
+                from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+                    get_custom_speculator_config_class,
+                )
+
+                speculator_cfg = get_custom_speculator_config_class(method)
+        resolver = getattr(speculator_cfg, "get_request_admission_validator", None)
+        validators.append(resolver() if callable(resolver) else None)
+    return tuple(validators)
+
+
 def _overlay_platform_settings(inherited: dict | None, explicit: dict | None) -> dict | None:
     """A populated scheduler map overrides individual settings. An empty map clears them."""
     inherited = _normalize_replica_route_aliases(inherited)
@@ -2221,10 +2263,8 @@ def merge_pipeline_deploy(
         from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_legacy_component_offload
 
         distribute_legacy_component_offload(result, cli_overrides or {})
-    if pipeline.model_type in ("qwen3_omni_moe", "qwen3_omni_moe_resumable"):
-        from vllm_omni.model_executor.models.qwen3_omni.pipeline import validate_qwen3_omni_speculative_stages
-
-        validate_qwen3_omni_speculative_stages(result, cli_overrides)
+    if pipeline.validate_merged_stages is not None:
+        pipeline.validate_merged_stages(result, cli_overrides)
     return result
 
 

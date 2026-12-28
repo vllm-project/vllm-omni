@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import Mock
@@ -20,12 +21,14 @@ from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.spec_decode.speculator_config import register_speculative_method
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
 from vllm_omni.config.stage_config import (
     _apply_platform_overrides,
     load_deploy_config,
     merge_pipeline_deploy,
+    resolve_stage_speculative_request_validators,
 )
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
@@ -37,7 +40,6 @@ from vllm_omni.model_executor.models.qwen3_omni.talker_spec_adapter import (
     Qwen3OmniTalkerSpecAdapter,
     TalkerFrameProposer,
     embed_complete_frames,
-    validate_stage_speculative_sampling_params,
     validate_talker_spec_request,
     validate_talker_spec_stage_config,
 )
@@ -1361,74 +1363,137 @@ class _SchedulerModelConfigStub:
     duplex_verifier_method: str | None = None
 
 
-def test_t10a_async_omni_engine_admission_rejects_unsupported_talker_params():
-    stage_vllm_configs = [
-        _FakeVllmConfig(speculative_config=None),
-        _FakeVllmConfig(speculative_config=_FakeSpecConfig()),
-        _FakeVllmConfig(speculative_config=None),
-    ]
+def _apply_admission_validators(
+    validators: tuple[object, ...],
+    request_id: str,
+    sampling_params_list: list[SamplingParams],
+    *,
+    entry_stage_id: int,
+    final_stage_id: int,
+    resumable: bool = False,
+) -> None:
+    end_stage = max(entry_stage_id, final_stage_id)
+    for stage_id in range(entry_stage_id, min(end_stage + 1, len(validators), len(sampling_params_list))):
+        validator = validators[stage_id]
+        if callable(validator):
+            validator(request_id, sampling_params_list[stage_id], resumable=resumable)
 
-    validate_stage_speculative_sampling_params(
+
+def test_t10a_non_speculative_admission_does_not_import_talker_adapter(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_omni.model_executor.models.qwen3_omni.talker_spec_adapter",
+        None,
+    )
+    validators = resolve_stage_speculative_request_validators(
+        stage_vllm_configs=[_FakeVllmConfig(speculative_config=None)],
+        stage_configs=[_FakeStageDescriptor(stage_id=0, model_stage="llm", yaml_engine_args={})],
+    )
+    assert validators == (None,)
+    _apply_admission_validators(
+        validators,
+        "req_plain",
+        [SamplingParams(temperature=0.8, repetition_penalty=1.2)],
+        entry_stage_id=0,
+        final_stage_id=0,
+        resumable=False,
+    )
+    try:
+        from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+    except ImportError:
+        return
+    engine = object.__new__(AsyncOmniEngine)
+    engine.stage_vllm_configs = [_FakeVllmConfig(speculative_config=None)]
+    engine.stage_configs = [_FakeStageDescriptor(stage_id=0, model_stage="llm", yaml_engine_args={})]
+    engine._validate_stage_speculative_sampling_params(
+        "req_plain_engine",
+        [SamplingParams(temperature=0.8, repetition_penalty=1.2)],
+        entry_stage_id=0,
+        final_stage_id=0,
+        resumable=False,
+    )
+    assert engine._stage_speculative_request_validators == (None,)
+
+
+def test_t10a_enabled_talker_admission_validator_resolved_once_rejects_non_greedy():
+    register_speculative_method(QWEN3_OMNI_TALKER_SPEC_METHOD, Qwen3OmniTalkerSpeculatorConfig)
+    talker_spec = _FakeSpecConfig()
+    talker_spec.speculator_config = Qwen3OmniTalkerSpeculatorConfig(talker_spec)
+    validators = resolve_stage_speculative_request_validators(
+        stage_vllm_configs=[
+            _FakeVllmConfig(speculative_config=None),
+            _FakeVllmConfig(speculative_config=talker_spec),
+            _FakeVllmConfig(speculative_config=None),
+        ],
+    )
+    assert validators[0] is None
+    assert validators[1] is validate_talker_spec_request
+    assert validators[2] is None
+
+    _apply_admission_validators(
+        validators,
         "req_ok",
         [SamplingParams(temperature=0.7), SamplingParams(temperature=0.0), SamplingParams(temperature=0.0)],
-        stage_vllm_configs=stage_vllm_configs,
         entry_stage_id=0,
         final_stage_id=2,
         resumable=False,
     )
-    validate_stage_speculative_sampling_params(
+    _apply_admission_validators(
+        validators,
         "req_text_only",
         [SamplingParams(temperature=0.7), SamplingParams(temperature=0.9), SamplingParams(temperature=0.0)],
-        stage_vllm_configs=stage_vllm_configs,
         entry_stage_id=0,
         final_stage_id=0,
         resumable=False,
     )
     with pytest.raises(ValueError, match="temperature=0.0"):
-        validate_stage_speculative_sampling_params(
+        _apply_admission_validators(
+            validators,
             "req_bad_temp",
             [SamplingParams(temperature=0.0), SamplingParams(temperature=0.8), SamplingParams(temperature=0.0)],
-            stage_vllm_configs=stage_vllm_configs,
             entry_stage_id=0,
             final_stage_id=2,
             resumable=False,
         )
     with pytest.raises(ValueError, match="unsupported sampling modifier"):
-        validate_stage_speculative_sampling_params(
+        _apply_admission_validators(
+            validators,
             "req_bad_rep",
             [
                 SamplingParams(temperature=0.0),
                 SamplingParams(temperature=0.0, repetition_penalty=1.1),
                 SamplingParams(temperature=0.0),
             ],
-            stage_vllm_configs=stage_vllm_configs,
             entry_stage_id=0,
             final_stage_id=2,
             resumable=False,
         )
     with pytest.raises(ValueError, match="resumable"):
-        validate_stage_speculative_sampling_params(
+        _apply_admission_validators(
+            validators,
             "req_bad_resumable",
             [SamplingParams(temperature=0.0), SamplingParams(temperature=0.0), SamplingParams(temperature=0.0)],
-            stage_vllm_configs=stage_vllm_configs,
             entry_stage_id=0,
             final_stage_id=2,
             resumable=True,
         )
 
-    stage_configs = [
-        _FakeStageDescriptor(stage_id=0, model_stage="thinker", yaml_engine_args={}),
-        _FakeStageDescriptor(
-            stage_id=1,
-            model_stage="talker",
-            yaml_engine_args={"speculative_config": {"method": QWEN3_OMNI_TALKER_SPEC_METHOD}},
-        ),
-    ]
+    yaml_validators = resolve_stage_speculative_request_validators(
+        stage_configs=[
+            _FakeStageDescriptor(stage_id=0, model_stage="thinker", yaml_engine_args={}),
+            _FakeStageDescriptor(
+                stage_id=1,
+                model_stage="talker",
+                yaml_engine_args={"speculative_config": {"method": QWEN3_OMNI_TALKER_SPEC_METHOD}},
+            ),
+        ],
+    )
+    assert yaml_validators == (None, validate_talker_spec_request)
     with pytest.raises(ValueError, match="temperature=0.0"):
-        validate_stage_speculative_sampling_params(
+        _apply_admission_validators(
+            yaml_validators,
             "req_bad_yaml_stage",
             [SamplingParams(temperature=0.0), SamplingParams(temperature=0.5)],
-            stage_configs=stage_configs,
             entry_stage_id=0,
             final_stage_id=1,
             resumable=False,
