@@ -1705,8 +1705,9 @@ for queue updates and the final validity check before delivery.
   session as it collects them. An optional observer,
   `DuplexSessionRunner.on_stage_step`, receives each measured raw output as a
   `StageStepTrace`: its tokens, and its spans as the stage reported them, not
-  joined. Records are numbered per session and stage, so an observer that
-  queues them can tell that one was dropped. The observer is unset by default.
+  joined by the ledger. Records are numbered per session and stage, so an
+  observer that queues them can tell that one was dropped. The observer is unset
+  by default. Its errors are counted and do not reach the session.
   For MiniCPM-o 4.5 duplex, early audio and vision
   work can run on a separate encoder before Stage 0 schedules the append.
   The encoder measures host-side model dispatch with the same monotonic clock,

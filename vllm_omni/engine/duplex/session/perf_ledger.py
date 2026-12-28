@@ -111,21 +111,32 @@ class StageStepTrace:
 
     ``record_seq`` counts the session's records for the stage from 0, across
     epochs and including those the observer refused. A gap means that a record was
-    lost, for example in a full queue. Turns can overlap on a stage, so the lost
-    record may belong to any chunk that was unfinished at the gap or that first
-    appears after it. Nothing marks a loss after the last record or an output from
-    before the observer was set, so set the observer before the first append.
+    lost, for example in a full queue. It may have held work of any chunk
+    unfinished at the gap, of a finished chunk whose next chunk on the same request
+    had not appeared yet, or of a chunk that first appears later. A loss after the
+    last record leaves no gap, and only ``dropped_stage_steps`` counts it if the
+    observer raised. Outputs from before the observer was set are not counted at
+    all, so set it before the first append.
 
     ``spans`` holds ``(epoch, seq, start_ns, duration_ns)`` rows, the producing
     step's chunk last. ``(epoch, seq)`` is the performance chunk ID and
-    ``start_ns`` is an absolute ``CLOCK_MONOTONIC`` time.
+    ``start_ns`` is an absolute ``CLOCK_MONOTONIC`` time. With async scheduling
+    two steps can be in flight, so the spans of consecutive records overlap. Join
+    them before adding up time.
 
     A stage that emits an output for every step yields one record per step. A
-    stage that withholds outputs reports their spans with its next one, so those
-    steps can't be told apart. A final audio stage reports their tokens too, but a
-    stage that only feeds a connector, such as the MiniCPM-o Talker, does not. If a
-    request has two outputs in one step, only the first carries spans and the
-    second yields no record.
+    prefill step before the last has no tokens. It yields a record with empty
+    ``token_ids`` if the stage attaches a payload, and otherwise its span arrives
+    with the request's next record. A step already in flight when a chunk ends
+    emits nothing, and its span arrives with the first record of the request's next
+    chunk. A stage that withholds outputs also reports their spans with its next
+    one, so those steps can't be told apart. A final audio stage reports their
+    tokens too, but a stage that only feeds a connector does not. If a request has
+    two outputs in one step, only the first carries spans and the second yields no
+    record.
+
+    ``token_ids`` are the stage's raw output IDs. In the multi-frame decode of the
+    MiniCPM-o 4.5 Talker they are continue and stop markers, not codec IDs.
 
     Passed to ``DuplexSessionRunner.on_stage_step`` on the orchestrator loop, so
     an observer should enqueue it without blocking. ``dropped_stage_steps`` counts
