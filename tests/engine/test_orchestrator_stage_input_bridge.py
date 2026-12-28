@@ -15,7 +15,7 @@ import pytest
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 
-from tests.helpers.stage_metadata import stage_metadata_for_client
+from tests.helpers.stage_metadata import make_stage_metadata, stage_metadata_for_client
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
 from vllm_omni.engine.orchestrator import (
     Orchestrator,
@@ -328,6 +328,7 @@ async def test_async_route_forwards_to_outgoing_only_stage() -> None:
     stage0 = SimpleNamespace(final_output=False)
     stage1 = FakePrewarmPool("sender")
     orchestrator.stage_pools = [stage0, stage1]
+    orchestrator.stage_metadata = [make_stage_metadata(stage_id=stage_id) for stage_id in range(2)]
     orchestrator._forward_to_next_stage = AsyncMock()
     req_state = OrchestratorRequestState(
         request_id="req-route",
@@ -385,9 +386,11 @@ def _partial_handoff_orchestrator(processor):
         is_companion=lambda _request_id: False,
         has_companions=lambda _request_id: False,
     )
-    stage1 = FakePrewarmPool("sender")
-    stage1.stage_client.custom_process_input_func = processor
-    orchestrator.stage_pools = [SimpleNamespace(final_output=False), stage1]
+    orchestrator.stage_pools = [SimpleNamespace(final_output=False), FakePrewarmPool("sender")]
+    orchestrator.stage_metadata = [
+        make_stage_metadata(stage_id=0),
+        make_stage_metadata(stage_id=1, custom_process_input_func=processor),
+    ]
     orchestrator._forward_to_next_stage = AsyncMock()
     orchestrator.request_states = {}
     return orchestrator
@@ -421,6 +424,8 @@ def test_partial_handoff_needs_an_opted_in_bridge_and_a_streamed_stage() -> None
     assert not plain._forwards_partial_outputs(0, _partial_handoff_request(plain))
 
     orchestrator = _partial_handoff_orchestrator(_bridge(True))
+    assert orchestrator._forwards_partial_outputs(0, _partial_handoff_request(orchestrator))
+    orchestrator.stage_pools[1].stage_client = None
     assert orchestrator._forwards_partial_outputs(0, _partial_handoff_request(orchestrator))
     final_only = _partial_handoff_request(orchestrator, RequestOutputKind.FINAL_ONLY)
     assert not orchestrator._forwards_partial_outputs(0, final_only)
@@ -477,15 +482,14 @@ class ScriptedBridgeStageClient(FakeStageClient):
         self.custom_process_input_func = bridge
 
 
-def _real_partial_orchestrator(script, monkeypatch):
+def _real_partial_orchestrator(stage1: FakeStageClient, monkeypatch, *, max_model_len: int = 64):
     stage0 = FakeStageClient()
-    stage1 = ScriptedBridgeStageClient(script)
     stage_pools = [
         StagePool(
             stage_id,
             [client],
             output_processor=FakeOutputProcessor(),
-            stage_vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+            stage_vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=max_model_len)),
         )
         for stage_id, client in enumerate((stage0, stage1))
     ]
@@ -516,7 +520,7 @@ def _real_partial_orchestrator(script, monkeypatch):
             return await _original(request_id, state, request, *args, **kwargs)
 
         monkeypatch.setattr(pool, name, spy)
-    return orchestrator, req_state, stage1, submits
+    return orchestrator, req_state, submits
 
 
 def _block(length: int) -> dict[str, Any]:
@@ -526,9 +530,8 @@ def _block(length: int) -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_partial_handoff_submits_a_resumable_request_and_ends_it_on_finish(monkeypatch) -> None:
     closing = _block(4)
-    orchestrator, req_state, stage1, submits = _real_partial_orchestrator(
-        [[], [_block(11)], [_block(11)], [closing], [closing]], monkeypatch
-    )
+    stage1 = ScriptedBridgeStageClient([[], [_block(11)], [_block(11)], [closing], [closing]])
+    orchestrator, req_state, submits = _real_partial_orchestrator(stage1, monkeypatch)
     output = SimpleNamespace(request_id="req-chunked", finished=False)
 
     await orchestrator._route_output(0, 0, output, req_state, None)
@@ -557,9 +560,58 @@ async def test_partial_handoff_submits_a_resumable_request_and_ends_it_on_finish
 @pytest.mark.asyncio
 async def test_partial_handoff_short_reply_whose_first_forward_is_the_finish(monkeypatch) -> None:
     closing = _block(5)
-    orchestrator, req_state, _stage1, submits = _real_partial_orchestrator([[closing], [closing]], monkeypatch)
+    stage1 = ScriptedBridgeStageClient([[closing], [closing]])
+    orchestrator, req_state, submits = _real_partial_orchestrator(stage1, monkeypatch)
 
     await orchestrator._route_output(0, 0, SimpleNamespace(request_id="req-chunked", finished=True), req_state, None)
 
     assert submits == [("submit_initial", True), ("submit_update", False)]
     assert 1 in req_state.stage_submit_ts
+
+
+@pytest.mark.asyncio
+async def test_chunked_minicpmo_pipeline_hands_the_talker_its_reply_in_blocks(monkeypatch) -> None:
+    import torch
+
+    from vllm_omni.engine.stage_init_utils import _resolve_omni_metadata_hook
+    from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_TURN_CHUNKED_PIPELINE
+
+    bridge = _resolve_omni_metadata_hook(MINICPMO_4_5_TURN_CHUNKED_PIPELINE.stages[1].custom_process_input_func)
+    stage1 = FakeStageClient(custom_process_input_func=bridge)
+    orchestrator, req_state, submits = _real_partial_orchestrator(stage1, monkeypatch, max_model_len=4096)
+    tts_bos, tts_eos = 151703, 151704
+    prompt, reply = [5, 6, tts_bos], [*range(100, 125), tts_eos]
+    req_state.prompt = {"prompt_token_ids": prompt}
+
+    async def thinker_step(sampled: int) -> None:
+        ids = torch.tensor((prompt + reply)[: len(prompt) + sampled - 1])
+        payload = {
+            "latent": ids[:, None].float().repeat(1, 2),
+            "latent_input_ids": ids,
+            "latent_positions": torch.arange(len(ids)),
+        }
+        completion = SimpleNamespace(
+            token_ids=[reply[sampled - 1]], cumulative_token_ids=reply[:sampled], text="", multimodal_output=None
+        )
+        output = SimpleNamespace(
+            request_id="req-chunked",
+            finished=sampled == len(reply),
+            prompt_token_ids=prompt,
+            multimodal_output=payload,
+            outputs=[completion],
+        )
+        await orchestrator._route_output(0, 0, output, req_state, None)
+
+    submitted_after = []
+    for sampled in range(1, len(reply) + 1):
+        await thinker_step(sampled)
+        submitted_after.append(len(submits))
+
+    assert submits == [
+        ("submit_initial", True),
+        ("submit_update", True),
+        ("submit_update", True),
+        ("submit_update", False),
+    ]
+    assert [submitted_after.index(count) + 1 for count in (1, 2, 4)] == [11, 21, len(reply)]
+    assert [len(call[0].prompt_token_ids) for call in stage1.add_request_calls] == [11, 11, 7, 7]

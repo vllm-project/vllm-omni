@@ -2935,8 +2935,7 @@ class OrchestratorBase:
         params = req_state.sampling_params_list[stage_id] if stage_id < len(req_state.sampling_params_list) else None
         if getattr(params, "output_kind", None) == RequestOutputKind.FINAL_ONLY:
             return False
-        next_client = self.stage_pools[next_logical].stage_client
-        processor = getattr(next_client, "custom_process_input_func", None)
+        processor = self.stage_metadata[next_logical].custom_process_input_func
         return bool(getattr(processor, "accepts_partial_source_outputs", False))
 
     def _stage_receives_async_chunks(self, stage_id: int) -> bool:
