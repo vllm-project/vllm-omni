@@ -37,6 +37,7 @@ class _BatchRecordingPolicy:
         self.language_key = LANGUAGE_KEY
         self.calls: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
         self.fail_batched = False
+        self.return_list = False
         self.draw_noise = False
         self.noise: list[list[torch.Tensor]] = []
         self.reset_calls = 0
@@ -58,6 +59,8 @@ class _BatchRecordingPolicy:
             raise RuntimeError("batched call failed")
         if np.isnan(state).any():
             raise ValueError("NaN state")
+        if self.return_list:
+            return [state], {}
         return {"arm": np.repeat(state[:, -1:, :1], 2, axis=1)}, {}
 
     def reset(self) -> dict[str, Any]:
@@ -189,6 +192,20 @@ def test_failed_batched_call_falls_back_and_only_the_bad_request_errors(pipeline
     assert _arm(outputs[0]) == 1.0
     assert "GR00T policy inference failed: NaN state" in outputs[1].error
     assert [obs["state"]["joint"].shape[0] for obs, _ in pipeline.policy.calls] == [2, 1, 1]
+
+
+@pytest.mark.parametrize("num_requests", [1, 2])
+def test_non_dict_actions_are_reported_on_each_request(pipeline, num_requests):
+    # Solo and batched inference share one policy call helper, so both report the same error,
+    # and a batched wave is not retried one request at a time.
+    pipeline.policy.return_list = True
+    wave = DiffusionRequestBatch(requests=[_request(f"r{i}", _robot_obs(float(i))) for i in range(num_requests)])
+
+    outputs = pipeline.forward(wave)
+
+    for output in outputs:
+        assert output.error == "GR00T policy returned list; expected dict actions."
+    assert [obs["state"]["joint"].shape[0] for obs, _ in pipeline.policy.calls] == [num_requests]
 
 
 @pytest.mark.parametrize("bad_value", [None, 0.5])

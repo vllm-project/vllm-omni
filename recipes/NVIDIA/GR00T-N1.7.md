@@ -53,12 +53,11 @@ Notes:
   To serve several robots from one GPU, see
   [Serving several robots](#serving-several-robots).
 - This pipeline is a thin wrapper around the upstream HF policy
-  (`AutoModel.from_pretrained`, `tensor_parallel_size=1`,
-  pipeline `load_weights` is a no-op). The standard diffusion accelerators
-  (SP, CFG, TeaCache, VAE tiling) do not transfer to a flow-matching action
-  policy, so a native-kernel port is intentionally out of
-  scope for this recipe — the value is the OpenPI serving integration, not
-  kernel-level acceleration.
+  (`AutoModel.from_pretrained`, `tensor_parallel_size=1`, pipeline
+  `load_weights` is a no-op). The standard diffusion accelerators (SP, CFG,
+  TeaCache, VAE tiling) do not transfer to a flow-matching action policy, so
+  a native-kernel port is intentionally out of scope for this recipe — the
+  value is the OpenPI serving integration, not kernel-level acceleration.
 - The bundled deploy YAML keeps `enforce_eager: true`. Setting
   `enforce_eager: false` turns on `torch.compile` for the action head; the
   Qwen3-VL backbone stays eager. Two options shape it:
@@ -127,10 +126,10 @@ Measured on 1x RTX PRO 6000 Blackwell with N closed-loop OpenPI clients (eager,
 Without the wait, two clients alternate and rarely share a batch. With a single
 robot, keep the bundled config: the wait only adds latency.
 
-Batched actions are not bit-identical to the same request served alone: bf16
-kernels change with the batch size, which moves actions by up to about 0.02 for
-`joint_position` and 0.09 for `gripper_position`. Changing the seed moves them
-much more (about 0.09 and 0.53).
+Each request draws the same initial noise as when it is served alone, but
+batched actions are not bit-identical to solo ones, because bf16 kernels change
+with the batch size. Closed-loop task success with batching has not been
+validated.
 
 ## Verification
 

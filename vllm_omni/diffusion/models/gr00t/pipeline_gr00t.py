@@ -33,6 +33,10 @@ def _to_float32_action_dict(actions: Mapping[str, Any]) -> dict[str, np.ndarray]
     return converted
 
 
+class _PolicyOutputError(TypeError):
+    """The policy returned something other than dict actions."""
+
+
 class Gr00tN1d7Pipeline(nn.Module):
     """GR00T N1.7 policy pipeline backed by vLLM-Omni's local GR00T port.
 
@@ -268,33 +272,46 @@ class Gr00tN1d7Pipeline(nn.Module):
             idx, policy_obs, generator = pending[0]
             outputs[idx] = self._run_policy(policy_obs, generator)
         elif pending:
-            for (idx, _, _), output in zip(pending, self._run_policy_batch(pending)):
+            batch_outputs = self._run_policy_batch(
+                [policy_obs for _, policy_obs, _ in pending], [generator for _, _, generator in pending]
+            )
+            for (idx, _, _), output in zip(pending, batch_outputs):
                 outputs[idx] = output
 
         assert all(output is not None for output in outputs), "every request must get an output"
         return cast(list[DiffusionOutput], outputs)
 
-    def _run_policy(self, policy_obs: dict[str, Any], generator: torch.Generator | None) -> DiffusionOutput:
-        result = self.policy.get_action(policy_obs, {"generator": generator} if generator is not None else None)
+    def _call_policy(self, observation: dict[str, Any], options: dict[str, Any] | None) -> dict[str, np.ndarray]:
+        """Call ``get_action`` and return its actions as float32 arrays.
+
+        Solo, batched and fallback inference all go through here. Raises
+        ``_PolicyOutputError`` if the policy does not return dict actions.
+        """
+        result = self.policy.get_action(observation, options)
         actions = result[0] if isinstance(result, tuple) else result
         if not isinstance(actions, Mapping):
-            return DiffusionOutput(error=f"GR00T policy returned {type(actions).__name__}; expected dict actions.")
+            raise _PolicyOutputError(f"GR00T policy returned {type(actions).__name__}; expected dict actions.")
+        return _to_float32_action_dict(actions)
+
+    def _run_policy(self, policy_obs: dict[str, Any], generator: torch.Generator | None) -> DiffusionOutput:
+        try:
+            actions = self._call_policy(policy_obs, {"generator": generator} if generator is not None else None)
+        except _PolicyOutputError as exc:
+            return DiffusionOutput(error=str(exc))
         # Return actions via output.output (like the DreamZero OpenPI policy) so the engine's
         # empty-output guard passes.
-        return DiffusionOutput(output={"actions": _to_float32_action_dict(actions)})
+        return DiffusionOutput(output={"actions": actions})
 
     def _run_policy_batch(
-        self, pending: list[tuple[int, dict[str, Any], torch.Generator | None]]
+        self, observations: list[dict[str, Any]], generators: list[torch.Generator | None]
     ) -> list[DiffusionOutput]:
         """Serve several requests with one ``get_action`` call when their observations allow it.
 
         Each request's generator draws its own sample's noise, so a request gets the same
         initial noise as when it is served alone. If the observations cannot be merged, or
         the batched call fails, every request is served on its own and only the failing
-        ones report an error.
+        ones report an error. Non-dict actions are reported on every request without a retry.
         """
-        observations = [policy_obs for _, policy_obs, _ in pending]
-        generators = [generator for _, _, generator in pending]
         merged = _merge_observations(observations)
         if merged is not None:
             options = {"generator": generators} if any(g is not None for g in generators) else None
@@ -302,17 +319,17 @@ class Gr00tN1d7Pipeline(nn.Module):
             # fail, so keep the states to give a retried request the noise it draws alone.
             generator_states = [g.get_state() if g is not None else None for g in generators]
             try:
-                result = self.policy.get_action(merged, options)
-                actions = result[0] if isinstance(result, tuple) else result
-                if not isinstance(actions, Mapping):
-                    raise TypeError(f"GR00T policy returned {type(actions).__name__}; expected dict actions.")
-                per_request = _split_actions(_to_float32_action_dict(actions), len(pending))
+                per_request = _split_actions(self._call_policy(merged, options), len(observations))
+            # The policy itself returned the wrong type; serving the requests one at a time
+            # would only repeat it, so report it on every request.
+            except _PolicyOutputError as exc:
+                return [DiffusionOutput(error=str(exc)) for _ in observations]
             # The runner does not isolate exceptions per request, so a failure here would fail
             # every robot in the wave. Retry one request at a time so only the culprit errors.
             except Exception:
                 logger.warning(
                     "GR00T: batched inference of %d requests failed; serving them one at a time.",
-                    len(pending),
+                    len(observations),
                     exc_info=True,
                 )
                 for generator, state in zip(generators, generator_states):
@@ -321,7 +338,7 @@ class Gr00tN1d7Pipeline(nn.Module):
             else:
                 return [DiffusionOutput(output={"actions": actions_i}) for actions_i in per_request]
         else:
-            logger.debug("GR00T: %d observations cannot be merged; serving them one at a time.", len(pending))
+            logger.debug("GR00T: %d observations cannot be merged; serving them one at a time.", len(observations))
 
         outputs = []
         for policy_obs, generator in zip(observations, generators):
