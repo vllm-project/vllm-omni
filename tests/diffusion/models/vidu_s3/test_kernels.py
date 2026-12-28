@@ -281,7 +281,6 @@ def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
 
 def _native_g16_moe_batched(x, weight, group_scale, channel_scale, inv_smooth, routing, *, gather):
     import torch.nn.functional as F
-
     import torch_npu
 
     if gather:
