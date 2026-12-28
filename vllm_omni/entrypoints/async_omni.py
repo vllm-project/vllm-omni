@@ -385,6 +385,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        stage_reasoning_parser_kwargs: dict[int, dict[str, object]] | None = None,
         arrival_time: float | None = None,
         submitted: asyncio.Future[None] | None = None,
         entry_stage_id: int = 0,
@@ -556,6 +557,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     trace_headers=trace_headers,
                     priority=priority,
                     first_chunk_submitted=first_chunk_submitted,
+                    reasoning_ended=reasoning_ended,
+                    reasoning_parser_kwargs=reasoning_parser_kwargs,
+                    stage_reasoning_parser_kwargs=stage_reasoning_parser_kwargs,
                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                 )
                 await first_chunk_submitted
@@ -572,6 +576,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                         priority=priority,
+                        reasoning_ended=reasoning_ended,
+                        reasoning_parser_kwargs=reasoning_parser_kwargs,
+                        stage_reasoning_parser_kwargs=stage_reasoning_parser_kwargs,
                         entry_stage_id=entry_stage_id,
                         **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                     ),
@@ -788,6 +795,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         priority: int = 0,
         first_chunk_submitted: asyncio.Future[None] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        reasoning_ended: bool | None = None,
+        reasoning_parser_kwargs: dict[str, object] | None = None,
+        stage_reasoning_parser_kwargs: dict[int, dict[str, object]] | None = None,
     ) -> asyncio.Task:
         """Submit a streaming input generator as incremental stage-0 updates."""
         if not sampling_params_list:
@@ -870,6 +880,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                 lora_request=lora_request,
                                 trace_headers=trace_headers,
                                 priority=priority,
+                                reasoning_ended=reasoning_ended,
+                                reasoning_parser_kwargs=reasoning_parser_kwargs,
+                                stage_reasoning_parser_kwargs=stage_reasoning_parser_kwargs,
                                 resumable=True,
                                 **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                             )
@@ -934,6 +947,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                     lora_request=lora_request,
                                     trace_headers=trace_headers,
                                     priority=priority,
+                                    reasoning_ended=reasoning_ended,
+                                    reasoning_parser_kwargs=reasoning_parser_kwargs,
+                                    stage_reasoning_parser_kwargs=stage_reasoning_parser_kwargs,
                                     resumable=False,
                                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                                 )

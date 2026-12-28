@@ -561,8 +561,8 @@ def test_generate_accepts_request_after_repeated_cancellations():
 @pytest.mark.cpu
 @pytest.mark.parametrize("priority", [None, 0, -7, 7], ids=["default", "zero", "negative", "positive"])
 @pytest.mark.parametrize("input_kind", ["ordinary", "stream", "empty_stream"])
-def test_generate_forwards_priority(mocker, input_kind, priority):
-    """Preserve request priority on every stage-0 ADD path."""
+def test_generate_forwards_priority_and_reasoning_on_initial_add(mocker, input_kind, priority):
+    """Preserve priority and reasoning metadata on every stage-0 ADD path."""
 
     async def run():
         add_request = mocker.AsyncMock()
@@ -589,6 +589,8 @@ def test_generate_forwards_priority(mocker, input_kind, priority):
 
         omni._process_orchestrator_results = process_results
         prompt = {"prompt_token_ids": [1, 2]} if input_kind == "ordinary" else input_stream()
+        opts = {"chat_template_kwargs": {"enable_thinking": False}}
+        reasoning = dict(reasoning_ended=True, reasoning_parser_kwargs=opts, stage_reasoning_parser_kwargs={1: opts})
         priority_kwargs = {} if priority is None else {"priority": priority}
         outputs = [
             output
@@ -597,6 +599,7 @@ def test_generate_forwards_priority(mocker, input_kind, priority):
                 request_id="priority-test",
                 sampling_params_list=[SamplingParams(output_kind=RequestOutputKind.DELTA)],
                 output_modalities=["text"],
+                **reasoning,
                 **priority_kwargs,
             )
         ]
@@ -604,6 +607,9 @@ def test_generate_forwards_priority(mocker, input_kind, priority):
         assert len(outputs) == 1
         add_request.assert_awaited_once()
         submitted = add_request.await_args.kwargs
+        assert {key: submitted[key] for key in reasoning} == reasoning
+        for update in omni.engine.add_streaming_update_async.await_args_list:
+            assert reasoning.keys().isdisjoint(update.kwargs)
         if input_kind == "stream":
             assert submitted["resumable"] is True
             assert submitted["prompt"] == {"prompt_token_ids": [1, 2]}

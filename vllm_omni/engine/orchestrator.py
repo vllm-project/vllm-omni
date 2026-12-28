@@ -417,6 +417,7 @@ class OrchestratorRequestState:
     upstream_first_audio: bool = False
     pending_upstream_first_audio: tuple[int, OmniEngineCoreOutput] | None = None
     pending_first_audio_outputs: list[tuple[int, int, Any]] = field(default_factory=list)
+    stage_reasoning_parser_kwargs: dict[int, dict[str, object]] = field(default_factory=dict)
     trace: RequestTrace | None = None
 
 
@@ -3151,6 +3152,8 @@ class OrchestratorBase:
         req_state: OrchestratorRequestState,
         lora_request: Any = None,
         replica_id: int | None = None,
+        reasoning_ended: bool | None = None,
+        reasoning_parser_kwargs: dict[str, object] | None = None,
     ) -> Any:
         """Process a bypassing request's raw prompt with the input processor that also prepares the
         prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
@@ -3166,6 +3169,10 @@ class OrchestratorBase:
             lora_request=lora_request,
         )
         request = self._upgrade_processed_stage_request(request, prompt)
+        if reasoning_ended is not None:
+            request.reasoning_ended = reasoning_ended
+        if reasoning_parser_kwargs is not None:
+            request.reasoning_parser_kwargs = dict(reasoning_parser_kwargs)
         request.external_req_id = req_id
         return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
 
@@ -3184,6 +3191,7 @@ class OrchestratorBase:
         payload_sender_info: PayloadSenderInfo | None = None,
         replica_id: int | None = None,
         validate_input_tokens: Callable[[int], None] | None = None,
+        reasoning_parser_kwargs: dict[str, object] | None = None,
     ) -> EngineCoreRequest:
         next_pool = self.stage_pools[next_stage_id]
         if self._next_stage_input_is_tokens(next_input):
@@ -3195,6 +3203,8 @@ class OrchestratorBase:
                 mm_features=mm_features,
                 resumable=resumable,
             )
+            if reasoning_parser_kwargs is not None:
+                request.reasoning_parser_kwargs = dict(reasoning_parser_kwargs)
             request.external_req_id = request.request_id
             request.payload_sender_info = payload_sender_info
             if validate_input_tokens is not None:
@@ -3227,6 +3237,8 @@ class OrchestratorBase:
             **validation,
         )
         request = self._upgrade_processed_stage_request(request, next_input)
+        if reasoning_parser_kwargs is not None:
+            request.reasoning_parser_kwargs = dict(reasoning_parser_kwargs)
         request.external_req_id = req_id
         request.payload_sender_info = payload_sender_info
         return request
@@ -3816,6 +3828,7 @@ class OrchestratorBase:
                             src_stage_id, request_id=req_id, req_state=req_state
                         ),
                         replica_id=scoped_replica_id,
+                        reasoning_parser_kwargs=req_state.stage_reasoning_parser_kwargs.get(next_logical),
                     )
                 except (ValueError, VLLMClientError) as exc:
                     if not self._next_stage_input_is_tokens(next_input):
@@ -4714,6 +4727,11 @@ class Orchestrator(OrchestratorBase):
             request_timestamp=float(msg.request_timestamp or _time.time()),
             mm_features=getattr(prompt, "mm_features", None),
             request_artifact_dirs=set(msg.request_artifact_dirs or ()),
+            stage_reasoning_parser_kwargs=(
+                {stage_id: dict(values) for stage_id, values in msg.stage_reasoning_parser_kwargs.items()}
+                if msg.stage_reasoning_parser_kwargs
+                else {}
+            ),
             trace=RequestTrace(self.tracer, request_id, msg.trace_headers) if self.tracer is not None else None,
         )
         self.request_states[request_id] = req_state
@@ -4744,6 +4762,8 @@ class Orchestrator(OrchestratorBase):
                         req_state,
                         lora_request=msg.lora_request,
                         replica_id=expected_replica_id,
+                        reasoning_ended=msg.reasoning_ended,
+                        reasoning_parser_kwargs=msg.reasoning_parser_kwargs,
                     )
                 except StageUnavailableError:
                     await self._fail_request_dead_stage(request_id, stage_id)

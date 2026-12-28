@@ -22,6 +22,7 @@ from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenA
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
 from vllm.exceptions import GenerationError, RetryableRequestError
+from vllm.parser.abstract_parser import Parser
 from vllm.parser.utils import (
     count_chat_history_tool_calls as get_history_tool_calls_cnt,
 )
@@ -132,6 +133,7 @@ from vllm.tokenizers.mistral import (
 from vllm.tool_parsers import ToolParser
 from vllm.tool_parsers.streaming import RequiredToolCallScanner, extract_required_tool_call_streaming
 from vllm.utils.collection_utils import as_list
+from vllm.utils.func_utils import supports_kw
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, create_wav_header
@@ -152,6 +154,12 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     ImageEditARDeltaChunk,
     ImageEditImageChunk,
     ImageEditStreamError,
+)
+from vllm_omni.entrypoints.openai.serving_reasoning import (
+    EngineReasoningKwargs,
+    extract_prompt_token_ids,
+    resolve_downstream_stage_reasoning_parser_kwargs,
+    resolve_engine_reasoning_kwargs,
 )
 from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
 from vllm_omni.entrypoints.openai.stage_params import (
@@ -298,6 +306,55 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         """Whether request-supplied chat templates are trusted (see :attr:`chat_template`)."""
         config = getattr(self.renderer, "chat_template_config", None)
         return bool(getattr(config, "trust_request_chat_template", False))
+
+    def _omni_chat_engine(self) -> AsyncOmni | None:
+        """Keep stage-aware validation available before generation."""
+        if not hasattr(self.engine_client, "resolve_entry_stage_id"):
+            return None
+        generate = getattr(self.engine_client, "generate", None)
+        if generate is None or (callable(generate) and supports_kw(generate, "sampling_params_list")):
+            return cast(AsyncOmni, self.engine_client)
+        return None
+
+    def _resolve_engine_reasoning_kwargs(
+        self,
+        request: ChatCompletionRequest,
+        reasoning_parser: ReasoningParser | None,
+        chat_template_kwargs: dict[str, object] | None,
+        engine_prompt: object,
+        entry_stage_id: int,
+        sampling_params_list: Sequence[object] = (),
+    ) -> EngineReasoningKwargs:
+        stage_configs = getattr(self.engine_client, "stage_configs", None)
+        frontend_parser_cls = self.parser_cls.reasoning_parser_cls if self.parser_cls is not None else None
+        out = resolve_engine_reasoning_kwargs(
+            stage_configs,
+            entry_stage_id,
+            frontend_parser_cls,
+            reasoning_parser,
+            bool(getattr(request, "_grammar_from_parser", False)),
+            chat_template_kwargs,
+            resolve_chat_template_kwargs=lambda: self._effective_chat_template_kwargs(request),
+            narrow_chat_template_kwargs=self._engine_chat_template_kwargs,
+            get_prompt_token_ids=lambda: extract_prompt_token_ids(engine_prompt),
+        )
+        downstream_kwargs = resolve_downstream_stage_reasoning_parser_kwargs(
+            stage_configs,
+            entry_stage_id,
+            sampling_params_list,
+            reasoning_parser,
+            chat_template_kwargs,
+            resolve_chat_template_kwargs=lambda: self._effective_chat_template_kwargs(request),
+            narrow_chat_template_kwargs=self._engine_chat_template_kwargs,
+        )
+        generate = getattr(self.engine_client, "generate", None)
+        if (
+            downstream_kwargs is not None
+            and callable(generate)
+            and supports_kw(generate, "stage_reasoning_parser_kwargs")
+        ):
+            out["stage_reasoning_parser_kwargs"] = downstream_kwargs
+        return out
 
     def _tool_parser_supports_required_and_named(self) -> bool:
         tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
@@ -810,6 +867,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 return self._diffusion_chat_completion_stream_generator(request, response)
             return response
 
+        engine = self._omni_chat_engine()
+        if engine is None:
+            return await super()._create_chat_completion(request, raw_request)
+
         request_timestamp = time.time()
         if raw_request is not None:
             request_timestamp = float(getattr(raw_request.state, "request_timestamp", request_timestamp))
@@ -832,18 +893,19 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # A request that bypasses stage 0 is rendered with the tokenizer and
             # chat template of the stage it enters at.
-            entry_stage_id = self.engine_client.resolve_entry_stage_id(self._input_modalities(request.messages))
-            renderer = self.engine_client.get_stage_renderer(entry_stage_id) if entry_stage_id else self.renderer
+            entry_stage_id = engine.resolve_entry_stage_id(self._input_modalities(request.messages))
+            renderer = engine.get_stage_renderer(entry_stage_id) if entry_stage_id else self.renderer
             tokenizer = renderer.get_tokenizer()
             if tokenizer is None:
-                tokenizer = await self.engine_client.get_tokenizer()
+                tokenizer = await engine.get_tokenizer()
 
+            merged_template_kwargs: dict[str, object] | None = None
             reasoning_parser: ReasoningParser | None = None
             if self.parser_cls is not None and self.parser_cls.reasoning_parser_cls is not None:
-                chat_template_kwargs = self._effective_chat_template_kwargs(request)
+                merged_template_kwargs = self._effective_chat_template_kwargs(request)
                 reasoning_parser = self.parser_cls.reasoning_parser_cls(
                     tokenizer,
-                    chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
+                    chat_template_kwargs=merged_template_kwargs,
                 )
 
             tool_parser = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
@@ -893,7 +955,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                 # Effective kwargs fold request.chat_template_kwargs, reasoning_effort,
                 # and server defaults — mirrors OpenAIServingChat._effective_chat_template_kwargs.
-                merged_template_kwargs = self._effective_chat_template_kwargs(request)
+                if merged_template_kwargs is None:
+                    merged_template_kwargs = self._effective_chat_template_kwargs(request)
                 conversation, engine_prompts = await self._preprocess_chat(
                     request,
                     request.messages,
@@ -931,7 +994,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         # Some models will return a list like ["text", None, "audio"], better
         # to strip None in the list
-        engine_output_modalities = [x for x in self.engine_client.output_modalities if x is not None]
+        engine_output_modalities = [x for x in engine.output_modalities if x is not None]
         output_modalities = getattr(request, "modalities", engine_output_modalities)
         request.modalities = output_modalities if output_modalities is not None else engine_output_modalities
 
@@ -1105,7 +1168,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 comprehension_idx = (
                     None
                     if is_single_stage_diffusion(self.engine_client)
-                    else self._find_comprehension_stage_index(self.engine_client.stage_configs)
+                    else self._find_comprehension_stage_index(stage_configs)
                 )
                 self._apply_text_chat_ar_task_mode(sampling_params_list, request)
                 # Apply user-specified overrides to diffusion stage(s) for image generation
@@ -1141,7 +1204,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # budget instead of running every request to the deploy-YAML
                 # max_tokens ceiling (see _cap_ar_stage_max_tokens).
                 self._cap_ar_stage_max_tokens(
-                    self.engine_client,
+                    engine,
                     sampling_params_list,
                     comprehension_idx,
                     _image_gen_height,
@@ -1149,15 +1212,23 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     is_i2i=_image_gen_is_i2i,
                 )
 
-                self._log_inputs(
+                self._log_omni_inputs(
                     request_id,
                     engine_prompt,
                     params_list=sampling_params_list,
                     lora_request=lora_request,
                 )
 
-                generator = self.engine_client.generate(
-                    prompt=engine_prompt,
+                engine_reasoning_kwargs = self._resolve_engine_reasoning_kwargs(
+                    request,
+                    reasoning_parser,
+                    merged_template_kwargs,
+                    engine_prompt,
+                    entry_stage_id,
+                    sampling_params_list,
+                )
+                generator = engine.generate(
+                    prompt=cast(PromptType, engine_prompt),
                     request_id=request_id,
                     sampling_params_list=sampling_params_list,
                     output_modalities=output_modalities,
@@ -1165,6 +1236,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     lora_request=lora_request,
                     entry_stage_id=entry_stage_id,
                     watermarking=request.watermarking,
+                    **engine_reasoning_kwargs,
                 )
 
                 generators.append(generator)
@@ -1184,7 +1256,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 conversation,
                 tokenizer,
                 request_metadata,
-                reasoning_parser,
+                reasoning_parser=reasoning_parser,
                 mm_token_counts=mm_token_counts,
                 raw_request=raw_request,
             )
@@ -1198,7 +1270,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 conversation,
                 tokenizer,
                 request_metadata,
-                reasoning_parser,
+                reasoning_parser=reasoning_parser,
                 mm_token_counts=mm_token_counts,
             )
         except ValueError as e:
@@ -1840,7 +1912,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         return sampling_params_list
 
-    def _log_inputs(
+    def _log_omni_inputs(
         self,
         request_id: str,
         inputs: PromptType | TokPrompt,
@@ -1887,10 +1959,29 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         conversation: list[ConversationMessage],
         tokenizer: AnyTokenizer,
         request_metadata: RequestResponseMetadata,
-        reasoning_parser: ReasoningParser | None = None,
+        chat_template_kwargs: dict[str, object] | ReasoningParser | None = None,
         mm_token_counts: dict[str, int] | None = None,
         raw_request: Request | None = None,
+        *,
+        reasoning_parser: ReasoningParser | None = None,
     ):
+        """Keep positional Omni reasoners and upstream template kwargs compatible."""
+        if isinstance(chat_template_kwargs, ReasoningParser):
+            reasoning_parser = chat_template_kwargs
+        elif reasoning_parser is None and raw_request is None and self._omni_chat_engine() is None:
+            async for event in super().chat_completion_stream_generator(
+                request,
+                result_generator,
+                request_id,
+                model_name,
+                conversation,
+                tokenizer,
+                request_metadata,
+                chat_template_kwargs,
+                mm_token_counts,
+            ):
+                yield event
+            return
         created_time = int(time.time())
         chunk_object_type: Final = "chat.completion.chunk"
         first_iteration_dict = {}
@@ -2968,9 +3059,26 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         conversation: list[ConversationMessage],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        reasoning_parser: ReasoningParser | None = None,
+        parser: Parser | ReasoningParser | None = None,
         mm_token_counts: dict[str, int] | None = None,
-    ) -> ErrorResponse | OmniChatCompletionResponse:
+        *,
+        reasoning_parser: ReasoningParser | None = None,
+    ) -> ErrorResponse | ChatCompletionResponse:
+        """Keep positional Omni reasoners and upstream response parsers compatible."""
+        if isinstance(parser, ReasoningParser):
+            reasoning_parser = parser
+        elif reasoning_parser is None and self._omni_chat_engine() is None:
+            return await super().chat_completion_full_generator(
+                request,
+                result_generator,
+                request_id,
+                model_name,
+                conversation,
+                tokenizer,
+                request_metadata,
+                parser,
+                mm_token_counts,
+            )
         created_time = int(time.time())
         final_res: RequestOutput | None = None
 

@@ -21,6 +21,7 @@ from vllm.config import LoadConfig as VllmLoadConfig
 from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
+from vllm.config import StructuredOutputsConfig as VllmStructuredOutputsConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models.utils import extract_layer_index
 
@@ -1063,3 +1064,26 @@ def test_skip_tokenizer_init_deploy_configs_do_not_pin_unrelated_hub_tokenizer_o
         engine_args = OmniEngineArgs(**filtered)
         assert engine_args.model == model_dir
         assert engine_args.tokenizer is None
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_structured_outputs_config_projects_only_on_llm_stages(tmp_path, explicit):
+    pipeline, deploy, model = _engine_arg_inputs(tmp_path)
+    deploy.stages[0].engine_extras.pop("worker_cls")
+    first = replace(pipeline.stages[0], final_output=True, final_output_type="text")
+    pipeline = replace(pipeline, stages=(first, *pipeline.stages[1:]))
+    flags = dict(reasoning_parser="qwen3", reasoning_parser_plugin="/tmp/custom_parser.py")
+    expected = VllmStructuredOutputsConfig(backend="xgrammar", **flags)
+    cli = {"model": model, **flags, "stage_0_structured_outputs_config": {"backend": "xgrammar"}}
+    if explicit:
+        expected = replace(expected, reasoning_parser="deepseek_r1")
+        cli["stage_0_structured_outputs_config"] = expected
+    config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy, cli_overrides=cli)
+    thinker, talker, diffusion = config.stage_configs
+    args = build_engine_args_dict_from_omni_stage_config(thinker, model)
+    assert args["structured_outputs_config"] == thinker.structured_outputs_config == expected
+    assert args["structured_outputs_config"] is not thinker.structured_outputs_config
+    engine = OmniEngineArgs(**{k: v for k, v in args.items() if k in _LLM_BACKEND_FIELDS - _TOPOLOGY_ONLY_ENGINE_ARGS})
+    assert engine.create_structured_outputs_config() == expected
+    assert "structured_outputs_config" not in build_engine_args_dict_from_omni_stage_config(talker, model)
+    assert "structured_outputs_config" not in stage_init_utils._project_omni_stage_engine_args(diffusion)

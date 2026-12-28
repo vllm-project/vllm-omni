@@ -283,6 +283,8 @@ class AsyncOmniEngine(OmniEngineBase):
         priority: int = 0,
         data_parallel_rank: int | None = None,
         reasoning_ended: bool | None = None,
+        reasoning_parser_kwargs: dict[str, object] | None = None,
+        stage_reasoning_parser_kwargs: dict[int, dict[str, object]] | None = None,
         *,
         kv_hints: KvHintsEnvelope | None = None,
         resumable: bool = False,
@@ -439,6 +441,8 @@ class AsyncOmniEngine(OmniEngineBase):
 
                 if reasoning_ended is not None:
                     request.reasoning_ended = reasoning_ended
+                if reasoning_parser_kwargs is not None:
+                    request.reasoning_parser_kwargs = dict(reasoning_parser_kwargs)
 
                 # process_inputs() leaves external_req_id unset, so we need to set it to the
                 # orchestrator request_id to find the correct req_state in Orchestrator.request_states.
@@ -462,6 +466,11 @@ class AsyncOmniEngine(OmniEngineBase):
                 _release_failed_preprocess()
                 raise
         else:
+            if stage_type != "diffusion" and isinstance(prompt, EngineCoreRequest):
+                if reasoning_ended is not None:
+                    prompt.reasoning_ended = reasoning_ended
+                if reasoning_parser_kwargs is not None:
+                    prompt.reasoning_parser_kwargs = dict(reasoning_parser_kwargs)
             request_artifact_dirs = []
 
         return StageSubmissionMessage(
@@ -482,6 +491,15 @@ class AsyncOmniEngine(OmniEngineBase):
             entry_stage_id=entry_stage_id,
             lora_request=lora_request,
             requested_replica_id=requested_replica_id,
+            reasoning_ended=reasoning_ended if entry_stage_id != 0 else None,
+            reasoning_parser_kwargs=(
+                dict(reasoning_parser_kwargs) if entry_stage_id != 0 and reasoning_parser_kwargs is not None else None
+            ),
+            stage_reasoning_parser_kwargs=(
+                {stage_id: dict(values) for stage_id, values in stage_reasoning_parser_kwargs.items()}
+                if stage_reasoning_parser_kwargs
+                else None
+            ),
         )
 
     def _build_cfg_companions(
@@ -598,6 +616,8 @@ class AsyncOmniEngine(OmniEngineBase):
         priority: int = 0,
         data_parallel_rank: int | None = None,
         reasoning_ended: bool | None = None,
+        reasoning_parser_kwargs: dict[str, object] | None = None,
+        stage_reasoning_parser_kwargs: dict[int, dict[str, object]] | None = None,
         *,
         kv_hints: KvHintsEnvelope | None = None,
         resumable: bool = False,
@@ -626,6 +646,8 @@ class AsyncOmniEngine(OmniEngineBase):
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             reasoning_ended=reasoning_ended,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
+            stage_reasoning_parser_kwargs=stage_reasoning_parser_kwargs,
             resumable=resumable,
             yield_stage_id=yield_stage_id,
             entry_stage_id=entry_stage_id,
@@ -665,6 +687,8 @@ class AsyncOmniEngine(OmniEngineBase):
         priority: int = 0,
         data_parallel_rank: int | None = None,
         reasoning_ended: bool | None = None,
+        reasoning_parser_kwargs: dict[str, object] | None = None,
+        stage_reasoning_parser_kwargs: dict[int, dict[str, object]] | None = None,
         *,
         kv_hints: KvHintsEnvelope | None = None,
         resumable: bool = False,
@@ -696,6 +720,8 @@ class AsyncOmniEngine(OmniEngineBase):
                 priority=priority,
                 data_parallel_rank=data_parallel_rank,
                 reasoning_ended=reasoning_ended,
+                reasoning_parser_kwargs=reasoning_parser_kwargs,
+                stage_reasoning_parser_kwargs=stage_reasoning_parser_kwargs,
                 resumable=resumable,
                 yield_stage_id=yield_stage_id,
                 entry_stage_id=entry_stage_id,
@@ -935,6 +961,8 @@ class AsyncOmniEngine(OmniEngineBase):
         priority: int = 0,
         data_parallel_rank: int | None = None,
         reasoning_ended: bool | None = None,
+        reasoning_parser_kwargs: dict[str, object] | None = None,
+        stage_reasoning_parser_kwargs: dict[int, dict[str, object]] | None = None,
         *,
         kv_hints: KvHintsEnvelope | None = None,
         resumable: bool = False,
@@ -964,6 +992,8 @@ class AsyncOmniEngine(OmniEngineBase):
             priority=priority,
             data_parallel_rank=data_parallel_rank,
             reasoning_ended=reasoning_ended,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
+            stage_reasoning_parser_kwargs=stage_reasoning_parser_kwargs,
             resumable=resumable,
             yield_stage_id=yield_stage_id,
             entry_stage_id=entry_stage_id,

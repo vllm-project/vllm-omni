@@ -57,6 +57,9 @@ class StageSubmissionMessage(EngineQueueMessage, kw_only=True):
     lora_request: LoRARequest | None = None
     requested_replica_id: int | None = None
     cfg_companion_ids: dict[str, str] | None = None
+    reasoning_ended: bool | None = None
+    reasoning_parser_kwargs: dict[str, object] | None = None
+    stage_reasoning_parser_kwargs: dict[int, dict[str, object]] | None = None
 
 
 class AddCompanionRequestMessage(EngineQueueMessage, kw_only=True):
