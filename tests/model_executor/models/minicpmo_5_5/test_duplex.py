@@ -526,9 +526,17 @@ async def test_reject_initial_user_text_with_tools(legacy):
         await plugin.prepare_runtime_config(config)
 
 
+def _import_thinker():
+    pytest.importorskip("vllm.model_executor.models.minicpmo5_5", exc_type=ModuleNotFoundError)
+    from vllm_omni.model_executor.models.minicpmo_5_5 import thinker
+
+    return thinker
+
+
 @pytest.mark.parametrize(("second_width", "grid_device"), [(224, "cpu"), (448, "meta")])
 def test_vision_merger_grid_device_for_padded_batches(monkeypatch, second_width, grid_device):
-    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import DuplexThinker, MiniCPMO5_5
+    thinker_mod = _import_thinker()
+    DuplexThinker, MiniCPMO5_5 = thinker_mod.DuplexThinker, thinker_mod.MiniCPMO5_5
 
     grids = torch.tensor([[4, 4], [4, second_width // 56]])
     frames = [torch.empty(3, 14, width, device="meta") for width in (224, second_width)]
@@ -693,7 +701,7 @@ def test_boundary_embeddings_only_cache_reserved_markers(monkeypatch):
     ("mode", "device", "capture"), [("duplex", "cuda", True), ("turn", "cuda", False), ("duplex", "cpu", False)]
 )
 def test_audio_graph_capture_after_loading_duplex_weights(mode, device, capture):
-    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration
+    MiniCPMO55OmniForConditionalGeneration = _import_thinker().MiniCPMO55OmniForConditionalGeneration
 
     model = MiniCPMO55OmniForConditionalGeneration.__new__(MiniCPMO55OmniForConditionalGeneration)
     torch.nn.Module.__init__(model)
@@ -736,7 +744,7 @@ def test_camera_graph_uses_target_grid_and_exact_pixels():
 
 
 def test_duplex_sampler_uses_session_policy_in_batch_order():
-    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration
+    MiniCPMO55OmniForConditionalGeneration = _import_thinker().MiniCPMO55OmniForConditionalGeneration
 
     policies = [DuplexOptions(temperature=0.4), DuplexOptions(top_k=1)]
     model = MiniCPMO55OmniForConditionalGeneration.__new__(MiniCPMO55OmniForConditionalGeneration)

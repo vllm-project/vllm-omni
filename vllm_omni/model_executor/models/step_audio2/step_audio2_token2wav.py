@@ -307,6 +307,8 @@ class _TrtDiTEstimatorAdapter(nn.Module):
 class StepAudio2Token2WavCore(nn.Module):
     """Core Token2Wav model - handles token to waveform conversion"""
 
+    _hift_file: str = "hift.pt"
+
     def __init__(
         self,
         model_path: str,
