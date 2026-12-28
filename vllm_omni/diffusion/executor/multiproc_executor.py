@@ -58,6 +58,7 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+_RESULT_MQ_BUSY_LOOP_S = 0.01
 
 
 @dataclass
@@ -210,7 +211,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     def _init_result_queue(self, result_handle: Handle | None) -> MessageQueue:
         if result_handle is None:
             raise RuntimeError("Failed to get result queue handle from workers")
-        return MessageQueue.create_from_handle(result_handle, 0)
+        mq = MessageQueue.create_from_handle(result_handle, 0)
+        spin_condition = getattr(mq, "_spin_condition", None)
+        if spin_condition is not None and hasattr(spin_condition, "busy_loop_s"):
+            spin_condition.busy_loop_s = _RESULT_MQ_BUSY_LOOP_S
+        return mq
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -417,7 +422,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         logger.debug("All workers are ready")
 
-        return processes, result_handles
+        return cast("tuple[list[mp.Process], list[Handle]]", (processes, result_handles))
 
     @property
     def is_dead(self) -> bool:
@@ -706,7 +711,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         if isinstance(result, AsyncDiffusionOutput) and result.kind == AsyncOutputKind.COMPUTE_DONE:
             # Propagate async_output_id to per-request RunnerOutputs so the
             # engine waits in step_streaming() instead of blocking here.
-            batch_id = result.async_output_id
+            batch_id = cast(str, result.async_output_id)
             per_req_map: dict[str, str] = {}
             runner_outputs: list[RunnerOutput] = []
             for new_req in scheduler_output.scheduled_new_reqs:
@@ -1141,9 +1146,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 for fut in self._rpc_futures.values():
                     if not fut.done():
                         try_set_exception(fut, RuntimeError("Executor shut down"))
-                for fut in self._output_futures.values():
-                    if not fut.done():
-                        try_set_exception(fut, RuntimeError("Executor shut down"))
+                for output_fut in self._output_futures.values():
+                    if not output_fut.done():
+                        try_set_exception(output_fut, RuntimeError("Executor shut down"))
                 self._rpc_futures.clear()
                 self._output_futures.clear()
                 self._batch_split_map.clear()

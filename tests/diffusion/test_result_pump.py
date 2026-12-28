@@ -82,6 +82,55 @@ def _mock_unpack(mocker):
     )
 
 
+class TestInitResultQueue:
+    """Test result queue spin-condition busy-loop throttling."""
+
+    def test_sets_busy_loop_s_on_spin_condition(self, monkeypatch):
+        executor = _make_executor()
+        handle = object()
+        spin_condition = SimpleNamespace(busy_loop_s=1.0, is_reader=True)
+        mq = SimpleNamespace(_spin_condition=spin_condition)
+        create_from_handle = MagicMock(return_value=mq)
+        monkeypatch.setattr(executor_module.MessageQueue, "create_from_handle", create_from_handle)
+
+        result = executor._init_result_queue(handle)
+
+        create_from_handle.assert_called_once_with(handle, 0)
+        assert result is mq
+        assert mq._spin_condition.busy_loop_s == executor_module._RESULT_MQ_BUSY_LOOP_S
+        assert mq._spin_condition.is_reader is True
+        assert 0.0 < executor_module._RESULT_MQ_BUSY_LOOP_S < 1.0
+
+    @pytest.mark.parametrize(
+        "mq",
+        [
+            SimpleNamespace(_spin_condition=None),
+            SimpleNamespace(busy_loop_s=1.0),
+            SimpleNamespace(_spin_condition=object()),
+        ],
+        ids=["spin-condition-none", "spin-condition-missing", "spin-condition-no-busy-loop-attr"],
+    )
+    def test_tolerates_missing_spin_condition(self, monkeypatch, mq):
+        executor = _make_executor()
+        handle = object()
+        create_from_handle = MagicMock(return_value=mq)
+        monkeypatch.setattr(executor_module.MessageQueue, "create_from_handle", create_from_handle)
+
+        assert executor._init_result_queue(handle) is mq
+        create_from_handle.assert_called_once_with(handle, 0)
+
+    def test_none_handle_rejected_before_creating_queue(self, monkeypatch):
+        executor = _make_executor()
+
+        def _fail_create_from_handle(*args, **kwargs):
+            pytest.fail("MessageQueue.create_from_handle should not be called for None handle")
+
+        monkeypatch.setattr(executor_module.MessageQueue, "create_from_handle", _fail_create_from_handle)
+
+        with pytest.raises(RuntimeError, match="Failed to get result queue handle from workers"):
+            executor._init_result_queue(None)
+
+
 class TestNextRpcId:
     """Test _next_rpc_id counter."""
 
@@ -136,7 +185,7 @@ class TestWaitOutputReady:
     def test_returns_cached_future_when_already_completed(self):
         executor = _make_executor()
         output = DiffusionOutput(output="cached_data")
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(output)
         with executor._futures_lock:
             executor._completed_outputs["abc123"] = fut
@@ -207,7 +256,7 @@ class TestResultPumpDispatch:
     def test_compute_done_routes_to_rpc_future(self):
         executor = _make_executor()
         rpc_id = "42"
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._rpc_futures[rpc_id] = fut
 
@@ -226,7 +275,7 @@ class TestResultPumpDispatch:
         executor = _make_executor()
         async_output_id = "abc123"
         output = DiffusionOutput(output="final")
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures[async_output_id] = fut
 
@@ -243,7 +292,7 @@ class TestResultPumpDispatch:
     def test_output_ready_with_error_routes_to_future_as_exception(self):
         executor = _make_executor()
         async_output_id = "abc123"
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures[async_output_id] = fut
 
@@ -410,8 +459,8 @@ class TestShutdownCleansUpFutures:
     def test_shutdown_sets_exception_on_pending_futures(self):
         executor = _make_executor()
 
-        rpc_fut = concurrent.futures.Future()
-        output_fut = concurrent.futures.Future()
+        rpc_fut: concurrent.futures.Future = concurrent.futures.Future()
+        output_fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._rpc_futures["1"] = rpc_fut
             executor._output_futures["abc"] = output_fut
@@ -480,7 +529,7 @@ class TestResultPumpCancelledFutureRace:
     def test_batch_split_racing_cancel_does_not_crash_pump(self):
         executor = _make_executor()
         cancelled_fut = _racy_cancelled_future()
-        healthy_fut = concurrent.futures.Future()
+        healthy_fut: concurrent.futures.Future = concurrent.futures.Future()
         with executor._futures_lock:
             executor._output_futures["batch-1/r-aborted"] = cancelled_fut
             executor._output_futures["batch-1/r-healthy"] = healthy_fut
@@ -576,7 +625,7 @@ class TestDropOutput:
 
     def test_drops_already_cached_output(self):
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="leaked"))
         with executor._futures_lock:
             executor._completed_outputs["aid-1"] = fut
@@ -677,7 +726,7 @@ class TestDropOutput:
     def test_drop_after_cached_then_late_wait_fails_fast(self):
         """Result already cached → drop_output → late wait must not hang."""
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
             executor._completed_outputs["aid-cd"] = fut
@@ -939,7 +988,7 @@ class TestShutdownClearsCompletedOutputs:
 
     def test_shutdown_clears_completed_outputs(self):
         executor = _make_executor()
-        fut = concurrent.futures.Future()
+        fut: concurrent.futures.Future = concurrent.futures.Future()
         fut.set_result(DiffusionOutput(output="cached"))
         with executor._futures_lock:
             executor._completed_outputs["aid-4"] = fut
