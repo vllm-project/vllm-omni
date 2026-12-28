@@ -1,0 +1,13 @@
+{
+  "processor": "/models/duo-base/intent",
+  "tokenizer": "/models/duo-base/intent_adapter",
+  "intent_protocol_manifest": "/models/duo-base/intent_adapter/protocol_manifest.json",
+  "reference_latent": "/models/duo-runtime/reference.pt",
+  "assistant_description": "An adult facing the camera.",
+  "realization_rope": "new",
+  "intent_window_tokens": 8192,
+  "camera_frame_size": [320, 384],
+  "seed": 42,
+  "noise_seed_session_id": "duo-smoke",
+  "finite_model_blocks": 3
+}

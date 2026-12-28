@@ -600,6 +600,8 @@ def _realtime_audio_delta_events(
         ):
             events.extend(_flush_pcm16(projection, response_id, event))
         _remember_response_audio_metadata(state, response_id, event)
+    video = event.get("video")
+    channels = event.get("channels")
     audio, fmt, converted_sample_rate_hz = convert_output_audio(
         audio,
         source_fmt=source_fmt,
@@ -641,6 +643,8 @@ def _realtime_audio_delta_events(
             format=str(fmt),
             sample_rate_hz=int(sample_rate_hz) if isinstance(sample_rate_hz, int | float) else None,
             metadata=metadata or None,
+            channels=channels if isinstance(video, Mapping) and isinstance(channels, int) else None,
+            video=video if isinstance(video, Mapping) else None,
         )
     )
     return events
