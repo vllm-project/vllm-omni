@@ -142,3 +142,81 @@ def test_unit_graphs_cuda_shared_pool_and_stream_isolation():
     assert not graphs._capture_disabled
     (replayed,) = graphs.run("a", lambda t: scale(t, 2.0), x + 10.0)
     torch.testing.assert_close(replayed, (x + 10.0) * 2.0 + 1.0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_vision_graph_captures_and_replays_with_cpu_merger_sizes():
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import encode_uniform_frames
+
+    class _FakeEmbeddings(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.patch_embedding = torch.nn.Conv2d(3, 8, kernel_size=14, stride=14, bias=False)
+
+        def forward(self, batch, *, patch_attention_mask, tgt_sizes):
+            assert tgt_sizes.is_cuda
+            # (B, 3, 14, 14*H*W) -> (B, H*W, 8)
+            projected = self.patch_embedding(batch).flatten(2).transpose(1, 2)
+            pos = (tgt_sizes[:, :1] + tgt_sizes[:, 1:]).to(projected.dtype).unsqueeze(-1) * 0.01
+            return projected + pos * patch_attention_mask.transpose(1, 2).to(projected.dtype)
+
+    class _FakeViTMerger(torch.nn.Module):
+        window_kernel_size = (2, 2)
+
+        def __init__(self):
+            super().__init__()
+            self.layer_norm1 = torch.nn.LayerNorm(8)
+            self.down = torch.nn.Linear(32, 8)
+
+        def _apply_window_attention(self, x, h, w):
+            return x * 0.5
+
+        def _apply_mlp_downsample(self, x, h, w):
+            return self.down(x.view(h // 2, 2, w // 2, 2, 8).permute(0, 2, 1, 3, 4).reshape(-1, 32))
+
+    class _FakeMerger(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(32, 6)
+
+        def forward(self, hidden_states, tgt_sizes):
+            # Mirrors upstream MiniCPMV4_6Merger.forward calling .tolist() on tgt_sizes.
+            out = []
+            for b in range(len(tgt_sizes)):
+                h, w = tgt_sizes[b].tolist()
+                hs = hidden_states[b, : h * w].reshape(h // 2, 2, w // 2, 2, -1)
+                hs = hs.permute(0, 2, 1, 3, 4).reshape((h // 2) * (w // 2), -1)
+                out.append(self.proj(hs))
+            return out
+
+    torch.manual_seed(7)
+    embeddings = _FakeEmbeddings().cuda().bfloat16()
+    vit_merger = _FakeViTMerger().cuda().bfloat16()
+    merger = _FakeMerger().cuda().bfloat16()
+    model = SimpleNamespace(
+        config=SimpleNamespace(insert_layer_id=0),
+        vpm=SimpleNamespace(
+            embeddings=embeddings,
+            encoder=SimpleNamespace(layers=[object(), object()]),
+            post_layernorm=torch.nn.LayerNorm(8).cuda().bfloat16(),
+        ),
+        vit_merger=vit_merger,
+        _run_vpm_layers=lambda layers, x, mask, varlen: x + 0.25,
+        merger=merger,
+    )
+    graphs = UnitGraphs("vision cuda test", 2)
+    sizes = torch.tensor([[4, 4], [4, 4]], dtype=torch.long)
+    rng = torch.Generator(device="cuda").manual_seed(11)
+
+    for step in range(4):
+        frames = [torch.randn((3, 14, 14 * 16), dtype=torch.float32, device="cuda", generator=rng) for _ in range(2)]
+        actual = encode_uniform_frames(model, frames, sizes, graphs)
+        assert actual is not None and len(actual) == 2
+        if step == 3:
+            assert len(graphs._graphs) == 1
+            eager = encode_uniform_frames(model, frames, sizes, UnitGraphs("eager ref", 0))
+            assert eager is not None
+            for got, want in zip(actual, eager, strict=True):
+                torch.testing.assert_close(got, want, rtol=0, atol=0)

@@ -107,7 +107,7 @@ class CausalVocoder:
         if self._stream_block_frames < CODES_PER_SECOND:
             for _ in range(3):
                 self._start_turn(decoder, reference)
-                pending = [SILENCE_CODE] * lookahead
+                pending = [SILENCE_CODE] * lookahead if self.silence_prefix else []
                 for flushed, n in (
                     (False, self._stream_block_frames),
                     (True, CODES_PER_SECOND - self._stream_block_frames),

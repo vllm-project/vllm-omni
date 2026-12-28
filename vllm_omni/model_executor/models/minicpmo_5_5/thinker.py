@@ -336,8 +336,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
 
     def _minicpmo45_duplex_row_params(self, sampling_metadata, num_rows):
-        options = (self._minicpmo45_duplex_state_for_row(i).options for i in range(num_rows))
-        return [(o.temperature, o.top_k, o.top_p) for o in options]
+        states = [self._minicpmo45_duplex_state_for_row(i) for i in range(num_rows)]
+        if any(state is None or not hasattr(state, "options") for state in states):
+            return super()._minicpmo45_duplex_row_params(sampling_metadata, num_rows)
+        return [(state.options.temperature, state.options.top_k, state.options.top_p) for state in states]
 
     def _sample_minicpmo45_native_duplex_rows_deferred(self, logits, sampling_metadata, **kwargs):
         return None

@@ -3151,14 +3151,16 @@ The fast profiles change the synthesis configuration,
 so compare quality as well as latency before deploying them.
 
 The CUDA turn deployment targets high-concurrency verbatim speech.
-It needs two large-memory CUDA devices and the NVIDIA MPS
-control daemon on the executable path. The Thinker verifies up to 15
+It needs two ~140 GB+ CUDA devices (to co-locate the BF16 Thinker at 0.65
+and Talker at 0.15 on GPU 0) and the NVIDIA MPS
+control daemon on the executable path. It relies on vLLM's breakable CUDA
+graph support (leave `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled). The Thinker verifies up to 15
 prompt n-gram tokens per step. The Talker shares its GPU. Two Code2Wav
 replicas share the other GPU and receive 50-code chunks, which can delay
 the first packet at low load. Reference-based routing preserves cache
 locality. Use the TTS template with greedy text decoding. The Talker
-samples separately at temperature 0.65. The batched vocoder uses ten
-Flow steps (`token2wav_n_timesteps: 10`) and a classifier-free guidance rate of 0.25. Omit
+samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT
+with ten Flow steps (`token2wav_n_timesteps: 10`) and a classifier-free guidance rate of 0.25. Omit
 `token2wav_cfg_rate` to keep the checkpoint's guidance rate.
 
 ## Realtime-Venus delegation speech condition

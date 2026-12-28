@@ -558,7 +558,9 @@ The same deployment serves up to 32 simultaneous sessions. Small and
 large batches share the same speech chunking and sampling settings.
 The default keeps BF16 Thinker weights and uses 0.91 of GPU 0's memory
 budget for the unsharded Thinker, caches and CUDA graphs. The maximum
-context is 98,304 tokens. On GPU 1, the Talker and vocoder have separate
+context is 98,304 tokens. This requires GPUs with more than 80 GB of memory
+(validated on ~84 GiB RTX 6000D and 141 GB L20X GPUs); on two 80 GB H100 GPUs,
+use one of the TP2 layouts below. On GPU 1, the Talker and vocoder have separate
 memory fractions of 0.25 and 0.58.
 
 The duplex vocoder runs ten Flow steps and uses FP32 for Flow and HiFT.
@@ -732,8 +734,12 @@ VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
 
 For high concurrency this command starts four API processes sharing one
 set of stage workers. Keep one API process for the default duplex layout.
-Turn mode places the Talker beside the Thinker on GPU 0. Two Code2Wav
-replicas share GPU 1. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
+Turn mode places the Talker (`gpu_memory_utilization: 0.15`) beside the
+BF16 Thinker (`gpu_memory_utilization: 0.65`) on GPU 0 and requires ~140 GB+
+of memory per GPU (such as H200 or L20X). Two Code2Wav replicas share GPU 1
+with FP16 Flow/HiFT and `token2wav_cfg_rate: 0.25`. Keep vLLM's breakable
+CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
+the stock `turn` profile. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
 for the graph and synthesis settings.
 
 ### Multiple Frontends

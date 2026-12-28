@@ -152,11 +152,13 @@ def test_prefill_key_distinguishes_aliased_padding(prefill_metadata, monkeypatch
     embeds, positions = torch.zeros(48, 4), torch.arange(48)
     run = mocker.patch.object(graphs.graphs, "run", return_value=(embeds,))
     graphs.run(None, embeds, positions)
+    graphs.run(None, embeds, positions, [24, 24])
     ctx.is_padding = mask
     graphs.run(None, embeds, positions)
-    first, second = run.call_args_list
-    assert len(first.args) == len(second.args)
-    assert first.args[0] != second.args[0]
+    first, explicit, masked = run.call_args_list
+    assert first.args[0] == explicit.args[0]
+    assert len(first.args) == len(masked.args)
+    assert first.args[0] != masked.args[0]
 
 
 @pytest.mark.parametrize("fail_capture", [False, True])
@@ -252,6 +254,13 @@ def test_unit_graph_shares_pool_preserves_inner_error_and_checks_all_cuda_args(m
         unit.run("err", lambda x: (x,), cuda_one())
     with pytest.raises(ValueError, match="inner failure"):
         unit.run("err", lambda x: (_ for _ in ()).throw(ValueError("inner failure")), cuda_one())
+    assert not unit._capture_disabled
+    assert graphs_created[-1].reset.call_count == 1
+
+    for _ in range(2):
+        unit.run("oom", lambda x: (x,), cuda_one())
+    with pytest.raises(torch.OutOfMemoryError, match="capture OOM"):
+        unit.run("oom", lambda x: (_ for _ in ()).throw(torch.OutOfMemoryError("capture OOM")), cuda_one())
     assert not unit._capture_disabled
     assert graphs_created[-1].reset.call_count == 1
 

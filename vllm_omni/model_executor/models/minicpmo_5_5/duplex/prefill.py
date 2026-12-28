@@ -85,6 +85,9 @@ class PrefillGraphs:
         lengths = tuple(seq_token_counts) if seq_token_counts is not None else ()
         if not _eligible_prefill(groups, len(embeds), lengths):
             return None
+        if not lengths:
+            flash = next(g for g in groups if isinstance(g, FlashAttentionMetadata))
+            lengths = (flash.max_query_len,) * flash.seq_lens.numel()
 
         buffers = {}
 

@@ -667,9 +667,14 @@ def test_reference_cache_is_content_keyed_and_does_not_alias():
     worker._stage_ref_audio_embeddings(ref).zero_()
     assert worker._stage_ref_audio_embeddings(ref.copy()).sum() == 6
     assert len(calls) == 1
+    # Identical bytes with a different shape or dtype must not collide in the cache.
+    worker._stage_ref_audio_embeddings(ref.reshape(2, -1))
+    assert len(calls) == 2
+    worker._stage_ref_audio_embeddings(ref.view(np.int32))
+    assert len(calls) == 3
     ref[0] = 1.0
     worker._stage_ref_audio_embeddings(ref)
-    assert len(calls) == 2
+    assert len(calls) == 4
 
 
 def test_boundary_embeddings_only_cache_reserved_markers(monkeypatch):
@@ -735,9 +740,14 @@ def test_duplex_sampler_uses_session_policy_in_batch_order():
     from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration
 
     policies = [DuplexOptions(temperature=0.4), DuplexOptions(top_k=1)]
-    model = SimpleNamespace(_minicpmo45_duplex_state_for_row=lambda i: SimpleNamespace(options=policies[i]))
-    actual = MiniCPMO55OmniForConditionalGeneration._minicpmo45_duplex_row_params(model, None, 2)
+    model = MiniCPMO55OmniForConditionalGeneration.__new__(MiniCPMO55OmniForConditionalGeneration)
+    model._minicpmo45_duplex_state_for_row = lambda i: SimpleNamespace(options=policies[i])
+    actual = model._minicpmo45_duplex_row_params(None, 2)
     assert actual == [(p.temperature, p.top_k, p.top_p) for p in policies]
+
+    model._minicpmo45_duplex_state_for_row = lambda i: SimpleNamespace(options=policies[0]) if i == 0 else None
+    fallback = model._minicpmo45_duplex_row_params(SimpleNamespace(temperature=0.6, top_k=50, top_p=0.9), 2)
+    assert fallback == [(0.6, 50.0, 0.9), (0.6, 50.0, 0.9)]
 
 
 def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkpoint_factory):

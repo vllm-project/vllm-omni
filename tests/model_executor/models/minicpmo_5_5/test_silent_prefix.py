@@ -119,8 +119,32 @@ def test_silent_prefix_enabled_without_early_cpu_preprocessing(monkeypatch):
     monkeypatch.setattr(MiniCPMO45Stage0DuplexRuntime, "__init__", fake_init)
     stage_model = SimpleNamespace(
         vllm_config=SimpleNamespace(lora_config=None),
-        config=SimpleNamespace(duplex_cache_silent_prefix=True),
+        config=SimpleNamespace(duplex_cache_silent_prefix=True, duplex_cache_ref_audio=True),
     )
     runtime = MiniCPMO55Stage0DuplexRuntime(stage_model, model_path="m", device="cpu", early_cpu_preprocessing=False)
     assert runtime._cache_markers is False
+    assert runtime._cache_ref_audio is True
     assert runtime._silent_prefix is not None
+
+    lora_model = SimpleNamespace(
+        vllm_config=SimpleNamespace(lora_config=object()),
+        config=SimpleNamespace(duplex_cache_silent_prefix=True, duplex_cache_ref_audio=True),
+    )
+    lora_runtime = MiniCPMO55Stage0DuplexRuntime(
+        lora_model, model_path="m", device="cpu", early_cpu_preprocessing=False
+    )
+    assert lora_runtime._cache_ref_audio is False
+    assert lora_runtime._silent_prefix is None
+
+
+def test_silent_prefix_stops_before_rollover_unit():
+    prefix, state = SilentPrefix(), _state()
+    for _ in range(29):
+        _step(prefix, state)
+    assert len(prefix.units) == 29
+    assert state.audio_encoder_chunk_idx == 29
+    assert getattr(state, "_silent_prefix_cursor", None) is not None
+    # Unit 29 triggers Whisper's 1500-position cache reset and must bypass prefix reuse.
+    _step(prefix, state)
+    assert len(prefix.units) == 29
+    assert getattr(state, "_silent_prefix_cursor", None) is None

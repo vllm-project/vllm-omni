@@ -50,7 +50,7 @@ class SilentPrefix:
             start = kv.length
         x = chunk.features
         if (
-            index >= 30
+            index >= 29
             or x.device.type != "cpu"
             or x.dtype != torch.float32
             or x.shape not in ((1, 80, 102), (1, 80, 104))

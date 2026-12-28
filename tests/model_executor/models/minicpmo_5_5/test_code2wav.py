@@ -264,8 +264,10 @@ def test_batched_turn_stage_uses_original_hift(monkeypatch):
     assert "ignore_eos" not in MINICPMO_5_5_TURN_PIPELINE.stages[0].sampling_constraints
 
 
-@pytest.mark.parametrize("variable,block", [(False, 25), (True, 25), (False, 13)])
-def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block):
+@pytest.mark.parametrize(
+    "variable,block,silence_prefix", [(False, 25, True), (True, 25, True), (False, 13, True), (False, 13, False)]
+)
+def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block, silence_prefix):
     turns: list[list[tuple[int, bool]]] = []
 
     class Decoder(_Decoder):
@@ -279,11 +281,12 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block
 
     backend = CausalVocoder.__new__(CausalVocoder)
     backend.decoder = Decoder()
-    backend.silence_prefix = True
+    backend.silence_prefix = silence_prefix
     backend._stream_block_frames = block
     backend._warmup("ref", variable_chunks=variable)
     if block == 13:
-        assert turns[3:] == [[(16, False), (15, False)]] * 3
+        expected_first = 16 if silence_prefix else 13
+        assert turns[3:] == [[(expected_first, False), (15, False)]] * 3
         turns = turns[:3]
     assert backend.decoder.cache == {} and backend._setup is None
     assert {t[0][0] for t in turns} == (set(range(10, 29)) if variable else {28})

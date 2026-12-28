@@ -57,7 +57,7 @@ class UnitGraphs:
                 return fn(*args)
             device = args[0].device
             current = torch.cuda.current_stream(device)
-            if self._stream is None:
+            if self._stream is None or (isinstance(self._stream, _CUDA_STREAM_TYPE) and self._stream.device != device):
                 self._stream = torch.cuda.Stream(device=device)
             if count == 2:
                 self._stream.wait_stream(current)
@@ -100,7 +100,10 @@ class UnitGraphs:
             except RuntimeError as exc:
                 if hasattr(graph, "reset"):
                     graph.reset()
-                if "captur" not in str(exc).lower():
+                msg = str(exc).lower()
+                if isinstance(exc, torch.OutOfMemoryError) or not any(
+                    token in msg for token in ("captur", "cudagraph", "cuda graph")
+                ):
                     raise
                 self._capture_disabled = True
                 logger.warning("Disabling MiniCPM-o 5.5 %s graph capture: %s", self.name, exc)

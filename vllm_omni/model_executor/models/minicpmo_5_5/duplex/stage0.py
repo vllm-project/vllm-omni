@@ -86,7 +86,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         self._pinned_camera_bytes = early_cpu_preprocessing and torch.device(device).type == "cuda"
         if self._pinned_camera_bytes and getattr(self.thinker, "_vision_graphs", None) is not None:
             self._camera_graphs = UnitGraphs("camera resize", 8)
-        self._cache_ref_audio = getattr(config, "duplex_cache_ref_audio", False) is True
+        self._cache_ref_audio = no_lora and getattr(config, "duplex_cache_ref_audio", False) is True
 
         if no_lora and getattr(config, "duplex_cache_silent_prefix", False) is True:
             from .silent_prefix import SilentPrefix
@@ -165,7 +165,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             and callable(getattr(self.thinker, "get_audio_embedding", None))
         ):
             return super()._stage_ref_audio_embeddings(ref_audio, state=state)
-        key = hashlib.sha256(ref_audio.tobytes()).digest()
+        key = (ref_audio.dtype.str, ref_audio.shape, hashlib.sha256(ref_audio.tobytes()).digest())
         if self._last_ref is not None and self._last_ref[0] == key:
             return self._last_ref[1].clone()
         embeds = super()._stage_ref_audio_embeddings(ref_audio, state=state)
