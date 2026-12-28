@@ -2222,6 +2222,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert (args.realtime_video_width, args.realtime_video_height, args.realtime_video_seed) == (832, 480, 42)
         get_path.reset_mock()
         samples = get_realtime_video_samples(args)
+        get_path.assert_called_once_with(asset, "jpg")
         assert len(samples) == args.num_prompts
         request = MixRequestFuncInput(prompt="", api_url=args.endpoint, prompt_len=0, output_len=0, model=args.model)
         warmup = make_realtime_video_warmup(bind_realtime_video(samples[0], request))
