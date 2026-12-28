@@ -8,11 +8,15 @@ base-image build gates triton consistency itself
 (vllm-project/vllm-ascend#27106); this gate covers what the final image
 adds on top:
 
-  1. import-smoke        the full entry chain (vllm, vllm_ascend, torch_npu,
-                         vllm_omni) imports inside the image, with the CANN
-                         environment sourced. This is the check the v0.32.0
-                         A2 arm64 incident (vllm-project/vllm-ascend#26731)
-                         showed is required before a tag is published.
+   1. import-smoke        the full entry chain (vllm, vllm_ascend, torch_npu,
+                          vllm_omni) imports inside the image, with the CANN
+                          environment sourced and the subprocess run from a
+                          neutral cwd (/tmp, not the build WORKDIR: with the
+                          checkout on sys.path[0] a broken vllm_omni editable
+                          registration would still import and pass). This is
+                          the check the v0.32.0 A2 arm64 incident
+                          (vllm-project/vllm-ascend#26731) showed is required
+                          before a tag is published.
   2. editable-survival   every editable (PEP 660) install target still
                          exists: plain path .pth lines, finder-style .pth
                          files (their MAPPING / NAMESPACES dicts) and PEP 610
@@ -44,6 +48,11 @@ CANN_ENV_SCRIPTS = (
     "/usr/local/Ascend/ascend-toolkit/set_env.sh",
     "/usr/local/Ascend/nnal/atb/set_env.sh",
 )
+# The smoke subprocess must not inherit the build WORKDIR: `python -c`
+# puts the cwd on sys.path[0], so with WORKDIR = the source checkout a
+# broken vllm_omni editable registration would still import from the
+# checkout and pass the gate. Run from a neutral directory instead.
+SMOKE_CWD = "/tmp"
 
 # PEP 660 editable finders always use module names of the form
 # __editable___<name>_finder; other `import ...` lines in .pth files
@@ -92,9 +101,16 @@ def run_import_smoke(runner=subprocess.run, **_kwargs) -> CheckResult:
 
     Requires the CANN environment plus the full vllm -> vllm_ascend ->
     torch_npu -> vllm_omni chain; a bare `import vllm` is not sufficient,
-    the original broken image passed it.
+    the original broken image passed it. The subprocess runs from SMOKE_CWD
+    (neutral): inheriting the checkout WORKDIR would put the source tree on
+    sys.path[0] and mask a broken editable registration of vllm_omni.
     """
-    proc = runner(build_import_command(), capture_output=True, text=True)
+    proc = runner(
+        build_import_command(),
+        capture_output=True,
+        text=True,
+        cwd=SMOKE_CWD,
+    )
     if proc.returncode == 0 and MARKER in proc.stdout:
         return CheckResult(
             "import-smoke", True, True,

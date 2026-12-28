@@ -205,6 +205,49 @@ def test_import_smoke_fails_with_tail():
     assert "vllm_ascend" in r.detail
 
 
+def test_import_smoke_runs_from_neutral_cwd():
+    # `python -c` puts the cwd on sys.path[0]; inheriting the build WORKDIR
+    # (the source checkout) would let a broken vllm_omni editable
+    # registration still import and pass. The subprocess must run from a
+    # neutral directory instead.
+    calls = []
+
+    def runner(cmd, **kwargs):
+        calls.append(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout=ihc.MARKER + "\n", stderr="")
+
+    r = ihc.run_import_smoke(runner=runner)
+    assert r.ok and r.hard
+    assert calls[0].get("cwd") == ihc.SMOKE_CWD
+    assert Path(ihc.SMOKE_CWD).is_absolute()
+
+
+def test_import_smoke_broken_registration_neutral_cwd_fails(tmp_path):
+    # Regression (P2): the source tree is intact but its editable
+    # registration (.pth/finder) is gone. From a neutral cwd the import
+    # must fail, so the gate cannot pass on the checkout being on
+    # sys.path[0]; editable-survival alone sees no registration and is
+    # neutral, which is why this scenario needs the neutral-cwd smoke.
+    checkout = tmp_path / "checkout"
+    (checkout / "vllm_omni").mkdir(parents=True)
+    (checkout / "vllm_omni" / "__init__.py").write_text("X = 1\n")
+    sp = _sitepackages(tmp_path)  # no .pth, no finder: registration removed
+
+    def runner(cmd, **kwargs):
+        # Emulate the real subprocess: cwd is neutral, so the checkout is
+        # NOT importable.
+        assert kwargs.get("cwd") == ihc.SMOKE_CWD
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="",
+            stderr="ModuleNotFoundError: No module named 'vllm_omni'\n",
+        )
+
+    r = ihc.run_import_smoke(runner=runner)
+    assert not r.ok and r.hard
+    assert "vllm_omni" in r.detail
+    assert ihc.check_editables(sp).detail == "no editable installs found"
+
+
 # ---- main(): exit code + report text ------------------------------------------
 
 
