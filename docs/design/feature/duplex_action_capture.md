@@ -312,11 +312,13 @@ arrives, and vLLM counts it against `max_num_seqs` because it keeps its
 model-runner row. On duplex stage 0 the park instead lists the request in the
 next step's `preempted_req_ids`: the runner frees the row before its next add,
 the scheduler keeps the KV blocks, and the next input re-adds the request
-through `scheduled_new_reqs` as a resumed one. That `schedule()` call admits
-while fewer than `max_num_seqs` requests are running — the parked count is
-folded once into the base cap before seeded-isolation clamping, running
-requests still fill the cap, and the cap is restored after the call — so a
-joining wave is bounded by the session capacity, not `max_num_seqs`.
+through `scheduled_new_reqs` as a resumed one. `parked_duplex_req_ids` marks
+these ids, so the model state gets `on_request_parked` and keeps the session,
+while a true preemption still gets `on_request_preempted`. That `schedule()`
+call admits while fewer than `max_num_seqs` requests are running — the parked
+count is folded once into the base cap before seeded-isolation clamping,
+running requests still fill the cap, and the cap is restored after the call —
+so a joining wave is bounded by the session capacity, not `max_num_seqs`.
 
 ## Log-probability measure
 

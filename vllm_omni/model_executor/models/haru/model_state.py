@@ -148,6 +148,10 @@ class HaruModelState(OmniMambaHybridModelState):
         super().on_request_preempted(req_id, req_index)
         self.model.runtime.release({req_id})
 
+    def on_request_parked(self, req_id: str, req_index: int) -> None:
+        """Keep the conversation: the next audio frame resumes it with its KV state."""
+        super().on_request_preempted(req_id, req_index)
+
     # Note: do NOT release HaruRuntime conversations in remove_request().
     # Resumable duplex requests release their MRv2 runner slot between frames
     # (lifecycle.release_req_ids) while keeping KV/Mamba cache and conversation
