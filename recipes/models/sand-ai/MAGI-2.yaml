@@ -265,8 +265,6 @@ variants:
     vram_minimum_gb: 1224
     supported_hardware:
       - b300
-      - ascend_910b
-      - ascend_950dt
       - h100
       - h200
       - b200
@@ -280,6 +278,8 @@ variants:
       - mi325x
       - mi350x
       - mi355x
+      - ascend_910b
+      - ascend_950dt
       - ascend_950pr_8x
     hardware_overrides:
       nvidia: &cuda_container
