@@ -438,10 +438,10 @@ hardware_overrides:
 hardware_notes:
   ascend_950dt:
     title: "Ascend 950DT · BF16 routed experts"
-    body: "Ascend 950 supports MXFP8 in the generic MoE backend. MAGI-2 uses a separate BF16 expert implementation. Keep the BF16 profile for this launch."
+    body: "Keep BF16 for this Magi2VideoPipeline launch. The linked NPU recipe targets builds with Magi2BasePipeline."
     link:
-      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-950DT.md#expert-precision
-      label: "950DT precision and offload"
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#bf16
+      label: "BF16 offload for Magi2BasePipeline"
   rtx_pro_6000_8x:
     title: "RTX PRO 6000 · NVFP4 with eight resident layers"
     body: "Start with NVFP4 and Dense attention. In a four-second MAGI-2-Dev first-frame run, Sol-Attn reduced server time from 145.56 s to 84.33 s."
@@ -591,7 +591,7 @@ guide: |
   | --- | --- |
   | GB200 NVL4, GB300 NVL4, four RTX PRO 5000 or two or four RTX PRO 6000 | Native BF16 with all 40 layers offloaded. |
   | MI300X, MI325X, MI350X, MI355X | Use a compatible ROCm build. The MI300X profile enables offload. The other profiles start with resident BF16. |
-  | [Ascend 910B](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-910B.md) and [950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-950DT.md) | The TP8/VPP8 commands still need end-to-end testing. Earlier runs used TP4/VPP4 on 910B2 and text TP1 with one decoder on 950DT. |
+  | Ascend 910B and [950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#hardware) | The TP8/VPP8 commands still need end-to-end testing. Earlier runs used TP4/VPP4 on 910B2 and text TP1 with one decoder on 950DT. |
   | Ascend 950PR | The eight-device BF16 profile uses offload with unpinned host staging. |
   | [Intel GPU D-series](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md) | Follow the device guide for BF16 with offload or online MXFP8. Only Text has been validated. |
   | [Moore Threads MTT S5000](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | The ten-second Text run used offload with 72 GiB of pinned host cache per worker. The guide also explains the configuration without this cache. |
