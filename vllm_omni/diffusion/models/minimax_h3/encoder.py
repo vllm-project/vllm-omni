@@ -43,6 +43,7 @@ import torch.nn.functional as F
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.utils.platform_utils import is_pin_memory_available
 
 from vllm_omni.diffusion.layers.norm import RMSNorm as DiffusionRMSNorm
 from vllm_omni.diffusion.models.minimax_h3.qwen3vl_offload import Qwen3VLBlockOffloader
@@ -1144,6 +1145,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         load_model: bool,
         encoder_group: Any | None = None,
         quant_config: QuantizationConfig | None = None,
+        text_model_init_device: torch.device | None = None,
     ) -> None:
         super().__init__()
         self.device_target = device
@@ -1196,15 +1198,21 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         dtype = torch.bfloat16
         self.vision = MiniMaxH3Qwen3VLVisionModel(config.vision_config)
         self.vision.to(dtype=dtype)
-        self.text_model = MiniMaxH3Qwen3VLTextModel(
-            encoder_group,
-            config.text_config,
-            MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
-            dtype,
-            quant_config=quant_config,
-        )
+        text_init_context = text_model_init_device if text_model_init_device is not None else nullcontext()
+        with text_init_context:
+            self.text_model = MiniMaxH3Qwen3VLTextModel(
+                encoder_group,
+                config.text_config,
+                MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
+                dtype,
+                quant_config=quant_config,
+            )
         if not isinstance(quant_config, FastH3NVFP4Config):
             self.text_model.to(dtype=dtype)
+        if text_model_init_device is not None and text_model_init_device.type != "cpu" and quant_config is None:
+            for module in self.text_model.modules():
+                if isinstance(module, LinearBase):
+                    module._quant_weight_postprocess_device = module.weight.device
         logger.info(
             "MiniMax H3 Qwen3-VL encoder: %d retained decoder layers, text_encoder_tp_size=%d, vision replicated",
             MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
@@ -1301,6 +1309,28 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             # Listed in full: this aborts startup, so the message is the only diagnostic.
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
         return loaded
+
+    def prepare_weight_offload(self, *, pin_memory: bool) -> PinnedModuleStager | None:
+        """Build CPU masters for the whole-component sequential offload hook.
+
+        Offload restores the CPU weights without D2H copies. Only reusable
+        allocator blocks remain cached after device tensors are released.
+        """
+        if not self.is_loaded or self.device_target.type != "npu":
+            return None
+        if getattr(self, "_omni_layerwise_enabled", False) or self.text_model.block_offloader is not None:
+            raise RuntimeError("MiniMax-H3 encoder weight transfer requires whole-component offload")
+        modules = self._omni_non_block_modules()
+        modules.extend(self.vision.blocks)
+        modules.extend(self.text_model.layers)
+        return PinnedModuleStager(
+            modules,
+            self.device_target,
+            pin_memory=pin_memory and is_pin_memory_available(),
+            fallback_to_pageable=True,
+            cache_retention=BoundedAllocatorCache(self.device_target),
+            retain_device_storage=False,
+        )
 
     def enable_block_offload(self, root: str | Path, *, num_slots: int = 3) -> Qwen3VLBlockOffloader:
         offloader = Qwen3VLBlockOffloader(self, root, num_slots=num_slots)
@@ -1502,6 +1532,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         video_grid_thw: torch.Tensor | None = None,
         return_on_device: bool = False,
     ) -> torch.Tensor:
+        """Encode inputs, returning hidden states on the CPU by default.
+
+        The pipeline sets ``return_on_device`` to broadcast directly from the
+        activation device.
+        """
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
         if input_ids.ndim != 1:
@@ -1535,9 +1570,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        return_on_device: bool = False,
     ) -> torch.Tensor:
         """Hook-compatible entry point for model-level CPU offloading."""
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "pixel_values": pixel_values,
             "image_grid_thw": image_grid_thw,
         }
@@ -1546,6 +1582,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
+        if return_on_device:
+            kwargs["return_on_device"] = True
         return self.encode_ids(input_ids, **kwargs)
 
 

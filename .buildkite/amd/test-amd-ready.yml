@@ -20,12 +20,11 @@ steps:
         - export VLLM_ROCM_USE_AITER=0
         # Match the four-CPU pod quota instead of the host-visible CPU count.
         - export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
-        # ignore test_teacache_extractors.py because it use rocm gemm kernel from vLLM
-        # that is not supported on CPU
         - >-
           python -u .buildkite/amd/scripts/run_cpu_suite.py
           --timing-profile=.buildkite/amd/cpu-timings/model-executor-v1.json
           model-executor -sv tests/model_executor
+          --basetemp="$${TMPDIR:?}/p"
           -m 'core_model and cpu and not omni'
           --deselect=tests/model_executor/models/personaplex/test_temporal_streaming_hoist.py::test_mimi_streaming_step_matches_legacy_end_to_end
 
@@ -41,26 +40,6 @@ steps:
           timeout --signal=TERM --kill-after=1m 8m
           pytest -sv
           tests/model_executor/models/test_omni_processing.py::test_rocm_processor_snapshot_smoke
-          -m 'core_model and cpu and omni' --durations=0
-
-    # The model-executor CPU shards exclude omni-marked tests. Kimi-Audio's
-    # CPU input, processor, renderer and sampling tests run in CUDA READY
-    # "Simple Test" and need no GPU.
-    - label: "Simple · Kimi-Audio Omni CPU Test"
-      agent_pool: mi300_1
-      depends_on: amd-build
-      mirror_hardwares: [amdproduction]
-      grade: Blocking
-      timeout_in_minutes: 15
-      commands:
-        - export VLLM_ROCM_USE_AITER=0
-        - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 38
-          tests/model_executor/models/kimi_audio
-          -m 'core_model and cpu and omni'
-        - >-
-          timeout --signal=TERM --kill-after=1m 10m
-          pytest -sv tests/model_executor/models/kimi_audio
           -m 'core_model and cpu and omni' --durations=0
 
     - label: "Simple · Diffusion Test · Shard %N/%t"
@@ -185,7 +164,7 @@ steps:
     - pytest -s -v tests/e2e/features/custom_pipeline/ -m "core_model"
 
 
-# CUDA READY "TTS · Chatterbox Turbo and Original Test".
+# CUDA READY "TTS · Chatterbox Original Test".
 - label: "ROCm · TTS Chatterbox GPU Test"
   agent_pool: mi300_1
   depends_on: amd-build
@@ -199,11 +178,11 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      1 2 30m rocm-tts-chatterbox
+      1 1 30m rocm-tts-chatterbox
       tests/e2e/online_serving/test_chatterbox.py
       -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
 
-# CUDA READY "TTS · Chatterbox Turbo and Original Test" also runs the model GPU
+# CUDA READY "TTS · Chatterbox Original Test" also runs the model GPU
 # cases at advanced_model.
 - label: "ROCm · TTS Chatterbox Model GPU Test"
   agent_pool: mi300_1
@@ -218,7 +197,7 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      1 8 30m rocm-tts-chatterbox-model
+      1 6 30m rocm-tts-chatterbox-model
       tests/model_executor/models/chatterbox/test_chatterbox_gpu.py
       -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
 
@@ -270,6 +249,25 @@ steps:
           tests/e2e/online_serving/test_minimax_h3_image.py
           -m 'core_model and diffusion and rocm and MI325 and cards_1'
           --basetemp="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-minimax-h3-image-ready-1gpu/pytest-tmp"
+
+    - label: "ROCm FP8 - AITER MHA v4 dense"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: NonBlocking
+      timeout_in_minutes: 45
+      source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        VLLM_ROCM_USE_AITER: "1"
+      artifact_paths:
+        - artifacts/rocm-fp8-v4-dense/**/*
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 6 30m rocm-fp8-v4-dense
+          tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8.py
+          -m 'core_model and diffusion and rocm and MI325 and cards_1'
 
     # Keep real FlashAttention execution out of the CPU-marked Simple lane.
     # Restore the unmasked BF16 AITER module into a job-local directory.
@@ -377,6 +375,25 @@ steps:
         - >-
           timeout --signal=TERM --kill-after=1m 5m pytest -sv tests/diffusion/utils/test_chunked_transfer.py
           -m 'core_model and rocm and MI325 and cards_1' --run-level core_model
+
+    - label: "ROCm FP8 - AITER QK rotation"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 45
+      source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        VLLM_ROCM_USE_AITER: "1"
+      artifact_paths:
+        - artifacts/rocm-fp8-v4-rotation/**/*
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 3 30m rocm-fp8-v4-rotation
+          tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_rotation.py
+          -m 'core_model and diffusion and rocm and MI325 and cards_1'
 
     - label: "Diffusion · Batch Test"
       agent_pool: mi300_1
@@ -516,6 +533,26 @@ steps:
       commands:
         - timeout 20m pytest -s -v tests/diffusion/test_diffusion_worker.py
 
+    - label: "ROCm FP8 - FlashAttention dispatch"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: NonBlocking
+      timeout_in_minutes: 45
+      source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        VLLM_ROCM_USE_AITER: "1"
+      artifact_paths:
+        - artifacts/rocm-fp8-dispatch/**/*
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 88 30m rocm-fp8-dispatch
+          tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py
+          tests/diffusion/rocm_fp8/test_flash_attn_fp8_rotation.py
+          -m 'core_model and diffusion and rocm and MI325 and cards_1'
+
     # MI300 owner for the CUDA READY "Diffusion · Other Test" GPU scope:
     # AR-Diffusion KV, AdaLN and indexed-modulation layers, and the diffusion
     # runner/graph tests. test_paged_attention.py runs in the AR paged-attention
@@ -528,7 +565,7 @@ steps:
       timeout_in_minutes: 40
       commands:
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 259
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 319
           tests/diffusion/ar_diffusion
           tests/diffusion/layers
           tests/diffusion/test_diffusion_model_runner.py
@@ -562,7 +599,7 @@ steps:
         # H3 VAE ops run on ROCm except the CUDA operator-set cases (nvidia_only).
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 264
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 274
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py
@@ -936,7 +973,7 @@ steps:
     # Keep the initial ROCm burn-in scoped to tests/model_executor/.
     - |
       if [[ "$${BUILDKITE_PARALLEL_JOB:-0}" == "0" ]]; then
-        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1559 \
+        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1560 \
           tests/model_executor/ \
           -m 'core_model and rocm and MI325 and not nvidia_only and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)' \
           --run-level "core_model"
@@ -1211,25 +1248,25 @@ steps:
             "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]"
             "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]"
             "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[8-8-1]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[2-4-25]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[3-8]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[8-8]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size"
+            "tests/worker/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel"
+            "tests/worker/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]"
+            "tests/worker/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[8-8-1]"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[2-4-25]"
+            "tests/worker/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[3-8]"
+            "tests/worker/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[8-8]"
+            "tests/worker/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream"
+            "tests/worker/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests"
+            "tests/worker/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size"
       )
       printf '%s\n' "$${nodes[@]}" | sort > /tmp/worker-ready-expected.txt
       pytest -q \
         tests/worker/test_batched_omni_output.py \
         tests/worker/test_process_gpu_memory_cuda.py \
         tests/worker/test_talker_cuda_graph.py \
-        tests/worker_v2/test_eager_frame_kernels.py \
+        tests/worker/test_eager_frame_kernels.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --collect-only \
@@ -1247,7 +1284,7 @@ steps:
         tests/worker/test_batched_omni_output.py \
         tests/worker/test_process_gpu_memory_cuda.py \
         tests/worker/test_talker_cuda_graph.py \
-        tests/worker_v2/test_eager_frame_kernels.py \
+        tests/worker/test_eager_frame_kernels.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --junitxml="$$WORKER_READY_ARTIFACT_DIR/pytest.xml" || status=$$?
@@ -1261,10 +1298,7 @@ steps:
       fi
       (exit "$$status")
 
-# MI300 owner for the CUDA READY Engine&Model Executor&Work Test GPU cases in
-# these worker_v2 modules; test_eager_frame_kernels.py runs in the one-card
-# worker step above.
-- label: "ROCm · Worker V2 GPU Test"
+- label: "ROCm · Worker Runner GPU Test"
   agent_pool: mi300_1
   depends_on: amd-build
   mirror_hardwares: [amdproduction]
@@ -1273,21 +1307,21 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/assert-pytest-collection.sh 19
-      tests/worker_v2/test_staged_writes.py
-      tests/worker_v2/test_minicpmo_duplex_block_table.py
-      tests/worker_v2/test_shared_stage_cuda.py
-      tests/worker_v2/test_index_staging.py
-      tests/worker_v2/test_omni_ar_model_runner_hidden_states_cuda.py
+      tests/worker/test_staged_writes.py
+      tests/worker/test_minicpmo_duplex_block_table.py
+      tests/worker/test_shared_stage_cuda.py
+      tests/worker/test_index_staging.py
+      tests/worker/test_omni_ar_model_runner_hidden_states_cuda.py
       -m 'core_model and rocm and MI325 and not nvidia_only and not
       (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
       --run-level "core_model"
     - >-
       timeout 25m pytest -sv
-      tests/worker_v2/test_staged_writes.py
-      tests/worker_v2/test_minicpmo_duplex_block_table.py
-      tests/worker_v2/test_shared_stage_cuda.py
-      tests/worker_v2/test_index_staging.py
-      tests/worker_v2/test_omni_ar_model_runner_hidden_states_cuda.py
+      tests/worker/test_staged_writes.py
+      tests/worker/test_minicpmo_duplex_block_table.py
+      tests/worker/test_shared_stage_cuda.py
+      tests/worker/test_index_staging.py
+      tests/worker/test_omni_ar_model_runner_hidden_states_cuda.py
       -m 'core_model and rocm and MI325 and not nvidia_only and not
       (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
       --run-level "core_model"
@@ -1313,15 +1347,15 @@ steps:
             "tests/worker/test_device_copy.py::test_tensor_copy_cuda_handles_pageable_and_pinned_sources"
             "tests/worker/test_device_copy.py::test_device_stager_views_survive_until_their_readers_finish"
             "tests/worker/test_device_copy.py::test_device_stager_empty_input_does_not_consume_a_ring_slot"
-            "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key0-dtype0]"
-            "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key1-dtype1]"
-            "tests/worker_v2/test_omni_ar_model_runner_cuda.py::test_chunked_fixed_token_scores_are_copied_from_cuda"
+            "tests/worker/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key0-dtype0]"
+            "tests/worker/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key1-dtype1]"
+            "tests/worker/test_omni_ar_model_runner_cuda.py::test_chunked_fixed_token_scores_are_copied_from_cuda"
       )
       printf '%s\n' "$${nodes[@]}" | sort > /tmp/worker-copy-ready-expected.txt
       pytest -q \
         tests/worker/test_device_copy.py \
-        tests/worker_v2/test_intermediate_buffer_cuda_residency.py \
-        tests/worker_v2/test_omni_ar_model_runner_cuda.py \
+        tests/worker/test_intermediate_buffer_cuda_residency.py \
+        tests/worker/test_omni_ar_model_runner_cuda.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --collect-only \
@@ -1337,8 +1371,8 @@ steps:
       timeout --signal=TERM --kill-after=1m 20m \
         pytest -s -v \
         tests/worker/test_device_copy.py \
-        tests/worker_v2/test_intermediate_buffer_cuda_residency.py \
-        tests/worker_v2/test_omni_ar_model_runner_cuda.py \
+        tests/worker/test_intermediate_buffer_cuda_residency.py \
+        tests/worker/test_omni_ar_model_runner_cuda.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --junitxml="$$WORKER_COPY_ARTIFACT_DIR/pytest.xml" || status=$$?
@@ -1666,7 +1700,7 @@ steps:
           set -euo pipefail
           nodes=(
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           marker="core_model and omni and rocm and MI325 and cards_1"
           pytest --collect-only -q "$${nodes[@]}" \
@@ -1689,7 +1723,7 @@ steps:
         - |
           nodes=(
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::test_duplex_websocket_protocol_smoke[three-stage-single-gpu]"
-            "tests/e2e/online_serving/test_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::test_duplex_client_live_session[three-stage-single-gpu]"
           )
           status=0
           timeout --signal=TERM --kill-after=1m 35m \

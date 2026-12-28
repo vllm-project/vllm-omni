@@ -5,6 +5,7 @@ from collections import OrderedDict, UserDict
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -22,7 +23,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import (
     Qwen3TTSTalkerForConditionalGeneration,
 )
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -289,7 +290,7 @@ def test_active_text_queue_consumes_body_then_eos_once_and_keeps_the_same_prompt
 
 @pytest.mark.parametrize("final", [False, True])
 def test_reinstalled_text_snapshot_preserves_projection_and_consumption(final):
-    from vllm_omni.worker_v2.model_states.mtp_model_state import _snapshot_runtime
+    from vllm_omni.worker.model_states.mtp_model_state import _snapshot_runtime
 
     model = _make_minimal_talker()
     model.eager_frames_active = True
@@ -716,17 +717,10 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
         torch.ones((1, 4), device=kwargs["ref_code"].device),
     )
 
-    normalize_calls = []
     ref_audio = np.arange(1024, dtype=np.float32)
-    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)
-
-    ref_audio_ids = []
-    builder._encode_ref_audio_batch_fn = lambda wavs, sr, *, device: (
-        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]
-    )
-    builder.extract_speaker_embedding = lambda wav, _sr: (
-        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
-    )
+    builder.normalize_ref_audio = Mock(return_value=(ref_audio, 16000))
+    builder._encode_ref_audio_batch_fn = Mock(return_value=[torch.ones((2, 2), dtype=torch.long)])
+    builder.extract_speaker_embedding = Mock(return_value=torch.ones(4, dtype=torch.bfloat16))
 
     _prompt, _trailing, ref_code_len, ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -738,8 +732,12 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
         },
     )
 
-    assert normalize_calls == ["ref.wav"]
-    assert ref_audio_ids == [id(ref_audio), id(ref_audio)]
+    builder.normalize_ref_audio.assert_called_once_with("ref.wav")
+    builder._encode_ref_audio_batch_fn.assert_called_once()
+    (encoded_wav,) = builder._encode_ref_audio_batch_fn.call_args.args[0]
+    assert encoded_wav is ref_audio
+    builder.extract_speaker_embedding.assert_called_once()
+    assert builder.extract_speaker_embedding.call_args.args[0] is ref_audio
     assert ref_code_len == 2
     assert torch.equal(ref_code, torch.ones((2, 2), dtype=torch.long))
 
@@ -776,14 +774,7 @@ def test_base_voice_clone_batch_preprocess_encodes_ref_code_by_sample_rate():
     builder = _make_minimal_builder()
     wav1 = np.arange(2048, dtype=np.float32)
     wav2 = np.arange(3072, dtype=np.float32)
-    normalize_calls = []
-    builder.normalize_ref_audio = lambda raw: (
-        normalize_calls.append(raw)
-        or (
-            wav1 if raw == "a.wav" else wav2,
-            16000,
-        )
-    )
+    builder.normalize_ref_audio = Mock(side_effect=[(wav1, 16000), (wav2, 16000)])
 
     encode_calls = []
 
@@ -829,7 +820,7 @@ def test_base_voice_clone_batch_preprocess_encodes_ref_code_by_sample_rate():
         device=torch.device("cpu"),
     )
 
-    assert normalize_calls == ["a.wav", "b.wav"]
+    assert builder.normalize_ref_audio.call_args_list == [call("a.wav"), call("b.wav")]
     assert len(encode_calls) == 1
     wavs, sr = encode_calls[0]
     assert wavs[0] is wav1
@@ -979,10 +970,7 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
     builder.encode_ref_audio_to_code = lambda _wav, _sr: (_ for _ in ()).throw(
         AssertionError("serial encode not expected")
     )
-    speaker_wav_ids = []
-    builder.extract_speaker_embedding = lambda wav, _sr: (
-        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
-    )
+    builder.extract_speaker_embedding = Mock(return_value=torch.ones(4, dtype=torch.bfloat16))
 
     _prompt, _trailing, ref_code_len, out_ref_code = builder.build_prompt_embeds(
         task_type="Base",
@@ -996,7 +984,8 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
         },
     )
 
-    assert speaker_wav_ids == [id(ref_audio)]
+    builder.extract_speaker_embedding.assert_called_once()
+    assert builder.extract_speaker_embedding.call_args.args[0] is ref_audio
     assert ref_code_len == 2
     assert torch.equal(out_ref_code, ref_code)
 
@@ -1130,10 +1119,7 @@ def test_evicted_ref_audio_cache_key_with_payload_recomputes_artifacts():
     )
     ref_audio = np.arange(1024, dtype=np.float32)
     builder.normalize_ref_audio = lambda _raw: (ref_audio, 16000)
-    encoded = []
-    builder._encode_ref_audio_batch_fn = lambda wavs, _sr, *, device: [
-        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs
-    ]
+    builder._encode_ref_audio_batch_fn = Mock(return_value=[torch.ones((2, 2), dtype=torch.long)])
     builder.extract_speaker_embedding = lambda _wav, _sr: torch.ones(4, dtype=torch.bfloat16)
 
     stale = {"ref_code": torch.zeros((3, 2), dtype=torch.long), "ref_spk_embedding": torch.zeros(4)}
@@ -1152,7 +1138,9 @@ def test_evicted_ref_audio_cache_key_with_payload_recomputes_artifacts():
         },
     )
 
-    assert encoded == [1024]
+    builder._encode_ref_audio_batch_fn.assert_called_once()
+    (encoded_wav,) = builder._encode_ref_audio_batch_fn.call_args.args[0]
+    assert len(encoded_wav) == 1024
     assert ref_code_len == 2
     assert torch.equal(ref_code, torch.ones((2, 2), dtype=torch.long))
     refilled = builder.get_ref_audio_artifacts("ref-a")

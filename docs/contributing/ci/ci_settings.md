@@ -6,19 +6,20 @@ For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_o
 
 ## Run CUDA or NPU CI from a PR comment
 
-In the PR conversation, a commenter trusted by Buildkite can request one job
-on one line. Matching is case-sensitive. Whole-tier comments such as
-`/ci-cuda ready`, `/ci-cuda merge`, `/ci-cuda nightly`, `/ci-cuda weekly`, and
-`/ci-npu nightly` are rejected, including their `-test` aliases. A single-job
-comment bypasses changed-file filtering because it names that one job.
+In the PR conversation, a commenter trusted by Buildkite can request one or more jobs
+on one line. Matching is case-sensitive. `/ci-cuda ready` and `/ci-npu ready` are
+aliases for `/ci-cuda` and `/ci-npu`, respectively. Both forms use the same Ready
+declaration lookup and changed-file filtering. Other whole-tier commands
+(`merge`, `nightly`, `weekly` and their `-test` aliases) are rejected.
+Explicit job selections bypass changed-file filtering.
 Retry/rebuild of an earlier Buildkite build is not supported from comments.
 
-### Single job
+### Selected jobs
 
 Post `/ci-cuda Simple Test` or `/ci-npu ready-platforms-test` with the exact YAML
 `key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
 or in NPU ready or nightly. If a label is shared across tiers, prefix it with
-the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni Test`. Steps with their own `if` or `skip` condition and steps that require
+the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni E2E Test`. Steps with their own `if` or `skip` condition and steps that require
 other test jobs are rejected. Group schedule conditions do not prevent selecting
 an independent job from that group.
 
@@ -28,6 +29,80 @@ sharding, the same shard planner determines how many parallel jobs to run. Each
 shard keeps the step's timeout and hardware configuration. NPU builds only the
 image used by the selected job.
 
+Select multiple jobs on the same platform with ` | ` between selectors, as in
+`/ci-cuda Simple Test | merge/Distributed Test`. The build uploads the selected
+steps together and builds each required image once. Each step retains its own
+automatic sharding. All selectors must resolve before the pipeline is uploaded.
+Use a separate comment for each platform.
+
+### Choose Ready jobs for CUDA and NPU comments and labels
+
+In each pipeline's Buildkite **Settings → Steps** editor, set
+`OMNI_CI_DECLARATION_USER_IDS` in the top-level `env` alongside `steps` so the
+dynamically uploaded `upload-ci-pipeline` step receives it.
+Use a comma-separated list of numeric GitHub user IDs. For example, replace
+the sample IDs below with the accounts authorized to select Ready jobs.
+
+```yaml
+env:
+  OMNI_CI_DECLARATION_USER_IDS: "123456,789012"
+```
+
+An unset, empty, or entirely invalid list disables declarations. Buildkite
+controls who can trigger slash commands separately. The uploader runs from
+the checked-out revision, so enforcing this rule against changes to the
+uploader itself requires a trusted bootstrap outside the PR.
+
+To choose the Ready tests for subsequent builds, post one declaration per line
+in a PR conversation comment or the body of a submitted pull request review.
+CUDA and NPU declarations can share a single body. Headings and explanations
+can appear on other lines. To accept a review bot's declarations, include its
+numeric GitHub user ID in the same allowlist. A review alone does not start CI.
+Pending and dismissed reviews and inline code comments are ignored.
+Only standalone declaration lines count. Inline mentions and Markdown blockquotes
+are ignored. If multiple lines match the same platform and commit, the last one
+wins. Use the full PR head SHA even when Buildkite checks out a temporary merge commit.
+
+```text
+ci-cuda 0123456789abcdef0123456789abcdef01234567 Simple Test | Diffusion · Cache Test
+ci-npu 0123456789abcdef0123456789abcdef01234567 ready-platforms-test | ready-npu-ipc-weight-sharing
+```
+
+The declaration starts with `ci-cuda` or `ci-npu` without a slash. Add the `ready`
+label or post the corresponding `/ci-cuda` or `/ci-npu` command after posting it.
+When the PR has `ready`, adding a hardware label (`cuda-test`, `npu-test`,
+`amd-test`, or `intel-test`) can also start a Ready build. Each CUDA or NPU
+pipeline that Buildkite starts uses its own declaration, even when a different
+hardware label triggered the build.
+Each uploader uses the latest declaration from a listed GitHub user for its
+own platform and the PR head SHA. It compares review submission times with
+comment creation times. Edits do not change precedence. A conversation comment
+wins a tie with a review published in the same second. Job selectors are restricted
+to the platform's Ready YAML, including selectors with the optional `ready/`
+prefix. Slash commands naming one or more jobs run those jobs directly and skip
+the declaration lookup, even when a declaration exists. Without a matching
+declaration, both forms of the Ready command apply the same platform skip
+rules and changed-file filtering as the Ready label. The command supplies the
+Ready trigger even if the PR has no `ready` label. This also applies when
+declarations are disabled or only match an earlier commit.
+If any declared key or label is missing from the checked-out Ready YAML,
+the uploader logs the missing job, discards the entire selection and applies
+regular Ready filtering. This can happen when a job is renamed on the base
+branch after a review. Explicit job commands still fail on a missing job.
+Ambiguous matches and explicit non-Ready tier prefixes in declarations still
+fail the build. A new commit requires a declaration with its SHA.
+A build triggered by the Ready label combination reports the normal platform commit status,
+so the declared jobs are its merge gate. A slash comment build reports the
+comment status. When declarations are enabled, the bootstrap queue needs
+access to `api.github.com`. An optional `GITHUB_TOKEN` with permission
+to read both PR reviews and conversation comments can be supplied to avoid the anonymous rate limit.
+
+The uploader reads both sources in pages of 100. It retries a failed page up to
+twice for network errors, HTTP 408, 429 and 5xx. The delays are one and two
+seconds, extended for numeric `Retry-After` values up to 15 seconds. Longer or
+non-numeric retry instructions stop the lookup. If a page cannot be read,
+the build fails without uploading a partial selection or the default pipeline.
+
 In each existing pipeline's GitHub settings, use Code trigger mode and enable
 **Build on new pull request comment** with **contains** matching. Set the CUDA
 command word to `/ci-cuda` and the NPU command word to `/ci-npu` so a comment
@@ -36,6 +111,8 @@ Enable **Issue comments** and **Pull requests** on the GitHub webhook. To allow
 multiple targeted runs on one PR head, disable **Skip when pull request has
 existing build for commit and branch**. The existing bootstrap reads the
 original webhook body from Buildkite build metadata for `issue_comment` events.
+With duplicate-build skipping disabled, adding a tier label after a comment
+can start another build on the same commit and repeat overlapping tests.
 
 Before enabling the comment trigger, switch off **Update commit statuses** for
 each pipeline and add a top-level `notify` block to its existing Buildkite
@@ -694,7 +771,7 @@ does not select unrelated model evaluations.
 | `ci_cuda`, `ci_npu`, `ci_rocm` | Platform builds, requirements and platform code |
 | `test_infrastructure`, `accuracy_tests`, `perf_tests`, `serving_benchmark` | Fixtures, evaluation helpers and benchmark clients |
 
-The shared AR scheduler imports `worker_v2/ngram_adapter.py` on all three
+The shared AR scheduler imports `worker/ngram_adapter.py` on all three
 platforms. Keeping it in `omni_workers` selects the CUDA MiniCPM-o Turn
 Seed-TTS job even when the same change also touches a Wan model.
 
