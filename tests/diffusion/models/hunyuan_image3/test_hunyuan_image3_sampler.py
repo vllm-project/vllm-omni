@@ -134,7 +134,7 @@ class TestMRv2Sampler:
     def _make_sampler(mocker, model, histories, extra_args=None):
         from vllm.sampling_params import SamplingParams
 
-        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+        from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
         num_reqs = len(histories)
         # A prompt ending in a trigger must not activate generation rules.

@@ -22,6 +22,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -414,9 +415,15 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             self._kstep_ran_last = False
             return None
         if not uniform or len(infos) != len(spans):
-            if not uniform and getattr(self, "_omni_kstep_dummy_profile", False):
-                # Memory profiling distributes its token budget across dummy
-                # requests. Uneven spans still need a full-sized forward.
+            # RC0 warms speculative and single-token rows together. Only
+            # synthetic batches can safely run a plain forward on uneven spans.
+            req_ids = getattr(input_batch, "req_ids", ())
+            warmup = (
+                bool(req_ids)
+                and len(req_ids) == len(spans) == len(infos)
+                and all(is_warmup_request(rid) for rid in req_ids)
+            )
+            if not uniform and (getattr(self, "_omni_kstep_dummy_profile", False) or warmup):
                 self._kstep_ran_last = False
                 return None
             # Plain forward would sample one frame per span and desync codec and scheduler rows.

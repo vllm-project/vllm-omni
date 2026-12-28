@@ -4,9 +4,13 @@
 
 import pytest
 import torch
+from packaging.version import Version
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.models.mossimage.ops import _MATCHED_REDUCTION, try_rms_norm, try_rotate_qk, try_situ
+from vllm_omni.diffusion.models.mossimage.ops import try_rms_norm, try_rotate_qk, try_situ
+
+# Keep coverage independent of the production dispatch flag.
+_EXPECT_FUSED_QK = Version(torch.__version__).release[:2] >= (2, 13)
 
 pytestmark = [
     pytest.mark.core_model,
@@ -55,7 +59,7 @@ def test_rotary_rounding(shape, per_sample_rope):
 
 @pytest.mark.parametrize("batch,sequence,heads", [(1, 6620, 24), (2, 257, 12), (1, 17, 3)])
 @pytest.mark.parametrize("per_sample_rope", [False, True])
-@pytest.mark.skipif(not _MATCHED_REDUCTION, reason="Fused Q/K reduction requires PyTorch 2.13")
+@pytest.mark.skipif(not _EXPECT_FUSED_QK, reason="Fused Q/K reduction requires PyTorch >= 2.13")
 @torch.inference_mode()
 def test_qk_norm_rope_rounding(batch, sequence, heads, per_sample_rope):
     from vllm_omni.diffusion.models.mossimage.ops import try_qk_norm_rope
@@ -200,7 +204,7 @@ def test_new_shapes_reuse_compiled_kernels(monkeypatch):
         q, k, _ = [t.unflatten(-1, (24, 128)) for t in torch.randn(batch, sequence, 3 * 3072, **kw).chunk(3, -1)]
         head_weight = torch.randn(128, **kw)
         rope = torch.randn(1, sequence, 128, **kw)
-        if _MATCHED_REDUCTION:
+        if _EXPECT_FUSED_QK:
             assert try_qk_norm_rope(q, k, head_weight, head_weight, rope) is not None
         assert try_rotate_qk(q.contiguous(), k.contiguous(), rope) is not None
         hidden, ffn_gate = torch.randn(batch, sequence, 16384, **kw).chunk(2, -1)

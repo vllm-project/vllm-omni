@@ -1379,7 +1379,9 @@ def headless_llm(mocker: MockerFixture) -> SimpleNamespace:
         data_parallel_rank_local=0,
         node_rank_within_dp=0,
     )
-    vllm_config = SimpleNamespace(parallel_config=parallel_config, needs_dp_coordinator=False)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(), parallel_config=parallel_config, needs_dp_coordinator=False
+    )
     mocker.patch(
         "vllm_omni.config.resolver.resolve_omni_config",
         return_value=_resolved(stage_cfg),
@@ -1413,7 +1415,11 @@ def headless_llm(mocker: MockerFixture) -> SimpleNamespace:
     )
     mocker.patch("signal.signal")
     return SimpleNamespace(
-        stage=stage_cfg, parallel=parallel_config, connector_spec=mock_connector_spec, register=mock_register
+        stage=stage_cfg,
+        model_config=vllm_config.model_config,
+        parallel=parallel_config,
+        connector_spec=mock_connector_spec,
+        register=mock_register,
     )
 
 
@@ -1458,6 +1464,23 @@ def test_run_headless_scopes_stage_env_to_spawn(
         wait.assert_called_once()
     constructor.assert_called_once()
     assert os.environ[key] == "parent"
+
+
+@pytest.mark.parametrize(
+    ("builder", "disable_log_stats", "expected"),
+    [(None, False, False), ("pipeline.send_chunk", False, True), ("pipeline.send_chunk", True, False)],
+)
+def test_headless_middle_stage_preserves_step_metrics(
+    headless_llm: SimpleNamespace, mocker: MockerFixture, builder: str | None, disable_log_stats: bool, expected: bool
+) -> None:
+    config = headless_llm.model_config
+    config.async_chunk = True
+    config.final_output = False
+    config.stage_connector_config = {"extra": {"role": "receiver"}}
+    config.custom_process_next_stage_input_func = builder
+    launch = mocker.patch("vllm_omni.engine.stage_engine_startup.launch_headless_llm_replicas")
+    run_headless(_make_headless_args(disable_log_stats=disable_log_stats))
+    assert launch.call_args.kwargs["log_stats"] is expected
 
 
 def test_run_headless_llm_registers_with_auto_assigned_replica_id(
@@ -1519,7 +1542,9 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
         data_parallel_rank_local=0,
         node_rank_within_dp=0,
     )
-    vllm_config = SimpleNamespace(parallel_config=parallel_config, needs_dp_coordinator=False, quant_config=None)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(), parallel_config=parallel_config, needs_dp_coordinator=False, quant_config=None
+    )
     manager_a = mocker.Mock()
     manager_b = mocker.Mock()
 
