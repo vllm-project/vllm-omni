@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
+
 logger = init_logger(__name__)
 Tensors = tuple[torch.Tensor, ...]
 
@@ -54,8 +56,10 @@ class UnitGraphs:
                 self._stream = torch.cuda.Stream(device=args[0].device)
             buffers = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in args)
             graph = torch.cuda.CUDAGraph()
+            current = torch.cuda.current_stream(args[0].device)
+            self._stream.wait_stream(current)
             try:
-                with torch.cuda.stream(self._stream):
+                with torch.cuda.stream(self._stream), pause_gc_during_capture():
                     graph.capture_begin(capture_error_mode="thread_local")
                     try:
                         outputs = fn(*buffers)
@@ -66,6 +70,9 @@ class UnitGraphs:
                     raise
                 self._capture_disabled = True
                 logger.warning("Disabling MiniCPM-o 5.5 %s graph capture: %s", self.name, exc)
+            finally:
+                current.wait_stream(self._stream)
+            if self._capture_disabled:
                 return fn(*args)
             entry = self._graphs[signature] = _Replay(graph, buffers, outputs)
             logger.info(

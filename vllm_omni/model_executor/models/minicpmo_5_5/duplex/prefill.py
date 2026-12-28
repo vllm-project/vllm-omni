@@ -97,7 +97,8 @@ class PrefillGraphs:
             return None
         layer_groups = {id(group): i for i, group in enumerate(groups)}
         layout = {name: layer_groups[id(group)] for name, group in meta.items()}
-        key = (lengths, tuple(layout.items()), tuple(slot_ids.items()), tuple(tuple(b.items()) for b in binding))
+        bindings = tuple(tuple(b.items()) for b in binding)
+        key = (lengths, tuple(layout.items()), tuple(slot_ids.items()), pad_id, bindings)
 
         def forward(x, pos, *args):
             static = []

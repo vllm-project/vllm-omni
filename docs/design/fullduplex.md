@@ -2947,14 +2947,19 @@ worker after Canvas preparation. A mixed batch requires the ordered row
 lengths from the scheduler. Distinct layouts get distinct graphs even if
 their total token counts match. Replay refreshes the per-layer slot
 mappings, FlashAttention block tables and recurrent GDN state indices.
-Checkpointed prefills and unknown layouts use ordinary execution.
+Checkpointed prefills and unknown layouts use ordinary execution. The
+graph key distinguishes an absent padding mask from one that aliases a
+metadata tensor.
 FlashAttention uses one split and computes its schedule at runtime. Reusing
 an eager schedule would bind it to the KV lengths at capture time. The
 GDN convolution launch metadata points to the same live batch and token
 offset buffers as the recurrent kernels. Only buffers that already alias
 each other can share a graph input.
 
-The worker captures recurring signatures after two eager calls. It copies
+The worker captures recurring signatures after two eager calls. The
+capture stream waits for the caller before recording, with automatic
+garbage collection paused during capture. The caller waits for that
+stream before either replay or eager fallback. The worker copies
 the outputs before another session can replay the graph and overwrite
 them. A capture failure disables new captures for that cache. Previously
 captured signatures remain usable. Random draws and host validation stay

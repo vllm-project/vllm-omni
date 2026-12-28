@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -67,11 +69,11 @@ def test_vision_graph_skips_different_grids_with_equal_patch_count():
     assert encode_uniform_frames(model, frames, grids, UnitGraphs("test", 1)) is None
 
 
-def test_prefill_eligibility_requires_known_layout_and_stateless_metadata():
+@pytest.fixture
+def prefill_metadata():
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import (
         FlashAttentionMetadata,
         GDNAttentionMetadata,
-        _eligible_prefill,
     )
 
     flash = FlashAttentionMetadata(
@@ -92,6 +94,13 @@ def test_prefill_eligibility_requires_known_layout_and_stateless_metadata():
         num_spec_decode_tokens=0,
         num_actual_tokens=48,
     )
+    return flash, gdn
+
+
+def test_prefill_eligibility_requires_known_layout_and_stateless_metadata(prefill_metadata):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefill import _eligible_prefill
+
+    flash, gdn = prefill_metadata
     assert _eligible_prefill([flash, gdn], 48)
     assert not _eligible_prefill([replace(flash, max_query_len=25), gdn], 48)
     assert not _eligible_prefill([flash, replace(gdn, num_prefills=1, num_decodes=1)], 48)
@@ -104,3 +113,77 @@ def test_prefill_eligibility_requires_known_layout_and_stateless_metadata():
     assert not _eligible_prefill([mixed, gdn], 48, (17, 31))
     assert not _eligible_prefill([mixed, gdn], 48, (17, 32))
     assert not _eligible_prefill([replace(mixed, max_query_len=47), gdn], 48, (1, 47))
+
+
+def test_prefill_key_distinguishes_aliased_padding(prefill_metadata, monkeypatch, mocker):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex import prefill
+
+    flash, gdn = prefill_metadata
+    mask = torch.zeros(2, dtype=torch.bool)
+    ctx = SimpleNamespace(
+        attn_metadata={"flash": flash, "gdn": replace(gdn, has_initial_state=mask)},
+        slot_mapping={"flash": flash.slot_mapping},
+        dp_metadata=None,
+        ubatch_slices=None,
+        is_padding=None,
+    )
+    monkeypatch.setattr(prefill, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    graphs = prefill.PrefillGraphs(4096)
+    embeds, positions = torch.zeros(48, 4), torch.arange(48)
+    run = mocker.patch.object(graphs.graphs, "run", return_value=(embeds,))
+    graphs.run(None, embeds, positions)
+    ctx.is_padding = mask
+    graphs.run(None, embeds, positions)
+    first, second = run.call_args_list
+    assert len(first.args) == len(second.args)
+    assert first.args[0] != second.args[0]
+
+
+@pytest.mark.parametrize("fail_capture", [False, True])
+def test_unit_graph_fences_capture_and_restores_gc(monkeypatch, mocker, fail_capture):
+    order = []
+    caller, side, graph = mocker.Mock(), mocker.Mock(), mocker.Mock()
+    caller.wait_stream.side_effect = lambda stream: order.append(("join", stream))
+    side.wait_stream.side_effect = lambda stream: order.append(("wait", stream))
+    graph.capture_begin.side_effect = lambda **kwargs: order.append(("begin", gc.isenabled()))
+
+    def end():
+        order.append(("end", gc.isenabled()))
+        if fail_capture:
+            raise RuntimeError("capture failed")
+
+    graph.capture_end.side_effect = end
+    graph.replay.side_effect = lambda: order.append(("replay", gc.isenabled()))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: side)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
+    graphs = UnitGraphs("test", 1)
+
+    def forward(x):
+        order.append(("forward", gc.isenabled()))
+        return (x,)
+
+    enabled = gc.isenabled()
+    try:
+        gc.enable()
+        x = torch.ones(1)
+        for _ in range(3):
+            graphs.run("unit", forward, x)
+        assert gc.isenabled()
+    finally:
+        (gc.enable if enabled else gc.disable)()
+    assert order == [
+        ("forward", True),
+        ("forward", True),
+        ("wait", caller),
+        ("begin", False),
+        ("forward", False),
+        ("end", False),
+        ("join", side),
+        ("forward" if fail_capture else "replay", True),
+    ]
