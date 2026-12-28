@@ -37,6 +37,12 @@ def get_extra_padding_for_conv1d(x: torch.Tensor, kernel_size: int, stride: int,
 
 
 def pad1d(x: torch.Tensor, paddings: tuple[int, int], mode: str = "zero", value: float = 0.0):
+    """Pad the last dimension of ``x``.
+
+    When both paddings are zero, returns ``x`` itself without copying; callers
+    must treat the result as read-only and must not mutate it in place.
+    """
+
     length = x.shape[-1]
     padding_left, padding_right = paddings
     assert padding_left >= 0 and padding_right >= 0, (padding_left, padding_right)

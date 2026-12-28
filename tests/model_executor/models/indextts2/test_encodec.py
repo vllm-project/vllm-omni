@@ -23,6 +23,7 @@ def test_pad1d_zero_padding_returns_input_without_calling_pad(monkeypatch, mode)
     out = pad1d(x, (0, 0), mode=mode)
 
     assert torch.equal(out, x)
+    assert out is x
 
 
 @pytest.mark.parametrize(
