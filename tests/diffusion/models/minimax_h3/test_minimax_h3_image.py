@@ -1660,7 +1660,10 @@ def test_init_text_encoder_fp8_preserves_offload_plan_and_dit_only_gates(tmp_pat
     assert len(resolved.encoders) == 1
     assert resolved.encoders[0].module is pipe.text_encoder
     assert resolved.encoders[0].on_demand is True
-    assert [stack.attrs for stack in resolved.encoders[0].stacks] == [("vision.blocks",), ("text_model.layers",)]
+    assert [stack.blocks for stack in resolved.encoders[0].stacks] == [
+        tuple(pipe.text_encoder.vision.blocks),
+        tuple(pipe.text_encoder.text_model.layers),
+    ]
 
     with pytest.raises(ValueError, match="Text reuse requires native unquantized"):
         _init_image_pipeline_with_real_encoder(
