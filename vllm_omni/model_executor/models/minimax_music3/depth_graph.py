@@ -47,24 +47,16 @@ class _CapturedDepth:
 class DepthGraphCache:
     """Replay the depth loop from a graph once its shape has settled.
 
+    Callers pass ``run_eager`` to :meth:`run` on each call instead of binding
+    it at construction time so the cache never retains a strong reference back
+    to its owning model (which would pin captured CUDA graphs until cyclic GC).
+
     Args:
-        run_eager: Optional default eager loop, taking ``(cond_hidden,
-            uncond_hidden, c0, seeds, positions)`` and returning
-            ``(codes, depth_hidden)``. Callers that own this cache should pass
-            their bound method to :meth:`run` instead so the cache does not
-            retain a strong reference back to its owner and pin captured CUDA
-            graphs until cyclic GC.
         warmup_steps: How many times a pair count runs eagerly before it is
             recorded.
     """
 
-    def __init__(
-        self,
-        run_eager: Callable[..., _DepthOutputs] | None = None,
-        *,
-        warmup_steps: int = 2,
-    ) -> None:
-        self._run_eager = run_eager
+    def __init__(self, *, warmup_steps: int = 2) -> None:
         self._warmup_steps = warmup_steps
         self._captured: dict[int, _CapturedDepth] = {}
         self._eager_steps: dict[int, int] = {}
@@ -73,20 +65,22 @@ class DepthGraphCache:
     def run(
         self,
         *inputs: torch.Tensor,
-        run_eager: Callable[..., _DepthOutputs] | None = None,
+        run_eager: Callable[..., _DepthOutputs],
     ) -> _DepthOutputs:
-        """Run one depth loop, recording or replaying it where possible."""
+        """Run one depth loop, recording or replaying it where possible.
+
+        Args:
+            *inputs: ``(cond_hidden, uncond_hidden, c0, seeds, positions)``.
+            run_eager: Eager loop callable returning ``(codes, depth_hidden)``.
+        """
         pairs = int(inputs[2].shape[0])
         entry = self._captured.get(pairs)
         if entry is None:
-            eager_fn = self._run_eager if run_eager is None else run_eager
-            if eager_fn is None:
-                raise ValueError("DepthGraphCache.run requires run_eager when none was bound at init.")
             if not self._should_capture(pairs, inputs[0]):
-                return eager_fn(*inputs)
-            entry = self._capture(pairs, inputs, eager_fn)
+                return run_eager(*inputs)
+            entry = self._capture(pairs, inputs, run_eager)
             if entry is None:
-                return eager_fn(*inputs)
+                return run_eager(*inputs)
 
         for static, live in zip(entry.inputs, inputs, strict=True):
             static.copy_(live)
