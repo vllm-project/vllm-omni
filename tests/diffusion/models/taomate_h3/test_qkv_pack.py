@@ -29,8 +29,6 @@ def _qkv_inputs(tokens: int, device: torch.device, rank: int = 0) -> tuple[torch
     shape = (tokens, 3, 56, 128)
     bits = torch.arange(tokens * 3 * 56 * 128, device=device, dtype=torch.int32) + rank * 1009
     q, k, v = bits.to(torch.int16).view(torch.bfloat16).view(shape).unbind(1)
-    # Q is contiguous, K has a strided feature dimension, and V keeps the
-    # projection's original token stride and storage offset.
     strided_key = torch.empty((tokens, 56, 256), device=device, dtype=k.dtype)[..., ::2]
     strided_key.copy_(k)
     return q.contiguous(), strided_key, v

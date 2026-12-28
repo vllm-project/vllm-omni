@@ -134,12 +134,9 @@ class R1ConditionKVCache:
         self.dtype = dtype
         self.device = torch.device(device)
         self.host_quantization = host_quantization
-        # Layers [0, _resident_layers) live in _resident, the rest in _storage.
         self._resident_layers = resident_layer_count(self.num_layers, host_layers, host_quantization)
         if overlap_d2d and not self._resident_layers:
             raise ValueError("overlap_d2d needs host_layers: only a split cache keeps layers on the device")
-        # Read by every restore; the second stream is only created when this is
-        # set at construction.
         self.overlap_d2d = bool(overlap_d2d)
         self._resident: torch.Tensor | None = None
         self._storage: torch.Tensor | None = None
@@ -181,7 +178,7 @@ class R1ConditionKVCache:
         overlap_d2d: bool = False,
     ) -> int:
         """GPU memory the cache holds per session."""
-        del overlap_d2d  # A second stream, no tensors.
+        del overlap_d2d
         resident_layers = resident_layer_count(num_layers, host_layers, host_quantization)
         if host_quantization is None or resident_layers:
             return R1ConditionKVCache.storage_bytes(
@@ -269,7 +266,6 @@ class R1ConditionKVCache:
         # The previous forward may still read the staging rows.
         self._copy_stream.wait_event(free)
         resident_layers = self._resident_layers
-        # Resident layers are restored on the compute stream and need no wait.
         events: list = [None] * resident_layers
         with current_omni_platform.stream(self._copy_stream):
             for layer in range(resident_layers, self.num_layers):
@@ -278,9 +274,6 @@ class R1ConditionKVCache:
                 event.record(self._copy_stream)
                 events.append(event)
         self._layer_ready = events
-        # Issued after the host copies, which they overlap: the two streams write
-        # different layers' staging rows, and every store of the resident tier
-        # is fenced on the compute stream.
         for layer in range(resident_layers):
             self._restore_layer(phase, layer, segmented)
 
@@ -296,13 +289,11 @@ class R1ConditionKVCache:
         compute = current_omni_platform.current_stream()
         free = current_omni_platform.Event()
         free.record(compute)
-        # The previous forward may still read the staging rows.
         self._copy_stream.wait_event(free)
         self._d2d_stream.wait_event(free)
         resident_layers = self._resident_layers
         events: list = [None] * self.num_layers
         try:
-            # Host layers first: their copies are the slower ones.
             for side, layers in (
                 (self._copy_stream, range(resident_layers, self.num_layers)),
                 (self._d2d_stream, range(resident_layers)),
@@ -310,13 +301,10 @@ class R1ConditionKVCache:
                 with current_omni_platform.stream(side):
                     for layer in layers:
                         self._restore_layer(phase, layer, segmented)
-                        # After both the K and the V copy of the layer.
                         event = current_omni_platform.Event()
                         event.record(side)
                         events[layer] = event
         except BaseException:
-            # Nothing waits for the copies already issued; finish them before
-            # the caller can reuse the staging.
             self._sync_copies()
             raise
         self._layer_ready = events

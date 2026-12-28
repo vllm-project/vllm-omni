@@ -107,8 +107,6 @@ def exchange_packed_qkv(send: torch.Tensor, group: dist.ProcessGroup | None) -> 
     world_size, tokens, _, _, local_heads, head_dim = send.shape
     receive = torch.empty_like(send)
     dist.all_to_all_single(receive, send, group=group)
-    # The batch axis is one and the collective concatenates source ranks in
-    # sequence order, so the legacy receive layout is already in memory.
     return receive.view(1, world_size * tokens, 3, local_heads, head_dim)
 
 

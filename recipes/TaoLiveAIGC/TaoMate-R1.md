@@ -171,7 +171,9 @@ The [USP2 example](../../vllm_omni/deploy/taomate_r1_usp2_realtime.yaml)
 targets 34 frames every 1.417 seconds at 24 fps. Measure it with your own
 inputs. Every `model_config` option in this section is off by default in the
 pipeline class, and the USP4 deployments do not set any of them. The example
-enables all six, three in each table below.
+enables all six, three in each table below. Its FP8 DiT keeps the embedding,
+AdaLN and output projections in BF16. It leaves `taomate_h3_vae_stack_tiling`
+off because the reference encoder produces mixed tile sizes.
 
 | Key | Requirements | Behavior |
 | --- | --- | --- |
@@ -179,11 +181,16 @@ enables all six, three in each table below.
 | `taomate_r1_pack_qkv` | Eager NVIDIA CUDA with Triton, Ulysses 2 or 4, BF16 rows with 56 heads of 128 dimensions. | Pack Q, K and V directly into the send buffer. Unsupported inputs use the original stacked all-to-all. |
 | `taomate_r1_fa3` | CUDA BF16 on SM90 with vLLM's bundled FlashAttention-3. | Use FA3 for streaming attention. Unsupported inputs use the default attention path. |
 
-Two square references at the release short edge leave room for 256 text rows
-in the example's 16,640-row cache. Each rank holds four phases of K and V,
-with 28 heads of width 128 and two bytes per element. The 34 GPU layers
-therefore need 30.2 GiB and the 16 host layers need 14.2 GiB per rank, in
-addition to staging. Larger inputs may fall back to recomputing the conditions.
+With `taomate_r1_pack_qkv`, each rank receives Q, K and V in a single
+all-to-all. The receive buffer is already in sequence order, so attention reads
+the three tensors from it as views.
+
+The example's 16,640-row cache is sized for two distinct square reference
+images at the 2048-pixel release short edge. Each image costs 8,192 rows, which
+leaves 256 rows for text. Each rank holds four phases of K and V, with 28 heads
+of width 128 and two bytes per element. The 34 GPU layers therefore need
+30.2 GiB and the 16 host layers need 14.2 GiB per rank, in addition to staging.
+Larger inputs may fall back to recomputing the conditions.
 
 The other three options are booleans under `model_config`. They act on
 media-only forwards or cached warm chunks, so each needs the condition cache
@@ -199,12 +206,29 @@ to take effect.
 every rank must use the same value. Every session start checks this, and a
 mismatch fails on all ranks with
 `workers disagree on taomate_r1_direct_output_exchange`. The other two flags
-affect only a rank's own copies.
+affect only a rank's own copies. The wire order is independent of
+`taomate_r1_direct_fa3_output`. A rank whose FA3 build lacks in-place support
+copies the result into the same buffer and sends rows in the same order.
+
+When both copy streams are active, the cache uses events to protect the
+staging rows shared with each forward.
+
+- The second stream is created with the cache storage, and only when
+  `taomate_r1_condition_kv_overlap_d2d` is set. It needs no additional KV
+  storage. On CPU there are no side streams and the option changes nothing.
+- A store runs on the copy stream after the forward that filled staging, and
+  the next forward waits for the store.
+- A restore starts on both side streams after the last forward that read
+  staging. Host layers are issued first because their copies are slower. The
+  two streams write different layers' staging rows, and each layer's ready
+  event follows both its K and its V copy.
+- If a restore is interrupted, the cache finishes the copies already issued
+  before staging can be reused. Both `release` and `claim` drain the streams.
 
 Check the worker logs at INFO level for the actual QKV exchange path on full
 and media-only forwards, the FA3 dispatcher and the four cache restores
-(three denoise steps and the clean commit). Each of the three flags above logs
-its path once per process:
+(three denoise steps and the clean commit). Look for these messages once per
+process when the three flags above are enabled.
 
 - `condition K/V restore copies the device layers on a second stream`
 - `staged attention output path`, with `FA3 direct output` or

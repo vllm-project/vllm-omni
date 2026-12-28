@@ -91,8 +91,6 @@ class StreamContext:
     # condition rows, e.g. to wait for an asynchronous host-to-device restore.
     before_condition_read: Callable[[int], None] | None = None
     pack_qkv: bool = False
-    # Opt in to vLLM's bundled varlen FlashAttention-3 for the dense streaming
-    # calls (CUDA BF16 on SM90 only; every other case keeps the default path).
     use_fa3: bool = False
     direct_fa3_output: bool = False
     direct_output_exchange: bool = False
@@ -270,8 +268,6 @@ def _dense_attention(
     if platform_attention is not None and query.device.type == "npu" and query.dtype in (torch.bfloat16, torch.float16):
         return _platform_dense_attention(platform_attention, query, key, value)
     if fa3_varlen_func is not None:
-        # One unpadded document. The rows are passed as they are: the kernel
-        # wrapper only copies tensors whose last dimension is strided.
         query_rows, kv_rows = query.shape[0], key.shape[0]
         return fa3_varlen_func(
             q=query,
@@ -410,8 +406,6 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             q, k, v = stacked[0].unbind(1)
         out = self._streaming_attention(q, k, v, context)
         if self.ulysses_world_size > 1:
-            # This wire choice is independent of rank-local FA3 availability
-            # and QKV packing. R1 agrees its flags at pipeline setup.
             direct_exchange = (
                 context.direct_output_exchange
                 and context.condition_staged
@@ -558,7 +552,6 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             if media_count < output.shape[0]:
                 output[media_count:].zero_()
         else:
-            # Alignment-padding rows stay zero.
             output = torch.zeros_like(q)
             if m_span is not None:
                 output[m_span[0] : m_span[0] + m_span[1]] = media_out

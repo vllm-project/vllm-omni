@@ -430,23 +430,17 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         self._r1_condition_kv_host = condition_kv_host_quantization(
             self._r1_condition_kv_enabled, getattr(od_config, "kv_offload_config", None)
         )
-        # Opt-in split of the lossless host tier: the last N layers in host
-        # memory, the layers before them in GPU memory.
         self._r1_condition_kv_host_layers = condition_kv_host_layers(
             model_config.get("taomate_r1_condition_kv_host_layers"),
             self._r1_condition_kv_enabled,
             self._r1_condition_kv_host,
         )
-        # Opt-in: restore the split cache's GPU layers on a second stream.
         self._r1_condition_kv_overlap_d2d = condition_kv_overlap_d2d(
             model_config.get("taomate_r1_condition_kv_overlap_d2d", False), self._r1_condition_kv_host_layers
         )
-        # Opt-in attention paths, read from the stream context by the transformer.
         self._r1_fa3 = bool(model_config.get("taomate_r1_fa3", False))
         self._r1_pack_qkv = bool(model_config.get("taomate_r1_pack_qkv", False))
         self._r1_direct_fa3_output = bool(model_config.get("taomate_r1_direct_fa3_output", False))
-        # Changes the attention output exchange of the media-only forwards; every
-        # rank must set it alike (checked at session admission).
         self._r1_direct_output_exchange = bool(model_config.get("taomate_r1_direct_output_exchange", False))
         self._r1_warmup_chunks = int(model_config.get("taomate_r1_warmup_chunks", 3))
         if self._r1_warmup_chunks < 1:
@@ -906,7 +900,6 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         context.use_fa3 = getattr(self, "_r1_fa3", False)
         context.pack_qkv = getattr(self, "_r1_pack_qkv", False)
         context.direct_fa3_output = getattr(self, "_r1_direct_fa3_output", False)
-        # Only the staged-condition (media-only) forwards use the direct exchange.
         context.direct_output_exchange = restore and getattr(self, "_r1_direct_output_exchange", False)
         if "rope_table" not in branch.static_kwargs:
             branch.prepare_rope_table(self.transformer)
@@ -935,8 +928,6 @@ class TaoMateR1Pipeline(TaoMateH3Pipeline):
         ):
             velocity_video, velocity_audio = self.transformer(**forward_kwargs)
         if restore:
-            # Once per phase and process: the message carries the phase only, so
-            # it never varies with the session, its prompt or its row count.
             logger.info_once(
                 "TaoMate-R1 condition K/V restore ran a media-only forward: %s",
                 _PHASE_NAMES[phase],

@@ -335,7 +335,6 @@ def test_condition_kv_cache_splits_layers_between_device_and_host() -> None:
     cache, staging = _hybrid_cache()
     shape = dict(phases=4, num_layers=5, capacity_rows=8, heads=2, head_dim=4, dtype=torch.bfloat16)
     layer_bytes = 4 * 2 * 8 * 2 * 4 * 2
-    # The device holds the first three layers, the host the last two.
     assert R1ConditionKVCache.device_bytes(**shape, host_quantization="none", host_layers=2) == 3 * layer_bytes
     assert R1ConditionKVCache.device_bytes(**shape, host_quantization="none") == 0
     assert R1ConditionKVCache.device_bytes(**shape) == 5 * layer_bytes
@@ -354,11 +353,9 @@ def test_condition_kv_cache_splits_layers_between_device_and_host() -> None:
         cache.store("s", phase, staging)
     for phase in (3, 0, 2, 1):
         _assert_restores(cache, staging, phase, phases[phase])
-    # Each layer sits on its own tier.
     assert torch.equal(cache._resident[1, 2, 0, :5], phases[1][2][0])
     assert torch.equal(cache._storage[1, 0, 1, :5], phases[1][3][1])
 
-    # Overwriting one phase leaves the others.
     phases[2] = _fill_staging(staging, generator)
     cache.store("s", 2, staging)
     for phase in range(4):
@@ -371,7 +368,6 @@ def test_condition_kv_cache_splits_layers_between_device_and_host() -> None:
         cache.restore("s", 0, staging)
     with pytest.raises(RuntimeError, match="not held"):
         cache.store("s", 0, staging)
-    # The next session reuses both tiers and starts with nothing stored.
     assert cache.claim("s", 5) and not cache.ready("s", 0)
     assert cache._resident is resident and cache._storage is storage
     assert not cache.claim("large", 9) and not cache.owns("s")
@@ -450,7 +446,6 @@ def test_condition_kv_cache_split_restore_issues_host_layers_first(monkeypatch) 
         "current_omni_platform",
         SimpleNamespace(Event=_Event, stream=use, current_stream=lambda: active[-1]),
     )
-    # Stand in for the GPU's copy stream; the tensors stay on the CPU.
     cache._copy_stream = copy
     for name in ("_store_layers", "_restore_layer"):
         method = getattr(cache, name)
@@ -462,15 +457,12 @@ def test_condition_kv_cache_split_restore_issues_host_layers_first(monkeypatch) 
         monkeypatch.setattr(cache, name, logged)
 
     cache.store("s", 0, staging)
-    # The store waits for the forward that filled the staging; the next forward waits for the store.
     assert log == [("copy", "wait", "compute"), ("copy", "_store_layers"), ("compute", "wait", "copy")]
     log.clear()
     for view in staging.views:
         for target in view:
             target.zero_()
     cache.restore("s", 0, staging)
-    # Host layers go to the copy stream behind the staging's last reader, then
-    # the resident layers copy on the compute stream without waiting for them.
     assert log == [
         ("copy", "wait", "compute"),
         ("copy", "_restore_layer", 3),
@@ -488,7 +480,6 @@ def test_condition_kv_cache_split_restore_issues_host_layers_first(monkeypatch) 
     log.clear()
     cache.release("s")
     assert log == [("copy", "sync")]
-    # Waits of the released restore are gone.
     cache.wait_layer(4)
     assert log == [("copy", "sync")]
 
@@ -558,12 +549,10 @@ def test_condition_kv_cache_overlap_d2d_restores_resident_layers_on_a_second_str
     _recording_streams(monkeypatch, cache, log)
 
     cache.store("s", 0, staging)
-    # Stores stay on the copy stream, fenced on the compute stream as without the switch.
     assert log == [("copy", "wait", "compute"), ("compute", "wait", "copy")]
     log.clear()
     _zero_staging(staging)
     cache.restore("s", 0, staging)
-    # Both side streams start behind the staging's last reader; nothing runs on the compute stream.
     assert log == [
         ("copy", "wait", "compute"),
         ("d2d", "wait", "compute"),
@@ -576,7 +565,6 @@ def test_condition_kv_cache_overlap_d2d_restores_resident_layers_on_a_second_str
     log.clear()
     for layer in range(5):
         cache.wait_layer(layer)
-    # Every layer is waited for on the stream that copied it.
     assert log == [("compute", "wait", "d2d")] * 3 + [("compute", "wait", "copy")] * 2
     _assert_staged(staging, written)
     log.clear()
@@ -584,8 +572,6 @@ def test_condition_kv_cache_overlap_d2d_restores_resident_layers_on_a_second_str
     assert log == [("copy", "sync"), ("d2d", "sync")]
     log.clear()
 
-    # Switched off on a cache that owns the second stream: the original path,
-    # resident layers on the compute stream and never waited for.
     cache.overlap_d2d = False
     assert cache.claim("s", 5)
     cache.store("s", 0, staging)
@@ -606,7 +592,6 @@ def test_condition_kv_cache_overlap_d2d_restores_resident_layers_on_a_second_str
     assert log == [("compute", "wait", "copy")] * 2
     _assert_staged(staging, written)
     log.clear()
-    # A claim by the next session drains both streams too.
     assert cache.claim("next", 5)
     assert log == [("copy", "sync"), ("d2d", "sync")]
 
@@ -631,11 +616,9 @@ def test_condition_kv_cache_overlap_d2d_drains_both_streams_when_a_restore_fails
 
     monkeypatch.setattr(cache, "_restore_layer", failing)
     log.clear()
-    # Layer 3 is the first copy issued, layer 1 fails after the host layers were issued.
     with pytest.raises(KeyboardInterrupt):
         cache.restore("s", 0, staging)
     assert log[-2:] == [("copy", "sync"), ("d2d", "sync")]
-    # No wait survives from this or the previous restore.
     assert cache._layer_ready is None
     log.clear()
     cache.wait_layer(0)
@@ -655,11 +638,9 @@ def test_condition_kv_cache_overlap_d2d_needs_a_split_and_keeps_the_cpu_path() -
         with pytest.raises(ValueError, match="overlap_d2d needs host_layers"):
             R1ConditionKVCache(**shape, device="cpu", host_quantization=host_quantization, overlap_d2d=True)
     split = dict(shape, host_quantization="none", host_layers=2)
-    # A second stream, no device memory.
     assert R1ConditionKVCache.device_bytes(**split, overlap_d2d=True) == R1ConditionKVCache.device_bytes(**split)
     assert not R1ConditionKVCache(**split, device="cpu").overlap_d2d
 
-    # On the CPU there is no side stream: the switch changes nothing.
     cache, staging = _hybrid_cache(overlap_d2d=True)
     assert cache.claim("s", 5)
     assert cache._copy_stream is None and cache._d2d_stream is None
@@ -692,7 +673,6 @@ def test_condition_kv_cache_creates_the_d2d_stream_only_when_enabled(monkeypatch
         host_layers=1,
         overlap_d2d=overlap_d2d,
     )
-    # Exercise CUDA pool ownership with small CPU tensors.
     empty = torch.empty
     monkeypatch.setattr(
         condition_kv, "torch", SimpleNamespace(empty=lambda shape, *, dtype, **kwargs: empty(shape, dtype=dtype))
@@ -730,7 +710,6 @@ def test_condition_kv_overlap_d2d_config_requires_host_layers() -> None:
         _r1_condition_kv_host="none",
         _r1_condition_kv_host_layers=2,
     )
-    # Pipelines without the attribute keep the original restore.
     shape = pipeline._condition_kv_shape()
     assert shape["overlap_d2d"] is False
     assert not R1ConditionKVCache(**shape, device="cpu").overlap_d2d
@@ -768,7 +747,6 @@ def test_r1_usp2_experiment_deploy_opts_into_the_split_cache() -> None:
     assert model_config["taomate_r1_condition_tokens"] == 16640
     assert model_config["taomate_r1_fa3"] is True and model_config["taomate_r1_pack_qkv"] is True
     assert model_config["taomate_h3_vae_stack_tiling"] is False and model_config["taomate_h3_decode_overlap"] is True
-    # The release's 2048-pixel reference short edge stays the default.
     assert "taomate_r1_reference_short_edge" not in model_config
     host = condition_kv_host_quantization(True, stage.kv_offload_config)
     assert host == "none"
@@ -1160,20 +1138,17 @@ def test_direct_output_exchange_must_match_on_every_rank(monkeypatch, enabled) -
 
     pool = _segmented_state(capacity=64).segmented("main").cache
     pipeline = _r1_pipeline(_r1_direct_output_exchange=enabled)
-    # Every rank agrees with this one: both votes run, exactly one passes.
     vote = Mock(side_effect=bool)
     monkeypatch.setattr(pool, "_agree_staging_allocation", vote)
     pipeline._agree_direct_output_exchange(pool)
     assert [call.args for call in vote.call_args_list] == [(enabled,), (not enabled,)]
 
-    # Another rank has the other setting: the all-rank minimum fails both votes.
     vote = Mock(return_value=False)
     monkeypatch.setattr(pool, "_agree_staging_allocation", vote)
     with pytest.raises(RuntimeError, match="disagree on taomate_r1_direct_output_exchange"):
         pipeline._agree_direct_output_exchange(pool)
     assert vote.call_count == 2
 
-    # A pipeline without the attribute (older stubs) votes as disabled.
     vote = Mock(side_effect=bool)
     monkeypatch.setattr(pool, "_agree_staging_allocation", vote)
     _r1_pipeline()._agree_direct_output_exchange(pool)
@@ -1226,9 +1201,7 @@ class _FakeTransformer(nn.Module):
         self.calls: list[tuple[str, str, int]] = []
         # Condition K the media-only forwards found staged (each full forward writes its call index).
         self.staged: list[float] = []
-        # (use_fa3, pack_qkv) the pipeline set on each forward's stream context.
         self.attention_flags: set[tuple[bool, bool]] = set()
-        # (condition_staged, direct_fa3_output, direct_output_exchange) of each forward.
         self.direct_flags: set[tuple[bool, bool, bool]] = set()
 
     def plan_local_embed(self, **_kwargs):
@@ -1327,10 +1300,8 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, cond
         _tm_output_rank=True,
         _r1_dump_latents_dir=tmp_path / "dump",
     )
-    # The cached runs opt into FA3; packed QKV keeps its default everywhere.
     if condition_kv_cache != "off":
         pipeline._r1_fa3 = True
-    # The two direct-output switches are independent: one cached run sets each.
     direct_fa3_output = condition_kv_cache == "device"
     direct_output_exchange = condition_kv_cache == "host_fp8"
     if direct_fa3_output:
@@ -1428,7 +1399,6 @@ def test_three_chunk_session_runs_banks_commits_and_release_euler(tmp_path, cond
     )
     assert set(manager.selected) == {"cold", "warm"}
     assert transformer.attention_flags == {(condition_kv_cache != "off", False)}
-    # Only the media-only (staged-condition) forwards get the direct output exchange.
     want_direct = {(False, direct_fa3_output, False)}
     if condition_kv_cache != "off":
         want_direct.add((True, direct_fa3_output, direct_output_exchange))

@@ -452,7 +452,6 @@ def test_dense_attention_runs_one_unpadded_document_through_requested_fa3(query_
     kernel.assert_called_once()
     assert not kernel.call_args.args
     kwargs = dict(kernel.call_args.kwargs)
-    # The strided rows reach the kernel without a copy.
     assert kwargs.pop("q") is query and kwargs.pop("k") is key and kwargs.pop("v") is value
     bounds_q, bounds_k = kwargs.pop("cu_seqlens_q"), kwargs.pop("cu_seqlens_k")
     assert bounds_q.dtype == bounds_k.dtype == torch.int32
@@ -487,7 +486,6 @@ def _stream_fa3_probes(monkeypatch, *, major=9, resolve=None, dispatcher="kernel
     monkeypatch.setattr(fa, "resolve_vllm_flash_attn_version", probes.resolve)
     monkeypatch.setattr(fa, "_vllm_flash_attn_varlen", probes.dispatcher)
     monkeypatch.setattr(streaming, "logger", probes.logger)
-    # A private cache: nothing resolved here outlives the test.
     monkeypatch.setattr(streaming, "_stream_fa3", lru_cache(maxsize=16)(streaming._stream_fa3.__wrapped__))
     return streaming, probes
 
@@ -2059,7 +2057,6 @@ def test_streaming_attention_sends_all_three_dense_calls_to_requested_fa3(monkey
         context = StreamContext(cache=segmented, mode=StreamMode.NOISY, **layout, **flags)
         return attention._streaming_attention(q[rows], k[rows], v[rows], context)
 
-    # Default: the flag is off, so the kernel is not even resolved.
     assert StreamContext.use_fa3 is False
     default_full = run(staged=False)
     default_staged = run(staged=True)
@@ -2074,7 +2071,6 @@ def test_streaming_attention_sends_all_three_dense_calls_to_requested_fa3(monkey
     torch.testing.assert_close(fa3_full, default_full)
     torch.testing.assert_close(fa3_staged, default_staged)
 
-    # Requested, but the kernel is unavailable for these rows: the default path runs.
     resolver.return_value = None
     del lengths[:]
     torch.testing.assert_close(run(staged=False, use_fa3=True), default_full, rtol=0, atol=0)
