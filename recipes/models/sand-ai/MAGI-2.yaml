@@ -88,9 +88,6 @@ model:
     - "8"
     - "--vae-patch-parallel-size"
     - "8"
-    - "--vae-parallel-mode"
-    - "tile"
-    - "--vae-use-tiling"
     - "--dtype"
     - "bfloat16"
     - "--enforce-eager"
@@ -507,7 +504,10 @@ hardware_overrides:
       - "--stage-init-timeout"
       - "3500"
   nvidia:
-    extra_args: ["--host", "0.0.0.0"]
+    extra_args: ["--host", "0.0.0.0", "--vae-parallel-mode", "tile", "--vae-use-tiling"]
+  amd: &tiled_vae
+    extra_args: ["--vae-parallel-mode", "tile", "--vae-use-tiling"]
+  npu: *tiled_vae
 
 hardware_notes:
   intel_d_series_8x:
