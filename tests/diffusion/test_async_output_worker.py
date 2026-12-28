@@ -593,6 +593,44 @@ class TestDrainAsyncOutputs:
 
 
 class TestWorkerProcShutdown:
+    @pytest.mark.parametrize(
+        "layerwise,pinned,cuda,expected",
+        [(True, True, True, True), (False, True, True, False), (True, False, True, False), (True, True, False, False)],
+    )
+    def test_pinned_cache_release_after_worker_shutdown(self, monkeypatch, layerwise, pinned, cuda, expected):
+        proc = _make_worker_proc()
+        proc.od_config.enable_layerwise_offload = layerwise
+        proc.od_config.pin_cpu_memory = pinned
+        proc.worker = MagicMock()
+        proc.mq = MagicMock()
+        events = MagicMock()
+        events.attach_mock(proc.worker.shutdown, "stop")
+        events.attach_mock(proc.result_mq.shutdown, "release_queue")
+        monkeypatch.setattr("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_cuda", lambda: cuda)
+        monkeypatch.setattr(torch.accelerator, "empty_host_cache", events.release_cache, raising=False)
+
+        proc.shutdown()
+
+        calls = [call.stop(), call.release_queue()]
+        if expected:
+            calls.append(call.release_cache())
+        assert events.method_calls == calls
+
+    def test_host_cache_failure_does_not_break_shutdown(self, monkeypatch):
+        proc = _make_worker_proc()
+        proc.od_config.enable_layerwise_offload = True
+        proc.od_config.pin_cpu_memory = True
+        proc.worker = MagicMock()
+        proc.mq = MagicMock()
+        release = MagicMock(side_effect=RuntimeError("allocator unavailable"))
+        monkeypatch.setattr("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_cuda", lambda: True)
+        monkeypatch.setattr(torch.accelerator, "empty_host_cache", release, raising=False)
+
+        proc.shutdown()
+
+        release.assert_called_once_with()
+        assert proc.mq is None and proc.result_mq is None
+
     def test_shutdown_stops_async_thread_and_releases_queues(self):
         import threading
 

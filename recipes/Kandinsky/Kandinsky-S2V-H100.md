@@ -146,10 +146,20 @@ vllm serve kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers --omni \
   --host 127.0.0.1 --port 8091 --usp 8 --enable-layerwise-offload
 ```
 
+For repeated offline sessions, keep pinned memory enabled with
+`enable_layerwise_offload=True`. Call `omni.close()` in a `finally` block
+after consuming the output. Wait for worker processes to exit before
+reusing the GPUs. A worker can log `Shutdown complete` before it exits.
+
+With pinned layerwise offload, CUDA workers release cached host memory
+during shutdown. Restart was verified with Pro-distill on four H100s
+(`ulysses_degree=4`, eager mode, `TORCH_SDPA`). Check shutdown separately
+on other topologies. Disabling pinned memory slows weight transfers.
+
 Pro on one GPU needs `--enable-layerwise-offload`: resident, the Pro DiT and
 the speech encoder leave too little room for the VAE decode (see Notes).
 
-These commands use the default attention backend and `torch.compile`. For
+The server commands use the default attention backend and `torch.compile`. For
 a same-host comparison against Diffusers, use transformers 5.22.0, add `--enforce-eager` and set
 `DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA`.
 

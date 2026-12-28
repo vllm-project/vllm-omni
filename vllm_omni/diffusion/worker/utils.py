@@ -93,6 +93,13 @@ def _vae_tile_mutation(worker: DiffusionWorker, reason: str) -> AbstractContextM
     return runtime.weight_mutation(reason) if runtime is not None and runtime.has_runners else nullcontext()
 
 
+def empty_host_cache() -> None:
+    """Return idle pinned blocks to the driver before the process exits."""
+    release = getattr(torch.accelerator, "empty_host_cache", None) or getattr(torch._C, "_host_emptyCache", None)
+    if callable(release):
+        release()
+
+
 def clear_pipeline_stage_durations(pipeline: Any) -> None:
     clear_records = getattr(pipeline, "clear_profiler_records", None)
     if getattr(pipeline, "enable_diffusion_pipeline_profiler", False) and callable(clear_records):

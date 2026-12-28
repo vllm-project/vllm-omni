@@ -572,32 +572,28 @@ class KandinskyS2VPipeline(
         if group is None:
             return torch.cat([self.decode_chunk(latents).cpu() for latents in latent_chunks])
         rank, world_size = group.rank_in_group, group.world_size
-        decoded: dict[int, torch.Tensor] = {}
-        with sync_stage_errors("Kandinsky S2V decode", group.cpu_group, torch.zeros((), dtype=torch.int32)):
-            for k in range(rank, len(latent_chunks), world_size):
-                decoded[k] = self.decode_chunk(latent_chunks[k]).cpu()
-
         frames, height, width, _ = latent_chunks[0].shape
-        shape = (
-            (frames - 1) * TEMPORAL_COMPRESSION_RATIO + 1,
-            height * SPATIAL_COMPRESSION_RATIO,
-            width * SPATIAL_COMPRESSION_RATIO,
-            3,
-        )
-        if rank != 0:
-            for video in decoded.values():
-                dist.send(video, dst=group.ranks[0], group=group.cpu_group)
-            return torch.empty((0, *shape[1:]), dtype=torch.uint8)
-        videos = []
-        for k in range(len(latent_chunks)):
-            owner = k % world_size
-            if owner == 0:
-                videos.append(decoded[k])
-                continue
-            video = torch.empty(shape, dtype=torch.uint8)
-            dist.recv(video, src=group.ranks[owner], group=group.cpu_group)
-            videos.append(video)
-        return torch.cat(videos)
+        chunk_frames = (frames - 1) * TEMPORAL_COMPRESSION_RATIO + 1
+        total_frames = chunk_frames * len(latent_chunks) if rank == 0 else 0
+        shape = (total_frames, height * SPATIAL_COMPRESSION_RATIO, width * SPATIAL_COMPRESSION_RATIO, 3)
+        with sync_stage_errors("Kandinsky S2V decode", group.cpu_group, torch.zeros((), dtype=torch.int32)):
+            output = torch.empty(shape, dtype=torch.uint8, device="cpu")
+            if rank == 0:
+                chunks = output.split(chunk_frames)
+                for k in range(0, len(latent_chunks), world_size):
+                    chunks[k].copy_(self.decode_chunk(latent_chunks[k]))
+            else:
+                pending = [self.decode_chunk(chunk).cpu() for chunk in latent_chunks[rank::world_size]]
+
+        if rank == 0:
+            for k, chunk in enumerate(chunks):
+                owner = k % world_size
+                if owner != 0:
+                    dist.recv(chunk, src=group.ranks[owner], group=group.cpu_group)
+        else:
+            for chunk in pending:
+                dist.send(chunk, dst=group.ranks[0], group=group.cpu_group)
+        return output
 
     def _load_speech(self, audio: str | np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
         """The track at the encoder's 16 kHz, and at its own rate for the output video.

@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import time
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import PIL.Image
@@ -266,10 +269,14 @@ class _GlooGroup:
         self.ranks = list(range(world_size))
 
 
-def _decode_worker(rank: int, world_size: int, num_chunks: int, failing_rank: int | None, init_method: str) -> None:
+def _decode_worker(
+    rank: int, world_size: int, num_chunks: int, failing_rank: int | str | None, init_method: str
+) -> None:
     """Each rank decodes only the chunks it owns and rank 0 ends with all of them in order;
     a failure on one rank raises on every rank instead of leaving peers waiting."""
-    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=world_size)
+    dist.init_process_group(
+        "gloo", init_method=init_method, rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
+    )
     try:
         pipeline = KandinskyS2VPipeline.__new__(KandinskyS2VPipeline)
         torch.nn.Module.__init__(pipeline)
@@ -284,6 +291,18 @@ def _decode_worker(rank: int, world_size: int, num_chunks: int, failing_rank: in
         pipeline.decode_chunk = decode_chunk
         pipeline._decode_group = lambda: _GlooGroup(rank, world_size)
         chunks = [torch.full((3, 2, 3, 16), float(k)) for k in range(num_chunks)]
+        if failing_rank == "allocation":
+            error = "injected receive allocation failure"
+            failure = MemoryError(error) if rank == 0 else None
+            detail = error if rank == 0 else "another rank failed"
+            with (
+                patch.object(torch, "empty", wraps=torch.empty, side_effect=failure) as alloc,
+                pytest.raises(RuntimeError, match=f"Kandinsky S2V decode failed: .*{detail}"),
+            ):
+                pipeline.decode_video(chunks)
+            if rank == 0:
+                alloc.assert_called_once_with((18, 16, 24, 3), dtype=torch.uint8, device="cpu")
+            return
         if failing_rank is not None:
             with pytest.raises(torch.OutOfMemoryError, match="Kandinsky S2V decode failed"):
                 pipeline.decode_video(chunks)
@@ -301,13 +320,21 @@ def _decode_worker(rank: int, world_size: int, num_chunks: int, failing_rank: in
 
 @pytest.mark.parametrize(
     "world_size,num_chunks,failing_rank",
-    [(2, 1, None), (2, 3, None), (3, 2, None), (3, 7, None), (2, 1, 0), (3, 4, 1)],
+    [(2, 1, None), (2, 3, None), (3, 2, None), (3, 7, None), (2, 1, 0), (3, 4, 1), (2, 2, "allocation")],
 )
 def test_decode_video_splits_chunks_over_ranks(world_size, num_chunks, failing_rank, tmp_path: Path):
     init_method = (tmp_path / "rendezvous").as_uri()
-    torch.multiprocessing.spawn(
-        _decode_worker, args=(world_size, num_chunks, failing_rank, init_method), nprocs=world_size
+    ctx = torch.multiprocessing.spawn(
+        _decode_worker, args=(world_size, num_chunks, failing_rank, init_method), nprocs=world_size, join=False
     )
+    deadline = time.monotonic() + 120
+    while not ctx.join(timeout=max(0, deadline - time.monotonic())):
+        if time.monotonic() >= deadline:
+            for proc in ctx.processes:
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(timeout=5)
+            pytest.fail("Gloo decode workers did not finish in 120 seconds")
 
 
 @pytest.mark.parametrize("scale", [float("nan"), float("inf")])
