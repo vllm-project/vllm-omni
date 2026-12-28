@@ -848,7 +848,7 @@ def test_qwen3_tts_codec_filter_and_crop_edge_cases(token_ids: list[int], expect
     """Regression gate for codec filter + seq_len crop on both token_only and full_payload.
 
     Mixes valid / all-zero / negative / >=_CODEBOOK_SIZE rows.  Asserts:
-    - Token-only placeholder length matches Q * (#kept rows after crop).
+    - Token-only emits one zero placeholder per retained codec ID.
     - Full-payload codes.audio matches the exact codebook-major flatten
       of the kept-and-cropped rows.
 
@@ -894,7 +894,7 @@ def test_qwen3_tts_codec_filter_and_crop_edge_cases(token_ids: list[int], expect
     src = [_Wrap(ctids=token_ids, mm=mm)]
     out = talker2code2wav_token_only(src, prompt=None)
     assert len(out) == 1
-    assert len(out[0]["prompt_token_ids"]) == Q * expected_frames
+    assert out[0]["prompt_token_ids"] == [0] * (Q * expected_frames)
 
     # === full_payload path ===
     pooling_output = {"codes.audio": audio}
