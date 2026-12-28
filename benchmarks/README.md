@@ -62,6 +62,11 @@ Startup / model-loading benchmark for the two-stage MammothModa2 (AR → DiT) de
 - **Layout**: `mammoth_moda2/bench_startup.py` (single-process startup and first/steady request timing), `mammoth_moda2/parse_startup_log.py` (per-stage breakdown from engine logs), `mammoth_moda2/bench_storage_scenarios.sh` (cold/warm page cache on local disk vs. network storage), `mammoth_moda2/raw_load_bench.py` (safetensors → GPU without vLLM)
 - **Key metrics**: time to engine ready, per-stage spawn/init/weight-load/profile time, first vs. steady-state request latency
 
+### [vLive visual cues](vlive_cues/README.md)
+
+Generate paired screens and score whether a brief visual cue changes the next click.
+The offline scorer reports correct clicks per second, paired accuracy, false switches, missed cues and response latency.
+
 ### [Duplex-MPE](duplex_mpe/README.md) — Multi-Party Full-Duplex Selective Participation
 
 Closed-loop, audio-clocked interaction benchmark (`mpeval.unified.v3`) for spoken full-duplex models served over `/v1/realtime?duplex=1` (and turn-based `/v1/realtime` probes).
