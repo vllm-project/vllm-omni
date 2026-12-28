@@ -56,10 +56,12 @@ profile sets `gpu_memory_utilization` to 0.67 for each Thinker rank,
 0.15 for the Talker and 0.18 for the vocoder. When running multiple
 instances, assign each instance a separate pair of visible GPUs.
 
-On two 80 GB H100s, the speech profile produced 24 kHz audio from
-interleaved audio and video. A separate run on the same server completed
-eight concurrent voice sessions with function calls and tool results.
-The Thinker-only profile has configuration test coverage.
+On two 80 GB H100s, the speech profile at `133588dc5` completed five
+two-turn audio sessions with the bundled voice. In each of two batches
+of eight concurrent tool-enabled sessions, seven function names matched,
+five calls also matched the arguments, and one session asked for
+clarification. The Thinker-only profile returned text from interleaved
+audio and video input.
 
 ## Command
 

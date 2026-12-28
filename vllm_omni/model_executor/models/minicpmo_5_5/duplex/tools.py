@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import count
@@ -152,6 +153,7 @@ class ToolStream:
     fragment: list[int] | None = None
     sequence: Iterator[int] = field(default_factory=lambda: count(1))
     consumed: int = 0
+    unit_finals: deque[bool] = field(default_factory=deque)
     decoder: DecodeStream | None = None
 
     @classmethod

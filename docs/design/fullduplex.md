@@ -2902,6 +2902,17 @@ clock counts only the original samples in each unit, excluding padding.
 The original commit retains the byte reservation until the last unit
 settles or a submission fails. Only the last unit carries the commit ID.
 
+In a manual session, a commit with `create_response=False` can leave
+audio pending. If either of two successive audio commits carries video,
+the runner submits the retained audio as a listen-only prefix. This keeps
+each frame group with its own audio even if the first unit has no frame.
+The prefix keeps its byte reservation until submission or discard.
+Unit receipts count the original PCM samples once, excluding frames
+and any padding in the prefix or final unit. For audio-only commits,
+the buffer preserves each unit's PCM byte count. With tools enabled,
+two merged half-second commits yield receipts at 0.5 and 1.0 seconds.
+Without tools, the merged audio yields one receipt at 1.0 seconds.
+
 Tool start and result events supply context for the next decision. They
 preserve an ongoing spoken turn and leave Listen available after a closed
 turn. MiniCPM-o 4.5 retains its delegated backend response policy.

@@ -11,9 +11,11 @@ import torch
 from PIL import Image
 
 from tests.engine.duplex.test_session_runner import (
+    LISTEN_TOKEN_ID,
     _fake_encode_audio,
     append_audio,
     close_harness,
+    listen_output,
     open_harness,
     tts_output,
     types,
@@ -245,6 +247,185 @@ def bundled_voice(monkeypatch):
     )
 
 
+async def _manual_tool_harness(monkeypatch, tools=True):
+    plugin = MiniCPMO55DuplexPlugin(_fake_encode_audio)
+    tokenizer = SimpleNamespace(encode=lambda text, **kw: [1], convert_tokens_to_ids=lambda name: 1)
+    monkeypatch.setattr(plugin, "_tokenizer_for", AsyncMock(return_value=tokenizer))
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin._grid_from_frame", lambda frame: (24, 44)
+    )
+    plugin.protocol = SimpleNamespace(
+        context=lambda *args: ([1], [2]),
+        stop=17,
+        abort=18,
+        start=19,
+        parse_unit=lambda ids: SimpleNamespace(model_listen=ids[-2] == 1, empty_spoken=False, non_spoken=slice(0, 0)),
+        codec=SimpleNamespace(parse_and_validate_tools=lambda tools: []),
+    )
+    return await open_harness(
+        plugin=plugin,
+        auto_response=False,
+        modalities=("audio", "text"),
+        stage_count=3,
+        extra_body={"unit_receipts": True, "realtime_tools": [{"type": "function", "name": "lookup"}] if tools else []},
+    )
+
+
+async def _deliver_decisions(h, tokens):
+    ids = []
+    rid = h.stage0_request_id()
+    for index, token in enumerate(tokens):
+        ids.extend([token, 17])
+        out = SimpleNamespace(
+            request_id=rid,
+            stage_id=0,
+            finished=False,
+            outputs=[SimpleNamespace(token_ids=[token, 17], cumulative_token_ids=ids.copy(), text="")],
+        )
+        events = await h.deliver_and_settle(out, stage_id=0, segment_finished=True, segment_token_ids=(token, 17))
+        if index + 1 < len(tokens):
+            assert "response.listen" not in types(events)
+            assert h.session.active_request_id == rid
+    return events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [1, 2])
+async def test_manual_tool_listen_then_speak(monkeypatch, bundled_voice, last):
+    h = await _manual_tool_harness(monkeypatch)
+    try:
+        await h.run(append_audio(48000))
+        await h.run(commands.Commit(create_response=True))
+        assert len(h.port.submissions) == 3
+        rid = h.stage0_request_id()
+        rid_before = h.session.active_response_id
+        assert rid_before
+        events = await _deliver_decisions(h, (1, 1, last))
+        if last == 1:
+            assert types(events).count("response.listen") == 1
+            assert h.session.active_request_id is None
+            assert [e.response_id for e in events if e.type == "response.done"] == [rid_before]
+            assert h.session.active_response_id is None
+            await h.run(append_audio())
+            await h.run(commands.Commit(create_response=True))
+            assert h.session.active_response_id not in (None, rid_before)
+            return
+        assert h.session.active_request_id == rid
+        events = await h.deliver_and_settle(tts_output(rid, tts_is_last_chunk=True, turn_end=True), stage_id=2)
+        assert types(events).count("response.done") == 1, types(events)
+    finally:
+        await close_harness(h)
+
+
+async def _deliver_prefix_listen(h, rid):
+    out = listen_output(rid)
+    out.finished = False
+    events = await h.deliver_and_settle(
+        out,
+        stage_id=0,
+        segment_finished=True,
+        segment_token_ids=(LISTEN_TOKEN_ID,),
+        segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+    )
+    assert "response.listen" not in types(events)
+    assert h.session.active_request_id == rid
+
+
+async def _finish_manual_speech(h, rid):
+    response_id = h.session.active_response_id
+    assert response_id
+    await h.deliver_and_settle(tts_output(rid), stage_id=2)
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
+    events = await h.deliver_and_settle(
+        tts_output(rid, samples=0, text="", turn_end=True, tts_is_last_chunk=True, finished=True), stage_id=2
+    )
+    assert types(events).count("response.done") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tools", [True, False])
+@pytest.mark.parametrize(("first", "second"), [("YQ==", "Yg=="), (None, "Yg=="), ("YQ==", None)])
+@pytest.mark.parametrize("mode", ["single", "deferred", "explicit"])
+async def test_manual_tool_video_groups(monkeypatch, bundled_voice, first, second, tools, mode):
+    h = await _manual_tool_harness(monkeypatch, tools)
+    try:
+        for i, frame in enumerate((first, second)):
+            await h.run(
+                commands.AppendAudio(
+                    audio=append_audio().audio,
+                    format="pcm_f32le",
+                    sample_rate_hz=16000,
+                    is_speech=True,
+                    video_frames=(frame,) if frame else (),
+                )
+            )
+            if i == 0 and mode != "single":
+                await h.run(commands.Commit(create_response=False))
+                assert not h.port.submissions
+        await h.run(commands.Commit(create_response=mode != "explicit"))
+        if mode == "explicit":
+            assert len(h.port.submissions) == 1
+            assert h.session.active_response_id is None
+            await h.run(commands.CreateResponse())
+        payloads = [s.prompt["model_intermediate_buffer"]["duplex"]["payload"] for s in h.port.submissions]
+        assert [p.get("video_frames") or [] for p in payloads] == [[f] if f else [] for f in (first, second)]
+        assert [u.input_us for u in h.runner._unit_tracker._units] == [1_000_000, 1_000_000]
+        assert not h.session.pending_input_bytes
+        assert not h.runner.model_state.audio_buffer.pending_byte_count
+        rid = h.stage0_request_id()
+        if tools:
+            await _deliver_decisions(h, (1, 2))
+        else:
+            await _deliver_prefix_listen(h, rid)
+        await _finish_manual_speech(h, rid)
+        await h.run(append_audio())
+        events = await h.run(commands.Commit(create_response=False))
+        assert "input_audio_buffer.committed" in types(events)
+        retained = h.runner.model_state.committed_audio_payload
+        assert retained and retained["audio"] and not retained.get("video_frames")
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_samples", [16000, 8000])
+async def test_deferred_audio_before_video_prefix(monkeypatch, bundled_voice, first_samples):
+    h = await _manual_tool_harness(monkeypatch, tools=False)
+    try:
+        await h.run(append_audio(first_samples))
+        await h.run(commands.Commit(create_response=False))
+        await h.run(
+            commands.AppendAudio(
+                audio=append_audio().audio,
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=True,
+                video_frames=("Yg==",),
+            )
+        )
+        await h.run(append_audio(8000))
+        await h.run(commands.Commit(create_response=True))
+        payloads = [s.prompt["model_intermediate_buffer"]["duplex"]["payload"] for s in h.port.submissions]
+        assert [p.get("video_frames") or [] for p in payloads] == [[], ["Yg=="], []]
+        assert [u.input_us for u in h.runner._unit_tracker._units] == [
+            first_samples * 1_000_000 // 16000,
+            1_000_000,
+            500_000,
+        ]
+        rid = h.stage0_request_id()
+        response_id = h.session.active_response_id
+        for _ in range(2):
+            await _deliver_prefix_listen(h, rid)
+            assert h.session.active_response_id == response_id
+        receipts = [e.audio_end_us for e in h.events if e.type == "input_audio_buffer.unit_done"]
+        first_us = first_samples * 1_000_000 // 16000
+        assert receipts == [first_us, first_us + 1_000_000]
+        await _finish_manual_speech(h, rid)
+        assert not h.session.pending_input_bytes
+    finally:
+        await close_harness(h)
+
+
 @pytest.mark.asyncio
 async def test_split_text_first_audio(bundled_voice):
     plugin = MiniCPMO55DuplexPlugin(_fake_encode_audio)
@@ -292,5 +473,24 @@ async def test_empty_final_transcript_session(bundled_voice):
         )
         assert types(events).count("response.done") == 1
         assert "response.output_audio.delta" not in types(events)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lengths", [(8000, 8000), (24000, 8000, 16000)])
+async def test_partial_commit_receipts(monkeypatch, bundled_voice, lengths):
+    h = await _manual_tool_harness(monkeypatch)
+    try:
+        for i, samples in enumerate(lengths):
+            await h.run(append_audio(samples))
+            await h.run(commands.Commit(create_response=i == len(lengths) - 1))
+        units = h.runner._unit_tracker._units
+        expected = [min(16000, n - offset) * 1_000_000 // 16000 for n in lengths for offset in range(0, n, 16000)]
+        assert [u.input_us for u in units] == expected
+        assert not h.session.pending_input_bytes
+        await _deliver_decisions(h, (1,) * len(expected))
+        receipts = [e.audio_end_us for e in h.events if e.type == "input_audio_buffer.unit_done"]
+        assert receipts == [sum(expected[: i + 1]) for i in range(len(expected))]
     finally:
         await close_harness(h)

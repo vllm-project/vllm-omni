@@ -2839,6 +2839,8 @@ class DuplexSessionRunner:
             byte_count = pcm_reservation.byte_count - model_state.audio_buffer.joint_frame_bytes(
                 payload.get("video_frames")
             )
+        elif isinstance(unit_pcm_bytes := payload.get("unit_pcm_bytes"), list):
+            byte_count = sum(unit_pcm_bytes)
         elif retained_committed_payload is not None and model_state.committed_audio_reserved_bytes > 0:
             # The committed payload is padded to a whole unit; count the client's audio only.
             byte_count = model_state.committed_audio_reserved_bytes - model_state.audio_buffer.joint_frame_bytes(
@@ -3799,7 +3801,8 @@ class DuplexSessionRunner:
 
         A turn still retained from an earlier commit is queued first when this
         commit has its own prefixes, or when that retained payload is a VISION
-        unit the model replays separately. Merging either of those into the
+        unit the model replays separately. A model can also preserve a retained
+        audio prefix to keep frames on their own PCM units. Merging into the
         terminal would reorder or collapse separate units. A single-terminal
         model coalesces retained camera frames into the newer terminal, so a
         promotion queued for the old payload no longer matches. A vision-only
@@ -3819,11 +3822,23 @@ class DuplexSessionRunner:
             and model_state.audio_buffer.retains_separate_vision_units()
         )
         prefix_bytes = getattr(model_state, "commit_prefix_reserved_bytes", None)
-        if retained is not None and terminal_payload is not None and (prefixes or replay_vision):
-            held.append({**retained, "force_listen": True})
-            # Already charged on the committed-audio ledger.
+        audio_prefix = None
+        if (
+            terminal_payload is not None
+            and retained is not None
+            and model_state.mergeable_committed_audio() is not None
+        ):
+            audio_prefix = model_state.audio_buffer.retained_audio_prefix(
+                retained, terminal_payload, has_prefixes=bool(prefixes)
+            )
+        if retained is not None and terminal_payload is not None and (prefixes or replay_vision or audio_prefix):
+            held.append({**(audio_prefix or retained), "force_listen": True})
             if isinstance(prefix_bytes, list):
-                prefix_bytes.append(0)
+                if audio_prefix is not None:
+                    prefix_bytes.append(model_state.committed_audio_reserved_bytes)
+                    model_state.committed_audio_reserved_bytes = 0
+                else:
+                    prefix_bytes.append(0)
             model_state.committed_audio_payload = None
         for reservation in prefixes:
             assert reservation.payload is not None

@@ -24,23 +24,31 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
     def __init__(self, encode_audio):
         super().__init__(encode_audio)
         self.streams: dict[str, ToolStream] = {}
+        self._frame_prefixes: dict[str, int] = {}
         self._call_sequences: dict[str, Iterator[int]] = {}
 
-    def start_tool_stream(self, session_id: str, request_id: str, protocol: ToolProtocol, tools: list[dict]) -> None:
-        if request_id in self.streams:
-            return
-        stream = ToolStream.create(protocol, tools)
-        stream.sequence = self._call_sequences.setdefault(session_id, stream.sequence)
-        self.streams[request_id] = stream
+    def start_tool_stream(
+        self, session_id: str, request_id: str, protocol: ToolProtocol, tools: list[dict], final: bool = True
+    ) -> None:
+        stream = self.streams.get(request_id)
+        if stream is None:
+            stream = ToolStream.create(protocol, tools)
+            stream.sequence = self._call_sequences.setdefault(session_id, stream.sequence)
+            self.streams[request_id] = stream
+        stream.unit_finals.append(final)
+
+    def note_frame_prefix(self, request_id: str):
+        self._frame_prefixes[request_id] = self._frame_prefixes.get(request_id, 0) + 1
 
     def close_request(self, request_id):
+        self._frame_prefixes.pop(request_id, None)
         self.streams.pop(request_id, None)
         super().close_request(request_id)
 
     def close_session(self, session_id, *, active_request_id=None):
         self._call_sequences.pop(session_id, None)
         super().close_session(session_id, active_request_id=active_request_id)
-        for request_id in list(self.streams):
+        for request_id in self.streams.keys() | self._frame_prefixes.keys():
             if self.request_belongs_to_session(request_id, session_id):
                 self.close_request(request_id)
 
@@ -55,6 +63,17 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
     def project_output(self, output, *, context=None):
         request_id = getattr(output, "request_id", None)
         stream = self.streams.get(request_id)
+        if stream is None and request_id in self._frame_prefixes and getattr(output, "stage_id", 0) == 0:
+            for event in super().project_output(output, context=context):
+                if not event.get("is_listen"):
+                    yield event
+                    continue
+                self._frame_prefixes[request_id] -= 1
+                if not self._frame_prefixes[request_id]:
+                    del self._frame_prefixes[request_id]
+                if context is not None and context.auto_responds:
+                    yield event
+            return
         if stream is None or getattr(output, "stage_id", 0) not in (None, 0):
             yield from super().project_output(output, context=context)
             return
@@ -93,9 +112,12 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
                     error_code="runtime_data_plane_unterminated_unit", error="Missing MiniCPM-o spoken slot boundary."
                 )
                 return
+            final = stream.unit_finals.popleft() if stream.unit_finals else True
             for event in stream.feed(current[unit.non_spoken]):
                 yield result(**event)
             if unit.model_listen or unit.empty_spoken:
+                if not context.auto_responds and not final:
+                    continue
                 yield result(
                     is_listen=True,
                     model_listen=unit.model_listen,

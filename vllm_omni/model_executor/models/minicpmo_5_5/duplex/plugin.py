@@ -17,6 +17,7 @@ from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, reject_chan
 from vllm_omni.model_executor.common.audio.pcm import PCM_F32LE_BYTES_PER_SAMPLE, decode_pcm_f32le_base64
 from vllm_omni.model_executor.common.duplex.payload import payload_audio, payload_sample_count
 from vllm_omni.model_executor.common.request_outputs import first_completion
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
     MiniCPMO45DuplexPlugin,
     _duplex_frames,
@@ -88,6 +89,40 @@ def _apply_options(runtime: dict, opts: DuplexOptions) -> dict:
     return runtime
 
 
+class _MiniCPMO55PcmAppendBuffer(MiniCPMO45PcmAppendBuffer):
+    _align_buffered_frames = True
+
+    def prepare_commit(self, *, operation_id: str, chunk_period_ms: int):
+        reservation = super().prepare_commit(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+        payload = reservation.payload
+        if payload and payload.get("audio"):
+            size = reservation.byte_count - self.joint_frame_bytes(payload.get("video_frames"))
+            unit = _AUDIO_UNIT_SAMPLES * PCM_F32LE_BYTES_PER_SAMPLE
+            payload["unit_pcm_bytes"] = [min(unit, size - i) for i in range(0, size, unit)]
+        return reservation
+
+    def retained_audio_prefix(
+        self, retained: dict[str, object], terminal: dict[str, object], *, has_prefixes: bool
+    ) -> dict[str, object] | None:
+        if retained.get("audio") and (
+            has_prefixes or (terminal.get("audio") and (retained.get("video_frames") or terminal.get("video_frames")))
+        ):
+            return {**retained, "minicpmo_frame_prefix": True}
+        return None
+
+    def prepare_commit_prefix(self, *, operation_id: str, chunk_period_ms: int):
+        prefix = super().prepare_commit_prefix(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+        if prefix is not None or self._vision_queue or not self._frame_queue:
+            return prefix
+        unit_bytes = (self._sample_rate_hz or 16000) * chunk_period_ms // 1000 * PCM_F32LE_BYTES_PER_SAMPLE
+        if len(self._buffer) > unit_bytes:
+            prefix = self.prepare_backlog(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+            if prefix is not None and prefix.payload is not None:
+                prefix.payload["minicpmo_frame_prefix"] = True
+            return prefix
+        return None
+
+
 class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     plugin_id = "minicpmo55"
     default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
@@ -102,6 +137,9 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         super().__init__(encode_audio)
         self.data_plane = MiniCPMO55DataPlane(encode_audio)
         self.protocol = None
+
+    def create_session_state(self):
+        return replace(super().create_session_state(), audio_buffer=_MiniCPMO55PcmAppendBuffer())
 
     def interruption_payload(self) -> dict[str, object] | None:
         return None
@@ -194,10 +232,13 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             return (), payload
         raw = decode_pcm_f32le_base64(audio, check_finite=False)
         units = []
+        unit_pcm_bytes = payload.get("unit_pcm_bytes")
         for start in range(0, len(raw), unit_bytes):
             chunk = raw[start : start + unit_bytes].ljust(unit_bytes, b"\0")
             part = {**payload, "audio": pybase64.b64encode(chunk).decode("ascii")}
             part.pop("data", None)
+            if isinstance(unit_pcm_bytes, list):
+                part["unit_pcm_bytes"] = [unit_pcm_bytes[len(units)]]
             if start:
                 part.pop("first_audio_window", None)
                 part.pop("video_frames", None)
@@ -227,6 +268,9 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         grids = [_grid_from_frame(frame) for frame in frames]
         if isinstance(payload, dict):
             payload = {**payload, "frame_grids": grids}
+            payload.pop("unit_pcm_bytes", None)
+            if payload.pop("minicpmo_frame_prefix", False) and TOOLS not in runtime_config:
+                self.data_plane.note_frame_prefix(request_id)
         delta = 0
         if opts["slot_protocol"]:
             samples = payload_sample_count(payload) or 0
@@ -245,7 +289,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
                 delta += 2 * units
         events = runtime_config.get(EVENTS, [])
         if TOOLS in runtime_config:
-            self.data_plane.start_tool_stream(fence.session_id, request_id, self.protocol, runtime_config[TOOLS])
+            self.data_plane.start_tool_stream(fence.session_id, request_id, self.protocol, runtime_config[TOOLS], final)
             if events:
                 runtime_config = {**runtime_config, APPEND_TEXT_TOKEN_IDS_KEY: self.protocol.events(events)}
         prompt = build_duplex_data_plane_prompt(

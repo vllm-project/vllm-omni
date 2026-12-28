@@ -236,3 +236,15 @@ def test_spoken_utf8_across_talker_units(tools):
     assert send([20]) == ""
     context.bridge_states["duplex"]["model_turn_id"] = 1
     assert "中" not in send([21, 22])
+
+
+def test_manual_tool_call_after_prefix_listen(plugin):
+    plane = plugin.data_plane
+    plane.streams["r"].unit_finals.extend([False, False, True])
+    prefix = [1, 5, 6, 7]
+    assert not list(plane.project_output(snapshot(prefix)))
+    (call,) = plane.project_output(snapshot(prefix + LISTEN))
+    assert call["function_call"]["name"] == "lookup"
+    (event,) = plane.project_output(snapshot(prefix + LISTEN + prefix))
+    assert event["is_listen"]
+    assert not plane.streams["r"].unit_finals
