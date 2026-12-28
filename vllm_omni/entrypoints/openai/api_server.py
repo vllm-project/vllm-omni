@@ -257,6 +257,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _hold_continue_into_source,
     _latent_source_sweep,
     _lidar_storage_key,
+    _parse_form_json,
     _parse_video_form,
     _persist_uploaded_reference,
     _release_continue_into_source,
@@ -2778,29 +2779,6 @@ async def _generate_images(
         )
 
 
-def _parse_form_json_object(value: str | None) -> dict[str, Any] | None:
-    """Parse a JSON-object multipart form field (e.g. `extra_params`).
-
-    Mirrors /v1/images/generations, where `extra_params` is a JSON object
-    merged into the pipeline's extra_args.
-    """
-    if value is None or value == "":
-        return None
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="Invalid JSON in form field.",
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"Invalid JSON in form field: expected dict, got {type(parsed).__name__}.",
-        )
-    return parsed
-
-
 @router.post(
     "/v1/images",
     response_model=None,
@@ -2902,8 +2880,7 @@ async def edit_images(
     generator_device: str | None = Form(None),
     # vllm-omni extension for per-request LoRA.
     lora: str | None = Form(None),  # Json string
-    # vllm-omni extension: model-specific parameters (JSON object), as in /v1/images/generations.
-    extra_params: str | None = Form(None),  # Json string
+    extra_params: str | None = Form(None),
     # vllm-omni extension for layered models (e.g., Qwen-Image-Layered)
     layers: int | None = Form(None),
     resolution: int | None = Form(None),  # See SUPPORTED_LAYERED_RESOLUTIONS
@@ -2976,6 +2953,7 @@ async def edit_images(
                 status_code=HTTPStatus.BAD_REQUEST.value,
                 detail=detail,
             )
+        parsed_extra_params: dict[str, Any] | None = _parse_form_json(extra_params, expected_type=dict)
         # Match the offline path: RGB normalize when the caller opts into
         # Hunyuan-aware behavior. RGBA/P uploads otherwise diverge from offline.
         normalize_edit_images_rgb = bot_task is not None or sys_type is not None
@@ -3076,16 +3054,15 @@ async def edit_images(
         _update_if_not_none(gen_params, "layers", layers)
         _update_if_not_none(gen_params, "resolution", resolution)
 
-        parsed_extra_params = _parse_form_json_object(extra_params)
         extra_args = dict(getattr(gen_params, "extra_args", {}) or {})
+        if parsed_extra_params:
+            extra_args.update(parsed_extra_params)
         edit_extra_args = _build_hunyuan_edit_extra_args(
             bot_task=bot_task,
             sys_type=sys_type,
             system_prompt=system_prompt,
         )
         extra_args.update(edit_extra_args)
-        if parsed_extra_params:
-            extra_args.update(parsed_extra_params)
         if extra_args:
             gen_params.extra_args = extra_args
         try:

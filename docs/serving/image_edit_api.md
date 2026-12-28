@@ -107,6 +107,7 @@ Content-Type: multipart/form-data
 | `seed` | integer | null | Random seed for reproducibility (signed 64-bit integer) |
 | `reference_image` | string or array | null | Reference image for inpainting |
 | `mask_image` | string or array | null | Mask for inpainting (white areas will be inpainted) |
+| `extra_params` | JSON object | null | Model-specific parameters passed to the pipeline, with the same meaning as `extra_params` on `/v1/images/generations`. Must be a JSON object; a malformed value is rejected with HTTP 400. The `system_prompt`, `use_system_prompt` and `bot_task` values derived from the form take precedence over the same keys in `extra_params` (`sys_type` is applied through `use_system_prompt`). |
 
 Numeric ranges in these tables are inclusive. A value outside its range is
 rejected with HTTP 400.
