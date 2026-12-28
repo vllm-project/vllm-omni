@@ -279,6 +279,52 @@ def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
 
 
+def _native_g16_moe_batched(x, weight, group_scale, channel_scale, inv_smooth, routing, *, gather):
+    """Previous 16-expert batched implementation, kept here as the parity reference."""
+    import torch.nn.functional as F
+
+    import torch_npu
+
+    if gather:
+        x = x.index_select(0, routing.token_indices.long())
+    offsets = routing.row_offsets.cpu().tolist()
+    expert_count = group_scale.shape[0]
+    result = x.new_empty((x.shape[0], channel_scale.shape[-1]))
+    for first in range(0, expert_count, 16):
+        stop = min(first + 16, expert_count)
+        start_row, stop_row = offsets[first], offsets[stop]
+        if stop_row == start_row:
+            continue
+        active = [expert for expert in range(first, stop) if offsets[expert] < offsets[expert + 1]]
+        members = torch.tensor(active, dtype=torch.int64, device=x.device)
+        values = x[start_row:stop_row]
+        inverse = inv_smooth.index_select(0, routing.expert_indices[start_row:stop_row].long())[:, : x.shape[-1]]
+        values = (values.float() * inverse).bfloat16().contiguous()
+        if values.shape[-1] != inv_smooth.shape[-1]:
+            values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
+        scale = (
+            (group_scale.index_select(0, members).float() * channel_scale.index_select(0, members)[..., None])
+            .transpose(1, 2)
+            .contiguous()
+            .bfloat16()
+        )
+        weights = weight.index_select(0, members).contiguous()
+        ends = torch.tensor([offsets[e + 1] - start_row for e in active], dtype=torch.int64, device=x.device)
+        result[start_row:stop_row].copy_(
+            torch_npu.npu_grouped_matmul(
+                [values],
+                [weights],
+                antiquant_scale=[scale],
+                group_list=ends,
+                group_type=0,
+                split_item=2,
+                group_list_type=0,
+                output_dtype=torch.bfloat16,
+            )[0]
+        )
+    return result
+
+
 def _native_g16_weight(packed: torch.Tensor) -> torch.Tensor:
     """Convert checkpoint K128/G16 W4 weights [experts, N, half K] to the vendor [experts, K, N/8] int32 layout."""
     experts, channels, half_k = packed.shape
@@ -337,6 +383,17 @@ def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
             routing,
             gather=True,
         )
+        if native:
+            batched = _native_g16_moe_batched(
+                x.to(device),
+                native_weight.to(device),
+                groups.to(device),
+                channel.to(device),
+                smooth.to(device),
+                routing,
+                gather=True,
+            )
+            torch.testing.assert_close(routed.cpu(), batched.cpu(), rtol=0, atol=0)
         actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
         shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device), native_g16=native)
         torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.03, atol=0.03)

@@ -120,12 +120,7 @@ def _scatter_routes(
 
 
 def dispatch(indices: Tensor, num_experts: int, *, native_g16: bool = False) -> ExpertRouting:
-    """Group accelerator int32/int64 top-k IDs into a fixed-size expert-major buffer.
-
-    ``native_g16`` selects the fused Ascend routing used by the native int32
-    G16 expert path; the default keeps the sort-based routing shared with the
-    other Ascend paths.
-    """
+    """Group accelerator int32/int64 top-k IDs into a fixed-size expert-major buffer."""
     if (
         indices.ndim != 2
         or not is_accelerator_device(indices.device)

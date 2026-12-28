@@ -75,6 +75,8 @@ def shuffle_weighted_sum(
     if inputs.device.type == "npu":
         from vllm_omni.platforms.npu.models.vidu_s3 import (
             shuffle_weighted_sum as npu_shuffle_weighted_sum,
+        )
+        from vllm_omni.platforms.npu.models.vidu_s3 import (
             shuffle_weighted_sum_fused as npu_shuffle_weighted_sum_fused,
         )
 

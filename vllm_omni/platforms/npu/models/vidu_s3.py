@@ -353,8 +353,6 @@ def dispatch_expert_routes(
     )
 
 
-
-
 def dispatch_expert_routes_fused(
     indices: Tensor, num_experts: int, block_rows: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -462,8 +460,6 @@ def shuffle_weighted_sum(
         values = inputs.index_select(0, indices.clamp(0, rows - 1).long()).float()
         total.add_(values.mul_(factors[:, None]).masked_fill_(~active[:, None], 0))
     output.copy_(total)
-
-
 
 
 def shuffle_weighted_sum_fused(

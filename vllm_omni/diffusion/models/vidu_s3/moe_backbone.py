@@ -852,8 +852,6 @@ class MoE(nn.Module):
             self.experts.linear_fc2.tp_partition = "row"
 
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
-        # The fused Ascend routing/unpermute pair is enabled only for the native
-        # int32 G16 experts; the other backends keep the shared sort/loop path.
         native_g16 = self.experts.linear_fc1.weight.dtype == torch.int32
         routing = dispatch(indices, self.router.gate.out_features, native_g16=native_g16)
         values = self.experts(x, routing)
