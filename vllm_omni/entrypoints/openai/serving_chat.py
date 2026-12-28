@@ -38,6 +38,7 @@ from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
+from vllm_omni.entrypoints.openai.images.jobs import ImageJobContext
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
     OmniChatCompletionRequest,
     OmniChatCompletionResponse,
@@ -262,6 +263,30 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             return get_tool_call_id_type(self.model_config)
         except Exception:
             return "random"
+
+    @property
+    def chat_template(self) -> str | None:
+        """Server-side default chat template.
+
+        Upstream moved the startup chat-template settings off
+        ``OpenAIServingChat`` and onto the renderer's ``ChatTemplateConfig``
+        (``set_chat_template_config``), so read them back from the renderer to
+        keep omni's own call sites working.
+        """
+        config = getattr(self.renderer, "chat_template_config", None)
+        return getattr(config, "chat_template", None)
+
+    @property
+    def chat_template_content_format(self) -> ChatTemplateContentFormatOption:
+        """Server-side default chat template content format (see :attr:`chat_template`)."""
+        config = getattr(self.renderer, "chat_template_config", None)
+        return getattr(config, "chat_template_content_format", "auto")
+
+    @property
+    def trust_request_chat_template(self) -> bool:
+        """Whether request-supplied chat templates are trusted (see :attr:`chat_template`)."""
+        config = getattr(self.renderer, "chat_template_config", None)
+        return bool(getattr(config, "trust_request_chat_template", False))
 
     def _tool_parser_supports_required_and_named(self) -> bool:
         tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
@@ -814,7 +839,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 error_check_ret = self.online_renderer.validate_chat_template(
                     request_chat_template=request.chat_template,
                     chat_template_kwargs=request.chat_template_kwargs,
-                    trust_request_chat_template=self.trust_request_chat_template,
                 )
                 if error_check_ret is not None:
                     return error_check_ret
@@ -1168,13 +1192,24 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         tok_params = request.build_tok_params(self.model_config)
         mm_config = self.model_config.multimodal_config
-        chat_params = request.build_chat_params(
-            default_template,
-            default_template_content_format,
-        ).with_defaults(
-            resolved_template_kwargs,
+        # Upstream moved the startup defaults (chat template, content format,
+        # default template kwargs, reasoning effort) into
+        # ``BaseRenderer.resolve_chat_params``; ``build_chat_params()`` no
+        # longer takes them. ``default_template`` /
+        # ``default_template_content_format`` stay authoritative for omni's
+        # own callers, which already resolved them from the renderer config.
+        chat_params = renderer.resolve_chat_params(
+            request.build_chat_params(),
+            template_kwargs=resolved_template_kwargs,
+            mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
+        )
+        if chat_params.chat_template is None:
+            chat_params = replace(chat_params, chat_template=default_template)
+        if chat_params.chat_template_content_format == "auto":
+            chat_params = replace(chat_params, chat_template_content_format=default_template_content_format)
+        chat_params = chat_params.with_defaults(
+            None,
             default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
-            default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
         # HF templates such as MiMo-Audio's use output modalities to select
         # model task tokens. Apply this server-owned value after request-level
@@ -3939,6 +3974,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         output_compression: int = 100,
         size: str = "auto",
         raw_request: Request | None = None,
+        job_context: ImageJobContext | None = None,
     ) -> (
         tuple[list[Image.Image], dict[str, Any], float, str | None, dict[str, Any] | None]
         | ErrorResponse
@@ -3993,6 +4029,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 sampling_params_list = [gen_params]
 
             sampling_params_list = coerce_param_message_types(sampling_params_list, stream)
+            if job_context is not None:
+                for params in sampling_params_list:
+                    if isinstance(params, OmniDiffusionSamplingParams):
+                        params.emit_request_lifecycle = True
+                if not any(isinstance(params, OmniDiffusionSamplingParams) for params in sampling_params_list):
+                    await job_context.mark_started()
             result_generator = diffusion_engine.generate(
                 prompt=engine_prompt,
                 sampling_params_list=sampling_params_list,
@@ -4012,6 +4054,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             result = None
             async for output in result_generator:
+                if job_context is not None and await job_context.consume_lifecycle(output):
+                    continue
                 result = output
             if result is None:
                 return self._create_error_response("No output generated from AsyncOmni", status_code=500)
@@ -4021,6 +4065,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 status_code=400,
             )
         else:
+            if job_context is not None:
+                await job_context.mark_started()
             result = await engine.generate(
                 prompt=gen_prompt,
                 sampling_params=gen_params,

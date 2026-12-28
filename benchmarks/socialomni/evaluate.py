@@ -84,6 +84,7 @@ async def run_socialomni(config: SocialOmniEvalConfig) -> dict[str, Any]:
             "base_url": public_endpoint(config.base_url),
             "dataset_root": str(Path(config.dataset_root).resolve()),
             "dataset_id": SOCIALOMNI_DATASET_ID,
+            "who_media_mode": "full_clip",
             "expected_dataset_revision": SOCIALOMNI_DATASET_REVISION,
             "warmup_per_nonempty_model_phase": warmup,
             "generation": {

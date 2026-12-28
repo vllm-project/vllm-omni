@@ -84,6 +84,13 @@ class MiniCPMO45DuplexSampler(OmniSampler):
                 ready.record()
         self._pending_history = ([(row.request_id, self._histories[row.request_id]) for row in rows], host, ready)
 
+    def _sampling_rows(self, input_batch):
+        infos = getattr(self.model, "_mrv2_sampling_infos", {})
+        runner = _sampling_context(input_batch, infos)
+        for request_id in input_batch.req_ids:
+            self._helper.refresh_active_request(runner, request_id)
+        return infos, self._helper.rows(runner)
+
     def _metadata(self, input_batch, rows, infos, device):
         """Reuse prior sampled IDs instead of synchronously reading the device ledger.
 
@@ -154,14 +161,9 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         return publish_action_capture(output, entries) if entries else output
 
     def __call__(self, logits: torch.Tensor, input_batch: Any) -> SamplerOutput:
-        infos = getattr(self.model, "_mrv2_sampling_infos", {})
-        helper = self._helper
-        runner = _sampling_context(input_batch, infos)
-        for request_id in input_batch.req_ids:
-            helper.refresh_active_request(runner, request_id)
-        rows = helper.rows(runner)
+        infos, rows = self._sampling_rows(input_batch)
         if rows and input_batch.num_draft_tokens:
-            raise NotImplementedError("MiniCPM-o MRv2 duplex sampling does not support speculative decoding")
+            raise RuntimeError("Draft batches must enter DuplexDSparkVerifier")
         # Partial prefills are discarded by the runner and must not mutate the
         # policy latches or advance their generators.
         rows = tuple(
@@ -206,6 +208,105 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         return SamplerOutput(
             sampled_token_ids=policy_output.sampled_token_ids.long(),
             logprobs_tensors=policy_output.logprobs_tensors,
+            num_nans=None,
+            num_sampled=counts,
+            num_rejected=rejected,
+        )
+
+
+class DuplexDSparkVerifier:
+    """Verify deterministic drafts with target draws under the native duplex policy.
+
+    Advance the session and its RNG only for committed positions. Never sample
+    the rejected suffix. Each draft batch includes a final bonus logit.
+    """
+
+    def __init__(self, policy, ordinary, width):
+        self.policy = policy
+        self.ordinary = ordinary
+        self.width = width
+
+    def __getattr__(self, name):
+        return getattr(self.ordinary, name)
+
+    def __call__(self, logits, input_batch, draft_logits=None):
+        from copy import copy
+
+        b = input_batch
+        policy = self.policy
+        model = policy.model
+        infos, rows = policy._sampling_rows(b)
+        if not rows:
+            return self.ordinary(logits, b, draft_logits)
+        if len(rows) != b.num_reqs:
+            # The scheduler clears mixed-batch drafts before booking. Keep
+            # native sampling for duplex rows and stock sampling for chat.
+            if not b.num_draft_tokens:
+                return policy(logits, b)
+            raise RuntimeError("Mixed duplex and chat batches must not carry DSpark drafts")
+        offsets = b.cu_num_logits_np
+        widths = offsets[1:] - offsets[:-1] - 1
+        base = copy(b)
+        base.num_scheduled_tokens = b.num_scheduled_tokens[: b.num_reqs] - widths
+        active = [
+            r
+            for r in rows
+            if not b.is_prefilling_np[r.row_idx]
+            or b.num_computed_prefill_tokens_np[r.row_idx] + base.num_scheduled_tokens[r.row_idx]
+            >= b.prefill_len_np[r.row_idx]
+        ]
+        if len(active) != len(rows) and any(widths[r.row_idx] for r in rows if r not in active):
+            raise RuntimeError("Partial prefills cannot carry draft tokens")
+        meta = policy._metadata(base, active, infos, logits.device)
+        local = {r.row_idx: i for i, r in enumerate(active)}
+        proposed = b.input_ids[b.logits_indices].tolist()
+        stops = model._minicpmo45_chunk_terminator_token_ids(model._minicpmo45_native_duplex_token_ids())
+        result = [[-1] * (self.width + 1) for _ in rows]
+        counts = [1] * len(rows)
+        steps = 1 if any(r.action_capture is not None for r in active) else self.width + 1
+        for depth in range(steps):
+            if not active:
+                break
+            indices = [int(offsets[r.row_idx]) + depth for r in active]
+            step = logits.index_select(0, index_to_device(indices, logits.device))
+            m = meta
+            if depth:
+                selected = [local[r.row_idx] for r in active]
+                m = SimpleNamespace(
+                    output_token_ids=[meta.output_token_ids[i] for i in selected],
+                    generators={j: meta.generators[i] for j, i in enumerate(selected) if i in meta.generators},
+                    temperature=meta.temperature[selected],
+                    top_k=meta.top_k[selected],
+                    top_p=meta.top_p[selected],
+                )
+                m.all_greedy = bool((m.temperature <= 0).all())
+            model.prepare_duplex_sampling(step, m, tuple(replace(r, row_idx=j) for j, r in enumerate(active)))
+            output = model.sample(step, m)
+            if output is None:
+                raise RuntimeError("MiniCPM-o duplex policy declined a DSpark verification draw")
+            sampled = output.sampled_token_ids.flatten().tolist()
+            onward = []
+            for r, token, pos in zip(active, sampled, indices, strict=True):
+                i = r.row_idx
+                result[i][depth] = token
+                counts[i] = depth + 1
+                meta.output_token_ids[local[i]].append(token)
+                policy._histories[r.request_id][1].append(token)
+                # Completing prefill rows can have padded logit slots, never real drafts.
+                if (
+                    not b.is_prefilling_np[i]
+                    and token not in stops
+                    and depth < widths[i]
+                    and proposed[pos + 1] == token
+                ):
+                    onward.append(r)
+            active = onward
+        counts, rejected = get_num_sampled_and_rejected(
+            b.seq_lens.new_tensor(counts), b.seq_lens, b.cu_num_logits, b.idx_mapping, policy.req_states.prefill_len.gpu
+        )
+        return SamplerOutput(
+            sampled_token_ids=torch.tensor(result, device=logits.device, dtype=torch.long),
+            logprobs_tensors=None,
             num_nans=None,
             num_sampled=counts,
             num_rejected=rejected,

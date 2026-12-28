@@ -1,5 +1,5 @@
 ARG VLLM_ASCEND_IMAGE=quay.io/atlas-ci/vllm-ascend
-ARG VLLM_ASCEND_VERSION=v0.35.0
+ARG VLLM_ASCEND_VERSION=v0.36.0rc0
 ARG VLLM_ASCEND_DEVICE_SUFFIX=
 FROM ${VLLM_ASCEND_IMAGE}:${VLLM_ASCEND_VERSION}${VLLM_ASCEND_DEVICE_SUFFIX}
 
@@ -18,6 +18,9 @@ RUN apt-get update && \
 
 # Avoid glibc heap corruption at Python shutdown with the NPU runtime.
 ENV LD_PRELOAD=libjemalloc.so.2
+
+COPY docker/install_npu_vllm.sh docker/
+RUN bash docker/install_npu_vllm.sh
 
 COPY requirements/npu.txt requirements/common.txt requirements/
 
@@ -45,5 +48,8 @@ RUN python3 -m pip install -v --no-cache-dir -e . \
 
 ENV VLLM_TARGET_DEVICE=npu
 ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
+
+ARG NPU_EXPECTED_VLLM_VERSION=0.36.0
+RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 docker/check_npu_vllm.py "${NPU_EXPECTED_VLLM_VERSION}"
 
 ENTRYPOINT []

@@ -4,6 +4,20 @@
 attribution (Level 1, Who). This runner sends video with embedded audio to a
 vLLM-Omni chat completions endpoint and requests a text answer.
 
+## Who input and scoring
+
+This runner sends the full video and embedded audio for Who and records
+`config.who_media_mode` as `full_clip`. The
+[hosted Who protocol](https://github.com/MAC-AutoML/SocialOmni/blob/17b87aad16e208d962d7e1770a2b6a0da9d61215/evaluation/hosted-omni/README.md#L48)
+cuts both streams at the query point or the end of the marked interval.
+Full clips can reveal later context. Report these results separately from
+hosted scores.
+
+An empty Who selection fails before inference. A group with no samples keeps
+its zero count and reports `null` for accuracy and its 95% confidence interval.
+The accuracy gap is `null` unless both groups are present. Failed requests
+still count in their group's denominator.
+
 ## Setup
 
 Install vLLM-Omni following the [installation guide](../../docs/getting_started/installation/README.md).

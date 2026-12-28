@@ -31,6 +31,14 @@ def _level1(sample_id: str, video: str, consistency: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("max_samples", [None, 0], ids=["empty-annotations", "zero-limit"])
+def test_level1_rejects_empty_selection(tmp_path: Path, max_samples: int | None) -> None:
+    rows = [] if max_samples is None else [_level1("first", "first.mp4", "consistent")]
+    _write(tmp_path / "data" / "level_1" / "dataset.json", rows)
+    with pytest.raises(ValueError, match="empty selection"):
+        load_socialomni_level1_samples(tmp_path, max_samples=max_samples)
+
+
 def test_loaders_preserve_nested_paths_and_mini_groups(tmp_path: Path) -> None:
     level1 = tmp_path / "data" / "level_1"
     for path in (

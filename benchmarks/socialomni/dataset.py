@@ -191,4 +191,7 @@ def load_socialomni_level1_samples(
             ("speaker_visible", "visibility_mismatch"),
             lambda sample: sample.visibility,
         )
-    return _limit(samples, max_samples)
+    selected = _limit(samples, max_samples)
+    if not selected:
+        raise ValueError("SocialOmni Level 1 has an empty selection. Check the annotations and --max-samples.")
+    return selected

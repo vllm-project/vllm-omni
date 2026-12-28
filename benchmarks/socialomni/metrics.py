@@ -79,6 +79,9 @@ def compute_socialomni_level1_metrics(records: Iterable[Mapping[str, Any]]) -> d
     strata: dict[str, Any] = {}
     for name in ("speaker_visible", "visibility_mismatch"):
         indices = [i for i, row in enumerate(rows) if row["visibility"] == name]
+        if not indices:
+            strata[name] = {"total_samples": 0, "correct": 0, "accuracy": None, "accuracy_ci95": None}
+            continue
         current = _classification(
             [gold[i] for i in indices],  # type: ignore[list-item]
             [predicted[i] for i in indices],
@@ -86,7 +89,9 @@ def compute_socialomni_level1_metrics(records: Iterable[Mapping[str, Any]]) -> d
         )
         strata[name] = {key: current[key] for key in ("total_samples", "correct", "accuracy", "accuracy_ci95")}
     result["strata"] = strata
+    visible = strata["speaker_visible"]["accuracy"]
+    mismatch = strata["visibility_mismatch"]["accuracy"]
     result["visible_minus_mismatch_accuracy"] = (
-        strata["speaker_visible"]["accuracy"] - strata["visibility_mismatch"]["accuracy"]
+        visible - mismatch if visible is not None and mismatch is not None else None
     )
     return result
