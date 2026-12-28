@@ -14,6 +14,7 @@ from torch import nn
 pytest.importorskip("torch_npu")
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import MiniCPMO45OmniTTSForConditionalGeneration
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
 
@@ -39,7 +40,14 @@ def test_cleanup_runs_when_device_graph_skips_talker_forward(rows):
     talker.tts_model = _Backbone().to("npu")
     talker._deferred_cleanup_ids = set()
     talker._request_audio_states = {"live": {"step": 1}}
-    talker._request_condition_states = {}
+    talker._request_condition_states = {"live": {"condition_seq": 1}}
+    talker._request_codec_history = {"live": [2]}
+    talker._request_host_codec_states = {"live": {"history": [2]}}
+    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.model_stage = "tts"
+    model.talker = talker
+    model.model = talker
     talker._request_codec_device_inputs = {}
     inputs = torch.randn(rows, 8, device="npu")
     for _ in range(3):
@@ -55,7 +63,7 @@ def test_cleanup_runs_when_device_graph_skips_talker_forward(rows):
         return output
 
     runner = SimpleNamespace(
-        model=talker,
+        model=model,
         _kstep_active=lambda: True,
         cudagraph_manager=SimpleNamespace(graphs={}, run_fullgraph=replay),
         use_aux_hidden_state_outputs=False,
@@ -67,14 +75,19 @@ def test_cleanup_runs_when_device_graph_skips_talker_forward(rows):
         talker._request_audio_states[done] = {}
         talker._request_condition_states[done] = {}
         talker._request_codec_device_inputs[done] = inputs
-        talker.on_requests_finished([done])
+        talker._request_codec_history[done] = [3]
+        talker._request_host_codec_states[done] = {"history": [3]}
+        model.on_requests_finished([done])
+        assert not talker._deferred_cleanup_ids
+        assert talker._request_audio_states == {"live": {"step": 1}}
+        assert talker._request_condition_states == {"live": {"condition_seq": 1}}
+        assert talker._request_codec_history == {"live": [2]}
+        assert talker._request_host_codec_states == {"live": {"history": [2]}}
         inputs.normal_()
         expected = talker.tts_model.projection(inputs)
         MiniCPMONPUARModelRunner._full_graph_step_output(runner, rows, model_inputs={}, input_batch=None)
         torch.npu.synchronize()
         torch.testing.assert_close(output, expected)
         assert talker.tts_model.calls == calls
-        assert talker._request_audio_states == {"live": {"step": 1}}
-        assert not talker._request_condition_states
         assert not talker._request_codec_device_inputs
         assert not talker._deferred_cleanup_ids

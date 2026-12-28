@@ -103,13 +103,18 @@ class WanStreamingDecoder:
         *,
         output_format: str = "video",
         produce_output: bool = True,
+        group_continuation: bool = False,
     ) -> torch.Tensor:
         """Decode ``latent`` as the continuation of ``state``'s session.
 
         ``latent`` is ``[1, C, T, H, W]`` in latent space, already rescaled by
-        the pipeline's latent statistics. Frames are decoded one at a time, the
-        same loop the non-streaming path runs, with the cache carried across
-        calls instead of cleared. The returned tensor is ``[1, 3, T', H', W']``
+        the pipeline's latent statistics. By default each frame runs separately.
+        A caller may group three continuation frames after initializing the
+        causal caches. Each convolution sees its own history followed by the
+        ordered frames, retaining the last two inputs. The temporal upsamplers
+        interleave their outputs and spatial attention treats time as batch.
+        Grouping may change convolution rounding and increase temporary memory.
+        The returned tensor is ``[1, 3, T', H', W']``
         where ``T'`` is smaller for a session's first chunk: the opening latent
         frame expands to a single raw frame and every later one to the full
         temporal factor.
@@ -157,11 +162,21 @@ class WanStreamingDecoder:
         if latent.device.type == "npu" and threading.current_thread() is threading.main_thread():
             torch.npu.empty_cache()
 
+        if group_continuation and (
+            num_frames != 3
+            or not state.started
+            or state.frames_decoded != state.chunks_decoded * 3
+            or output_format != "video"
+            or not produce_output
+            or patch_size is not None
+        ):
+            raise ValueError("Grouped Wan decode requires a continuing three-latent video stream.")
+        group_size = num_frames if group_continuation else 1
         decoded_frames = []
         with self._execution_context():
-            for index in range(num_frames):
+            for index in range(0, num_frames, group_size):
                 state.conv_idx[0] = 0
-                frame = self._vae.post_quant_conv(latent[:, :, index : index + 1])
+                frame = self._vae.post_quant_conv(latent[:, :, index : index + group_size])
                 # first_chunk marks the session's opening frame, not the call's:
                 # that is what makes chunk N + 1 continue chunk N rather than
                 # restart the causal expansion.
@@ -179,7 +194,7 @@ class WanStreamingDecoder:
                     decoded_frames.append(decoded)
                 elif decoded.numel() != 0:
                     raise ValueError("Non-output decoder rank must return an empty placeholder")
-                state.frames_decoded += 1
+                state.frames_decoded += group_size
 
         if not produce_output:
             state.chunks_decoded += 1
@@ -188,7 +203,7 @@ class WanStreamingDecoder:
             out = torch.cat(decoded_frames, dim=1)
             state.chunks_decoded += 1
             return out
-        out = torch.cat(decoded_frames, dim=2)
+        out = decoded_frames[0] if group_continuation else torch.cat(decoded_frames, dim=2)
         if patch_size is not None:
             from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
 

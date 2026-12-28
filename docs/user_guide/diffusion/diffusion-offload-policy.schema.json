@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://docs.vllm.ai/projects/vllm-omni/schemas/diffusion-offload-policy-v1.json",
+  "title": "diffusion_offload_policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "components"
+  ],
+  "properties": {
+    "mode": {
+      "enum": [
+        "module",
+        "layer"
+      ]
+    },
+    "components": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "not": {
+          "const": "other"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "setting": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "module"
+            },
+            "weight_transfer": {
+              "const": "rank-local"
+            },
+            "resident_layers": {
+              "const": 0
+            },
+            "units": {
+              "type": "array",
+              "maxItems": 0
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "layer"
+            },
+            "weight_transfer": {
+              "enum": [
+                "rank-local",
+                "allgather"
+              ],
+              "default": "rank-local"
+            },
+            "resident_layers": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "units": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "weight_transfer"
+                ],
+                "properties": {
+                  "weight_transfer": {
+                    "const": "allgather"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "resident_layers": {
+                    "const": 0
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "resident_layers"
+                ],
+                "properties": {
+                  "resident_layers": {
+                    "minimum": 1
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "units": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "module": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "module"
+            },
+            "weight_transfer": {
+              "const": "rank-local"
+            },
+            "resident_layers": {
+              "const": 0
+            },
+            "units": {
+              "type": "array",
+              "maxItems": 0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "layer"
+            },
+            "weight_transfer": {
+              "enum": [
+                "rank-local",
+                "allgather"
+              ],
+              "default": "rank-local"
+            },
+            "resident_layers": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "units": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "weight_transfer"
+                ],
+                "properties": {
+                  "weight_transfer": {
+                    "const": "allgather"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "resident_layers": {
+                    "const": 0
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "resident_layers"
+                ],
+                "properties": {
+                  "resident_layers": {
+                    "minimum": 1
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "units": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "layer": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "module"
+            },
+            "weight_transfer": {
+              "const": "rank-local"
+            },
+            "resident_layers": {
+              "const": 0
+            },
+            "units": {
+              "type": "array",
+              "maxItems": 0
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "layer"
+            },
+            "weight_transfer": {
+              "enum": [
+                "rank-local",
+                "allgather"
+              ],
+              "default": "rank-local"
+            },
+            "resident_layers": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            },
+            "units": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              ]
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "required": [
+                  "weight_transfer"
+                ],
+                "properties": {
+                  "weight_transfer": {
+                    "const": "allgather"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "resident_layers": {
+                    "const": 0
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "resident_layers"
+                ],
+                "properties": {
+                  "resident_layers": {
+                    "minimum": 1
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "units": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "const": "module"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "components": {
+            "additionalProperties": {
+              "$ref": "#/$defs/module"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "const": "layer"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "components": {
+            "additionalProperties": {
+              "$ref": "#/$defs/layer"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "required": [
+            "mode"
+          ]
+        }
+      },
+      "then": {
+        "properties": {
+          "components": {
+            "additionalProperties": {
+              "$ref": "#/$defs/setting"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

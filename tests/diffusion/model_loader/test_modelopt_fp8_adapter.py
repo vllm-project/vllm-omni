@@ -115,6 +115,17 @@ def _make_source() -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize("adapter_cls", [ModelOptFp8CheckpointAdapter, ModelOptNvFp4CheckpointAdapter])
+def test_remapped_packed_qkv_scales_reach_logical_shard(adapter_cls):
+    model = _QuantizedPackedModelOptModel()
+    model.remap_checkpoint_key = lambda name: name.replace("raw.add_v_proj.", "transformer.block.to_v.")
+    tensors = [("raw.add_v_proj.weight_scale", torch.tensor(0.25)), ("raw.add_v_proj.input_scale", torch.tensor(0.5))]
+    outputs = dict(adapter_cls(model, _make_source()).adapt(tensors))
+    assert outputs.keys() == {"transformer.block.to_v.weight_scale", "transformer.block.to_v.input_scale"}
+    for name, scale in tensors:
+        assert outputs[model.remap_checkpoint_key(name)] is scale
+
+
 def test_modelopt_adapter_dequantizes_fp8_weight_for_full_precision_target():
     model = _PackedModelOptModel()
     adapter = ModelOptFp8CheckpointAdapter(model, _make_source())
@@ -262,6 +273,17 @@ def _nvfp4_checkpoint_tensors() -> list[tuple[str, torch.Tensor]]:
         ("transformer.proj.weight_scale", torch.tensor([[0.5, 2.0], [1.0, 4.0]]).to(torch.float8_e4m3fn)),
         ("transformer.proj.weight_scale_2", torch.tensor(0.25)),
     ]
+
+
+def test_remapped_nvfp4_shard_dequantizes_for_fused_bf16_target():
+    model = _PackedModelOptModel()
+    model.transformer.block.to_qkv = nn.Linear(32, 6, bias=False, dtype=torch.bfloat16)
+    model.remap_checkpoint_key = lambda name: name.replace("transformer.proj.", "transformer.block.to_v.")
+    tensors = _nvfp4_checkpoint_tensors()
+    reference = ModelOptNvFp4CheckpointAdapter(_FullPrecisionNvFp4TargetModel(), _make_source())
+    [(name, decoded)] = ModelOptNvFp4CheckpointAdapter(model, _make_source()).adapt(tensors)
+    assert name == "transformer.block.to_v.weight"
+    assert torch.equal(decoded, dict(reference.adapt(tensors))["transformer.proj.weight"])
 
 
 @pytest.mark.parametrize("order", list(permutations(range(3))))

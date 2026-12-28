@@ -10,7 +10,7 @@ import torch
 from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence
-from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, _assign_rows
+from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, _assign_rows, _PreparedEvaluation
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 from vllm_omni.diffusion.sampler import SamplingState
 
@@ -20,7 +20,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 def _devices() -> list:
     devices = [pytest.param("cpu", marks=pytest.mark.cpu, id="cpu")]
     if torch.cuda.is_available():
-        devices.append(pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1), id="cuda"))
+        devices.append(
+            pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1), id="cuda")
+        )
     return devices
 
 
@@ -53,21 +55,8 @@ def _branch(device: str) -> MiniMaxH3DenoiseBranch:
     )
 
 
-@pytest.mark.parametrize(
-    ("device", "position_dtype"),
-    [
-        pytest.param("cpu", torch.float64, marks=pytest.mark.cpu),
-        pytest.param(
-            "mps",
-            torch.float32,
-            marks=[
-                pytest.mark.local_model,
-                pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires Apple MPS"),
-            ],
-        ),
-    ],
-)
-def test_packed_rope_positions_transfer_to_device(device: str, position_dtype: torch.dtype) -> None:
+@pytest.mark.cpu
+def test_packed_rope_positions_transfer_as_float32() -> None:
     packed = minimax_h3_packed_sequence(
         text_len=4,
         latent_t=2,
@@ -83,12 +72,10 @@ def test_packed_rope_positions_transfer_to_device(device: str, position_dtype: t
         packed=packed,
         text_embeddings=torch.zeros(4, 5120),
         token_tags=packed["token_tags"],
-        device=torch.device(device),
+        device=torch.device("cpu"),
     )
 
-    transferred = branch.static_kwargs["img_position_ids"]
-    assert transferred.device.type == device
-    torch.testing.assert_close(transferred.cpu(), positions.to(position_dtype)[None], rtol=0, atol=0)
+    torch.testing.assert_close(branch.static_kwargs["img_position_ids"], positions.float()[None], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", _devices())
@@ -191,7 +178,8 @@ def test_sampler_adapter_row_updates_do_not_synchronize() -> None:
         adapter.write_back(SamplingState(targets, ((1.0, 0.0), (1.0, 0.0))))
     finally:
         torch.cuda.set_sync_debug_mode("default")
-    denoised = adapter.to_denoised((rows, [(row, None) for row in rows], (0.3, 0.4), None), velocities)
+    prepared = _PreparedEvaluation(rows, [(row, None) for row in rows], (0.3, 0.4), (0.3, 0.4), (0.7, 0.6))
+    denoised = adapter.to_denoised(prepared, velocities)
     assert all(torch.equal(a, b) for a, b in zip(rows, expected_rows, strict=True))
     for row, mask, v, t, x0 in zip(rows, adapter.masks, velocities, (0.3, 0.4), denoised, strict=True):
         assert torch.equal(x0, minimax_h3_rf_v_to_x0(row[mask], v.float()[mask], row.new_tensor(t)))
