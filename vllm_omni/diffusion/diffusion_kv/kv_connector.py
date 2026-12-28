@@ -7,11 +7,13 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -24,7 +26,13 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput
 from vllm_omni.diffusion.diffusion_kv.layout import adopt_kv_cache_layout
 
 if TYPE_CHECKING:
+    import zmq.asyncio
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import PeerKey, SendBlockMeta
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+        MooncakeXferMetadata,
+        TransferPlan,
+    )
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
@@ -33,6 +41,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 
 logger = init_logger(__name__)
+
+_CFG_ROW_COUNT_ERROR = "Inconsistent Mooncake CFG receive count"
 
 
 class KVTransferRegistrationError(ValueError):
@@ -93,9 +103,14 @@ def _post_forward(active_connector: ActiveKVConnector, finished_req_ids: set[str
 
 
 def _failed_receives(output: KVConnectorOutput) -> set[str]:
-    # Absent on connector outputs older than vLLM 0.35 and on loose fakes.
-    failed = getattr(output, "failed_recving", None)
-    return set(failed) if isinstance(failed, (set, frozenset, list, tuple)) else set()
+    # Loose fakes may omit either field. Connectors report a failed synchronous
+    # load separately; a denoise step cannot use incomplete pages either way.
+    failed: set[str] = set()
+    for name in ("failed_recving", "failed_sync_recving"):
+        value = getattr(output, name, None)
+        if isinstance(value, (set, frozenset, list, tuple)):
+            failed.update(value)
+    return failed
 
 
 @dataclass
@@ -321,13 +336,35 @@ def prepare_kv_requests(requests: tuple[DiffusionKVRequest, ...], params: Mappin
         request.num_prompt_tokens = num_tokens
 
 
+class _CFGRowClaims:
+    """``SendBlockMeta.claimed_peers`` for a ticket that every CFG row of a peer pulls once."""
+
+    def __init__(self, rows: int, claimed: Iterable[PeerKey]) -> None:
+        self.rows = rows
+        self._pulls = Counter(claimed)
+
+    def __contains__(self, peer: PeerKey) -> bool:
+        return self._pulls[peer] >= self.rows
+
+    def add(self, peer: PeerKey) -> None:
+        self._pulls[peer] += 1
+
+    def discard(self, peer: PeerKey) -> None:
+        if self._pulls[peer] > 0:
+            self._pulls[peer] -= 1
+
+    def clear(self) -> None:
+        self._pulls.clear()
+
+
 def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
     """Account for multiple CFG destinations on one native Mooncake ticket.
 
-    vLLM 0.29 initializes ``need_send`` to the paired consumer rank count,
-    but increments ``sent`` per consumer request. Adapt only this producer
-    instance, after KV initialization and before serving requests. Keep the
-    upstream address planning, transport, timeout and completion code intact.
+    vLLM expects one pull per paired consumer rank: it sets ``need_send`` to
+    the rank count and rejects a second pull of a ticket by the same rank. A CFG
+    consumer pulls each ticket once per row. Adapt only this producer instance,
+    after KV initialization and before serving requests. Keep the upstream
+    address planning, transport, timeout and completion code intact.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import MooncakeConnector
 
@@ -336,40 +373,50 @@ def install_mooncake_cfg_fanout(connector: KVConnectorBase_V1) -> None:
     worker = connector.connector_worker
     if worker is None or worker.is_kv_consumer or getattr(worker, "_omni_cfg_fanout_installed", False):
         return
-    build_transfer_params = worker._build_transfer_params
-    # SendBlockMeta is a slots dataclass at this pin, so the per-ticket row
-    # marker can no longer ride on it. Keep it in a side dict keyed by the
-    # transfer id and prune entries whose ticket upstream no longer tracks
-    # (completion or expiry), matching the lifecycle the attribute had.
-    marked_rows: dict[str, int] = {}
+    send_kv_to_decode = worker.send_kv_to_decode
+    resolve_need_send = worker.resolve_need_send
+    plan_writes = worker._plan_writes
+    # Rows per ticket in the message the current sender task handles.
+    message_rows: ContextVar[Counter[str]] = ContextVar("mooncake_cfg_message_rows")
 
-    async def build_with_fanout(ready_reqs, agent_meta, local_regions, remote_regions):
+    async def send_with_fanout(identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata) -> None:
         # commit_kv_load registers all rows before build_connector_meta. Thus
         # each rank's message contains the complete row set for each ticket,
         # including empty-block notifications. Count the full message, not
-        # just the subset whose producer-ready events fired in this iteration.
-        rows_per_ticket = Counter(transfer_id for transfer_id, _ in agent_meta.req_blocks.values())
-        tickets = {send_meta.transfer_id: send_meta for _, send_meta in ready_reqs}
-        for transfer_id, send_meta in tickets.items():
-            rows = rows_per_ticket[transfer_id]
-            previous = marked_rows.get(transfer_id)
-            if rows < 1 or (previous is not None and previous != rows):
+        # just the subset whose producer-ready events fired in one iteration.
+        token = message_rows.set(Counter(transfer_id for transfer_id, _ in meta.req_blocks.values()))
+        try:
+            await send_kv_to_decode(identity, sock, meta)
+        finally:
+            message_rows.reset(token)
+
+    def resolve_with_fanout(
+        send_meta: SendBlockMeta, remote_tp_ranks: list[int], remote_pp_size: int = 1, remote_pcp_size: int = 1
+    ) -> None:
+        # Upstream calls this once per ticket, right after its first pull is
+        # claimed and before it looks at the next row, all without an await.
+        resolve_need_send(send_meta, remote_tp_ranks, remote_pp_size, remote_pcp_size)
+        rows = message_rows.get()[send_meta.transfer_id]
+        send_meta.need_send *= rows
+        send_meta.claimed_peers = _CFGRowClaims(rows, send_meta.claimed_peers)  # type: ignore[assignment]
+
+    def plan_with_fanout(
+        ready_reqs: list[tuple[str, SendBlockMeta]], meta: MooncakeXferMetadata, plan: TransferPlan
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], str | None]:
+        rows_per_ticket = message_rows.get()
+        for _, send_meta in ready_reqs:
+            claims = send_meta.claimed_peers
+            if isinstance(claims, _CFGRowClaims) and claims.rows != rows_per_ticket[send_meta.transfer_id]:
                 # Use the upstream transfer-error path: it decrements sending
                 # without incrementing sent, so a malformed rank cannot free
                 # source pages still needed by another rank.
-                return [], [], [], [req_id for req_id, _ in ready_reqs], "Inconsistent Mooncake CFG receive count"
-        # No await between checking and updating: all handlers run on the
-        # sender loop. The marker belongs to the ticket, not to a request-global
-        # variable; it disappears with the upstream ticket on completion/expiry.
-        for transfer_id in [tid for tid in marked_rows if tid not in worker.reqs_need_send and tid not in tickets]:
-            del marked_rows[transfer_id]
-        for transfer_id, send_meta in tickets.items():
-            if transfer_id not in marked_rows:
-                send_meta.need_send *= rows_per_ticket[transfer_id]
-                marked_rows[transfer_id] = rows_per_ticket[transfer_id]
-        return await build_transfer_params(ready_reqs, agent_meta, local_regions, remote_regions)
+                empty = np.empty(0, dtype=np.uint64)
+                return empty, empty, empty, [req_id for req_id, _ in ready_reqs], _CFG_ROW_COUNT_ERROR
+        return plan_writes(ready_reqs, meta, plan)
 
-    worker._build_transfer_params = build_with_fanout  # type: ignore[method-assign]
+    worker.send_kv_to_decode = send_with_fanout  # type: ignore[method-assign]
+    worker.resolve_need_send = resolve_with_fanout  # type: ignore[method-assign]
+    worker._plan_writes = plan_with_fanout  # type: ignore[method-assign]
     setattr(worker, "_omni_cfg_fanout_installed", True)
 
 

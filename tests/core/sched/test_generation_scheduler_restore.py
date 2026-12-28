@@ -49,7 +49,7 @@ def _make_generation_scheduler(waiting_request):
     scheduler.reset_preempted_req_ids = set()
     scheduler.kv_cache_manager = SimpleNamespace(
         new_step_starts=lambda: None,
-        allocate_slots=lambda *args, **kwargs: SimpleNamespace(get_block_ids=lambda: ([1],)),
+        allocate_slots=lambda *args, **kwargs: SimpleNamespace(get_block_ids=lambda **kwargs: ([1],)),
         take_new_block_ids=lambda: [],
         take_boundary_state_offloads=lambda: {},
     )

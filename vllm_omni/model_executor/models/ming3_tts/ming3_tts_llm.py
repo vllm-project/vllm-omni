@@ -11,9 +11,9 @@ import torch
 import torch.nn as nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
-from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3ForCausalLM
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsPP
 from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
+from vllm.models.bailing_v3 import BailingMoeV3ForCausalLM
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.models.common.ming.aggregator import Aggregator

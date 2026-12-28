@@ -9,6 +9,8 @@ import pytest
 from pytest_mock import MockerFixture
 from vllm.renderers.types import ChatTemplateConfig
 
+from tests.helpers.serving_chat import make_online_renderer
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.utils.speakers import (
     get_supported_speakers_from_hf_config,
     set_prompt_speaker,
@@ -112,33 +114,15 @@ def test_create_chat_completion_converts_value_error_to_error_response(mocker: M
         chat_template_content_format="string",
         trust_request_chat_template=False,
     )
-    serving_chat.reasoning_parser_cls = None
-    serving_chat.tool_parser = None
-    serving_chat.parser_cls = None
     serving_chat.use_harmony = False
-    serving_chat.enable_auto_tools = False
-    serving_chat.exclude_tools_when_tool_choice_none = False
     serving_chat.default_chat_template_kwargs = {}
-    serving_chat.online_renderer = mocker.MagicMock()
-    serving_chat.online_renderer.validate_chat_template.return_value = None
-    serving_chat._effective_chat_template_kwargs = mocker.MagicMock(return_value={})
+    serving_chat.online_renderer = make_online_renderer()
     serving_chat._preprocess_chat = mocker.AsyncMock(
         side_effect=ValueError("Invalid speaker 'uncle_fu'. Supported: ethan, vivian")
     )
     serving_chat.create_error_response = mocker.MagicMock(return_value="error-response")
 
-    request = SimpleNamespace(
-        tool_choice=None,
-        tools=None,
-        chat_template=None,
-        chat_template_kwargs=None,
-        reasoning_effort=None,
-        messages=[],
-        add_generation_prompt=False,
-        continue_final_message=False,
-        add_special_tokens=False,
-        request_id="speaker-test",
-    )
+    request = OmniChatCompletionRequest(messages=[], request_id="speaker-test")
 
     result = asyncio.run(serving_chat.create_chat_completion(request))
 

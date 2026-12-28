@@ -29,9 +29,10 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.metrics.perf import PerfStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 from vllm.v1.metrics.stats import SchedulerStats
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
@@ -1172,6 +1173,25 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             return True
         parent = getattr(super(), "has_requests", None)
         return bool(parent()) if callable(parent) else False
+
+    def _settle_sync_kv_loads(
+        self,
+        kv_connector_output: KVConnectorOutput | None,
+        scheduled_req_ids: Iterable[str],
+    ) -> set[str]:
+        """Recover this step's failed synchronous KV loads and forget its settled ones.
+
+        Upstream keeps the blocks each step loads synchronously until that step's
+        output arrives, in the part of ``update_from_output`` Omni overrides.
+        """
+        failed: set[str] = set()
+        if kv_connector_output and getattr(kv_connector_output, "failed_sync_recving", None):
+            failed = self._handle_failed_sync_recving(kv_connector_output.failed_sync_recving)
+        pending = getattr(self, "_sync_kv_load_blocks", None)
+        if pending:
+            for req_id in scheduled_req_ids:
+                pending.pop(req_id, None)
+        return failed
 
     def _handle_failed_kv_load_outputs(
         self,

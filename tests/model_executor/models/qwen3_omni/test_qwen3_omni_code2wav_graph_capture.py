@@ -112,6 +112,7 @@ def test_talker_first_frame_graphs_are_budgeted_released_and_recaptured(monkeypa
     worker.init_free_memory = 1000
     worker.requested_memory = 1000
     worker.profiler = MagicMock()
+    worker.model_share_engine = None
     worker._kv_cache_config = object()
     for name in (
         "kernel_warmup",

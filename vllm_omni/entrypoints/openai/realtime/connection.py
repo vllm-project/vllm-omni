@@ -1096,7 +1096,7 @@ class OpenAIFullDuplexConnection:
                 voice = output.voice
                 response_voice = self._validate_voice(voice, prefix="response") if voice is not None else None
 
-        parser_cls = getattr(self.chat_handler, "parser_cls", None)
+        parser_cls = self.chat_handler.online_renderer.parser
         if tools and tool_choice != "none" and (parser_cls is None or parser_cls.tool_parser_cls is None):
             raise ValueError("Function tools require --enable-auto-tool-choice and --tool-call-parser")
 
@@ -1437,18 +1437,11 @@ class OpenAIFullDuplexConnection:
     def _build_response_parser(self, request: ChatCompletionRequest):
         """Build one combined reasoning/tool parser for this response.
 
-        Mirrors ``OpenAIServingChat._make_parser`` so that response parsing
+        Shares ``OnlineRenderer.prepare_parser`` so that response parsing
         matches the chat-completions path.
         """
-        parser_cls = getattr(self.chat_handler, "parser_cls", None)
-        if parser_cls is None:
-            return None
-        return parser_cls(
-            self._tokenizer,
-            request.tools,
-            chat_template_kwargs=self.chat_handler._effective_chat_template_kwargs(request),
-            model_config=self.engine.model_config,
-        )
+        parser, _ = self.chat_handler.online_renderer.prepare_parser(request)
+        return parser
 
     async def _run_response_inner(self, response_id, response, s, active, engine_input: EngineInput):
         previous_item_id = s.items[-1].id if s.items else None
@@ -2437,7 +2430,7 @@ class OpenAIFullDuplexConnection:
             messages,
             default_template=request.chat_template or chat_handler.chat_template,
             default_template_content_format=chat_handler.chat_template_content_format,
-            default_template_kwargs=chat_handler._effective_chat_template_kwargs(request),
+            default_template_kwargs=chat_handler.online_renderer.effective_chat_params(request).chat_template_kwargs,
             tool_dicts=converted_tools,
             skip_mm_cache=skip_mm_cache,
         )

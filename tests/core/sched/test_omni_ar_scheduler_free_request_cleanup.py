@@ -191,7 +191,7 @@ def test_native_mooncake_deferred_ar_pages_drain_in_physical_order() -> None:
     sched.kv_cache_manager = SimpleNamespace(
         enable_caching=False,
         pop_blocks_for_free=MagicMock(return_value=blocks),
-        block_pool=SimpleNamespace(free_blocks=MagicMock()),
+        free_blocks=MagicMock(),
     )
     sched.defer_block_free = True
     sched.processed_step_seq = 2
@@ -200,11 +200,11 @@ def test_native_mooncake_deferred_ar_pages_drain_in_physical_order() -> None:
     request = SimpleNamespace(last_sched_seq=3)
 
     sched._free_request_blocks(request)
-    assert [block.block_id for block in sched.deferred_frees[0][1]] == [7, 4, 2]
+    assert [block.block_id for block in sched.deferred_frees[0][1]] == [2, 4, 7]
 
     sched.processed_step_seq = 3
     sched._drain_deferred_frees()
-    freed = list(sched.kv_cache_manager.block_pool.free_blocks.call_args.args[0])
+    freed = list(sched.kv_cache_manager.free_blocks.call_args.args[0])
     assert [block.block_id for block in freed] == [2, 4, 7]
 
 

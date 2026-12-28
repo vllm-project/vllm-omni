@@ -52,8 +52,10 @@ build_vllm_base() (
     vllm_source_dir=$(mktemp -d)
     trap 'rm -rf "${vllm_source_dir}"' EXIT
 
-    git clone --depth 1 --branch "${VLLM_VERSION}" \
-        https://github.com/vllm-project/vllm "${vllm_source_dir}"
+    # Development versions have no tag to clone, and vLLM derives its version
+    # from the tags before the commit.
+    git clone https://github.com/vllm-project/vllm "${vllm_source_dir}"
+    git -C "${vllm_source_dir}" checkout --detach "${VLLM_COMMIT}"
 
     # Upstream's Dockerfile defaults match the published image (Python 3.14).
     local out=("${export_args[@]/'{{IMAGE}}'/${base_image_name}}")
@@ -68,7 +70,7 @@ build_vllm_base() (
 #      tags like nightly are refreshed rather than served stale from disk);
 #   2. a local copy of that same image, when the registry is unreachable;
 #   3. VLLM_BASE, if that image is already on disk;
-#   4. otherwise build VLLM_BASE from the matching vLLM source tag (~30min).
+#   4. otherwise build VLLM_BASE from the vLLM source at VLLM_COMMIT (~30min).
 # VLLM_BASE names the fallback base and defaults to ${local_base_image}; set it
 # to reuse or produce a base under a different tag.
 resolve_vllm_base() {
@@ -87,7 +89,7 @@ resolve_vllm_base() {
     echo "WARNING: ${upstream_base_image} unavailable remotely and locally" >&2
     base_image_name="${VLLM_BASE:-${local_base_image}}"
     if [ -z "$(docker images -q "${base_image_name}")" ]; then
-        echo "WARNING: building ${base_image_name} from vLLM ${VLLM_VERSION} source" >&2
+        echo "WARNING: building ${base_image_name} from vLLM ${VLLM_COMMIT} source" >&2
         build_vllm_base
     fi
 }

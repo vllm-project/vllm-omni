@@ -51,7 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (
 from vllm.multimodal.parse import AudioProcessorItems, MultiModalDataItems
 from vllm.renderers.base import BaseRenderer
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData, SchedulerOutput
 
 # Upstream #61452 retired the spec classes and the flat KVCacheGroupSpec:
@@ -1968,7 +1968,7 @@ def test_build_connector_meta_saves_only_new_blocks_after_mixed_hit(
     connector.block_size = 16
     connector.local_prefix_caching = True
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    connector.bind_gpu_block_pool(pool)
+    connector.bind_kv_cache_manager(Mock(spec=KVCacheManager))
 
     prompt = list(range(prompt_len))
     request = Request("mixed", prompt, SamplingParams(max_tokens=1), None)
@@ -1981,7 +1981,7 @@ def test_build_connector_meta_saves_only_new_blocks_after_mixed_hit(
     assert not load.can_save
 
     request.num_computed_tokens = 32
-    block_ids = blocks.get_block_ids()
+    block_ids = blocks.get_block_ids(packed=True)
     step = SchedulerOutput.make_empty()
     step.scheduled_new_reqs = [NewRequestData.from_request(request, block_ids, prefill_token_ids=prompt)]
     step.num_scheduled_tokens = {"mixed": prompt_len - 32}
@@ -2009,7 +2009,7 @@ def test_failed_mixed_load_saves_recomputed_suffix_when_local_prefix_is_kept(con
     connector.block_size = 16
     connector.local_prefix_caching = True
     pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    connector.bind_gpu_block_pool(pool)
+    connector.bind_kv_cache_manager(Mock(spec=KVCacheManager))
 
     prompt = list(range(49))
     request = Request("mixed", prompt, SamplingParams(max_tokens=1), None)
@@ -2024,7 +2024,7 @@ def test_failed_mixed_load_saves_recomputed_suffix_when_local_prefix_is_kept(con
     assert connector.connector_scheduler.reused_tokens == {"mixed": 16}
 
     request.num_computed_tokens = 16
-    block_ids = blocks.get_block_ids()
+    block_ids = blocks.get_block_ids(packed=True)
     step = SchedulerOutput.make_empty()
     step.scheduled_new_reqs = [NewRequestData.from_request(request, block_ids, prefill_token_ids=prompt)]
     step.num_scheduled_tokens = {"mixed": 33}

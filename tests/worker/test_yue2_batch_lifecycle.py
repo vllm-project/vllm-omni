@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """V2 batch binding and the AR-to-acoustic lifecycle for YuE2."""
 
+from array import array
 from dataclasses import replace
 
 import numpy as np
@@ -206,7 +207,9 @@ def test_waiting_semantic_cfg_pair_releases_its_old_abc_slot(mocker, monkeypatch
     def admit(schedule, new_ids):
         # The base scheduler test fixture reports token counts only. Supply
         # the corresponding new rows to exercise the real MRv2 admission.
-        schedule.scheduled_new_reqs = [OmniNewRequestData.from_request(requests[rid], ([],), [1, 2]) for rid in new_ids]
+        schedule.scheduled_new_reqs = [
+            OmniNewRequestData.from_request(requests[rid], (array("i"),), [1, 2]) for rid in new_ids
+        ]
         runner.finish_requests(schedule)
         runner.add_requests(schedule)
 

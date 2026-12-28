@@ -544,7 +544,8 @@ class Qwen3OmniMoeAudioEncoder(_Qwen3OmniMoeAudioEncoder):
             num_chunks = -(-length // chunk_size)
             chunk_lengths += [chunk_size] * (num_chunks - 1) + [length - chunk_size * (num_chunks - 1)]
             aftercnn_lens.append(int(_get_feat_extract_output_lengths(length)))
-        chunk_lens_after_cnn = self._get_cnn_output_lengths(np.asarray(chunk_lengths, dtype=np.int64))
+        # Three stride-2 convolutions.
+        chunk_lens_after_cnn = (np.asarray(chunk_lengths, dtype=np.int64) + 7) // 8
         max_len_after_cnn = int(chunk_lens_after_cnn.max())
 
         # Row-major positions of the valid frames in the padded [chunk, time]

@@ -4,6 +4,7 @@
 
 import multiprocessing
 import uuid
+from array import array
 from contextlib import closing
 from copy import copy
 from dataclasses import replace
@@ -102,7 +103,7 @@ def v2(runner, mocker):
 
 
 def admit(v2, *requests):
-    new = [NewRequestData.from_request(req, ([],), req.all_token_ids, uses_mrope=True) for req in requests]
+    new = [NewRequestData.from_request(req, (array("i"),), req.all_token_ids, uses_mrope=True) for req in requests]
     v2.add_requests(hunyuan_rng.schedule(new=new))
 
 
@@ -181,7 +182,7 @@ def test_mrv2_replays_released_prefix_and_mixed_requests(v2, make_request, mocke
 def test_mrv2_readmits_after_input_release_and_preemption(v2, make_request, consumed, prefix_hit):
     refs = hunyuan_rng.images()
     req = make_request("A", refs, 42)
-    first = NewRequestData.from_request(req, ([],), req.all_token_ids, uses_mrope=True)
+    first = NewRequestData.from_request(req, (array("i"),), req.all_token_ids, uses_mrope=True)
     v2.add_requests(hunyuan_rng.schedule(new=[first]))
     encode(v2, {"A": list(range(consumed))})
     provider = v2.model._mm_rng_provider
@@ -208,7 +209,7 @@ def test_mrv2_readmits_after_input_release_and_preemption(v2, make_request, cons
     resumed = copy(req)
     resumed.mm_features = [replace(f, data=copy(f.data)) for f in req.mm_features]
     resumed.num_computed_tokens = req.num_computed_tokens if prefix_hit else 0
-    new = NewRequestData.from_request(resumed, ([],), resumed.all_token_ids, uses_mrope=True)
+    new = NewRequestData.from_request(resumed, (array("i"),), resumed.all_token_ids, uses_mrope=True)
     for feature in new.mm_features:
         assert feature.data is not None
         assert "vae_generator_seed" in feature.data and "vae_token_grid_hw" in feature.data
@@ -365,7 +366,7 @@ def test_shm_worker_resolution_of_cached_predecessor(v2, monkeypatch, mocker, ma
             req.mm_features = handles
             req.num_computed_tokens = handles[1].mm_position.offset
             data = OmniNewRequestData.from_base(
-                NewRequestData.from_request(req, ([],), req.all_token_ids, uses_mrope=True), req
+                NewRequestData.from_request(req, (array("i"),), req.all_token_ids, uses_mrope=True), req
             )
             assert data.mm_features[0].data is handles[0].data
             assert "address" in data.mm_features[0].data

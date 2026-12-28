@@ -5,6 +5,7 @@
 from unittest.mock import Mock
 
 import pytest
+from vllm.renderers.types import ChatTemplateConfig
 
 
 @pytest.fixture(scope="module")
@@ -47,16 +48,9 @@ def cached_silero_vad_artifact() -> str:
     )
 
 
-def _resolve_chat_params(chat_params, *, template_config=None, template_kwargs=None, mm_processor_kwargs=None):
-    """Stand-in for ``BaseRenderer.resolve_chat_params`` on test doubles.
-
-    Mirrors upstream's no-startup-config branch: request params are kept and
-    the caller's template kwargs / MM processor kwargs become the defaults.
-    """
-    return chat_params.with_defaults(
-        template_kwargs,
-        default_mm_processor_kwargs=mm_processor_kwargs,
-    )
+def _resolve_chat_params(chat_params, *, template_config=None):
+    """Stand-in for ``BaseRenderer.resolve_chat_params`` on test doubles."""
+    return chat_params.resolve(template_config or ChatTemplateConfig())
 
 
 @pytest.fixture(autouse=True)

@@ -367,5 +367,5 @@ def test_rocm_dockerfile_contains_vllm_api_canary() -> None:
     canary = "\n".join(lines[canary_index:]).split("\nPYTHON", 1)[0]
     assert "from vllm.v1.kv_cache_interface import compute_layout_strides" in canary
     assert "from vllm.v1.kv_cache_layout import KVCacheLayout" in canary
-    assert "import vllm._rocm_C" in canary
+    assert "import vllm._C" in canary
     assert "expected_commit.startswith(commit)" in canary

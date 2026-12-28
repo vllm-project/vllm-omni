@@ -300,7 +300,7 @@ def draw_seeded_codec_ids(
     returns the argmax and does not touch ``generators``. A mixed batch draws
     every row, then restores the argmax on greedy rows.
     """
-    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+    from vllm.v1.worker.gpu.sample.topk_topp_sampler import apply_top_k_top_p
 
     from vllm_omni.utils.seeded_exponential import categorical_sample as random_sample
 

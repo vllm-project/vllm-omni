@@ -11,6 +11,7 @@ tokens. It inherits intermediate buffers and lifecycle hooks from
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Any
@@ -344,14 +345,14 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             if new_ids is None:
                 continue
 
-            block_ids = cached.new_block_ids[i]
+            new_block_ids = cached.new_block_ids[i] or ()
             chunk_data = OmniNewRequestData(
                 req_id=req_id,
                 prompt_token_ids=new_ids,
                 mm_features=[],
                 sampling_params=None,
                 pooling_params=None,
-                block_ids=block_ids if block_ids is not None else tuple(),
+                packed_block_ids=tuple(array("i", group) for group in new_block_ids),
                 num_computed_tokens=0,
                 lora_request=None,
                 prompt_embeds=None,
@@ -444,6 +445,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
@@ -533,14 +535,9 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             assert batch_req_state is not None
             input_batch = self.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
         else:
-            input_batch = self._make_dummy_input_batch(
-                batch_desc.num_reqs or num_reqs,
-                batch_desc.num_tokens,
-                max_query_len=batch_desc.max_query_len,
-                is_padding=not is_profile,
+            input_batch, dp_sync = self._prepare_dummy_batch(
+                batch_desc, num_reqs, num_dummy_reqs, dp_sync, is_profile=is_profile
             )
-            if self.pcp_manager is not None:
-                input_batch = self.pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
             # Codec IDs have model-specific bounds; keep valid dummy tokens
             # even when upstream requests randomized language-model inputs.
 
@@ -570,7 +567,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
 
         eplb = getattr(self, "eplb", None)
         if eplb is not None:
-            eplb.prepare_forward(self.model_config, input_batch.num_tokens)
+            eplb.prepare_forward(self.model_config, input_batch.num_tokens, has_prefill=input_batch.has_prefill)
 
         batch_descriptor = BatchDescriptor(
             num_tokens=input_batch.num_tokens_after_padding,
@@ -586,6 +583,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             batch_descriptor=batch_descriptor,
             slot_mapping=slot_mappings_by_layer,
             is_padding=input_batch.is_padding,
+            query_start_loc_cpu=torch.from_numpy(input_batch.query_start_loc_np[: input_batch.num_reqs + 1]),
         ):
             self.kv_connector.pre_forward(scheduler_output)
             if batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm.v1.sample.ops import topk_topp_sampler
+from vllm.v1.worker.gpu.sample import topk_topp_sampler
 from vllm.v1.worker.gpu.sample.states import SamplingStates
 
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import draw_seeded_codec_ids

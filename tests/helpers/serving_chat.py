@@ -16,6 +16,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import ChatTemplateConfig
 
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
@@ -32,6 +33,34 @@ _LEGACY_CHAT_TEMPLATE_KWARGS = (
     "trust_request_chat_template",
     "default_chat_template_kwargs",
 )
+
+
+def make_online_renderer(
+    *,
+    parser=None,
+    enable_auto_tools: bool = False,
+    exclude_tools_when_tool_choice_none: bool = False,
+    chat_template_config: ChatTemplateConfig | None = None,
+) -> OnlineRenderer:
+    """The real OnlineRenderer over a mocked base renderer.
+
+    Upstream keeps the parser class and the tool settings here, not on the chat
+    service. ``parser`` is taken as is instead of going through ParserManager.
+    """
+    config = chat_template_config or ChatTemplateConfig()
+    renderer = MagicMock()
+    renderer.chat_template_config = config
+    renderer.validate_chat_template.return_value = None
+    renderer.resolve_chat_params = lambda params, **_: params.resolve(config)
+    online_renderer = OnlineRenderer.__new__(OnlineRenderer)
+    online_renderer.model_config = MagicMock()
+    online_renderer.renderer = renderer
+    online_renderer.use_harmony = False
+    online_renderer.parser = parser
+    online_renderer.enable_auto_tools = enable_auto_tools
+    online_renderer.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
+    online_renderer.include_reasoning_tokens_details = False
+    return online_renderer
 
 
 def _apply_chat_template_config(instance, config: ChatTemplateConfig) -> None:
@@ -116,8 +145,8 @@ def build_serving_chat(
 
     engine_client/models/online_renderer default to minimal mocks; pass your
     own to wire in test-specific behavior (e.g. engine_client.stage_configs).
-    Any other OmniOpenAIServingChat.__init__ keyword — enable_auto_tools,
-    enable_prompt_tokens_details, etc. — can be passed through
+    Any other OmniOpenAIServingChat.__init__ keyword — enable_prompt_tokens_details,
+    enable_log_outputs, etc. — can be passed through
     **init_overrides instead of set on the instance after construction.
 
     The chat-template keywords (chat_template, chat_template_content_format,
@@ -134,7 +163,7 @@ def build_serving_chat(
             base_model_paths=[],
         )
     if online_renderer is None:
-        online_renderer = MagicMock()
+        online_renderer = make_online_renderer()
 
     legacy_overrides = {
         name: init_overrides.pop(name) for name in _LEGACY_CHAT_TEMPLATE_KWARGS if name in init_overrides

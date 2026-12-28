@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec
 
+import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
@@ -38,8 +39,9 @@ def test_verification_log_requires_successful_native_draft_sampling(monkeypatch,
 
     draft_logits = DraftLogitsCache(1, 1, 3, dtype=torch.float32, fill=0.0, device="cpu")
 
-    assert verifier(logits, batch, draft_logits) is output
-    native_call.assert_called_once_with(verifier, logits, batch, draft_logits)
+    num_drafts = torch.tensor([num_draft_tokens])
+    assert verifier(logits, batch, draft_logits, num_drafts=num_drafts) is output
+    native_call.assert_called_once_with(verifier, logits, batch, draft_logits, num_drafts=num_drafts)
     if num_draft_tokens:
         log.assert_called_once_with("CosyVoice3 Talker is verifying draft codes")
         verifier(logits, batch, draft_logits)
@@ -190,6 +192,7 @@ def test_talker_draft_tuple_is_unwrapped_before_logits_and_omni_output(cg_mode, 
     runner.use_aux_hidden_state_outputs = True
     runner._configure_cudagraph_output_contract()
     runner.model_config = runner.vllm_config = SimpleNamespace()
+    runner.max_num_reqs = runner.max_model_len = 1
     runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.long)))
     runner.model_state = MagicMock()
     runner.model_state.prepare_inputs.return_value = {}
@@ -222,6 +225,9 @@ def test_talker_draft_tuple_is_unwrapped_before_logits_and_omni_output(cg_mode, 
         num_tokens=1,
         num_tokens_after_padding=1,
         is_padding=None,
+        has_prefill=False,
+        num_reqs=1,
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
     )
     batch_req_state = None if dummy_run else SimpleNamespace(num_tokens=1, has_prefill=False)
     runner.gather_batch_req_state = MagicMock(return_value=(batch_req_state, 1))

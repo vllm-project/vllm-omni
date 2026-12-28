@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import sys
+from array import array
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -266,7 +267,7 @@ def test_real_vllm_scheduler_contract():
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([2, 3, 4],),
+        packed_block_ids=(array("i", [2, 3, 4]),),
         num_computed_tokens=8,
         lora_request=None,
         prefill_token_ids=list(range(12)),
@@ -305,7 +306,7 @@ def test_real_vllm_scheduler_contract():
     # membership/history fields. This is a re-entry, not a second prefix hit.
     from dataclasses import replace
 
-    resumed = replace(new, num_computed_tokens=8, block_ids=([5, 6, 7],))
+    resumed = replace(new, num_computed_tokens=8, packed_block_ids=(array("i", [5, 6, 7]),))
     step = adapter.translate_step(real_output(new_reqs=[resumed], scheduled={"r": 1}))
     assert step.events == () and step.extended_req_ids == ("r",)
     step = adapter.translate_step(real_output(new_reqs=[new], scheduled={"r": 4}, finished={"r"}))

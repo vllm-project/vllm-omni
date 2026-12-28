@@ -21,7 +21,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
-from tests.helpers.serving_chat import build_serving_chat
+from tests.helpers.serving_chat import build_serving_chat, make_online_renderer
 from vllm_omni.entrypoints.openai.realtime.connection import (
     RESPONSE_CANCEL_NOT_ACTIVE,
     SAMPLE_RATE_HZ,
@@ -131,7 +131,7 @@ def _make_connection(
             renderer=renderer,
             chat_template=None,
             chat_template_content_format="auto",
-            _effective_chat_template_kwargs=lambda _request: {},
+            online_renderer=make_online_renderer(),
             _preprocess_chat=preprocess_chat,
             _fix_audio_stream_output_kinds=lambda params, _modalities: params,
         ),
@@ -1662,23 +1662,23 @@ def test_build_response_parser_matches_chat_path() -> None:
 
     websocket = _FakeWebSocket()
     connection, _ = _make_connection(websocket=websocket)
-    connection.chat_handler.parser_cls = _ParserCls
-    connection.chat_handler._effective_chat_template_kwargs = lambda _request: {"enable_thinking": False}
-    request = ChatCompletionRequest(messages=[])
+    online_renderer = connection.chat_handler.online_renderer
+    online_renderer.parser = _ParserCls
+    request = ChatCompletionRequest(messages=[], chat_template_kwargs={"enable_thinking": False})
 
     parser = connection._build_response_parser(request)
 
     assert isinstance(parser, _ParserCls)
-    assert calls["tokenizer"] is connection._tokenizer
+    assert calls["tokenizer"] is online_renderer.renderer.get_tokenizer()
     assert calls["tools"] is None
-    assert calls["chat_template_kwargs"] == {"enable_thinking": False}
-    assert calls["model_config"] is connection.engine.model_config
+    assert calls["chat_template_kwargs"]["enable_thinking"] is False
+    assert calls["model_config"] is online_renderer.model_config
 
 
 def test_build_response_parser_returns_none_without_parser_cls() -> None:
     websocket = _FakeWebSocket()
     connection, _ = _make_connection(websocket=websocket)
-    connection.chat_handler.parser_cls = None
+    connection.chat_handler.online_renderer.parser = None
 
     request = ChatCompletionRequest(messages=[])
 
@@ -1708,7 +1708,7 @@ def test_resolve_response_rejects_tools_without_a_tool_parser() -> None:
 
 def test_resolve_response_keeps_tools_when_a_tool_parser_is_configured() -> None:
     connection, _ = _make_connection(websocket=_FakeWebSocket())
-    connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
+    connection.chat_handler.online_renderer.parser = SimpleNamespace(tool_parser_cls=object)
 
     resolved = connection._resolve_response(_function_tool_response())
 

@@ -224,8 +224,10 @@ class NPUOmniV2RunnerMixin:
         *,
         max_query_len: int | None,
         is_padding: bool,
+        is_prefill: bool = False,
+        num_reqs_after_padding: int | None = None,
     ) -> Any:
-        del is_padding  # Ascend's dummy batch marks itself and fills seq_lens_np.
+        del is_padding, is_prefill, num_reqs_after_padding  # Ascend's dummy batch marks itself and fills seq_lens_np.
         from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
         return AscendInputBatch.make_dummy(

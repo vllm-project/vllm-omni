@@ -62,32 +62,26 @@ def bagel_feature(mocker):
 
 
 def test_real_bagel_img2img_ranges(bagel_feature):
-    features = [[bagel_feature]]
-    assert utils.compute_mm_prefix_ranges(features) == {0: [(0, 2689), (2691, 5912)]}
-    assert features[0][0] is bagel_feature
+    features = [bagel_feature]
+    assert utils.compute_mm_prefix_ranges(features) == [(0, 2689), (2691, 5912)]
+    assert features[0] is bagel_feature
     assert bagel_feature.modality == "img2img"
 
 
-@pytest.mark.parametrize(
-    "sliding_window,clamp_sliding_window,span_pad",
-    [(None, False, 0), (1024, False, 0), (1024, True, 0), (None, False, 16)],
-)
-def test_delegates_native_range_options(bagel_feature, sliding_window, clamp_sliding_window, span_pad):
+@pytest.mark.parametrize("sliding_window", [None, 1024, 3000])
+def test_delegates_native_range_options(bagel_feature, sliding_window):
     original = utils.compute_mm_prefix_ranges._omni_mm_prefix_original
-    expected = original([[replace(bagel_feature, modality="image")]], sliding_window, clamp_sliding_window, span_pad)
-    assert utils.compute_mm_prefix_ranges([[bagel_feature]], sliding_window, clamp_sliding_window, span_pad) == expected
+    expected = original([replace(bagel_feature, modality="image")], sliding_window)
+    assert utils.compute_mm_prefix_ranges([bagel_feature], sliding_window) == expected
 
 
 def test_other_modalities_and_metadata_unchanged(bagel_feature):
     original = utils.compute_mm_prefix_ranges._omni_mm_prefix_original
     others = [replace(bagel_feature, modality=modality) for modality in ("image", "video", "audio", "prompt_embeds")]
-    assert utils.compute_mm_prefix_ranges([others, []]) == original([others, []])
+    assert utils.compute_mm_prefix_ranges(others) == original(others)
+    assert utils.compute_mm_prefix_ranges([]) == []
     identity = (bagel_feature.data, bagel_feature.mm_position, bagel_feature.identifier, bagel_feature.mm_hash)
-    assert utils.compute_mm_prefix_ranges([[bagel_feature], others, []]) == {
-        0: [(0, 2689), (2691, 5912)],
-        1: original([others])[0],
-        2: [],
-    }
+    assert utils.compute_mm_prefix_ranges([bagel_feature, *others]) == [(0, 2689), (2691, 5912), *original(others)]
     assert bagel_feature.data is identity[0]
     assert bagel_feature.mm_position is identity[1]
     assert bagel_feature.identifier is identity[2]

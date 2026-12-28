@@ -9,6 +9,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 
 logger = init_logger(__name__)
 
@@ -19,11 +20,11 @@ class OmniWorkerMixin:
     model_runner: Any
     parallel_config: ParallelConfig
 
-    def reset_weights(self) -> None:
+    def reset_weights(self, model: WeightCheckerModel = "target") -> None:
         invalidate = getattr(self.model_runner.get_model(), "invalidate_weight_caches", None)
         if callable(invalidate):
             invalidate()
-        super().reset_weights()  # type: ignore[misc]
+        super().reset_weights(model)  # type: ignore[misc]
 
     def prepare_first_frame_weight_change(self, has_active_requests: bool) -> bool:
         """Switch future requests to the downstream codec before either copy changes."""

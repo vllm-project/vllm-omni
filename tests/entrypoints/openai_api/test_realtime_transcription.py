@@ -29,6 +29,7 @@ from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
 from vllm.sampling_params import SamplingParams
 
+from tests.helpers.serving_chat import make_online_renderer
 from vllm_omni.engine.duplex.turn_detection import (
     ServerTurnDetector,
     TurnDetectionConfig,
@@ -117,7 +118,10 @@ class _TranscriptionConnection(OpenAIFullDuplexConnection):
 
 
 def _make_connection(websocket: _FakeWebSocket, engine) -> _TranscriptionConnection:
-    chat_handler = SimpleNamespace(renderer=SimpleNamespace(get_tokenizer=lambda: object()))
+    chat_handler = SimpleNamespace(
+        renderer=SimpleNamespace(get_tokenizer=lambda: object()),
+        online_renderer=make_online_renderer(),
+    )
     connection = _TranscriptionConnection(
         websocket=websocket,
         engine=engine,

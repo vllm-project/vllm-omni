@@ -660,7 +660,7 @@ def test_real_active_connector_starts_required_load_before_polling(prefetch, mon
 
 
 def test_polling_active_connector_held_completions_are_drained(monkeypatch):
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorTransferResults
     from vllm.v1.worker.gpu import kv_connector as native_kv_connector
 
     from vllm_omni.diffusion.diffusion_kv.kv_connector import wait_for_kv_load
@@ -688,7 +688,7 @@ def test_polling_active_connector_held_completions_are_drained(monkeypatch):
 
     def transfer_results(_):
         event = arrivals.pop(0) if arrivals else {}
-        return SimpleNamespace(
+        return KVConnectorTransferResults(
             finished_sending=event.get("sent", set()),
             finished_recving=event.get("received", set()),
             failed_recving=event.get("failed", set()),

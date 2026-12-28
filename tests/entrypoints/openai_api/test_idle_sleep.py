@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from vllm.entrypoints.launchers.launcher import _ENGINE_TEARDOWN_S
 
 from tests.entrypoints.openai_api.test_api_server_guards import (
     _FakeParallelConfig,
@@ -115,6 +116,7 @@ async def test_serving_closes_idle_policy_before_engine_context(timeout, pure_di
 
 @pytest.mark.parametrize("keep_alive", ["none", "environment", "engine"])
 def test_upstream_watchdog_observes_idle_failure_with_live_engine(keep_alive, monkeypatch, mocker):
+    from vllm.entrypoints.common.cli_args import resolve_keep_alive_on_engine_death
     from vllm.entrypoints.launchers import launcher
 
     omni = make_omni()
@@ -122,10 +124,10 @@ def test_upstream_watchdog_observes_idle_failure_with_live_engine(keep_alive, mo
     omni.final_output_task = mocker.Mock()
     omni.final_output_task.done.return_value = False
     omni._idle_error = RuntimeError("automatic sleep failed")
-    monkeypatch.setattr(launcher.envs, "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", keep_alive == "environment")
+    monkeypatch.setenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", str(int(keep_alive == "environment")))
     monkeypatch.setattr(AsyncOmni, "should_keep_api_server_alive", keep_alive == "engine", raising=False)
     server = mocker.Mock(should_exit=False)
-    launcher.terminate_if_errored(server, omni)
+    launcher.terminate_if_errored(server, omni, resolve_keep_alive_on_engine_death(False))
     assert server.should_exit == (keep_alive == "none")
 
 
@@ -234,7 +236,8 @@ def test_real_launcher_signal_closes_before_destroying_uncooperative_engine(sign
         assert process.pid is not None
         os.kill(process.pid, signum)
         assert receive.poll(10), "shutdown did not reach engine destruction within its budget"
-        assert receive.recv() == ("destroyed", True, timeout)
+        # The launcher gives a draining engine extra time to deliver its aborts.
+        assert receive.recv() == ("destroyed", True, timeout + _ENGINE_TEARDOWN_S if timeout > 0 else timeout)
         assert receive.poll(10)
         assert receive.recv() == ("context_closed",)
         assert receive.poll(10)

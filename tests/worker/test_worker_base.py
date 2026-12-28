@@ -15,6 +15,7 @@ method reads; module-level collaborators are monkeypatched. Pure CPU.
 import math
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -744,6 +745,8 @@ def test_sleep_offload_tags_by_level(monkeypatch, level, expected_tags):
     worker.rank = 0
     worker.device = "cuda:0"
     order: list[str] = []
+    worker.model_runner = Mock()
+    worker.model_runner.aux_output_connector.flush.side_effect = lambda: order.append("aux_flush")
     platform = SimpleNamespace(
         get_current_memory_usage=lambda device: 0,
         empty_cache=lambda: order.append("empty_cache"),
@@ -792,7 +795,8 @@ def test_sleep_offload_tags_by_level(monkeypatch, level, expected_tags):
     torch.testing.assert_close(memory["weights"], expected_weights, rtol=0, atol=0)
     assert not torch.any(memory["kv_cache"])
     assert calls["offload_tags"] == expected_tags
-    assert order[0] == "sync"
+    # Queued auxiliary outputs still read device memory the sleep unmaps.
+    assert order[:2] == ["aux_flush", "sync"]
     assert "allocator_sleep" in order
     assert order.index("sync") < order.index("allocator_sleep")
     assert "empty_cache" not in order

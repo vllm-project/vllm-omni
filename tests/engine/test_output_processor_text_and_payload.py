@@ -96,6 +96,7 @@ def _rehydrated_output(*, pooling_output=None, finish_reason=FinishReason.STOP):
         # mm_cache_miss_hashes on the no-detokenizer path; both default to None.
         aux_objects=None,
         mm_cache_miss_hashes=None,
+        remaining_prefill_tokens=None,
     )
 
 

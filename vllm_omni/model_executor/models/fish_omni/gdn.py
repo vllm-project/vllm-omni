@@ -269,13 +269,13 @@ class Drama3GatedDeltaNet(QwenGatedDeltaNetAttention):
     def get_attn_backend(self):
         return Drama3GDNAttentionBackend
 
-    def _forward_core(self, mixed_qkv, b, a, core_attn_out):
+    def _forward_core(self, mixed_qkv, b, a, core_attn_out, *, skip_spec: bool = False):
         if not self._drama3_warm_done:
             self._maybe_warm_prefill(mixed_qkv.dtype)
         attn_metadata = get_forward_context().attn_metadata
         md = attn_metadata.get(self.prefix) if isinstance(attn_metadata, dict) else None
         if md is None or md.spec_sequence_masks is not None or md.num_prefills == 0:
-            return super()._forward_core(mixed_qkv, b, a, core_attn_out)
+            return super()._forward_core(mixed_qkv, b, a, core_attn_out, skip_spec=skip_spec)
         mixed_forward_core(self, mixed_qkv, b, a, core_attn_out, md)
 
     def _maybe_warm_prefill(self, dtype: torch.dtype) -> None:

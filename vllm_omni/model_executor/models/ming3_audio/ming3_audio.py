@@ -12,7 +12,6 @@ from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import PromptType, TokensPrompt
 from vllm.logger import init_logger
-from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3ForCausalLM
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
@@ -29,6 +28,7 @@ from vllm.model_executor.models.utils import (
     _merge_multimodal_embeddings,
     maybe_prefix,
 )
+from vllm.models.bailing_v3 import BailingMoeV3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config

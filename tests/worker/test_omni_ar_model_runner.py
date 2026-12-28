@@ -768,7 +768,7 @@ def test_sample_tokens_drafts_from_target_layers_after_postprocess(
     )
     runner.num_speculative_steps = 3
     runner._draft_workspace_lane = 1
-    runner.adaptive_verification = None
+    runner.adaptive_verification = runner.draft_early_exit = None
     runner.draft_tokens_handler = MagicMock()
     runner.speculator = MagicMock(spec=["propose", "supports_mm_inputs"])
     runner.speculator.supports_mm_inputs = False
@@ -851,6 +851,7 @@ def test_speculative_proposal_preserves_aux_and_publishes_scheduled_drafts(monke
     runner.model = object()
     runner.pp_handler = None
     runner.adaptive_verification = None
+    runner.draft_early_exit = MagicMock()
     proposed = torch.arange(14).reshape(2, 7)
     runner.speculator = SimpleNamespace(propose=MagicMock(return_value=proposed.clone()))
     runner.sampler = SimpleNamespace(
@@ -885,6 +886,7 @@ def test_speculative_proposal_preserves_aux_and_publishes_scheduled_drafts(monke
     expected[:, scheduled:] = -1
     torch.testing.assert_close(runner.req_states.draft_tokens[batch.idx_mapping], expected)
     assert (runner.req_states.draft_tokens[1] == -9).all()
+    runner.draft_early_exit.record_num_drafted.assert_called_once_with(batch.idx_mapping, scheduled)
     published_batch, published = runner.draft_tokens_handler.set_draft_tokens.call_args.args
     assert published_batch is batch
     torch.testing.assert_close(published, expected[:, :scheduled])

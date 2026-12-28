@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import socket
@@ -23,7 +24,7 @@ from safetensors import SafetensorError
 from torch.utils._pytree import tree_flatten, tree_unflatten, treespec_dumps, treespec_loads
 from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+from vllm.distributed.ec_transfer.ec_connector.example.connector import (
     ECExampleConnectorMetadata,
     MMMeta,
 )
@@ -239,6 +240,15 @@ def _consume(connector, directory, descriptor, ipc_buffer=None, *, record_stream
     return tree_unflatten([None if r is None else next(pieces) for r in rows], layout)
 
 
+def _ec_entry_directory(directory: str | Path, key: str) -> Path:
+    """Mirror the folder ECExampleConnector derives for a key, since it has no eviction API."""
+    return Path(directory) / f"id-{hashlib.sha256(key.encode()).hexdigest()}"
+
+
+def _discard_ec_entry(directory: str | Path, key: str) -> None:
+    shutil.rmtree(_ec_entry_directory(directory, key), ignore_errors=True)
+
+
 def _load_ec_batch(connector, directory, key, rows):
     if not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
         raise EncoderRequestError("Invalid MiniCPM-o EC key")
@@ -254,7 +264,7 @@ def _load_ec_batch(connector, directory, key, rows):
         raise EncoderRequestError("Failed to read MiniCPM-o encoder embeddings") from exc
     finally:
         connector.clear_connector_metadata()
-        shutil.rmtree(Path(directory) / key, ignore_errors=True)
+        _discard_ec_entry(directory, key)
 
 
 @dataclass

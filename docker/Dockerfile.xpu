@@ -1,5 +1,5 @@
-# Target vLLM release: v0.36.0 at commit
-# 770a0d5eab903ce8c34f7fd24334cb190dabae94, the same identity the CUDA and ROCm
+# Target vLLM: 0.36.0rc1.dev902 (main) at commit
+# f7096899436ed16da368e23166aa175aab414acc, the same identity the CUDA and ROCm
 # builds use. Keep VLLM_VERSION and VLLM_COMMIT aligned with the target vLLM
 # release on every rebase, here and in .buildkite/intel/pipeline-intel.yml.
 #
@@ -10,17 +10,20 @@
 # https://github.com/vllm-project/vllm/blob/main/docker/Dockerfile.xpu. The
 # build fails unless the base's vLLM is VLLM_VERSION at VLLM_COMMIT.
 #
-# If the matching image cannot be fetched, build the base from upstream's
-# Dockerfile at the selected tag and point VLLM_BASE at the result:
+# No image is published for a development commit such as this one. If the
+# matching image cannot be fetched, build the base from upstream's Dockerfile at
+# VLLM_COMMIT and point VLLM_BASE at the result. The clone needs upstream's tags,
+# from which vLLM derives its version:
 #
-#   git clone --depth 1 --branch $VLLM_VERSION https://github.com/vllm-project/vllm /tmp/vllm
+#   git clone https://github.com/vllm-project/vllm /tmp/vllm
+#   git -C /tmp/vllm checkout --detach $VLLM_COMMIT
 #   docker build -t vllm-openai-xpu:local --target vllm-openai \
 #       -f /tmp/vllm/docker/Dockerfile.xpu /tmp/vllm
 #   docker build -f docker/Dockerfile.xpu --build-arg VLLM_BASE=vllm-openai-xpu:local .
 #
 # .buildkite/intel/scripts/run-xpu-test.sh automates that pull-then-build fallback.
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai-xpu
-ARG VLLM_VERSION=v0.36.0
+ARG VLLM_VERSION=v0.36.0rc1.dev902
 ARG VLLM_BASE=${VLLM_BASE_IMAGE}:${VLLM_VERSION}
 
 FROM ${VLLM_BASE} AS vllm-omni
@@ -41,13 +44,13 @@ COPY . .
 ENV VLLM_OMNI_TARGET_DEVICE=xpu
 
 ARG VLLM_VERSION
-ARG VLLM_COMMIT=770a0d5eab903ce8c34f7fd24334cb190dabae94
+ARG VLLM_COMMIT=f7096899436ed16da368e23166aa175aab414acc
 
 # Keep the base's vLLM, XPU Torch and Triton: they are listed at the versions
 # the base ships so the resolver checks Omni's requirements against them.
 # Exclude the separate triton-xpu package so the install never replaces it.
 # Omni's FastH3 VSA path needs auto_round_kernel.sparse_attention from
-# auto-round-lib 0.17.0 (requirements/xpu.txt). vLLM v0.36.0 pins the same
+# auto-round-lib 0.17.0 (requirements/xpu.txt). The target vLLM pins the same
 # version (vllm-project/vllm#71046), so this override only guards bases built
 # from an older vLLM.
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -60,15 +63,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --extra-index-url https://wheels.vllm.ai/xpu/ \
     --extra-index-url https://download.pytorch.org/whl/xpu \
     --find-links https://vllm-project.github.io/vllm-xpu-kernels/whl/vllm-xpu-kernels/ \
-    "vllm==${VLLM_VERSION#v}+xpu" 'torch==2.15.0+xpu' 'triton==3.9.0+xpu' \
+    "vllm==${VLLM_VERSION#v}" 'torch==2.15.0+xpu' 'triton==3.9.0+xpu' \
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl ".[dev]"
 
 RUN EXPECTED_VERSION="${VLLM_VERSION#v}" EXPECTED_COMMIT="${VLLM_COMMIT}" python3 -c \
     'import importlib.metadata as md; import os; import sys; \
     from vllm._version import __commit_id__, __version__; \
     assert (3, 11) <= sys.version_info[:2] < (3, 15), sys.version; \
-    assert md.version("vllm") == os.environ["EXPECTED_VERSION"] + "+xpu"; \
-    assert __version__ == os.environ["EXPECTED_VERSION"], __version__; \
+    version, _, local = md.version("vllm").partition("+"); \
+    assert version == os.environ["EXPECTED_VERSION"] and local.split(".")[-1] == "xpu", md.version("vllm"); \
+    assert __version__.partition("+")[0] == os.environ["EXPECTED_VERSION"], __version__; \
     commit = (__commit_id__ or "").removeprefix("g"); \
     assert len(commit) >= 8 and os.environ["EXPECTED_COMMIT"].startswith(commit), __commit_id__; \
     assert md.version("torch") == "2.15.0+xpu"; \

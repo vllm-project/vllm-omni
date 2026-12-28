@@ -2232,6 +2232,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 terminate_if_errored(
                     server=raw_request.app.state.server,
                     engine=self.engine_client,
+                    keep_alive_on_engine_death=raw_request.app.state.keep_alive_on_engine_death,
                 )
             raise
         except Exception as e:

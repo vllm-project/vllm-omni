@@ -6,142 +6,26 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
-import regex as re
 import torch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-class _MutableFakeTokenizer:
-    """Tokenizer stub whose special tokens/IDs can be mutated in place."""
+def test_streaming_parsers_share_the_compiled_special_token_lexer():
+    """Vocabularies with thousands of audio tokens must not recompile per request."""
+    from vllm.parser.engine.parser_engine_config import ParserEngineConfig
+    from vllm.parser.engine.streaming_parser_engine import _build_drop_info
 
-    def __init__(self, tokens: list[str], ids: list[int]) -> None:
-        self.all_special_tokens = list(tokens)
-        self.all_special_ids = list(ids)
+    tokenizer = Mock(all_special_tokens=["<|a|>", "<|keep|>"], all_special_ids=[100, 102])
+    config = ParserEngineConfig(name="test", preserve_tokens=frozenset({"<|keep|>"}))
 
+    first = _build_drop_info(config, tokenizer)
 
-class _BrokenTokenizer:
-    """Tokenizer stub raising NotImplementedError on special token lookup."""
-
-    @property
-    def all_special_tokens(self) -> list[str]:
-        raise NotImplementedError
-
-    @property
-    def all_special_ids(self) -> list[int]:
-        raise NotImplementedError
-
-
-def _make_parser_config(
-    *,
-    terminal_defs: tuple[Any, ...] = (),
-    token_id_terminals: dict[int, str] | None = None,
-    terminal_literals: frozenset[str] = frozenset(),
-    preserve_tokens: frozenset[str] = frozenset(),
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        terminal_defs=terminal_defs,
-        token_id_terminals=dict(token_id_terminals or {}),
-        terminal_literals=frozenset(terminal_literals),
-        preserve_tokens=frozenset(preserve_tokens),
-    )
-
-
-def test_streaming_parser_drop_info_cache_hits_mutations_flags_and_bounds():
-    from vllm.parser.engine import streaming_parser_engine as spe
-
-    import vllm_omni.patch  # noqa: F401
-
-    build_fn = spe._build_drop_info
-    assert getattr(build_fn, "_omni_drop_info_cached", False) is True
-
-    build_fn.cache_clear()
-    try:
-        tok = _MutableFakeTokenizer(["<|a|>", "<|b|>", "<|keep|>"], [100, 101, 102])
-        cfg_keep = _make_parser_config(preserve_tokens=frozenset({"<|keep|>"}))
-
-        # 1. Repeated calls with identical immutable snapshot hit cache.
-        res1 = build_fn(cfg_keep, tok)
-        res2 = build_fn(cfg_keep, tok)
-        assert res1 is res2
-        assert res1 is not None
-        assert 102 not in res1.extra_token_ids
-        assert 100 in res1.extra_token_ids and 101 in res1.extra_token_ids
-        info_hit = build_fn.cache_info()
-        assert info_hit.hits == 1 and info_hit.misses == 1
-
-        # 2. Mutating special tokens on the same tokenizer instance invalidates lookup (no stale cache).
-        tok.all_special_tokens.append("<|c|>")
-        tok.all_special_ids.append(103)
-        res3 = build_fn(cfg_keep, tok)
-        assert res3 is not None and res3 is not res1
-        assert 103 in res3.extra_token_ids
-        assert build_fn.cache_info().misses == 2
-
-        # 3. Changing preserve_tokens / terminal_literals / token_id_terminals yields distinct entries.
-        cfg_keep_more = _make_parser_config(preserve_tokens=frozenset({"<|keep|>", "<|a|>"}))
-        res_keep_more = build_fn(cfg_keep_more, tok)
-        assert res_keep_more is not None and res_keep_more is not res3
-        assert 100 not in res_keep_more.extra_token_ids
-        assert 101 in res_keep_more.extra_token_ids
-
-        # 4. LexerShape / TerminalDef fields (flags, is_literal, literal) differentiate cache keys.
-        td_plain = SimpleNamespace(
-            name="T",
-            pattern=re.compile(r"<\|a\|>"),
-            is_literal=False,
-            literal=None,
-            priority=0,
-        )
-        td_icase = SimpleNamespace(
-            name="T",
-            pattern=re.compile(r"<\|a\|>", re.IGNORECASE),
-            is_literal=False,
-            literal=None,
-            priority=0,
-        )
-        td_lit = SimpleNamespace(
-            name="T",
-            pattern=re.compile(r"<\|a\|>"),
-            is_literal=True,
-            literal="<|a|>",
-            priority=0,
-        )
-        before_td_misses = build_fn.cache_info().misses
-        build_fn(_make_parser_config(terminal_defs=(td_plain,)), tok)
-        build_fn(_make_parser_config(terminal_defs=(td_icase,)), tok)
-        build_fn(_make_parser_config(terminal_defs=(td_lit,)), tok)
-        assert build_fn.cache_info().misses == before_td_misses + 3
-
-        # 5. Tokenizer raising NotImplementedError falls through cleanly without crashing.
-        assert build_fn(cfg_keep, _BrokenTokenizer()) is None
-
-        # 6. Bounded LRU respects maxsize and does not grow unboundedly.
-        maxsize = build_fn.cache_info().maxsize
-        assert maxsize is not None and maxsize > 0
-        for idx in range(maxsize + 16):
-            cfg_i = _make_parser_config(preserve_tokens=frozenset({f"<|p_{idx}|>"}))
-            build_fn(cfg_i, tok)
-        assert build_fn.cache_info().currsize <= maxsize
-    finally:
-        build_fn.cache_clear()
-
-
-def test_streaming_parser_drop_info_cache_propagates_type_error(monkeypatch):
-    from vllm.parser.engine import streaming_parser_engine as spe
-
-    import vllm_omni.patch as omni_patch
-
-    def _boom(_config: Any, _tokenizer: Any) -> Any:
-        raise TypeError("simulated compile failure")
-
-    monkeypatch.setattr(spe, "_build_drop_info", _boom)
-    omni_patch._patch_streaming_parser_drop_info_cache()
-    tok = _MutableFakeTokenizer(["<|a|>"], [100])
-    with pytest.raises(TypeError, match="simulated compile failure"):
-        spe._build_drop_info(_make_parser_config(), tok)
+    assert first is not None and set(first.extra_token_ids) == {100}
+    assert _build_drop_info(config, tokenizer) is first
 
 
 def test_fish_realtime_mtp_config_override_isolation():
@@ -269,8 +153,8 @@ def test_flashinfer_gdn_install_skipped_for_mtp_and_prefix_caching(monkeypatch):
         installed.clear()
 
 
-def test_import_vllm_omni_defers_streaming_parser_and_patches_on_import():
-    """Importing vllm_omni must not eagerly load vllm.parser / openai_harmony, yet still patch on first import."""
+def test_import_vllm_omni_does_not_load_the_streaming_parser():
+    """openai_harmony is a Rust library whose TLS segment can exhaust glibc's dynamic TLS slots."""
     import subprocess
     import sys
 
@@ -278,9 +162,7 @@ def test_import_vllm_omni_defers_streaming_parser_and_patches_on_import():
         "import sys; "
         "import vllm_omni; "
         "assert 'vllm.parser.engine.streaming_parser_engine' not in sys.modules, 'streaming_parser_engine loaded eagerly'; "
-        "assert 'openai_harmony' not in sys.modules, 'openai_harmony loaded eagerly'; "
-        "from vllm.parser.engine import streaming_parser_engine as spe; "
-        "assert getattr(spe._build_drop_info, '_omni_drop_info_cached', False) is True"
+        "assert 'openai_harmony' not in sys.modules, 'openai_harmony loaded eagerly'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

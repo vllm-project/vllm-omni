@@ -32,8 +32,11 @@ class _DiffusionServingModels:
         def __getattr__(self, attr):
             raise NotImplementedError(f"{self.name}.{attr} is not supported in diffusion mode")
 
-    def __init__(self, base_model_paths: list[BaseModelPath]) -> None:
+    def __init__(self, base_model_paths: list[BaseModelPath], *, skip_model_name_validation: bool = False) -> None:
         self._base_model_paths = base_model_paths
+        # Set explicitly: ``__getattr__`` would hand the shared model-name check a
+        # truthy placeholder and turn the validation off.
+        self.skip_model_name_validation = skip_model_name_validation
         self.model_config = self._NullModelConfig()
 
     @property
@@ -62,8 +65,9 @@ class _DiffusionServingModels:
 class SessionServingModels:
     """Model listing for session-only serving, without LLM renderer setup."""
 
-    def __init__(self, base_model_paths: list[BaseModelPath]) -> None:
+    def __init__(self, base_model_paths: list[BaseModelPath], *, skip_model_name_validation: bool = False) -> None:
         self.base_model_paths = base_model_paths
+        self.skip_model_name_validation = skip_model_name_validation
 
     def is_base_model(self, model_name: str) -> bool:
         return any(model.name == model_name for model in self.base_model_paths)

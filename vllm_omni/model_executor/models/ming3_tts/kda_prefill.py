@@ -32,7 +32,7 @@ import types
 import torch
 import torch.nn as nn
 from vllm.logger import init_logger
-from vllm.model_executor.models import bailing_moe_v3 as upstream
+from vllm.models.bailing_v3.common import kda as upstream
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_delta_h,
     chunk_o,

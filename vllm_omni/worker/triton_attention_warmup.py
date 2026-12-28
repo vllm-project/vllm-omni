@@ -19,6 +19,7 @@ FlashInfer.
 
 from __future__ import annotations
 
+from array import array
 from typing import Any
 
 import torch
@@ -108,9 +109,9 @@ def _run_lone_prefill(worker: Any, num_tokens: int) -> None:
     ensure_kv_cache_blocks(runner, 1 + sum(block_counts))
 
     next_block_id = 1
-    block_ids = []
+    packed_block_ids = []
     for n in block_counts:
-        block_ids.append(list(range(next_block_id, next_block_id + n)))
+        packed_block_ids.append(array("i", range(next_block_id, next_block_id + n)))
         next_block_id += n
 
     req_id = LONE_PREFILL_REQ_ID
@@ -124,7 +125,7 @@ def _run_lone_prefill(worker: Any, num_tokens: int) -> None:
             mm_features=[],
             sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
             pooling_params=None,
-            block_ids=tuple(block_ids),
+            packed_block_ids=tuple(packed_block_ids),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=token_ids,

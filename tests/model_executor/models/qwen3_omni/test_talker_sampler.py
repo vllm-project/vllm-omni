@@ -47,7 +47,7 @@ class _BaseSampler:
 def test_custom_sampler_registers_native_masking_kernels(monkeypatch):
     """Seeded Talker sampling uses native masking even with FlashInfer available."""
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-    from vllm.v1.sample.ops import topk_topp_sampler, topk_topp_triton
+    from vllm.v1.worker.gpu.sample import topk_topp_sampler, topk_topp_triton
 
     if not topk_topp_sampler.HAS_TRITON:
         pytest.skip("native top-k/top-p masking kernels require Triton")

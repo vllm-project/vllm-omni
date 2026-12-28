@@ -83,8 +83,8 @@ _QWEN2_STACKED_SHARDS = {
 
 
 class _CosyVoice3RejectionSampler(RejectionSampler):
-    def __call__(self, logits, input_batch, draft_logits=None):
-        output = super().__call__(logits, input_batch, draft_logits)
+    def __call__(self, logits, input_batch, draft_logits=None, num_drafts=None):
+        output = super().__call__(logits, input_batch, draft_logits, num_drafts)
         if input_batch.num_draft_tokens > 0:
             # Startup warmup also verifies drafts; keep request-time evidence visible.
             logger.debug("CosyVoice3 Talker is verifying draft codes")

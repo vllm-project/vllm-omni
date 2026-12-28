@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Breeze stage 0 through the real Model Runner V2 OmniModelState hooks."""
 
+from array import array
 from dataclasses import dataclass
 
 import numpy as np
@@ -75,7 +76,7 @@ def _add_runner_request(state, slot, req_id, num_tokens):
     # Like vLLM's kernel warmup: the buffer holds only req_id and sampling params.
     request = Request(req_id, list(range(num_tokens)), SamplingParams.for_sampler_warmup(), None)
     state.intermediate_buffer.add_request(
-        slot, NewRequestData.from_request(request, block_ids=([1],), prefill_token_ids=request.prompt_token_ids)
+        slot, NewRequestData.from_request(request, (array("i", [1]),), prefill_token_ids=request.prompt_token_ids)
     )
 
 

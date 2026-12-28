@@ -16,7 +16,6 @@ from dataclasses import fields
 
 import pytest
 import vllm.config.compilation as vllm_compilation_config
-import vllm.config.lora as vllm_lora_config
 import vllm.config.model as vllm_model_config
 import vllm.config.parallel as vllm_parallel_config
 import vllm.config.vllm as vllm_config_module
@@ -315,7 +314,6 @@ def test_async_scheduling_projection_distinguishes_cpu_platform_from_unspecified
         vllm_model_config,
         vllm_parallel_config,
         vllm_compilation_config,
-        vllm_lora_config,
         vllm_arg_utils,
         sys.modules[__name__],
     ):

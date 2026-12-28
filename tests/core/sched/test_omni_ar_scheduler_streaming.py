@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.reduction import ForkingPickler
@@ -658,7 +659,7 @@ def test_stage0_plain_streaming_update_keeps_the_first_chunk_text() -> None:
 
     assert session.status == RequestStatus.WAITING
     assert session.additional_information is first_chunk_info
-    readmitted = OmniNewRequestData.from_request(session, block_ids=([],))
+    readmitted = OmniNewRequestData.from_request(session, (array("i"),))
     info = deserialize_additional_information(readmitted.additional_information)
     assert info["text"] == ["Hello there."]
     assert has_tts_text_conditioning(info, allow_blank_text=False)
@@ -697,7 +698,7 @@ def test_stage0_replace_flag_in_additional_information_replaces_the_prompt(repla
 
     assert session.additional_information is update.additional_information
     assert list(session.prompt_token_ids) == [10, 20]
-    readmitted = OmniNewRequestData.from_request(session, block_ids=([],))
+    readmitted = OmniNewRequestData.from_request(session, (array("i"),))
     info = deserialize_additional_information(readmitted.additional_information)
     assert info["text"] == text
     assert accepted == has_tts_text_conditioning(info, allow_blank_text=False)
@@ -740,7 +741,7 @@ def test_qwen3_tts_stage0_check_accepts_only_text_a_plain_update_keeps(info, buf
     update.model_intermediate_buffer = None
     sched._update_request_as_session(session, update)
     intermediate_buffer = OmniIntermediateBuffer(1)
-    intermediate_buffer.add_request(0, OmniNewRequestData.from_request(session, block_ids=([],)))
+    intermediate_buffer.add_request(0, OmniNewRequestData.from_request(session, (array("i"),)))
     talker_info = intermediate_buffer.buffers[0]
 
     assert accepted == has_tts_text_conditioning(talker_info, talker_info.get("hidden_states"))

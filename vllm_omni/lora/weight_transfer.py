@@ -48,6 +48,9 @@ from vllm_omni.lora.manager import LoRAManager
 from vllm_omni.lora.merged_weights import check_merge_error
 from vllm_omni.lora.request import TensorLoRARequest
 
+if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
+
 logger = init_logger(__name__)
 
 _WARNED_EXPANDABLE_SEGMENTS = False
@@ -583,6 +586,11 @@ class MergedLoRAIPCTrainerInitInfo(IPCTrainerInitInfo):
     def __post_init__(self) -> None:
         if self.packed:
             raise ValueError("omni_lora_ipc trainer engine supports per-tensor staging only (packed=False)")
+        if self.pause_mode != "keep" or not self.pause_clear_cache:
+            raise ValueError(
+                "omni_lora_ipc does not pause generation in send_weights; quiesce the engine first "
+                "and leave pause_mode and pause_clear_cache at their defaults"
+            )
 
 
 class MergedLoRAIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
@@ -1145,12 +1153,17 @@ class OmniHTTPWeightSyncClient(HTTPVLLMWeightSyncClient):
         return self._post("abort_weight_update", body)["aborted"] is True
 
     def finish_weight_update(
-        self, weight_version: str | None = None, baseline: dict[str, str] | None = None, *, update_id: str | None = None
+        self,
+        weight_version: str | None = None,
+        baseline: dict[str, str] | None = None,
+        model: WeightCheckerModel = "target",
+        *,
+        update_id: str | None = None,
     ) -> None:
         """Send the session ID so the server can reject a stale finish."""
         validated_id = _validate_update_id(update_id)
         if validated_id is None:
-            super().finish_weight_update(weight_version, baseline)
+            super().finish_weight_update(weight_version, baseline, model)
             return
         if baseline is not None:
             raise ValueError("Named weight updates do not support baseline checksums")

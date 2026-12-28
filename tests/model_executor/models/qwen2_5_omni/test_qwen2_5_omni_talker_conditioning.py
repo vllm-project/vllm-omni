@@ -257,6 +257,7 @@ def test_ar_forward_supports_native_capture_and_replay(stage: str | None, monkey
         hidden_states=None,
         aux_hidden_states=[],
         graphs={},
+        graph_outputs={},
     )
 
     def cpu_capture(self, create_forward_fn, progress_bar_desc):
@@ -273,7 +274,10 @@ def test_ar_forward_supports_native_capture_and_replay(stage: str | None, monkey
     def capture_model(_self, *, profile_only=False):
         manager.capture(
             model,
-            SimpleNamespace(prepare_dummy_inputs=lambda nr, nt: {"positions": torch.arange(nt).expand(3, -1)}),
+            SimpleNamespace(
+                prepare_dummy_inputs=lambda nr, nt: {"positions": torch.arange(nt).expand(3, -1)},
+                full_graph_returns_outputs=lambda: False,
+            ),
             SimpleNamespace(
                 input_ids=torch.arange(4), positions=torch.arange(4), is_padding=torch.zeros(4, dtype=torch.bool)
             ),
