@@ -1823,7 +1823,10 @@ capacity over private Unix sockets, caches reports briefly, and subtracts its
 own pending opens when ranking owners. The session manager and replica
 placement on the selected owner still make the admission decision. The
 ingress tries other owners after an explicit capacity refusal, including
-owners whose report was full. Once the owner accepts, the ingress relays frames
+owners whose report was full. If a frontend is full while a session is closing,
+a routed open gets an immediate refusal so it can try another owner. The
+closing session holds its slot until stage cleanup finishes. Once the owner
+accepts, the ingress relays frames
 for that WebSocket's lifetime. A lost or timed out open reply ends admission
 with a retryable timeout. Closing the private connection makes the owner
 finish the outstanding open and close any admitted handle.

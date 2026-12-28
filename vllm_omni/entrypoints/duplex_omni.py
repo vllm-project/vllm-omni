@@ -640,6 +640,7 @@ class DuplexOmni(AsyncOmni):
         config: DuplexSessionConfig | Mapping[str, object] | None = None,
         *,
         timeout: float | None = _DEFAULT_OPEN_TIMEOUT_S,
+        wait_for_closing_slot: bool = True,
     ) -> DuplexSessionHandle:
         """Open an engine-resident session and return its handle.
 
@@ -655,7 +656,11 @@ class DuplexOmni(AsyncOmni):
         self._handles[session_id] = handle
         try:
             result = await self.engine.open_session_async(
-                session_id, session_config, output_buffer=handle._outbox, timeout=timeout
+                session_id,
+                session_config,
+                output_buffer=handle._outbox,
+                timeout=timeout,
+                wait_for_closing_slot=wait_for_closing_slot,
             )
         except BaseException:
             handle._mark_closed("open_failed")

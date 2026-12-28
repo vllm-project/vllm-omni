@@ -16,6 +16,10 @@ from starlette.types import Message
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
+from tests.engine.duplex.test_session_manager import Harness, PlacementStagePort
+from tests.entrypoints.duplex.test_duplex_serving import FakeOmni, _handler
+from vllm_omni.engine.duplex.messages import DuplexSessionError
+from vllm_omni.engine.duplex.session import manager as session_manager
 from vllm_omni.entrypoints.duplex import relay
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
 
@@ -249,3 +253,48 @@ async def test_early_input_is_bounded_and_cleans_up_the_open(topology):
             assert reply["error"]["code"] == "resource_exhausted"
         await asyncio.wait_for(owners[0].released.wait(), 3)
         assert owners[1].opens == 0
+
+
+@pytest.mark.asyncio
+async def test_routes_around_owner_with_cleanup_still_running(topology, monkeypatch):
+    monkeypatch.setattr(session_manager, "_CLOSING_ADMISSION_WAIT_S", 30)
+    port = PlacementStagePort(capacity=1)
+    async with Harness.create(stage_port=port, max_sessions=1) as harness:
+        assert (await harness.open("closing")).ok
+        port.cleanup_gate = asyncio.Event()
+        closing = asyncio.create_task(harness.close("closing"))
+        try:
+            await asyncio.wait_for(port.cleanup_started.wait(), 1)
+            assert harness.manager.free_session_slots == 0
+
+            class ClosingOwnerOmni(FakeOmni):
+                async def open_session(self, config, *, wait_for_closing_slot=True):
+                    assert not wait_for_closing_slot
+                    result = await harness.open("routed", wait_for_closing_slot=wait_for_closing_slot)
+                    assert not result.ok
+                    raise DuplexSessionError(
+                        result.error_message, code=result.error_code, retryable=result.error_retryable
+                    )
+
+            handler = _handler(ClosingOwnerOmni(resumable=False))
+            handle_owner = Owner.handle
+
+            async def handle(owner, websocket, *, relay_refusal):
+                if owner.index == 0:
+                    owner.opens += 1
+                    await handler.handle_realtime_session(websocket, relay_refusal=relay_refusal)
+                else:
+                    await handle_owner(owner, websocket, relay_refusal=relay_refusal)
+
+            monkeypatch.setattr(Owner, "handle", handle)
+            async with topology() as (owners, open_client):
+                async with open_client(autostart=False) as client:
+                    assert (await client.receive())["owner"] == 1
+                    assert owners[0].opens == owners[1].opens == 1
+                    assert not closing.done()
+                    assert harness.manager.free_session_slots == 0
+                    assert port.reserve_calls == ["closing"]
+        finally:
+            port.cleanup_gate.set()
+            assert (await closing).ok
+        assert harness.manager.free_session_slots == 1

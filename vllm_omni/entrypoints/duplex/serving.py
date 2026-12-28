@@ -269,7 +269,7 @@ class OmniDuplexSessionHandler:
             if relay_refusal is None:
                 handle = await self._omni.open_session(session_payload)
             else:
-                opening = asyncio.create_task(self._omni.open_session(session_payload))
+                opening = asyncio.create_task(self._omni.open_session(session_payload, wait_for_closing_slot=False))
                 try:
                     handle = await asyncio.shield(opening)
                 except asyncio.CancelledError:

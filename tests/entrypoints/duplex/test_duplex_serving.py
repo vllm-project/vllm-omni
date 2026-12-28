@@ -1620,7 +1620,8 @@ async def test_relay_disconnect_releases_late_or_unreported_open(admission_pendi
             if not admission_pending:
                 self.hold_events = gate
 
-        async def open_session(self, config):
+        async def open_session(self, config, *, wait_for_closing_slot=True):
+            assert not wait_for_closing_slot
             handle = await super().open_session(config)
             self.started.set()
             if admission_pending:
