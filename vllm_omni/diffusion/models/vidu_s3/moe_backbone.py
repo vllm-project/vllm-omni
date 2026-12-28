@@ -20,7 +20,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights, supports_w4a8_int8_expansion
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows, grouped_bf16_linear
-from .kernels.rope import RotaryPhases, apply_pro_qkv, apply_pro_rope, apply_rotary, temporal_rotary, video_rotary
+from .kernels.rope import RotaryPhases, apply_pro_qkv, apply_pro_rope, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
@@ -1129,8 +1129,8 @@ class MoEAttention(nn.Module):
             )
             rq, rk, rv, _ = apply_pro_qkv(rqkv, rope, self.q_layernorm.weight, self.k_layernorm.weight, fused=True)
             # Segment rotations intentionally happen in BF16 after spatial RoPE.
-            ref_queries.append(apply_rotary(rq, reference_segment, low_precision=True))
-            ref_keys.append(apply_rotary(rk, reference_segment, low_precision=True))
+            ref_queries.append(apply_pro_rope(rq, reference_segment, low_precision=True))
+            ref_keys.append(apply_pro_rope(rk, reference_segment, low_precision=True))
             ref_values.append(rv)
             offset += size
         ref_out = caption_out = None
@@ -1191,8 +1191,8 @@ class MoEAttention(nn.Module):
                 self.k_layernorm.weight,
                 fused=True,
             )
-            sq = apply_rotary(sq, pos.source_segment, low_precision=True)
-            sk = apply_rotary(sk, pos.source_segment, low_precision=True)
+            sq = apply_pro_rope(sq, pos.source_segment, low_precision=True)
+            sk = apply_pro_rope(sk, pos.source_segment, low_precision=True)
         if source is None:
             # The first evaluation wrote the source slots; only replace target K/V.
             kv = workspace["kv"]

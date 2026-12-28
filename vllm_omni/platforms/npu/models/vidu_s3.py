@@ -214,17 +214,22 @@ def _eagle_op(name: str) -> Callable | None:
     if op is None:
         return None
     required = {"rotary_dim", "rope_fused"}
+    optional = "low_precision"
     if name == "eagle_split_norm_rope_concat_v2":
-        required.update(("norm_bf16_gain", "k_cache_mode"))
-    for args in (signature(op).parameters.keys(), {arg.name for arg in native._schema.arguments}):
-        if "rope_sections" in args or not required <= args:
-            return None
+        required.update(("norm_bf16_gain", "k_cache_mode", "output_bnsd"))
+        optional = "norm_out_fp32"
+    wrapper_args = signature(op).parameters.keys()
+    native_args = {arg.name for arg in native._schema.arguments}
+    shared = wrapper_args & native_args
+    if "rope_sections" in wrapper_args or "rope_sections" in native_args or not required <= shared:
+        return None
+    supports_optional = optional in shared
     available = True
 
     @wraps(op)
     def invoke(*args, **kwargs):
         nonlocal available
-        if not available:
+        if not available or (not supports_optional and optional in kwargs):
             return None
         try:
             return op(*args, **kwargs)
@@ -240,23 +245,31 @@ def _eagle_op(name: str) -> Callable | None:
     return invoke
 
 
-def _supports_pro_rope(x: Tensor, phases: RotaryPhases, *weights: Tensor | None) -> bool:
+def _supports_pro_rope(x: Tensor, phases: RotaryPhases, *weights: Tensor | None, low_precision: bool = False) -> bool:
     cos, sin, widths = phases
+    sections = ((128,),) if low_precision else ((32, 48, 48), (32,))
+    rows = 1 if low_precision else x.shape[0]
+    phase_dtype = torch.bfloat16 if low_precision else torch.float32
     return (
         x.device.type == "npu"
         and x.dtype == torch.bfloat16
         and x.shape[-1] == 128
         and 1 <= x.shape[1] <= 128
         and 0 < x.numel() <= 2**31 - 1
-        and widths in ((32, 48, 48), (32,))
-        and cos.dtype == sin.dtype == torch.float32
-        and cos.shape == sin.shape == (x.shape[0], sum(widths) // 2)
-        and all(w is None or w.dtype == torch.bfloat16 for w in weights)
+        and widths in sections
+        and cos.dtype == sin.dtype == phase_dtype
+        and cos.shape == sin.shape == (rows, sum(widths) // 2)
+        and cos.device == sin.device == x.device
+        and all(w is None or (w.dtype == x.dtype and w.device == x.device and w.shape == (128,)) for w in weights)
     )
 
 
-def try_eagle_norm_rope(x: Tensor, weight: Tensor | None, phases: RotaryPhases, *, fused: bool) -> Tensor | None:
-    if not _supports_pro_rope(x, phases, weight):
+def try_eagle_norm_rope(
+    x: Tensor, weight: Tensor | None, phases: RotaryPhases, *, fused: bool, low_precision: bool = False
+) -> Tensor | None:
+    if low_precision and (weight is not None or fused):
+        return None
+    if not _supports_pro_rope(x, phases, weight, low_precision=low_precision):
         return None
     qkv_head_stride = 3 * x.shape[-1]
     if not x.is_contiguous() and x.stride() != (x.shape[1] * qkv_head_stride, qkv_head_stride, 1):
@@ -264,6 +277,8 @@ def try_eagle_norm_rope(x: Tensor, weight: Tensor | None, phases: RotaryPhases, 
     op = _eagle_op("eagle_norm_rope")
     if op is None:
         return None
+    if low_precision:
+        return op(x, None, phases.cos.contiguous(), phases.sin.contiguous(), rotary_dim=[128], low_precision=True)
     return op(
         x,
         None if weight is None else weight.contiguous(),
@@ -275,15 +290,9 @@ def try_eagle_norm_rope(x: Tensor, weight: Tensor | None, phases: RotaryPhases, 
     )
 
 
-def try_eagle_qkv(
-    packed: Tensor,
-    q_weight: Tensor,
-    k_weight: Tensor,
-    phases: RotaryPhases,
-    *,
-    fused: bool,
-    k_output: str,
-) -> tuple[Tensor, Tensor, Tensor, Tensor | None] | None:
+def _eagle_qkv(
+    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases, **options: bool | int
+) -> tuple | None:
     if not _supports_pro_rope(packed, phases, q_weight, k_weight):
         return None
     op = _eagle_op("eagle_split_norm_rope_concat_v2")
@@ -299,12 +308,36 @@ def try_eagle_qkv(
         norm_type=3,
         rope_mode=1,
         epsilon=1e-6,
-        output_bnsd=False,
         rotary_dim=list(phases.widths),
+        **options,
+    )
+
+
+def try_eagle_qkv(
+    packed: Tensor,
+    q_weight: Tensor,
+    k_weight: Tensor,
+    phases: RotaryPhases,
+    *,
+    fused: bool,
+    k_output: str,
+) -> tuple[Tensor, Tensor, Tensor, Tensor | None] | None:
+    return _eagle_qkv(
+        packed,
+        q_weight,
+        k_weight,
+        phases,
+        output_bnsd=False,
         rope_fused=fused,
         norm_bf16_gain=True,
         k_cache_mode={"none": 0, "raw": 1, "normalized": 2}[k_output],
     )
+
+
+def try_eagle_refiner_qkv(
+    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases
+) -> tuple[Tensor, Tensor, Tensor] | None:
+    return _eagle_qkv(packed, q_weight, k_weight, phases, output_bnsd=True, norm_out_fp32=True)
 
 
 def apply_grouped_rotary(

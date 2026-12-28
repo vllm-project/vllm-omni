@@ -943,7 +943,8 @@ def test_vidu_pro_eagle_v2_matches_reference(device, monkeypatch, heads, widths,
     op.assert_called_once()
 
 
-def _observe_eagle_op(monkeypatch: pytest.MonkeyPatch, name: str):
+def _observe_eagle_op(monkeypatch: pytest.MonkeyPatch, name: str, feature: str | None = None):
+    from inspect import signature
     from unittest.mock import Mock
 
     from vllm_omni.platforms.npu.models import vidu_s3
@@ -951,6 +952,10 @@ def _observe_eagle_op(monkeypatch: pytest.MonkeyPatch, name: str):
     op = vidu_s3._eagle_op(name)
     if op is None:
         pytest.skip(f"Requires MindIE-SD {name} and a matching native plugin")
+    if feature is not None:
+        native_args = getattr(torch.ops.mindiesd, name).default._schema.arguments
+        if feature not in signature(op).parameters or feature not in {arg.name for arg in native_args}:
+            pytest.skip(f"Requires MindIE-SD {name} with {feature}")
 
     def require_output(*args, **kwargs):
         output = op(*args, **kwargs)
@@ -1033,6 +1038,76 @@ def test_vidu_pro_eagle_single_matches_reference(device, monkeypatch, widths, no
     _assert_same_bits(actual, expected)
 
 
+@pytest.mark.parametrize("device", [_ASCEND[1]], indirect=True)
+@pytest.mark.parametrize("segment", [1, 2])
+def test_vidu_pro_eagle_segment(device, monkeypatch, segment) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_pro_rope, apply_rotary, temporal_rotary
+
+    op = _observe_eagle_op(monkeypatch, "eagle_norm_rope", "low_precision")
+    gen = torch.Generator().manual_seed(12)
+    packed = torch.randn(7, 8, 3, 128, generator=gen, dtype=torch.bfloat16)
+    packed[0, 0, :, 0] = 1.0
+    packed[0, 0, :, 64] = 1.0078125
+    packed = packed.to(device)
+    phases = temporal_rotary(segment, 1, 128, device, mode="pow", dtype=torch.bfloat16)
+    for x in (packed[:, :, 0].contiguous(), packed[:, :, 1]):
+        expected = apply_rotary(x, phases, low_precision=True)
+        actual = apply_pro_rope(x, phases, low_precision=True)
+        _assert_same_bits(actual, expected)
+        if segment == 1:
+            assert actual[0, 0, 0].item() == -0.30859375
+        assert op.call_args.args[0] is x
+        assert op.call_args.kwargs["low_precision"] is True
+    assert op.call_count == 2
+
+
+@pytest.mark.parametrize("device", [_ASCEND[1]], indirect=True)
+@pytest.mark.parametrize("widths", [(32, 48, 48), (32,)])
+def test_vidu_eagle_refiner(device, monkeypatch, widths) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_refiner_qkv, apply_rotary
+
+    op = _observe_eagle_op(monkeypatch, "eagle_split_norm_rope_concat_v2", "norm_out_fp32")
+    gen = torch.Generator().manual_seed(91)
+    tokens, heads = 13, 8
+    packed = torch.randn(tokens, heads * 2, 3, 128, generator=gen, dtype=torch.bfloat16).to(device)
+    packed = packed[:, heads:] if widths == (32,) else packed[:, :heads].contiguous()
+    qkv = packed.unsqueeze(0)
+    qw, kw = torch.randn(2, 128, generator=gen, dtype=torch.bfloat16).to(device).unbind()
+    angles = torch.randn(tokens, sum(widths) // 2, generator=gen).to(device)
+    phases = RotaryPhases(angles.cos(), angles.sin(), widths)
+    q, k, v = qkv.transpose(1, 2).unbind(-2)
+    expected = (
+        apply_rotary(q, phases, norm_weight=qw, intermediate_cast=False),
+        apply_rotary(k, phases, norm_weight=kw, intermediate_cast=False),
+        v,
+    )
+    actual = apply_refiner_qkv(qkv, phases, qw, kw)
+    for got, ref in zip(actual, expected, strict=True):
+        _assert_same_bits(got, ref)
+    op.assert_called_once()
+    assert op.call_args.kwargs["output_bnsd"] and op.call_args.kwargs["norm_out_fp32"]
+    assert "k_cache_mode" not in op.call_args.kwargs
+
+
+@_shared_devices
+def test_vidu_refiner_qkv_fallback(device, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_refiner_qkv, apply_rotary
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    monkeypatch.setattr(vidu_s3, "_eagle_op", lambda name: None)
+    gen = torch.Generator().manual_seed(32)
+    packed = torch.randn(2, 7, 4, 3, 128, generator=gen, dtype=torch.bfloat16).to(device)
+    qw, kw = torch.randn(2, 128, generator=gen, dtype=torch.bfloat16).to(device).unbind()
+    angles = torch.randn(7, 16, generator=gen).to(device)
+    phases = RotaryPhases(angles.cos(), angles.sin(), (32,))
+    for batch in (1, 2):
+        q, k, v = packed[:batch].transpose(1, 2).unbind(-2)
+        actual = apply_refiner_qkv(packed[:batch], phases, qw, kw)
+        _assert_same_bits(actual[0], apply_rotary(q, phases, norm_weight=qw, intermediate_cast=False))
+        _assert_same_bits(actual[1], apply_rotary(k, phases, norm_weight=kw, intermediate_cast=False))
+        _assert_same_bits(actual[2], v)
+
+
 @_shared_devices
 def test_vidu_pro_single_fallback_and_rounding(device, monkeypatch) -> None:
     import math
@@ -1072,7 +1147,7 @@ def test_vidu_pro_single_fallback_and_rounding(device, monkeypatch) -> None:
     seg_probe[0, 0, 64] = 1.0078125
     seg_c = torch.full((1, 64), math.cos(1.0), dtype=torch.bfloat16, device=device)
     seg_s = torch.full((1, 64), math.sin(1.0), dtype=torch.bfloat16, device=device)
-    seg_out = apply_rotary(seg_probe, RotaryPhases(seg_c, seg_s, (128,)), low_precision=True)
+    seg_out = apply_pro_rope(seg_probe, RotaryPhases(seg_c, seg_s, (128,)), low_precision=True)
     assert seg_out[0, 0, 0].item() == pytest.approx(-0.30859375, abs=0)
 
 
@@ -1088,10 +1163,12 @@ def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
 
     from vllm_omni.platforms.npu.models import vidu_s3
 
-    def current(*, rotary_dim, rope_fused, norm_bf16_gain=False, k_cache_mode=None):
-        raise AssertionError("probing must not launch an operator")
+    def current(*, rotary_dim, rope_fused, norm_bf16_gain=False, k_cache_mode=None, output_bnsd=True):
+        return rotary_dim
 
-    def legacy(*, rotary_dim, rope_fused, norm_bf16_gain=False, k_cache_mode=None, rope_sections=None):
+    def legacy(
+        *, rotary_dim, rope_fused, norm_bf16_gain=False, k_cache_mode=None, output_bnsd=True, rope_sections=None
+    ):
         raise AssertionError("legacy operator should not run")
 
     monkeypatch.setattr(vidu_s3, "is_a5", lambda: reason != "non_a5")
@@ -1105,7 +1182,7 @@ def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
 
     package = Unregistered() if reason == "missing_plugin" else SimpleNamespace(fused_ops=ops)
     monkeypatch.setitem(sys.modules, "mindiesd", package)
-    names = ["rotary_dim", "rope_fused", "norm_bf16_gain", "k_cache_mode"]
+    names = ["rotary_dim", "rope_fused", "norm_bf16_gain", "k_cache_mode", "output_bnsd"]
     if reason == "legacy_plugin":
         names.append("rope_sections")
     schema = SimpleNamespace(arguments=[SimpleNamespace(name=name) for name in names])
@@ -1117,6 +1194,11 @@ def test_vidu_pro_eagle_api(monkeypatch, op_name, reason) -> None:
         assert op is None
         return
     assert op.__wrapped__ is current
+    optional = "low_precision" if op_name == "eagle_norm_rope" else "norm_out_fp32"
+    assert op(**{optional: True}) is None
+    assert op(rotary_dim=[32], rope_fused=False) == [32]
+    schema.arguments.append(SimpleNamespace(name=optional))
+    assert vidu_s3._eagle_op.__wrapped__(op_name)(**{optional: True}) is None
 
     broken = Mock(
         wraps=current,
@@ -1149,6 +1231,12 @@ def test_vidu_pro_eagle_guards(monkeypatch, device) -> None:
         assert vidu_s3.try_eagle_norm_rope(packed[:, :, 1], weight, phases, fused=False) is None
         assert vidu_s3.try_eagle_qkv(packed, weight, weight, phases, fused=False, k_output="none") is None
     assert vidu_s3.try_eagle_norm_rope(packed[:, ::2, 1], weight, phases, fused=False) is None
+    segment = RotaryPhases(phases.cos[:1].bfloat16(), phases.sin[:1].bfloat16(), (128,))
+    key = packed[:, :, 1]
+    assert vidu_s3.try_eagle_norm_rope(key, weight, segment, fused=False, low_precision=True) is None
+    assert vidu_s3.try_eagle_norm_rope(key, None, segment, fused=True, low_precision=True) is None
+    assert vidu_s3.try_eagle_norm_rope(key, None, phases, fused=False, low_precision=True) is None
+    assert vidu_s3.try_eagle_refiner_qkv(packed.float(), weight, weight, phases) is None
     assert vidu_s3.try_eagle_qkv(packed.float(), weight, weight, phases, fused=False, k_output="none") is None
     empty = RotaryPhases(phases.cos[:0], phases.sin[:0], phases.widths)
     assert vidu_s3.try_eagle_qkv(packed[:0], weight, weight, empty, fused=False, k_output="raw") is None

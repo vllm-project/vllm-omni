@@ -2008,7 +2008,7 @@ def test_refiner_attention_replicated_audio_matches_single_rank(tmp_path, monkey
         return x.to(output_dtype or x.dtype)
 
     monkeypatch.setattr(
-        "vllm_omni.diffusion.models.vidu_s3.dense_refiner.apply_rotary",
+        "vllm_omni.diffusion.models.vidu_s3.kernels.rope.apply_rotary",
         _cpu_refiner_rotary,
     )
     _cached_get_backend_cls.cache_clear()

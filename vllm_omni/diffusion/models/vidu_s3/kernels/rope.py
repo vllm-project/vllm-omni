@@ -435,15 +435,24 @@ def _apply_rms_norm_torch(
     return normalized.to(orig_dtype) if intermediate_cast else normalized
 
 
-def apply_pro_rope(x: Tensor, phases: RotaryPhases, weight: Tensor | None = None, *, fused: bool = False) -> Tensor:
-    """Rotate a Pro key. Editing rolling keys have already been normalized."""
+def apply_pro_rope(
+    x: Tensor,
+    phases: RotaryPhases,
+    weight: Tensor | None = None,
+    *,
+    fused: bool = False,
+    low_precision: bool = False,
+) -> Tensor:
+    """Rotate a Pro key or apply Editing's second BF16 rotation to Q or K."""
     if x.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        out = vidu_s3.try_eagle_norm_rope(x, weight, phases, fused=fused)
+        out = vidu_s3.try_eagle_norm_rope(x, weight, phases, fused=fused, low_precision=low_precision)
         if out is not None:
             return out
-    return apply_rotary(x.contiguous(), phases, norm_weight=weight, norm_bf16_gain=True, fused=fused)
+    return apply_rotary(
+        x.contiguous(), phases, norm_weight=weight, norm_bf16_gain=True, fused=fused, low_precision=low_precision
+    )
 
 
 def apply_pro_qkv(
@@ -473,6 +482,23 @@ def apply_pro_qkv(
         cache = k if k_output == "raw" else None
         k = apply_rotary(k, phases, norm_weight=k_weight, norm_bf16_gain=True, fused=fused)
     return q, k, v, cache
+
+
+def apply_refiner_qkv(
+    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Split [B,T,H,3,D] into [B,H,T,D], keeping Q/K in FP32 through rotation."""
+    if packed.device.type == "npu" and packed.shape[0] == 1:
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        out = vidu_s3.try_eagle_refiner_qkv(packed[0], q_weight, k_weight, phases)
+        if out is not None:
+            return out
+
+    q, k, v = packed.transpose(1, 2).unbind(-2)
+    q = apply_rotary(q, phases, norm_weight=q_weight, apply_norm=True, intermediate_cast=False, output_dtype=q.dtype)
+    k = apply_rotary(k, phases, norm_weight=k_weight, apply_norm=True, intermediate_cast=False, output_dtype=k.dtype)
+    return q, k, v
 
 
 def apply_rotary(
