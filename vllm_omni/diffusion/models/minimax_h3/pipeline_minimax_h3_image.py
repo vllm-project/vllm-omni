@@ -56,7 +56,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadConfig, OffloadPlan, OffloadStrategy
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, offload_enabled, resolve_offload
+from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT, offload_enabled, resolve_offload
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -542,15 +542,18 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
         encoder_root = self._resolve_text_encoder_root(model_index, root)
         offload = OffloadConfig.from_od_config(od_config)
-        offloads_text = offload.strategy is not OffloadStrategy.NONE and offload.should_offload_encoder(
-            "text_encoder", self._offload_plan
-        )
+        text_model_init_device = None
+        if offload.strategy is not OffloadStrategy.NONE:
+            if offload.should_offload_encoder("text_encoder", self._offload_plan):
+                text_model_init_device = torch.device("cpu")
+            elif offload.offloads(DIT_COMPONENT):
+                text_model_init_device = self.device
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             os.path.join(encoder_root, "text_encoder"),
             device=self.device,
             load_model=rank < tp_size,
             encoder_group=self.text_encoder_group,
-            text_model_init_device=torch.device("cpu") if offloads_text else None,
+            text_model_init_device=text_model_init_device,
         )
         if rank >= tp_size:
             # Ranks outside the text-encoder TP group hold no encoder weights.
