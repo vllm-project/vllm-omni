@@ -21,6 +21,7 @@ from torch import nn
 import vllm_omni.diffusion.models.lingbot_world.dmd_block as lingbot_dmd_block
 import vllm_omni.diffusion.models.lingbot_world.pipeline as lingbot_pipeline
 from tests.diffusion.models.wan2_2.conftest import noop_progress_bar
+from tests.helpers.mock import patch_hf_snapshot_download
 from vllm_omni.diffusion.attention.conditioning import ConditioningKVScope, TensorConditioningKVStorage
 from vllm_omni.diffusion.interaction.modality_handlers.camera import CameraSession
 from vllm_omni.diffusion.models.interface import (
@@ -826,9 +827,10 @@ def test_component_discovery_uses_official_checkpoint_contract() -> None:
     assert module._loader_state.prefetch_calls == [("checkpoint", ("tokenizer", "text_encoder", "vae"), False)]
 
 
-def test_hub_revision_pins_components_and_configs_to_one_snapshot(
+def test_hub_revision_retries_and_pins_components_and_configs_to_one_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from vllm_omni.diffusion.model_loader import hub_prefetch
     from vllm_omni.diffusion.models.utils import _load_json
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import load_transformer_config
     from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -839,12 +841,15 @@ def test_hub_revision_pins_components_and_configs_to_one_snapshot(
     def snapshot_download(*, repo_id: str, revision: str, allow_patterns: list[str]) -> str:
         assert set(allow_patterns) == {f"{name}/*" for name in (*components, "transformer", "scheduler")}
         downloads.append((repo_id, revision))
+        if len(downloads) == 1:
+            raise OSError("partial cache")
         return str(tmp_path / revision)
 
     def unexpected_download(repo_id: str, filename: str) -> None:
         pytest.fail(f"Attempted to read {repo_id}/{filename} outside the requested snapshot")
 
-    monkeypatch.setattr(hf_api(), "snapshot_download", snapshot_download)
+    patch_hf_snapshot_download(monkeypatch, snapshot_download, hf_home=tmp_path)
+    monkeypatch.setattr(hub_prefetch, "_PREFETCH_BACKOFF_BASE_S", 0)
     monkeypatch.setattr(hf_api(), "hf_hub_download", unexpected_download)
     monkeypatch.setattr(lingbot_pipeline, "load_transformer_config", load_transformer_config)
     monkeypatch.setattr(lingbot_pipeline, "_load_json", _load_json)
@@ -859,12 +864,12 @@ def test_hub_revision_pins_components_and_configs_to_one_snapshot(
         pipeline = lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
 
         assert pipeline.weights_sources[0].model_or_path == str(root)
-        assert lingbot_pipeline._loader_state.prefetch_calls[-1] == (str(root), components, True)
+        assert lingbot_pipeline._loader_state.prefetch_calls == []
         for name in components:
             assert getattr(pipeline, name).source == (str(root), name, True)
         assert _FakeTransformerFactory.last_call[0] == {"num_layers": layers}
         assert pipeline.scheduler.config.shift == shift
-    assert downloads == [("org/model", "v1"), ("org/model", "v2")]
+    assert downloads == [("org/model", "v1"), ("org/model", "v1"), ("org/model", "v2")]
 
 
 def test_local_checkpoint_takes_precedence_over_hub_revision(tmp_path: Path) -> None:

@@ -37,7 +37,11 @@ from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.camera import CameraSession
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
-from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
+from vllm_omni.diffusion.model_loader.hub_prefetch import (
+    download_snapshot_with_retry,
+    from_pretrained_with_prefetch,
+    prefetch_subfolders,
+)
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery, SupportsStepExecution
 from vllm_omni.diffusion.models.lingbot_world.actions import (
     LINGBOT_CONTROLLER_TRANSLATION_UNIT,
@@ -697,14 +701,14 @@ class LingBotWorldCausalDMDPipeline(
         local_files_only = os.path.exists(model)
         subfolders = ["tokenizer", "text_encoder", "vae"]
         if not local_files_only and od_config.revision is not None:
-            from vllm_omni.transformers_utils.repo_utils import hf_api
-
-            model = hf_api().snapshot_download(
-                repo_id=model,
+            model = download_snapshot_with_retry(
+                model,
                 revision=od_config.revision,
                 allow_patterns=[f"{name}/*" for name in (*subfolders, "transformer", "scheduler")],
             )
             local_files_only = True
+        else:
+            prefetch_subfolders(model, subfolders, local_files_only=local_files_only)
 
         managed_component_placement = resolve_offload_strategy(od_config) in (
             OffloadStrategy.MODEL_LEVEL,
@@ -722,7 +726,6 @@ class LingBotWorldCausalDMDPipeline(
             )
         ]
 
-        prefetch_subfolders(model, subfolders, local_files_only=local_files_only)
         self.tokenizer = from_pretrained_with_prefetch(
             AutoTokenizer.from_pretrained,
             model,

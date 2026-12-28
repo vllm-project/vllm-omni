@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import contextlib
+from threading import Lock
+from unittest.mock import Mock
 
 import pytest
 
@@ -33,6 +35,46 @@ def test_prefetch_subfolders_propagates_revision(monkeypatch, tmp_path):
             "allow_patterns": ["transformer/*", "transformer/**", "*.json", "*.txt"],
         }
     ]
+
+
+def test_snapshot_retry_releases_repo_lock_during_backoff(monkeypatch, tmp_path):
+    lock = Lock()
+    events = []
+
+    def download(*, repo_id, revision, allow_patterns):
+        events.append(("download", lock.locked()))
+        if len(events) == 1:
+            raise OSError("partial cache")
+        return str(tmp_path)
+
+    def backoff(seconds):
+        events.append(("backoff", lock.locked()))
+
+    patch_hf_snapshot_download(monkeypatch, download, hf_home=tmp_path)
+    monkeypatch.setattr(hub_prefetch, "_repo_prefetch_lock", lambda model: lock)
+    monkeypatch.setattr(hub_prefetch.time, "sleep", backoff)
+
+    path = hub_prefetch.download_snapshot_with_retry("org/model", revision="v1", allow_patterns=["vae/*"])
+    assert path == str(tmp_path)
+    assert events == [("download", True), ("backoff", False), ("download", True)]
+    assert not lock.locked()
+
+
+@pytest.mark.parametrize(("message", "attempts"), [("partial cache", 3), ("403 Client Error", 1)])
+def test_required_snapshot_raises_but_prefetch_is_best_effort(monkeypatch, tmp_path, message, attempts):
+    error = OSError(message)
+    download = Mock(side_effect=error)
+    patch_hf_snapshot_download(monkeypatch, download, hf_home=tmp_path)
+    monkeypatch.setattr(hub_prefetch, "_PREFETCH_BACKOFF_BASE_S", 0)
+
+    with pytest.raises(OSError) as exc_info:
+        hub_prefetch.download_snapshot_with_retry("org/model", revision="v1", allow_patterns=["vae/*"])
+    assert exc_info.value is error
+    assert download.call_count == attempts
+
+    download.reset_mock()
+    hub_prefetch.prefetch_subfolders("org/model", ["vae"], revision="v1")
+    assert download.call_count == attempts
 
 
 def test_from_pretrained_retry_preserves_revision(monkeypatch):
