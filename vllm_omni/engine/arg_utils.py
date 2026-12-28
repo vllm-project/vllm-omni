@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal, cast
 
@@ -208,7 +209,7 @@ def register_omni_models_to_vllm():
 
 
 def _build_lmcache_connector_config(lmcache_config: dict) -> dict:
-    """Build a single LMCacheConnectorV1 config from omni_kv_config."""
+    """Build a single LMCache connector config from omni_kv_config."""
     lmcache_extra: dict = {}
     if isinstance(lmcache_config, dict):
         for key, value in lmcache_config.items():
@@ -219,7 +220,12 @@ def _build_lmcache_connector_config(lmcache_config: dict) -> dict:
     lmcache_extra.setdefault("lmcache.enable_hidden_state_cache", True)
     _warn_if_hidden_state_pool_undersized(lmcache_extra)
     return {
+        # Same connector name as upstream's registry entry, resolved through omni's
+        # module path: the wrapper answers lmcache's "was this request resumed from
+        # preemption?" check for the vLLM versions that dropped
+        # CachedRequestData.resumed_req_ids. See vllm_omni.engine.lmcache_connector.
         "kv_connector": "LMCacheConnectorV1",
+        "kv_connector_module_path": "vllm_omni.engine.lmcache_connector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": lmcache_extra,
     }
@@ -311,6 +317,7 @@ def _map_offload_config(args: "OmniEngineArgs") -> None:
         kv_role = kv_store.get("kv_role", "kv_both")
         args.kv_transfer_config = KVTransferConfig(
             kv_connector=entry["kv_connector"],
+            kv_connector_module_path=entry.get("kv_connector_module_path"),
             kv_connector_extra_config=entry.get("kv_connector_extra_config", {}),
             kv_role=kv_role,
         )
@@ -390,6 +397,7 @@ class OmniEngineArgs(EngineArgs):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     # WS-A: Stage-1 active stream slots. 0 = legacy preempt-everything.
@@ -709,7 +717,26 @@ class OmniEngineArgs(EngineArgs):
 
         # Build the vLLM config first, then use it to create the Omni config.
         try:
-            model_config = super().create_model_config()
+            quant = self.quantization_config
+            if (
+                self.model_arch == "HunyuanImage3ForCausalMM"
+                and self.model_stage == "AR"
+                and current_omni_platform.is_npu()
+                and self.quantization is None
+                and quant is not None
+                and quant.moe is not None
+                and quant.moe.weight is not None
+                and quant.linear is None
+                and not quant.targets
+            ):
+                args = copy(self)
+                args.quantization_config = None
+                model_config = EngineArgs.create_model_config(args)
+                if model_config.quantization is not None:
+                    raise ValueError("Ascend online MoE requires floating-point checkpoint weights")
+                model_config.quantization_config = quant
+            else:
+                model_config = super().create_model_config()
         finally:
             # Clean up temp config dir if we created one
             if hasattr(self, "_temp_config_dir"):
@@ -731,6 +758,7 @@ class OmniEngineArgs(EngineArgs):
             use_v2_model_runner=self.use_v2_model_runner,
             supports_native_mrv2_data_plane=self.supports_native_mrv2_data_plane,
             supports_duplex_mrv2=self.supports_duplex_mrv2,
+            duplex_verifier_method=self.duplex_verifier_method,
             supports_resumable_speech=self.supports_resumable_speech,
             supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,

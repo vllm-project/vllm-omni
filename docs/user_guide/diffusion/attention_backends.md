@@ -20,9 +20,10 @@ For the internal selector, registry, and platform contract, see
 | Install and use SageAttention 2.2 or SageAttention3 | [SageAttention](attention_backends/sage.md) |
 | Use INT8 SPARGE top-k sparse attention on Intel XPU | [SPARGE Attention](attention_backends/sparge.md) |
 | Match training or rollout kernels loaded from Hugging Face | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
-| Use block-sparse video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
+| Use RainFusion block-sparse video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
 | Run MiniMax-H3 BF16 or FP8 sparse-linear attention on Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
 | Use FastVideo VSA with FastWan2.2-TI2V-5B or FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
+| Configure VSA for FastH3 V2 or Omni on Ascend NPU | [FastH3 on Ascend](attention_backends/fastvideo_vsa.md#fasth3-on-ascend) |
 | Run VDN-H3 (Video DeltaNet MiniMax-H3) hybrid-attention checkpoints on CUDA or Ascend NPU | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
 | Switch attention at fixed denoising steps or noise levels | [Attention Schedules](attention_backends/schedules.md) |
 
@@ -41,7 +42,7 @@ For the internal selector, registry, and platform contract, see
 | `FLASH_ATTN_HUB` | Hub kernel | FlashAttention 2 from Hugging Face `kernels` | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | `FLASH_ATTN_3_HUB` | Hub kernel | FlashAttention 3 from Hugging Face `kernels` on Hopper or newer | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | `RAINFUSION_ATTN` | Block sparse | MindIE-SD RainFusion video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
-| `FASTVIDEO_VSA` | Block sparse | FastVideo variable sparse self-attention for FastWan2.2-TI2V-5B and FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
+| `FASTVIDEO_VSA` | Block sparse | Variable sparse attention for FastWan2.2-TI2V-5B and FastH3 on CUDA, and for FastH3 V2 and Omni on Ascend NPU | [FastVideo VSA](attention_backends/fastvideo_vsa.md), [FastH3 on Ascend](attention_backends/fastvideo_vsa.md#fasth3-on-ascend) |
 | `VDNH3_ATTN` | Hybrid window | Frame-window softmax of VDN-H3 hybrid attention; the model adds the linear branch. CUDA uses FlashAttention; Ascend NPU uses `npu_fusion_attention` | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
 | `SLA_ATTN` | Sparse + linear | MindIE-SD BF16/FP8 sparse branch and a learned linear correction on MiniMax-H3, Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
 
@@ -116,7 +117,8 @@ Backend-specific typed blocks are documented with their consumers:
   for `FLASH_ATTN` on Ascend.
 - `skip_softmax`: [TRTLLM Skip-Softmax](attention_backends/trtllm.md#skip-softmax).
 - `sparge`: [SPARGE Attention](attention_backends/sparge.md#configuration).
-- `block_sparse`: [RainFusion](attention_backends/rainfusion.md#configuration).
+- `block_sparse` configures [RainFusion](attention_backends/rainfusion.md#configuration)
+  and [FastH3 VSA on Ascend](attention_backends/fastvideo_vsa.md#fasth3-on-ascend).
 - `fastvideo_vsa_topk`: [FastVideo VSA](attention_backends/fastvideo_vsa.md#choose-top-k).
 
 ## Platform defaults

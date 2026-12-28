@@ -92,8 +92,8 @@ def test_mrv2_postprocess_model_output_wires_sample_eligibility_to_realtime_talk
     from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_talker import (
         MossTTSRealtimeTalkerForGeneration,
     )
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     talker = MossTTSRealtimeTalkerForGeneration.__new__(MossTTSRealtimeTalkerForGeneration)
     talker.n_vq = 2
@@ -315,7 +315,7 @@ def test_moss_realtime_talker_mrv2_enables_full_cuda_graph_capture() -> None:
     from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_talker import (
         MossTTSRealtimeTalkerForGeneration,
     )
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
     model = object.__new__(MossTTSRealtimeTalkerForGeneration)
     nn.Module.__init__(model)
