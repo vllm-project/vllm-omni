@@ -136,9 +136,11 @@ take several minutes. Allow extra time with `--stage-init-timeout 900` and
 For realtime Mini with default INT8 on one NVIDIA GPU, `cpu_offload` keeps the backbone and
 refiner weights in host memory and loads only the active stage onto the GPU.
 Switching stages discards the device copy without copying weights back to the
-host. Budget host RAM for both stages throughout the worker lifetime. Set
-`model_config.pin_realtime_offload_memory: false` to use pageable host memory;
-if host pinning fails at startup, the worker falls back to pageable CPU masters.
+host. Budget host RAM for both stages throughout the worker lifetime. Host
+pinning inherits stage `pin_cpu_memory` by default and can be overridden with
+`model_config.pin_realtime_offload_memory` (`false` for pageable host memory,
+`true` to opt in); if host pinning fails at startup, the worker falls back to
+pageable CPU masters.
 Multi-GPU deployments, other platforms, FP8 conversion and the opt-in
 SM90 INT8 kernel retain the original two-way transfers.
 

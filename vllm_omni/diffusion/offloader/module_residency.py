@@ -12,6 +12,7 @@ from vllm_omni.diffusion.module_residency import (
     PinnedHostAllocationError,
     PinnedModuleStager,
     _move_module_to_packed_pinned_cpu,
+    resolve_host_pin_memory,
 )
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "PinnedHostAllocationError",
     "PinnedModuleStager",
     "_move_module_to_packed_pinned_cpu",
+    "resolve_host_pin_memory",
 ]
 
 sys.modules[__name__] = _module_residency

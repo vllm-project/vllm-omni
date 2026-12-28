@@ -646,3 +646,32 @@ def test_offloader_module_residency_is_canonical_alias():
     assert legacy_alias.PinnedModuleStager is canonical.PinnedModuleStager
     assert legacy_alias.BoundedAllocatorCache is canonical.BoundedAllocatorCache
     assert legacy_alias.PinnedHostAllocationError is canonical.PinnedHostAllocationError
+    assert legacy_alias.resolve_host_pin_memory is canonical.resolve_host_pin_memory
+
+
+@pytest.mark.parametrize(
+    ("pin_cpu_memory", "offload_cfg", "override", "expected"),
+    [
+        (False, None, None, False),
+        (True, None, None, True),
+        (True, {"mode": "module", "components": ["dit"], "pin_memory": False}, None, False),
+        (False, {"mode": "module", "components": ["dit"], "pin_memory": True}, None, True),
+        (False, {"mode": "module", "components": ["dit"]}, None, False),
+        (False, {"mode": "module", "components": ["dit"], "pin_memory": False}, True, True),
+        (True, {"mode": "module", "components": ["dit"], "pin_memory": True}, False, False),
+    ],
+)
+def test_resolve_host_pin_memory_precedence(pin_cpu_memory, offload_cfg, override, expected):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.module_residency import resolve_host_pin_memory
+    from vllm_omni.diffusion.offload_config import parse_diffusion_offload_config
+
+    od_config = SimpleNamespace(pin_cpu_memory=pin_cpu_memory, diffusion_offload_config=offload_cfg)
+    assert resolve_host_pin_memory(od_config, override=override) is expected
+    if offload_cfg is not None:
+        parsed_config = SimpleNamespace(
+            pin_cpu_memory=pin_cpu_memory,
+            diffusion_offload_config=parse_diffusion_offload_config(offload_cfg),
+        )
+        assert resolve_host_pin_memory(parsed_config, override=override) is expected

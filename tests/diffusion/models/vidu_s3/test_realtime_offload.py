@@ -36,6 +36,7 @@ def _pipeline(
     world_size=1,
     sm90=False,
     fp8="off",
+    pin_cpu_memory=None,
     pin_realtime_offload_memory=None,
 ):
     config = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig(ulysses_degree=world_size))
@@ -45,10 +46,10 @@ def _pipeline(
         stage_residency=residency,
         sm90_int8_kernel=sm90,
         fp8_linear=fp8,
-        pin_realtime_offload_memory=(
-            device.type == "cuda" if pin_realtime_offload_memory is None else pin_realtime_offload_memory
-        ),
     )
+    if pin_realtime_offload_memory is not None:
+        config.model_config["pin_realtime_offload_memory"] = pin_realtime_offload_memory
+    config.pin_cpu_memory = device.type == "cuda" if pin_cpu_memory is None else pin_cpu_memory
     monkeypatch.setattr(vidu, "get_local_device", lambda: device)
     pipe = vidu.ViduS3Pipeline(od_config=config)
     monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
@@ -171,7 +172,7 @@ def test_realtime_offload_falls_back_to_pageable_when_second_stage_pinning_fails
         monkeypatch,
         device,
         residency="auto" if device_type == "cpu" else "cpu_offload",
-        pin_realtime_offload_memory=True,
+        pin_cpu_memory=True,
     )
 
     original_pin = torch.Tensor.pin_memory
@@ -250,7 +251,7 @@ def test_realtime_offload_propagates_unrelated_cuda_errors(tmp_path, monkeypatch
         monkeypatch,
         torch.device("cpu"),
         residency="auto",
-        pin_realtime_offload_memory=True,
+        pin_cpu_memory=True,
     )
 
     if failure_point == "pin_memory":
@@ -281,11 +282,57 @@ def test_realtime_offload_propagates_unrelated_cuda_errors(tmp_path, monkeypatch
 
 
 @pytest.mark.cpu
-def test_realtime_offload_validates_pin_realtime_offload_memory_flag(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("pin_cpu_memory", "model_override", "expected_pin"),
+    [
+        (False, None, False),
+        (True, None, True),
+        (False, True, True),
+        (True, False, False),
+    ],
+)
+def test_realtime_offload_pin_memory_inheritance_and_override_precedence(
+    tmp_path, monkeypatch, mocker, pin_cpu_memory, model_override, expected_pin
+):
+    platform = mocker.MagicMock()
+    platform.is_cuda.return_value = True
+    platform.is_npu.return_value = False
+    platform.is_rocm.return_value = False
+    platform.get_device_memory.return_value = (20 << 30, 24 << 30)
+    monkeypatch.setattr(vidu, "current_omni_platform", platform)
+    monkeypatch.setattr(module_residency, "current_omni_platform", platform)
+
+    pin_calls = 0
+
+    def fake_pin(tensor: torch.Tensor, pin_device=None) -> torch.Tensor:
+        nonlocal pin_calls
+        del pin_device
+        pin_calls += 1
+        return tensor.detach().clone()
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fake_pin)
+
+    pipe = _pipeline(
+        tmp_path,
+        monkeypatch,
+        torch.device("cpu"),
+        residency="auto",
+        pin_cpu_memory=pin_cpu_memory,
+        pin_realtime_offload_memory=model_override,
+    )
+    assert pipe._pin_realtime_masters is expected_pin
+    pipe.load_weights(())
+    assert pipe._pin_realtime_masters is expected_pin
+    assert (pin_calls > 0) is expected_pin
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("bad_value", ["false", 0, 1])
+def test_realtime_offload_validates_pin_realtime_offload_memory_flag(tmp_path, monkeypatch, bad_value):
     config = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig(ulysses_degree=1))
     config.engine_backend = vidu.AR_ENGINE
     config.step_execution = config.streaming_output = True
-    config.model_config["pin_realtime_offload_memory"] = "false"
+    config.model_config["pin_realtime_offload_memory"] = bad_value
     monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
     with pytest.raises(ValueError, match="model_config.pin_realtime_offload_memory must be a boolean"):
         vidu.ViduS3Pipeline(od_config=config)

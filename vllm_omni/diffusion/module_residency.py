@@ -40,6 +40,37 @@ def set_tensor_storage(target: torch.Tensor, value: torch.Tensor) -> None:
         target.data = value
 
 
+def resolve_host_pin_memory(
+    od_config: Any,
+    *,
+    override: bool | None = None,
+) -> bool:
+    """Resolve effective host-memory pinning preference.
+
+    Precedence:
+    1. Explicit model override when not ``None``.
+    2. Explicit ``pin_memory`` in ``od_config.diffusion_offload_config`` when set.
+    3. ``od_config.pin_cpu_memory`` (defaulting to ``True`` when absent).
+    """
+    if override is not None:
+        return override
+    raw_offload_config = getattr(od_config, "diffusion_offload_config", None)
+    if raw_offload_config is not None:
+        from vllm_omni.diffusion.offload_config import (
+            ParsedDiffusionOffloadConfig,
+            parse_diffusion_offload_config,
+        )
+
+        parsed = (
+            raw_offload_config
+            if isinstance(raw_offload_config, ParsedDiffusionOffloadConfig)
+            else parse_diffusion_offload_config(raw_offload_config)
+        )
+        if parsed is not None and parsed.pin_memory is not None:
+            return parsed.pin_memory
+    return bool(getattr(od_config, "pin_cpu_memory", True))
+
+
 class BoundedAllocatorCache:
     """Retain reusable allocator blocks without monopolizing device memory.
 
@@ -724,4 +755,9 @@ class PinnedModuleStager:
         self._release_cache(force=force_cache_release)
 
 
-__all__ = ["BoundedAllocatorCache", "PinnedHostAllocationError", "PinnedModuleStager"]
+__all__ = [
+    "BoundedAllocatorCache",
+    "PinnedHostAllocationError",
+    "PinnedModuleStager",
+    "resolve_host_pin_memory",
+]
