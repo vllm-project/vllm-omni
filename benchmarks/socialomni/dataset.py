@@ -156,6 +156,8 @@ def _limit(samples: list[T], max_samples: int | None) -> list[T]:
     if max_samples is not None and max_samples < 0:
         raise ValueError("max_samples must be non-negative")
     selected = samples if max_samples is None else samples[:max_samples]
+    if not selected:
+        raise ValueError("SocialOmni has an empty selection. Check the annotations and --max-samples.")
     for sample in selected:
         if not Path(sample.video_path).is_file():
             raise FileNotFoundError(f"SocialOmni sample {sample.sample_id} video is missing: {sample.video_path}")

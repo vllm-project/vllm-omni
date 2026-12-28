@@ -174,6 +174,27 @@ steady-state performance, or GPU-runtime claim is made by this NPU recipe.
 Generated output is a functional example, not an independent ground-truth
 reference. Unqualified profiles remain outside this recipe's support claim.
 
+## Optional BF16 RMSNorm and Ulysses overlap
+
+Both options default to off. Set them consistently on all NPU ranks before
+startup. Pipeline settings take precedence over additional configuration
+and then environment variables.
+
+| Environment variable | Pipeline key | Effect when enabled |
+| --- | --- | --- |
+| `MAGI2_NPU_RMS_NORM_BF16=1` | `rms_norm_bf16` | Pass BF16 inputs directly to NPU RMSNorm when the output is also BF16. Gamma stays FP32. |
+| `MAGI2_ULYSSES_OVERLAP=1` | `ulysses_overlap` | Split eligible QKV heads into two chunks and overlap the second exchange with attention on the first. Requires Ulysses degree greater than one. |
+
+Overlap requires contiguous packed QKV with head counts divisible by twice
+the Ulysses group size. Unsupported layouts and graph capture use the
+ordinary path. On first use, ranks compare with the synchronous result
+and disable overlap for that layout on any mismatch. A full-world group
+uses CCU when HCCL supports the required options. Subgroups retain their
+original communicator. A partial communication failure retires the worker.
+
+These options are independent of the existing QKV and mHC fusion switches.
+Unset the variables and remove pipeline overrides to restore the defaults.
+
 ## Optional fused QKV post-processing on Ascend 950
 
 Set `MAGI2_NORM_ROPE=1` before starting the server to try the built-in Triton Ascend

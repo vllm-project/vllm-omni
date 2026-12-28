@@ -275,7 +275,9 @@ def test_ready_comment_runs_filtered_ready_without_declarations(monkeypatch, boo
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
 @pytest.mark.parametrize("suffix", ["", " ready"])
-def test_ready_comment_respects_ready_skip(monkeypatch, bootstrap, suffix):
+@pytest.mark.parametrize("declaration", [None, "missing-job"])
+def test_ready_comment_respects_ready_skip(monkeypatch, bootstrap, suffix, declaration):
+    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda *args: declaration)
     code, uploads, _ = _comment_upload(
         monkeypatch, bootstrap, f"/ci-{bootstrap.parent.name}{suffix}", changed_files=["docs/a.md"]
     )
@@ -377,9 +379,10 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
                 [
                     ("selected", "Simple Test | ready/Diffusion · Cache Test"),
                     ("old-head", "Simple Test"),
-                    ("invalid-job", "unknown-job"),
+                    ("missing", "unknown-job"),
+                    ("review-missing", "Simple Test | Entrypoints Test | Omni · Qwen3-Omni Test"),
                     ("invalid-job", "Simple Test | merge/Distributed Test"),
-                    ("invalid-job", "Simple Test | Distributed Test"),
+                    ("missing", "Simple Test | Distributed Test"),
                     ("invalid-job", "nightly/:full_moon: Entrypoint Test with H100"),
                 ],
             ),
@@ -390,7 +393,8 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
                     ("selected", "ready-platforms-test | ready/ready-npu-ipc-weight-sharing"),
                     ("old-head", "ready-platforms-test"),
                     ("invalid-job", "nightly/nightly-omni-performance-async-chunk"),
-                    ("invalid-job", "nightly-omni-performance-async-chunk"),
+                    ("missing", "nightly-omni-performance-async-chunk"),
+                    ("review-missing", "ready-platforms-test | ready/renamed-job"),
                 ],
             ),
         ]
@@ -441,6 +445,11 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
 
     def list_comments(request, *, timeout):
         if "/pulls/123/reviews?" in request.full_url:
+            if mode == "review-missing":
+                review = dict(comments[1], state="COMMENTED", submitted_at="2026-01-02T00:00:00Z")
+                return StringIO(json.dumps([review]))
+            return StringIO("[]")
+        if mode == "review-missing":
             return StringIO("[]")
         assert (
             request.full_url
@@ -459,6 +468,8 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     monkeypatch.setattr(
         upload_pipeline, "resolve_ci_context_from_git", lambda: CiContext(resolve_ci_decision(None), None)
     )
+    if mode in {"missing", "review-missing"}:
+        monkeypatch.setattr(upload_pipeline, "_render_test_pipeline", lambda *a, **kw: pytest.fail("partial selection"))
     rejected = mode == "invalid-job"
     assert upload_pipeline.main() == int(rejected)
     if mode == "selected":
@@ -501,6 +512,45 @@ def test_explicit_comment_skips_declaration_lookup(monkeypatch, bootstrap, body,
     (upload,) = uploads
     jobs = yaml.safe_load(upload)["steps"][-len(expected) :]
     assert [job.get("key") or job["label"].removesuffix(" · Shard %N/%t") for job in jobs] == expected
+
+
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+@pytest.mark.parametrize("multiple", [False, True])
+def test_explicit_missing_job_fails_without_fallback(monkeypatch, bootstrap, multiple, capsys):
+    platform = bootstrap.parent.name
+    valid = "Simple Test" if platform == "cuda" else "ready-platforms-test"
+    selector = f"{valid} | missing-job" if multiple else "missing-job"
+    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda *args: pytest.fail("unexpected lookup"))
+    code, uploads, _ = _comment_upload(monkeypatch, bootstrap, f"/ci-{platform} {selector}", declaration_ids="101")
+    assert code == 1
+    assert not uploads
+    assert "PR step matches 'missing-job'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+@pytest.mark.parametrize("missing_first", [True, False])
+@pytest.mark.parametrize(
+    ("invalid", "error"),
+    [
+        ("merge/Distributed Test", "must belong to the ready CI tier"),
+        ("nightly/job", "must belong to the ready CI tier"),
+        ("ambiguous", "multiple .* PR steps match"),
+    ],
+)
+def test_missing_declaration_job_cannot_mask_invalid_selector(
+    tmp_path, monkeypatch, bootstrap, missing_first, invalid, error
+):
+    platform = bootstrap.parent.name
+    ready = tmp_path / "ready.yml"
+    group = {"group": "Ready", "steps": [{"label": "ambiguous"}, {"label": "ambiguous"}]}
+    if platform == "cuda":
+        group["depends_on"] = "upload-ready-pipeline"
+    ready.write_text(yaml.safe_dump({"steps": [group]}), encoding="utf-8")
+    monkeypatch.setattr(upload_pipeline, "_comment_test_yaml", lambda *args: ready)
+
+    selector = f"missing-job | {invalid}" if missing_first else f"{invalid} | missing-job"
+    with pytest.raises(ValueError, match=error):
+        upload_pipeline._render_declared_ready_jobs(selector, bootstrap)
 
 
 @pytest.mark.parametrize("trigger", ["ready", "/ci-cuda", "/ci-cuda ready"])
