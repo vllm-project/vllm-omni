@@ -63,7 +63,7 @@ from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
 from vllm_omni.diffusion.distributed.member_batch import BatchMember, ExecutionBatch
 from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_rank
 from vllm_omni.diffusion.forward_context import bind_attention_schedule, set_forward_context
-from vllm_omni.diffusion.graph import warn_if_denoise_graph_unsupported
+from vllm_omni.diffusion.graph import release_pipeline_denoise_graphs, warn_if_denoise_graph_unsupported
 from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.types import InteractionPayload
 from vllm_omni.diffusion.mixfusion.scheduling import fits_chunk_budget
@@ -300,7 +300,17 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         payload_transfer_manager = OmniKVTransferManager.from_od_config(od_config)
         self.kv_transfer_manager = payload_transfer_manager if od_config.kv_transfer_config is None else None
         self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
+        connector_config = payload_transfer_manager.config.connector_config or {}
+        if connector_config.get("type") == "SharedMemoryConnector" and self.is_data_transfer_rank():
+            connector = payload_transfer_manager.connector
+            if connector is None or connector.health()["status"] != "healthy":
+                payload_transfer_manager.close()
+                stage_id = connector_config.get("stage_id", payload_transfer_manager.config.stage_id)
+                raise RuntimeError(f"Failed to initialize SharedMemoryConnector for diffusion stage {stage_id}")
         self._kv_connector = None
+        # Device-to-host stream owned by the native KV connector, created with
+        # it in ``set_kv_cache_config``.
+        self._kv_output_copy_stream: torch.Stream | None = None
         from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled
 
         self._kv_receive_progress = KVReceiveProgress() if native_prefetch_enabled(od_config) else None
@@ -437,7 +447,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
 
         if self.cache_backend is not None:
-            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION:
+            # A pipeline listed as cache-incompatible may still opt into Cache-DiT
+            # when it has its own prefix-KV handling across skipped blocks. Other
+            # backends (for example TeaCache) stay disabled for that model.
+            cache_dit_opt_in = isinstance(self.cache_backend, CacheDiTBackend) and bool(
+                getattr(self.pipeline, "supports_cache_dit", False)
+            )
+            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION and not cache_dit_opt_in:
                 logger.warning(
                     "Cache backend '%s' is not supported for %s; disabling cache acceleration.",
                     self.od_config.cache_backend,
@@ -601,8 +617,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             max_size=self.od_config.prompt_embed_cache_size,
         )
         resolved_offload = resolve_offload(self.od_config)
-        assert self.od_config.parallel_config.data_parallel_size is not None
-        dp_size = int(self.od_config.parallel_config.data_parallel_size)
+        data_parallel_size = self.od_config.parallel_config.data_parallel_size
+        if data_parallel_size is None:
+            raise TypeError("parallel_config.data_parallel_size must be an int, not None")
+        dp_size = int(data_parallel_size)
         if (
             enable_pec
             and dp_size > 1
@@ -623,12 +641,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         load_device = "cpu" if offload_enabled(self.od_config) else str(self.device)
 
-        # Built inline: ``load_class_methods`` executes this method with a
-        # whitelisted namespace, so module-level helpers are not reachable here.
-        if memory_pool_context_fn is None:
-            get_memory_context: Callable[[], AbstractContextManager[Any]] = nullcontext
-        else:
-            get_memory_context = partial(memory_pool_context_fn, "weights")
         # Load model within forward context
         weight_sharing_backend = None
         if shared_group is not None:
@@ -644,7 +656,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        with get_memory_context():
+        # Built inline: ``load_class_methods`` executes this method with a
+        # whitelisted namespace, so module-level helpers are not reachable here.
+        with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
             with DeviceMemoryProfiler() as m:
                 self.pipeline = model_loader.load_model(
                     load_device=load_device,
@@ -831,9 +845,20 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.diffusion_kv_backend.initialize_kv_cache(kv_cache_config)
         self.kv_cache_config = self.diffusion_kv_backend.kv_cache_config
         if self.od_config.kv_transfer_config is not None:
+            from vllm.v1.worker.gpu.async_utils import new_d2h_stream
             from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
-            self._kv_connector = ActiveKVConnector(self.vllm_config, self.diffusion_kv_backend.kv_caches_by_layer)
+            # The connector copies KV checksums off the compute stream, so it
+            # owns a dedicated device-to-host stream, as the native GPU runner
+            # does. Built once: a re-installed cache keeps the same stream.
+            if self._kv_output_copy_stream is None:
+                self._kv_output_copy_stream = new_d2h_stream(self.device)
+            self._kv_connector = ActiveKVConnector(
+                self.vllm_config,
+                self.diffusion_kv_backend.kv_cache_config,
+                self.diffusion_kv_backend.kv_caches_by_layer,
+                self._kv_output_copy_stream,
+            )
 
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
         from vllm_omni.diffusion.diffusion_kv.kv_connector import wait_for_kv_load
@@ -923,18 +948,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.prompt_embed_cache.clear()
 
     def release_captured_graphs(self) -> None:
-        """Drop every CUDA graph held for this model, wherever it is kept.
+        """Drop this model's graphs after the worker drains and before freeing weights.
 
-        Sleep level 2 discards the memory a capture was recorded against, so a
-        graph that outlives it replays over freed storage. The runner owns
-        compilation and execution resources, so it owns the release: a pipeline
-        that captures graphs of its own implements ``release_captured_graphs``
-        and is collected here, instead of every caller having to know which
-        pipelines have one.
+        Release the pipeline's standard denoise runner here. Its optional
+        ``release_captured_graphs`` hook handles any additional graphs.
         """
         runners = getattr(self, "graph_runners", None)
         if runners is not None:
             runners.clear()
+        release_pipeline_denoise_graphs(self.pipeline)
         release = getattr(self.pipeline, "release_captured_graphs", None)
         if callable(release):
             release()
@@ -1083,6 +1105,43 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 sampling_params=sampling_params,
             )
         return output
+
+    def _maybe_empty_cache_before_stage_end(
+        self,
+        reqs: Sequence[OmniDiffusionRequest | StepRequestState],
+        outputs: Sequence[DiffusionOutput],
+    ) -> None:
+        """Release idle blocks once for a batch or a finished stepwise request.
+
+        Pair each request with its prepared output. A runtime error during
+        optional cleanup must not discard a completed output.
+        """
+        additional_config = getattr(self.od_config, "additional_config", None) or {}
+        if additional_config.get("empty_cache_before_stage_end") is not True:
+            return
+        completed = [
+            req.request_id
+            for req, output in zip(reqs, outputs, strict=True)
+            if not OmniDiffusionRequest.is_dummy_run_request_id(req.request_id)
+            and not output.aborted
+            and output.error is None
+        ]
+        if not completed:
+            return
+        start = time.perf_counter()
+        try:
+            current_omni_platform.empty_cache()
+        except RuntimeError as exc:
+            logger.warning(
+                "Stage %s cache release failed before handoff for %s: %s", self.od_config.stage_id, completed, exc
+            )
+            return
+        logger.info(
+            "Stage %s empty_cache_before_stage_end completed for %s in %.3f ms",
+            self.od_config.stage_id,
+            completed,
+            (time.perf_counter() - start) * 1000,
+        )
 
     def _runner_output_from_outputs(
         self,
@@ -1290,6 +1349,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             ):
                 cache_summary(self.pipeline, details=True)
 
+        self._maybe_empty_cache_before_stage_end(reqs, outputs)
         self._maybe_send_stage_payload(reqs, outputs)
 
         return self._runner_output_from_outputs(reqs, outputs)
@@ -2091,6 +2151,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 else req.denoise_completed
                             )
                             if finished and result is not None:
+                                self._maybe_empty_cache_before_stage_end([req], [result])
                                 self._maybe_send_stage_payload([req], [result])  # type: ignore[list-item]
                             runner_output_list.append(
                                 RunnerOutput(

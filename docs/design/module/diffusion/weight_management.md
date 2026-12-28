@@ -59,3 +59,36 @@ at the next round so all replica ranks fail together within bounded timeout.
 branches must be registered under
 `tests/diffusion/weight_management/coexistence/sites/` without expanding frozen
 allowlists.
+
+## Offload policy and legacy translation
+
+`weight_management/policy.py` parses a preset or a policy document into
+immutable selectors. This API operates on explicit inputs. It does not
+activate a backend, allocate weights or change the CLI defaults.
+
+Across sources, a non-null preset or document replaces the lower choice.
+A null policy key leaves that choice in place. Use the preset `none` to
+disable offload explicitly. This differs from a null component in a document.
+
+For example, the following document selects module offload for DiT components
+and excludes the component named `auxiliary`.
+
+```json
+{"components": {"dit": {"mode": "module"}, "auxiliary": null}}
+```
+
+`resolve_selection()` applies name overrides before role defaults and preserves
+declaration order. A named setting replaces the entire role setting. Local
+unmatched keys are returned to the caller for replica-wide validation.
+Malformed documents raise `ConfigError`. Incompatible component selections,
+including HSDP-managed components, raise `PlanningError`.
+
+The legacy offloader and policy translator share the structured config parser
+in `diffusion/offload_config.py`. Legacy imports remain available from
+`offloader.config`. Legacy distributed resident counts are resolved once the
+pipeline class is known, including inherited resident paths. See `tests/diffusion/weight_management/policy/` for
+precedence, translation and schema checks.
+
+The [JSON schema](../../../user_guide/diffusion/diffusion-offload-policy.schema.json)
+describes policy documents. The runtime parser also enforces Python integer
+types for counts, where JSON Schema accepts integral floats.

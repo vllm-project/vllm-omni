@@ -604,8 +604,12 @@ unless noted; 4× NVIDIA H200):
 
 ## Known Limitations
 
-- Cache acceleration backends (`cache_dit`, `tea_cache`) are not supported;
-  `QwenImage21Pipeline` is registered in `_NO_CACHE_ACCELERATION`.
+- Cache-DiT is supported through the pipeline's `supports_cache_dit` opt-in
+  and the full-forward path; it preserves the transformer's built-in prefix KV
+  cache. TeaCache remains unsupported, and step execution cannot be combined
+  with a diffusion cache backend. While Cache-DiT is active, CUDA decode graphs
+  are bypassed and model-level CPU offload does not retain fixed DiT staging
+  for them.
 - Ulysses sequence parallelism is wired; ring attention is not a supported path.
   A short H200 smoke (1024×1024, 8 steps, seed 42, true CFG 1.0, eager) finished:
   Ulysses SP=2 vs SP=1 is **46.5 dB**. That size's target length is divisible by 4,

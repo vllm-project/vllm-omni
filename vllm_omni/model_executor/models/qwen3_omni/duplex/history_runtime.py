@@ -107,7 +107,7 @@ class QwenHistoryRuntime:
                 f"Unknown Qwen history_limits keys {', '.join(sorted(map(repr, unknown)))}. "
                 f"Update the deployment overlay using {HISTORY_MIGRATION_GUIDE}."
             )
-        self.limits = HistoryLimits(**options)
+        self.limits = HistoryLimits.from_options(options)
         self.processor: ProcessorMixin | None = None
         self.max_model_len = 0
         self.max_audio = self.limits.max_audio_items
@@ -130,15 +130,6 @@ class QwenHistoryRuntime:
                 self.max_images = image_limit if image_cap is None else min(image_cap, image_limit)
         if not self.uses_budgeted_renderer:
             return
-        trigger = self.limits.compression_trigger_tokens
-        if trigger is not None and trigger >= self.max_model_len:
-            logger.warning(
-                "Qwen compression_trigger_tokens=%d reaches or exceeds stage 0 max_model_len=%d. "
-                "Foreground requests may omit earlier turns before compression starts. "
-                "Leave room for memory, the current input and generated output.",
-                trigger,
-                self.max_model_len,
-            )
         if self.max_model_len <= self.limits.max_dialogue_summary_tokens:
             raise DuplexRuntimeConfigError(
                 "Qwen history requires max_dialogue_summary_tokens below stage 0 max_model_len"
@@ -151,6 +142,33 @@ class QwenHistoryRuntime:
             raise DuplexRuntimeConfigError(
                 "Qwen visual history requires max_visual_summary_tokens below stage 0 max_model_len"
             )
+        trigger = self.limits.compression_trigger_tokens
+        if trigger is not None and trigger >= self.max_model_len:
+            logger.warning_once(
+                "Qwen compression_trigger_tokens=%d reaches or exceeds stage 0 max_model_len=%d. "
+                "Foreground requests may omit earlier turns before compression starts. "
+                "Leave room for memory, the current input and generated output.",
+                trigger,
+                self.max_model_len,
+            )
+        logger.info_once(
+            "Qwen history policy=%s max_model_len=%d compression_trigger_tokens=%s "
+            "keep_recent_dialogue_tokens=%s keep_recent_image_tokens=%s dialogue_input_tokens_per_summary=%s "
+            "summary_target_tokens=%d max_dialogue_summary_tokens=%d max_visual_summary_tokens=%d "
+            "visual_summaries_per_merge=%d recent_messages=%s chunk_messages=%s",
+            type(self.policy).__name__,
+            self.max_model_len,
+            trigger,
+            self.limits.keep_recent_dialogue_tokens,
+            self.limits.keep_recent_image_tokens,
+            self.limits.dialogue_input_tokens_per_summary,
+            self.limits.dialogue_target_tokens,
+            self.limits.max_dialogue_summary_tokens,
+            self.limits.max_visual_summary_tokens,
+            self.limits.visual_summaries_per_merge,
+            self.limits.recent_messages,
+            self.limits.chunk_messages,
+        )
 
     @property
     def uses_budgeted_renderer(self) -> bool:

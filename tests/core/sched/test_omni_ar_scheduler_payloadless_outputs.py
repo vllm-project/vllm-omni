@@ -15,6 +15,7 @@ from vllm.v1.metrics.stats import IterationStats, LoRARequestStates, RequestStat
 from vllm.v1.request import Request, RequestStatus
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler, _holds_payloadless_outputs
 from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
+from vllm_omni.engine import OmniEngineCoreOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 
 # isort: on
@@ -76,6 +77,59 @@ def _step(
     sched._update_request_with_output = _update
     outputs = OmniARScheduler.update_from_output(sched, scheduler_output, model_runner_output)
     return list(outputs[request.client_index].outputs) if request.client_index in outputs else []
+
+
+@pytest.fixture
+def middle_stage(audio_scheduler):
+    request, sched = audio_scheduler
+    config = sched.vllm_config.model_config
+    config.async_chunk = True
+    config.final_output = False
+    config.stage_connector_config = {"extra": {"role": "receiver"}}
+    config.custom_process_next_stage_input_func = "pipeline.send_chunk"
+    sched._hold_payloadless_outputs = _holds_payloadless_outputs(config)
+    return request, sched
+
+
+@pytest.mark.parametrize("fast_decode", [False, True])
+def test_async_middle_stage_preserves_client_payload(mocker, middle_stage, fast_decode) -> None:
+    request, sched = middle_stage
+    sched.collect_stats = False
+    step = partial(_step, mocker, sched, request, fast_decode=fast_decode)
+    hidden = torch.arange(12).reshape(3, 4)
+    (first,) = step(1, {"teacher_hidden_states": hidden})
+    assert first.multimodal_output["teacher_hidden_states"] is hidden
+    assert first.prefill_stats is not None
+    assert step(2, {}) == []
+    (last,) = step(3, None, stop=True)
+    assert last.finish_reason is FinishReason.STOP
+    assert last.num_generation_tokens == 3
+
+
+@pytest.mark.parametrize("fast_decode", [False, True])
+@pytest.mark.parametrize("collect_stats", [False, True])
+def test_async_middle_stage_preserves_step_metrics(mocker, middle_stage, fast_decode, collect_stats) -> None:
+    request, sched = middle_stage
+    sched.collect_stats = collect_stats
+    stats = IterationStats()
+    request_stats = RequestStateStats(arrival_time=100.0)
+    lora_states = LoRARequestStates()
+    emitted: list[OmniEngineCoreOutput] = []
+    for token, timestamp in enumerate((100.01, 100.03, 100.06), start=1):
+        for output in _step(mocker, sched, request, token, {}, stop=token == 3, fast_decode=fast_decode):
+            if collect_stats:
+                stats.iteration_timestamp = timestamp
+                stats.update_from_output(output, timestamp, not emitted, request_stats, lora_states, None)
+            emitted.append(output)
+
+    assert emitted[-1].finish_reason is FinishReason.STOP
+    assert emitted[-1].num_generation_tokens == 3
+    if collect_stats:
+        assert stats.num_generation_tokens == 3
+        assert stats.time_to_first_tokens_iter == pytest.approx([0.01])
+        assert stats.inter_token_latencies_iter == pytest.approx([0.02, 0.03])
+    else:
+        assert [output.new_token_ids for output in emitted] == [[3]]
 
 
 @pytest.mark.parametrize("fast_decode", [False, True])
