@@ -46,7 +46,9 @@ stages:
 
 ## Behavior and limitations
 
-- Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
+- The shared Wan fast path supports CUDA, XPU and MUSA. On Ascend,
+  [Vidu S3 Avatar Mini](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend.md#avatar-mini-vae-on-ascend-a2)
+  can opt in per VAE instance. Other Wan VAEs on Ascend retain the reference forwards.
 - The fast path is installed once per VAE instance when the pipeline is
   initialized (or when a lazy-loading pipeline such as `ViduS3Pipeline` loads
   its VAE codec). In `ViduS3Pipeline`, it is enabled by default for single-GPU

@@ -57,7 +57,7 @@ configured consumer-side input function remains active.
 ## Processor hook contract
 
 The producing runner invokes the producer hooks through
-`worker_v2/omni_data_plane.py` and
+`worker/omni_data_plane.py` and
 `distributed/omni_connectors/model_runner/omni_connector_payload_transport.py`.
 
 | Hook | Signature (Qwen3-Omni) | Returns |

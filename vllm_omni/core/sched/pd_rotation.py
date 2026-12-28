@@ -104,7 +104,7 @@ class LocalPDRotator:
             num_new_tokens = min(num_new_tokens, threshold)
         if not config.enable_chunked_prefill and num_new_tokens > budget:
             return None
-        return max(0, scheduler._reserve_prefill_lookahead(request, computed, min(num_new_tokens, budget)))
+        return max(0, scheduler._clip_prefill_chunk_end(request, computed, min(num_new_tokens, budget)))
 
     @staticmethod
     def _has_free_slot(scheduler: OmniARScheduler) -> bool:

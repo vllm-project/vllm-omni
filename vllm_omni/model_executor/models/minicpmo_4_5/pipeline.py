@@ -88,6 +88,7 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="llm",
+            duplex_verifier_method="dspark",
             worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
@@ -160,6 +161,7 @@ MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="llm",
+            duplex_verifier_method="dspark",
             worker_cls_by_platform={"npu": MINICPMO_NPU_AR_WORKER},
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),

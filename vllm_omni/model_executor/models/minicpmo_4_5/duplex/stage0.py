@@ -317,6 +317,7 @@ class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
     _reuse_running_vision = False
+    _backend_text_opens_turn = True
     unit_token_id: int = -1
     unit_end_token_id: int = -1
     listen_token_id: int = -1
@@ -1166,11 +1167,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         # frames accompanying silent audio must retain the OMNI speech gate:
         # otherwise every frame can re-open a completed conversation turn.
         if append_identity is None or state.pending_speech_append_identity != append_identity:
-            if has_text or text_token_ids:
+            if has_text or (text_token_ids and self._backend_text_opens_turn):
                 # Restore the previous window first, then apply this unit's text once.
                 state.observe_text_prefill(force_listen=force_listen, backend_result=bool(text_token_ids))
                 state.pending_speech_append_identity = append_identity
-            elif is_speech or (vision_only and num_frames) or prepend_text_token_ids:
+            elif is_speech or (vision_only and num_frames) or prepend_text_token_ids or text_token_ids:
                 state.pending_speech_context = True
                 state.pending_speech_append_identity = append_identity
         if interruption:
@@ -2347,6 +2348,9 @@ class MiniCPMO45Stage0DuplexRuntime:
             if callable(get_hidden) and vpm is not None:
                 yield get_hidden, vpm
 
+    def _vision_block_length(self, grid: torch.Tensor) -> int:
+        return MiniCPMO45DuplexPolicy.VISION_EMBEDS_PER_FRAME
+
     def _encode_processed_vision_batch(self, processed: list[Any]) -> list[list[torch.Tensor]] | None:  # BatchFeature
         """Encode every slice of the ``processed`` frames in one vision-tower call."""
         for get_hidden, vpm in self._vision_encoders():
@@ -2374,14 +2378,17 @@ class MiniCPMO45Stage0DuplexRuntime:
                 tgt_sizes = torch.cat(flat_tgt, dim=0).to(device="cpu", dtype=torch.int64)
                 with torch.no_grad():
                     hidden = get_hidden({"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes})
-            except Exception:  # noqa: BLE001 - prefill fails with a reason
+            except Exception:
+                logger.exception("Duplex vision encoding failed")
                 return None
-            expected = MiniCPMO45DuplexPolicy.VISION_EMBEDS_PER_FRAME
             embed_dtype = self._token_embedding_dtype()
             out: list[torch.Tensor] = []
-            for block in hidden:
+            if len(hidden) != len(tgt_sizes):
+                return None
+            for block, grid in zip(hidden, tgt_sizes, strict=True):
                 block_2d = self._as_2d_tensor(block)
-                if int(block_2d.shape[0]) != expected:
+                if int(block_2d.shape[0]) != self._vision_block_length(grid):
+                    logger.error("Duplex vision grid %s produced %d rows", grid, block_2d.shape[0])
                     return None
                 if embed_dtype is not None and block_2d.dtype != embed_dtype:
                     block_2d = block_2d.to(dtype=embed_dtype)
@@ -2426,7 +2433,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                     out.append(process_image([frame], max_slice_nums=max_slices))
                 else:
                     out.append(fast.process(frame, max_slices))
-            except Exception:  # noqa: BLE001 - prefill fails with a reason
+            except Exception:
+                logger.exception("Duplex vision preprocessing failed")
                 return None
         return out
 

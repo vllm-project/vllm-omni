@@ -439,6 +439,14 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         return _DIFFUSION_PACKED_MODULES_MAPPING.get(model_class.__name__, None)
 
     @classmethod
+    def validate_diffusion_attn_backend(cls, selected_backend: str) -> None:
+        from vllm_omni.platforms.npu._310p import is_310p
+
+        if selected_backend.upper() in ("FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB") and is_310p():
+            raise ValueError("FLASH_ATTN is not supported on Ascend 310P; select TORCH_SDPA instead.")
+        super().validate_diffusion_attn_backend(selected_backend)
+
+    @classmethod
     def get_diffusion_attn_backend_cls(
         cls,
         selected_backend: str | None,
