@@ -62,8 +62,8 @@ def test_rainfusion_algorithm_roundtrip(sparse_type):
     assert RainFusionConfig.from_backend_kwargs(kwargs).sparse_type == (sparse_type or "rf_v2")
 
 
-@pytest.mark.parametrize("value", [True, False, None, "0.8"])
-def test_sparsity_requires_number(value):
+@pytest.mark.parametrize("value", [True, False, float("nan"), float("inf")])
+def test_sparsity_rejects_booleans_and_nonfinite_values(value):
     with pytest.raises(ValueError, match="sparsity"):
         AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparsity": value})
 

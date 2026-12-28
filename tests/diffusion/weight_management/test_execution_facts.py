@@ -10,9 +10,11 @@ import pytest
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.offloader.config import (
+    DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
     any_selected_component_uses_allgather,
+    host_weight_runtime_enabled,
     offload_enabled,
     resolve_offload,
     resolve_offload_strategy,
@@ -68,6 +70,12 @@ def test_legacy_execution_facts_match_original_expressions(kwargs):
         whole_component_offload=resolve_offload_strategy(cfg) is OffloadStrategy.MODEL_LEVEL,
         requires_version_counters=resolved.strategy
         in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE),
+        layerwise=resolved.strategy in (OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE),
+        distributed_layerwise=resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        dit_only=resolved.components == {DIT_COMPONENT},
+        pin_memory=resolved.pin_memory,
+        resident_layers=resolved.resident_layers,
+        host_runtime=host_weight_runtime_enabled(cfg),
     )
     assert execution_offload_facts(cfg) == expected
 

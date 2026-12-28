@@ -58,6 +58,12 @@ class ExecutionOffloadFacts:
     text_encoder_allgather: bool
     whole_component_offload: bool
     requires_version_counters: bool = False
+    layerwise: bool = False
+    distributed_layerwise: bool = False
+    dit_only: bool = False
+    pin_memory: bool = True
+    resident_layers: int = 0
+    host_runtime: bool = False
 
 
 class LoadState(enum.Enum):

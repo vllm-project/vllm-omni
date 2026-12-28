@@ -106,9 +106,6 @@ def _swapping_pipeline(monkeypatch, layers):
     pipe.od_config = SimpleNamespace(pin_cpu_memory=True)
     pipe.device_str, pipe._keep_encoder, pipe._keep_codecs, pipe._hsdp_dp = "xpu:0", False, False, False
     pipe.text_encoder = pipeline._Magi2StagedComponent(torch.nn.Linear(1024, 1024), "xpu:0", pin_memory=True)
-    monkeypatch.setattr(
-        pipeline, "resolve_offload", lambda config: SimpleNamespace(strategy=pipeline.OffloadStrategy.NONE)
-    )
     monkeypatch.setattr(pipeline, "_ENCODER_HEADROOM_BYTES", 0)
     monkeypatch.setattr(pipeline.current_omni_platform, "get_free_memory", lambda device: 0)
     return pipe

@@ -15,12 +15,12 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
+from vllm_omni.diffusion.component_staging import execution_offload_facts
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.component_staging import OffloadPlan
     from vllm_omni.diffusion.data import OmniDiffusionConfig
-    from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
     from vllm_omni.lora.capability import MergedLoRASpec
 
     from .configuration import Magi2Config
@@ -129,8 +129,7 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
     hsdp = bool(getattr(parallel, "use_hsdp", False))
     sp = int(getattr(parallel, "sequence_parallel_size", 1) or 1)
     tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
-    placement = resolve_offload(od_config)
-    strategy = placement.strategy
+    placement = execution_offload_facts(od_config)
     online, offline = _quantization_mode(od_config.quantization_config)
     quantized = online or offline
     if offline == "fp8":
@@ -142,10 +141,10 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
         raise ValueError("MAGI-2 does not support adapters on routed expert banks")
     if lora == "startup-merge" or (getattr(od_config, "lora_path", None) and lora != "merged"):
         raise ValueError("MAGI-2 accepts dense PEFT adapters only with lora_application=merged")
-    if lora == "merged" and (quantized or hsdp or strategy is not OffloadStrategy.NONE):
+    if lora == "merged" and (quantized or hsdp or placement.enabled):
         raise ValueError("MAGI-2 merged LoRA requires resident, unquantized weights without HSDP")
     if hsdp:
-        if tp != 1 or strategy is not OffloadStrategy.NONE:
+        if tp != 1 or placement.enabled:
             raise ValueError("MAGI-2 HSDP requires TP1 without offload")
         if getattr(od_config, "enable_broadcast_weight_load", False):
             raise ValueError("MAGI-2 HSDP cannot broadcast worker-local expert and codec weights")
@@ -156,17 +155,17 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
             raise ValueError("Pre-sharded MAGI-2 HSDP needs SP1; distributed MoE banks require the full loader")
         if sp == 1 and not pre_sharded:
             raise ValueError("Use --hsdp-weight-load-strategy pre_sharded for MAGI-2 SP1 to avoid full host replicas")
-    if strategy is OffloadStrategy.NONE:
+    if not placement.enabled:
         return
     if quantized == "mxfp8" and flashinfer_precision(od_config) is None:
         raise ValueError("MAGI-2 online mxfp8 does not support offload yet")
-    if strategy not in (OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE):
+    if not placement.layerwise:
         raise ValueError("MAGI-2 offload supports layerwise DiT blocks only; auxiliaries are staged separately")
-    if placement.components != {DIT_COMPONENT}:
+    if not placement.dit_only:
         raise ValueError("MAGI-2 offload requires the DiT alone; the encoder already uses model-owned staging")
-    if strategy is OffloadStrategy.LAYER_WISE and sp * tp > 1:
+    if not placement.distributed_layerwise and sp * tp > 1:
         raise ValueError("Multi-rank MAGI-2 requires distributed layerwise offload with --dlo-no-use-allgather")
-    if strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and placement.uses_allgather(DIT_COMPONENT):
+    if placement.distributed_layerwise and placement.weight_collectives:
         raise ValueError(
             "MAGI-2 DLO ranks own different expert banks. Use --dlo-no-use-allgather for rank-local offload."
         )
@@ -192,7 +191,7 @@ def validate_flashinfer_moe(od_config: OmniDiffusionConfig, precision: str = "bf
         or od_config.lora_path
         or od_config.enable_sleep_mode
         or od_config.enable_broadcast_weight_load
-        or od_config.host_weight_runtime_mode != "disabled"
+        or execution_offload_facts(od_config).host_runtime
     ):
         raise ValueError("FlashInfer MAGI-2 requires immutable BF16 source weights on every rank")
     if precision not in ("bf16", "fp8", "mxfp8", "nvfp4"):
@@ -250,12 +249,8 @@ def resident_offload_plan(
         raise ValueError("magi2_dlo_striped requires magi2_dlo_retain_resident")
     if not retain and not plan.mmap_cache_bytes:
         return plan
-    placement = resolve_offload(od_config)
-    local_dit = (
-        placement.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
-        and placement.components == {DIT_COMPONENT}
-        and not placement.uses_allgather(DIT_COMPONENT)
-    )
+    placement = execution_offload_facts(od_config)
+    local_dit = placement.distributed_layerwise and placement.dit_only and not placement.weight_collectives
     if striped and not placement.pin_memory:
         raise ValueError("magi2_dlo_striped requires pinned rank-local weights")
     if plan.mmap_cache_bytes:
@@ -265,7 +260,7 @@ def resident_offload_plan(
             or not placement.pin_memory
             or getattr(parallel, "tensor_parallel_size", 1) != 1
             or getattr(parallel, "use_hsdp", False)
-            or getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled"
+            or placement.host_runtime
         ):
             raise ValueError("magi2_dlo_cache_gib requires pinned TP1 rank-local DLO with checkpoint mmap")
     if retain and (not local_dit or placement.resident_layers <= 0):

@@ -45,6 +45,13 @@ import torch.nn as nn
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
+from vllm_omni.diffusion.component_staging import (
+    BackingKind,
+    OffloadPlan,
+    PinnedModuleStager,
+    execution_offload_facts,
+    stage_for_component,
+)
 from vllm_omni.diffusion.data import AttentionSpec, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import (
@@ -53,10 +60,6 @@ from vllm_omni.diffusion.models.interface import (
     SupportsComponentDiscovery,
 )
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
-from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
-from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
-from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
 )
@@ -680,7 +683,7 @@ class Magi2VideoPipeline(
                     fused_rms_norm=not self.deterministic and current_omni_platform.is_cuda(),
                     reference_scale=self.deterministic,
                 )
-        pin_memory = bool(getattr(od_config, "pin_cpu_memory", True))
+        pin_memory = execution_offload_facts(od_config).pin_memory
         self.text_encoder = _Magi2StagedComponent(text_encoder, self.device_str, pin_memory=pin_memory)
         self.image_vae = _Magi2StagedComponent(image_vae, self.device_str, pin_memory=pin_memory)
         self.video_decoder = _Magi2StagedComponent(video_decoder, self.device_str, pin_memory=pin_memory)
@@ -781,33 +784,25 @@ class Magi2VideoPipeline(
         """Move just enough trailing DiT layers to the host when the encoder does not fit beside them."""
         if not current_omni_platform.is_xpu() or self._keep_encoder or self._hsdp_dp:
             return None
-        if resolve_offload(self.od_config).strategy is not OffloadStrategy.NONE:
+        placement = execution_offload_facts(self.od_config)
+        if placement.enabled:
             return None
         if self._encoder_swap is not None:
             self._encoder_swap.offload()
             return self._encoder_swap
 
-        def size(module: nn.Module) -> int:
-            return sum(t.nbytes for t in (*module.parameters(), *module.buffers()))
-
-        current_omni_platform.empty_cache()
-        device = torch.device(self.device_str)
-        missing = size(self.text_encoder.module) + _ENCODER_HEADROOM_BYTES
-        missing -= current_omni_platform.get_free_memory(device)
-        layers: list[nn.Module] = []
-        for layer in reversed(self.transformer.block.layers):
-            if missing <= 0:
-                break
-            layers.append(layer)
-            missing -= size(layer)
-        if not layers:
-            return None
-        logger.info("MAGI-2 swaps %d DiT layers to the host while the text encoder runs", len(layers))
-        for module in nn.ModuleList(layers).modules():
+        def prepare(module: nn.Module) -> None:
             if getattr(module, "online_mxfp8", False):
                 module.pack_mxfp8_experts()
-        self._encoder_swap = PinnedModuleStager(layers, device, pin_memory=bool(self.od_config.pin_cpu_memory))
-        current_omni_platform.empty_cache()
+
+        self._encoder_swap = stage_for_component(
+            self.transformer.block.layers,
+            self.text_encoder.module,
+            torch.device(self.device_str),
+            _ENCODER_HEADROOM_BYTES,
+            pin_memory=placement.pin_memory,
+            prepare=prepare,
+        )
         return self._encoder_swap
 
     def _broadcast_object(self, value: Any) -> Any:
@@ -1275,7 +1270,7 @@ class Magi2VideoPipeline(
         else:
             with self._component_on_device(self.image_vae) as vae:
                 video = vae.decode_video(latent[None].to(self.device_str, torch.float32))[0]
-        return _video_to_host(video, pin_memory=self.od_config.pin_cpu_memory, tail=tail)
+        return _video_to_host(video, pin_memory=execution_offload_facts(self.od_config).pin_memory, tail=tail)
 
     def _decode_audio(self, latent: torch.Tensor) -> np.ndarray | None:
         """``[A, 64]`` latent -> ``[S, 2]`` float32 waveform at 44.1 kHz."""
