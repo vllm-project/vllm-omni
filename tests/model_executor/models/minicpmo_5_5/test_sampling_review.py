@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""CPU regression tests for MiniCPM-o 5.5 Stage 0."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
+    MiniCPMO45OmniForConditionalGeneration as Base,
+)
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import DuplexOptions
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tool_sampling import SlotDecoder
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+SAMPLER = UnitSampler(0, 1, 2, 3, (10,), frozenset(range(4)))
+DECODER = SlotDecoder(4, 5, 6, 7, frozenset({8}), abort=9)
+
+
+@pytest.fixture
+def model():
+    pytest.importorskip("vllm.model_executor.models.minicpmo5_5", exc_type=ModuleNotFoundError)
+    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import MiniCPMO55OmniForConditionalGeneration as Thinker
+
+    model = Thinker.__new__(Thinker)
+    torch.nn.Module.__init__(model)
+    model.unit_sampler = SAMPLER
+    model.slot_decoder = DECODER
+    model._minicpmo45_native_duplex_token_ids_cache = dict(
+        unit_token_id=13, listen_token_id=0, speak_token_id=1, chunk_eos_token_id=2, turn_eos_token_id=3
+    )
+    sessions = {
+        name: SimpleNamespace(
+            options=DuplexOptions(slot_protocol=tools),
+            tools_enabled=tools,
+            current_turn_ended=True,
+            generated_tokens=[],
+            pending_terminator_token=6,
+        )
+        for name, tools in (("plain", False), ("tool", True))
+    }
+    model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(
+        sessions=sessions, image_start_token_id=20, image_end_token_id=21
+    )
+    model._minicpmo45_duplex_row_sessions = {0: "plain", 1: "tool"}
+    return model
+
+
+@pytest.mark.parametrize("budget", [3, 24])
+def test_spoken_budget(budget):
+    ids = [1]
+    opts = DuplexOptions(temperature=0, max_new_speak_tokens_per_chunk=budget)
+    while ids[-1] != 2 and len(ids) <= budget:
+        ids.append(DECODER.sample(torch.arange(12).float(), ids, SAMPLER, opts, None))
+    assert ids == [1] + [11] * (budget - 2) + [2]
+
+
+@pytest.mark.parametrize("row", [0, 1])
+def test_same_spoken_limit_with_and_without_tools(model, row):
+    state = model._minicpmo45_duplex_state_for_row(row)
+    state.options = DuplexOptions(temperature=0, max_new_speak_tokens_per_chunk=3, slot_protocol=bool(row))
+    meta = SimpleNamespace(output_token_ids=[[1], [1]], generators={})
+    scores = torch.zeros(12)
+    scores[[0, 1]] = 100
+    scores[11] = 20
+    assert model._sample_unit(scores, meta, row) == 11
+    meta.output_token_ids[row].append(11)
+    assert model._sample_unit(scores, meta, row) == SAMPLER.chunk_eos
+    meta.output_token_ids[row] = [SAMPLER.speak]
+    scores[SAMPLER.turn_eos] = 200
+    assert model._sample_unit(scores, meta, row) == SAMPLER.turn_eos
+    meta.output_token_ids[row].append(SAMPLER.turn_eos)
+    assert model._sample_unit(scores, meta, row) == SAMPLER.chunk_eos
+
+
+@pytest.mark.parametrize("prefix", [[1], [1, 2, 4, 5]])
+def test_slot_masks(prefix):
+    scores = torch.zeros(12)
+    scores[[0, 1, 4, 5, 6, 7, 10]] = 100
+    if len(prefix) == 1:
+        scores[[8, 9]] = 100
+    else:
+        scores[[2, 3]] = 100
+    scores[11] = 20
+    assert DECODER.sample(scores, prefix, SAMPLER, DuplexOptions(top_k=1), None) == 11
+
+
+@pytest.mark.parametrize("missing", [None, 99])
+def test_missing_marker(missing):
+    tokenizer = SimpleNamespace(
+        unk_token_id=99, convert_tokens_to_ids=lambda s: missing if s == "</ai_non_spoken_slot>" else 1
+    )
+    with pytest.raises(ValueError, match="ai_non_spoken_slot"):
+        SlotDecoder.from_tokenizer(tokenizer)
+
+
+def test_silent_turn(model):
+    row = DuplexSamplingRow(0, "r", "plain", 1, {"is_speech": False}, None)
+    scores = torch.zeros(1, 12)
+    meta = SimpleNamespace(output_token_ids=[[]], generators={})
+
+    def step():
+        model.prepare_duplex_sampling(scores, meta, (row,))
+        output = model._sample_minicpmo45_native_duplex_stage0(scores, meta, duplex_rows=[0])
+        meta.output_token_ids[0].append(output.sampled_token_ids.item())
+
+    step()
+    scores[0, 3] = 100
+    step()
+    assert model._minicpmo45_duplex_state_for_row(0).current_turn_ended
+    scores[0, 11] = 200
+    step()
+    assert meta.output_token_ids == [[1, 3, 2]]
+
+
+def test_mixed_lookahead(model):
+    meta = SimpleNamespace(output_token_ids=[[2, -1], [1, 2, 4, 5, 8, 6, -1]], generators={})
+    scores = torch.arange(12).float().repeat(2, 1)
+
+    def step():
+        return (
+            model._sample_minicpmo45_native_duplex_stage0(scores, meta, duplex_rows=[0, 1])
+            .sampled_token_ids.flatten()
+            .tolist()
+        )
+
+    assert step() == [2, 6]
+    state = model._minicpmo45_duplex_state_for_row(1)
+    meta.output_token_ids[1] = [1, 2, 4, 5]
+    assert step() == [2, 11]
+    assert state.pending_terminator_token is None
+    assert state.generated_tokens == []
+    meta.output_token_ids[1].append(8)
+    assert step() == [2, 6]
+    assert state.pending_terminator_token == 6
+
+
+def test_tool_spoken_penalties(model):
+    state = model._minicpmo45_duplex_state_for_row(1)
+    state.options = DuplexOptions(temperature=0, repetition_penalty=2, length_penalty=2, repetition_window_size=1)
+    state.generated_tokens = [11]
+    scores = torch.zeros(13)
+    scores[[3, 11, 12]] = torch.tensor([10.0, 9.0, 8.0])
+    assert model._sample_unit(scores, SimpleNamespace(output_token_ids=[[], [1]], generators={}), 1) == 12
+    assert state.generated_tokens == [12]
+
+
+@pytest.mark.parametrize("dtype,expected", [("model", torch.bfloat16), ("float32", torch.float32)])
+def test_tool_sampling_dtype(monkeypatch, dtype, expected):
+    draws = []
+
+    def draw(probs, num_samples, *, generator):
+        draws.append(probs.dtype)
+        return probs.argmax().reshape(1)
+
+    monkeypatch.setattr(torch, "multinomial", draw)
+    scores = torch.arange(12, dtype=torch.bfloat16)
+    for prefix in ([1], [1, 2, 4, 5]):
+        DECODER.sample(scores, prefix, SAMPLER, DuplexOptions(sampling_dtype=dtype), None)
+    assert draws == [expected, expected]
+    assert torch.isfinite(scores).all()
+
+
+def test_forward_without_counts(model):
+    model.thinker = lambda **kwargs: kwargs["positions"]
+    positions = torch.arange(3)
+    assert model.forward(None, positions, model_intermediate_buffer=[{}]) is positions
+
+
+@pytest.mark.parametrize("case", ["slice", "build", "restart"])
+def test_canvas_request(model, monkeypatch, case):
+    state = model._minicpmo45_duplex_state_for_row(1)
+    state.canvas = Canvas.build(5, -2, [11], [], 20, 21)
+    state.canvas_identity = 0
+    state.prepared_append_identity = int(case != "slice")
+    state.prepared_input_token_ids = [20 if case == "build" else 11]
+    info = {"success": True, "special_token_ids": {"unit_token_id": 13}}
+    monkeypatch.setattr(Base, "preprocess", lambda self, ids, embeds, **kw: (ids, embeds, {"duplex": info}))
+    _, _, updates = model.preprocess(
+        torch.tensor([11]), duplex={"session_id": "tool", "payload": {}, "data_plane": True}
+    )
+    if case == "restart":
+        assert updates["canvas_positions"].tolist() == [[0]] * 3
+        assert info["special_token_ids"] == {
+            "unit_token_id": 13,
+            "duplex_tools_enabled": 1,
+            "spoken_end_token_id": 4,
+            "non_spoken_end_token_id": 6,
+        }
+    else:
+        assert "request_error" in updates
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+@pytest.mark.parametrize("invalid", [float("nan"), torch.inf, -torch.inf])
+def test_invalid_text_logits(temperature, invalid, monkeypatch):
+    def unexpected_draw(*args, **kwargs):
+        pytest.fail("Invalid probabilities reached multinomial")
+
+    monkeypatch.setattr(torch, "multinomial", unexpected_draw)
+    scores = torch.full((12,), -torch.inf)
+    scores[0] = 1
+    scores[11] = invalid
+    opts = DuplexOptions(temperature=temperature)
+    with pytest.raises(FloatingPointError):
+        SAMPLER.text(scores, opts, [], (), None)
+    with pytest.raises(FloatingPointError):
+        DECODER.sample(scores, [1], SAMPLER, opts, None)
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+def test_no_text_after_boundary_mask(temperature):
+    scores = torch.full((12,), -torch.inf)
+    scores[10] = 1
+    with pytest.raises(FloatingPointError):
+        SAMPLER.text(scores, DuplexOptions(temperature=temperature), [], (), None)
+
+
+@pytest.mark.parametrize("prefix,expected", [([], 0), ([1], 2), ([1, 2, 4, 5], 9)])
+def test_invalid_tool_row_isolated(model, prefix, expected):
+    scores = torch.zeros(2, 12)
+    scores[0, 1] = 10
+    scores[1] = torch.nan
+    meta = SimpleNamespace(output_token_ids=[[], prefix], generators={})
+    out = model._sample_minicpmo45_native_duplex_stage0(scores, meta, duplex_rows=[0, 1])
+    assert out.sampled_token_ids.flatten().tolist() == [1, expected]
+
+
+@pytest.mark.parametrize("marker", ["<tool_call>", "</tool_call>", "<|non_spoken_hold|>"])
+def test_private_marker_only_in_non_spoken(marker):
+    ids = {"<|listen|>": 0, "<|speak|>": 1, "<|chunk_eos|>": 2, "<|turn_eos|>": 3, "<|tts_pad|>": 10, marker: 12}
+    sampler = UnitSampler.from_tokenizer(SimpleNamespace(unk_token_id=None, convert_tokens_to_ids=ids.get))
+    scores = torch.arange(13).float()
+    opts = DuplexOptions(temperature=0)
+    assert sampler.text(scores, opts, [], (), None) == 11
+    assert DECODER.sample(scores, [1], sampler, opts, None) == 11
+    assert DECODER.sample(scores, [1, 2, 4, 5], sampler, opts, None) == 12

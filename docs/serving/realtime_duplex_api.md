@@ -543,6 +543,142 @@ Successful `response.done` events establish protocol completion, not correct
 recognition or complete sentences. This overlay is a comparison tool, not a
 confirmed fix for recognition errors or post-commit drain timeouts.
 
+### MiniCPM-o 5.5
+
+Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
+Set `MODEL_PATH` to a checkpoint with
+`text_model_type="qwen3_5_moe_text"`. The Thinker-only profile uses two GPUs
+and returns text over the duplex endpoint.
+
+```bash
+vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800 \
+    --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
+```
+
+In the [client example](#open-a-session), pass the served model name to
+`DuplexClient` and use `create_duplex_session_config(modalities=("text",))`.
+This deployment supports realtime duplex only. Send 16 kHz audio in
+one-second units. Each unit can include a video frame. The session accepts
+audio and video inputs. It rejects `input.text.append`.
+With tools enabled, omit `initial_user_text` and its legacy alias
+`extra_body.duplex_initial_user_text`. Both are rejected in this mode.
+The deployment uses unsliced frames with 16x downsampling and Canvas M-RoPE.
+Keep `enforce_eager: true` on stage 0 so the Thinker applies the current
+Canvas positions on every forward pass.
+Keep a session within the configured context length. Sliding-window eviction
+is disabled for the hybrid attention and recurrent state. Omit
+`sliding_window_mode` or set it to `"off"`. The session uses the checkpoint's
+`duplex_slot_protocol` setting by default. If you override `slot_protocol`
+in `extra_body`, set it at session creation. It controls the boundary tokens
+between consecutive units and must stay constant for the session.
+
+By default, a free decision starts speech when the probability of Speak
+among Listen and Speak exceeds 0.3. An unfinished turn continues speaking
+until turn EOS. Set `ls_speak_threshold`, `force_listen_count` or
+`max_new_speak_tokens_per_chunk` in the session's `extra_body` to customize
+this behavior. Set the spoken budget to at least three tokens to leave room
+for the decision, one text token or turn EOS, and the chunk terminator.
+Forced listening restarts on a new epoch after cancellation.
+
+Set `temperature`, `top_k` and `top_p` on the session. Non-null session values take
+precedence over the same keys in `extra_body`. Clearing a field with
+`null` restores the corresponding `extra_body` value or the model default
+(`temperature=0.7` without tools or `0.0` with tools, `top_k=100`, `top_p=0.8`).
+
+The session option `extra_body.sampling_dtype` defaults to `"model"`.
+It preserves the LM head dtype for chunk termination and text sampling,
+including top-p filtering, and retains ties at the top-k cutoff.
+Set it to `"float32"` for compatibility with the previous sampler, which
+upcasts both draws and uses greedy text selection at `top_k=1`.
+Both modes compute Listen/Speak probabilities in FP32. The default uses
+the Python threshold, while compatibility mode rounds it to FP32.
+
+To enable function calling, declare `tools` when creating the session.
+Use the checkpoint's trusted `fc_protocol.py` and keep the slot protocol
+enabled. The tool list stays fixed for the session. For example, include
+these fields in the session payload.
+
+```json
+{
+  "instructions": "Use the lookup tool to answer questions about orders.",
+  "tools": [{
+    "type": "function",
+    "name": "lookup",
+    "description": "Look up an order by ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {"order_id": {"type": "string"}},
+      "required": ["order_id"]
+    }
+  }]
+}
+```
+
+In Python, pass the tools through the preset's `extra_body` and use the
+resulting config when opening the client.
+
+```python
+from vllm_omni.clients.minicpmo_4_5 import create_duplex_session_config
+
+config = create_duplex_session_config(
+    modalities=("text",),
+    instructions="Use lookup to check the current order.",
+    extra_body={"realtime_tools": [{
+        "type": "function",
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {}},
+    }]},
+)
+```
+
+On `response.output_item.done`, check for an item of type `function_call`.
+Validate the name and JSON arguments before running the function. Send a
+string result with `await client.send_function_call_output(call_id, result)`
+and continue streaming audio. The next input unit carries the result.
+A call may complete during a listening unit. Tool sessions default to
+greedy decoding with a spoken budget of 24 tokens and non-spoken budgets
+of 45 tokens while listening and 25 while speaking. Set `agent_prefix`
+in `extra_body` to place a voice instruction before the reference audio.
+
+With tools enabled, the server splits buffered audio longer than one second
+into one-second units and pads the last unit with silence. Each unit gets
+its own spoken and non-spoken decoding steps, so speech and unfinished
+tool calls can continue across units. Committing a long recording at once
+can delay the final response.
+
+For speech output, select `minicpmo_5_5_audio.yaml` and request both
+`audio` and `text`. The Thinker spans both GPUs. The Talker shares GPU 0
+and the vocoder shares GPU 1. This profile needs the checkpoint's
+`assets/token2wav_causal_vocoder` directory
+and the causal StepAudio2 implementation from `minicpmo-utils[tts]>=2.0.2`. Pass a WAV in
+`ref_audio` to override the default voice. The server searches the checkpoint
+for `assets/ref_audio_en.wav` and then `assets/ref_audio_zh.wav`.
+
+When customizing stage 1, keep both RoPE overrides in `hf_overrides`.
+They let the Talker use 1D positions while the Thinker uses Canvas M-RoPE.
+
+The Talker resets its cache at each new turn. Its default 4,096 positions
+cover both text conditions and generated audio codes. A long uninterrupted
+answer can exhaust this budget even when the Thinker has room. If the
+checkpoint supports longer turns, set both `max_model_len` and
+`hf_overrides.tts_config.max_position_embeddings` on stage 1 to the
+validated length. This allocates more rotary positions without rescaling
+them. Check speech quality beyond the checkpoint's original context.
+
+Each speaking unit produces up to 25 audio codes, including the last
+unit in a turn. The Talker can stop early on the first or last unit.
+It carries the attention cache across units and applies the codec
+repetition penalty only within the current unit.
+
+The vocoder keeps three codes of lookahead per turn. A short first unit
+can produce no audio until more codes arrive. Nonempty, nonfinal units
+shorter than one second are left-padded with silence. The final unit
+flushes all remaining speech without padding the waveform to one second.
+Stage 2 enables the three-code silence prefix and turn-start smoothing
+by default. For checkpoints trained with the earlier empty-buffer policy,
+set `additional_config.tts_silence_prefix` to `false` on that stage.
+
 ### Multiple Frontends
 
 For a local multi-replica deployment, `--api-server-count K` distributes duplex
@@ -1409,20 +1545,20 @@ discarded. A late ACK for it fails with `playback_item_not_found` (or
 
 The event vocabulary is uniform, but several surfaces are gated by the
 `capabilities` object the server returns in `session.created`; a client must
-branch on those flags rather than on the model name. MiniCPM-o 4.5 and
+branch on those flags rather than on the model name. MiniCPM-o 4.5, MiniCPM-o 5.5 and
 PersonaPlex are on the plugin contract today; the Nemotron VoiceChat column
 records what its integration advertises once the follow-up PR ports it:
 
-| Capability | MiniCPM-o 4.5 | PersonaPlex | Nemotron VoiceChat | Gated surface |
-| --- | --- | --- | --- | --- |
-| `implementation_level` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | model-owned `response.listen` / `response.speak` (constant: every duplex model is model-native) |
-| `chunk_period_ms` | 1000 | 80 | 80 | the model unit that `response.listen` decisions and camera frames align to |
-| `supports_session_resume` | yes | no | yes | `session.resume`, `session.resumed`, `session.replaced`, replay after a transport drop |
-| `supports_barge_in` | yes | no | no | `barge_in`, `turn.signal{event:"barge_in"}`, `overlap_policy=barge_in_on_speech`, `turn_detection.server_vad` |
-| `supports_audio_truncate` | yes | no | no | `conversation.item.truncate` and truncating `playback.ack` adjusting the stored assistant item |
-| video input (`video_frames` on append) | consumed by Stage 0 | ignored | ignored | omni camera track |
-| text input (`input.text.append`) | incremental prefill | unsupported | unsupported | `text` in `optional_input_modalities`; `auto_response: true` |
-| tool calls | no | no | yes | `response.function_call_arguments.*`, `function_call` items |
+| Capability | MiniCPM-o 4.5 | MiniCPM-o 5.5 | PersonaPlex | Nemotron VoiceChat | Gated surface |
+| --- | --- | --- | --- | --- | --- |
+| `implementation_level` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | model-owned `response.listen` / `response.speak` (constant: every duplex model is model-native) |
+| `chunk_period_ms` | 1000 | 1000 | 80 | 80 | the model unit that `response.listen` decisions and camera frames align to |
+| `supports_session_resume` | yes | yes | no | yes | `session.resume`, `session.resumed`, `session.replaced`, replay after a transport drop |
+| `supports_barge_in` | yes | yes | no | no | `barge_in`, `turn.signal{event:"barge_in"}`, `overlap_policy=barge_in_on_speech`, `turn_detection.server_vad` |
+| `supports_audio_truncate` | yes | yes | no | no | `conversation.item.truncate` and truncating `playback.ack` adjusting the stored assistant item |
+| video input (`video_frames` on append) | consumed by Stage 0 | consumed by Stage 0 | ignored | ignored | omni camera track |
+| text input (`input.text.append`) | incremental prefill | unsupported | unsupported | unsupported | `text` in `optional_input_modalities`; `auto_response: true` |
+| tool calls | no | yes, declared | no | yes | `response.function_call_arguments.*`, `function_call` items |
 
 Everything else in the catalogue — session lifecycle, heartbeat and event
 acknowledgement, append/commit/clear, the response envelope, playback
@@ -2979,9 +3115,9 @@ them out into typed events before they reach a client.
 - Several surfaces are capability-gated per model (see *Capability
   negotiation by model* above): PersonaPlex does not support session resume,
   barge-in, or audio truncation; Nemotron VoiceChat does not support barge-in
-  or audio truncation; camera frames are consumed only by MiniCPM-o 4.5; tool
-  calls are produced only by Nemotron VoiceChat.
-- MiniCPM-o accepts incremental text through `input.text.append` as described
+  or audio truncation; MiniCPM-o 4.5 and 5.5 consume camera frames.
+  MiniCPM-o 5.5 and Nemotron VoiceChat can produce tool calls.
+- MiniCPM-o 4.5 accepts incremental text through `input.text.append` as described
   above. `conversation.item.create` with an `input_text` part followed by
   `response.create` still requires `supports_text_only_turn`; MiniCPM-o rejects
   that path with `text_only_turn_unsupported`. An initial text prompt can also
