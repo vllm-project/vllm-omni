@@ -103,6 +103,18 @@ def test_dexinf_piperx_fixture(space, measured):
     np.testing.assert_allclose(result[[0, 14, 49]], expected, atol=1e-7, rtol=0)
 
 
+@pytest.mark.parametrize("space", ["joint", "tcp"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_gripper_opening_bounds(space, dtype):
+    state = np.zeros(14, dtype=dtype)
+    state[6] = 0.07
+    np.testing.assert_array_equal(tcp_anchor(state, space)[:, 6], [0.07, 0.0])
+
+    state[6] = np.nextafter(state[6], dtype(1))
+    with pytest.raises(ValueError, match="opening"):
+        tcp_anchor(state, space)
+
+
 def test_grippers_and_hidden_axes():
     x = np.zeros((50, 64), np.float32)
     x[:, 13], x[:, 27], x[:, 63] = 2, -3, 42

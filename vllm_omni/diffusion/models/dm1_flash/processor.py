@@ -74,7 +74,9 @@ def tcp_anchor(state, space: str) -> np.ndarray:
         poses[:, 3:6] = rot.as_rotvec()
     elif space != "tcp" or np.abs(poses[:, :3]).max() > 4:
         raise ValueError("Expected joint radians or canonical TCP feedback in metres and radians")
-    if np.any((poses[:, 6] < 0) | (poses[:, 6] > 0.07)):
+    opening = poses[:, 6]
+    opening[opening == np.float32(0.07)] = 0.07
+    if np.any((opening < 0) | (opening > 0.07)):
         raise ValueError("PiperX opening must be in [0, 0.07] metres")
     return poses
 
