@@ -578,10 +578,9 @@ class FastVideoVSAImpl(AttentionImpl):
             k_pool = mean_pool_tiles(key_tiled, variable_block_sizes, self.block_elements).to(query.dtype)
             v_pool = mean_pool_tiles(value_tiled, variable_block_sizes, self.block_elements).to(query.dtype)
             scores = torch.matmul(q_pool, k_pool.transpose(-2, -1)) * self.softmax_scale
-            if preserve_all_blocks:
-                block_map = torch.ones_like(scores, dtype=torch.bool)
-            else:
-                block_map = build_prefix_dense_block_map(scores, 0, num_blocks, self.topk)
+            # Like the CUDA kernel, honour topk for DMD checkpoints too; the
+            # all-block route applies only when topk == num_blocks.
+            block_map = build_prefix_dense_block_map(scores, 0, num_blocks, self.topk)
 
             key_sizes = (
                 torch.stack(

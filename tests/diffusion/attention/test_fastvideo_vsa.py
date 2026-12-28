@@ -349,3 +349,37 @@ def test_wan_xpu_uses_256q_64k_and_gate_branch(monkeypatch):
     assert calls["q_shape"] == (1, 1024, 2, 8)
     assert calls["block_map"].shape == (1, 2, 4, 16)
     assert calls["block_sizes"] == [64, 64, 64, 0, 48, 0, 0, 0, 48, 0, 0, 0, 12, 0, 0, 0]
+
+
+@pytest.mark.parametrize(("topk", "expected_tiles"), [(1, 1), (4, 4)])
+def test_wan_xpu_dmd_checkpoint_honours_topk(monkeypatch, topk, expected_tiles):
+    """DMD checkpoints keep all blocks only when topk == num_blocks, as on CUDA."""
+    calls: dict[str, Any] = {}
+
+    def fake_block_sparse(query, key, value, block_map, block_sizes, softmax_scale, **kwargs):
+        calls["block_map"] = block_map.clone()
+        return query
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.attention.backends.fastvideo_vsa.block_sparse_attn_bshd",
+        fake_block_sparse,
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.attention.backends.fastvideo_vsa.resolve_block_sparse_provider",
+        lambda *args, **kwargs: "xpu",
+    )
+    impl = FastVideoVSAImpl(
+        num_heads=2,
+        head_size=8,
+        softmax_scale=8**-0.5,
+        backend_kwargs={"topk": topk, "min_seq_len": 1, "disable_when_sp_active": False},
+    )
+    monkeypatch.setattr(impl, "_fallback_reason", lambda *args, **kwargs: None)
+    query = torch.randn(1, 300, 2, 8, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(extra={"vsa_dit_seq_shape": (3, 10, 10), "preserve_vsa_all_blocks": True})
+
+    impl.forward_xpu(query, query, query, metadata)
+
+    # Four 64-token key blocks per 256-token tile; a tile is selected when any of its blocks is.
+    selected_tiles = calls["block_map"].view(1, 2, 4, 4, 4).any(dim=-1).sum(dim=-1)
+    assert torch.all(selected_tiles == expected_tiles)
