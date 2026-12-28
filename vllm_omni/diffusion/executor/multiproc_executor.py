@@ -58,6 +58,8 @@ _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
+_RESULT_PUMP_IDLE_TIMEOUT_S = 1.0
+_RESULT_PUMP_RECHECK_S = 0.005
 
 
 @dataclass
@@ -933,10 +935,19 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         if result_mq is None:
             return
 
+        spin = getattr(result_mq, "_spin_condition", None)
+        after_read_timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
+        if spin is not None and hasattr(spin, "busy_loop_s"):
+            spin.busy_loop_s = 0.0
+            after_read_timeout = _RESULT_PUMP_RECHECK_S
+
+        timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
         while not self._pump_stop.is_set():
             try:
-                msg = result_mq.dequeue(timeout=1.0)
+                msg = result_mq.dequeue(timeout=timeout)
+                timeout = after_read_timeout
             except TimeoutError:
+                timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
                 if self._is_failed:
                     break
                 continue
