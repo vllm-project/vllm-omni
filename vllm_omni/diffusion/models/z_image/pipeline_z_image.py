@@ -151,6 +151,7 @@ def retrieve_timesteps(
 class ZImagePipeline(nn.Module, DiffusionPipelineProfilerMixin, SupportsComponentDiscovery):
     supports_request_batch = False
 
+    diffusion_graph_owner_paths: ClassVar[tuple[str, ...]] = ("_denoise_graph_runner",)
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]

@@ -455,6 +455,7 @@ class Wan22Pipeline(
     # prompts are zero-padded back to max_sequence_length.
     supports_cfg_batching = True
     supports_request_batch = True
+    diffusion_graph_owner_paths: ClassVar[tuple[str, ...]] = ("_denoise_graph_runner",)
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
