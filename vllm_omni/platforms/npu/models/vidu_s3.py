@@ -356,14 +356,7 @@ def dispatch_expert_routes(
 def dispatch_expert_routes_fused(
     indices: Tensor, num_experts: int, block_rows: int
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Build the expert-major routing buffers with the fused Ascend MoE routing op.
-
-    ``npu_moe_init_routing`` expects ``row_idx`` to be the column-major route
-    id ``k * tokens + token``; it sorts the routes with a fused kernel (the
-    previous implementation used a slow ``torch.sort`` on AICPU).  Invalid
-    expert ids are bucketed with expert 0 and their reverse index is -1, the
-    same contract as the sort-based version.
-    """
+    """Build the expert-major routing buffers with the fused Ascend MoE routing op."""
     import torch_npu
 
     tokens, top_k = indices.shape
@@ -375,11 +368,8 @@ def dispatch_expert_routes_fused(
         torch.arange(top_k, dtype=torch.int32, device=device)[None, :] * tokens
         + torch.arange(tokens, dtype=torch.int32, device=device)[:, None]
     ).contiguous()
-    # ``x`` is only a carrier for the routing; the real token features are
-    # permuted later by native_g16_moe using the returned token_indices.
     dummy = torch.zeros((tokens, 1), dtype=torch.float32, device=device)
     _, expanded_row_idx, expert_indices = torch_npu.npu_moe_init_routing(dummy, row_idx, sanitized, tokens)
-    # expanded_row_idx maps the column-major route id to the expanded position.
     order = torch.empty(routes, dtype=torch.int32, device=device)
     order.scatter_(0, expanded_row_idx.long(), torch.arange(routes, dtype=torch.int32, device=device))
     token_indices = (order % tokens).to(torch.int32)
@@ -597,14 +587,7 @@ def native_g16_moe(
     *,
     gather: bool,
 ) -> Tensor:
-    """Run one native grouped matmul over all experts (no host sync, no weight gather).
-
-    The previous implementation looped over 16-expert batches in Python, copied
-    each batch's weights with ``index_select`` and synchronised the device to
-    read ``row_offsets`` back to the host.  ``npu_grouped_matmul`` accepts the
-    full ``[E, K, N/8]`` weight stack and a ``group_list`` that covers every
-    expert (empty experts are allowed), so a single call is enough.
-    """
+    """Run one native grouped matmul over all experts."""
     import torch_npu
 
     if gather:

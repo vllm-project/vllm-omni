@@ -280,7 +280,6 @@ def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
 
 
 def _native_g16_moe_batched(x, weight, group_scale, channel_scale, inv_smooth, routing, *, gather):
-    """Previous 16-expert batched implementation, kept here as the parity reference."""
     import torch.nn.functional as F
 
     import torch_npu
@@ -326,7 +325,6 @@ def _native_g16_moe_batched(x, weight, group_scale, channel_scale, inv_smooth, r
 
 
 def _native_g16_weight(packed: torch.Tensor) -> torch.Tensor:
-    """Convert checkpoint K128/G16 W4 weights [experts, N, half K] to the vendor [experts, K, N/8] int32 layout."""
     experts, channels, half_k = packed.shape
     padded_k = half_k * 2
     native = torch.zeros(experts, padded_k, channels // 8, dtype=torch.int32)
@@ -347,14 +345,13 @@ def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
     from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
 
     generator = torch.Generator().manual_seed(23)
-    width, columns, experts = 128, 96, 8
+    width, columns, experts = 128, 96, 32
     x = torch.randn(7, width, generator=generator, dtype=torch.bfloat16)
     packed, groups, channel, smooth, expanded = (
         torch.stack(parts) for parts in zip(*[_pro_weights(columns, width, generator) for _ in range(experts)])
     )
     native_weight = _native_g16_weight(packed)
-    # Experts 6 and 7 stay empty; -1 and 2**32 are invalid expert ids.
-    indices = torch.tensor([[0, 1], [1, -1], [2, 0], [2**32, -1], [5, 5], [3, 1], [4, 2]])
+    indices = torch.tensor([[0, 1], [1, -1], [2, 0], [2**32, -1], [17, 16], [16, 1], [19, 18]])
     weights = torch.rand(indices.shape, generator=generator)
     expected = torch.zeros(x.shape[0], columns)
     for token, expert_slots in enumerate(indices.tolist()):
@@ -363,8 +360,6 @@ def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
                 values = (x[token : token + 1].float() * smooth[expert, :width]).bfloat16().float()
                 dequant = expanded[expert].float() * channel[expert][:, None]
                 expected[token] += (values @ dequant.T)[0] * weights[token, slot]
-    # Invalid ids are bucketed with expert 0 (same contract as before, and
-    # covered by the legacy routing path below).
     counts = [0] * experts
     for expert_slots in indices.tolist():
         for expert in expert_slots:
