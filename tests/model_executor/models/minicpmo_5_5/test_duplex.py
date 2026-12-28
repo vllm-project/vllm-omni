@@ -103,6 +103,29 @@ def test_default_pipeline(monkeypatch, mode):
         assert stages[0].yaml_engine_args["additional_config"]["minicpmo_duplex_prefill_graphs"]
 
 
+@pytest.mark.parametrize("mode", ["duplex", "turn"])
+def test_legacy_explicit_thinker_deploy(tmp_path, monkeypatch, mode):
+    from transformers import PretrainedConfig
+
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
+    cfg = PretrainedConfig(model_type="minicpmo", text_model_type="qwen3_5_moe_text", architectures=["MiniCPMO"])
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **kw: cfg)
+    monkeypatch.setattr(StageConfigFactory, "get_top_level_hf_config", lambda **kw: cfg)
+    monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **kw: "minicpmo")
+    path = tmp_path / "legacy.yaml"
+    path.write_text(
+        "pipeline: minicpmo_5_5\nsession_mode: duplex\nasync_chunk: false\nstages:\n"
+        '  - stage_id: 0\n    tensor_parallel_size: 2\n    devices: "0,1"\n'
+    )
+    pipeline = StageConfigFactory.get_pipeline_config("checkpoint", True, str(path))
+    (stage,) = merge_pipeline_deploy(pipeline, load_deploy_config(path))
+    assert stage.session_mode == "duplex" and pipeline.duplex_plugin
+    assert stage.yaml_engine_args["tensor_parallel_size"] == 2
+    assert stage.yaml_runtime["devices"] == "0,1"
+
+
 def test_canvas_chunked_prefill_and_decode():
     assert vision_slots(frame_grid(448, 448)) == 66
     assert vision_slots(frame_grid(1280, 720)) == 68

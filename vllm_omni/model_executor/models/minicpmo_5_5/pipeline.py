@@ -11,6 +11,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.config.yaml_util import load_yaml_config
 from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO55_ARCH
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_STOP_IDS
 
 
 def _is_o55(config: object) -> bool:
@@ -72,7 +73,7 @@ MINICPMO_5_5_TURN_PIPELINE = replace(
     stages=(
         replace(
             MINICPMO_5_5_AUDIO_PIPELINE.stages[0],
-            sampling_constraints={"detokenize": True, "stop_token_ids": [248101, 248046]},
+            sampling_constraints={"detokenize": True, "stop_token_ids": list(TURN_TTS_STOP_IDS)},
         ),
         replace(
             MINICPMO_5_5_AUDIO_PIPELINE.stages[1],

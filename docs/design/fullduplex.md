@@ -2878,6 +2878,11 @@ the selected pipeline from the same file as an explicit launch.
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` selects three-stage speech
 (`duplex`), turn-based speech (`turn`) or TP2 text-only duplex (`thinker`).
 The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
+The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
+Thinker-only pipeline independently of the default profile.
+For turn-based speech the 5.5 bridge supplies its own TTS boundaries.
+Only the final prompt token or a marker in the current reply can open a
+speech span. Plain chat without a marker uses the assistant reply.
 The default `duplex` mode
 reuses the MiniCPM-o 4.5 transport and session lifecycle.
 The two model versions declare local prefill/decode rotation, reference
@@ -2934,7 +2939,8 @@ preserve an ongoing spoken turn and leave Listen available after a closed
 turn. MiniCPM-o 4.5 retains its delegated backend response policy.
 
 The Thinker maps each frame grid to three Canvas M-RoPE axes and carries
-the position delta into decode. During preprocessing it stores the
+the position delta into decode. Turn-based requests use the native
+Thinker's image positions and delta. Duplex preprocessing stores the
 scheduled positions in each request's buffer. The native runner consumes
 those slices in batch order using `seq_token_counts` and updates the static
 position tensor before graph replay. The eager forward also accepts
@@ -3004,6 +3010,8 @@ accuracy and busy RTF on the same sessions.
 
 For live camera input, the default CUDA profile keeps the 448² target
 area and all input frames. Scaled JPEG decoding can change pixel values.
+A JPEG with a valid header and an undecodable body fails its own append.
+Other sessions in the same batch retain their prepared frames.
 The camera thread stages decoded RGB bytes in pinned host memory. For
 bounded frame sizes, the GPU worker applies separable bicubic filters
 with Pillow's per-axis byte rounding and packs the result in patch order.

@@ -199,6 +199,8 @@ logger = init_logger(__name__)
 
 PipelineResolverFunc: TypeAlias = Callable[[PretrainedConfig | None], PipelineConfig | None]
 
+DEPLOY_PIPELINE_ALIASES = {"minicpmo_5_5": "minicpmo_5_5_thinker_only"}
+
 # --- Multi-stage omni pipelines (LLM-centric; audio / video I/O) ---
 OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "abot_world": ABOT_WORLD_PIPELINE,

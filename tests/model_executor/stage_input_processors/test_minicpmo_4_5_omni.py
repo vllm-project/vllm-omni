@@ -83,6 +83,20 @@ def test_plain_chat_handoff_owns_talker_prompt_contract() -> None:
     assert info["meta"]["next_stage_prompt_len"] == 4
 
 
+@pytest.mark.parametrize("prompt_ids", [[101, 151703, 102], [101, 248100, 102], [101, 248100]])
+@pytest.mark.parametrize("stop", [248101, 248046])
+def test_o55_turn_handoff_uses_only_current_reply(prompt_ids, stop):
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts as o55_handoff
+
+    reply = [11, 151703, 151704, 151645, 12]
+    latent = torch.arange(len(prompt_ids) + len(reply) + 1, dtype=torch.float32).reshape(-1, 1)
+    source = _output(prompt_ids=prompt_ids, output_ids=[*reply, stop], latent=latent)
+    info = o55_handoff([source], prompt=[{}])[0]["model_intermediate_buffer"]
+    assert info["ids"]["tts"] == reply
+    hidden = torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"]))
+    torch.testing.assert_close(hidden, latent[len(prompt_ids) : -1])
+
+
 def test_plain_chat_handoff_uses_full_text_and_latent_after_streaming() -> None:
     latent = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     source = _output(prompt_ids=[101, 102], output_ids=[12], latent=latent)

@@ -55,6 +55,41 @@ def model():
     return model
 
 
+def test_turn_image_positions_match_native_canvas(model):
+    from vllm.multimodal.inputs import (
+        MultiModalBatchedField,
+        MultiModalFeatureSpec,
+        MultiModalFieldElem,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import DuplexThinker
+
+    thinker = DuplexThinker.__new__(DuplexThinker)
+    torch.nn.Module.__init__(thinker)
+    thinker._uses_canvas_mrope = True
+    thinker._canvas_special_ids = dict(im_start_id=20, im_end_id=21, slice_start_id=22, slice_end_id=23, newline_id=24)
+    model.thinker = thinker
+    tokens = [1, 20, *([0] * 6), 21, 2]
+    sizes = MultiModalFieldElem(data=torch.tensor([[8, 12]]), field=MultiModalBatchedField())
+    image = MultiModalFeatureSpec(
+        data=MultiModalKwargsItem({"tgt_sizes": sizes}),
+        modality="image",
+        identifier="image",
+        mm_position=PlaceholderRange(offset=2, length=6),
+    )
+    expected, delta = thinker.get_mrope_input_positions(tokens, [image])
+    assert delta != 0
+    positions, duplex_delta = model.get_mrope_input_positions(tokens, [image])
+    assert duplex_delta == 0
+    torch.testing.assert_close(positions, torch.arange(len(tokens)).expand(3, -1))
+    model.vllm_config.model_config.session_mode = "turn"
+    positions, actual_delta = model.get_mrope_input_positions(tokens, [image])
+    assert actual_delta == delta
+    torch.testing.assert_close(positions, expected)
+
+
 @pytest.mark.parametrize("budget", [3, 24])
 def test_spoken_budget(budget):
     ids = [1]

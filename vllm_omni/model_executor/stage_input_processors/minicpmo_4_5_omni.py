@@ -1194,6 +1194,8 @@ def llm2tts(
     *,
     unit_aligned: bool = False,
     spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
+    turn_tts_bos_id: int = 151703,
+    turn_tts_end_ids: tuple[int, ...] = (151704, 151645),
 ):
     """Build Talker conditioning for ordinary and full-duplex streaming."""
     if not source_outputs:
@@ -1307,20 +1309,11 @@ def llm2tts(
             tts_end_ids.discard(special_token_ids.get("tts_pad_token_id"))
 
         if tts_bos_id is None and not is_native_duplex_handoff:
-            if prompt_token_ids and prompt_token_ids[-1] == 248100:
-                tts_bos_id = 248100
-                tts_end_ids = set(tts_end_ids) | {248101, 248046}
-            else:
-                tts_bos_id = 151703
-                tts_end_ids = set(tts_end_ids) | {151704, 151645}
+            tts_bos_id = turn_tts_bos_id
+            tts_end_ids.update(turn_tts_end_ids)
 
         tts_bos_idx = None
-        # For native duplex the resumable prompt folds every earlier unit, so
-        # a <|tts_bos|> from an already-spoken reply can sit mid-prompt; only
-        # a boundary folded as the FINAL prompt token (this unit's decision)
-        # or one inside the current segment may start the slice, or stale
-        # text would be re-handed to the talker on text-less continuations.
-        search_start = max(0, prompt_token_ids_len - 1) if is_native_duplex_handoff else 0
+        search_start = max(0, prompt_token_ids_len - 1)
         for idx_t in range(search_start, len(full_token_ids)):
             if full_token_ids[idx_t] == tts_bos_id:
                 tts_bos_idx = idx_t + 1

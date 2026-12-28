@@ -9,6 +9,8 @@ import torch
 from PIL import Image
 from vllm.model_executor.models.idefics2_vision_model import Idefics2VisionEmbeddings
 
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
+
 from .geometry import frame_grid
 
 
@@ -69,7 +71,11 @@ def prepare_frame(frame: Image.Image, *, scaled_jpeg: bool = False, pinned_bytes
     patch = 14
     target = (cols * patch, rows * patch)
     if scaled_jpeg and frame.format == "JPEG":
-        frame.draft("RGB", target)
+        try:
+            frame.draft("RGB", target)
+            frame.load()
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise EncoderRequestError("invalid omni duplex video frame payload") from exc
     if frame.mode != "RGB":
         frame = frame.convert("RGB")
     grid = torch.tensor([[rows, cols]], dtype=torch.long, device="cpu")

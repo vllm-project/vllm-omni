@@ -175,6 +175,8 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return self.thinker.embed_input_ids(input_ids, multimodal_embeddings)
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
+        if self.vllm_config.model_config.session_mode == "turn":
+            return self.thinker.get_mrope_input_positions(input_tokens, mm_features)
         return torch.arange(len(input_tokens)).expand(3, -1), 0
 
     def forward(

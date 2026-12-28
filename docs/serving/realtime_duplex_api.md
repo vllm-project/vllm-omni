@@ -563,7 +563,9 @@ For an eight-session TP2 deployment, pass
 `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml` for speech or set
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker` for text-only duplex.
 The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
-both layouts. To launch the default speech pipeline, run
+both layouts. Existing custom YAMLs with `pipeline: minicpmo_5_5` keep
+their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
+for new text-only configurations. To launch the default speech pipeline, run
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \

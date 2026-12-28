@@ -2555,7 +2555,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             decoded = self._decode_video_frames_payload({"video_frames": list(frames)})
         except ValueError:
             return None
-        return self._preprocess_frames(decoded) if decoded else None
+        try:
+            return self._preprocess_frames(decoded) if decoded else None
+        except EncoderRequestError:
+            return None
 
     def prefetch_vision(self, appends: list[dict[str, Any]]) -> None:
         """Encode this step's appends' camera frames in ``vision_batch_size``-append tower calls.
