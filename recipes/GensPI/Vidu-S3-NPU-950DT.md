@@ -32,6 +32,83 @@ and [prepare a local Vidu S3 snapshot](./Vidu-S3-Ascend.md#prepare-a-local-snaps
 for the task and size you want to serve. The commands below use the quantized
 checkpoints.
 
+## Online MXFP8 quantization
+
+To quantize the BF16 backbone at load time, add this block to the Vidu
+stage in a copy of the Mini or Pro deployment YAML:
+
+```yaml
+engine_extras:
+  diffusion_quantization_config:
+    transformer:
+      method: mxfp8
+```
+
+This selects `<variant>/backbone/bf16/` for both Avatar and Editing.
+`mxfp8` quantizes the attention and dense MLP projections and the Pro
+routed experts. The refiner uses its configured checkpoint precision
+(INT8 by default). For offline inference, pass
+`quantization_config={"transformer": {"method": "mxfp8"}}` to `Omni`.
+
+### Online MXFP8 for the refiner
+
+To convert the released W8A8 refiner on Ascend 950DT, set the `refiner`
+component explicitly. The following configuration enables both components.
+Omit `transformer` to quantize only the refiner.
+
+```yaml
+engine_extras:
+  diffusion_quantization_config:
+    transformer:
+      method: mxfp8
+    refiner:
+      method: mxfp8
+```
+
+For offline inference with only the refiner converted, pass
+`quantization_config={"refiner": {"method": "mxfp8"}}` to `Omni`.
+Keep `refiner_precision` at its default `int8`. The loader reads
+`refiner/<task>/quantized/`, applies the original FP32 scale to each group
+of 64 or 128 INT8 weights, then passes one BF16 matrix at a time to
+the online MXFP8 loader. This adds work at model load and leaves the
+checkpoint files unchanged. Activations are quantized at inference time.
+
+Only the W8A8 attention and MLP projections are converted. The upscaler,
+embeddings and modulation layers retain their original precision. A global
+MXFP8 setting or a `transformer` entry alone leaves the refiner unchanged.
+A serialized MXFP8 refiner and a BF16 source refiner are unsupported for
+this conversion.
+
+### Override individual projections
+
+Prefixes match complete path segments. For example, `vidu_blocks.1` does
+not select `vidu_blocks.10`. Unknown active components and overrides that
+match no supported projection in the selected variant raise an error.
+The longest matching prefix wins. For example, this configuration keeps
+the first video QKV projection in each component at BF16 and quantizes
+its sibling output projection to MXFP8.
+
+```yaml
+engine_extras:
+  diffusion_quantization_config:
+    transformer:
+      method: mxfp8
+    transformer.vidu_blocks.0.self_attention.x_qkv: null
+    refiner:
+      method: mxfp8
+    refiner.vidu_blocks.0.self_attention.x_qkv: null
+```
+
+Global defaults apply only to the backbone. An explicit MXFP8 entry for
+a refiner projection opts that projection into MXFP8. Once any refiner
+projection opts in, the loader restores the W8A8 weights for the other
+attention and MLP projections to BF16, including projections set to
+`null`. Omit all refiner entries to keep the native INT8 path.
+
+Offline Pro reloads and converts stage weights on each request by
+default. Set `model_config.keep_models_resident` to `true` to reuse
+the converted stages between requests if they fit in device memory.
+
 ## Start the server
 
 Run one of the following commands from the repository root. Replace

@@ -963,8 +963,11 @@ def _upload_to_buildkite(content: str) -> None:
     )
 
 
+_COMMENT_TIERS = ("ready", "merge", "nightly", "weekly")
+
+
 def _comment_platform_tiers(platform: str) -> tuple[str, ...]:
-    return ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+    return ("ready", "nightly") if platform == "npu" else _COMMENT_TIERS
 
 
 def _comment_test_yaml(bootstrap_path: Path, platform: str, tier: str) -> Path:
@@ -1094,12 +1097,46 @@ def _render_comment_ready_bootstrap(path: Path) -> str:
     return yaml.safe_dump(doc, sort_keys=False, width=4096)
 
 
+class _MissingJobError(ValueError):
+    """A job name or key was not found in the checked-out pipeline."""
+
+
+def _render_declared_ready_jobs(selector: str | None, path: Path) -> str | None:
+    if selector is None:
+        return None
+    try:
+        return _render_selected_comment_jobs(selector, path, required_tier="ready")
+    except _MissingJobError as exc:
+        # A review may use names from the PR head that changed in the test merge commit.
+        _log(f"{exc}; ignoring the entire declaration and using regular Ready filtering")
+        return None
+
+
 def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, required_tier: str | None = None) -> str:
     selectors = [part.strip() for part in selector.split(" | ")]
     if any(not part for part in selectors) or len(set(selectors)) != len(selectors):
         raise ValueError("select distinct, non-empty job names separated by ' | '")
 
-    rendered = [_render_comment_job(part, bootstrap_path, required_tier=required_tier) for part in selectors]
+    if required_tier is not None:
+        for part in selectors:
+            prefix, separator, _ = part.partition("/")
+            if separator and prefix in _COMMENT_TIERS and prefix != required_tier:
+                raise ValueError(f"job {part!r} must belong to the {required_tier} CI tier")
+
+    # A stale name must not hide a later ambiguous match or leave partial shard files.
+    resolved = []
+    missing = None
+    for part in selectors:
+        try:
+            resolved.append(_resolve_comment_job(part, bootstrap_path, required_tier=required_tier))
+        except _MissingJobError as exc:
+            if required_tier is None:
+                raise
+            missing = missing or exc
+    if missing is not None:
+        raise missing
+
+    rendered = [_render_comment_job(bootstrap_path, *job) for job in resolved]
     if len(rendered) == 1:
         return yaml.safe_dump(rendered[0], sort_keys=False, width=4096)
 
@@ -1131,18 +1168,15 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
     return yaml.safe_dump({**metadata[0], "steps": [*images.values(), *jobs]}, sort_keys=False, width=4096)
 
 
-def _render_comment_job(selector: str, bootstrap_path: Path, *, required_tier: str | None = None) -> dict[str, Any]:
-    """Upload one command step plus its image prerequisite, independent of PR labels."""
+def _resolve_comment_job(
+    selector: str, bootstrap_path: Path, *, required_tier: str | None = None
+) -> tuple[str, dict[str, Any], Path, dict[str, Any]]:
     platform = _get_bootstrap_platform(bootstrap_path)
-    tiers = _comment_platform_tiers(platform)
+    tiers = (required_tier,) if required_tier is not None else _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
     if separator and prefix in tiers:
-        if required_tier is not None and prefix != required_tier:
-            raise ValueError(f"job {selector!r} must belong to the {required_tier} CI tier")
         tiers = (prefix,)
         selector = name
-    if required_tier is not None:
-        tiers = (required_tier,)
 
     matches = []
     for tier in tiers:
@@ -1165,13 +1199,20 @@ def _render_comment_job(selector: str, bootstrap_path: Path, *, required_tier: s
                     matches.append((doc, path, step))
 
     if not matches:
-        raise ValueError(f"no {platform.upper()} PR step matches {selector!r}")
+        raise _MissingJobError(f"no {platform.upper()} PR step matches {selector!r}")
     if len(matches) > 1:
         raise ValueError(
             f"multiple {platform.upper()} PR steps match {selector!r}; "
             "use a unique step key or prefix the label with its tier/"
         )
-    doc, path, step = matches[0]
+    return selector, *matches[0]
+
+
+def _render_comment_job(
+    bootstrap_path: Path, selector: str, doc: dict[str, Any], path: Path, step: dict[str, Any]
+) -> dict[str, Any]:
+    """Upload one command step plus its image prerequisite, independent of PR labels."""
+    platform = _get_bootstrap_platform(bootstrap_path)
     dependency = step.get("depends_on")
     if (
         not (step.get("command") or step.get("commands"))
@@ -1257,13 +1298,12 @@ def main() -> int:
                 rendered = _render_selected_comment_jobs(selector, path)
             else:
                 declared = _declared_ready_jobs(platform, payload, allowed_ids)
-                if declared is not None:
-                    rendered = _render_selected_comment_jobs(declared, path, required_tier="ready")
-                elif resolve_ci_context_from_git().decision.is_run(platform, "l2"):
+                rendered = _render_declared_ready_jobs(declared, path)
+                if rendered is None:
+                    if not resolve_ci_context_from_git().decision.is_run(platform, "l2"):
+                        _log(f"skip {platform} Ready for this PR diff")
+                        return 0
                     rendered = _render_comment_ready_bootstrap(path)
-                else:
-                    _log(f"skip {platform} Ready for this PR diff")
-                    return 0
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
@@ -1284,10 +1324,9 @@ def main() -> int:
             )
             selector = _declared_ready_jobs(platform, payload, allowed_ids) if ready_trigger else None
             _log(f"{platform} label={label!r}, ready_trigger={ready_trigger}, matched={selector is not None}")
-            if selector is None:
+            rendered = _render_declared_ready_jobs(selector, path)
+            if rendered is None:
                 rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
-            else:
-                rendered = _render_selected_comment_jobs(selector, path, required_tier="ready")
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1

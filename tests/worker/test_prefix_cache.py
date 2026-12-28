@@ -356,7 +356,7 @@ def test_tp_output_consumption_recycles_staging_slots(monkeypatch, caplog, tp_ra
         finalize = runner._prefix_cache_output_finalizer(rewrite, None, mergeable=True)
         return _async_output(req_ids=[req_id], text_hidden=hidden, input_batch=batch, finalize_output=finalize)
 
-    def handle_output(output):
+    def handle_output(output, call_id=0):
         if isinstance(output, Exception):
             errors.append(output)
         else:
@@ -383,7 +383,8 @@ def test_tp_output_consumption_recycles_staging_slots(monkeypatch, caplog, tp_ra
             else:
                 # Connector aggregation requests replies from every rank.
                 output_rank = None if all_ranks_consume else 0
-                worker._execute_worker_rpc(("sample_tokens", args, {}, output_rank))
+                # Upstream's RPC request tuple leads with the call id.
+                worker._execute_worker_rpc((index, "sample_tokens", args, {}, output_rank))
             runner._prefix_cache_step_begin(sched_output(finished=[req_id]))
             # A bounded final count alone would miss contexts held between hits.
             assert not cache._step_ctxs
