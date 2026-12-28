@@ -8,7 +8,7 @@ test_suite="${1:-all}"
 test_cards="${2:-1}"
 test_paths=(tests/diffusion tests/dfx tests/e2e tests/platforms
             tests/model_executor tests/entrypoints tests/engine
-            tests/worker tests/worker_v2)
+            tests/worker)
 
 case "${test_cards}" in
     1|2) ;;
@@ -135,7 +135,7 @@ if [ "${test_cards}" = 1 ] && { [ "${test_suite}" = all ] || [ "${test_suite}" =
         echo "No XPU dispatch test paths found" >&2
         exit 1
     fi
-    stage "xpu dispatch (no card)" 15m "${xpu_paths[@]}" \
+    stage "xpu dispatch (no card)" 15m -n "${XPU_CPU_WORKERS:-8}" "${xpu_paths[@]}" \
         -m "core_model and cpu and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)"
 fi
 

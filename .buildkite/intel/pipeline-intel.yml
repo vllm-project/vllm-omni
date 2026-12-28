@@ -8,8 +8,8 @@ steps:
     agents:
       queue: medium_cpu_queue_premerge
     env:
-      VLLM_VERSION: "v0.35.0"
-      VLLM_COMMIT: "4cc0dd4cb95e7cbe783e2532778520cfda95b914"
+      VLLM_VERSION: "v0.36.0"
+      VLLM_COMMIT: "770a0d5eab903ce8c34f7fd24334cb190dabae94"
     timeout_in_minutes: 120
 
   - group: "INTEL Tests"

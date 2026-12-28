@@ -683,13 +683,11 @@ source_file_dependencies:
     - tests/entrypoints/
     - tests/model_executor/
     - tests/worker/
-    - tests/worker_v2/
     - vllm_omni/attention/
     - vllm_omni/engine/
     - vllm_omni/entrypoints/
     - vllm_omni/model_executor/
     - vllm_omni/worker
-    - vllm_omni/worker_v2/
 
   # --- features ---
   ar_diffusion_kv:

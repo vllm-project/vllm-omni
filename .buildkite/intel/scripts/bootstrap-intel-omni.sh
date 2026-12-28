@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 # vllm-omni Intel bootstrap
 # Keeps the existing pipeline-intel.yml path and offers an opt-in diff-aware Ready path.
 

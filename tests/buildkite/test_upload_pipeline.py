@@ -1487,13 +1487,9 @@ def test_intel_default_pipeline_uses_k8s_and_consistent_image_pins() -> None:
     assert image_env["VLLM_VERSION"] == version.group(1)
     assert image_env["VLLM_COMMIT"] == commit.group(1)
 
-    bootstrap = yaml.safe_load(
-        Path(".buildkite/intel/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
-    )
+    bootstrap = yaml.safe_load(Path(".buildkite/intel/bootstrap-upload-steps.yml").read_text(encoding="utf-8"))
     assert bootstrap["env"] == image_env
-    build_script = Path(".buildkite/intel/scripts/build-xpu-ci-image.sh").read_text(
-        encoding="utf-8"
-    )
+    build_script = Path(".buildkite/intel/scripts/build-xpu-ci-image.sh").read_text(encoding="utf-8")
     assert '--build-arg "VLLM_VERSION=${VLLM_VERSION}"' in build_script
     assert '--build-arg "VLLM_COMMIT=${VLLM_COMMIT}"' in build_script
 
@@ -1502,15 +1498,10 @@ def test_intel_default_pipeline_uses_k8s_and_consistent_image_pins() -> None:
     for step in test_steps:
         assert step["depends_on"] == "intel-xpu-image-build"
         assert step["agents"]["queue"] == "intel-gpu-k8s"
-        assert step["command"].startswith(
-            "bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh all "
-        )
+        assert step["command"].startswith("bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh all ")
         pod_spec = step["plugins"][0]["kubernetes"]["podSpec"]
         container = pod_spec["containers"][0]
-        assert container["image"] == (
-            "public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:"
-            "${BUILDKITE_COMMIT}-intel-xpu-ready"
-        )
+        assert container["image"] == ("public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-intel-xpu-ready")
         assert pod_spec["resourceClaims"][0]["resourceClaimTemplateName"] in {
             "b70-1",
             "b70-2",
