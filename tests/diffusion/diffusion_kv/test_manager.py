@@ -260,6 +260,34 @@ def test_partial_cfg_rollback_can_retry_after_capacity_is_released() -> None:
     assert [len(sequence.block_ids[0]) for sequence in metadata.sequences] == [2, 2]
 
 
+def test_partial_cfg_rollback_releases_shared_prefix_pins_for_retry() -> None:
+    manager = _manager(5, enable_prefix_caching=True)
+    pool = manager.native_manager.block_pool
+    capacity = pool.get_num_free_blocks()
+    seed = _request("seed", 0, cache_token_ids=range(4))
+    assert manager.reserve_request("seed", (seed,)) is not None
+    manager.publish_request("seed")
+    manager.free_request("seed")
+
+    assert manager.reserve_request("running", (_request("running", 0),)) is not None
+    free_before = pool.get_num_free_blocks()
+    rows = tuple(_request("waiting", i, cache_token_ids=range(4)) for i in range(2))
+    assert manager.reserve_request("waiting", rows) is None
+    assert not manager.has_request("waiting")
+    assert pool.get_num_free_blocks() == free_before
+    assert all(row.num_computed_tokens == 0 for row in rows)
+
+    manager.free_request("running")
+    retry = manager.reserve_request("waiting", rows)
+    assert retry is not None
+    first, second = retry.sequences
+    assert first.cached_prefix_len == second.cached_prefix_len == 4
+    assert first.block_ids[0][0] == second.block_ids[0][0]
+    assert first.block_ids[0][1] != second.block_ids[0][1]
+    manager.free_request("waiting")
+    assert pool.get_num_free_blocks() == capacity
+
+
 def test_reallocated_request_gets_a_new_allocation_generation() -> None:
     manager = _manager(3)
     request = (_request("public", 0),)
