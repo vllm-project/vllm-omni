@@ -15,7 +15,10 @@ from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NATIVE_ROPE_CONTEXT
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    MINICPMO_NATIVE_ROPE_CONTEXT,
+    resolve_prefill_graph_startup,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     MINICPMO_TALKER_FRAMES_MAX,
     talker_kstep_frames,
@@ -231,10 +234,12 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             self._omni_kstep_dummy_profile = was_profile
 
     def capture_model(self, *, profile_only: bool = False) -> int:
-        result = super().capture_model(profile_only=profile_only)
         config = self.vllm_config
+        startup = resolve_prefill_graph_startup(config.additional_config or {}, self.model_config.model_stage)
+        result = super().capture_model(profile_only=profile_only)
         if (
-            profile_only
+            not startup
+            or profile_only
             or self.model_config.model_stage != "llm"
             or self.model_config.session_mode != "turn"
             or self.model_config.enforce_eager
@@ -245,7 +250,6 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             or config.speculative_config is None
             or config.speculative_config.method != "ngram"
             or config.speculative_config.num_speculative_tokens != 15
-            or (config.additional_config or {}).get("minicpmo_prefill_graph_startup") is False
             or self.max_num_tokens < 160
             or self._visual_a16_prefill
             or self._minicpmo_rope_model() is not None

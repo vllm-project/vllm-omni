@@ -77,6 +77,42 @@ def test_thinker_capture_guard(thinker_runner, path, value):
     torch.npu.synchronize.assert_not_called()
 
 
+def test_thinker_capture_opt_out_from_deploy(thinker_runner, tmp_path, monkeypatch):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, merge_pipeline_deploy
+    from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    deploy = tmp_path / "turn.yaml"
+    deploy.write_text(
+        f"base_config: {get_deploy_config_path('minicpmo_4_5_2device_turn.yaml')}\n"
+        "platforms:\n  npu:\n    stages:\n      - stage_id: 0\n        engine_extras:\n"
+        '          additional_config:\n            minicpmo_prefill_graph_startup: "false"\n',
+        encoding="utf-8",
+    )
+    config = _apply_platform_overrides(load_deploy_config(deploy), platform="npu")
+    thinker = merge_pipeline_deploy(MINICPMO_4_5_PIPELINE, config)[0].yaml_engine_args
+    assert thinker["speculative_config"]["num_speculative_tokens"] == 15
+    thinker_runner.vllm_config.additional_config = thinker["additional_config"]
+    assert thinker_runner.capture_model() == 100
+    thinker_runner._dummy_run.assert_not_called()
+
+
+@pytest.mark.parametrize(("stage", "value"), [("llm", "flase"), ("tts", False), ("code2wav", False)])
+def test_invalid_prefill_graph_startup(thinker_runner, stage, value):
+    from vllm_omni.platforms.npu.models import minicpmo_4_5_code2wav
+
+    thinker_runner.vllm_config.additional_config = {"minicpmo_prefill_graph_startup": value}
+    thinker_runner.model_config.model_stage = stage
+    with pytest.raises(ValueError, match="minicpmo_prefill_graph_startup"):
+        if stage == "code2wav":
+            model = SimpleNamespace(backend=None, vllm_config=thinker_runner.vllm_config)
+            minicpmo_4_5_code2wav._patched_build_backend(model)
+        else:
+            thinker_runner.capture_model()
+
+
 @pytest.mark.parametrize(("after", "expected"), [(80, 120), (110, 100)])
 def test_thinker_capture_dummy_hook(thinker_runner, monkeypatch, after, expected):
     capture = Mock()

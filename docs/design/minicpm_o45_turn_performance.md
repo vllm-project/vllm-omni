@@ -49,7 +49,9 @@ It sends no inference requests and does not run the Talker or Code2Wav.
 To skip startup qualification while keeping 15 Ngram drafts, set
 `minicpmo_prefill_graph_startup: false` in the NPU stage 0
 `engine_extras.additional_config` alongside `per_request_rope`.
-Eligible fresh prompts can still qualify on first use.
+Omitting the key keeps startup qualification enabled for eligible deployments.
+Quoted `"false"` also disables it. Invalid values and placement on the NPU
+Talker or Code2Wav are rejected. Eligible fresh prompts can still qualify on first use.
 
 Turn shares the two-device layout and connector settings with Duplex.
 Its stage 2 `additional_config` replaces the Duplex map so reference routing
