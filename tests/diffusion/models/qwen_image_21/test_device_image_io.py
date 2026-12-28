@@ -67,6 +67,35 @@ def test_condition_pixels_match_vae_preprocess(model_dir, monkeypatch, mode, siz
     assert torch.equal(actual, expected.unsqueeze(2))
 
 
+def test_rgb_color_key_condition_keeps_transparency(model_dir, monkeypatch, tmp_path):
+    # An RGB PNG with a tRNS color key opens as mode "RGB"; convert("RGBA") maps the key color to alpha 0.
+    monkeypatch.setattr(pipeline_module, "OUTPUT_RESOLUTION", 64)
+    pixels = np.zeros((64, 64, 3), dtype=np.uint8)
+    pixels[:, :32] = (255, 0, 0)
+    pixels[:, 32:] = (0, 0, 255)
+    path = tmp_path / "color_key.png"
+    Image.fromarray(pixels, mode="RGB").save(path, transparency=(255, 0, 0))
+    image = Image.open(path)
+    assert image.mode == "RGB" and image.info["transparency"] == (255, 0, 0)
+    request = OmniDiffusionRequest(
+        request_id="io",
+        prompt={"prompt": "p", "multi_modal_data": {"image": [image]}},
+        sampling_params=OmniDiffusionSamplingParams(num_inference_steps=1, true_cfg_scale=1.0),
+    )
+
+    info = get_qwen_image_21_pre_process_func(SimpleNamespace(model=str(model_dir)))(request).prompt[
+        "additional_information"
+    ]
+
+    (condition,) = info["vae_images"]
+    (width, height) = info["input_image_sizes"][0]
+    alpha = condition[0, 3, 0]
+    assert (width, height) == (64, 64)
+    assert torch.all(alpha[:, :32] == 0) and torch.all(alpha[:, 32:] == 255)
+    expected = VaeImageProcessor(vae_scale_factor=8).preprocess(image.convert("RGBA"), height=height, width=width)
+    assert torch.equal(_normalize_condition_pixels(condition, torch.device("cpu")), expected.unsqueeze(2))
+
+
 def test_decoded_image_matches_vae_postprocess(model_dir):
     torch.manual_seed(0)
     # Values past [-1, 1] exercise the clamp; exact .5 steps exercise round half to even.

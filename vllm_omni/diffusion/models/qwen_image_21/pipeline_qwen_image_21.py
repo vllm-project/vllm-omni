@@ -198,9 +198,17 @@ def _vae_condition_pixels(
     VaeImageProcessor.preprocess's x / 255 and 2 x - 1 on the device, bit-identical to the CPU float path.
     For an RGB image, the VAE's RGBA resize (PIL adds alpha 255 and resamples with premultiplied alpha, which is
     the identity at alpha 255) equals the prompt image's RGB resize plus alpha 255, so the prompt image's resize is
-    reused instead of a second LANCZOS resize on the request's critical path.
+    reused instead of a second LANCZOS resize on the request's critical path. An RGB image with a tRNS color key
+    ("transparency" in image.info) is not opaque: convert("RGBA") maps the key color to alpha 0, as diffusers does,
+    so it takes the RGBA resize.
     """
-    if reuse_rgb_resize and image.mode == "RGB" and prompt_image.mode == "RGB" and prompt_image.size == (width, height):
+    if (
+        reuse_rgb_resize
+        and image.mode == "RGB"
+        and "transparency" not in image.info
+        and prompt_image.mode == "RGB"
+        and prompt_image.size == (width, height)
+    ):
         rgb = np.asarray(prompt_image)
         pixels = np.concatenate([rgb, np.full((*rgb.shape[:2], 1), 255, dtype=np.uint8)], axis=-1)
     else:
