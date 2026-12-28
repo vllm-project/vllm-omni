@@ -421,13 +421,14 @@ def test_sm90_stability_case_matches_fast_clean_kv_rollout(monkeypatch):
         "seed",
         "camera_pattern",
         "prompt",
-        "image",
         "flow_shift",
         "warmup_chunks",
         "first_chunk_timeout",
         "chunk_timeout",
     ):
         assert workload[key] == reference[f"realtime_video_{key}"]
+    assert "realtime_video_image" not in reference
+    assert f"workload_image={workload['image']}" in reference["metadata"]
     assert workload["num_chunks"] == 40
     monkeypatch.setattr(lifecycle, "_IMAGE_PATH_OVERRIDE", workload["image"])
     payload = lifecycle._session_start(case["server_params"]["model"], lifecycle._first_frame())
