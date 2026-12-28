@@ -166,10 +166,11 @@ call to the named function is returned, and at most one call per choice. With a
 Hugging Face tokenizer, start the server with both `--enable-auto-tool-choice`
 and `--tool-call-parser`.
 
-Some parsers, such as `hermes`, read the call out of the model output. With
-these, a streamed call arrives in one piece when generation ends. Check
-`finish_reason`: when the output is cut off, some parsers return no call and
-others return one with incomplete arguments.
+Some parsers, such as `hermes`, extract the call from the model's own format.
+With these, the model is not forced to call the function: if it writes only text,
+the response has that text as `content` and no tool call. A streamed call arrives
+in one piece when generation ends. Check `finish_reason`: when the output is cut
+off, some parsers return no call and others return one with incomplete arguments.
 
 If generation finishes normally and the model called only other functions, the
 server returns a `500` error, or an error event when streaming. Without
