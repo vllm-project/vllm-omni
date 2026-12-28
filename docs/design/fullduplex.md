@@ -3007,7 +3007,7 @@ encoding audio while a background thread decodes a camera frame. HiFT uses mixed
 precision for waveform decoding, while the pitch predictor retains its
 native precision. Before graph capture, the worker folds weight normalization
 into the fixed convolution filters and casts the waveform decoder's filters
-once. The causal Flow solver runs three steps.
+once. The causal Flow solver runs ten steps.
 The Thinker admits one new prefill per scheduling step to limit the cost
 of uncommon batch layouts. Up to 32 sessions can remain active and
 share decode steps. Each worker caches one reference
@@ -3083,7 +3083,8 @@ The StepAudio2 solver can return views into shared scratch buffers. Before servi
 request the vocoder copies any such views into the current turn's state.
 The scratch buffers hold only the configured number of Euler steps.
 The unconfigured solver runs ten steps in FP32. The CUDA duplex
-deployment selects three steps and FP16 Flow with `tts_flow_steps` and `tts_flow_fp16`. Its optional
+deployment uses `tts_flow_steps: 10` and `tts_flow_fp16: true` to run
+the same number of steps in FP16. Its optional
 `tts_cache_setup` stores one reference setup snapshot. Each turn receives
 private Flow and HiFT state, and evicting the voice drops its snapshot.
 With `tts_causal_cuda_graphs` enabled, the worker captures recurring
@@ -3127,8 +3128,8 @@ prompt n-gram tokens per step. The Talker shares its GPU. Two Code2Wav
 replicas share the other GPU and receive 50-code chunks, which can delay
 the first packet at low load. Reference-based routing preserves cache
 locality. Use the TTS template with greedy text decoding. The Talker
-samples separately at temperature 0.65. The batched vocoder uses eight
-solver steps and a classifier-free guidance rate of 0.25. Omit
+samples separately at temperature 0.65. The batched vocoder uses ten
+Flow steps (`token2wav_n_timesteps: 10`) and a classifier-free guidance rate of 0.25. Omit
 `token2wav_cfg_rate` to keep the checkpoint's guidance rate.
 
 ## Realtime-Venus delegation speech condition

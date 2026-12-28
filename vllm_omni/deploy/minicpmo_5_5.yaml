@@ -152,7 +152,7 @@ modes:
           tts_silence_prefix: true
           tts_stream_block_frames: 13
           tts_first_flush_min: 8
-          tts_flow_steps: 3
+          tts_flow_steps: 10
           tts_flow_fp16: true
           tts_hift_fp16: true
           tts_cache_setup: true
@@ -192,7 +192,7 @@ modes:
           cfm_precapture_empty_cache: true
           cfm_max_graphs: 32
           cfm_graph_precapture_at_init: true
-          token2wav_n_timesteps: 8
+          token2wav_n_timesteps: 10
           token2wav_setup_cache_size: 16
           flow_cache_suffix_frames: 50
           hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]

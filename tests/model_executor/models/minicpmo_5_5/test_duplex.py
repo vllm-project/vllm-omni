@@ -89,7 +89,7 @@ def test_default_pipeline(monkeypatch, mode):
         assert extra["codec_chunk_frames"] == 50
         assert "codec_first_chunk_frames" not in extra
         assert stages[1].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 24
-        assert extra["token2wav_n_timesteps"] == 8
+        assert extra["token2wav_n_timesteps"] == 10
         assert extra["token2wav_cfg_rate"] == 0.25
     else:
         assert [stage.yaml_runtime["devices"] for stage in stages] == ["0", "1", "1"]
@@ -99,7 +99,7 @@ def test_default_pipeline(monkeypatch, mode):
         assert talker["hf_overrides"]["duplex_talker_nonterminal_graph"] is True
         assert talker["hf_overrides"]["duplex_talker_unit_graph"] is False
         assert deploy.duplex_session.max_sessions == 32
-        assert stages[2].yaml_engine_args["additional_config"]["tts_flow_steps"] == 3
+        assert stages[2].yaml_engine_args["additional_config"]["tts_flow_steps"] == 10
         assert stages[0].yaml_engine_args["additional_config"]["minicpmo_duplex_prefill_graphs"]
 
 

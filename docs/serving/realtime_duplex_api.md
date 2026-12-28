@@ -552,7 +552,7 @@ speech pipeline on two large-memory CUDA GPUs with BF16 support. The
 Thinker runs on GPU 0 and the Talker and causal vocoder share GPU 1.
 The same deployment serves up to 32 simultaneous sessions. Small and
 large batches share the same speech chunking and sampling settings.
-The default keeps BF16 Thinker weights. It uses a three-step Flow
+The default keeps BF16 Thinker weights. It uses a ten-step Flow
 solver and FP16 Flow and HiFT for speech, and can decode large JPEGs
 at a reduced scale before resizing to the full token grid. These choices
 can change the waveform and the image pixels. Validate quality and
