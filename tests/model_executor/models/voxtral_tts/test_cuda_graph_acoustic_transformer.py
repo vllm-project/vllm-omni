@@ -446,7 +446,13 @@ def test_acoustic_noise_is_independent_of_native_token_sampling(
             vocab_size=vocab_size,
             device=DEVICE,
         )
-        sampler = Sampler(SimpleNamespace(reasoning_config=None), batch_size, vocab_size, DEVICE, req_states)
+        sampler = Sampler(
+            SimpleNamespace(reasoning_config=None, speculative_config=None),
+            batch_size,
+            vocab_size,
+            DEVICE,
+            req_states,
+        )
         for req_id in req_ids:
             req_states.add_request(req_id, prompt_len=1, all_token_ids=[0], num_computed_tokens=0, max_tokens=8)
             sampler.add_request(req_states.req_id_to_index[req_id], params[req_id])

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.voxtral_tts.model_state import VoxtralTTSModelState
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -89,8 +89,8 @@ def test_scheduler_preemption_restores_voxtral_frames_without_cross_request_leak
     from vllm_omni.model_executor.models.voxtral_tts.voxtral_tts import (
         VoxtralTTSForConditionalGeneration,
     )
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.mtp_model_state import MTPState
 
     class FakeAudioGeneration:
         next_frames: list[torch.Tensor] = []

@@ -895,6 +895,30 @@ class TestSerialEngineOperations:
         assert "rank1 boom" in error
         assert "rank1 traceback" in error
 
+    def test_startup_closes_engine_on_nonzero_rank_sync_failure(self, mocker) -> None:
+        engine, _, req_q, res_q = _make_engine(num_gpus=2)
+        engine._dummy_run = mocker.Mock(return_value=True)
+        engine.close = mocker.Mock()
+        res_q.put(
+            {
+                "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                "method": "synchronize_device",
+                "result": None,
+                "rank_statuses": [
+                    {"rank": 0, "ok": True},
+                    {"rank": 1, "ok": False, "error": "sync failed", "error_type": "RuntimeError"},
+                ],
+            }
+        )
+
+        with pytest.raises(RuntimeError, match="rank 1: RuntimeError: sync failed"):
+            engine.run_startup_warmup()
+
+        rpc = req_q.get_nowait()
+        assert rpc["method"] == "synchronize_device"
+        assert rpc["exec_all_ranks"] and rpc["collect_rank_status"]
+        engine.close.assert_called_once_with()
+
     def test_graph_warmup_fails_when_another_rank_has_no_graph(self, monkeypatch):
         import vllm_omni.diffusion.diffusion_engine as engine_module
 
