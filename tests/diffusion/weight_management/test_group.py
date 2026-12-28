@@ -317,7 +317,7 @@ def test_watchdog_blocks_other_channels_only_while_group_is_busy(monkeypatch, in
 
     cpu_group = object()
     release = threading.Event()
-    workers = []
+    workers: list[threading.Thread] = []
     entered = threading.Event()
 
     def barrier(**kwargs):
