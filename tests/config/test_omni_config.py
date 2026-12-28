@@ -2472,6 +2472,7 @@ def test_sub_config_fields_match_structured_scopes():
         "linear_backend",
         "hf_overrides",
         "limit_mm_per_prompt",
+        "mm_encoder_tp_mode",
         "interleave_mm_strings",
         "renderer_num_workers",
         "media_io_kwargs",
