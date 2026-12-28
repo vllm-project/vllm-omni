@@ -50,16 +50,6 @@ routed experts. The refiner uses its configured checkpoint precision
 (INT8 by default). For offline inference, pass
 `quantization_config={"transformer": {"method": "mxfp8"}}` to `Omni`.
 
-### MXFP8 weight layout
-
-The default weight layout is `nd`. To use FRACTAL_NZ, add
-`mxfp8_weight_format: nz` to the stage's existing `model_config` alongside
-`model_variant`. Enable online MXFP8 for the backbone, the refiner or both.
-The loader packs only the selected MXFP8 projections after sharding, including
-Pro expert FC1 and FC2 for native TP and MindIE-SD TP or EP. Activations and
-scales stay in ND. With CPU offload, weights may need repacking on each
-transfer back to the NPU. Use `nd` or omit the setting to restore the default.
-
 ### Online MXFP8 for the refiner
 
 To convert the released W8A8 refiner on Ascend 950DT, set the `refiner`

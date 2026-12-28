@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
-_FRACTAL_NZ = 29
 
 
 def supports_avatar_acceleration(device: torch.device) -> bool:
@@ -329,24 +328,6 @@ class ViduGroupedMXFP8Linear(nn.Module):
             split_item=2,
             output_dtype=x.dtype,
         )[0]
-
-
-def pack_mxfp8_weights_nz(model: nn.Module) -> None:
-    """Pack local Vidu projections after online quantization and TP/EP sharding."""
-    import torch_npu
-
-    from vllm_omni.diffusion.models.vidu_s3.layers import ViduOnlineLinear
-
-    for name, layer in model.named_modules():
-        if not isinstance(layer, (ViduOnlineLinear, ViduGroupedMXFP8Linear)):
-            continue
-        weight = layer.weight
-        if weight.dtype != torch.float8_e4m3fn or torch_npu.get_npu_format(weight) == _FRACTAL_NZ:
-            continue
-        packed = torch_npu.npu_format_cast(weight.detach(), _FRACTAL_NZ)
-        if torch_npu.get_npu_format(packed) != _FRACTAL_NZ:
-            raise RuntimeError(f"Failed to pack Vidu S3 MXFP8 weight {name} as FRACTAL_NZ")
-        weight.data = packed
 
 
 def dispatch_expert_routes(

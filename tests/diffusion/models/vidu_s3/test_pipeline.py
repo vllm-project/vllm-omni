@@ -146,60 +146,6 @@ def od_config(tmp_path):
     return _config_for(tmp_path, "avatar-mini")
 
 
-def test_online_mxfp8_weight_format(od_config, monkeypatch):
-    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone
-    from vllm_omni.platforms.npu.models import vidu_s3
-    from vllm_omni.quantization import build_quant_config
-
-    od_config.model_config["mxfp8_weight_format"] = "invalid"
-    with pytest.raises(ValueError, match="mxfp8_weight_format"):
-        ViduS3Pipeline(od_config=od_config)
-    od_config.model_config["mxfp8_weight_format"] = "nz"
-    with pytest.raises(ValueError, match="require online MXFP8"):
-        ViduS3Pipeline(od_config=od_config)
-
-    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
-    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
-    od_config.quantization_config = build_quant_config({key: {"method": "mxfp8"} for key in ("transformer", "refiner")})
-    pack = Mock()
-    monkeypatch.setattr(vidu_s3, "pack_mxfp8_weights_nz", pack)
-    model = torch.nn.Identity()
-    monkeypatch.setattr(dense_backbone, "ViduS3DenseBackbone", lambda **kwargs: model)
-    monkeypatch.setattr(pipeline_vidu_s3, "get_sp_group", lambda: SimpleNamespace(world_size=1))
-    pipe = ViduS3Pipeline(od_config=od_config)
-    del od_config.model_config["mxfp8_weight_format"]
-    ViduS3Pipeline(od_config=od_config).load_backbone()
-    pack.assert_not_called()
-    assert pipe.load_backbone() is model
-    pack.assert_called_once_with(model)
-    pack.reset_mock()
-    pipe.od_config.step_execution = True
-    pipe.stage_residency = "cpu_offload"
-    pipe.backbone = pipe.load_backbone()
-    pipe.refiner = torch.nn.Identity()
-    pack.assert_not_called()
-
-    def compute(stage):
-        pack.assert_called_once_with(stage)
-        pack.reset_mock()
-        return torch.zeros(1, 3, 1, 1, 1)
-
-    pipe._bound_ar_kv = object()
-    rollout = SimpleNamespace(num_frames=1, emitted_frames=0, output_rank=True, soundtrack=None)
-    state = Mock(
-        extra={"vidu_s3": rollout},
-        interaction_sessions={},
-        chunk_index=0,
-        total_chunks=1,
-        step_index=0,
-        step_in_chunk=0,
-    )
-    monkeypatch.setattr(pipe, "_denoise_window", lambda *args: compute(pipe.backbone))
-    monkeypatch.setattr(pipe, "_refine_window", lambda *args, **kwargs: compute(pipe.refiner))
-    pipe.denoise_step(None, states=[state])
-    pipe.post_decode(state)
-
-
 def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
     from vllm_omni.quantization import build_quant_config
 
@@ -1929,7 +1875,6 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
         diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
     )
     pipe = object.__new__(ViduS3Pipeline)
-    pipe.mxfp8_weight_format = "nd"
     pipe.od_config = od_config
     pipe.variant = "mini"
     pipe.task = "avatar"
@@ -2653,7 +2598,6 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
     monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", SimpleNamespace(is_cuda=lambda: cuda))
     monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
     pipe = object.__new__(ViduS3Pipeline)
-    pipe.mxfp8_weight_format = "nd"
     pipe.od_config = OmniDiffusionConfig(model=str(tmp_path))
     pipe.variant = variant
     pipe.task = "avatar"

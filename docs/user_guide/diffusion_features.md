@@ -319,9 +319,9 @@ The following tables show which models support each feature:
 > `ulysses_degree`. Pro always shards its VAE over its four TP ranks and requires
 > `vae_patch_parallel_size` to stay at 1. Both variants default to pre-quantized
 > backbones (Mini INT8 W8A8, Pro W4A8). On Ascend A5, the backbone and refiner
-> independently support online MXFP8. MXFP8 weights use ND by default. See
+> independently support online MXFP8. See
 > the [950DT recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-NPU-950DT.md#online-mxfp8-quantization)
-> for component settings and optional FRACTAL_NZ prepacking. The realtime
+> for component settings and MindIE-SD expert placement. The realtime
 > profiles run one active session with AR-Diffusion paged KV and stream each
 > generated window through `/v1/realtime/video`. See the
 > [B200 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-B200.md),

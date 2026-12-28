@@ -306,9 +306,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             hashes no media. Defaults to 4 for Mini and 0 for Pro; realtime
             keeps none. Under tensor parallelism the text encoder runs on every
             rank and is not cached, so on Pro the option covers media only.
-        mxfp8_weight_format (str):
-            On Ascend A5, store online MXFP8 Linear and MoE weights in
-            ``"nd"`` (default) or ``"nz"`` layout. Scales and activations stay ND.
         expert_int8_weights (bool):
             On NVIDIA CUDA, expand Pro MoE expert weights from packed W4 to
             INT8 when stage_residency is "resident" (default: True). This
@@ -385,15 +382,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     raise ValueError(f"Unsupported Vidu S3 quantization component {key!r}. Use transformer or refiner.")
         self.backbone_quant_config = _projection_quant_config(quant_config, "transformer", self.device)
         self.refiner_quant_config = _projection_quant_config(quant_config, "refiner", self.device)
-        self.mxfp8_weight_format = cfg.get("mxfp8_weight_format", "nd")
-        if self.mxfp8_weight_format not in ("nd", "nz"):
-            raise ValueError("Vidu S3 mxfp8_weight_format must be nd or nz")
-        if (
-            self.mxfp8_weight_format == "nz"
-            and self.backbone_quant_config is None
-            and self.refiner_quant_config is None
-        ):
-            raise ValueError("Vidu S3 NZ weights require online MXFP8 quantization")
         backbone_precision = cfg.get("backbone_precision")
         self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
         if ("moe_parallel_mode" in cfg or "moe_backend" in cfg) and not variant_str.endswith("-pro"):
@@ -718,16 +706,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
         return codec
 
-    def _prepare_mxfp8_weights(self, model: nn.Module, *, from_cpu: bool = False) -> nn.Module:
-        if self.mxfp8_weight_format == "nd":
-            return model
-        if not from_cpu and self.od_config.step_execution and self.stage_residency == "cpu_offload":
-            return model
-        from vllm_omni.platforms.npu.models.vidu_s3 import pack_mxfp8_weights_nz
-
-        pack_mxfp8_weights_nz(model)
-        return model
-
     def load_backbone(self) -> nn.Module:
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
@@ -750,7 +728,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             ):
                 backbone.use_int8_expert_weights()
                 current_omni_platform.empty_cache()
-            return self._prepare_mxfp8_weights(backbone)
+            return backbone
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
@@ -771,7 +749,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             enable_sm90_int8(backbone, self.device)
         if self.avatar_cuda_graph:
             backbone.enable_avatar_graph()
-        return self._prepare_mxfp8_weights(backbone)
+        return backbone
 
     def load_refiner(self) -> nn.Module:
         from .dense_refiner import ViduS3DenseRefiner
@@ -797,7 +775,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             refiner.enable_int8_autotune()
         if self.refiner_cuda_graph:
             refiner.enable_refiner_graph()
-        return self._prepare_mxfp8_weights(refiner)
+        return refiner
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""
@@ -1334,7 +1312,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             live_prompt = state.prompt_embeds
         if self.stage_residency == "cpu_offload":
             self.refiner.to("cpu")
-            self._prepare_mxfp8_weights(self.backbone.to(self.device), from_cpu=True)
+            self.backbone.to(self.device)
         rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
         state.step_index += 1
         state.step_in_chunk += 1
@@ -1348,7 +1326,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         rollout.pending_window = None
         if self.stage_residency == "cpu_offload":
             self.backbone.to("cpu")
-            self._prepare_mxfp8_weights(self.refiner.to(self.device), from_cpu=True)
+            self.refiner.to(self.device)
         index = state.chunk_index
         frame_start = rollout.emitted_frames
         finished = index + 1 == state.total_chunks
