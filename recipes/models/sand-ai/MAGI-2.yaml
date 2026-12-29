@@ -362,8 +362,10 @@ variants:
         install: &xpu_install
           docker: false
           pip:
-            command: "uv pip install -e ."
-            note: "Use vLLM 0.35.0 for XPU and vllm-xpu-kernels with the Xe3P fused gate/up MoE kernel."
+            command: >-
+              VLLM_OMNI_TARGET_DEVICE=xpu uv pip install --no-build-isolation
+              --excludes <(printf 'torch\ntriton\ntriton-xpu\n') -e .
+            note: "Run in Bash from the vLLM-Omni checkout with matching vLLM, PyTorch and Triton XPU builds already installed. Use vllm-xpu-kernels with the Xe3P fused gate/up MoE kernel."
         extra_args:
           - "--enable-distributed-layerwise-offload"
           - "--dlo-no-use-allgather"
@@ -376,8 +378,8 @@ variants:
         install:
           docker: false
           pip:
-            command: "uv pip install -e ."
-            note: "Run from the vLLM-Omni checkout with torch-musa and Triton installed."
+            command: "VLLM_OMNI_TARGET_DEVICE=musa pip install -e . --no-build-isolation"
+            note: "Run from the vLLM-Omni checkout with vLLM-MUSA, torch-musa and Triton installed."
         extra_env:
           VLLM_WORKER_MULTIPROC_METHOD: "spawn"
           VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "21600"
@@ -520,10 +522,16 @@ hardware_overrides:
 hardware_notes:
   intel_d_series_8x:
     title: "Intel GPU D-series · one VAE decoder"
-    body: "The BF16 setup needs 384 GiB of pinned host cache plus staging space. Online MXFP8 keeps the DiT on the GPUs. Only text requests have been tested."
+    body: "BF16 uses 384 GiB of pinned host cache plus staging space. Online MXFP8 uses DeepSymm with Ring 2 and keeps the DiT on the GPUs. Only text requests have been tested."
+    link:
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md
+      label: "Intel XPU setup and DeepSymm alternatives"
   mtt_s5000_8x:
     title: "MTT S5000 · BF16 layer offload"
-    body: "The 10-second BF16 text run used 72 GiB of pinned host cache per worker. For W4A16 checkpoints, set magi2_dlo_cache_gib to 0 and allow host memory for unpacked BF16 weights."
+    body: "The BF16 text profile uses 72 GiB of pinned host cache per worker (576 GiB total). Set magi2_dlo_cache_gib to 0 for W8A8-FP8 and W4A16 checkpoints."
+    link:
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md
+      label: "MUSA checkpoint and host memory requirements"
   ascend_950dt:
     title: "Ascend 950DT · BF16 routed experts"
     body: "Reserve 16 GiB of pinned host cache per worker (128 GiB total), plus weights and staging. The MX examples require a different pipeline build."
