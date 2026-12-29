@@ -6,8 +6,9 @@ End-to-end test for MammothModa2 text-to-image generation.
 
 Verifies that the AR->DiT pipeline produces a valid PIL image. When an
 optional golden fixture is present, the test also compares fixed pixel samples;
-the portable golden/stability oracle remains tracked in #7090. Without a
-fixture this is a generation smoke test, not a pixel-parity gate.
+the portable golden/stability oracle remains tracked in #7090. The no-CFG
+test is a smoke test without a fixture; a paired guidance-9 test compares the
+full images directly even without golden files.
 
 Model Hub repo id: ``bytedance-research/MammothModa2-Preview``.
 Deploy config: ``get_deploy_config_path("mammoth_moda2.yaml")`` -> ``vllm_omni/deploy/mammoth_moda2.yaml``
@@ -28,8 +29,8 @@ import torch
 from PIL import Image
 from vllm.sampling_params import SamplingParams
 
-from tests.helpers.mark import hardware_marks
-from tests.helpers.runtime import OmniRunner
+from tests.helpers.mark import hardware_marks, hardware_test
+from tests.helpers.runtime import OmniRunner, get_model_prefix
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
@@ -60,17 +61,6 @@ _E2E_PARAMS = [
         marks=hardware_marks(res={"cuda": "H100", "rocm": "MI300"}, num_cards=1),
         id="cfg1-no-cfg",
     ),
-    pytest.param(
-        (
-            MODEL_PATH,
-            CFG_PARALLEL_DEPLOY_CONFIG,
-            {"cfg_parallel_size": 2},
-        ),
-        9.0,
-        "cfg2",
-        marks=hardware_marks(res={"cuda": "H100"}, num_cards=2),
-        id="cfg2",
-    ),
 ]
 
 # Fixed sampling coordinates: (channel, row_fraction, col_fraction)
@@ -94,10 +84,14 @@ _PIXEL_SAMPLE_COORDS = [
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _load_t2i_gen_config(repo_id: str) -> dict:
-    weights_dir = Path(hf_api().snapshot_download(repo_id))
+def _load_t2i_gen_config(model: str, *, required: bool = False) -> dict:
+    weights_dir = Path(model)
+    if not weights_dir.is_dir():
+        weights_dir = Path(hf_api().snapshot_download(model, allow_patterns=["t2i_generation_config.json"]))
     cfg_path = weights_dir / "t2i_generation_config.json"
     if not cfg_path.exists():
+        if required:
+            pytest.fail(f"Required t2i_generation_config.json not found at {cfg_path}")
         pytest.skip(f"t2i_generation_config.json not found at {cfg_path}")
     with cfg_path.open() as f:
         return json.load(f)
@@ -153,12 +147,12 @@ def test_diffusion_output_exposes_images_at_top_level():
 @pytest.mark.slow
 @pytest.mark.diffusion
 @pytest.mark.parametrize(
-    ("omni_runner", "text_guidance_scale", "golden_case"),
+    ("omni_runner_function", "text_guidance_scale", "golden_case"),
     _E2E_PARAMS,
-    indirect=["omni_runner"],
+    indirect=["omni_runner_function"],
 )
 def test_mammothmoda2_t2i_e2e(
-    omni_runner: OmniRunner,
+    omni_runner_function: OmniRunner,
     text_guidance_scale: float,
     golden_case: str,
 ):
@@ -171,7 +165,12 @@ def test_mammothmoda2_t2i_e2e(
       - When the optional fixture exists, fixed pixel samples match its golden
         reference (regenerate with ``UPDATE_GOLDEN=1``).
     """
-    gen_cfg = _load_t2i_gen_config(MODEL_PATH)
+    image = _generate_t2i_image(omni_runner_function, text_guidance_scale)
+    _check_t2i_golden(image, golden_case)
+
+
+def _generate_t2i_image(runner: OmniRunner, text_guidance_scale: float) -> Image.Image:
+    gen_cfg = _load_t2i_gen_config(runner.model_name, required=text_guidance_scale > 1.0)
     eol_token_id = int(gen_cfg["eol_token_id"])
     visual_start = int(gen_cfg["visual_token_start_id"])
     visual_end = int(gen_cfg["visual_token_end_id"])
@@ -183,7 +182,7 @@ def test_mammothmoda2_t2i_e2e(
     prompt_text = "A cat sitting on a laptop keyboard"
     formatted_prompt = _format_t2i_prompt(prompt_text, ar_width, ar_height)
 
-    omni = omni_runner.omni
+    omni = runner.omni
     ar_sampling = SamplingParams(
         temperature=0.0,
         top_k=1,
@@ -239,6 +238,10 @@ def test_mammothmoda2_t2i_e2e(
     assert image.mode == "RGB"
     assert image.size == (width, height)
 
+    return image
+
+
+def _check_t2i_golden(image: Image.Image, golden_case: str) -> None:
     sampled = _sample_pixels(_pil_to_tensor(image))
     golden_path = _GOLDEN_T2I_DIR / f"mammoth_moda2_t2i_{golden_case}_golden.json"
 
@@ -253,3 +256,27 @@ def test_mammothmoda2_t2i_e2e(
             assert abs(got - exp) < 1e-4, f"Pixel {i} mismatch: got {got}, expected {exp}"
     else:
         print(f"\nNo golden fixture at {golden_path}; generation smoke only.")
+
+
+@pytest.mark.slow
+@pytest.mark.diffusion
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+def test_mammothmoda2_cfg_parallel_matches_sequential(run_level: str):
+    """Same real-model request and guidance in both arms; no golden required."""
+    if run_level != "full_model":
+        pytest.skip("CFG parity requires the full checkpoint")
+
+    # Close the first engine before starting the second; both use the same
+    # checkpoint, seed, prompt, resolution and two denoising steps. Only the
+    # DiT placement / CFG parallel size changes.
+    model = get_model_prefix() + MODEL_PATH
+    with OmniRunner(model, seed=42, deploy_config=T2I_DEPLOY_CONFIG, cfg_parallel_size=1) as runner:
+        sequential = _generate_t2i_image(runner, 9.0)
+    with OmniRunner(model, seed=42, deploy_config=CFG_PARALLEL_DEPLOY_CONFIG, cfg_parallel_size=2) as runner:
+        parallel = _generate_t2i_image(runner, 9.0)
+
+    np.testing.assert_array_equal(np.asarray(parallel), np.asarray(sequential))
+    for image, case in ((sequential, "cfg1-guidance9"), (parallel, "cfg2")):
+        golden_path = _GOLDEN_T2I_DIR / f"mammoth_moda2_t2i_{case}_golden.json"
+        if os.environ.get("UPDATE_GOLDEN") or golden_path.exists():
+            _check_t2i_golden(image, case)
