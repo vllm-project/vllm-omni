@@ -99,9 +99,9 @@ from vllm_omni.model_executor.models.minimax_h3.checkpoint import (
     is_minimax_h3_modular,
     read_minimax_h3_modular_index,
     resolve_minimax_h3_partition,
-    resolve_modular_text_encoder_source,
+    resolve_modular_text_encoder_plan,
     resolve_modular_transformer_contract,
-    resolve_modular_vae_source,
+    resolve_modular_vae_plan,
 )
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3EncoderConditioning,
@@ -393,7 +393,7 @@ def _resolve_minimax_h3_model_root(
                 index,
                 requested_partition=partition,
             )
-            resolve_modular_vae_source(index)
+            vae_plan = resolve_modular_vae_plan(model, revision, index)
             allow_patterns = [
                 "model_index.json",
                 "modular_model_index.json",
@@ -401,17 +401,12 @@ def _resolve_minimax_h3_model_root(
                 "audio_scheduler/**",
                 f"{contract.subfolder}/**",
             ]
+            if vae_plan.external_source is None:
+                allow_patterns.extend(vae_plan.allow_patterns)
             if load_text_encoder:
-                te_source = resolve_modular_text_encoder_source(index)
-                if te_source is None:
-                    allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
-                elif te_source.repo.rstrip("/").lower() == model.rstrip("/").lower():
-                    if te_source.revision is not None and te_source.revision != revision:
-                        raise ValueError(
-                            f"modular MiniMax-H3 checkpoint {model!r} pins text_encoder revision "
-                            f"{te_source.revision!r}, which does not match requested revision {revision!r}"
-                        )
-                    allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
+                te_plan = resolve_modular_text_encoder_plan(model, revision, index)
+                if te_plan.external_source is None:
+                    allow_patterns.extend(te_plan.allow_patterns)
     elif load_text_encoder:
         allow_patterns = (
             MINIMAX_H3_DOWNLOAD_PATTERNS if partition == "combined" else MINIMAX_H3_TASK_DOWNLOAD_PATTERNS[partition]
@@ -569,86 +564,88 @@ def _resolve_modular_checkpoint_release(
                     "without declaring a base_schedule in model_index.json (_minimax_h3) or scheduler_config.json"
                 )
 
-    has_local_vaes = (model_root / "video_vae").is_dir() and (model_root / "audio_vae").is_dir()
-    vae_source = None if has_local_vaes else resolve_modular_vae_source(index)
-    if not has_local_vaes:
-        if vae_source is None:
-            raise ValueError(
-                f"modular MiniMax-H3 checkpoint at {model_root} has neither local video_vae/audio_vae "
-                "nor a shared base repository in model_index.json"
-            )
-        if (
-            model is not None
-            and not Path(model).is_dir()
-            and vae_source.repo.rstrip("/").lower() == model.rstrip("/").lower()
-        ):
-            raise ValueError(
-                f"modular MiniMax-H3 checkpoint {model!r} declares same-repository VAEs "
-                f"but video_vae/audio_vae are missing at {model_root}"
-            )
+    # Resolve authoritative component sources before consulting local snapshot
+    # files so warm/full Hub caches never override an explicit external repo or
+    # revision declaration.
+    vae_plan = resolve_modular_vae_plan(
+        model,
+        revision,
+        index,
+        model_root=model_root,
+    )
+    te_plan = (
+        resolve_modular_text_encoder_plan(
+            model,
+            revision,
+            index,
+            model_root=model_root,
+        )
+        if load_text_encoder
+        else None
+    )
+    vae_ext = vae_plan.external_source
+    te_ext = te_plan.external_source if te_plan is not None else None
 
-    has_local_encoder = (model_root / "text_encoder" / "config.json").is_file()
-    te_source = None
-    if load_text_encoder and not has_local_encoder:
-        te_source = resolve_modular_text_encoder_source(index)
-        if te_source is None:
+    if vae_ext is None:
+        local_vae_root = model_root / vae_plan.parent_subdir if vae_plan.parent_subdir else model_root
+        if not ((local_vae_root / "video_vae").is_dir() and (local_vae_root / "audio_vae").is_dir()):
             raise ValueError(
-                f"modular MiniMax-H3 checkpoint at {model_root} has neither local text_encoder "
-                "nor a text_encoder source in model_index.json"
+                f"modular MiniMax-H3 checkpoint at {model_root} is missing local "
+                f"video_vae/audio_vae under {local_vae_root}"
             )
-        if (
-            model is not None
-            and not Path(model).is_dir()
-            and te_source.repo.rstrip("/").lower() == model.rstrip("/").lower()
-        ):
+    if te_plan is not None and te_ext is None:
+        local_te_root = model_root / te_plan.parent_subdir if te_plan.parent_subdir else model_root
+        if not (local_te_root / "text_encoder" / "config.json").is_file():
             raise ValueError(
-                f"modular MiniMax-H3 checkpoint {model!r} declares a same-repository text_encoder "
-                f"but {model_root / 'text_encoder' / 'config.json'} is missing"
+                f"modular MiniMax-H3 checkpoint at {model_root} is missing local text_encoder "
+                f"at {local_te_root / 'text_encoder' / 'config.json'}"
             )
 
     if (
-        vae_source is not None
-        and te_source is not None
-        and (vae_source.repo.rstrip("/").lower(), vae_source.revision)
-        == (te_source.repo.rstrip("/").lower(), te_source.revision)
+        vae_ext is not None
+        and te_plan is not None
+        and te_ext is not None
+        and (vae_ext.repo.rstrip("/").lower(), vae_ext.revision) == (te_ext.repo.rstrip("/").lower(), te_ext.revision)
+        and vae_plan.parent_subdir == te_plan.parent_subdir
     ):
         snapshot = download_weights_from_hf_specific(
-            model_name_or_path=vae_source.repo,
+            model_name_or_path=vae_ext.repo,
             cache_dir=None,
-            allow_patterns=[
-                "FL2VA/video_vae/**",
-                "FL2VA/audio_vae/**",
-                "FL2VA/text_encoder/**",
-                "FL2VA/tokenizer/**",
-                "FL2VA/processor/**",
-            ],
-            revision=vae_source.revision,
+            allow_patterns=[*vae_plan.allow_patterns, *te_plan.allow_patterns],
+            revision=vae_ext.revision,
             require_all=True,
         )
-        vae_model_path = Path(snapshot) / "FL2VA"
-        encoder_model_path = vae_model_path
+        shared_root = Path(snapshot) / vae_plan.parent_subdir if vae_plan.parent_subdir else Path(snapshot)
+        vae_model_path = shared_root
+        encoder_model_path = shared_root
     else:
-        if vae_source is not None:
+        if vae_ext is not None:
             vae_snapshot = download_weights_from_hf_specific(
-                model_name_or_path=vae_source.repo,
+                model_name_or_path=vae_ext.repo,
                 cache_dir=None,
-                allow_patterns=["FL2VA/video_vae/**", "FL2VA/audio_vae/**"],
-                revision=vae_source.revision,
+                allow_patterns=list(vae_plan.allow_patterns),
+                revision=vae_ext.revision,
                 require_all=True,
             )
-            vae_model_path = Path(vae_snapshot) / "FL2VA"
+            vae_model_path = (
+                Path(vae_snapshot) / vae_plan.parent_subdir if vae_plan.parent_subdir else Path(vae_snapshot)
+            )
         else:
-            vae_model_path = model_root
+            vae_model_path = model_root / vae_plan.parent_subdir if vae_plan.parent_subdir else model_root
 
-        if te_source is not None:
+        if te_plan is not None and te_ext is not None:
             te_snapshot = download_weights_from_hf_specific(
-                model_name_or_path=te_source.repo,
+                model_name_or_path=te_ext.repo,
                 cache_dir=None,
-                allow_patterns=["FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"],
-                revision=te_source.revision,
+                allow_patterns=list(te_plan.allow_patterns),
+                revision=te_ext.revision,
                 require_all=True,
             )
-            encoder_model_path = Path(te_snapshot) / "FL2VA"
+            encoder_model_path = (
+                Path(te_snapshot) / te_plan.parent_subdir if te_plan.parent_subdir else Path(te_snapshot)
+            )
+        elif te_plan is not None:
+            encoder_model_path = model_root / te_plan.parent_subdir if te_plan.parent_subdir else model_root
         else:
             encoder_model_path = model_root
 

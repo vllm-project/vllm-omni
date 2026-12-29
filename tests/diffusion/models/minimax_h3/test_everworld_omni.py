@@ -47,8 +47,13 @@ def _everworld_model_index(
     transformer_ref_revision: str | None = None,
     text_encoder_repo: str = h3_ckpt.FASTH3_BASE_MODEL,
     text_encoder_revision: str | None = None,
+    text_encoder_subfolder: str = "text_encoder",
+    tokenizer_subfolder: str = "tokenizer",
+    processor_subfolder: str = "processor",
     vae_repo: str = h3_ckpt.FASTH3_BASE_MODEL,
     vae_revision: str | None = None,
+    vae_subfolder: str = "vae",
+    audio_vae_subfolder: str = "audio_vae",
 ) -> dict[str, object]:
     def _spec(repo: str, subfolder: str, revision: str | None = None) -> dict[str, object]:
         spec: dict[str, object] = {"pretrained_model_name_or_path": repo, "subfolder": subfolder}
@@ -65,27 +70,27 @@ def _everworld_model_index(
         "text_encoder": [
             "transformers",
             "Qwen3VLForConditionalGeneration",
-            _spec(text_encoder_repo, "text_encoder", text_encoder_revision),
+            _spec(text_encoder_repo, text_encoder_subfolder, text_encoder_revision),
         ],
         "tokenizer": [
             "transformers",
             "Qwen2TokenizerFast",
-            _spec(text_encoder_repo, "tokenizer", text_encoder_revision),
+            _spec(text_encoder_repo, tokenizer_subfolder, text_encoder_revision),
         ],
         "processor": [
             "transformers",
             "Qwen3VLProcessor",
-            _spec(text_encoder_repo, "processor", text_encoder_revision),
+            _spec(text_encoder_repo, processor_subfolder, text_encoder_revision),
         ],
         "vae": [
             "diffusers",
             "AutoencoderKL",
-            _spec(vae_repo, "vae", vae_revision),
+            _spec(vae_repo, vae_subfolder, vae_revision),
         ],
         "audio_vae": [
             "diffusers",
             "AutoencoderKL",
-            _spec(vae_repo, "audio_vae", vae_revision),
+            _spec(vae_repo, audio_vae_subfolder, vae_revision),
         ],
         "transformer": [
             "diffusers",
@@ -892,8 +897,10 @@ def test_distinct_transformer_and_ref_revisions_are_not_collapsed_into_single_di
     assert pipeline.partition == "fl2va"
     assert pipeline.supported_tasks == frozenset({"t2va", "fl2va"})
     assert "ref2va" not in pipeline.supported_tasks
-    assert len(downloads) == 1
+    assert len(downloads) == 2
+    assert downloads[0][0] == repo_id
     assert downloads[0][1] == "rev-fl2va"
+    assert downloads[1][0] == h3_ckpt.FASTH3_BASE_MODEL
 
 
 def test_external_transformer_repo_and_mismatched_revision_rejected_before_download(
@@ -1040,6 +1047,7 @@ def test_local_vaes_with_external_text_encoder_consistent_across_ar_and_pipeline
         text_encoder_repo=te_repo,
         text_encoder_revision="rev-a",
         vae_repo=repo_id,
+        vae_subfolder="video_vae",
     )
     local_dir = _write_everworld_snapshot(
         tmp_path / "local-vaes-external-te",
@@ -1196,3 +1204,379 @@ def test_mismatched_tokenizer_processor_or_vae_sources_rejected_before_download(
     monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: bad_vae_index)
     with pytest.raises(ValueError, match="declares vae .* and audio_vae .* from different sources"):
         _resolve_minimax_h3_model_root("SomeOrg/BadVAE-Omni", None, "combined", load_text_encoder=False)
+
+
+def test_remote_warm_cache_local_encoder_and_vaes_do_not_override_declared_external_sources(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/WarmCache-Omni"
+    te_repo = "OrgA/TextEncoder-External"
+    vae_repo = "OrgB/VAE-External"
+    index = _everworld_model_index(
+        repo_id,
+        text_encoder_repo=te_repo,
+        text_encoder_revision="rev-a",
+        vae_repo=vae_repo,
+        vae_revision="rev-b",
+    )
+    # Simulate a warm/full Hub cache snapshot that already contains conflicting
+    # local text_encoder and VAE directories alongside the wrapper's files.
+    warm_snap = _write_everworld_snapshot(
+        tmp_path / "warm-hub-snapshot",
+        repo_id=repo_id,
+        turbo=False,
+        with_local_vaes=True,
+        index_override=index,
+    )
+    _write_json(warm_snap / "text_encoder" / "config.json", {"_stale": True})
+    te_snap = tmp_path / "external-te-snap"
+    vae_snap = tmp_path / "external-vae-snap"
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
+
+    ar_downloads: list[tuple[str, str | None]] = []
+
+    def fake_ar_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, allow_patterns, require_all
+        ar_downloads.append((model_name_or_path, revision))
+        return str(te_snap)
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fake_ar_download)
+    ar_encoder_root = h3_ckpt.resolve_minimax_h3_encoder_model_root(repo_id, None, "auto")
+    assert ar_encoder_root == str(te_snap / "FL2VA" / "text_encoder")
+    assert ar_downloads == [(te_repo, "rev-a")]
+
+    pipe_downloads: list[tuple[str, str | None, list[str]]] = []
+
+    def fake_pipe_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, require_all
+        pipe_downloads.append((model_name_or_path, revision, list(allow_patterns)))
+        if model_name_or_path == repo_id:
+            return str(warm_snap)
+        if model_name_or_path == te_repo:
+            return str(te_snap)
+        if model_name_or_path == vae_repo:
+            return str(vae_snap)
+        raise AssertionError(f"unexpected download target {model_name_or_path!r}")
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_pipe_download)
+    captured = _patch_pipeline_consumers(monkeypatch)
+
+    config = OmniDiffusionConfig(
+        model=repo_id,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    pipeline = MiniMaxH3Pipeline(od_config=config)
+
+    assert pipe_downloads == [
+        (
+            repo_id,
+            None,
+            [
+                "model_index.json",
+                "modular_model_index.json",
+                "scheduler/**",
+                "audio_scheduler/**",
+                "transformer/**",
+            ],
+        ),
+        (vae_repo, "rev-b", ["FL2VA/video_vae/**", "FL2VA/audio_vae/**"]),
+        (te_repo, "rev-a", ["FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"]),
+    ]
+    expected_te_parent = str(te_snap / "FL2VA")
+    assert captured["text_encoder"] == [str(te_snap / "FL2VA" / "text_encoder")]
+    assert captured["tokenizer"][0][0] == expected_te_parent
+    assert captured["processor"][0][0] == expected_te_parent
+    assert captured["video_vae"] == [str(vae_snap / "FL2VA" / "video_vae")]
+    assert captured["audio_vae"] == [str(vae_snap / "FL2VA" / "audio_vae")]
+    te_sources = [src for src in pipeline.weights_sources if src.prefix == "text_encoder."]
+    assert len(te_sources) == 1
+    assert te_sources[0].model_or_path == expected_te_parent
+
+
+def test_same_repo_hub_fl2va_subfolders_honored_across_download_ar_and_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/SameRepoFL2VA-Omni"
+    index = _everworld_model_index(
+        repo_id,
+        extra_minimax_h3={"partition": "fl2va", "tasks": ["t2va", "fl2va", "ref2va"]},
+        text_encoder_repo=repo_id,
+        text_encoder_subfolder="FL2VA/text_encoder",
+        tokenizer_subfolder="FL2VA/tokenizer",
+        processor_subfolder="FL2VA/processor",
+        vae_repo=repo_id,
+        vae_subfolder="FL2VA/video_vae",
+        audio_vae_subfolder="FL2VA/audio_vae",
+    )
+    snap = _write_everworld_snapshot(
+        tmp_path / "same-repo-fl2va",
+        repo_id=repo_id,
+        turbo=False,
+        index_override=index,
+    )
+    # Place real components under FL2VA/ and a stale decoy at root to verify
+    # the declared FL2VA/ layout is strictly honored.
+    (snap / "FL2VA" / "video_vae").mkdir(parents=True)
+    (snap / "FL2VA" / "audio_vae").mkdir(parents=True)
+    _write_json(snap / "FL2VA" / "text_encoder" / "config.json", {"_real": True})
+    _write_json(snap / "text_encoder" / "config.json", {"_decoy": True})
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
+
+    ar_downloads: list[tuple[str, list[str]]] = []
+
+    def fake_ar_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        ar_downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(snap)
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fake_ar_download)
+    assert h3_ckpt.resolve_minimax_h3_encoder_model_root(repo_id, None, "auto") == str(snap / "FL2VA" / "text_encoder")
+    assert ar_downloads == [(repo_id, ["FL2VA/text_encoder/**"])]
+
+    pipe_downloads: list[tuple[str, list[str]]] = []
+
+    def fake_pipe_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        pipe_downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(snap)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_pipe_download)
+    captured = _patch_pipeline_consumers(monkeypatch)
+
+    config = OmniDiffusionConfig(
+        model=repo_id,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    pipeline = MiniMaxH3Pipeline(od_config=config)
+
+    assert pipe_downloads == [
+        (
+            repo_id,
+            [
+                "model_index.json",
+                "modular_model_index.json",
+                "scheduler/**",
+                "audio_scheduler/**",
+                "transformer/**",
+                "FL2VA/video_vae/**",
+                "FL2VA/audio_vae/**",
+                "FL2VA/text_encoder/**",
+                "FL2VA/tokenizer/**",
+                "FL2VA/processor/**",
+            ],
+        )
+    ]
+    expected_parent = str(snap / "FL2VA")
+    assert captured["video_vae"] == [str(snap / "FL2VA" / "video_vae")]
+    assert captured["audio_vae"] == [str(snap / "FL2VA" / "audio_vae")]
+    assert captured["text_encoder"] == [str(snap / "FL2VA" / "text_encoder")]
+    assert captured["tokenizer"][0][0] == expected_parent
+    assert captured["processor"][0][0] == expected_parent
+    te_sources = [src for src in pipeline.weights_sources if src.prefix == "text_encoder."]
+    assert len(te_sources) == 1
+    assert te_sources[0].model_or_path == expected_parent
+
+
+def test_same_repo_hub_bare_subfolders_honored_and_missing_declared_layout_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/SameRepoBare-Omni"
+    bare_index = _everworld_model_index(
+        repo_id,
+        extra_minimax_h3={"partition": "fl2va", "tasks": ["t2va", "fl2va", "ref2va"]},
+        text_encoder_repo=repo_id,
+        text_encoder_subfolder="text_encoder",
+        tokenizer_subfolder="tokenizer",
+        processor_subfolder="processor",
+        vae_repo=repo_id,
+        vae_subfolder="video_vae",
+        audio_vae_subfolder="audio_vae",
+    )
+    bare_snap = _write_everworld_snapshot(
+        tmp_path / "same-repo-bare",
+        repo_id=repo_id,
+        turbo=False,
+        with_local_vaes=True,
+        index_override=bare_index,
+    )
+    _write_json(bare_snap / "text_encoder" / "config.json", {})
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: bare_index)
+
+    ar_downloads: list[tuple[str, list[str]]] = []
+
+    def fake_ar_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        ar_downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(bare_snap)
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fake_ar_download)
+    assert h3_ckpt.resolve_minimax_h3_encoder_model_root(repo_id, None, "auto") == str(bare_snap / "text_encoder")
+    assert ar_downloads == [(repo_id, ["text_encoder/**"])]
+
+    pipe_downloads: list[tuple[str, list[str]]] = []
+
+    def fake_pipe_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        pipe_downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(bare_snap)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_pipe_download)
+    captured = _patch_pipeline_consumers(monkeypatch)
+
+    config = OmniDiffusionConfig(
+        model=repo_id,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    MiniMaxH3Pipeline(od_config=config)
+
+    assert pipe_downloads == [
+        (
+            repo_id,
+            [
+                "model_index.json",
+                "modular_model_index.json",
+                "scheduler/**",
+                "audio_scheduler/**",
+                "transformer/**",
+                "video_vae/**",
+                "audio_vae/**",
+                "text_encoder/**",
+                "tokenizer/**",
+                "processor/**",
+            ],
+        )
+    ]
+    assert captured["video_vae"] == [str(bare_snap / "video_vae")]
+    assert captured["audio_vae"] == [str(bare_snap / "audio_vae")]
+    assert captured["text_encoder"] == [str(bare_snap / "text_encoder")]
+
+    # If the index declares same-repo FL2VA/text_encoder but only a root
+    # text_encoder exists, fail instead of silently falling back to root.
+    missing_fl2va_index = _everworld_model_index(
+        repo_id,
+        extra_minimax_h3={"partition": "fl2va", "tasks": ["t2va", "fl2va", "ref2va"]},
+        text_encoder_repo=repo_id,
+        text_encoder_subfolder="FL2VA/text_encoder",
+        tokenizer_subfolder="FL2VA/tokenizer",
+        processor_subfolder="FL2VA/processor",
+        vae_repo=repo_id,
+        vae_subfolder="video_vae",
+        audio_vae_subfolder="audio_vae",
+    )
+    missing_snap = _write_everworld_snapshot(
+        tmp_path / "missing-fl2va-te",
+        repo_id=repo_id,
+        turbo=False,
+        with_local_vaes=True,
+        index_override=missing_fl2va_index,
+    )
+    _write_json(missing_snap / "text_encoder" / "config.json", {})
+    with pytest.raises(ValueError, match="missing local text_encoder"):
+        _resolve_modular_checkpoint_release(
+            missing_snap,
+            requested_partition="combined",
+            load_text_encoder=True,
+            model=repo_id,
+        )
+
+
+def test_same_repo_hub_bare_vae_alias_and_mixed_subfolder_layouts_rejected_before_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_download(**_kwargs: Any) -> str:
+        raise AssertionError("download must not run for invalid same-repo subfolder layout")
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fail_download)
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fail_download)
+
+    repo_id = "SomeOrg/BadSameRepo-Omni"
+    bare_vae_index = _everworld_model_index(
+        repo_id,
+        extra_minimax_h3={"partition": "fl2va"},
+        vae_repo=repo_id,
+        vae_subfolder="vae",
+    )
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: bare_vae_index)
+    with pytest.raises(ValueError, match="bare 'vae' alias is only supported for external"):
+        _resolve_minimax_h3_model_root(repo_id, None, "combined", load_text_encoder=False)
+
+    mixed_te_index = _everworld_model_index(
+        repo_id,
+        extra_minimax_h3={"partition": "fl2va"},
+        text_encoder_repo=repo_id,
+        text_encoder_subfolder="FL2VA/text_encoder",
+        tokenizer_subfolder="tokenizer",
+        processor_subfolder="FL2VA/processor",
+    )
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: mixed_te_index)
+    with pytest.raises(ValueError, match="inconsistent subfolder layouts"):
+        h3_ckpt.resolve_minimax_h3_encoder_model_root(repo_id, None, "auto")
+    with pytest.raises(ValueError, match="inconsistent subfolder layouts"):
+        _resolve_minimax_h3_model_root(repo_id, None, "combined", load_text_encoder=True)
+
+    mixed_vae_index = _everworld_model_index(
+        repo_id,
+        extra_minimax_h3={"partition": "fl2va"},
+        vae_repo=repo_id,
+        vae_subfolder="FL2VA/video_vae",
+        audio_vae_subfolder="audio_vae",
+    )
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: mixed_vae_index)
+    with pytest.raises(ValueError, match="inconsistent subfolder layouts"):
+        _resolve_minimax_h3_model_root(repo_id, None, "combined", load_text_encoder=False)
+
+    mismatched_vae_rev_index = _everworld_model_index(
+        repo_id,
+        extra_minimax_h3={"partition": "fl2va"},
+        vae_repo=repo_id,
+        vae_revision="rev-other",
+        vae_subfolder="video_vae",
+    )
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: mismatched_vae_rev_index)
+    with pytest.raises(ValueError, match="pins vae revision 'rev-other'"):
+        _resolve_minimax_h3_model_root(repo_id, None, "combined", load_text_encoder=False)

@@ -20,12 +20,28 @@ FASTH3_BASE_MODEL = "MiniMaxAI/MiniMax-H3"
 EVERWORLD_OMNI_TURBO_MODEL_ID = "EverWorld/EverWorld-Omni-1.0-Turbo"
 EVERWORLD_OMNI_TURBO_BASE_SCHEDULE: tuple[float, ...] = (1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0)
 _SHARED_MODULAR_COMPONENTS = ("text_encoder", "vae", "audio_vae")
-_ALLOWED_MODULAR_SUBFOLDERS = {
+# External partitioned MiniMax-H3 base repos (such as ``MiniMaxAI/MiniMax-H3``)
+# store shared components under ``FL2VA/``, while Diffusers modular indexes
+# (such as ``EverWorld/EverWorld-Omni-1.0[-Turbo]``) declare either bare
+# component names (``text_encoder``, ``tokenizer``, ``processor``, ``vae``,
+# ``audio_vae``) or explicit ``FL2VA/...`` paths. External shared sources map
+# those bare Diffusers aliases onto ``FL2VA/...``. Same-repository Hub
+# components do not silently alias ``vae`` to ``video_vae`` or ignore
+# ``FL2VA/...``: their declared parent layout (root ``""`` or ``"FL2VA"``)
+# must be consistent within each bundle and drives both download and loading.
+_EXTERNAL_MODULAR_SUBFOLDERS = {
     "text_encoder": frozenset({"text_encoder", "FL2VA/text_encoder"}),
     "tokenizer": frozenset({"tokenizer", "FL2VA/tokenizer"}),
     "processor": frozenset({"processor", "FL2VA/processor"}),
     "vae": frozenset({"vae", "video_vae", "FL2VA/video_vae"}),
     "audio_vae": frozenset({"audio_vae", "FL2VA/audio_vae"}),
+}
+_SAME_REPO_MODULAR_SUBFOLDER_PARENTS = {
+    "text_encoder": {"text_encoder": "", "FL2VA/text_encoder": "FL2VA"},
+    "tokenizer": {"tokenizer": "", "FL2VA/tokenizer": "FL2VA"},
+    "processor": {"processor": "", "FL2VA/processor": "FL2VA"},
+    "vae": {"video_vae": "", "FL2VA/video_vae": "FL2VA"},
+    "audio_vae": {"audio_vae": "", "FL2VA/audio_vae": "FL2VA"},
 }
 
 
@@ -40,6 +56,14 @@ class ModularTransformerContract(NamedTuple):
     subfolder: str
     unified_single_dit: bool
     source: ModularComponentSource | None
+
+
+class ModularSharedSourcePlan(NamedTuple):
+    """Authoritative download and directory plan for a shared component bundle."""
+
+    external_source: ModularComponentSource | None
+    parent_subdir: str
+    allow_patterns: tuple[str, ...]
 
 
 def _normalize_repo(repo: str) -> str:
@@ -223,6 +247,42 @@ def resolve_modular_transformer_contract(
     )
 
 
+def _resolve_same_repo_parent_subdir(
+    index: Mapping[str, object],
+    *,
+    components: tuple[str, ...],
+    bundle_name: str,
+) -> str:
+    """Validate and return the shared parent subdir (``""`` or ``"FL2VA"``) for same-repo components."""
+    parents: dict[str, str] = {}
+    for comp in components:
+        source = modular_component_source(index, comp)
+        if source is None:
+            continue
+        default_sub = "video_vae" if comp == "vae" else comp
+        norm = _normalize_subfolder(source.subfolder, default=default_sub, component=comp)
+        parent = _SAME_REPO_MODULAR_SUBFOLDER_PARENTS[comp].get(norm)
+        if parent is None:
+            allowed = sorted(_SAME_REPO_MODULAR_SUBFOLDER_PARENTS[comp])
+            if comp == "vae" and norm == "vae":
+                raise ValueError(
+                    f"same-repository MiniMax-H3 vae subfolder must be one of {allowed}; "
+                    f"got {source.subfolder!r} (bare 'vae' alias is only supported for external "
+                    "partitioned MiniMax-H3 repositories)"
+                )
+            raise ValueError(
+                f"unsupported same-repository MiniMax-H3 {comp} subfolder {source.subfolder!r}; "
+                f"expected one of {allowed}"
+            )
+        parents[comp] = parent
+    unique_parents = set(parents.values())
+    if len(unique_parents) > 1:
+        raise ValueError(
+            f"same-repository MiniMax-H3 {bundle_name} components declare inconsistent subfolder layouts: {parents}"
+        )
+    return next(iter(unique_parents), "")
+
+
 def resolve_modular_text_encoder_source(index: Mapping[str, object]) -> ModularComponentSource | None:
     """Resolve and validate the declared text_encoder/tokenizer/processor source."""
     te_source = modular_component_source(index, "text_encoder")
@@ -234,7 +294,7 @@ def resolve_modular_text_encoder_source(index: Mapping[str, object]) -> ModularC
         return None
     if te_source.subfolder is not None:
         norm = _normalize_subfolder(te_source.subfolder, default="text_encoder", component="text_encoder")
-        if norm not in _ALLOWED_MODULAR_SUBFOLDERS["text_encoder"]:
+        if norm not in _EXTERNAL_MODULAR_SUBFOLDERS["text_encoder"]:
             raise ValueError(f"unsupported MiniMax-H3 text_encoder subfolder {te_source.subfolder!r}")
     for aux_name, aux_source in (("tokenizer", tok_source), ("processor", proc_source)):
         if aux_source is None:
@@ -250,7 +310,7 @@ def resolve_modular_text_encoder_source(index: Mapping[str, object]) -> ModularC
             )
         if aux_source.subfolder is not None:
             aux_norm = _normalize_subfolder(aux_source.subfolder, default=aux_name, component=aux_name)
-            if aux_norm not in _ALLOWED_MODULAR_SUBFOLDERS[aux_name]:
+            if aux_norm not in _EXTERNAL_MODULAR_SUBFOLDERS[aux_name]:
                 raise ValueError(f"unsupported MiniMax-H3 {aux_name} subfolder {aux_source.subfolder!r}")
     return te_source
 
@@ -262,7 +322,7 @@ def resolve_modular_vae_source(index: Mapping[str, object]) -> ModularComponentS
     for comp_name, source in (("vae", vae_source), ("audio_vae", audio_vae_source)):
         if source is not None and source.subfolder is not None:
             norm = _normalize_subfolder(source.subfolder, default=comp_name, component=comp_name)
-            if norm not in _ALLOWED_MODULAR_SUBFOLDERS[comp_name]:
+            if norm not in _EXTERNAL_MODULAR_SUBFOLDERS[comp_name]:
                 raise ValueError(f"unsupported MiniMax-H3 {comp_name} subfolder {source.subfolder!r}")
     if vae_source is not None and audio_vae_source is not None:
         if (_normalize_repo(vae_source.repo), vae_source.revision) != (
@@ -275,6 +335,175 @@ def resolve_modular_vae_source(index: Mapping[str, object]) -> ModularComponentS
                 f"revision={audio_vae_source.revision!r}) from different sources"
             )
     return vae_source or audio_vae_source
+
+
+def resolve_modular_text_encoder_plan(
+    model: str | None,
+    revision: str | None,
+    index: Mapping[str, object],
+    *,
+    model_root: Path | None = None,
+) -> ModularSharedSourcePlan:
+    """Resolve authoritative text_encoder/tokenizer/processor source before consulting local files.
+
+    For remote Hub models, local cached files inside the returned snapshot are used
+    only when the declared ``text_encoder`` identity matches ``(model, revision)``;
+    an explicit external ``(repo, revision)`` always overrides warm-cache files.
+    Local overrides of an external declaration are permitted only when the caller
+    explicitly passed a local directory as ``model``.
+    """
+    te_source = resolve_modular_text_encoder_source(index)
+    is_remote = model is not None and not Path(model).is_dir()
+
+    if is_remote:
+        assert model is not None
+        if te_source is None or _normalize_repo(te_source.repo) == _normalize_repo(model):
+            if te_source is not None and te_source.revision is not None and te_source.revision != revision:
+                raise ValueError(
+                    f"modular MiniMax-H3 checkpoint {model!r} pins text_encoder revision "
+                    f"{te_source.revision!r}, which does not match requested revision {revision!r}"
+                )
+            parent_subdir = _resolve_same_repo_parent_subdir(
+                index,
+                components=("text_encoder", "tokenizer", "processor"),
+                bundle_name="text_encoder",
+            )
+            prefix = f"{parent_subdir}/" if parent_subdir else ""
+            return ModularSharedSourcePlan(
+                external_source=None,
+                parent_subdir=parent_subdir,
+                allow_patterns=(
+                    f"{prefix}text_encoder/**",
+                    f"{prefix}tokenizer/**",
+                    f"{prefix}processor/**",
+                ),
+            )
+        return ModularSharedSourcePlan(
+            external_source=te_source,
+            parent_subdir="FL2VA",
+            allow_patterns=("FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"),
+        )
+
+    local_root = model_root or (Path(model) if model is not None else None)
+    if te_source is None:
+        return ModularSharedSourcePlan(
+            external_source=None,
+            parent_subdir="",
+            allow_patterns=("text_encoder/**", "tokenizer/**", "processor/**"),
+        )
+    tf_source = modular_component_source(index, "transformer")
+    if tf_source is not None and _normalize_repo(te_source.repo) == _normalize_repo(tf_source.repo):
+        if te_source.revision is not None and revision is not None and te_source.revision != revision:
+            raise ValueError(
+                f"modular MiniMax-H3 checkpoint at {model or local_root} pins text_encoder revision "
+                f"{te_source.revision!r}, which does not match requested revision {revision!r}"
+            )
+        parent_subdir = _resolve_same_repo_parent_subdir(
+            index,
+            components=("text_encoder", "tokenizer", "processor"),
+            bundle_name="text_encoder",
+        )
+        prefix = f"{parent_subdir}/" if parent_subdir else ""
+        return ModularSharedSourcePlan(
+            external_source=None,
+            parent_subdir=parent_subdir,
+            allow_patterns=(
+                f"{prefix}text_encoder/**",
+                f"{prefix}tokenizer/**",
+                f"{prefix}processor/**",
+            ),
+        )
+    if local_root is not None and (local_root / "text_encoder" / "config.json").is_file():
+        return ModularSharedSourcePlan(
+            external_source=None,
+            parent_subdir="",
+            allow_patterns=("text_encoder/**", "tokenizer/**", "processor/**"),
+        )
+    return ModularSharedSourcePlan(
+        external_source=te_source,
+        parent_subdir="FL2VA",
+        allow_patterns=("FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"),
+    )
+
+
+def resolve_modular_vae_plan(
+    model: str | None,
+    revision: str | None,
+    index: Mapping[str, object],
+    *,
+    model_root: Path | None = None,
+) -> ModularSharedSourcePlan:
+    """Resolve authoritative video/audio VAE source before consulting local files.
+
+    Mirrors ``resolve_modular_text_encoder_plan``: remote Hub models honor an
+    explicit external ``(repo, revision)`` regardless of warm-cache contents in
+    the wrapper snapshot, and same-repo Hub VAEs strictly enforce their declared
+    ``video_vae`` / ``FL2VA/video_vae`` layout across download and loading.
+    """
+    vae_source = resolve_modular_vae_source(index)
+    is_remote = model is not None and not Path(model).is_dir()
+
+    if is_remote:
+        assert model is not None
+        if vae_source is None or _normalize_repo(vae_source.repo) == _normalize_repo(model):
+            if vae_source is not None and vae_source.revision is not None and vae_source.revision != revision:
+                raise ValueError(
+                    f"modular MiniMax-H3 checkpoint {model!r} pins vae revision "
+                    f"{vae_source.revision!r}, which does not match requested revision {revision!r}"
+                )
+            parent_subdir = _resolve_same_repo_parent_subdir(
+                index,
+                components=("vae", "audio_vae"),
+                bundle_name="vae",
+            )
+            prefix = f"{parent_subdir}/" if parent_subdir else ""
+            return ModularSharedSourcePlan(
+                external_source=None,
+                parent_subdir=parent_subdir,
+                allow_patterns=(f"{prefix}video_vae/**", f"{prefix}audio_vae/**"),
+            )
+        return ModularSharedSourcePlan(
+            external_source=vae_source,
+            parent_subdir="FL2VA",
+            allow_patterns=("FL2VA/video_vae/**", "FL2VA/audio_vae/**"),
+        )
+
+    local_root = model_root or (Path(model) if model is not None else None)
+    if vae_source is None:
+        return ModularSharedSourcePlan(
+            external_source=None,
+            parent_subdir="",
+            allow_patterns=("video_vae/**", "audio_vae/**"),
+        )
+    tf_source = modular_component_source(index, "transformer")
+    if tf_source is not None and _normalize_repo(vae_source.repo) == _normalize_repo(tf_source.repo):
+        if vae_source.revision is not None and revision is not None and vae_source.revision != revision:
+            raise ValueError(
+                f"modular MiniMax-H3 checkpoint at {model or local_root} pins vae revision "
+                f"{vae_source.revision!r}, which does not match requested revision {revision!r}"
+            )
+        parent_subdir = _resolve_same_repo_parent_subdir(
+            index,
+            components=("vae", "audio_vae"),
+            bundle_name="vae",
+        )
+        prefix = f"{parent_subdir}/" if parent_subdir else ""
+        return ModularSharedSourcePlan(
+            external_source=None,
+            parent_subdir=parent_subdir,
+            allow_patterns=(f"{prefix}video_vae/**", f"{prefix}audio_vae/**"),
+        )
+    if local_root is not None and (local_root / "video_vae").is_dir() and (local_root / "audio_vae").is_dir():
+        return ModularSharedSourcePlan(
+            external_source=None,
+            parent_subdir="",
+            allow_patterns=("video_vae/**", "audio_vae/**"),
+        )
+    return ModularSharedSourcePlan(
+        external_source=vae_source,
+        parent_subdir="FL2VA",
+        allow_patterns=("FL2VA/video_vae/**", "FL2VA/audio_vae/**"),
+    )
 
 
 def _is_external_shared_modular_index(index: Mapping[str, object]) -> bool:
@@ -400,27 +629,34 @@ def resolve_minimax_h3_encoder_model_root(
                 require_all=True,
             )
             return str(Path(snapshot) / "Ref2VA" / "text_encoder")
-        if not is_fasth3_modular(model, revision) and not (
-            path.is_dir() and (path / "text_encoder" / "config.json").is_file()
-        ):
+        if not is_fasth3_modular(model, revision):
             index = read_minimax_h3_modular_index(model, revision)
-            te_source = resolve_modular_text_encoder_source(index)
-            if te_source is not None:
-                if not path.is_dir() and _normalize_repo(te_source.repo) == _normalize_repo(model):
-                    if te_source.revision is not None and te_source.revision != revision:
-                        raise ValueError(
-                            f"modular MiniMax-H3 checkpoint {model!r} pins text_encoder revision "
-                            f"{te_source.revision!r}, which does not match requested revision {revision!r}"
-                        )
-                else:
-                    snapshot = download_weights_from_hf_specific(
-                        model_name_or_path=te_source.repo,
-                        cache_dir=None,
-                        allow_patterns=MINIMAX_H3_ENCODER_DOWNLOAD_PATTERNS["fl2va"],
-                        revision=te_source.revision,
-                        require_all=True,
-                    )
-                    return str(Path(snapshot) / "FL2VA" / "text_encoder")
+            te_plan = resolve_modular_text_encoder_plan(
+                model,
+                revision,
+                index,
+                model_root=path if path.is_dir() else None,
+            )
+            if te_plan.external_source is not None:
+                snapshot = download_weights_from_hf_specific(
+                    model_name_or_path=te_plan.external_source.repo,
+                    cache_dir=None,
+                    allow_patterns=MINIMAX_H3_ENCODER_DOWNLOAD_PATTERNS["fl2va"],
+                    revision=te_plan.external_source.revision,
+                    require_all=True,
+                )
+                return str(Path(snapshot) / te_plan.parent_subdir / "text_encoder")
+            te_rel = Path(te_plan.parent_subdir) / "text_encoder" if te_plan.parent_subdir else Path("text_encoder")
+            if path.is_dir():
+                return str(path / te_rel)
+            snapshot = download_weights_from_hf_specific(
+                model_name_or_path=model,
+                cache_dir=None,
+                allow_patterns=[f"{te_rel.as_posix()}/**"],
+                revision=revision,
+                require_all=True,
+            )
+            return str(Path(snapshot) / te_rel)
 
     if path.is_dir():
         if path.name == "text_encoder" and (path / "config.json").is_file():
@@ -452,6 +688,7 @@ __all__ = [
     "EVERWORLD_OMNI_TURBO_BASE_SCHEDULE",
     "EVERWORLD_OMNI_TURBO_MODEL_ID",
     "ModularComponentSource",
+    "ModularSharedSourcePlan",
     "ModularTransformerContract",
     "is_fasth3_modular",
     "is_minimax_h3_modular",
@@ -460,7 +697,9 @@ __all__ = [
     "resolve_minimax_h3_encoder_model_root",
     "resolve_minimax_h3_model_root",
     "resolve_minimax_h3_partition",
+    "resolve_modular_text_encoder_plan",
     "resolve_modular_text_encoder_source",
     "resolve_modular_transformer_contract",
+    "resolve_modular_vae_plan",
     "resolve_modular_vae_source",
 ]
