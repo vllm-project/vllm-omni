@@ -73,29 +73,74 @@ def test_load_keeps_single_device_eager_bf16(stage) -> None:
 @pytest.mark.parametrize(
     "platform,profile,degree", [("cuda", "sm90_sp2", 2), ("cuda", "sm90_sp4", 4), ("npu", "a2_sp8", 8)]
 )
-def test_auto_profile_checks_checkpoint_geometry(deploy, tmp_path, monkeypatch, platform, profile, degree):
+@pytest.mark.parametrize(
+    "checkpoint,multi_device",
+    [
+        pytest.param(None, False, id="missing"),
+        pytest.param({"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}, False, id="1.3b"),
+        pytest.param({"num_layers": 40, "num_attention_heads": 40, "ffn_dim": 13824}, True, id="14b"),
+        pytest.param({"_class_name": "CausalLingBotWorldTransformer3DModel"}, True, id="14b-defaults"),
+    ],
+)
+def test_auto_profile_checks_checkpoint_geometry(
+    deploy, tmp_path, monkeypatch, platform, profile, degree, checkpoint, multi_device
+):
     from vllm_omni.config import lingbot_world
 
     monkeypatch.setattr(lingbot_world, "_automatic_profile", lambda platform: profile)
     config = tmp_path / "transformer" / "config.json"
     config.parent.mkdir()
-    cli = {"model": str(tmp_path)}
-    for single_device_config in (None, {"num_layers": 30, "num_attention_heads": 12, "ffn_dim": 8960}):
-        if single_device_config is not None:
-            config.write_text(json.dumps(single_device_config))
-        (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
+    if checkpoint is not None:
+        config.write_text(json.dumps(checkpoint))
+    (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides={"model": str(tmp_path)}).stages
+    if multi_device:
+        assert stage.devices == ",".join(map(str, range(degree)))
+        assert stage.engine_extras["parallel_config"]["ulysses_degree"] == degree
+    else:
         assert stage.devices == "0"
         assert stage.enforce_eager is True
         assert stage.engine_extras.get("quantization_config") is None
         assert not stage.engine_extras["model_config"].get("lingbot_sp_fast_path")
 
-    for checkpoint in (
-        {"num_layers": 40, "num_attention_heads": 40, "ffn_dim": 13824},
-        {"_class_name": "CausalLingBotWorldTransformer3DModel"},
-    ):
-        config.write_text(json.dumps(checkpoint))
-        (stage,) = _apply_platform_overrides(deploy, platform, cli_overrides=cli).stages
-        assert len(stage.devices.split(",")) == degree
+
+@pytest.mark.parametrize("root_heads,stage_heads", [(40, 12), (12, 40)])
+@pytest.mark.parametrize("platform_override", [False, True], ids=["stage", "cuda-stage"])
+def test_auto_profile_uses_worker_checkpoint(tmp_path, monkeypatch, root_heads, stage_heads, platform_override):
+    from vllm_omni.config import lingbot_world, resolve_omni_config
+    from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
+    root, worker = tmp_path / "root", tmp_path / "worker"
+    for path, heads in ((root, root_heads), (worker, stage_heads)):
+        (path / "transformer").mkdir(parents=True)
+        (path / "transformer/config.json").write_text(json.dumps({"num_attention_heads": heads}))
+
+    overlay: dict[str, object] = {
+        "base_config": str(get_deploy_config_path(_DEPLOY)),
+        "stages": [{"stage_id": 0, "model": str(root if platform_override else worker)}],
+    }
+    if platform_override:
+        overlay["platforms"] = {"cuda": {"stages": [{"stage_id": 0, "model": str(worker)}]}}
+    deploy_path = tmp_path / "deploy.yaml"
+    deploy_path.write_text(yaml.safe_dump(overlay))
+    resolved = resolve_omni_config(
+        str(root),
+        trust_remote_code=False,
+        deploy_config_path=str(deploy_path),
+        cli_overrides={},
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    stage = resolved.stage_by_id(0)
+    args = build_engine_args_dict_from_omni_stage_config(stage, model=str(root))
+    assert args["model"] == str(worker)
+    fast = stage_heads == 40
+    assert stage.runtime_config.devices == ("0,1" if fast else "0")
+    assert args["enforce_eager"] is (not fast)
+    assert args["model_config"].get("lingbot_sp_fast_path", False) is fast
+    assert (args.get("quantization_config") is not None) is fast
 
 
 @pytest.mark.parametrize("degree", [2, 4])

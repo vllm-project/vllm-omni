@@ -3,6 +3,8 @@
 
 import argparse
 import json
+import shutil
+from contextlib import ExitStack
 from pathlib import Path
 
 from safetensors import safe_open
@@ -45,16 +47,19 @@ def prepare_checkpoint(dit: Path, shared: Path, output: Path) -> None:
                 if shape != [1536, 36, 1, 2, 2]:
                     raise ValueError(f"Expected the 1.3B patch embedding in {name}, got shape {shape}")
 
-    output.mkdir(parents=True)
-    (output / "model_index.json").symlink_to(model_index)
-    for name in components:
-        (output / name).symlink_to(shared / name, target_is_directory=True)
-    transformer = output / "transformer"
-    transformer.mkdir()
-    (transformer / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-    (transformer / _INDEX).symlink_to(index)
-    for name in shards:
-        (transformer / name).symlink_to(dit / name)
+    with ExitStack() as rollback:
+        output.mkdir(parents=True)
+        rollback.callback(shutil.rmtree, output)
+        for name in components:
+            (output / name).symlink_to(shared / name, target_is_directory=True)
+        transformer = output / "transformer"
+        transformer.mkdir()
+        (transformer / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+        (transformer / _INDEX).symlink_to(index)
+        for name in shards:
+            (transformer / name).symlink_to(dit / name)
+        (output / "model_index.json").symlink_to(model_index)
+        rollback.pop_all()
 
 
 if __name__ == "__main__":

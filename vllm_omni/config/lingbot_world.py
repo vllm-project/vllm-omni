@@ -7,7 +7,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from vllm_omni.config.stage_config import DeployConfig
+    from vllm_omni.config.stage_config import DeployConfig, StageDeployConfig
 
 _PROFILE_KEY = "stage_0_lingbot_profile"
 _AUTOMATIC_PROFILES = {
@@ -49,24 +49,28 @@ def declares_topology(sections: Any) -> bool:
     return False
 
 
-def rejects_fast_path(
+def _stage_value(stage: StageDeployConfig | None, platform_overrides: list[dict[str, Any]], field: str) -> Any:
+    value = getattr(stage, field, None)
+    if value is None and stage is not None:
+        value = stage.engine_extras.get(field)
+    for overrides in platform_overrides:
+        for layer in (overrides.get("engine_extras"), overrides):
+            if isinstance(layer, dict) and field in layer:
+                value = layer[field]
+    return value
+
+
+def _rejects_fast_path(
     deploy: DeployConfig,
+    stage: StageDeployConfig | None,
     platform_overrides: list[dict[str, Any]],
-    cli_overrides: dict[str, Any] | None,
+    cli: dict[str, Any],
     platform: str | None,
 ) -> bool:
     """Whether stage 0 resolves to settings the platform's automatic profile would override or reject."""
-    cli = cli_overrides if cli_overrides is not None else {}
-    stage = next((stage for stage in deploy.stages if stage.stage_id == 0), None)
 
     def effective(field: str) -> Any:
-        value = getattr(stage, field, None)
-        if value is None and stage is not None:
-            value = stage.engine_extras.get(field)
-        for overrides in platform_overrides:
-            for layer in (overrides.get("engine_extras"), overrides):
-                if isinstance(layer, dict) and field in layer:
-                    value = layer[field]
+        value = _stage_value(stage, platform_overrides, field)
         for key in (field, f"stage_0_{field}"):
             if cli.get(key) is not None:
                 value = cli[key]
@@ -188,14 +192,17 @@ def _automatic_profile(platform: str | None) -> str | None:
 
 
 def select_profile(
-    platforms: dict[str, Any],
+    deploy: DeployConfig,
     platform: str | None,
     cli_overrides: dict[str, Any] | None,
     *,
+    platform_overrides: list[dict[str, Any]],
     allow_auto: bool,
 ) -> list[dict[str, Any]]:
     profiles_by_platform = {
-        name: section["lingbot_profiles"] for name, section in platforms.items() if "lingbot_profiles" in section
+        name: section["lingbot_profiles"]
+        for name, section in (deploy.platforms or {}).items()
+        if "lingbot_profiles" in section
     }
     if not profiles_by_platform:
         return []
@@ -217,10 +224,13 @@ def select_profile(
         or any(overrides.get(key) is not None for field in _EXPLICIT_TOPOLOGY for key in (field, f"stage_0_{field}"))
     ):
         return []
+    stage = next((stage for stage in deploy.stages if stage.stage_id == 0), None)
+    if _rejects_fast_path(deploy, stage, platform_overrides, overrides, platform):
+        return []
     profile = _automatic_profile(platform)
     if profile not in profiles:
         return []
-    model = overrides.get("stage_0_model") or overrides.get("model")
+    model = _stage_value(stage, platform_overrides, "model") or overrides.get("model")
     if model:
         from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 

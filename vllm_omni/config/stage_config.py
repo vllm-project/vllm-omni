@@ -1667,17 +1667,17 @@ def _apply_platform_overrides(
     platform_stages = platform_section.get("stages", []) if platform_section else []
     lingbot_profile_start = len(platform_stages)
     if deploy.pipeline == "lingbot_world" and deploy.platforms:
-        from vllm_omni.config.lingbot_world import declares_topology, rejects_fast_path, select_profile
+        from vllm_omni.config.lingbot_world import declares_topology, select_profile
 
         stage_0_overrides = [_extract_platform_overrides(ps).overrides for ps in platform_stages if ps["stage_id"] == 0]
         allow_auto = allow_auto_lingbot_profile and not (
-            deploy.lingbot_explicit_topology
-            or declares_topology(platform_stages)
-            or rejects_fast_path(deploy, stage_0_overrides, cli_overrides, platform)
+            deploy.lingbot_explicit_topology or declares_topology(platform_stages)
         )
         platform_stages = [
             *platform_stages,
-            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto),
+            *select_profile(
+                deploy, platform, cli_overrides, platform_overrides=stage_0_overrides, allow_auto=allow_auto
+            ),
         ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 

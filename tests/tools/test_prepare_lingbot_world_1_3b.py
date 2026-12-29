@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import errno
 import json
 from pathlib import Path
 
@@ -60,6 +61,37 @@ def test_prepare_1_3b_reuses_components_and_native_shards(checkpoints):
         assert (transformer / name).samefile(dit / name)
     with pytest.raises(FileExistsError):
         prepare_checkpoint(dit, shared, output)
+    assert (transformer / "model-2.safetensors").samefile(dit / "model-2.safetensors")
+
+
+def test_prepare_1_3b_preserves_existing_empty_directory(checkpoints):
+    dit, shared, output = checkpoints
+    output.mkdir()
+    with pytest.raises(FileExistsError):
+        prepare_checkpoint(dit, shared, output)
+    assert list(output.iterdir()) == []
+
+
+def test_prepare_1_3b_cleans_up_failed_assembly_and_allows_retry(checkpoints, monkeypatch):
+    dit, shared, output = checkpoints
+    before = set(output.parent.iterdir())
+    symlink_to = Path.symlink_to
+    error = OSError(errno.ENOSPC, "No space left on device")
+
+    def fail_last_shard(path, target, target_is_directory=False):
+        if path.name == "model-2.safetensors":
+            raise error
+        symlink_to(path, target, target_is_directory=target_is_directory)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "symlink_to", fail_last_shard)
+        with pytest.raises(OSError) as raised:
+            prepare_checkpoint(dit, shared, output)
+
+    assert raised.value is error
+    assert set(output.parent.iterdir()) == before
+    prepare_checkpoint(dit, shared, output)
+    assert (output / "transformer/model-2.safetensors").samefile(dit / "model-2.safetensors")
 
 
 def test_prepare_1_3b_rejects_missing_projection_before_creating_output(checkpoints):
