@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import sys
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_omni.diffusion.models.magi2 import modeling as model
+from vllm_omni.diffusion.models.magi2 import weight_loading
+from vllm_omni.diffusion.models.magi2.layers.cuda import flashinfer_moe
+from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
+from vllm_omni.platforms import current_omni_platform
+
+pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
+
+
+def _bank():
+    config = model.Magi2MoEConfig(num_experts=4, top_k=2, expert_intermediate_size=16)
+    group = Magi2ParallelGroup(None, 8, 3)
+    return model.Magi2MultiHeadMoE(64, config, ep_group=group).eval().requires_grad_(False)
+
+
+def test_native_does_not_need_flashinfer(monkeypatch):
+    monkeypatch.setitem(sys.modules, "flashinfer.fused_moe.multi_head_latent_moe", None)
+    bank = _bank()
+    x = torch.rand(3, 2, 4, dtype=torch.bfloat16)
+    monkeypatch.setattr(bank, "_route", lambda x: (1, 2))
+    monkeypatch.setattr(bank, "_experts", lambda x, probs, ids: x + probs + ids)
+    assert torch.equal(bank._local_experts(x), x + 1 + 2)
+    with pytest.raises(ImportError, match="multi_head_latent_moe"):
+        weight_loading.prepare_flashinfer_moe(bank)
+    assert bank.flashinfer is None and bank.W_down.numel()
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8", "mxfp8", "nvfp4"])
+def test_rank_local_pack_and_reuse(monkeypatch, precision):
+    bank = _bank()
+    originals = (bank.W_gate_up, bank.W_down)
+    for tensor in (*originals, bank.router.weight, bank.router.expert_bias):
+        tensor.copy_(torch.arange(tensor.numel()).reshape_as(tensor))
+    expected_down = bank.W_down.clone()
+    invocations = []
+
+    @dataclass(frozen=True)
+    class Packed:
+        router3: torch.Tensor
+        experts: tuple[torch.Tensor, ...]
+        quantization: str
+
+    def prepare(gate, up, down, router, *, quantization):
+        assert quantization == precision
+        assert torch.equal(gate.mT, originals[0][:, :16])
+        assert torch.equal(up.mT, originals[0][:, 16:])
+        assert torch.equal(down.mT, expected_down)
+        assert torch.equal(router, bank.router.weight[24:32].view(2, 4, 4))
+        return Packed(router.bfloat16(), (gate.clone(), down.mT), quantization)
+
+    def run(x, packed, bias, *, top_k, route_scale):
+        assert x.is_contiguous() and top_k == 2 and route_scale == 5.16
+        assert torch.equal(bias, bank.router.expert_bias[24:32].view(2, 4))
+        assert torch.equal(packed.experts[1], expected_down)
+        invocations.append(packed)
+        return x
+
+    monkeypatch.setattr(flashinfer_moe, "require_flashinfer", lambda: (prepare, run))
+    weight_loading.prepare_flashinfer_moe(bank, precision)
+    assert all(param.untyped_storage().nbytes() == 0 for param in originals)
+    assert not hasattr(bank, "W_gate_up") and not hasattr(bank, "W_down")
+    assert not bank.flashinfer.state_dict()
+    from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadHook
+
+    buffers = dict(bank.flashinfer.named_buffers())
+    for buffer in buffers.values():
+        assert not buffer.is_inference()
+    shards, metadata = DistributedLayerwiseOffloadHook._shard_and_pin({}, buffers, 1, 0, False)
+    assert {entry["name"] for entries in metadata.values() for entry in entries} == set(buffers)
+    for dtype, entries in metadata.items():
+        for entry in entries:
+            view = shards[dtype].as_strided(entry["shape"], entry["stride"], entry["offset"])
+            assert torch.equal(view, buffers[entry["name"]])
+
+    x = torch.randn(3, 4, 4, dtype=torch.bfloat16)[:, ::2]
+    with pytest.raises(RuntimeError, match="eager CUDA"):
+        bank._local_experts(x)
+    monkeypatch.setattr(model, "_optimized_kernels_enabled", lambda _: True)
+    for _ in range(2):
+        assert torch.equal(bank._local_experts(x), x)
+    assert invocations[0] is invocations[1]
+    with pytest.raises(RuntimeError, match="already packed"):
+        weight_loading.prepare_flashinfer_moe(bank)
+    bank.to("meta")
+    assert all(t.is_meta for t in bank.flashinfer.packed.experts)
+    assert bank.flashinfer.packed.router3.is_meta
+    assert bank.flashinfer.packed.quantization == precision
+
+
+def test_flashinfer_requires_immutable_u8(monkeypatch):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            ulysses_degree=8, sequence_parallel_size=8, tensor_parallel_size=1, use_hsdp=False
+        ),
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        quantization_config=None,
+        weight_transfer_config=None,
+        lora_application="runtime",
+        lora_path=None,
+        enable_sleep_mode=False,
+        enable_broadcast_weight_load=False,
+        host_weight_runtime_mode="disabled",
+    )
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(flashinfer_moe, "require_flashinfer", lambda: None)
+    device = SimpleNamespace(major=9, minor=0)
+    monkeypatch.setattr(current_omni_platform, "get_device_capability", lambda: device)
+    weight_loading.validate_flashinfer_moe(config)
+    weight_loading.validate_flashinfer_moe(config, "fp8")
+    weight_loading.validate_flashinfer_moe(config, "mxfp8")
+    with pytest.raises(ValueError, match="requires SM100"):
+        weight_loading.validate_flashinfer_moe(config, "nvfp4")
+    device.major = 12
+    weight_loading.validate_flashinfer_moe(config, "nvfp4")
+    weight_loading.validate_flashinfer_moe(config, "mxfp8")
+    device.major = 10
+    weight_loading.validate_flashinfer_moe(config, "mxfp8")
+    with pytest.raises(ValueError, match="expert precision"):
+        weight_loading.validate_flashinfer_moe(config, "int8")
+    config.weight_transfer_config = {}
+    with pytest.raises(ValueError, match="immutable"):
+        weight_loading.validate_flashinfer_moe(config)
+    config.parallel_config.ulysses_degree = 4
+    with pytest.raises(ValueError, match="Ulysses 8"):
+        weight_loading.validate_flashinfer_moe(config)
+
+
+@pytest.mark.parametrize(
+    "scheme,precision", [("fp8_per_channel", "fp8"), ("mxfp8", "mxfp8"), ("nvfp4_per_token", "nvfp4")]
+)
+def test_online_moe_only(scheme, precision):
+    from vllm_omni.quantization.factory import build_quant_config
+
+    config = SimpleNamespace(quantization_config=build_quant_config({"moe": scheme}))
+    assert weight_loading.flashinfer_precision(config) == precision
+    config.quantization_config = build_quant_config({"linear": "fp8_per_channel", "moe": scheme})
+    with pytest.raises(ValueError, match="only moe"):
+        weight_loading.flashinfer_precision(config)
+    config.quantization_config = None
+    assert weight_loading.flashinfer_precision(config) is None
+    config.moe_backend = "flashinfer_cutedsl"
+    assert weight_loading.flashinfer_precision(config) == "bf16"
+
+
+def test_diffusion_fp8_keeps_native_weights():
+    from vllm_omni.quantization import build_quant_config
+
+    config = SimpleNamespace(quantization_config=build_quant_config({"method": "fp8"}))
+    assert weight_loading.flashinfer_precision(config) is None
+    assert weight_loading._online_experts(config.quantization_config) == "fp8"
