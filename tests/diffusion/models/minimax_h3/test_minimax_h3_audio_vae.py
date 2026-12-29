@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import json
 from textwrap import dedent
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors.torch import save_file
 
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none, set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -24,19 +26,8 @@ from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, _AudioV
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("script_available", [False, True])
-def test_audio_vae_loads_dac_activations_with_optional_torchscript(tmp_path, monkeypatch, script_available):
-    scripted = []
-
-    def script(fn):
-        scripted.append(fn.__name__)
-        return fn
-
-    if script_available:
-        monkeypatch.setattr(torch.jit, "script", script, raising=False)
-    else:
-        monkeypatch.delattr(torch.jit, "script", raising=False)
-
+@pytest.fixture
+def dac_checkpoint(tmp_path):
     for filename, name, operation in (
         ("dac_activations.py", "snakebeta", "x + 1"),
         ("dac_audio_vae.py", "snake", "x * 2"),
@@ -47,11 +38,29 @@ def test_audio_vae_loads_dac_activations_with_optional_torchscript(tmp_path, mon
         )
     (tmp_path / "minimax_h3_audio_vae.py").write_text(
         dedent("""\
+            import yaml
             from torch import nn
             from .dac_activations import snakebeta
             from .dac_audio_vae import snake
 
+            def _load_yaml(path):
+                return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+            class DacAudioVAE(nn.Module):
+                def __init__(self, *, encoder_rates, decoder_dim, vae_latent_channels, **kwargs):
+                    super().__init__()
+                    self.encoder = nn.Linear(encoder_rates[0], decoder_dim, bias=False)
+                    self.pre_block = nn.Linear(decoder_dim, decoder_dim, bias=False)
+                    self.mean_proj = nn.Linear(decoder_dim, vae_latent_channels, bias=False)
+                    self.decoder = nn.Identity()
+                    self.dec_in_proj = nn.Identity()
+                    self.logs_proj = nn.Identity()
+
             class MiniMaxH3AudioVAE(nn.Module):
+                def __init__(self, model=None):
+                    super().__init__()
+                    self.model = model
+
                 @classmethod
                 def from_pretrained(cls, path):
                     model = cls()
@@ -64,14 +73,73 @@ def test_audio_vae_loads_dac_activations_with_optional_torchscript(tmp_path, mon
         encoding="utf-8",
     )
     config = {"auto_map": {"AutoModel": "minimax_h3_audio_vae.MiniMaxH3AudioVAE"}}
-    model = vae_module._load_remote_component(str(tmp_path), config, trust_remote_code=True)
+    return tmp_path, config
+
+
+@pytest.mark.parametrize("script_available", [False, True])
+def test_audio_vae_loads_dac_activations_with_optional_torchscript(dac_checkpoint, monkeypatch, script_available):
+    scripted = []
+
+    def script(fn):
+        scripted.append(fn.__name__)
+        return fn
+
+    if script_available:
+        monkeypatch.setattr(torch.jit, "script", script, raising=False)
+    else:
+        monkeypatch.delattr(torch.jit, "script", raising=False)
+
+    checkpoint, config = dac_checkpoint
+    model = vae_module._load_remote_component(str(checkpoint), config, trust_remote_code=True)
 
     torch.testing.assert_close(model(torch.tensor([2.0])), torch.tensor([6.0]))
-    assert model.checkpoint_path == str(tmp_path)
+    assert model.checkpoint_path == str(checkpoint)
     assert scripted == (["snakebeta", "snake"] if script_available else [])
     assert hasattr(torch.jit, "script") is script_available
     for filename in ("dac_activations.py", "dac_audio_vae.py"):
-        assert "@torch.jit.script" in (tmp_path / filename).read_text(encoding="utf-8")
+        assert "@torch.jit.script" in (checkpoint / filename).read_text(encoding="utf-8")
+
+
+def test_audio_vae_encoder_loads_original_checkpoint_without_torchscript(dac_checkpoint, monkeypatch):
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    checkpoint, config = dac_checkpoint
+    config.update(
+        sample_rate=32000,
+        latent_channels=1,
+        latents_mean=[0.0],
+        latents_std=[1.0],
+        source_config_path="source/audio.yaml",
+        source_metadata_path="source/metadata.json",
+        source_safetensors_path="source/model.safetensors",
+    )
+    (checkpoint / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (checkpoint / "source").mkdir()
+    (checkpoint / config["source_config_path"]).write_text(
+        "model_config:\n  decoder_dim: 3\n  vae_latent_channels: 1\n", encoding="utf-8"
+    )
+    metadata = {
+        "encoder_rates": [2],
+        "decoder_rates": [2],
+        "attn_proj": False,
+        "decoder_type": "dac",
+        "sample_rate": 32000,
+    }
+    (checkpoint / config["source_metadata_path"]).write_text(
+        json.dumps({"metadata": {"kwargs": metadata}}), encoding="utf-8"
+    )
+    expected_weights = {
+        "encoder.weight": torch.full((3, 2), 2.0),
+        "pre_block.weight": torch.full((3, 3), 3.0),
+        "mean_proj.weight": torch.full((1, 3), 4.0),
+    }
+    save_file({**expected_weights, "decoder.weight": torch.ones(1)}, checkpoint / config["source_safetensors_path"])
+
+    vae = MiniMaxH3AudioVAE(str(checkpoint), device=torch.device("cpu"), encode_only=True, trust_remote_code=True)
+
+    torch.testing.assert_close(vae.model.state_dict(), expected_weights)
+    assert vae.sample_rate == 32000
+    assert not hasattr(vae.model, "decoder")
+    assert not hasattr(torch.jit, "script")
 
 
 def _graph_executor_optimize() -> bool:
