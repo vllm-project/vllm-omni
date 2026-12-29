@@ -942,32 +942,27 @@ guide: |
 
   ## How long does a four-second video take?
 
-  Best observed **Text** times on MAGI-2-Dev, from request submission
-  through MP4 download. Each run used 1280×720, 25 fps, 16 steps and seed 42.
-  Server startup is excluded.
+  Each pair in the table shows **Dense → Sol-Attn** in seconds.
+  The eight-GPU B300 measurements used Dense attention only.
 
-  | GPU | 4 GPUs · first request | 8 GPUs · after warmup |
-  | --- | ---: | ---: |
-  | H100 80 GB | 104.01 s | 51.35 s |
-  | H200 | 96.08 s | 39.78 s |
-  | RTX PRO 6000 | 164.57 s | 79.64 s |
-  | B200 | 83.04 s | 25.07 s |
-  | B300 | 71.75 s | 28.71 s |
+  | Eight GPUs | Text (s) | First frame (s) | Mixed references (s) |
+  | --- | ---: | ---: | ---: |
+  | H100 | 62.04 → **51.08** | 62.39 → **58.56** | **99.63** → 109.24 |
+  | H200 | 62.30 → **50.73** | 63.06 → **58.23** | **99.42** → 107.22 |
+  | RTX PRO 6000 | 128.97 → **79.32** | 145.56 → **84.33** | 229.60 → **180.46** |
+  | B200 | 31.72 → **25.12** | 32.10 → **30.68** | **54.48** → 79.76 |
+  | B300 (Dense only) | 34.34 | 35.08 | 57.11 |
 
-  The four-GPU runs used the first request after startup. The eight-GPU
-  runs followed a one-step warmup, so these times cannot establish scaling
-  from four to eight GPUs.
-
-  We used Sol-Attn except on eight B300s, which used Dense attention.
-  To reproduce the eight-GPU Sol-Attn runs, install Sol-Attn 0.5.0 and add
-  `--diffusion-attention-config.per_role.self.backend SOL_ATTN` to the
-  launch command.
+  We ran each example once after a one-step warmup on eight GPUs using
+  [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2). Each request used 1280×720, 25 fps, 16 steps and seed 42.
+  The times include generating and saving the MP4. They exclude server
+  startup, warmup and download time.
 
   ## Other hardware
 
   | Other hardware | Starting configuration and coverage |
   | --- | --- |
-  | GB200 NVL4, GB300 NVL4, four RTX PRO 5000 or four RTX PRO 6000 | Native BF16 with all 40 layers offloaded. |
+  | GB200 NVL4, GB300 NVL4, or four RTX PRO 5000 | Native BF16 with all 40 layers offloaded. |
   | MI300X, MI325X, MI350X, MI355X | Use a compatible ROCm build. The MI300X profile enables offload. The other profiles start with resident BF16. |
 
   ## References
