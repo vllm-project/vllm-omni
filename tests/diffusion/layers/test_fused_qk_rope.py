@@ -138,7 +138,6 @@ def test_fused_qk_rope_large_offsets_int64():
     if free_bytes < 16 * 1024**3:
         pytest.skip("Large fused_qk_rope offset test requires at least 16 GiB free VRAM")
 
-    # (524289, 1, 32, 128) has 2,147,487,744 > 2^31 - 1 elements; token 524288 * stride(1)=4096 == 2^31.
     batch, sequence, heads, head_dim = 524289, 1, 32, 128
     generator = torch.Generator(device="cuda").manual_seed(42)
     with torch.inference_mode():

@@ -41,7 +41,6 @@ def test_scaled_softmax_large_offsets_int64() -> None:
     if free_bytes < 12 * 1024**3:
         pytest.skip("Large scaled_softmax offset test requires at least 12 GiB free VRAM")
 
-    # 1,048,577 * 2048 = 2,147,485,696 > 2^31 - 1; row 1,048,576 * 2048 == 2^31.
     rows, tokens = 1_048_577, 2048
     scale = 72**-0.5
     generator = torch.Generator(device="cuda").manual_seed(123)

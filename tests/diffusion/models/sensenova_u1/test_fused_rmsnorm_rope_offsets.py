@@ -100,15 +100,13 @@ def test_sensenova_qk_norm_rope_normal_shape_parity() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 @pytest.mark.parametrize(
-    ("batch", "seq_len", "head_q"),
+    ("batch", "seq_len"),
     [
-        # batch_idx=4 * q_stride_b(536,870,912) == 2^31 (runtime int32 overflow)
-        (5, 131_072, 32),
-        # q_stride_b = 2,147,487,744 > 2^31 - 1 and token_idx=524288 * q_stride_s(4096) == 2^31
-        (1, 524_289, 32),
+        (5, 87_382),
+        (1, 349_527),
     ],
 )
-def test_sensenova_qk_norm_rope_large_offsets_int64(batch: int, seq_len: int, head_q: int) -> None:
+def test_sensenova_qk_norm_rope_large_offsets_int64(batch: int, seq_len: int) -> None:
     from vllm_omni.diffusion.models.sensenova_u1.fused_rmsnorm_rope import triton_qk_norm_rope
 
     torch.accelerator.empty_cache()
@@ -116,10 +114,16 @@ def test_sensenova_qk_norm_rope_large_offsets_int64(batch: int, seq_len: int, he
     if free_bytes < 16 * 1024**3:
         pytest.skip("Large qk_norm_rope_kernel offset test requires at least 16 GiB free VRAM")
 
-    head_k, head_dim = 1, 128
+    head_q, head_k, head_dim = 32, 8, 128
+    qkv_dim = (head_q + 2 * head_k) * head_dim
     gen = torch.Generator(device="cuda").manual_seed(batch * 100 + seq_len)
-    q = torch.ones((batch, seq_len, head_q, head_dim), device="cuda", dtype=torch.bfloat16)
-    k = torch.ones((batch, seq_len, head_k, head_dim), device="cuda", dtype=torch.bfloat16)
+    qkv = torch.ones((batch, seq_len, qkv_dim), device="cuda", dtype=torch.bfloat16)
+    q, k, _v = qkv.split([head_q * head_dim, head_k * head_dim, head_k * head_dim], dim=-1)
+    q = q.view(batch, seq_len, head_q, head_dim)
+    k = k.view(batch, seq_len, head_k, head_dim)
+    assert q.stride(1) == k.stride(1) == qkv_dim
+    assert (batch - 1) * k.stride(0) + (seq_len - 1) * k.stride(1) > 2**31 - 1
+
     q[-1:, -1:] = torch.randn((1, 1, head_q, head_dim), device="cuda", dtype=torch.bfloat16, generator=gen)
     k[-1:, -1:] = torch.randn((1, 1, head_k, head_dim), device="cuda", dtype=torch.bfloat16, generator=gen)
     qw = torch.randn(64, device="cuda", dtype=torch.bfloat16, generator=gen)
