@@ -51,7 +51,11 @@ python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 
 ## Hardware and qualification
 
-Both profiles target two 80 GB NVIDIA H100 GPUs on one host. The speech
+Use the two TP2 launch commands below for a pair of 80 GB NVIDIA H100 GPUs.
+Launching without either selector defaults to a different
+[three-stage deployment](../../docs/serving/realtime_duplex_api.md#minicpm-o-55)
+that requires the unsharded Thinker, caches and graphs to fit on GPU 0.
+The TP2 speech
 profile sets `gpu_memory_utilization` to 0.67 for each Thinker rank,
 0.15 for the Talker and 0.18 for the vocoder. When running multiple
 instances, assign each instance a separate pair of visible GPUs.
@@ -74,9 +78,9 @@ export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$HOME/.cache/flas
 ```
 
 ```bash
-vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
-    --stage-init-timeout 1800 --init-timeout 1800 \
-    --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800
 ```
 
 For speech, verify that StepAudio2 imports and the reference WAV decodes

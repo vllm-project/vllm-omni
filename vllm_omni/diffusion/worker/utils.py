@@ -218,6 +218,8 @@ class StepRequestState:
     peak_memory_mb: float = 0.0
     peak_memory_allocated_mb: float = 0.0
 
+    cancellation_signal: str | None = None
+
     # ── Properties ──
 
     @property

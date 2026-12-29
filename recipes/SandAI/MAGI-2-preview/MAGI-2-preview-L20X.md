@@ -18,8 +18,8 @@
 
 | Task | Text prompt | Media condition | Shared entrypoint |
 | --- | --- | --- | --- |
-| T2VA | Required | None | [`text_to_video.py`](../../examples/offline_inference/text_to_video/text_to_video.py) |
-| I2VA | Required | Exactly one still image | [`image_to_video.py`](../../examples/offline_inference/image_to_video/image_to_video.py) |
+| T2VA | Required | None | [`text_to_video.py`](../../../examples/offline_inference/text_to_video/text_to_video.py) |
+| I2VA | Required | Exactly one still image | [`image_to_video.py`](../../../examples/offline_inference/image_to_video/image_to_video.py) |
 
 The I2VA path preserves the source aspect ratio and applies MAGI-2's native
 resize/pad transform. Video or audio conditions, multiple images, and fused
@@ -50,8 +50,8 @@ per-rank request batches are not supported.
 
 - Official model card: <https://huggingface.co/sand-ai/MAGI-2-preview>
 - Architecture blog: <https://sand.ai/blog/magi-2-preview>
-- Supported models: [`docs/models/supported_models.md`](../../docs/models/supported_models.md)
-- Diffusion feature matrix: [`docs/user_guide/diffusion_features.md`](../../docs/user_guide/diffusion_features.md)
+- Supported models: [`docs/models/supported_models.md`](../../../docs/models/supported_models.md)
+- Diffusion feature matrix: [`docs/user_guide/diffusion_features.md`](../../../docs/user_guide/diffusion_features.md)
 
 ## Prepare the checkpoint
 
@@ -63,7 +63,6 @@ export MAGI2_CKPT_ROOT=/path/to/MAGI-2-preview
 
 hf download sand-ai/MAGI-2-preview \
   preview/ text_encoder/ vae/ turbo_vae/ stable-audio-open-1.0/ \
-  --revision 2dea51b64db47ee5b4402d36fd90829a0c58913b \
   --local-dir "$MAGI2_CKPT_ROOT"
 ```
 
@@ -82,10 +81,8 @@ required.
 | Device interconnect | All-to-all NV18 links (`nvidia-smi topo -m`) |
 | Host memory | 2.0 TiB |
 
-The official SandAI runtime requires eight NVIDIA Hopper GPUs. That official
-eight-GPU system was unavailable for this PR; compatible eight-worker
-topologies pass configuration validation but are not locally runtime-qualified.
-No H100, H200, B200, or B300 runtime claim is made here.
+The measurements below cover one or four L20X GPUs. Eight-worker
+configurations passed configuration validation only.
 
 ### Software environment
 
@@ -96,7 +93,6 @@ No H100, H200, B200, or B300 runtime claim is made here.
 | NVIDIA driver / CUDA runtime | 570.133.20 / 13.0 |
 | PyTorch | 2.11.0+cu130 |
 | vLLM | 0.26.0 |
-| vLLM-Omni | This PR branch; evidence commits `a5af2a8c` and `42bbfb57` |
 | Precision | BF16 |
 
 Set `MAGI2_DETERMINISTIC=1` before worker startup when deterministic kernels
@@ -216,17 +212,17 @@ are the MAGI-2-specific qualified combinations.
 
 | Feature | MAGI-2 status / topology | Guide |
 | --- | --- | --- |
-| Sequence parallel | Resident SP4 default; compatible SP8 configuration | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
-| Tensor parallel | TP4 or TP2SP2 on four workers | [Tensor parallel](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) |
-| DLO | DP4/DP2SP2 AllGather; SP4 rank-local requires `--dlo-no-use-allgather` | [Distributed layerwise offload](../../docs/design/feature/offloader/distributed_layerwise_offload.md) |
-| HSDP | HSDP4+SP4; alternative to TP and DLO | [HSDP](../../docs/user_guide/diffusion/parallelism/hsdp.md) |
-| CFG parallel | CFG2xSP2 on four workers; CFG2xSP4 requires eight | [CFG parallel](../../docs/user_guide/diffusion/parallelism/cfg_parallel.md) |
-| VAE patch parallel | TurboVAE tile decode across the complete worker group | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
-| Cache-DiT | Repeated Preview transformer layers; approximate | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
-| One-device offload | Ordinary layerwise DiT plus native auxiliary CPU staging | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) |
-| MagiCompiler (optional) | Opt-in `MAGI2_COMPILER_BACKEND=magi` (`torch` default; `none` eager) and `MAGI2_MAGI_CPU_OFFLOAD=1` (`magi_compiler` runtime package; offload/whole-block mutually exclusive with vLLM-Omni offload, HSDP, and Cache-DiT) | [Regional compilation](../../docs/user_guide/diffusion/regional_compilation.md) |
-| Quantization | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Ring / pipeline parallel | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Sequence parallel | Resident SP4 default; compatible SP8 configuration | [Sequence parallel](../../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
+| Tensor parallel | TP4 or TP2SP2 on four workers | [Tensor parallel](../../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) |
+| DLO | DP4/DP2SP2 AllGather; SP4 rank-local requires `--dlo-no-use-allgather` | [Distributed layerwise offload](../../../docs/design/feature/offloader/distributed_layerwise_offload.md) |
+| HSDP | HSDP4+SP4; alternative to TP and DLO | [HSDP](../../../docs/user_guide/diffusion/parallelism/hsdp.md) |
+| CFG parallel | CFG2xSP2 on four workers; CFG2xSP4 requires eight | [CFG parallel](../../../docs/user_guide/diffusion/parallelism/cfg_parallel.md) |
+| VAE patch parallel | TurboVAE tile decode across the complete worker group | [VAE parallelism](../../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
+| Cache-DiT | Repeated Preview transformer layers; approximate | [Cache-DiT](../../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
+| One-device offload | Ordinary layerwise DiT plus native auxiliary CPU staging | [CPU offload](../../../docs/user_guide/diffusion/cpu_offload.md) |
+| MagiCompiler (optional) | Opt-in `MAGI2_COMPILER_BACKEND=magi` (`torch` default; `none` eager) and `MAGI2_MAGI_CPU_OFFLOAD=1` (`magi_compiler` runtime package; offload/whole-block mutually exclusive with vLLM-Omni offload, HSDP, and Cache-DiT) | [Regional compilation](../../../docs/user_guide/diffusion/regional_compilation.md) |
+| Quantization | Not supported | [Feature matrix](../../../docs/user_guide/diffusion_features.md) |
+| Ring / pipeline parallel | Not supported | [Feature matrix](../../../docs/user_guide/diffusion_features.md) |
 
 With `MAGI2_COMPILER_BACKEND=magi`, setting `MAGI2_MAGI_CUDAGRAPH` to
 `PIECEWISE` or `FULL` enables whole-block compilation by default. When prompt
@@ -269,12 +265,12 @@ and audio contract.
 
 ### Released-checkpoint E2E
 
-| Profile | Workload | Steps | E2E | Peak HBM | Peak host PSS | Output |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| DLO SP4 | 540p T2VA | 100 | 563.855 s | See PR evidence | See PR evidence | `3437d078e...f16fdea` |
-| DLO SP4 | 540p I2VA | 100 | 556.533 s | See PR evidence | See PR evidence | `b8c2a4ac...ff2de8` |
-| Layerwise 1 GPU | 272p T2VA | 1 | 8.86 s | 49.29 GiB | Not sampled | Valid video + audio |
-| Layerwise 1 GPU | 272p T2VA | 4 | 42.55 s | 49.29 GiB | 371.97 GiB | Valid video + audio |
+| Profile | Workload | Steps | E2E | Peak HBM | Peak host PSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DLO SP4 | 540p T2VA | 100 | 563.855 s | — | — |
+| DLO SP4 | 540p I2VA | 100 | 556.533 s | — | — |
+| Layerwise 1 GPU | 272p T2VA | 1 | 8.86 s | 49.29 GiB | Not sampled |
+| Layerwise 1 GPU | 272p T2VA | 4 | 42.55 s | 49.29 GiB | 371.97 GiB |
 
 The one-device four-step host-PSS sampler scans the full process tree and adds
 observable CPU overhead, so its stage timing is qualification evidence rather
@@ -289,7 +285,3 @@ than a latency benchmark.
   focused four-rank coverage. TurboVAE PP4 matched resident decode exactly.
 - Full 100-step 540p quality generation is qualified only for four-device DLO
   SP4. Eight-worker layouts remain configuration-only on this host.
-
-These are bounded qualification runs, not committed benchmarks. Generated
-artifacts stay outside the repository, and this integration adds no
-model-specific example or benchmark script.

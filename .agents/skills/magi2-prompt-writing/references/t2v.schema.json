@@ -1,0 +1,649 @@
+{
+ "type": "object",
+ "properties": {
+  "global_layer": {
+   "type": "object",
+   "properties": {
+    "context": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    },
+    "aesthetics": {
+     "type": "object",
+     "properties": {
+      "style": {
+       "type": "string"
+      },
+      "contrast": {
+       "type": "string"
+      },
+      "saturation": {
+       "type": "string"
+      },
+      "color_scheme": {
+       "type": "string"
+      },
+      "visual_effects": {
+       "type": "string"
+      },
+      "mood_atmosphere": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "style",
+      "contrast",
+      "saturation",
+      "color_scheme",
+      "visual_effects",
+      "mood_atmosphere"
+     ],
+     "additionalProperties": false
+    },
+    "audio_baseline": {
+     "type": "object",
+     "properties": {
+      "ambience": {
+       "type": "string"
+      },
+      "dialogue": {
+       "type": "object",
+       "properties": {
+        "language": {
+         "type": "string"
+        },
+        "speaker_tags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "language",
+        "speaker_tags"
+       ],
+       "additionalProperties": false
+      }
+     },
+     "required": [
+      "ambience",
+      "dialogue"
+     ],
+     "additionalProperties": false
+    },
+    "objects_static": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "object_id": {
+        "type": "string"
+       },
+       "description": {
+        "type": "string"
+       },
+       "shape_and_color": {
+        "type": "string"
+       },
+       "texture": {
+        "type": "string"
+       },
+       "relative_size": {
+        "type": "string"
+       },
+       "position": {
+        "type": "string"
+       },
+       "orientation": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "object_id",
+       "description",
+       "shape_and_color",
+       "texture",
+       "relative_size",
+       "position",
+       "orientation"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "video_metadata": {
+     "type": "object",
+     "properties": {
+      "duration": {
+       "type": "number"
+      },
+      "aspect_ratio": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "duration",
+      "aspect_ratio"
+     ],
+     "additionalProperties": false
+    },
+    "lighting_baseline": {
+     "type": "object",
+     "properties": {
+      "conditions": {
+       "type": "string"
+      },
+      "direction": {
+       "type": "string"
+      },
+      "shadows": {
+       "type": "string"
+      },
+      "source_consistency": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "conditions",
+      "direction",
+      "shadows",
+      "source_consistency"
+     ],
+     "additionalProperties": false
+    },
+    "environment_baseline": {
+     "type": "object",
+     "properties": {
+      "background_setting": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "background_setting"
+     ],
+     "additionalProperties": false
+    },
+    "alive_subjects_static": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "subject_id": {
+        "type": "string"
+       },
+       "description": {
+        "type": "string"
+       },
+       "position": {
+        "type": "string"
+       },
+       "orientation": {
+        "type": "string"
+       },
+       "visual_attributes": {
+        "type": "object",
+        "properties": {
+         "gender": {
+          "type": "string"
+         },
+         "ethnicity": {
+          "type": "string"
+         },
+         "age_group": {
+          "type": "string"
+         },
+         "facial_features": {
+          "type": "string"
+         },
+         "clothing": {
+          "type": "string"
+         },
+         "appearance_details": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "gender",
+         "ethnicity",
+         "age_group",
+         "facial_features",
+         "clothing",
+         "appearance_details"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "required": [
+       "subject_id",
+       "description",
+       "position",
+       "orientation",
+       "visual_attributes"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "camera_cinematography": {
+     "type": "object",
+     "properties": {
+      "overall_camera_style": {
+       "type": "string"
+      },
+      "default_depth_of_field": {
+       "type": "string"
+      },
+      "lens_focal_length": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "overall_camera_style",
+      "default_depth_of_field",
+      "lens_focal_length"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "required": [
+    "context",
+    "description",
+    "aesthetics",
+    "audio_baseline",
+    "objects_static",
+    "video_metadata",
+    "lighting_baseline",
+    "environment_baseline",
+    "alive_subjects_static",
+    "camera_cinematography"
+   ],
+   "additionalProperties": false
+  },
+  "dynamic_layer": {
+   "type": "object",
+   "properties": {
+    "timeline_segments": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "segment_basic_info": {
+        "type": "object",
+        "properties": {
+         "timestamp_range": {
+          "type": "string"
+         },
+         "segment_description": {
+          "type": "string"
+         },
+         "active_background": {
+          "type": "string"
+         },
+         "lighting_delta": {
+          "type": "string"
+         },
+         "camera_delta": {
+          "type": "object",
+          "properties": {
+           "focus": {
+            "type": "string"
+           },
+           "camera_position": {
+            "type": "string"
+           },
+           "composition": {
+            "type": "string"
+           },
+           "camera_movement": {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string"
+             },
+             "direction": {
+              "type": "string"
+             },
+             "intensity": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "type",
+             "direction",
+             "intensity"
+            ],
+            "additionalProperties": false
+           }
+          },
+          "required": [
+           "focus",
+           "camera_position",
+           "composition",
+           "camera_movement"
+          ],
+          "additionalProperties": false
+         }
+        },
+        "required": [
+         "timestamp_range",
+         "segment_description",
+         "active_background",
+         "lighting_delta",
+         "camera_delta"
+        ],
+        "additionalProperties": false
+       },
+       "objects": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "object_id": {
+           "type": "string"
+          },
+          "timestamp": {
+           "type": "string"
+          },
+          "number_of_objects": {
+           "type": "integer"
+          },
+          "dynamic_state": {
+           "type": "object",
+           "properties": {
+            "state_change": {
+             "type": "string"
+            },
+            "motion_detail": {
+             "type": "string"
+            },
+            "visible_condition": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "state_change",
+            "motion_detail",
+            "visible_condition"
+           ],
+           "additionalProperties": false
+          },
+          "spatial_position": {
+           "type": "object",
+           "properties": {
+            "location": {
+             "type": "string"
+            },
+            "relative_size": {
+             "type": "string"
+            },
+            "orientation": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "location",
+            "relative_size",
+            "orientation"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "required": [
+          "object_id",
+          "timestamp",
+          "number_of_objects",
+          "dynamic_state",
+          "spatial_position"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "alive_subjects": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "subject_id": {
+           "type": "string"
+          },
+          "timestamp": {
+           "type": "string"
+          },
+          "number_of_subjects": {
+           "type": "integer"
+          },
+          "spatial_position": {
+           "type": "object",
+           "properties": {
+            "location": {
+             "type": "string"
+            },
+            "relative_size": {
+             "type": "string"
+            },
+            "orientation": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "location",
+            "relative_size",
+            "orientation"
+           ],
+           "additionalProperties": false
+          },
+          "action": {
+           "type": "object",
+           "properties": {
+            "primary_action": {
+             "type": "string"
+            },
+            "body_configuration": {
+             "type": "string"
+            },
+            "motion_detail": {
+             "type": "string"
+            },
+            "interaction": {
+             "type": "string"
+            },
+            "facial_expression": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "primary_action",
+            "body_configuration",
+            "motion_detail",
+            "interaction",
+            "facial_expression"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "required": [
+          "subject_id",
+          "timestamp",
+          "number_of_subjects",
+          "spatial_position",
+          "action"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "text_render": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "text": {
+           "type": "string"
+          },
+          "timestamp": {
+           "type": "string"
+          },
+          "location": {
+           "type": "string"
+          },
+          "size": {
+           "type": "string"
+          },
+          "color": {
+           "type": "string"
+          },
+          "font": {
+           "type": "string"
+          },
+          "appearance_details": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "text",
+          "timestamp",
+          "location",
+          "size",
+          "color",
+          "font",
+          "appearance_details"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "causal_events": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "event_id": {
+           "type": "string"
+          },
+          "timestamp_range": {
+           "type": "string"
+          },
+          "trigger": {
+           "type": "string"
+          },
+          "effect_outcome": {
+           "type": "string"
+          },
+          "physics": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "event_id",
+          "timestamp_range",
+          "trigger",
+          "effect_outcome",
+          "physics"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "audio": {
+        "type": "object",
+        "properties": {
+         "dialogue_lines": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "timestamp": {
+             "type": "string"
+            },
+            "speaker": {
+             "type": "string"
+            },
+            "text": {
+             "type": "string"
+            },
+            "delivery": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "timestamp",
+            "speaker",
+            "text",
+            "delivery"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "ambience_deltas": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "timestamp_range": {
+             "type": "string"
+            },
+            "ambience": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "timestamp_range",
+            "ambience"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "special_audio_events": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "timestamp": {
+             "type": "string"
+            },
+            "sound_description": {
+             "type": "string"
+            },
+            "visual_sync": {
+             "type": "string"
+            }
+           },
+           "required": [
+            "timestamp",
+            "sound_description",
+            "visual_sync"
+           ],
+           "additionalProperties": false
+          }
+         }
+        },
+        "required": [
+         "dialogue_lines",
+         "ambience_deltas",
+         "special_audio_events"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "required": [
+       "segment_basic_info",
+       "objects",
+       "alive_subjects",
+       "text_render",
+       "causal_events",
+       "audio"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "required": [
+    "timeline_segments"
+   ],
+   "additionalProperties": false
+  }
+ },
+ "required": [
+  "global_layer",
+  "dynamic_layer"
+ ],
+ "additionalProperties": false
+}
