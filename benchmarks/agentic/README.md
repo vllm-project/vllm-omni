@@ -104,7 +104,7 @@ On H100 this takes about 3 minutes. Everything lands in
 
 ### 4. Read the report
 
-Real output of the command above (abridged):
+Output of the command above (abridged):
 
 ```text
   AGENT TASKS    92.6% delivered   [77%–98%]   27 trajectories
@@ -116,9 +116,9 @@ Real output of the command above (abridged):
       patterns               50%   of 4
 
   images         97.0% accepted
-  latency       p50 5.76s   p90 10.26s   p99 11.84s   (incl. queueing, concurrency 4)
-  throughput    33.46 images/min
-  cost          $0.00205 per accepted image
+  latency       p50 6.96s   p90 10.68s   p99 12.68s   (incl. queueing, concurrency 4)
+  throughput    29.35 images/min
+  cost          $0.00234 per accepted image
   coverage      101/101 of the dataset (100%)
 
   what failed   (coloring_page)
@@ -159,14 +159,16 @@ added.
 
 Compare only runs over the **same tasks**: same dataset and `--seed`, and no `--budget` cut
 (a slow model reaches fewer tasks in the same time, and the report marks such a run partial).
-The same 34 edit tasks on H100:
+The same 34 edit tasks on H100, each model at its own settings (MiniMax-H3-Image is fixed at
+6 steps; Qwen-Image-Edit uses its published 50 steps with true CFG), so throughput and cost
+compare model + settings + GPUs, not serving efficiency:
 
 | | MiniMax-H3-Image (2 GPUs) | Qwen-Image-Edit (4 GPUs) |
 | --- | --- | --- |
 | Tasks delivered | 100% | 100% |
 | `preserved`, median | 0.98: edits in place | 0.78: keeps the product, re-composes the scene |
-| Throughput | 26.0 images/min | 4.6 images/min |
-| Cost per accepted image | $0.0026 | $0.029 |
+| Throughput | 22.8 images/min | 4.6 images/min |
+| Cost per accepted image | $0.0029 | $0.029 |
 
 Both pass every check here; the difference shows in `preserved`, in throughput, and in the
 images themselves.
