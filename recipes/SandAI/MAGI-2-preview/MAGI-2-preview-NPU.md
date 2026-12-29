@@ -29,22 +29,17 @@ below. It does not expand the qualification scope of the separate
 ## References
 
 - [Official model card](https://huggingface.co/sand-ai/MAGI-2-preview)
-- [Shared online video examples](../../examples/online_serving/text_to_video/README.md)
-- [Supported models](../../docs/models/supported_models.md)
-- [Diffusion feature matrix](../../docs/user_guide/diffusion_features.md)
-- [NPU support issue](https://github.com/vllm-project/vllm-omni/issues/8119)
-- [Operator-boundary RFC](https://github.com/vllm-project/vllm-omni/issues/6305)
+- [Shared online video examples](../../../examples/online_serving/text_to_video/README.md)
+- [Supported models](../../../docs/models/supported_models.md)
+- [Diffusion feature matrix](../../../docs/user_guide/diffusion_features.md)
 
 ## Checkpoint and setup
 
 Use a complete local `sand-ai/MAGI-2-preview` checkpoint containing
 `preview/`, `text_encoder/`, `vae/`, `turbo_vae/`, and
-`stable-audio-open-1.0/`. The refiner directory is not required. The PR uses
-pre-existing local assets; their Hub revision was not recorded. Pin and
-record the checkpoint revision when preparing a new deployment rather than
-assuming that a later download is identical.
+`stable-audio-open-1.0/`. The refiner directory is not required.
 
-Use the matched Ascend environment below with the PR checkout installed.
+Install vLLM-Omni in the Ascend environment described below.
 Keep its PyTorch, `torch_npu`, CANN, driver, and vLLM-Ascend stack matched;
 these commands do not install or replace that stack. Make `ffmpeg` and
 `ffprobe` available for muxing and media verification.
@@ -78,15 +73,12 @@ transformer layerwise offload.
 | Item | Value |
 | --- | --- |
 | Container image | `quay.io/ascend/vllm-omni:nightly-20261021-24f0cf3-a5` |
-| Image ID | `sha256:b67691b85280a9d59cbef51cced3f721a599fd6f1cae2e1b134adf3f4f122f24` |
 | Container OS | Ubuntu 22.04.5 LTS |
 | Host OS | openEuler 24.03 LTS-SP2 |
 | Python | 3.12.13 |
 | Ascend runtime | CANN 9.1.0; driver supplied by the host |
 | PyTorch / torch_npu | 2.10.0+cpu / 2.10.0.post4 |
-| vLLM | 0.32.0+empty, commit `5df63a72` |
-| vLLM-Ascend | Commit `450e55698` |
-| vLLM-Omni | This PR; merged upstream `main` commit `0da1d831` |
+| vLLM | 0.32.0+empty |
 
 The `+cpu` suffix is the PyTorch wheel version in the Ascend image; NPU
 execution uses `torch_npu`.
@@ -158,21 +150,17 @@ establish visual accuracy or prove that all denoising steps ran.
 
 | Feature | NPU profile in this recipe | Guide |
 | --- | --- | --- |
-| Online T2VA | 272p, 100 steps, one request | [Video examples](../../examples/online_serving/text_to_video/README.md) |
-| Ulysses sequence parallel | Four-device resident SP4 with TP1 | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
-| Auxiliary CPU staging | Active; pinned staging disabled | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) |
-| Offline / I2VA / 540p | Not qualified by this NPU run | [Shared example](../../examples/offline_inference/text_to_video/text_to_video.py) |
-| Other TP/SP/DP/CFG/HSDP/DLO layouts | Not qualified by this NPU run | [Parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) |
-| Cache, quantization, graph execution | Not qualified by this NPU run | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Online T2VA | 272p, 100 steps, one request | [Video examples](../../../examples/online_serving/text_to_video/README.md) |
+| Ulysses sequence parallel | Four-device resident SP4 with TP1 | [Sequence parallel](../../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
+| Auxiliary CPU staging | Active; pinned staging disabled | [CPU offload](../../../docs/user_guide/diffusion/cpu_offload.md) |
+| Offline / I2VA / 540p | Not qualified by this NPU run | [Shared example](../../../examples/offline_inference/text_to_video/text_to_video.py) |
+| Other TP/SP/DP/CFG/HSDP/DLO layouts | Not qualified by this NPU run | [Parallelism](../../../docs/user_guide/diffusion/parallelism/overview.md) |
+| Cache, quantization, graph execution | Not qualified by this NPU run | [Feature matrix](../../../docs/user_guide/diffusion_features.md) |
 
 ## Qualification evidence
 
-Record the tested revision, commands, results, and generated video for the
-workload above. Do not substitute historical test counts or timings for a
-changed revision's results. No peak-HBM, peak-host-PSS,
-steady-state performance, or GPU-runtime claim is made by this NPU recipe.
-Generated output is a functional example, not an independent ground-truth
-reference. Unqualified profiles remain outside this recipe's support claim.
+This profile covers one 100-step text-to-video request with stereo audio.
+Peak memory and steady-state latency are unavailable.
 
 ## Optional BF16 RMSNorm and Ulysses overlap
 
