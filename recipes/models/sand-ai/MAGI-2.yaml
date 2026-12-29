@@ -630,7 +630,7 @@ guide: |
   | Platform (eight devices) | Starting configuration | Validation coverage |
   | --- | --- | --- |
   | [Ascend 910B](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | An earlier 910B2 offline run used TP4/VPP4. The TP8/VPP8 launch still needs validation. |
-  | [Ascend 910C (A3)](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910c) | Eight logical NPUs, BF16 RainFusion with zero sparsity | The [tested A3 image](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#ascend-a3) uses `Magi2BasePipeline`. The interactive command still needs validation. |
+  | [Ascend 910C](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#ascend-a3) | BF16 RainFusion with zero sparsity | Tested with `Magi2BasePipeline` only. |
   | [Ascend 950PR](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | The TP8/VPP8 launch still needs validation. |
   | [Ascend 950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with a 16 GiB pinned host cache per worker | Earlier runs used text TP1 and a single decoder. The TP8/VPP8 launch still needs validation. |
   | [Intel GPU D-series (XPU)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md) | BF16 with offload or online MXFP8 with a resident DiT | Text only. Use one VAE decoder. |
