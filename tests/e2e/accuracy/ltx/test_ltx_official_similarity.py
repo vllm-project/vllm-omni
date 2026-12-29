@@ -24,7 +24,7 @@ import pytest
 import torch
 from torchmetrics.image import PeakSignalNoiseRatio, StructuralSimilarityIndexMeasure
 
-from tests.e2e.accuracy.helpers import reset_artifact_dir
+from tests.e2e.accuracy.helpers import reset_artifact_dir, write_accuracy_result
 from tests.helpers.mark import hardware_test
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
@@ -105,6 +105,12 @@ class LTXAccuracyCase:
     # Official uses block streaming; Omni uses layerwise offload. Both preserve
     # bf16 arithmetic while keeping full-resolution cases on one H100.
     enable_layerwise_offload: bool = False
+    # Two-stage Omni startup loads several large shards serially on a single
+    # accelerator. Keep its cold-start allowance local to these accuracy cases
+    # rather than changing the runtime defaults for every model.
+    omni_stage_init_timeout_s: int | None = None
+    omni_init_timeout_s: int | None = None
+    omni_process_timeout_s: int = 1800
 
 
 LTX2_REVISION = "47da56e2ad66ce4125a9922b4a8826bf407f9d0a"
@@ -177,7 +183,11 @@ TWO_STAGE_CASES = (
         gemma_model_id="diffusers/LTX-2.3-Diffusers",
         gemma_model_revision="8eee8edcf067e838b843f926ec4d4cc9b2be1aaf",
         gemma_model_env="VLLM_TEST_LTX23_MODEL",
+        enable_layerwise_offload=True,
         image=I2V_IMAGE,
+        omni_stage_init_timeout_s=1200,
+        omni_init_timeout_s=1800,
+        omni_process_timeout_s=2400,
     ),
     LTXAccuracyCase(
         name="ltx2_two_stage_layer_fused_t2v",
@@ -196,6 +206,9 @@ TWO_STAGE_CASES = (
         seed=10,
         stg_block=29,
         enable_layerwise_offload=True,
+        omni_stage_init_timeout_s=1200,
+        omni_init_timeout_s=1800,
+        omni_process_timeout_s=2400,
     ),
     LTXAccuracyCase(
         name="ltx23_two_stage_layer_fused_i2v",
@@ -215,10 +228,31 @@ TWO_STAGE_CASES = (
         stg_block=28,
         enable_layerwise_offload=True,
         image=I2V_IMAGE,
+        omni_stage_init_timeout_s=1200,
+        omni_init_timeout_s=1800,
+        omni_process_timeout_s=2400,
     ),
 )
 
 WEEKLY_CASES = TWO_STAGE_CASES
+
+
+_MIOPEN_ASM_NHWC_FWD = "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC"
+
+
+def _pin_rocm_audio_conv_solver(env: dict[str, str]) -> None:
+    """Keep the official reference on the MIOpen solver Omni's audio decode uses.
+
+    For the audio VAE input convolution (8-128-18, 3x3, 512 out, bf16), MIOpen
+    Find times ConvAsmImplicitGemmGTCDynamicFwdXdlopsNHWC and
+    ConvHipImplicitGemmGroupFwdXdlops within about 2% of each other, so each
+    process picks one at random. Their rounding differs by ~1e-3, which the audio
+    decoder and vocoder amplify to 10-20% waveform error. Disabling the ASM NHWC
+    forward solver leaves the group solver, which Omni already lands on in CI.
+    FIND_MODE=FAST does not work here: its heuristic picks a third solver.
+    """
+    if torch.version.hip is not None:
+        env.setdefault(_MIOPEN_ASM_NHWC_FWD, "0")
 
 
 def _run(command: list[str], *, env: dict[str, str], timeout: int = 1800) -> None:
@@ -397,6 +431,20 @@ def _omni_model_with_pinned_artifacts(
     return overlay
 
 
+@pytest.mark.parametrize(
+    ("hip_version", "preset", "expected"),
+    [("6.3.0", None, "0"), ("6.3.0", "1", "1"), (None, None, None)],
+    ids=["rocm", "rocm-explicit", "cuda"],
+)
+def test_reference_runs_pin_the_audio_conv_solver_on_rocm(
+    monkeypatch: pytest.MonkeyPatch, hip_version: str | None, preset: str | None, expected: str | None
+) -> None:
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    env = {} if preset is None else {_MIOPEN_ASM_NHWC_FWD: preset}
+    _pin_rocm_audio_conv_solver(env)
+    assert env.get(_MIOPEN_ASM_NHWC_FWD) == expected
+
+
 def test_omni_model_overlay_pins_artifacts(tmp_path: Path) -> None:
     model = tmp_path / "model"
     model.mkdir()
@@ -499,13 +547,33 @@ def _audio_metrics(reference: np.ndarray, prediction: np.ndarray) -> dict[str, f
     }
 
 
+def _export_diagnostics(output_root: Path, case_name: str) -> None:
+    """Copy both raw audio outputs and the run metadata to the CI artifact directory, if one is set.
+
+    The full output tree also holds the official source checkout and the video arrays, which
+    are too large to upload. These files are enough to tell which side moved (#12106).
+    """
+    artifact_dir = os.environ.get("ROCM_DIFFUSION_ARTIFACT_DIR")
+    if not artifact_dir:
+        return
+    target = Path(artifact_dir) / "ltx_official" / case_name
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("metrics.json", "request.json"):
+        shutil.copy2(output_root / name, target / name)
+    for side in ("official", "omni"):
+        (target / side).mkdir(parents=True, exist_ok=True)
+        for name in ("audio.npy", "metadata.json"):
+            if (output_root / side / name).is_file():
+                shutil.copy2(output_root / side / name, target / side / name)
+
+
 @pytest.mark.parametrize("case", WEEKLY_CASES, ids=lambda case: case.name)
 @pytest.mark.slow
 @pytest.mark.benchmark
 @pytest.mark.diffusion
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Path) -> None:
-    """Compare official and Omni raw AV outputs from the same single-H100 request."""
+    """Compare official and Omni raw AV outputs on one qualified accelerator."""
     configured_artifact_root = os.environ.get("VLLM_TEST_LTX_ARTIFACT_ROOT")
     if configured_artifact_root:
         accuracy_artifact_root = Path(configured_artifact_root)
@@ -539,6 +607,7 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
     env = os.environ.copy()
     env["VLLM_TEST_LTX_OFFICIAL_REVISION"] = official_revision
     env["PYTHONUNBUFFERED"] = "1"
+    _pin_rocm_audio_conv_solver(env)
     repository_root = Path(__file__).resolve().parents[4]
     existing_pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = (
@@ -582,7 +651,11 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
             case.model_class_name,
         ]
     )
-    _run(omni_args, env=env)
+    if case.omni_stage_init_timeout_s is not None:
+        omni_args.extend(["--stage-init-timeout", str(case.omni_stage_init_timeout_s)])
+    if case.omni_init_timeout_s is not None:
+        omni_args.extend(["--init-timeout", str(case.omni_init_timeout_s)])
+    _run(omni_args, env=env, timeout=case.omni_process_timeout_s)
 
     official_metadata = json.loads((official_output / "metadata.json").read_text())
     omni_metadata = json.loads((omni_output / "metadata.json").read_text())
@@ -615,6 +688,26 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
         "audio": audio_metrics,
     }
     (output_root / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+    _export_diagnostics(output_root, case.name)
+    write_accuracy_result(
+        model_id=f"ltx_{case.name}",
+        dataset="video_audio_similarity",
+        metrics={
+            "video_ssim_mean": video_metrics["ssim_mean"],
+            "video_ssim_min": video_metrics["ssim_min"],
+            "video_psnr_mean_db": video_metrics["psnr_mean_db"],
+            "audio_relative_l2": audio_metrics["relative_l2"],
+            "audio_cosine_similarity": audio_metrics["cosine_similarity"],
+        },
+        baseline={
+            "video_ssim_mean": STRICT_THRESHOLDS.video_ssim_mean,
+            "video_ssim_min": STRICT_THRESHOLDS.video_ssim_min,
+            "video_psnr_mean_db": STRICT_THRESHOLDS.video_psnr_mean_db,
+            "audio_relative_l2": STRICT_THRESHOLDS.audio_relative_l2,
+            "audio_cosine_similarity": STRICT_THRESHOLDS.audio_cosine_similarity,
+        },
+        extra={"case": case.name, "metrics_json": str(output_root / "metrics.json")},
+    )
     print(json.dumps(result, indent=2))
 
     assert video_metrics["ssim_mean"] >= STRICT_THRESHOLDS.video_ssim_mean

@@ -22,7 +22,8 @@ import torch
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 from torch import nn
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import BlockSparseAttentionSpec, DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.models.diffusers_adapter.dduf import cleanup_dduf_pipeline, load_diffusers_pipeline
 from vllm_omni.diffusion.models.diffusers_adapter.pipeline_utils import (
     BasePipelineUtils,
     get_pipeline_utils_for_config,
@@ -123,7 +124,16 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
 
     def load_weights(self) -> None:
         """Load the diffusers pipeline via ``DiffusionPipeline.from_pretrained()``."""
+        previous_pipeline = getattr(self, "_pipeline", None)
+        try:
+            self._load_weights()
+        except BaseException:
+            current_pipeline = getattr(self, "_pipeline", None)
+            if current_pipeline is not previous_pipeline:
+                cleanup_dduf_pipeline(current_pipeline)
+            raise
 
+    def _load_weights(self) -> None:
         model_id = self.od_config.model
         dtype = self.od_config.dtype
 
@@ -192,7 +202,7 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
             else DiffusionPipeline
         )
         logger.info("Loading Diffusers pipeline class %s", loader_class.__name__)
-        return loader_class.from_pretrained(model_id, **load_kwargs)
+        return load_diffusers_pipeline(loader_class, model_id, load_kwargs)
 
     # ------------------------------------------------------------------
     # Step-wise execution — explicitly rejected
@@ -242,6 +252,15 @@ class DiffusersAdapterPipeline(nn.Module, DiffusionPipelineProfilerMixin):
 
     def _raise_unsupported_features(self) -> None:
         """Raise an error for incompatible feature switches."""
+        attention_config = self.od_config.diffusion_attention_config
+        specs = [("default", attention_config.default), *attention_config.per_role.items()]
+        for role, spec in specs:
+            if isinstance(spec, BlockSparseAttentionSpec):
+                raise ValueError(
+                    f"Diffusers adapter does not support block_sparse attention ({role}); "
+                    "select a supported dense configuration or use a native model integration."
+                )
+
         if self.od_config.diffusion_offload_config is not None:
             raise NotImplementedError(
                 "diffusion_offload_config is not supported with the diffusers backend. "

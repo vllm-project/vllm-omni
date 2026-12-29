@@ -17,25 +17,18 @@ from typing import Any
 from vllm_omni.entrypoints.stage_utils import shm_read_bytes, shm_write_bytes
 
 from ..utils.logging import get_connector_logger
+from ..utils.serialization import OmniSerde
 from .base import OmniConnectorBase
 
 logger = get_connector_logger(__name__)
 
-
 _SAFE_SEGMENT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
-# "shm_{name}_lockfile.lock" must fit in NAME_MAX (255). The limit is in bytes;
-# comparing it with len(key) is valid only because every character in
-# _SAFE_SEGMENT_CHARS is ASCII (one byte each).
 _MAX_SEGMENT_NAME = 255 - len("shm__lockfile.lock")
 _HASHED_SEGMENT_PREFIX = "omni_shm_key_"
 
 
 def _segment_name(key: str) -> str:
-    """Map a transfer key to a valid POSIX SHM name.
-
-    Keys embed client-supplied request ids, which may contain ``/`` or exceed
-    the file-name limit. Safe keys are used unchanged; others are hashed.
-    """
+    """Map a logical transfer key to a safe POSIX name for the regular path."""
     if (
         key
         and len(key) <= _MAX_SEGMENT_NAME
@@ -70,6 +63,8 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def _shm_name(self, key: str) -> str:
         """Map a logical key to an OS segment name."""
+        if self._atomic_dir:
+            return os.path.basename(self._atomic_dir) + "/" + hashlib.sha256(key.encode()).hexdigest()
         return _segment_name(key)
 
     def _shm_exists(self, key: str) -> bool:
@@ -86,7 +81,7 @@ class SharedMemoryConnector(OmniConnectorBase):
     def _lock_file(self, name: str) -> str:
         return f"{self.shm_directory}/shm_{name}_lockfile.lock"
 
-    def _write_bytes(self, payload: bytes, name: str) -> dict[str, Any]:
+    def _write_bytes(self, payload: bytes | bytearray | memoryview, name: str) -> dict[str, Any]:
         """Publish payload bytes while the caller holds the segment lock."""
         return shm_write_bytes(payload, name=name)
 
@@ -96,6 +91,9 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def _unlink_segment(self, name: str) -> None:
         """Unlink a segment by its OS name; raise FileNotFoundError if absent."""
+        if self._atomic_dir:
+            os.unlink(f"{self.shm_directory}/{name}")
+            return
         seg = shm_pkg.SharedMemory(name=name)
         seg.close()
         seg.unlink()
@@ -108,7 +106,9 @@ class SharedMemoryConnector(OmniConnectorBase):
     def __init__(self, config: dict[str, Any]):
         self.config = config
         self.stage_id = config.get("stage_id", -1)
-        scope = config.get("extra", {}).get("wakeup_scope")
+        # load_omni_transfer_config puts the scope in the edge's extra, which
+        # the factory passes as this config.
+        scope = config.get("wakeup_scope")
         self._wake_directory = (
             f"{self.shm_directory}/omni_shm_wake_{os.getuid()}_{hashlib.sha256(str(scope).encode()).hexdigest()[:24]}"
             if scope is not None
@@ -116,6 +116,8 @@ class SharedMemoryConnector(OmniConnectorBase):
         )
         self._pending_keys: OrderedDict[str, None] = OrderedDict()
         self._pending_keys_lock = threading.Lock()
+        self._serde = OmniSerde()
+        self._encode_buffer = threading.local()
         self._metrics = {
             "puts": 0,
             "gets": 0,
@@ -130,6 +132,129 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._wake_path: str | None = None
         self._wake_generation = 0
         self._wake_closed = False
+        self._visibility_path: str | None = None
+        self._visibility_error: str | None = None
+        self._publish_visibility()
+        self._atomic_dir: str | None = None
+        self._scope_fd: int | None = None
+        if config.get("atomic_chunk_shm") and type(self) is SharedMemoryConnector:
+            self._atomic_dir = self._visibility_directory() + "_locked_chunks"
+            self._scope_fd = self._join_chunk_scope(self._atomic_dir)
+            pattern = f"{self.shm_directory}/omni_shm_visible_{os.getuid()}_" + "[0-9a-f]" * 24 + "_locked_chunks"
+            for path in glob.iglob(pattern):
+                if path != self._atomic_dir:
+                    self._retire_chunk_scope(path)
+            logger.info("Atomic SHM chunks enabled for stage %s", self.stage_id)
+
+    @staticmethod
+    def _join_chunk_scope(path: str) -> int:
+        while True:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise PermissionError(f"Unsafe SHM scope {path}")
+                if info.st_nlink:
+                    return fd
+            except OSError:
+                os.close(fd)
+                raise
+            os.close(fd)
+
+    @staticmethod
+    def _retire_chunk_scope(path: str) -> None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(fd)
+                if not info.st_nlink or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    return
+                for key in os.listdir(fd):
+                    if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+                        os.unlink(key, dir_fd=fd)
+                os.rmdir(path)
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, BlockingIOError):
+            return
+        except OSError as exc:
+            logger.warning("Cannot retire SHM chunk scope %s: %s", path, exc)
+
+    def _visibility_directory(self) -> str:
+        # Key by deployment, as the wakeup directory does: an unrelated
+        # deployment under the same UID may reuse these stage ids in this
+        # namespace, and its markers must not count as our peer.
+        scope = self.config.get("wakeup_scope")
+        key = str(scope) if scope is not None else f"ppid_{os.getppid()}"
+        digest = hashlib.sha256(key.encode()).hexdigest()[:24]
+        return f"{self.shm_directory}/omni_shm_visible_{os.getuid()}_{digest}"
+
+    def _publish_visibility(self) -> None:
+        """Leave a file in this process's IPC namespace so peers can see us.
+
+        A connector in another container has its own ``/dev/shm``. Its ``put``
+        still succeeds locally, and the receiver polls an empty namespace with
+        no error. Publishing here lets the sender refuse that transfer.
+        """
+        try:
+            stage = int(self.stage_id)
+        except (TypeError, ValueError):
+            return
+        if stage < 0:
+            return
+        try:
+            directory = self._visibility_directory()
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            # One file per connector. Two connectors for this stage in this
+            # process must not share a name: closing one would hide the other.
+            path = f"{directory}/{stage}_{os.getpid()}_{uuid.uuid4().hex}"
+            fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except OSError as exc:
+            self._visibility_error = str(exc)
+            logger.error("SharedMemoryConnector could not publish visibility for stage %s: %s", stage, exc)
+            return
+        self._visibility_path = path
+
+    def _peer_visible(self, to_stage: str) -> bool:
+        """True when this connector is not a staged sender, or the peer's file is here."""
+        try:
+            stage = int(to_stage)
+            own = int(self.stage_id)
+        except (TypeError, ValueError):
+            return True
+        if own < 0:
+            return True
+        try:
+            names = os.listdir(self._visibility_directory())
+        except FileNotFoundError:
+            return False
+        prefix = f"{stage}_"
+        return any(name.startswith(prefix) for name in names)
+
+    def _drop_visibility(self) -> None:
+        path = self._visibility_path
+        self._visibility_path = None
+        if path is None:
+            return
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def _thread_encode_buffer(self) -> bytearray:
+        """Return this thread's reusable encode buffer."""
+        buffer = getattr(self._encode_buffer, "value", None)
+        if buffer is None:
+            buffer = bytearray()
+            self._encode_buffer.value = buffer
+        return buffer
 
     def _open_wakeup_receiver(self) -> bool:
         if self._wake_closed:
@@ -245,6 +370,38 @@ class SharedMemoryConnector(OmniConnectorBase):
                     # Other receivers may still own FIFOs in this deployment.
                     pass
 
+    def _publish_atomic(self, name: str, payload: memoryview) -> None:
+        path = f"{self.shm_directory}/{name}"
+        fd = os.open(self.shm_directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
+        try:
+            while payload:
+                n = os.write(fd, payload)
+                if not n:
+                    raise OSError("Short write to shared memory")
+                payload = payload[n:]
+            os.link(f"/proc/self/fd/{fd}", path, src_dir_fd=fd, follow_symlinks=True)
+        finally:
+            os.close(fd)
+
+    def _consume_atomic(self, key: str) -> tuple[Any, int] | None:
+        path = f"{self.shm_directory}/{self._shm_name(key)}"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.unlink(path)
+                with self._pending_keys_lock:
+                    self._pending_keys.pop(key, None)
+                with os.fdopen(fd, "rb", closefd=False) as src:
+                    raw = src.read()
+            finally:
+                os.close(fd)
+            return self._serde.deserialize(raw), len(raw)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:
+            logger.error("SharedMemoryConnector atomic get failed for %s: %s", key, exc)
+            return None
+
     def put(
         self,
         from_stage: str,
@@ -254,18 +411,30 @@ class SharedMemoryConnector(OmniConnectorBase):
     ) -> tuple[bool, int, dict[str, Any] | None]:
         name = None
         try:
+            if not self._peer_visible(to_stage):
+                logger.error(
+                    "SharedMemoryConnector cannot see stage %s shared memory; refusing put for %s",
+                    to_stage,
+                    put_key,
+                )
+                return False, 0, None
             # Keep per-send housekeeping small when unread chunks accumulate.
             # Explicit sweeps retain a larger budget to drain stale records.
             self.reap_consumed(max_keys=4)
-            payload = self.serialize_obj(data)
-            size = len(payload)
+            buffer = self._thread_encode_buffer()
+            size = self._serde.serialize_into(data, buffer)
+            payload = memoryview(buffer)[:size]
 
             name = self._shm_name(put_key)
-            lock_file = self._lock_file(name)
-            with open(lock_file, "wb+") as lockf:
-                fcntl.flock(lockf, fcntl.LOCK_EX)
-                meta = self._write_bytes(payload, name)
-                fcntl.flock(lockf, fcntl.LOCK_UN)
+            if self._atomic_dir:
+                self._publish_atomic(name, payload)
+                meta = {"name": name, "size": size}
+            else:
+                lock_file = self._lock_file(name)
+                with open(lock_file, "wb+") as lockf:
+                    fcntl.flock(lockf, fcntl.LOCK_EX)
+                    meta = self._write_bytes(payload, name)
+                    fcntl.flock(lockf, fcntl.LOCK_UN)
 
             # meta contains {'name': ..., 'size': ...}
             metadata = {"shm": meta, "size": size}
@@ -279,10 +448,13 @@ class SharedMemoryConnector(OmniConnectorBase):
             return True, size, metadata
 
         except Exception as e:
-            # Reuse the name from the try block: recomputing it here could raise again.
-            # It is still None if the failure happened before the name was derived.
             segment = name if name is not None else "<not computed>"
-            logger.error("SharedMemoryConnector put failed for req %s (segment %s): %s", put_key, segment, e)
+            logger.error(
+                "SharedMemoryConnector put failed for req %s (segment %s): %s",
+                put_key,
+                segment,
+                e,
+            )
             return False, 0, None
 
     def _get_data_with_lock(self, lock_file: str, shm_handle: dict[str, Any]) -> tuple[Any, int] | None:
@@ -293,7 +465,7 @@ class SharedMemoryConnector(OmniConnectorBase):
                 data_bytes = self._read_bytes(shm_handle)
                 consumed = True
                 fcntl.flock(lockf, fcntl.LOCK_UN)
-            obj = self.deserialize_obj(data_bytes)
+            obj = self._serde.deserialize(data_bytes)
             result = (obj, len(data_bytes))
             return result
         except (BlockingIOError, FileNotFoundError):
@@ -326,7 +498,9 @@ class SharedMemoryConnector(OmniConnectorBase):
         get_key: str,
         metadata=None,
     ) -> tuple[Any, int] | None:
-        if metadata is not None:
+        if self._atomic_dir:
+            result = self._consume_atomic(get_key)
+        elif metadata is not None:
             if isinstance(metadata, dict) and get_key in metadata:
                 metadata = metadata.get(get_key)
 
@@ -353,19 +527,20 @@ class SharedMemoryConnector(OmniConnectorBase):
         Returns True when an unconsumed segment was actually unlinked.
         """
         key = request_id
-        name = self._shm_name(key)
         unlinked = False
         with self._pending_keys_lock:
             self._pending_keys.pop(key, None)
             try:
-                self._unlink_segment(name)
-                logger.debug("cleanup: unlinked unconsumed SHM segment %s (key %s)", name, key)
+                self._unlink_segment(self._shm_name(key))
+                logger.debug("cleanup: unlinked unconsumed SHM segment %s", key)
                 unlinked = True
             except FileNotFoundError:
                 pass
             except Exception as e:
-                logger.debug("cleanup: failed to unlink SHM segment %s (key %s): %s", name, key, e)
-            lock_file = self._lock_file(name)
+                logger.debug("cleanup: failed to unlink SHM segment %s: %s", key, e)
+            if self._atomic_dir:
+                return unlinked
+            lock_file = self._lock_file(self._shm_name(key))
             if os.path.exists(lock_file):
                 try:
                     os.remove(lock_file)
@@ -390,7 +565,12 @@ class SharedMemoryConnector(OmniConnectorBase):
             keys = list(self._pending_keys)
         for key in keys:
             self.cleanup(key)
+        self._drop_visibility()
         self._close_wakeups()
+        if self._scope_fd is not None and self._atomic_dir:
+            os.close(self._scope_fd)
+            self._scope_fd = None
+            self._retire_chunk_scope(self._atomic_dir)
 
     def reap_consumed(self, *, max_keys: int = 64) -> None:
         """Bounded round-robin sweep; receivers unlink SHM in another process."""
@@ -401,4 +581,6 @@ class SharedMemoryConnector(OmniConnectorBase):
                     self._pending_keys[key] = None
 
     def health(self) -> dict[str, Any]:
+        if self._visibility_error is not None:
+            return {"status": "unhealthy", "error": self._visibility_error, **self._metrics}
         return {"status": "healthy", **self._metrics}

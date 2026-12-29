@@ -14,7 +14,9 @@ from collections import defaultdict
 import msgspec
 import pytest
 import torch
+from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.engine import EngineCoreOutput
 from vllm.v1.request import RequestStatus
 
 import vllm_omni.core.sched.omni_generation_scheduler as gen_sched_mod
@@ -86,9 +88,9 @@ def _make_scheduler(scheduler_cls):
     scheduler.waiting = []
     scheduler.kv_holding_waiting = []
     scheduler.deferred_waiting = set()
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = None
     scheduler._pending_request_prewarms = {}
+    scheduler._outputs_awaiting_stage_payload = {}
     return scheduler
 
 
@@ -159,9 +161,10 @@ def test_readd_of_live_id_takes_no_prewarm(scheduler_cls, base_scheduler, status
     scheduler.add_request(first)
     first_prewarm = scheduler._pending_request_prewarms["req-1"]
     first.status = status
-    adapter, finished_calls = object(), []
-    scheduler._adapter_owing_terminal = lambda request: adapter if owes_terminal else None
-    scheduler._finish_parked_streaming_session = lambda request, owner: finished_calls.append((request, owner))
+    finished_calls = []
+    scheduler._native_resumable = True
+    scheduler._pending_data_plane_terminal_req_ids = set()
+    scheduler.finish_requests = lambda rid, status: finished_calls.append((rid, status))
     update_info = _placeholder_info()
     update = _StubRequest("req-1", update_info)
     update.resumable = resumable
@@ -169,10 +172,80 @@ def test_readd_of_live_id_takes_no_prewarm(scheduler_cls, base_scheduler, status
     scheduler.add_request(update)
 
     assert base_scheduler == ([first] if owes_terminal else [first, update])
-    assert finished_calls == ([(first, adapter)] if owes_terminal else [])
+    assert finished_calls == ([(first.request_id, RequestStatus.FINISHED_STOPPED)] if owes_terminal else [])
+    assert scheduler._pending_data_plane_terminal_req_ids == ({first.request_id} if owes_terminal else set())
     assert update.additional_information is update_info
     assert set(scheduler._pending_request_prewarms) == {"req-1"}
     assert scheduler._pending_request_prewarms["req-1"] is first_prewarm
+
+
+@_SCHEDULERS
+def test_readd_finish_on_next_stop_stamps_the_parked_session(scheduler_cls, base_scheduler) -> None:
+    """Last JoyAI sentence is a resumable unpark; 2150 must be request-finished."""
+    scheduler = _make_scheduler(scheduler_cls)
+    first = _StubRequest("req-1", _placeholder_info())
+    scheduler.add_request(first)
+    first.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    first.resumable = True
+    update = _StubRequest(
+        "req-1",
+        serialize_additional_information(
+            {
+                "meta": {
+                    "replace_streaming_prompt": True,
+                    "joyai_finish_on_next_stop": True,
+                }
+            }
+        ),
+    )
+    update.resumable = True
+
+    scheduler.add_request(update)
+
+    assert getattr(first, "_joyai_finish_on_next_stop", False) is True
+    assert getattr(update, "_joyai_finish_on_next_stop", False) is True
+    assert base_scheduler == [first, update]
+
+
+@_SCHEDULERS
+def test_readd_top_level_finish_on_next_stop_stamps_the_parked_session(scheduler_cls, base_scheduler) -> None:
+    """Prompt-side stamp is top-level ``joyai_finish_on_next_stop``, not only ``meta.``."""
+    scheduler = _make_scheduler(scheduler_cls)
+    first = _StubRequest("req-1", _placeholder_info())
+    scheduler.add_request(first)
+    first.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    first.resumable = True
+    update = _StubRequest(
+        "req-1",
+        serialize_additional_information({"joyai_finish_on_next_stop": True}),
+    )
+    update.resumable = True
+
+    scheduler.add_request(update)
+
+    assert getattr(first, "_joyai_finish_on_next_stop", False) is True
+    assert getattr(update, "_joyai_finish_on_next_stop", False) is True
+
+
+@_SCHEDULERS
+def test_readd_without_finish_on_next_stop_does_not_stamp_the_parked_session(scheduler_cls, base_scheduler) -> None:
+    """Earlier sentences stay resumable parks so later sentences can still unpark."""
+    scheduler = _make_scheduler(scheduler_cls)
+    first = _StubRequest("req-1", _placeholder_info())
+    scheduler.add_request(first)
+    first.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    first.resumable = True
+    update = _StubRequest(
+        "req-1",
+        serialize_additional_information({"meta": {"replace_streaming_prompt": True}}),
+    )
+    update.resumable = True
+
+    scheduler.add_request(update)
+
+    assert getattr(first, "_joyai_finish_on_next_stop", False) is False
+    assert getattr(update, "_joyai_finish_on_next_stop", False) is False
+    assert base_scheduler == [first, update]
 
 
 def _bad_ref_audio(**entry_fields) -> dict:
@@ -252,8 +325,39 @@ def test_scheduler_output_defaults_to_no_prewarms() -> None:
 
 
 def _finish_via_error_outputs(scheduler, request_id: str) -> None:
-    scheduler.grammar_compile_error_reqs = {request_id}
+    scheduler.grammar_compile_error_reqs = {
+        request_id: RequestError(
+            code="validation_error",
+            message="Invalid structured outputs: fixture",
+        )
+    }
     scheduler._finish_error_requests(defaultdict(list))
+
+
+@_SCHEDULERS
+@pytest.mark.parametrize("grammar_errors", [set(), {"req-error"}, ["req-error"]])
+def test_error_requests_reject_unexpected_grammar_container(scheduler_cls, grammar_errors) -> None:
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler.grammar_compile_error_reqs = grammar_errors
+    scheduler.encoder_cache_mismatch_reqs = {"encoder-error"}
+    outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+    with pytest.raises(TypeError, match="grammar_compile_error_reqs must be a dict"):
+        scheduler._finish_error_requests(outputs)
+    assert scheduler.grammar_compile_error_reqs is grammar_errors
+    assert scheduler.encoder_cache_mismatch_reqs == {"encoder-error"}
+    assert not outputs
+
+
+@_SCHEDULERS
+def test_error_requests_allow_absent_grammar_state(scheduler_cls) -> None:
+    scheduler = _make_scheduler(scheduler_cls)
+    scheduler._finish_error_requests(defaultdict(list))
+
+
+def _finish_via_encoder_cache_mismatch(scheduler, request_id: str) -> None:
+    scheduler.encoder_cache_mismatch_reqs = {request_id}
+    scheduler._finish_error_requests(defaultdict(list))
+    assert scheduler.encoder_cache_mismatch_reqs == set()
 
 
 @_SCHEDULERS
@@ -264,6 +368,7 @@ def _finish_via_error_outputs(scheduler, request_id: str) -> None:
         pytest.param(lambda s, rid: s.finish_requests(rid, RequestStatus.FINISHED_ABORTED), id="abort-single-id"),
         pytest.param(lambda s, rid: s._finish_input_timeout_requests({rid}), id="input-timeout"),
         pytest.param(_finish_via_error_outputs, id="error-outputs"),
+        pytest.param(_finish_via_encoder_cache_mismatch, id="encoder-cache-mismatch"),
     ],
 )
 def test_finish_paths_discard_undrained_prewarm(scheduler_cls, base_scheduler, finish) -> None:

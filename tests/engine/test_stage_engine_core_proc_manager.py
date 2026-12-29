@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import inspect
 import os
 from multiprocessing.process import BaseProcess
 
 import pytest
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.utils import numa_utils
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
@@ -47,7 +49,7 @@ def spawn_boundary(mocker, monkeypatch):
     return observed
 
 
-def start_manager(executor_class, *, stage_id, cpus, numa_bind=True, dp_size=1, tp_size=1):
+def start_manager(executor_class, *, stage_id, cpus, numa_bind=True, dp_size=1, tp_size=1, log_stats=False):
     # No model is constructed: the manager consumes only these config fields.
     config = VllmConfig.__new__(VllmConfig)
     config.parallel_config = ParallelConfig(
@@ -68,11 +70,31 @@ def start_manager(executor_class, *, stage_id, cpus, numa_bind=True, dp_size=1, 
         local_client=True,
         handshake_address="ipc:///unused-test-handshake",
         executor_class=executor_class,
-        log_stats=False,
+        log_stats=log_stats,
         omni_stage_id=stage_id,
     )
     # Fake processes need no finalizer; all patches are fixture-scoped.
     manager._finalizer.detach()
+    return manager
+
+
+@pytest.mark.parametrize("log_stats", [False, True])
+def test_child_kwargs_match_the_upstream_engine_core_constructor(spawn_boundary, log_stats):
+    manager = start_manager(UniProcExecutor, stage_id=0, cpus=None, numa_bind=False, log_stats=log_stats)
+    child_kwargs = dict(module.get_mp_context.return_value.Process.call_args.kwargs["kwargs"])
+    assert child_kwargs["collect_stats"] is log_stats
+    assert "log_stats" not in child_kwargs
+
+    # run_stage_core consumes these itself and forwards the rest, plus
+    # engine_index, to EngineCoreProc.__init__.
+    for consumed in ("dp_rank", "local_dp_rank"):
+        child_kwargs.pop(consumed)
+    engine_kwargs = {key: value for key, value in child_kwargs.items() if not key.startswith("omni_")}
+    inspect.signature(EngineCoreProc.__init__).bind(object(), engine_index=0, **engine_kwargs)
+
+    # State the bypassed upstream __init__ would have set.
+    assert manager._coord_store is None
+    assert manager._request_shutdown_timeout == 5.0
 
 
 @pytest.mark.parametrize("executor_class", [UniProcExecutor, CustomUniProcExecutor])

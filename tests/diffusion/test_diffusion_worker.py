@@ -7,16 +7,19 @@ Unit tests for DiffusionWorker class.
 This module tests the DiffusionWorker implementation:
 - sleep: Putting worker into sleep mode (levels 1 and 2)
 - wake_up: Waking worker from sleep mode
+- shutdown: Releasing collective resources before process groups
 """
+
+from types import SimpleNamespace
 
 import pytest
 import torch
 from pytest_mock import MockerFixture
 
-from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def patch_cumem_allocator(mocker: MockerFixture):
@@ -29,30 +32,30 @@ def patch_cumem_allocator(mocker: MockerFixture):
 
 
 @pytest.fixture
-def mock_od_config(mocker: MockerFixture):
-    """Create a mock OmniDiffusionConfig."""
-    config = mocker.Mock()
-    config.num_gpus = 1
-    config.master_port = 12345
-    config.enable_sleep_mode = False
-    config.cache_backend = None
-    config.cache_config = None
-    config.model = "test-model"
-    return config
-
-
-@pytest.fixture
-def mock_gpu_worker(mocker: MockerFixture, mock_od_config):
-    """Create a DiffusionWorker with mocked initialization."""
-    mocker.patch.object(DiffusionWorker, "init_device")
+def mock_gpu_worker(mocker: MockerFixture):
+    """Exercise worker control flow without starting a device or process group."""
     mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.synchronize")
-    mocker.patch.object(DiffusionWorker, "load_model")
-    worker = DiffusionWorker(local_rank=0, rank=0, od_config=mock_od_config)
-    # Mock the model_runner with pipeline
+    worker = DiffusionWorker.__new__(DiffusionWorker)
+    worker.rank = 0
+    worker.od_config = SimpleNamespace(
+        enable_sleep_mode=False,
+        cache_backend=None,
+        cache_config=None,
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        kv_transfer_config=None,
+        weight_backend="legacy",
+        lora_application="runtime",
+        lora_path=None,
+        lora_scale=1.0,
+        max_cpu_loras=1,
+        is_moe=False,
+        dtype=torch.bfloat16,
+    )
+    worker.lora_manager = None
     worker.model_runner = mocker.Mock()
     worker.model_runner._kv_receive_progress = None
     worker.model_runner.pipeline = mocker.Mock()
-    worker.device = torch.device("cuda", 0)
+    worker.device = torch.device("cpu")
     worker._sleep_saved_buffers = {}
     return worker
 
@@ -299,6 +302,34 @@ class TestDiffusionWorkerWakeUp:
         mock_buffer2.data.copy_.assert_not_called()
 
         assert result is True
+
+
+class TestDiffusionWorkerShutdown:
+    def test_releases_collective_resources_before_process_groups(self, mocker: MockerFixture):
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.model_runner = None
+        events = []
+        mocker.patch(
+            "vllm_omni.diffusion.distributed.a2a_permute.clear_a2a_permute_workspaces",
+            side_effect=lambda: events.append("workspace"),
+        )
+        mocker.patch(
+            "vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env",
+            side_effect=lambda: events.append("process_groups"),
+        )
+        worker.shutdown()
+        assert events == ["workspace", "process_groups"]
+
+    def test_destroys_process_groups_after_transport_cleanup_error(self, mocker: MockerFixture):
+        worker = DiffusionWorker.__new__(DiffusionWorker)
+        worker.model_runner = None
+        mocker.patch(
+            "vllm_omni.diffusion.distributed.a2a_permute.clear_a2a_permute_workspaces",
+            side_effect=RuntimeError("collective cleanup failed"),
+        )
+        destroy = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.destroy_distributed_env")
+        worker.shutdown()
+        destroy.assert_called_once_with()
 
 
 class TestDiffusionWorkerInitLoraManager:

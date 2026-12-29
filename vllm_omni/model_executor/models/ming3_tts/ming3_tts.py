@@ -8,8 +8,7 @@ import os
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import cached_property
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -18,7 +17,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.bailing_moe_v3 import BailingMoeV3ForCausalLM
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsPP
 from vllm.model_executor.models.utils import init_vllm_registered_model
-from vllm.v1.sample.sampler import Sampler
 
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
 from vllm_omni.model_executor.model_loader.weight_utils import resolve_model_to_local_path
@@ -31,9 +29,6 @@ from vllm_omni.model_executor.models.ming_tts.audio_prep import (
     _normalize_prompt_waveform,
     _take_scalar,
     pad_prompt_waveform,
-)
-from vllm_omni.model_executor.models.ming_tts.ming_tts import (
-    _ModelSampleAdapter,
 )
 from vllm_omni.model_executor.models.ming_tts.prompt_encoder import _load_prompt_encoder, _resolve_prompt_latents
 from vllm_omni.utils.device_copy import to_device_nonblocking
@@ -63,6 +58,9 @@ from .speaker_extractor import (
 )
 from .step_vae_decoder import StepVAEDecoder
 from .weight_accounting import validate_ming3_checkpoint_keys
+
+if TYPE_CHECKING:
+    pass
 
 logger = init_logger(__name__)
 
@@ -162,16 +160,12 @@ class Ming3TTSForConditionalGeneration(
     def get_mamba_state_copy_func(cls):
         return BailingMoeV3ForCausalLM.get_mamba_state_copy_func()
 
-    @cached_property
-    def sampler(self):
-        if hasattr(self.model, "sample"):
-            return _ModelSampleAdapter(self.model)
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def embed_input_ids(self, input_ids: torch.Tensor, **kwargs: Any):
         return self.model.embed_input_ids(input_ids=input_ids, **kwargs)
+
+    @property
+    def mrv2_forward_returns_tensor(self) -> bool:
+        return self.model_stage == "llm"
 
     def forward(self, *args: Any, **kwargs: Any):
         return self.model(*args, **kwargs)
@@ -441,7 +435,7 @@ class Ming3TTSForConditionalGeneration(
         self._prefetched_speakers.clear()
 
     def create_omni_model_state(self, vllm_config: VllmConfig, encoder_cache: Any, device: torch.device):
-        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+        from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
         if self.model_stage != "llm":
             return OmniModelState(vllm_config, self, encoder_cache, device)

@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import pytest
 import torch
+from diffusers import FlowMatchEulerDiscreteScheduler
+from diffusers.image_processor import VaeImageProcessor
+from PIL import Image
 
 from vllm_omni.diffusion.models.flux2_klein.pipeline_flux2_klein import (
+    Flux2ImageProcessor,
     Flux2KleinPipeline,
 )
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -78,3 +86,83 @@ def test_rejects_none_without_embeds():
 def test_accepts_none_with_prompt_embeds():
     pipe = _make_pipeline()
     _check(pipe, None, prompt_embeds=torch.randn(1, 256, 4096))
+
+
+@pytest.mark.parametrize(("height", "width", "dimension"), [(16, 1, "width"), (1, 16, "height")])
+def test_check_inputs_rejects_empty_output_grid(height, width, dimension):
+    with pytest.raises(OmniClientError, match=rf"{dimension}.*at least 16") as exc:
+        _make_pipeline().check_inputs(prompt="valid prompt", height=height, width=width)
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.parametrize(("height", "width"), [(16, 16), (205, 333), (None, None)])
+def test_check_inputs_accepts_nonempty_or_default_dimensions(height, width):
+    _make_pipeline().check_inputs(prompt="valid prompt", height=height, width=width)
+
+
+@pytest.fixture
+def edit_pipeline(mocker):
+    pipe = _make_pipeline()
+    torch.nn.Module.__init__(pipe)
+    pipe._execution_device = torch.device("cpu")
+    pipe.latent_channels = 2
+    pipe.image_processor = Flux2ImageProcessor(vae_scale_factor=16)
+    pipe.mask_processor = VaeImageProcessor(
+        vae_scale_factor=16, do_normalize=False, do_binarize=True, do_convert_grayscale=True
+    )
+    pipe.scheduler = FlowMatchEulerDiscreteScheduler()
+    pipe.transformer = mocker.Mock(dtype=torch.float32)
+    pipe.transformer.config.in_channels = 8
+    pipe.vae = mocker.Mock(dtype=torch.float32, bn=torch.nn.BatchNorm2d(8))
+    pipe.vae.config.batch_norm_eps = 0.0
+    pipe.encode_prompt = mocker.Mock(return_value=(torch.zeros(1, 1, 1), None))
+    pipe.predict_noise_maybe_with_cfg = mocker.Mock()
+    pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
+    return pipe
+
+
+@pytest.mark.parametrize(("inpaint", "width"), [(True, 64), (True, 128), (False, 64)])
+def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint, width):
+    pipe = edit_pipeline
+    latent_width = width // pipe.vae_scale_factor
+    pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, latent_width)
+    pipe.predict_noise_maybe_with_cfg.return_value = torch.zeros(2, 4 * (width // 16), 8)
+    media = {"image": Image.new("RGB", (width, 64), "white")}
+    if inpaint:
+        mask = Image.new("L", (width, 64))
+        mask.paste(255, (0, 0, width // 2, 64))
+        media["mask_image"] = mask
+    params = OmniDiffusionSamplingParams(
+        height=64, width=width, num_inference_steps=1, num_outputs_per_prompt=2, output_type="latent", seed=42
+    )
+    req = OmniDiffusionRequest(
+        prompt={"prompt": "paint", "multi_modal_data": media}, sampling_params=params, request_id="edit"
+    )
+    output = pipe.forward(DiffusionRequestBatch([req])).output
+
+    pipe.vae.encode.assert_called_once()
+    torch.testing.assert_close(pipe.vae.encode.call_args.args[0], torch.ones(1, 3, 64, width))
+    expected = torch.zeros(2, 2, 8, latent_width)
+    if inpaint:
+        expected[..., latent_width // 2 :] = 1
+    torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline, with_reference):
+    media = {"image": Image.new("RGB", (128, 64)), "mask_image": Image.new("L", (128, 64))}
+    if with_reference:
+        media["reference_image"] = Image.new("RGB", (64, 64))
+    req = OmniDiffusionRequest(
+        prompt={"prompt": "paint", "multi_modal_data": media},
+        sampling_params=OmniDiffusionSamplingParams(
+            height=128, width=64, num_inference_steps=1, output_type="latent", seed=42
+        ),
+        request_id="swapped",
+    )
+
+    with pytest.raises(OmniClientError, match="inpainting") as exc:
+        edit_pipeline.forward(DiffusionRequestBatch([req]))
+    edit_pipeline.vae.encode.assert_not_called()
+    assert "128x64" in str(exc.value)
+    assert "64x128" in str(exc.value)

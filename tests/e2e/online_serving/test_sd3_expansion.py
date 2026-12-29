@@ -17,7 +17,7 @@ from tests.helpers.runtime import (
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.slow]
 
-FOUR_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": "L4"}, num_cards=4)
+FOUR_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": "L4", "rocm": "MI300"}, num_cards=4)
 POSITIVE_PROMPT = "A serene mountain landscape at sunset"
 NEGATIVE_PROMPT = "blurry, low quality, distorted"
 
@@ -41,17 +41,14 @@ def _get_diffusion_feature_cases(model: str):
             ),
             marks=FOUR_CARD_FEATURE_MARKS,
         ),
-        # Cache-DiT + CFG Parallel + Tensor Parallel
         pytest.param(
             OmniServerParams(
                 model=model,
                 server_args=[
                     "--cache-backend",
                     "cache_dit",
-                    "--cfg-parallel-size",
-                    "2",
                     "--tensor-parallel-size",
-                    "2",
+                    "4",
                 ],
             ),
             marks=FOUR_CARD_FEATURE_MARKS,

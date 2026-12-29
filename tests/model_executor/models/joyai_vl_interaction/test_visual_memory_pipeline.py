@@ -4,8 +4,6 @@
 
 import asyncio
 from dataclasses import replace
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from PIL import Image
@@ -27,13 +25,17 @@ from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, duplex_text_history
 from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
-from vllm_omni.experimental.fullduplex.joyvl.decision.prompts import USER_QUERY_HEADER
-from vllm_omni.experimental.fullduplex.joyvl.memory.memory import MidTermSummary, WorkingChunk
-from vllm_omni.experimental.fullduplex.joyvl.serving.config import InteractionConfig
-from vllm_omni.experimental.fullduplex.joyvl.serving.session import InteractionSession
+from vllm_omni.engine.duplex.visual_memory import (
+    VisualSummary,
+)
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.data_plane import WorkingObservation
-from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.memory import VisualSummary
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.plugin import JoyAIDuplexPlugin
+from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import (
+    QA_HISTORY_HEADER,
+    SILENT_SYSTEM_PROMPT,
+    USER_QUERY_HEADER,
+    VIDEO_HISTORY_HEADER,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -61,6 +63,25 @@ async def wait_auxiliary(h, count=1):
     return submissions(h, auxiliary=True)[count - 1]
 
 
+async def observe(h, *commands):
+    # Observations are created asynchronously after a commit; CI stalls can
+    # outrun the deliberately tight settle() budget that command() uses, so
+    # poll for the new submission instead of reading the port immediately.
+    before = len(submissions(h, auxiliary=False))
+    for value in commands:
+        h.submit(value)
+        await settle(h)
+
+    async def wait():
+        while len(submissions(h, auxiliary=False)) <= before:
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(wait(), timeout=2)
+    observations = submissions(h, auxiliary=False)
+    assert len(observations) == before + 1
+    return observations[-1]
+
+
 async def silence(h, submission):
     assert h.deliver(
         tts_output(submission.context.request_id, text="</silence>", finished=True),
@@ -71,12 +92,7 @@ async def silence(h, submission):
 
 
 async def camera(h, color="red"):
-    before = len(submissions(h, auxiliary=False))
-    await command(h, AppendAudio(video_frames=(frame(color),)))
-    await command(h, Commit(final=True, create_response=True))
-    observations = submissions(h, auxiliary=False)
-    assert len(observations) == before + 1
-    submission = observations[-1]
+    submission = await observe(h, AppendAudio(video_frames=(frame(color),)), Commit(final=True, create_response=True))
     await silence(h, submission)
     return submission
 
@@ -244,9 +260,9 @@ async def test_closed_source_survives_cancel_failure_and_retry_without_reappeari
         assert state.closed_frame_id == 1 and tuple(memory.pending) == original
 
         # A text-only observation must not rehydrate the legacy last-four cache.
-        await command(h, user_item("q1", [{"type": "input_text", "text": "What do you see?"}]))
-        await command(h, CreateResponse())
-        observation = submissions(h, auxiliary=False)[-1]
+        observation = await observe(
+            h, user_item("q1", [{"type": "input_text", "text": "What do you see?"}]), CreateResponse()
+        )
         assert observation.prompt["multi_modal_data"] == {}
         await silence(h, observation)
         await camera(h, "green")
@@ -272,11 +288,14 @@ async def test_deleting_conversation_image_revokes_visual_memory_without_new_app
         memory = h.runner.model_state.visual_memory
         memory.chunk_frames = 1
         memory.mid_group = 2
-        await command(
-            h, user_item("picture", [{"type": "input_image", "image_url": "data:image/png;base64," + frame()}])
+        await silence(
+            h,
+            await observe(
+                h,
+                user_item("picture", [{"type": "input_image", "image_url": "data:image/png;base64," + frame()}]),
+                CreateResponse(),
+            ),
         )
-        await command(h, CreateResponse())
-        await silence(h, submissions(h, auxiliary=False)[-1])
         first = await wait_auxiliary(h)
         if phase != "inflight":
             await finish_summary(h, first, "A red cup is on the table.")
@@ -314,9 +333,10 @@ async def test_delayed_question_keeps_early_unsummarized_image_beyond_four_frame
         for color in ("red", "blue", "blue", "blue", "blue"):
             await camera(h, color)
         assert not submissions(h, auxiliary=True)
-        await command(h, user_item("question", [{"type": "input_text", "text": "What was the first color?"}]))
-        await command(h, CreateResponse())
-        prompt = submissions(h, auxiliary=False)[-1].prompt
+        question = await observe(
+            h, user_item("question", [{"type": "input_text", "text": "What was the first color?"}]), CreateResponse()
+        )
+        prompt = question.prompt
         assert "What was the first color?" in prompt["prompt"]
         images = prompt["multi_modal_data"]["image"]
         assert len(images) == 5
@@ -347,10 +367,13 @@ async def test_full_visual_memory_rejects_frame_but_next_text_request_still_runs
         assert tuple(memory.pending) == before
         assert len(submissions(h, auxiliary=False)) == count
         assert not h.runner.closing
-        await command(h, user_item("question", [{"type": "input_text", "text": "Describe the earlier objects."}]))
-        await command(h, CreateResponse())
+        followup = await observe(
+            h,
+            user_item("question", [{"type": "input_text", "text": "Describe the earlier objects."}]),
+            CreateResponse(),
+        )
         assert len(submissions(h, auxiliary=False)) == count + 1
-        assert "Describe the earlier objects." in submissions(h, auxiliary=False)[-1].prompt["prompt"]
+        assert "Describe the earlier objects." in followup.prompt["prompt"]
     finally:
         await h.manager.shutdown()
 
@@ -428,83 +451,82 @@ async def test_image_count_limit_closes_short_prefix_with_image_limit_reason():
         await h.manager.shutdown()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("first_spoken", [False, True])
-async def test_working_prompt_matches_experimental_session_order_and_memory_role(mocker, first_spoken):
-    """Compare real experimental prompts after both silent and spoken actions."""
-    backend = SimpleNamespace(generate=AsyncMock(return_value=("</response> Red.", None)))
-    reference = InteractionSession("reference", InteractionConfig(persona="silent"), backend)
+def test_working_prompt_preserves_observation_order_and_memory_role(mocker, first_spoken):
     plugin = JoyAIDuplexPlugin(lambda *args: "")
     plugin.processor = Processor()
     plugin.max_model_len = 16384
     plugin.max_images = 999
     state = plugin.create_session_state()
     memory_text = "Earlier a green card showed code K731."
-    reference._policy.brain.memory.mid_term_summaries.append(MidTermSummary(0, "0.0 seconds-0.0 seconds", memory_text))
     state.visual_memory.mid_term.append(VisualSummary(0, 0, 0.0, 0.0, memory_text, 40, chunk_index=0))
     state.visual_memory.next_id = 1
     state.visual_memory.next_chunk_index = 1
     first_query = "What color is it?" if first_spoken else ""
     current_query = "What changed since your last answer?"
-    try:
-        await reference.step(["data:image/png;base64," + frame()], query=first_query, t=1.0)
-        await reference.step(["data:image/png;base64," + frame("blue")], query=current_query, t=2.0)
-        expected = backend.generate.call_args.args[0]
-        for message in expected:
-            if isinstance(message["content"], list):
-                message["content"] = [
-                    {"type": "image"} if part["type"] == "image_url" else part for part in message["content"]
-                ]
-        old = state.visual_memory.append(
-            source_id="old", image=Image.new("RGB", (32, 32), "red"), token_count=256, time_s=1.0
+    old = state.visual_memory.append(
+        source_id="old", image=Image.new("RGB", (32, 32), "red"), token_count=256, time_s=1.0
+    )
+    state.observations.append(
+        WorkingObservation(
+            "old",
+            (old.id,),
+            first_query,
+            silent=not first_spoken,
+            query_item_id="q1" if first_spoken else None,
+            history_anchor_item_ids=("q1",) if first_spoken else (),
+            response_item_id="a1" if first_spoken else None,
         )
-        state.observations.append(
-            WorkingObservation(
-                "old",
-                (old.id,),
-                first_query,
-                silent=not first_spoken,
-                query_item_id="q1" if first_spoken else None,
-                history_anchor_item_ids=("q1",) if first_spoken else (),
-                response_item_id="a1" if first_spoken else None,
-            )
-        )
-        conversation = []
-        item_ids = []
-        if first_spoken:
-            conversation.extend([{"role": "user", "content": first_query}, {"role": "assistant", "content": "Red."}])
-            item_ids.extend(["q1", "a1"])
-        conversation.append({"role": "user", "content": current_query})
-        item_ids.append("q2")
-        config = plugin.prepare_prompt_config(
-            {"conversation": conversation, "conversation_item_ids": item_ids}, state=state, payload={}
-        )
-        config.update(
-            joyai_new_images=[Image.new("RGB", (32, 32), "blue")],
-            joyai_new_image_tokens=[256],
-            joyai_new_frame_time=2.0,
-        )
-        template = mocker.spy(plugin.processor, "apply_chat_template")
-        plan = plugin.plan_append(
-            request_id="current",
-            fence=DuplexFence("s"),
-            session_config=config,
-            runtime_config=plugin.runtime_config_for_update(DuplexSessionConfig(), {}),
-            seq=2,
-            turn_seq=2,
-            payload={},
-            final=True,
-            sampling_params=SamplingParams(max_tokens=256),
-        )
-        assert template.call_args.args[0] == expected
-        assert memory_text not in expected[0]["content"]
-        assert expected[2] == {"role": "assistant", "content": "</response> Red." if first_spoken else "</silence>"}
-        assert [image.getpixel((0, 0)) for image in plan.prompt["multi_modal_data"]["image"]] == [
-            (255, 0, 0),
-            (0, 0, 255),
-        ]
-    finally:
-        await reference.aclose()
+    )
+    conversation = []
+    item_ids = []
+    if first_spoken:
+        conversation.extend([{"role": "user", "content": first_query}, {"role": "assistant", "content": "Red."}])
+        item_ids.extend(["q1", "a1"])
+    conversation.append({"role": "user", "content": current_query})
+    item_ids.append("q2")
+    config = plugin.prepare_prompt_config(
+        {"conversation": conversation, "conversation_item_ids": item_ids}, state=state, payload={}
+    )
+    config.update(
+        joyai_new_images=[Image.new("RGB", (32, 32), "blue")],
+        joyai_new_image_tokens=[256],
+        joyai_new_frame_time=2.0,
+    )
+    template = mocker.spy(plugin.processor, "apply_chat_template")
+    plan = plugin.plan_append(
+        request_id="current",
+        fence=DuplexFence("s"),
+        session_config=config,
+        runtime_config=plugin.runtime_config_for_update(DuplexSessionConfig(), {}),
+        seq=2,
+        turn_seq=2,
+        payload={},
+        final=True,
+        sampling_params=SamplingParams(max_tokens=256),
+    )
+
+    history = [{"type": "text", "text": f"{VIDEO_HISTORY_HEADER}<0.0 seconds-0.0 seconds>\n{memory_text}"}]
+    if first_spoken:
+        history.append({"type": "text", "text": f"{USER_QUERY_HEADER}\n{first_query}"})
+    history.extend([{"type": "text", "text": "<1.0 seconds>"}, {"type": "image"}])
+    assert template.call_args.args[0] == [
+        {"role": "system", "content": SILENT_SYSTEM_PROMPT},
+        {"role": "user", "content": history},
+        {"role": "assistant", "content": "</response> Red." if first_spoken else "</silence>"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": f"{USER_QUERY_HEADER}\n{current_query}"},
+                {"type": "text", "text": "<2.0 seconds>"},
+                {"type": "image"},
+            ],
+        },
+    ]
+    assert [image.getpixel((0, 0)) for image in plan.prompt["multi_modal_data"]["image"]] == [
+        (255, 0, 0),
+        (0, 0, 255),
+    ]
 
 
 @pytest.mark.parametrize("with_new_frame,query_index", [(False, 0), (True, 0), (True, 2)])
@@ -621,10 +643,12 @@ async def test_real_runner_keeps_text_only_qa_between_visual_observations(mocker
     h = await open_joyai(modalities=("text",))
     template = mocker.spy(h.runner.plugin.processor, "apply_chat_template")
     try:
-        await command(h, user_item("q1", [{"type": "input_text", "text": "What color?"}]))
-        await command(h, AppendAudio(video_frames=(frame("red"),)))
-        await command(h, Commit(final=True, create_response=True))
-        first = submissions(h, auxiliary=False)[-1]
+        first = await observe(
+            h,
+            user_item("q1", [{"type": "input_text", "text": "What color?"}]),
+            AppendAudio(video_frames=(frame("red"),)),
+            Commit(final=True, create_response=True),
+        )
         response_id = h.session.active_response_id
         await h.deliver_and_settle(
             tts_output(first.context.request_id, text="</response> Red.", finished=True),
@@ -633,9 +657,9 @@ async def test_real_runner_keeps_text_only_qa_between_visual_observations(mocker
         )
         state = h.runner.model_state
         assert state.observations[0].response_item_id == f"item_{response_id}"
-        await command(h, user_item("q2", [{"type": "input_text", "text": "What was before your answer?"}]))
-        await command(h, CreateResponse())
-        second = submissions(h, auxiliary=False)[-1]
+        second = await observe(
+            h, user_item("q2", [{"type": "input_text", "text": "What was before your answer?"}]), CreateResponse()
+        )
         await h.deliver_and_settle(
             tts_output(second.context.request_id, text="</response> The red card.", finished=True),
             stage_id=0,
@@ -695,9 +719,9 @@ async def test_initial_user_text_survives_its_spoken_answer_and_later_camera(moc
     template = mocker.spy(h.runner.plugin.processor, "apply_chat_template")
     try:
         h.session.replace_runtime_config({**h.session.runtime_config, "initial_user_text": "Watch the card color."})
-        await command(h, AppendAudio(video_frames=(frame(),)))
-        await command(h, Commit(final=True, create_response=True))
-        request_id = submissions(h, auxiliary=False)[-1].context.request_id
+        request_id = (
+            await observe(h, AppendAudio(video_frames=(frame(),)), Commit(final=True, create_response=True))
+        ).context.request_id
         await h.deliver_and_settle(
             tts_output(request_id, text="</response> Red.", finished=True), stage_id=0, segment_finished=True
         )
@@ -719,10 +743,14 @@ async def test_visual_response_reference_uses_only_current_playback_committed_te
     plugin = h.runner.plugin
     template = mocker.spy(plugin.processor, "apply_chat_template")
     try:
-        await command(h, user_item("q1", [{"type": "input_text", "text": "Describe the card."}]))
-        await command(h, AppendAudio(video_frames=(frame(),)))
-        await command(h, Commit(final=True, create_response=True))
-        request_id = submissions(h, auxiliary=False)[-1].context.request_id
+        request_id = (
+            await observe(
+                h,
+                user_item("q1", [{"type": "input_text", "text": "Describe the card."}]),
+                AppendAudio(video_frames=(frame(),)),
+                Commit(final=True, create_response=True),
+            )
+        ).context.request_id
         response_id = h.session.active_response_id
         await h.deliver_and_settle(
             tts_output(request_id, text="</response> Red card.", finished=True), stage_id=0, segment_finished=True
@@ -731,9 +759,9 @@ async def test_visual_response_reference_uses_only_current_playback_committed_te
         assert h.runner.model_state.observations[0].response_item_id == f"item_{response_id}"
 
         def render():
-            conversation, item_ids = h.session.history_snapshot()
+            snapshot = h.session.history_snapshot()
             config = plugin.prepare_prompt_config(
-                {"conversation": conversation, "conversation_item_ids": item_ids},
+                {"conversation": snapshot.messages, "conversation_item_ids": snapshot.item_ids},
                 state=h.runner.model_state,
                 payload={},
             )
@@ -808,9 +836,9 @@ async def test_omitted_visual_summaries_rebudget_answered_open_chunk(text_summar
             segment_finished=True,
         )
         plugin, state = h.runner.plugin, h.runner.model_state
-        conversation, item_ids = h.session.history_snapshot()
+        snapshot = h.session.history_snapshot()
         config = plugin.prepare_prompt_config(
-            {"conversation": conversation, "conversation_item_ids": item_ids},
+            {"conversation": snapshot.messages, "conversation_item_ids": snapshot.item_ids},
             state=state,
             payload={"video_frames": [frame("blue")]},
         )
@@ -924,11 +952,7 @@ def test_visual_summary_rebudget_tokenizations_scale_with_history_plus_summaries
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changed_query", [False, True])
 @pytest.mark.parametrize("summary_ready", [False, True])
-async def test_boundary_matches_experimental_archived_qa_and_standing_query(mocker, changed_query, summary_ready):
-    backend = SimpleNamespace(
-        generate=AsyncMock(side_effect=[("</response> Red.", None), ("</response> Blue.", None), ("</silence>", None)])
-    )
-    reference = InteractionSession("reference", InteractionConfig(persona="silent"), backend)
+async def test_chunk_boundary_preserves_archived_qa_and_standing_query(mocker, changed_query, summary_ready):
     h = await open_joyai(modalities=("text",))
     plugin = h.runner.plugin
     clock = [0.0]
@@ -936,7 +960,6 @@ async def test_boundary_matches_experimental_archived_qa_and_standing_query(mock
     mocker.patch(
         "vllm_omni.model_executor.models.joyai_vl_interaction.duplex.plugin.monotonic", side_effect=lambda: clock[0]
     )
-    template = mocker.spy(plugin.processor, "apply_chat_template")
     query = "Tell me whenever the card color changes."
     summary = "A red card changed to blue."
     try:
@@ -945,31 +968,21 @@ async def test_boundary_matches_experimental_archived_qa_and_standing_query(mock
         await command(h, user_item("q1", [{"type": "input_text", "text": query}]))
         for index, color in enumerate(("red", "blue")):
             clock[0] = float(index)
-            await reference.step(
-                ["data:image/png;base64," + frame(color)], query=query if index == 0 else None, t=float(index)
+            observation = await observe(
+                h, AppendAudio(video_frames=(frame(color),)), Commit(final=True, create_response=True)
             )
-            await command(h, AppendAudio(video_frames=(frame(color),)))
-            await command(h, Commit(final=True, create_response=True))
-            request_id = submissions(h, auxiliary=False)[-1].context.request_id
+            request_id = observation.context.request_id
             await h.deliver_and_settle(
                 tts_output(request_id, text=f"</response> {color.title()}.", finished=True),
                 stage_id=0,
                 segment_finished=True,
             )
-        # Both close the interactive chunk before consolidation completes;
-        # native still owns the closed source until its summary is accepted.
-        reference._policy.close_chunk()
-        reference._policy.take_working_frames()
-        reference.chunk = WorkingChunk()
         state = h.runner.model_state
         state.visual_memory.chunk_frames = 2
         request = await plugin.prepare_auxiliary_request(
             history=duplex_text_history(h.session.history), runtime_config=h.session.runtime_config, state=state
         )
         if summary_ready:
-            reference._policy.brain.memory.mid_term_summaries.append(
-                MidTermSummary(1, "0.0 seconds-1.0 seconds", summary)
-            )
             assert plugin.apply_auxiliary_result(
                 request=request, output=summary_output("private", summary), state=state
             )
@@ -979,22 +992,34 @@ async def test_boundary_matches_experimental_archived_qa_and_standing_query(mock
         if next_query:
             await command(h, user_item("q2", [{"type": "input_text", "text": next_query}]))
         clock[0] = 2.0
-        await reference.step(["data:image/png;base64," + frame("green")], query=next_query, t=2.0)
-        await command(h, AppendAudio(video_frames=(frame("green"),)))
-        await command(h, Commit(final=True, create_response=True))
-        expected = backend.generate.call_args.args[0]
-        for message in expected:
-            if isinstance(message["content"], list):
-                message["content"] = [
-                    {"type": "image"} if part["type"] == "image_url" else part for part in message["content"]
-                ]
-        assert template.call_args.args[0] == expected
-        assert "[Q&A History]" in str(expected)
-        assert "[Response@0.0 seconds] Red." in str(expected)
-        assert "[Response@1.0 seconds] Blue." in str(expected)
-        assert (USER_QUERY_HEADER + "\n" + query in expected[1]["content"][0]["text"]) is not changed_query
+        observation = await observe(
+            h, AppendAudio(video_frames=(frame("green"),)), Commit(final=True, create_response=True)
+        )
+        # Background visual preparation can render after foreground submission.
+        if not summary_ready:
+            assert (
+                await plugin.prepare_auxiliary_request(
+                    history=duplex_text_history(h.session.history), runtime_config=h.session.runtime_config, state=state
+                )
+                is not None
+            )
+        history = (
+            f"{QA_HISTORY_HEADER}#1 [Query@0.0 seconds] {query}\n"
+            "[Response@0.0 seconds] Red.\n[Response@1.0 seconds] Blue."
+        )
+        if summary_ready:
+            history = f"{VIDEO_HISTORY_HEADER}<0.0 seconds-1.0 seconds>\n{summary}\n\n{history}"
+        if not next_query:
+            history += f"\n\n{USER_QUERY_HEADER}\n{query}"
+        content = [{"type": "text", "text": history}]
+        if next_query:
+            content.append({"type": "text", "text": f"{USER_QUERY_HEADER}\n{next_query}"})
+        content.extend([{"type": "text", "text": "<2.0 seconds>"}, {"type": "image"}])
+        expected = [{"role": "system", "content": SILENT_SYSTEM_PROMPT}, {"role": "user", "content": content}]
+        assert observation.prompt["prompt"] == Processor().apply_chat_template(
+            expected, tokenize=False, add_generation_prompt=True
+        )
     finally:
-        await reference.aclose()
         await h.manager.shutdown()
 
 

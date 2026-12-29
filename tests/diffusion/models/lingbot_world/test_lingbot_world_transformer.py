@@ -451,8 +451,8 @@ def test_lingbot_rms_norm_uses_global_tp_square_mean(monkeypatch) -> None:
         reduced_values.append(value.detach().clone())
         return value * 2
 
-    monkeypatch.setattr(module, "tensor_model_parallel_all_reduce", all_reduce)
-    norm = module._LingBotRMSNorm(hidden_size=2, eps=0.0)
+    monkeypatch.setattr(module, "get_tp_group", lambda: SimpleNamespace(world_size=2, all_reduce=all_reduce))
+    norm = module._projection_rmsnorm(2, eps=0.0, tp_size=2, use_fused_kernel=True)
     value = torch.tensor([[3.0, 4.0]])
 
     output = norm(value)
@@ -538,13 +538,13 @@ def test_constructor_propagates_quantization_to_parallel_linears(prefix: str, qu
 
 
 @pytest.mark.cpu
-def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size() -> None:
+def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size(monkeypatch: pytest.MonkeyPatch) -> None:
     module = attention_tests._load_module()
 
-    class ConfigProbe(module.CausalLingBotWorldTransformer3DModel):
-        def __init__(self, **kwargs) -> None:
-            self.received_kwargs = kwargs
+    def capture_init(self, **kwargs) -> None:
+        self.received_kwargs = kwargs
 
+    monkeypatch.setattr(module.CausalLingBotWorldTransformer3DModel, "__init__", capture_init)
     config = {
         "_class_name": "CausalLingBotWorldTransformer3DModel",
         "_diffusers_version": "0.35.0.dev0",
@@ -570,7 +570,7 @@ def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size() -> N
         "local_attn_size": -1,
     }
 
-    model = ConfigProbe.from_config(config, prefix="transformer")
+    model = module.CausalLingBotWorldTransformer3DModel.from_config(config, prefix="transformer")
 
     assert model.received_kwargs["patch_size"] == (1, 2, 2)
     assert model.received_kwargs["num_layers"] == 40
@@ -1066,8 +1066,8 @@ def test_temporal_rope_matches_absolute_positions_without_growing_cache(start_fr
         phase = positions.flatten()[:, None] * frequencies[None, :]
         reference.append(torch.polar(torch.ones_like(phase), phase))
     expected = torch.cat(reference, dim=-1)
-    torch.testing.assert_close(cosine, expected.real.float().to(dtype), rtol=0, atol=0)
-    torch.testing.assert_close(sine, expected.imag.float().to(dtype), rtol=0, atol=0)
+    torch.testing.assert_close(cosine, expected.real, rtol=0, atol=0)
+    torch.testing.assert_close(sine, expected.imag, rtol=0, atol=0)
     assert {name: (value.data_ptr(), value.shape) for name, value in model.named_buffers()} == buffers
 
 
@@ -1132,3 +1132,37 @@ def test_timestep_projection_is_staged_into_one_static_buffer_per_shape() -> Non
     # A different shape gets its own buffer; the first one is kept.
     other = model._stage_timestep_projection(torch.randn(1, 4, 6, model.dim))
     assert other is not staged_first and len(model._timestep_projection_buffers) == 2
+
+
+@pytest.mark.cpu
+@torch.no_grad()
+def test_block_condition_cache_reuses_pre_sp_projections_without_changing_output():
+    module = attention_tests._load_module()
+    model = _tiny_model(module, num_layers=1).eval()
+    video = torch.randn(1, 36, 1, 4, 4)
+    camera = torch.randn(1, 6 * 8 * 8, 1, 4, 4)
+    text = torch.randn(1, 3, 6)
+
+    def run(held):
+        return model(
+            video,
+            torch.tensor([1.0]),
+            text,
+            camera,
+            cache=_cache(module, model),
+            start_frame=0,
+            update_cache=False,
+            camera_modulation_cache=held,
+        )
+
+    reference = run(None)
+    calls = attention_tests._record_outputs(model.c2ws_hidden_states_layer1)
+    held = module.CameraModulationCache()
+    for _ in range(3):
+        torch.testing.assert_close(run(held), reference, rtol=0, atol=0)
+    assert len(calls) == 1
+    assert held.prepared is not None
+    run(module.CameraModulationCache())
+    assert len(calls) == 2
+    run(None)
+    assert len(calls) == 3

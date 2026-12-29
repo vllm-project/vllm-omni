@@ -1,4 +1,4 @@
-# TaoMate-H3: realtime streaming MiniMax-H3
+# TaoMate-H3: ordinary inference and realtime streaming
 
 [TaoLiveAIGC/TaoMate-H3](https://huggingface.co/TaoLiveAIGC/TaoMate-H3) is a rank-128 LoRA
 for the [MiniMax-H3 FL2VA checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3).
@@ -74,11 +74,111 @@ Do not increase the decoder tile size: 384/480 px tiles previously produced a vi
 16 px lattice. Keep `taomate_h3_lora_merge: false`: merging into FP8 student weights
 previously erased much of the small adapter delta and blurred the video.
 
+### Ascend 950PR validation setup (four NPUs, BF16)
+
+Use the A5 vLLM-Omni image and the checkpoint layout described in the
+[MiniMax-H3 Ascend recipe](../MiniMaxAI/MiniMax-H3-NPU-950PR.md).
+
+```bash
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_NPU_SOCKET_PORT_RANGE=auto
+
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/taomate_h3_usp4_realtime.yaml \
+  --lora-path /path/to/TaoMate-H3 --port 8000 \
+  --stage-init-timeout 1800 --init-timeout 2100
+```
+
+Connect through the WebSocket endpoint at `/v1/realtime/video`. For BF16 and
+FP16, streaming attention runs through the shared attention layer under the
+`taomate_h3.stream` role. With MindIE-SD installed the platform default is
+`FLASH_ATTN`, whose packed route calls the Ascend fusion operator. Its TND
+layout uses token, head and head-dimension axes and supplies query and KV
+lengths separately for one document. The layer receives BSND tensors, which
+also have a batch axis. Without MindIE-SD the platform selects SDPA, and SDPA
+also covers other dtypes. Leave `MINDIE_SD_FA_TYPE` unset so that streaming
+and the shared MiniMax-H3 components keep the default attention on A5.
+
 The engine performs a throwaway rollout before serving, including in eager mode when
 `ar_diffusion_kv_config.warmup_cudagraph: true`. Four windows cover the teacher's initial
 audio length and the later 198/198/199-latent cycle. Capturing teacher and encoder graphs
 for a wide prompt-length range can take several minutes; size the startup timeouts and
 capture range for the deployment.
+
+## Ordinary full-request inference
+
+Use `taomate_h3_usp4_full_request.yaml` to return a complete video with stereo audio
+through the ordinary `/v1/videos` job API:
+
+```bash
+vllm serve /path/to/MiniMax-H3/FL2VA --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/taomate_h3_usp4_full_request.yaml \
+  --lora-path /path/to/TaoMate-H3 --port 8000
+```
+
+This configuration uses four GPUs, eager BF16, Ulysses 4, text encoder TP4 and
+tile-parallel VAE decoding. It disables step execution and streaming output while
+retaining the AR-Diffusion engine that owns the session's KV. The pipeline runs all
+requested phases, joins their audio and video, and returns one final MP4. The prompt
+is fixed for the request; the default `close_session: true` releases its history and
+decoder state after completion or cancellation. Requests are served one at a time.
+
+Create a job:
+
+```bash
+curl --fail-with-body --silent --show-error http://localhost:8000/v1/videos \
+  -F 'prompt=A friendly presenter in a quiet studio explains how to grow a small garden, speaking clearly with natural gestures.' \
+  -F 'size=480x864' -F 'num_frames=124' -F 'fps=24' \
+  -F 'seed=8301' -F 'num_inference_steps=3'
+```
+
+Copy the returned `id` into `VIDEO_ID`. Poll the job until its status is `completed`,
+then download the content:
+
+```bash
+VIDEO_ID='video_gen_replace_with_returned_id'
+curl --fail-with-body --silent --show-error "http://localhost:8000/v1/videos/$VIDEO_ID"
+# After the job reports completed:
+curl --fail-with-body --silent --show-error \
+  "http://localhost:8000/v1/videos/$VIDEO_ID/content" --output taomate.mp4
+```
+
+Use native frame budgets `124 + 119 * (n - 1)`, such as 124 or 243. The current
+pipeline expands other budgets to complete internal requests, so the actual result
+can be longer than the requested frame budget. At 24 fps, 124 frames are about
+5.167 seconds and 243 frames are 10.125 seconds.
+
+To cancel a job that is `in_progress`, use `DELETE /v1/videos/{id}`. Cancellation is
+checked at student denoise-step boundaries; it does not preempt a kernel already
+running. A subsequent request starts with fresh request-owned state.
+
+### Measure ordinary request latency
+
+Use the diffusion serving benchmark to measure serial video jobs through receipt
+of the complete MP4. Set a 50 ms polling interval for this comparison; job cleanup
+and media decoding are outside the reported request latency. The custom request
+also uses 124 frames for warmup, matching the original experiment: the JSONL
+`num_frames` field takes precedence over the benchmark's one-frame warmup override.
+
+```bash
+cat > requests.jsonl <<'JSONL'
+{"prompt":"A friendly presenter in a quiet studio explains how to grow a small garden, speaking clearly with natural gestures.","size":"480x864","num_frames":124,"fps":24,"seed":8301,"num_inference_steps":3}
+JSONL
+python benchmarks/diffusion/diffusion_benchmark_serving.py \
+  --base-url http://127.0.0.1:8000 --endpoint /v1/videos \
+  --dataset custom --dataset-path requests.jsonl --task t2v \
+  --num-prompts 34 --max-concurrency 1 --warmup-requests 1 \
+  --warmup-num-inference-steps 3 --video-poll-interval 0.05 \
+  --output-file block-a.json
+```
+
+For an optimization comparison, keep the checkpoint, adapter, devices, inputs and
+configuration fixed. Enable `taomate_h3_decode_overlap` and
+`taomate_h3_teacher_cuda_graph` in both arms; enable `taomate_h3_vae_cuda_graph`
+only in the candidate. Restart and warm each arm, and use AB/BA/AB blocks rather
+than comparing one first request. This measures serial latency; it does not
+establish concurrent throughput or tail-latency improvements.
 
 ## Client and prompt updates
 
@@ -92,8 +192,8 @@ python examples/online_serving/streaming_video_generation/streaming_video_client
 A `session.start` specifies `prompt`, `width`, `height`, `fps: 24`, `seed` and
 `num_frames`. A budget of `124 + 119 * (n - 1)` frames requests `n` windows.
 Binary messages carry fragmented MP4; `video.chunk_metadata` describes each chunk.
-Audio transport requires the separate fMP4 audio support in PR #8314. Without it,
-the WebSocket MP4 contains video only even though the model produces aligned audio.
+The WebSocket fMP4 carries aligned video and audio tracks. Saving the stream as
+MP4 preserves both tracks and their timestamps.
 
 Send prompt updates using the interaction envelope:
 
@@ -145,13 +245,14 @@ the supplied YAML files enable additional optimizations.
 | `taomate_h3_adaln_cache` | true | Cache exact AdaLN projections. Disable to recompute small projections and avoid the host digest synchronization. |
 | `taomate_h3_lora_merge` | false | Experimental shadow student weights with merged LoRA; restores base weights for the teacher. Leave off for the validated FP8 configuration. |
 | `taomate_h3_decode_overlap` | false | Queue video decode on a second CUDA stream alongside clean commit. |
+| `taomate_h3_vae_cuda_graph` | false | Capture and replay fixed-shape video VAE tile decode; tile gather collectives remain outside the graph. |
 | `taomate_h3_cudnn_benchmark` | false | Enable cuDNN autotuning for fixed-shape VAE convolutions. |
 | `taomate_h3_vae_decoder_tile_size` | checkpoint: 256 | Decoder tile edge, a positive multiple of 16. Preserve 256 for the released checkpoint; too few tiles for the VAE ranks trigger a slower fallback. |
 | `taomate_h3_vae_decoder_tile_overlap_min` | checkpoint: 64 | Minimum tile overlap, a nonnegative multiple of 16. The USP2 config uses 32. |
 | `taomate_h3_vae_stack_tiling` | false | Decode each rank's tiles as a batch to reduce peak memory. |
 | `taomate_h3_fp8_quant_cuda_op` | true | Use vLLM's CUDA activation-quantization kernel for FP8 linears. |
 | `taomate_h3_log_timings` | false | Log phase/stage durations; adds device synchronizations. |
-| `taomate_h3_profile_chunk` / `taomate_h3_profile_dir` | unset / `/tmp/taomate_h3_profile` | Profile the selected chunk and write per-rank kernel tables and Chrome traces. |
+| `taomate_h3_profile_chunk` / `taomate_h3_profile_dir` | unset / `/tmp/taomate_h3_profile` | Profile the selected chunk and write per-rank tables and Chrome traces. This captures CPU activity and adds device activity on CUDA. On Ascend it captures CPU activity only. |
 
 `ar_diffusion_kv_config` controls the engine pool and warmup. Its memory fraction now
 budgets real persistent K/V; it is not a bookkeeping-only allocation. Include graph

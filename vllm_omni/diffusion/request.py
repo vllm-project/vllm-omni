@@ -12,6 +12,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniPromptType
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
+    from vllm_omni.diffusion.mixfusion.scheduling import MixFusionRequestInfo
 
 DUMMY_DIFFUSION_REQUEST_ID = "dummy_req_id"
 _DUMMY_DIFFUSION_REQUEST_ID_PREFIX = f"{DUMMY_DIFFUSION_REQUEST_ID}/"
@@ -54,7 +55,7 @@ class OmniDiffusionRequest:
     prompt: OmniPromptType
     sampling_params: OmniDiffusionSamplingParams
     request_id: str
-    kv_sender_info: dict[str, Any] | None = None
+    kv_sender_info: dict[int, dict[str, Any]] | dict[str, Any] | None = None
     payload_sender_info: dict[str, Any] | None = None
     # Optional opaque, model-owned input prepared before Scheduler admission.
     # Model code validates its concrete type when consuming it on the Worker.
@@ -68,6 +69,8 @@ class OmniDiffusionRequest:
     # This is populated by a pipeline preprocessor before the request reaches
     # the scheduler; ``None`` keeps the default behavior for other pipelines.
     batch_compatibility_key: tuple[Any, ...] | None = None
+    # Host-prepared admission cost; the worker owns the packed tensor layout.
+    mixfusion_info: MixFusionRequestInfo | None = None
     # Opaque native vLLM connector parameters. The Orchestrator and Scheduler
     # transport this bag without interpreting local pages or block IDs.
     kv_transfer_params: dict[str, Any] | None = None
@@ -83,8 +86,6 @@ class OmniDiffusionRequest:
     kv_recv_ms: float = 0.0
     # Time spent waiting for initial admission by the diffusion scheduler.
     scheduler_queue_wait_ms: float | None = None
-    # Engine-owned shared-memory signal for cooperative full-forward workers.
-    # Only the engine creates/unlinks it; workers attach readers until return.
     cancellation_signal: str | None = field(default=None, repr=False)
 
     def __post_init__(self):

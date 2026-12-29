@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for runner-side payload-to-scheduler metadata translation."""
 
 from __future__ import annotations
@@ -28,6 +28,29 @@ def test_default_adapter_extracts_generic_generation_effects() -> None:
     )
 
 
+@pytest.mark.parametrize("prompt", [[0], []])
+def test_explicit_generation_prompt_overrides_audio_without_modifying_it(prompt):
+    codes = torch.arange(30).reshape(-1, 1)
+    payload = {"codes": {"audio": codes}, "meta": {"next_stage_prompt_ids": prompt}}
+    update = DefaultSchedulingMetadataAdapter().extract(payload, model_mode="generation")
+    assert update == SchedulingMetadataUpdate(prompt_token_ids=tuple(prompt))
+    assert payload["codes"]["audio"] is codes
+    assert DefaultSchedulingMetadataAdapter().extract(payload, model_mode="ar") is None
+
+
+def test_explicit_generation_prompt_normalizes_tensor_to_python_ints() -> None:
+    prompt_tensor = torch.tensor([4, 5, 6], dtype=torch.long)
+    payload = {"meta": {"next_stage_prompt_ids": prompt_tensor}}
+    update = DefaultSchedulingMetadataAdapter().extract(payload, model_mode="generation")
+    assert update == SchedulingMetadataUpdate(prompt_token_ids=(4, 5, 6))
+    assert all(type(token_id) is int for token_id in update.prompt_token_ids)
+    empty_update = DefaultSchedulingMetadataAdapter().extract(
+        {"meta": {"next_stage_prompt_ids": torch.empty(0, dtype=torch.long)}},
+        model_mode="generation",
+    )
+    assert empty_update == SchedulingMetadataUpdate(prompt_token_ids=())
+
+
 def test_default_adapter_flattens_tensor_codes() -> None:
     update = DefaultSchedulingMetadataAdapter().extract(
         {"codes": {"audio": torch.tensor([[1, 2, 3]], dtype=torch.long)}},
@@ -40,6 +63,36 @@ def test_default_adapter_flattens_tensor_codes() -> None:
 def test_default_adapter_does_not_leak_codec_metadata_to_scheduler() -> None:
     update = DefaultSchedulingMetadataAdapter().extract(
         {"meta": {"left_context_size": 7}},
+        model_mode="generation",
+    )
+
+    assert update is None
+
+
+def test_default_adapter_extracts_duplex_perf_chunk_with_codes() -> None:
+    update = DefaultSchedulingMetadataAdapter().extract(
+        {"codes": {"audio": [1, 2]}, "meta": {"duplex_perf_chunk": [0, 2]}},
+        model_mode="generation",
+    )
+
+    assert update == SchedulingMetadataUpdate(
+        prompt_token_ids=(1, 2),
+        duplex_perf_chunk=(0, 2),
+    )
+
+
+def test_default_adapter_extracts_duplex_perf_chunk_without_codes() -> None:
+    update = DefaultSchedulingMetadataAdapter().extract(
+        {"meta": {"duplex_perf_chunk": [1, 3]}},
+        model_mode="generation",
+    )
+
+    assert update == SchedulingMetadataUpdate(duplex_perf_chunk=(1, 3))
+
+
+def test_default_adapter_ignores_invalid_duplex_perf_chunk() -> None:
+    update = DefaultSchedulingMetadataAdapter().extract(
+        {"meta": {"duplex_perf_chunk": [0]}},
         model_mode="generation",
     )
 

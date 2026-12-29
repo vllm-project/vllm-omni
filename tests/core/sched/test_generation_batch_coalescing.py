@@ -10,6 +10,8 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -47,6 +49,25 @@ def test_idle_wait_preserves_completion_and_control_progress(monkeypatch, pendin
     assert not s._omni_connector_output_inbox.waits
 
 
+@pytest.mark.parametrize(
+    "pending",
+    [
+        "finished_req_ids",
+        "_pending_chunk_commits",
+        "_resume_chunk_receivers",
+        "_pending_request_prewarms",
+        "_pending_input_timeout_outputs",
+    ],
+)
+def test_idle_wait_does_not_delay_pending_v2_control_work(monkeypatch, pending):
+    s, clock = scheduler(monkeypatch)
+    s._generation_coalescing_policy = "idle_wait"
+    setattr(s, pending, {"0"})
+    assert s._drain_omni_connector_outputs() == []
+    assert clock[0] == 10
+    assert not s._omni_connector_output_inbox.waits
+
+
 def test_idle_wait_without_arrivals_is_bounded(monkeypatch):
     s, clock = scheduler(monkeypatch)
     s._generation_coalescing_policy = "idle_wait"
@@ -56,8 +77,39 @@ def test_idle_wait_without_arrivals_is_bounded(monkeypatch):
     assert clock[0] == pytest.approx(10.012)
 
 
+def test_idle_wait_engages_immediately_after_registration_step_drains_handles(monkeypatch):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    s, clock = scheduler(monkeypatch)
+    s._generation_coalescing_policy = "idle_wait"
+    s.input_coordinator.pending_chunk_registrations = [OmniChunkRecvHandle(request_id="0", external_req_id="0")]
+
+    wrapped = s._wrap_omni_scheduler_output(SchedulerOutput.make_empty())
+    assert [handle.request_id for handle in wrapped.pending_input_registrations] == ["0"]
+    assert s.input_coordinator.pending_chunk_registrations == []
+
+    # Immediately on the next tick, idle_wait must engage rather than spinning an extra empty step.
+    assert s._drain_omni_connector_outputs() == []
+    assert clock[0] == pytest.approx(10.012)
+    assert s._omni_connector_output_inbox.waits == pytest.approx([0.012])
+
+
 def notification(*ids, terminal=()):
     return OmniConnectorOutput(chunk_ready_req_ids=set(ids), chunk_finished_req_ids=set(terminal))
+
+
+@pytest.mark.parametrize("live,ready,release", [(8, 3, False), (8, 4, True), (3, 1, True), (4, 1, False)])
+def test_batch_release_preserves_threshold_and_low_concurrency(monkeypatch, live, ready, release):
+    s, _ = scheduler(monkeypatch)
+    s.requests = dict(list(s.requests.items())[:live])
+    assert s._generation_batch_ready({str(i) for i in range(ready)}) is release
+
+
+def test_runnable_streams_exclude_stale_finished_and_in_flight_requests(monkeypatch):
+    s, _ = scheduler(monkeypatch)
+    s.requests["1"].is_finished = lambda: True
+    s.requests["2"].num_in_flight_tokens = 1
+    assert s._generation_runnable_ids({"0", "1", "2", "gone"}) == {"0"}
 
 
 class Inbox:
@@ -86,18 +138,25 @@ def scheduler(monkeypatch, initial=(), delayed=()):
     clock = [10.0]
     monkeypatch.setattr("vllm_omni.core.sched.omni_generation_scheduler.time.monotonic", lambda: clock[0])
     s = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
+    s._native_data_plane = True
+    s._retains_state_across_chunks = True
     s._generation_max_wait_s = 0.012
     s._generation_min_batch_size = 4
     s._pause_state = PauseState.UNPAUSED
     s.requests = {
-        str(i): SimpleNamespace(request_id=str(i), num_in_flight_tokens=0, is_finished=lambda: False) for i in range(8)
+        str(i): SimpleNamespace(
+            request_id=str(i),
+            status=RequestStatus.WAITING_FOR_CHUNK,
+            num_in_flight_tokens=0,
+            is_finished=lambda: False,
+        )
+        for i in range(8)
     }
     s.running = list(s.requests.values())
-    s.input_coordinator = SimpleNamespace(
-        requests_with_ready_chunks=set(), finished_requests=set(), input_terminal_req_ids=set()
-    )
+    s.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
     s._latest_omni_connector_output = None
-    s._omni_connector_output_inbox = Inbox(clock, initial, delayed)
+    s._outputs_awaiting_stage_payload = {}
+    monkeypatch.setattr(s, "_omni_connector_output_inbox", Inbox(clock, initial, delayed), raising=False)
     return s, clock
 
 
@@ -149,7 +208,7 @@ def test_terminal_arrival_keeps_original_deadline(monkeypatch):
     assert clock[0] == pytest.approx(10.012)
 
 
-def test_pending_ready_and_legacy_notification_preserved(monkeypatch):
+def test_pending_ready_and_latest_notification_preserved(monkeypatch):
     s, _ = scheduler(monkeypatch)
     s.input_coordinator.requests_with_ready_chunks.update(["0", "1", "2"])
     last = notification("3")
@@ -178,7 +237,6 @@ def test_cancelled_notification_is_filtered_before_coordinator(monkeypatch, mock
     s._generation_max_wait_s = 0
     s.waiting = []
     s.kv_holding_waiting = []
-    s.input_coordinator._async_chunk = True
     s.input_coordinator.update_request_metadata = mocker.Mock()
     s.input_coordinator.process_pending_chunks = mocker.Mock()
     s._consume_pending_connector_output("generation")
@@ -239,6 +297,47 @@ def test_retire_in_flight_output_before_waiting_without_resetting_deadline(monke
     assert s._generation_batch_deadline is None
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_native_reduced_target_waits_only_when_enabled(monkeypatch, enabled):
+    s, clock = scheduler(monkeypatch, [notification("0")])
+    s.requests = {key: s.requests[key] for key in ("0", "1", "2")}
+    s._generation_always_wait_target_batch = enabled
+    assert s._drain_omni_connector_outputs() == [notification("0")]
+    assert clock[0] == pytest.approx(10.012 if enabled else 10)
+
+
+def test_native_reduced_target_releases_when_all_registered_streams_arrive(monkeypatch):
+    events = [notification("0"), notification("1", "2")]
+    s, clock = scheduler(monkeypatch, events[:1], [(0.003, events[1])])
+    s.requests = {key: s.requests[key] for key in ("0", "1", "2")}
+    s._generation_always_wait_target_batch = True
+    assert s._drain_omni_connector_outputs() == events
+    assert clock[0] == pytest.approx(10.003)
+
+
+def test_native_registered_population_keeps_non_runnable_requests_until_deadline(monkeypatch):
+    s, clock = scheduler(monkeypatch, [notification("0", terminal=["1"])])
+    s._generation_min_batch_size = 8
+    s._generation_always_wait_target_batch = True
+    s.input_coordinator.finished_requests.add("2")
+    s.input_coordinator.input_terminal_req_ids.add("3")
+    s.input_coordinator.pending_chunk_registrations = [OmniChunkRecvHandle(request_id="4", external_req_id="4")]
+    s.requests["5"].status = RequestStatus.WAITING_FOR_INPUT
+    s.requests["6"].is_finished = lambda: True
+    s.requests.pop("7")
+    assert s._drain_omni_connector_outputs() == [notification("0", terminal=["1"])]
+    assert clock[0] == pytest.approx(10.012)
+
+
+def test_ready_terminal_counts_toward_reduced_target(monkeypatch):
+    event = notification("0", "1", terminal=["1"])
+    s, clock = scheduler(monkeypatch, [event])
+    s.requests = {key: s.requests[key] for key in ("0", "1")}
+    s._generation_always_wait_target_batch = True
+    assert s._drain_omni_connector_outputs() == [event]
+    assert clock[0] == 10
+
+
 def test_expired_deadline_dispatches_even_with_other_requests_in_flight(monkeypatch):
     s, clock = scheduler(monkeypatch, [notification("0")])
     s.requests["7"].num_in_flight_tokens = 1
@@ -254,6 +353,7 @@ def test_deferred_schedule_keeps_pending_request_and_allocates_nothing(monkeypat
     request = _chunk_request("pending")
     s = _make_generation_scheduler(request)
     s._process_pending_omni_inputs = lambda **kwargs: setattr(s, "_generation_defer_batch", True)
+    restore = mocker.spy(s.input_coordinator, "restore_queues")
     allocate = mocker.spy(s.kv_cache_manager, "allocate_slots")
     output = s.schedule()
     assert output.total_num_scheduled_tokens == 0
@@ -261,4 +361,12 @@ def test_deferred_schedule_keeps_pending_request_and_allocates_nothing(monkeypat
     allocate.assert_not_called()
     assert list(s.waiting) == [request]
     assert request.num_computed_tokens == request.num_in_flight_tokens == 0
-    assert s.chunk_transfer_adapter.restore_called
+    restore.assert_called()
+
+
+def test_native_lone_registered_stream_dispatches_without_waiting(monkeypatch):
+    s, clock = scheduler(monkeypatch, [notification("0")])
+    s.requests = {"0": s.requests["0"]}
+    s._generation_always_wait_target_batch = True
+    assert s._drain_omni_connector_outputs() == [notification("0")]
+    assert clock[0] == 10

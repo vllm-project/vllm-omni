@@ -385,3 +385,47 @@ def test_dac_stream_history_follows_the_drama3_chunker(left_context):
     manager.request_payload.clear()
     restarted = run_stream("r", 20)
     assert restarted[0][1] is True and restarted[0][2] == 0
+
+
+@pytest.mark.parametrize(
+    "mode,load_format,warm", [("duplex", "auto", True), ("turn", "auto", False), ("duplex", "dummy", False)]
+)
+def test_duplex_dac_warms_one_first_window_without_claiming_a_stream(mode, load_format, warm, monkeypatch):
+    _, FishSpeechDACDecoder, _ = _fish_speech_regression_modules()
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="unused", session_mode=mode, stage_connector_config={"extra": {"initial_codec_chunk_frames": 4}}
+        ),
+        load_config=SimpleNamespace(load_format=load_format),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    decoder = FishSpeechDACDecoder(vllm_config=cfg)
+    codec = _RecordingCodec()
+
+    def load():
+        decoder._codec = codec
+        decoder._codec_decode_takes_lengths = True
+
+    monkeypatch.setattr(decoder, "_ensure_codec_loaded", load)
+    decoder.load_weights([])
+    assert decoder._codec is None
+    decoder.capture_auxiliary_graphs()
+    decoder.capture_auxiliary_graphs()
+    assert codec.calls == ([((1, 10, 4), (4,))] if warm else [])
+    assert not decoder._stream_slots and not decoder._stream_positions
+
+
+def test_slow_ar_complete_prefill_needs_no_host_staging(monkeypatch):
+    _, _, model_cls = _fish_speech_regression_modules()
+    model = object.__new__(model_cls)
+    torch.nn.Module.__init__(model)
+    model._audio_pad_token_id = 42
+    model._num_codebooks = 10
+    values = torch.arange(12, dtype=torch.bfloat16).view(3, 4)
+    monkeypatch.setattr(model, "_build_prefill_embeds", lambda *_: values)
+    ids, embeds, info = model.preprocess(torch.arange(3), None)
+    assert ids.tolist() == [42] * 3
+    assert embeds.data_ptr() == values.data_ptr()
+    assert info["embed"]["prefill"] is None
+    assert info["meta"]["prefill_offset"] == 3
+    assert info["codes"]["audio"].shape == (3, 10)
