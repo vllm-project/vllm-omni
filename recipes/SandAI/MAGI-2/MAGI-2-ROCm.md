@@ -48,4 +48,14 @@ In a second terminal on the same host, submit the four-second
 
 ## Measured on eight MI325X GPUs
 
-PLACEHOLDER
+Four-second requests at 1280x720, 25 fps and 16 steps, with `sand-ai/MAGI-2`
+at revision `b2622a9d`, one request per row:
+
+| Request | Server time |
+| --- | ---: |
+| Text, first request after startup | 130.3 s |
+| First frame | 82.5 s |
+| Text, repeated | 80.5 s |
+
+The highest VRAM held by any server process during these requests was
+173.6 GiB.
