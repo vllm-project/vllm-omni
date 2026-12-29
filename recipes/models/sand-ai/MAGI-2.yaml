@@ -654,6 +654,13 @@ hardware_overrides:
     extra_args: ["--host", "0.0.0.0"]
 
 hardware_notes:
+  h100_1x: &single_gpu_ram
+    title: "Single GPU · Plan for 1.5 TiB of host RAM"
+    body: "The worker stages about 864 GiB of BF16 experts before quantization. Allow room for buffers and offload. Check the memory limit of your container or job."
+  h200_1x: *single_gpu_ram
+  b200_1x: *single_gpu_ram
+  b300_1x: *single_gpu_ram
+  rtx_pro_6000: *single_gpu_ram
   ascend_950dt:
     title: "Ascend 950DT · BF16 routed experts"
     body: "Keep BF16 for this Magi2VideoPipeline launch. The linked NPU recipe targets builds with Magi2BasePipeline."
@@ -686,7 +693,7 @@ notes:
     when:
       hardware: [h100_1x, h100_2x, h100_4x, h200_1x, h200_2x, h200_4x, b200_1x, b200_2x, b200_4x, b300_1x, b300_2x, b300_4x, rtx_pro_6000, rtx_pro_6000_2x, rtx_pro_6000_4x]
       variants: [fp8, nvfp4]
-    body: "Use a build that supports multiple pairs of MoE heads per rank. Install Sol-Attn 0.5.0 and CuTe DSL. Quantization happens during loading, so allow enough host RAM to stage the BF16 weights."
+    body: "Use a build that supports multiple pairs of MoE heads per rank. Install Sol-Attn 0.5.0 and CuTe DSL."
   - title: "FlashInfer requirements"
     when:
       variants: [fp8, mxfp8, nvfp4]
@@ -701,6 +708,8 @@ guide: |
   ## Recommended setup
 
   Choose **Hardware** and **GPU count** above to generate the launch command.
+  **For one GPU, plan for 1.5 TiB of host RAM** even with FP8 or NVFP4.
+
   Each cell shows **expert precision · resident layers per GPU** (out of 40).
   GPU names link to the eight-GPU guides.
 
@@ -750,6 +759,10 @@ guide: |
   across the node before packing, even for quantized experts. With one
   worker per GPU, that is 864, 432, 216 or 108 GiB per worker on 1, 2, 4
   or 8 GPUs, respectively. Reserve additional RAM for buffers and offload.
+
+  In five single-GPU MAGI-2-Dev runs, Slurm reported peak resident memory
+  of 1,019–1,439 GiB for the server step. Three runs approached the
+  1,440 GiB job limit. The minimum RAM requirement may vary by workload.
 
   **Weights.** Download all five components in the install panel. Check the
   [checkpoint layout](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/README.md#prepare-the-checkpoint)
