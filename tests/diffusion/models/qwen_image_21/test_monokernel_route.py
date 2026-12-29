@@ -68,10 +68,19 @@ def test_model_routing_preserves_unsupported_paths(monkeypatch):
     stack.weights = [object()]
     assert stack._select(parallel, x, None, 41, has_lora=True) is None
     assert stack.weights is None
-    sp = SimpleNamespace(sequence_parallel_size=2, ulysses_degree=2, ring_degree=1, ulysses_mode="strict")
+    sp = SimpleNamespace(
+        sequence_parallel_size=2, ulysses_degree=2, ring_degree=1, ulysses_mode="strict", ulysses_overlap_chunks=0
+    )
     assert stack._select(sp, x, None, 41) == "packed"
     x.shape = (1, 2048, 4096)
+    assert stack._select(sp, x, None, 41) == "packed"
+    sp.ulysses_overlap_chunks = 4
+    assert stack._select(sp, x, None, 41) == "bridge"
+    sp.ulysses_overlap_chunks = 2
     assert stack._select(sp, x, None, 41) == "overlap"
+    custom = CatlassSplit(chunk_sizes=[6, 10])
+    monkeypatch.setattr(custom, "_supports_device", available)
+    assert custom._select(sp, x, None, 41) == "bridge"
     assert stack._select(sp, x, object(), 41) == "bridge"
     sp.ulysses_a2a_backend = "copy_engine"
     assert stack._select(sp, x, None, 41) == "bridge"

@@ -9,6 +9,8 @@ from vllm_omni.monokernel.selector import select_executor
 
 
 def create_executor(model, config, shape) -> MonoKernelExecutor | None:
+    options = getattr(config, "additional_config", None) or {}
+
     def catlass_split() -> MonoKernelExecutor:
         from vllm_omni.diffusion.data import AttentionConfig
         from vllm_omni.platforms import current_omni_platform
@@ -36,13 +38,13 @@ def create_executor(model, config, shape) -> MonoKernelExecutor | None:
 
         from .npu.monokernel.plans.catlass_split import CatlassSplit
 
-        executor = CatlassSplit()
+        executor = CatlassSplit(chunk_sizes=options.get("ulysses_overlap_chunk_sizes"))
         executor.require_library(model.parallel_config)
         return executor
 
     return select_executor(
         getattr(config, "monokernel", False),
-        getattr(config, "additional_config", None) or {},
+        options,
         {"catlass_split": catlass_split},
         default="catlass_split",
     )

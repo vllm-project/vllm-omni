@@ -9,18 +9,16 @@ import torch
 
 from vllm_omni.platforms.npu.monokernel.runtime import core_count, load_library
 
-from ..bf16.binding import HEADS, DecodePlan
+from ..bf16.binding import DecodePlan
 from ..weights import BlockWeights
 
 
 class CatlassSplit:
-    def __init__(self, library=None, mode="auto", *, precision="bf16"):
+    def __init__(self, library=None, *, precision="bf16", chunk_sizes=None):
         if precision != "bf16":
             raise NotImplementedError(f"Qwen-Image-2.1 fused decode supports BF16 only, got {precision!r}")
-        if mode not in ("auto", "split", "bridge", "packed", "overlap"):
-            raise ValueError(f"unknown Qwen-Image-2.1 CATLASS mode {mode}")
         self.library = library if library is not None else Path(__file__).parents[1] / "bf16" / "libqwen21_block.so"
-        self.mode = mode
+        self._custom_chunks = chunk_sizes is not None
         self.weights = None
         self._supported = None
 
@@ -88,23 +86,19 @@ class CatlassSplit:
             return None
         if parallel.sequence_parallel_size == 1:
             return "single" if metadata is None else None
-        if self.mode in ("split", "bridge"):
-            return self.mode
         peers = parallel.ulysses_degree
+        chunks = parallel.ulysses_overlap_chunks
         if (
             metadata is not None
             or parallel.ring_degree > 1
             or parallel.ulysses_mode != "strict"
             or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
-            or peers < 2
-            or HEADS % peers
+            or peers not in (2, 4)
+            or self._custom_chunks
+            or chunks not in (0, 2)
         ):
             return "bridge"
-        if self.mode == "packed" or (self.mode == "auto" and peers in (2, 4) and x.shape[1] < 512):
-            return "packed"
-        if HEADS % (2 * peers) or (self.mode == "auto" and peers not in (2, 4)):
-            return "bridge"
-        return "overlap"
+        return "overlap" if chunks == 2 else "packed"
 
     def _run(self, mode, blocks, x, freqs, modulation, cache, branch, metadata, geometry, parallel):
         prefixes = [(entry[branch]["key"], entry[branch]["value"]) for entry in cache]

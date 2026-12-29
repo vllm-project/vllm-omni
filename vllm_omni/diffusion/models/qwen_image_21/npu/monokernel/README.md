@@ -53,7 +53,7 @@ after native edits and restart the workers. Image size changes need no build.
   for a masked single-device request or unsupported core count.
 - [weights.py](weights.py) maps block weights to five packed projections
   and two norm tensors. The first eligible decode packs the model once.
-  Allow about 13 GiB extra per rank for 32 layers, plus scratch. Sleep,
+  Allow about 13 GiB extra per rank for 32 layers, plus scratch. Level 2 sleep,
   weight reload and detected dynamic LoRA wrappers drop the packed copy.
 - [block.hpp](bf16/block.hpp) composes device functions and defines
   prefix and SP writes. [block.cpp](bf16/block.cpp) exposes `q21_plan`,
@@ -116,10 +116,12 @@ can run during the second FA. This is scheduling intent. Actual overlap
 depends on HCCL, the stream implementation and tensor sizes.
 
 The packed paths require unmasked strict Ulysses with evenly divisible heads.
-For strict Ulysses on two or four devices, `auto` uses `packed` below 512
-local tokens and `overlap` otherwise. This 910B2 heuristic is evaluated
-at runtime. Other supported SP layouts use the
-bridge. Enable `mask_sp_padding` in the parallel config
+On two or four devices with strict Ulysses, the default
+`--ulysses-overlap-chunks 0` selects one packed exchange without chunk
+overlap. A value of 2 selects two equal head chunks. Explicit
+`ulysses_overlap_chunk_sizes`, other chunk counts and other supported SP
+layouts delegate attention to the Omni backend in bridge mode.
+Enable `mask_sp_padding` in the parallel config
 to mask synthetic rows when a target does not divide evenly. Ring uses the
 existing Omni backend and requires support for the attention operation
 on the selected device. The model's existing restrictions on padded

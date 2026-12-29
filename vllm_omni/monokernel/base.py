@@ -16,5 +16,5 @@ class MonoKernelExecutor(Protocol):
         ...
 
     def invalidate(self) -> None:
-        """Drop derived weights on reload or sleep."""
+        """Drop derived weights on reload or level 2 sleep."""
         ...

@@ -205,7 +205,7 @@ specializing a regional compile graph for every layer index.
 Single-device split decode submits pre-attention,
 FlashAttention and post-attention in order on one stream. Request geometry
 owns RoPE, metadata and workspace. The model drops packed weights on
-reload, sleep or detection of dynamic LoRA wrappers.
+reload, level 2 sleep or detection of dynamic LoRA wrappers.
 
 ## Weight reloading
 
