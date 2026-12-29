@@ -2795,8 +2795,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     def process_weights_after_loading(self) -> None:
         """Invalidate the reference even on in-place updates that bypass load_weights."""
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-        if helper is not None:
-            helper.clear_reference_cache()
+        clear_ref = getattr(helper, "clear_reference_cache", None)
+        if callable(clear_ref):
+            clear_ref()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights for all components of the omni model."""

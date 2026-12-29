@@ -4497,7 +4497,7 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
     @property
     def _default_prompt_wav(self) -> str:
         base = super()._default_prompt_wav
-        if Path(base).is_file():
+        if getattr(self, "_prompt_wav_override", None) or Path(base).is_file():
             return base
         zh_default = Path(self.model_path) / "assets" / "ref_audio_zh.wav"
         if zh_default.is_file():
@@ -4516,7 +4516,7 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             self._default_prompt_missing = not Path(self._default_prompt_wav).is_file()
             extra = self._extra_config()
             add_cfg = getattr(self.vllm_config, "additional_config", None) or {}
-            max_seqs = int(getattr(self.vllm_config.scheduler_config, "max_num_seqs", 16) or 16)
+            max_seqs = int(getattr(getattr(self.vllm_config, "scheduler_config", None), "max_num_seqs", 16) or 16)
             max_graph_batch = int(extra.get("cfm_max_graph_batch", min(_MAX_AUX_GRAPH_BATCH, max(1, max_seqs))))
             att_slots = int(extra.get("cfm_att_slots", max(max_seqs + 8, max_graph_batch + 2)))
             early_first_tokens = int(
@@ -4539,15 +4539,20 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 causal_hift_fp32_f0=read_bool_flag(extra, "causal_hift_fp32_f0", True),
                 causal_hift_cuda_graph=read_bool_flag(extra, "causal_hift_cuda_graph", True),
                 causal_hift_block_frames=int(extra.get("causal_hift_block_frames", DEFAULT_CAUSAL_HIFT_BLOCK_FRAMES)),
-                setup_cache_size=self._setup_cache_size,
+                setup_cache_size=int(getattr(self, "_setup_cache_size", 32)),
                 max_graph_batch=max_graph_batch,
                 att_slots=att_slots,
                 early_first_packet=early_first_tokens > 0,
                 flow_cuda_relative_sdpa=read_bool_flag(extra, "flow_cuda_relative_sdpa", True),
-                connector_config={**self._connector_config, "tts_early_first_packet_tokens": early_first_tokens},
+                connector_config={
+                    **(getattr(self, "_connector_config", None) or {}),
+                    "tts_early_first_packet_tokens": early_first_tokens,
+                },
             )
             flow_backend = getattr(self.backend, "_flow_backend", None)
-            self._ref_prefetch_enabled = self._ref_prefetch_enabled and flow_backend is not None
+            self._ref_prefetch_enabled = (
+                bool(getattr(self, "_ref_prefetch_enabled", False)) and flow_backend is not None
+            )
             if not callable(getattr(getattr(flow_backend, "_token2wav", None), "_prepare_prompt_cpu", None)):
                 self._ref_cpu_prefetch_workers = 0
             # 4.5's HiFT precapture sweep does not apply to 5.5's CausalHiFT;
@@ -5139,12 +5144,13 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
         if not active:
             return pending
         use_async_cuda = bool(getattr(self, "_emit_cuda_audio_async", False)) and type(self.backend) is CausalVocoder
+        has_batch_decode = callable(getattr(type(self.backend), "decode_batch", None))
         decoded = (
             self.backend.decode_batch(active, async_cuda_audio=True)
             if use_async_cuda
             else (
                 self.backend.decode_batch(active)
-                if hasattr(self.backend, "decode_batch")
+                if has_batch_decode
                 else [self.backend.decode(item) for item in active]
             )
         )

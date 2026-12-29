@@ -91,23 +91,24 @@ def _draw(
         _validate_logits(logits, "sampling")
         return int(logits.argmax())
     if graphs is None:
-        values = logits / options.temperature
-        vocab = values.numel()
-        if 0 < options.top_k < vocab and vocab > 1024:
-            probe_k = min(options.top_k + 32, vocab)
-            top_vals, top_idx = values.topk(probe_k, sorted=True)
-            _validate_logits(top_vals[:1], "sampling")
-            cutoff = top_vals[options.top_k - 1]
-            if probe_k == vocab or top_vals[-1] < cutoff:
-                cand_vals = top_vals.masked_fill(top_vals < cutoff, -torch.inf)
-                if options.top_p < 1:
-                    remove = cand_vals.softmax(-1).cumsum(-1) > options.top_p
-                    if remove.numel() > 1:
-                        mask = torch.zeros_like(remove)
-                        mask[1:] = remove[:-1]
-                        cand_vals = cand_vals.masked_fill(mask, -torch.inf)
-                choice = torch.multinomial(cand_vals.softmax(-1), 1, generator=generator)
-                return int(top_idx[choice])
+        if generator is None:
+            values = logits / options.temperature
+            vocab = values.numel()
+            if 0 < options.top_k < vocab and vocab > 1024:
+                probe_k = min(options.top_k + 32, vocab)
+                top_vals, top_idx = values.topk(probe_k, sorted=True)
+                _validate_logits(top_vals[:1], "sampling")
+                cutoff = top_vals[options.top_k - 1]
+                if probe_k == vocab or top_vals[-1] < cutoff:
+                    cand_vals = top_vals.masked_fill(top_vals < cutoff, -torch.inf)
+                    if options.top_p < 1:
+                        remove = cand_vals.softmax(-1).cumsum(-1) > options.top_p
+                        if remove.numel() > 1:
+                            mask = torch.zeros_like(remove)
+                            mask[1:] = remove[:-1]
+                            cand_vals = cand_vals.masked_fill(mask, -torch.inf)
+                    choice = torch.multinomial(cand_vals.softmax(-1), 1)
+                    return int(top_idx[choice])
         probs = _distribution(logits, options)
     else:
         key = (options.temperature, options.top_k, options.top_p)

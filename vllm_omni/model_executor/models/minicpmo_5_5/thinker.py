@@ -514,13 +514,23 @@ class DuplexThinker(MiniCPMO5_5):
                 result = encode_uniform_frames(self, pixel_values, tgt_sizes, self._vision_graphs)
                 if result is not None:
                     return result
-            if isinstance(tgt_sizes, torch.Tensor) and (
-                (isinstance(all_pixels_in, torch.Tensor) and all_pixels_in.ndim == 4 and all_pixels_in.shape[0] >= 1)
-                or (isinstance(pixel_values, list) and len(pixel_values) >= 1)
+            vpm = getattr(self, "vpm", None)
+            patch_embed = getattr(getattr(vpm, "embeddings", None), "patch_embedding", None)
+            if (
+                patch_embed is not None
+                and isinstance(tgt_sizes, torch.Tensor)
+                and (
+                    (
+                        isinstance(all_pixels_in, torch.Tensor)
+                        and all_pixels_in.ndim == 4
+                        and all_pixels_in.shape[0] >= 1
+                    )
+                    or (isinstance(pixel_values, list) and len(pixel_values) >= 1)
+                )
             ):
                 tgt_cpu = tgt_sizes.detach().to(device="cpu", dtype=torch.int64)
                 grids = tgt_cpu.tolist()
-                target_dtype = self.vpm.embeddings.patch_embedding.weight.dtype
+                target_dtype = patch_embed.weight.dtype
                 if (
                     isinstance(all_pixels_in, torch.Tensor)
                     and all_pixels_in.ndim == 4

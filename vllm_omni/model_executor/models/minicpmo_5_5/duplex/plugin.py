@@ -119,17 +119,20 @@ _FileVersion = tuple[int, int, int, int, int]
 _CACHE_LOCK = Lock()
 
 
-def _zh_ref_version(zh_ref: Path) -> _FileVersion | None:
-    """Identify the regular fallback file only while HT audio is absent."""
-    if zh_ref.with_name("HT_ref_audio.wav").is_file():
+def _bundled_ref_target(model_ref: str) -> tuple[Path, _FileVersion] | None:
+    """Resolve the active bundled fallback reference (en before zh) while HT audio is absent."""
+    assets = Path(model_ref) / "assets"
+    if (assets / "HT_ref_audio.wav").is_file():
         return None
-    try:
-        info = zh_ref.stat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(info.st_mode):
-        return None
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+    for name in ("ref_audio_en.wav", "ref_audio_zh.wav"):
+        candidate = assets / name
+        try:
+            info = candidate.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            return candidate, (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+    return None
 
 
 @dataclass
@@ -144,23 +147,23 @@ async def _bundled_zh_ref(
     inflight: dict[tuple[int, str, _FileVersion], _BundledRefFlight] | None = None,
 ) -> str | None:
     """Read on a worker thread with single-flight coalescing and version validation."""
-    zh_ref = Path(model_ref) / "assets" / "ref_audio_zh.wav"
     loop_id = id(asyncio.get_running_loop())
     if inflight is None:
         inflight = {}
     for _ in range(2):
-        version = _zh_ref_version(zh_ref)
+        target = _bundled_ref_target(model_ref)
         with _CACHE_LOCK:
-            if version is None:
+            if target is None:
                 cache.pop(model_ref, None)
                 return None
+            ref_path, version = target
             cached = cache.get(model_ref)
             if cached is not None and cached[0] == version:
                 return cached[1]
         fkey = (loop_id, model_ref, version)
         flight = inflight.get(fkey)
         if flight is None:
-            task = asyncio.create_task(asyncio.to_thread(_read_bundled_ref_audio_uri, str(zh_ref)))
+            task = asyncio.create_task(asyncio.to_thread(_read_bundled_ref_audio_uri, str(ref_path)))
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             flight = inflight[fkey] = _BundledRefFlight(task)
         flight.waiters += 1
@@ -177,7 +180,8 @@ async def _bundled_zh_ref(
                     del inflight[fkey]
                 if not flight.task.done():
                     flight.task.cancel()
-        if version != _zh_ref_version(zh_ref):
+        after = _bundled_ref_target(model_ref)
+        if after is None or after[1] != version:
             continue
         with _CACHE_LOCK:
             existing = cache.get(model_ref)
@@ -189,7 +193,7 @@ async def _bundled_zh_ref(
                 cache.pop(next(iter(cache)))
             cache[model_ref] = (version, uri)
         return uri
-    if _zh_ref_version(zh_ref) is None:
+    if _bundled_ref_target(model_ref) is None:
         return None
     raise DuplexRuntimeConfigError("Bundled reference audio changed during read")
 

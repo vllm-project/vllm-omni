@@ -91,7 +91,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._cache_default_reference = True
         if self.processor is None:
             raise ValueError("MiniCPM-o 5.5 requires a streaming processor")
-        if self._vision_prefetch_workers > 0:
+        if getattr(self, "_vision_prefetch_workers", 0) > 0:
             batches = getattr(config, "duplex_vision_cpu_prefetch_batches", 0)
             if isinstance(batches, int) and not isinstance(batches, bool) and batches > 0:
                 if batches != self._early_vision_capacity:
@@ -317,6 +317,13 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         return str(dev)
 
     def _embed_token(self, token_id: int) -> torch.Tensor:
+        marker_ids = getattr(self, "_marker_ids", ())
+        if marker_ids:
+            if token_id not in marker_ids:
+                return super()._embed_token(token_id)
+            if token_id not in self._marker_embeddings:
+                self._marker_embeddings[token_id] = super()._embed_token(token_id)
+            return self._marker_embeddings[token_id]
         if getattr(self, "_batch_embed_cache_verified", False):
             dev_str = getattr(self, "_batch_embed_device_str", None)
             if dev_str is None:
