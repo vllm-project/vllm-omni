@@ -78,7 +78,7 @@ from .configuration import (
 )
 from .configuration import MAGI2_DEFAULT_ASPECT_RATIO as MAGI2_DEFAULT_ASPECT_RATIO
 from .data_proxy import Magi2References, Magi2Sequence
-from .parallel import get_magi2_replica_group
+from .parallel import Magi2ParallelGroup, get_magi2_replica_group
 from .pipeline_magi2 import (
     _env_flag,
     _Magi2StagedComponent,
@@ -156,7 +156,7 @@ def _video_to_host(video: torch.Tensor, *, pin_memory: bool, tail: int = 1) -> n
     if video.ndim != 4 or video.size(0) != 3 or not video.size(1):
         raise RuntimeError(f"the MAGI-2 video decoder returned unexpected shape {tuple(video.shape)}")
     _, frames, height, width = video.shape
-    pinned = pin_memory and video.is_cuda
+    pinned = pin_memory and video.device.type in ("cuda", "npu")
     host = torch.empty((frames + tail, height, width, 3), dtype=torch.uint8, device="cpu", pin_memory=pinned)
     for start in range(0, frames, _DECODE_CHUNK):
         chunk = video[:, start : start + _DECODE_CHUNK].float().mul(0.5).add(0.5).clamp(0, 1).mul(255)
@@ -167,6 +167,32 @@ def _video_to_host(video: torch.Tensor, *, pin_memory: bool, tail: int = 1) -> n
     if tail:
         host[frames:].copy_(host[frames - 1])
     return host.numpy()
+
+
+def _resolve_overlap_inputs(
+    parallel_group: Magi2ParallelGroup,
+    *,
+    deterministic: bool,
+    hsdp_dp: bool,
+    step_execution: bool,
+    streaming_output: bool,
+    reference_degree: int,
+    encoder_degree: int,
+    text_encoder_tp: int,
+) -> bool:
+    """Enable host input prefetch and text-only device broadcast on supported accelerators."""
+    if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
+        return False
+    from .attention_parallel import agree_enabled
+
+    return agree_enabled(
+        parallel_group,
+        not deterministic
+        and not hsdp_dp
+        and not step_execution
+        and not streaming_output
+        and reference_degree == encoder_degree == text_encoder_tp == 1,
+    )
 
 
 def _resolve_checkpoint_root(model: str) -> str:
@@ -586,13 +612,15 @@ class Magi2VideoPipeline(
             and current_omni_platform.is_cuda()
             and not agree_enabled(self._parallel_group, large_device_memory)
         )
-        self._overlap_inputs = current_omni_platform.is_cuda() and agree_enabled(
+        self._overlap_inputs = _resolve_overlap_inputs(
             self._parallel_group,
-            not self.deterministic
-            and not self._hsdp_dp
-            and not od_config.step_execution
-            and not od_config.streaming_output
-            and self._reference_degree == self._encoder_degree == self._text_encoder_tp == 1,
+            deterministic=self.deterministic,
+            hsdp_dp=self._hsdp_dp,
+            step_execution=od_config.step_execution,
+            streaming_output=od_config.streaming_output,
+            reference_degree=self._reference_degree,
+            encoder_degree=self._encoder_degree,
+            text_encoder_tp=self._text_encoder_tp,
         )
         window = _pipeline_arg(od_config, "magi2_sparse_window", 0)
         if rainfusion is not None:
