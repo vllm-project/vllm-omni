@@ -134,17 +134,10 @@ def talker2mimi_async_chunk(
     request_id = request.external_req_id
     finished = bool(is_finished or request.is_finished())
 
-    # Check if talker signaled done via multimodal_output
     if isinstance(multimodal_output, dict):
         frame = _extract_last_frame(multimodal_output)
         if frame is not None:
             transfer_manager.code_prompt_token_ids[request_id].append(frame.cpu().tolist())
-        # Check done flag from talker
-        done_flags = multimodal_output.get("done")
-        if isinstance(done_flags, (list, tuple)) and len(done_flags) > 0:
-            finished = finished or bool(done_flags[0])
-        elif isinstance(done_flags, torch.Tensor):
-            finished = finished or bool(done_flags.item())
 
     connector = getattr(transfer_manager, "connector", None)
     raw_cfg = getattr(connector, "config", {}) or {}
