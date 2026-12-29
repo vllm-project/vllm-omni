@@ -1099,48 +1099,6 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: se
     return selector
 
 
-def _render_weekly_ready_probe(bootstrap_path: Path) -> str:
-    from unittest.mock import patch
-
-    ready = bootstrap_path.with_name("test-ready.yml")
-    (group,) = _select_e2e_group_steps(yaml.safe_load(ready.read_text(encoding="utf-8"))["steps"])
-    source = next(step for step in group["steps"] if step.get("label") == "Custom Pipeline Test")
-    cpu = {"agents": {"queue": "medium_cpu_queue_premerge"}, "timeout_in_minutes": 6}
-    steps = []
-    for mode, weekly in (("ordinary", False), ("weekly", True)):
-        job = {
-            **cpu,
-            "label": f"Probe · {mode} Ready E2E",
-            "cancel_on_build_failing": source["cancel_on_build_failing"],
-            "commands": [
-                f"buildkite-agent meta-data set pr13252-{mode}-started yes",
-                "until buildkite-agent meta-data exists pr13252-go; do sleep 3; done",
-                "sleep 90",
-                f"echo '{mode} Ready E2E finished'",
-            ],
-        }
-        doc = {"steps": [{"group": group["group"], "steps": [job]}]}
-        with patch.dict(os.environ, WEEKLY="1" if weekly else "0"):
-            rendered = _render_test_pipeline(doc, None, pipeline_path=ready, e2e_only=weekly)
-        (watcher,) = rendered["steps"][0]["steps"]
-        steps.append(watcher)
-    steps.append(
-        {
-            **cpu,
-            "label": "Probe · intentional failure",
-            "timeout_in_minutes": 4,
-            "commands": [
-                "until buildkite-agent meta-data exists pr13252-ordinary-started && "
-                "buildkite-agent meta-data exists pr13252-weekly-started; do sleep 3; done",
-                "buildkite-agent meta-data set pr13252-go yes",
-                "echo 'Both watchers started. Failing this job intentionally.'",
-                "exit 1",
-            ],
-        }
-    )
-    return yaml.safe_dump({"steps": steps}, sort_keys=False, width=4096)
-
-
 def _render_comment_ready_bootstrap(path: Path) -> str:
     """A Ready command supplies the trigger without requiring a PR label."""
     doc = yaml.safe_load(_load_bootstrap_steps(path))
@@ -1346,13 +1304,7 @@ def main() -> int:
             platform = _get_bootstrap_platform(path)
             payload = _github_webhook_payload()
             selector = _comment_job_selector(platform, payload)
-            if (
-                platform == "cuda"
-                and os.environ.get("BUILDKITE_PULL_REQUEST") == "13252"
-                and selector == "weekly-ready-probe"
-            ):
-                rendered = _render_weekly_ready_probe(path)
-            elif selector:
+            if selector:
                 rendered = _render_selected_comment_jobs(selector, path)
             else:
                 declared = _declared_ready_jobs(platform, payload, allowed_ids)
