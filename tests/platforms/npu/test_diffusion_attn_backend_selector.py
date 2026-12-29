@@ -300,23 +300,16 @@ def test_supports_diffusion_dense_flash_attention_tracks_mindiesd_on_non_310p(
     assert platform_cls.supports_diffusion_dense_flash_attention() is available
 
 
-def test_prepare_diffusion_op_runtime_selects_only_requested_op(monkeypatch: pytest.MonkeyPatch):
-    platform_cls = _load_platform_module(monkeypatch)
-    calls = []
-    _install_fake_module(
-        monkeypatch, "vllm_omni.platforms.npu.models.vidu_s3", prepare_pro_rope=lambda: calls.append("rope")
-    )
-    _install_fake_module(
-        monkeypatch,
-        "vllm_omni.platforms.npu.layers.moe.fused_moe",
-        prepare_fused_moe_runtime=lambda: calls.append("moe"),
-    )
-    platform_cls.prepare_diffusion_op_runtime("unknown")
-    assert calls == []
-    platform_cls.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
-    assert calls == ["rope"]
-    platform_cls.prepare_diffusion_op_runtime("fused_moe")
-    assert calls == ["rope", "moe"]
+@pytest.mark.parametrize(("op", "expected"), [("unknown", []), ("vidu_s3_pro_rope", ["rope"]), ("fused_moe", ["moe"])])
+def test_prepare_diffusion_op_runtime_selects_only_requested_op(monkeypatch, op, expected):
+    platform = _load_platform_module(monkeypatch)
+    calls: list[str] = []
+    record = calls.append
+    npu = "vllm_omni.platforms.npu"
+    _install_fake_module(monkeypatch, f"{npu}.models.vidu_s3", prepare_pro_rope=lambda: record("rope"))
+    _install_fake_module(monkeypatch, f"{npu}.layers.moe.fused_moe", prepare_fused_moe_runtime=lambda: record("moe"))
+    platform.prepare_diffusion_op_runtime(op)
+    assert calls == expected
 
 
 @pytest.mark.parametrize(("model_class_name", "expected_calls"), [("ViduS3Pipeline", 1), ("WanPipeline", 0)])

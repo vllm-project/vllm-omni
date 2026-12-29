@@ -9,7 +9,6 @@ import json
 import math
 from collections.abc import Callable, Iterator
 from functools import lru_cache, wraps
-from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -193,8 +192,12 @@ def _fused_multiply_add(left: Tensor, right: Tensor, addend: Tensor) -> Tensor:
 
 def prepare_pro_rope() -> None:
     """Register the SD vendor paths before CANN initializes its custom-op registry."""
-    if is_a5() and find_spec("mindiesd") is not None:
+    if not is_a5():
+        return
+    try:
         import mindiesd  # noqa: F401
+    except ImportError as exc:
+        logger.debug("MindIE-SD unavailable for Vidu RoPE: %s", exc)
 
 
 @lru_cache(maxsize=1)
