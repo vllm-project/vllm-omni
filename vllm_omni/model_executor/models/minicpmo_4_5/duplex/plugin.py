@@ -345,6 +345,9 @@ def build_duplex_data_plane_prompt(
     turn_seq: int,
     payload: object,
     final: bool,
+    vision_tokens: int | None = None,
+    extra_tokens: int = 0,
+    force_listen: bool | None = None,
 ) -> dict[str, object]:
     # Computed once: with a known tile this decodes the stacked pair's first frame.
     # The buffer marks the first payload that actually carries PCM. A VISION
@@ -354,7 +357,8 @@ def build_duplex_data_plane_prompt(
     first_audio_window = isinstance(payload, dict) and payload.get("first_audio_window") is True
     if first_audio_window:
         payload = {key: value for key, value in payload.items() if key != "first_audio_window"}
-    vision_tokens = _duplex_vision_tokens(payload, tile_pixels=_duplex_vision_tile_pixels(runtime_config))
+    if vision_tokens is None:
+        vision_tokens = _duplex_vision_tokens(payload, tile_pixels=_duplex_vision_tile_pixels(runtime_config))
     token_budget = _duplex_audio_token_budget(payload) + vision_tokens
     if isinstance(payload, dict) and payload.get("type") == "text":
         if payload.get(INTERRUPTION_KEY) is True:
@@ -397,13 +401,10 @@ def build_duplex_data_plane_prompt(
         token_id = 0 if raw_token_id is None else max(0, int(raw_token_id))
     except (TypeError, ValueError):
         token_id = 0
-    force_listen_count = _duplex_force_listen_count(extra_body)
-    if (
-        force_listen_count > 0
-        and turn_seq <= force_listen_count
-        and isinstance(payload, dict)
-        and payload.get("force_listen") is not True
-    ):
+    if force_listen is None:
+        force_listen_count = _duplex_force_listen_count(extra_body)
+        force_listen = force_listen_count > 0 and turn_seq <= force_listen_count
+    if force_listen and isinstance(payload, dict) and payload.get("force_listen") is not True:
         payload = {**payload, "force_listen": True}
     raw_listen_scale = runtime_config.get("duplex_listen_prob_scale")
     try:
@@ -433,7 +434,7 @@ def build_duplex_data_plane_prompt(
         turn_seq=turn_seq,
         payload=payload,
         final=final,
-        prompt_token_ids=[token_id] * token_budget,
+        prompt_token_ids=[token_id] * (token_budget + extra_tokens),
         model_fields=fields,
     )
 
@@ -631,16 +632,11 @@ class _DefaultRefAudioMissingError(Exception):
 
 
 @lru_cache(maxsize=8)
-def _load_default_ref_audio(model_ref: str, revision: str | None = None) -> tuple[NDArray[np.float32], int]:
-    """Load the prompt WAV shipped in the MiniCPM-o model snapshot.
-
-    Code2Wav already resolves the model reference and uses the same bundled
-    ``assets/HT_ref_audio.wav`` as its fallback prompt. Reuse those helpers so
-    native duplex and Code2Wav condition on the same model-owned asset. Cache
-    successful loads for each model revision so sessions reuse the same prompt
-    audio. Raise on a missing asset because lru_cache also stores ``None``.
-    """
-    loaded = load_default_prompt_audio(model_ref, revision=revision)
+def _load_default_ref_audio(
+    model_ref: str, revision: str | None = None, prompt_names: tuple[str, ...] = ()
+) -> tuple[NDArray[np.float32], int]:
+    """Share Code2Wav's asset selection and cache successful loads per revision and prompt list."""
+    loaded = load_default_prompt_audio(model_ref, revision=revision, prompt_names=prompt_names)
     if loaded is None:
         raise _DefaultRefAudioMissingError
     waveform, sample_rate = loaded
@@ -652,7 +648,9 @@ def _load_default_ref_audio(model_ref: str, revision: str | None = None) -> tupl
     return wav_np, int(sample_rate)
 
 
-async def resolve_default_ref_audio(model_config: ModelConfig | None) -> tuple[NDArray[np.float32], int] | None:
+async def resolve_default_ref_audio(
+    model_config: ModelConfig | None, prompt_names: tuple[str, ...] = ()
+) -> tuple[NDArray[np.float32], int] | None:
     """Resolve the model-bundled prompt without blocking the session loop."""
     model_ref = getattr(model_config, "model", None)
     if not isinstance(model_ref, str) or not model_ref:
@@ -660,6 +658,8 @@ async def resolve_default_ref_audio(model_config: ModelConfig | None) -> tuple[N
     raw_revision = getattr(model_config, "revision", None)
     revision = raw_revision if isinstance(raw_revision, str) else None
     try:
+        if prompt_names:
+            return await asyncio.to_thread(_load_default_ref_audio, model_ref, revision, prompt_names)
         return await asyncio.to_thread(_load_default_ref_audio, model_ref, revision)
     except (_DefaultRefAudioMissingError, OSError):
         return None
@@ -804,6 +804,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     """MiniCPM-owned sampling policy, append planning, session state and output projection."""
 
     plugin_id = "minicpmo45"
+    default_prompt_names: tuple[str, ...] = ()
     private_runtime_config_keys = PRIVATE_RUNTIME_CONFIG_KEYS
     supports_input_clock = True
     input_clock_input_modalities = frozenset({"audio", "video"})
@@ -854,11 +855,14 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             for name, value in overrides.items():
                 if not hasattr(params, name):
                     continue
-                setattr(params, name, value)
                 if name == "stop_token_ids":
-                    all_stop_token_ids = getattr(params, "_all_stop_token_ids", None)
-                    if isinstance(all_stop_token_ids, set):
-                        all_stop_token_ids.update(int(token_id) for token_id in value)
+                    stops = [int(token_id) for token_id in value]
+                    eos = params.all_stop_token_ids.difference(params.stop_token_ids or ())
+                    params.stop_token_ids = stops
+                    params._stop_token_ids_set = frozenset(stops)
+                    params._all_stop_token_ids = eos.union(stops)
+                else:
+                    setattr(params, name, value)
             configured.append(params)
         return tuple(configured)
 
@@ -1072,12 +1076,19 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         )
 
     def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
-        # Observe the text unit's actual model turn without consuming the
-        # Thinker output: speech still needs its normal Talker handoff.
-        return (
-            stage_id == 0
-            and _coerce_int(_multimodal_output(output, _first_completion(output)).get("duplex_text_input")) == 1
-        )
+        """Hop Stage-0 text-input units and speech completions that still have text or token ids."""
+        if stage_id != 0:
+            return False
+        completion = _first_completion(output)
+        mm_output = _multimodal_output(output, completion)
+        if _coerce_int(mm_output.get("duplex_text_input")) == 1:
+            return True
+        if self.data_plane.thinker_only or self.data_plane.tokenizer is None:
+            return False
+        text = getattr(completion, "text", "") if completion is not None else ""
+        if isinstance(text, str) and text:
+            return True
+        return bool(_completion_token_ids(completion))
 
     # ---- session policy ----
 
@@ -1103,47 +1114,17 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         extra = dict(thinker.runtime_config.additional_config or {})
         extra.pop(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY, None)
         device = (thinker.runtime_config.devices or "").strip()
-        full_pipeline = (
-            self._pipeline_config is not None
-            and self._pipeline_config.model_type == "minicpmo_4_5"
-            and local_full_pipeline
-            and len(stages) == 3
-            and {stage.model_stage for stage in stages} == {"llm", "tts", "code2wav"}
-        )
-        if current_omni_platform.is_cuda():
-            # Resolve after stage overrides. Code2Wav replicas can share the Thinker's GPU.
-            if (
-                full_pipeline
-                and device.isdecimal()
-                and thinker.runtime_config.num_replicas == 1
-                and all(
-                    stage.parallel_config.tensor_parallel_size == 1
-                    and stage.parallel_config.pipeline_parallel_size == 1
-                    and stage.parallel_config.data_parallel_size == 1
-                    and all(part.strip() == device for part in (stage.runtime_config.devices or "").split(","))
-                    for stage in stages
-                )
-            ):
-                extra.setdefault("minicpmo_duplex_early_cpu_preprocessing", True)
-                extra.setdefault("minicpmo_duplex_split_prefill_decode", True)
-                if extra.get("duplex_encoder_endpoints") is None:
-                    extra.setdefault(
-                        "duplex_encoder_config",
-                        {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
-                    )
-                logger.info(
-                    "MiniCPM-o CUDA duplex: early CPU preprocessing=%s, P/D rotation=%s, managed encoder=%s",
-                    extra["minicpmo_duplex_early_cpu_preprocessing"],
-                    extra["minicpmo_duplex_split_prefill_decode"],
-                    extra.get("duplex_encoder_config") is not None,
-                )
-            thinker.runtime_config.additional_config = extra or None
-            return
         if extra.get(COLOCATED_NPU_DUPLEX_KEY) is False:
             reason = "disabled in the Thinker additional_config"
         elif not current_omni_platform.is_npu():
             reason = "requires Ascend"
-        elif not full_pipeline:
+        elif (
+            self._pipeline_config is None
+            or self._pipeline_config.model_type != "minicpmo_4_5"
+            or not local_full_pipeline
+            or len(stages) != 3
+            or {stage.model_stage for stage in stages} != {"llm", "tts", "code2wav"}
+        ):
             reason = "requires all three local stages"
         elif not device.isdecimal() or any(
             stage.runtime_config.num_replicas != 1
@@ -1163,7 +1144,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
             self._configure_colocated_thinker_graphs(thinker, int(device))
         else:
-            logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
+            logger.info("MiniCPM-o colocated duplex preparation disabled: %s", reason)
 
     @staticmethod
     def _configure_colocated_thinker_graphs(thinker: StageConfigType, device: int) -> None:
@@ -1195,6 +1176,25 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             error_cls=MiniCPMO45ClientRuntimeConfigError,
         )
 
+    async def _prepare_first_append_context(
+        self,
+        runtime: dict[str, object],
+        *,
+        config: DuplexSessionConfig,
+        model_config: ModelConfig | None,
+        tokenizer: PreTrainedTokenizerBase | None,
+        initial_user_text: object,
+        ref_sample_count: int | None,
+    ) -> None:
+        """Budget the model-specific session template using the normalized reference length."""
+        _apply_first_append_context_tokens(
+            runtime,
+            tokenizer=tokenizer,
+            instructions=config.instructions,
+            initial_user_text=initial_user_text,
+            ref_sample_count=ref_sample_count,
+        )
+
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
     ) -> dict[str, object]:
@@ -1216,11 +1216,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             runtime_config["initial_user_text"] = initial_user_text
         tokenizer = await self._tokenizer_for(model_config)
         runtime_config[TOKENIZER_KEY] = _tokenizer_key(model_config)
-        if self.data_plane.thinker_only:
-            backend = getattr(tokenizer, "backend_tokenizer", None)
-            if not isinstance(backend, Tokenizer):
-                raise DuplexRuntimeConfigError("MiniCPM-o Thinker-only output requires a fast tokenizer.")
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if isinstance(backend, Tokenizer):
             self.data_plane.tokenizer = backend
+        elif self.data_plane.thinker_only:
+            raise DuplexRuntimeConfigError("MiniCPM-o Thinker-only output requires a fast tokenizer.")
         _apply_default_scheduler_policy(runtime_config, config=config, tokenizer=tokenizer, model_config=model_config)
         listen_scale, listen_top_k = _duplex_listen_knobs(extra_body)
         runtime_config["duplex_listen_prob_scale"] = listen_scale
@@ -1243,43 +1243,35 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         requests_audio = "audio" in capabilities.resolve_output_modalities(config.modalities)
         default_ref_audio = None
         if ref_audio is None and requests_audio:
-            default_ref_audio = await resolve_default_ref_audio(model_config)
-
-        if ref_audio is None and default_ref_audio is None:
-            if requests_audio:
+            default_ref_audio = await resolve_default_ref_audio(model_config, self.default_prompt_names)
+            if default_ref_audio is None:
+                names = self.default_prompt_names or ("HT_ref_audio.wav",)
+                assets = " or ".join(f"assets/{name}" for name in names)
                 raise MiniCPMO45ClientRuntimeConfigError(
-                    "MiniCPM-o duplex audio output requires ref_audio or the model-bundled assets/HT_ref_audio.wav",
+                    f"MiniCPM-o duplex audio output requires ref_audio or the model-bundled {assets}",
                     code="ref_audio_required",
                 )
-            _apply_first_append_context_tokens(
-                runtime_config,
-                tokenizer=tokenizer,
-                instructions=config.instructions,
-                initial_user_text=initial_user_text,
-                ref_sample_count=None,
-            )
-            config.extra_body = extra_body
-            return runtime_config
 
-        if default_ref_audio is None:
-            wav_np, sr = await resolve_ref_audio(ref_audio, model_config=model_config)
-        else:
-            wav_np, sr = default_ref_audio
-        # torchaudio resampling is CPU work: keep it off the orchestrator loop.
-        wav_np = await asyncio.to_thread(normalize_ref_audio, wav_np, int(sr), target_sr=16000)
-        # Preserve the reference waveform used by the checkpoint's prepare().
-        # Its final samples still condition the encoder even when pooling does
-        # not produce another token. Budget the actual encoder output below.
-        ref_audio_bytes = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
-        runtime_config["ref_audio_data"] = base64.b64encode(ref_audio_bytes).decode("ascii")
-        runtime_config["ref_audio_format"] = "pcm_f32le"
-        runtime_config["ref_audio_sample_rate_hz"] = 16000
-        _apply_first_append_context_tokens(
+        ref_sample_count = None
+        if ref_audio is not None or default_ref_audio is not None:
+            if default_ref_audio is None:
+                wav_np, sr = await resolve_ref_audio(ref_audio, model_config=model_config)
+            else:
+                wav_np, sr = default_ref_audio
+            wav_np = await asyncio.to_thread(normalize_ref_audio, wav_np, int(sr), target_sr=16000)
+            ref_audio_bytes = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
+            runtime_config["ref_audio_data"] = base64.b64encode(ref_audio_bytes).decode("ascii")
+            runtime_config["ref_audio_format"] = "pcm_f32le"
+            runtime_config["ref_audio_sample_rate_hz"] = 16000
+            ref_sample_count = len(wav_np)
+
+        await self._prepare_first_append_context(
             runtime_config,
+            config=config,
+            model_config=model_config,
             tokenizer=tokenizer,
-            instructions=config.instructions,
             initial_user_text=initial_user_text,
-            ref_sample_count=len(wav_np),
+            ref_sample_count=ref_sample_count,
         )
         config.extra_body = extra_body
         config.ref_audio = None

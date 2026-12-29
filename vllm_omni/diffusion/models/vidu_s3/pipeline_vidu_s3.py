@@ -64,6 +64,7 @@ from PIL import Image, ImageOps
 from torch import nn
 from transformers import AutoConfig, AutoTokenizer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
@@ -93,6 +94,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization import ComponentQuantizationConfig
 
 from .conditioning import (
     DacAudioVAE,
@@ -107,7 +109,7 @@ from .conditioning import (
     probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
-from .layers import enable_fp8_linear, enable_sm90_int8
+from .layers import enable_fp8_linear, enable_sm90_int8, validate_online_mxfp8
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -118,6 +120,7 @@ from .utils import (
     is_gpu_device,
     out_of_memory,
     parse_prompt_timeline,
+    resolve_moe_backend,
     same_device,
     watermark_frames,
 )
@@ -195,6 +198,24 @@ def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: s
     return result
 
 
+def _projection_quant_config(
+    config: QuantizationConfig | None, component: str, device: torch.device
+) -> QuantizationConfig | None:
+    """Scope layer overrides to a stage. Only the backbone inherits global defaults."""
+    children = {}
+    if isinstance(config, ComponentQuantizationConfig):
+        root = config.resolve(component) if component == "transformer" else config.component_configs.get(component)
+        children = {k: v for k, v in config.component_configs.items() if k.startswith(f"{component}.")}
+    else:
+        root = config if component == "transformer" else None
+    if root is None and all(value is None for value in children.values()):
+        return None
+
+    scoped = ComponentQuantizationConfig(children, default_config=root) if children else root
+    validate_online_mxfp8(scoped, device, component)
+    return scoped
+
+
 def resolve_avatar_dac_device(
     *,
     device: torch.device,
@@ -221,6 +242,8 @@ def resolve_avatar_dac_device(
 
 
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
+    if current_omni_platform.is_npu():
+        return False
     return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
 
 
@@ -351,8 +374,30 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.text_encoder_sharded = od_config.parallel_config.tensor_parallel_size > 1
         if self.text_encoder_sharded and cfg.get("text_encoder_device") is not None:
             raise ValueError("text_encoder_device requires tensor_parallel_size=1")
-        self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or get_local_device())
+        self.device = get_local_device()
+        self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or self.device)
         self.revision = od_config.revision
+        quant_config = od_config.quantization_config
+        if isinstance(quant_config, ComponentQuantizationConfig):
+            for key, value in quant_config.component_configs.items():
+                if value is not None and key.partition(".")[0] not in ("transformer", "refiner"):
+                    raise ValueError(f"Unsupported Vidu S3 quantization component {key!r}. Use transformer or refiner.")
+        self.backbone_quant_config = _projection_quant_config(quant_config, "transformer", self.device)
+        self.refiner_quant_config = _projection_quant_config(quant_config, "refiner", self.device)
+        backbone_precision = cfg.get("backbone_precision")
+        self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
+        if ("moe_parallel_mode" in cfg or "moe_backend" in cfg) and not variant_str.endswith("-pro"):
+            raise ValueError("Vidu S3 MoE configuration is only supported by Pro")
+        self.moe_backend = resolve_moe_backend(self.moe_parallel_mode, cfg.get("moe_backend"))
+        if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
+            raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
+        if self.moe_backend == "fused" or self.backbone_quant_config is not None:
+            if backbone_precision not in (None, "bf16"):
+                source = "FusedMoE" if self.moe_backend == "fused" else "Vidu S3 online quantization"
+                raise ValueError(f"{source} requires backbone_precision='bf16'")
+            backbone_precision = "bf16"
+        if self.moe_backend == "fused":
+            current_omni_platform.validate_diffusion_moe_local_weights(activation="gelu_no_mul")
         self.model_root = resolve_model_root(str(od_config.model), self.revision, variant_str)
 
         # Cheap metadata read (no tensor load) so task/variant are available
@@ -360,7 +405,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.checkpoint = ViduS3Checkpoint.from_snapshot(
             self.model_root,
             variant_str,
-            backbone_precision=cfg.get("backbone_precision"),
+            backbone_precision=backbone_precision,
             refiner_precision=cfg.get("refiner_precision", "int8"),
             validate=False,
         )
@@ -368,7 +413,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
 
-        self.device = get_local_device()
         raw_dac_device = cfg.get("dac_device")
         if raw_dac_device is None:
             self.dac_device: torch.device | None = None
@@ -661,6 +705,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             device=self.device,
         )
         if self.enable_vae_fast_path:
+            if self.device.type == "npu" and (self.od_config.model_config or {}).get("enable_vae_fast_path") is True:
+                if self.variant == "mini" and self.task == "avatar":
+                    codec.vae._vllm_omni_wan_npu_fast_path = True
+                else:
+                    logger.warning(
+                        "Vidu S3 Ascend VAE fast paths are only supported for avatar-mini; "
+                        "skipping opt-in for variant=%s task=%s",
+                        self.variant,
+                        self.task,
+                    )
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
         return codec
 
@@ -671,9 +725,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             with set_current_diffusion_config(self.od_config):
                 backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
+                    quant_config=self.backbone_quant_config,
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
+                    moe_parallel_mode=self.moe_parallel_mode,
+                    moe_backend=self.moe_backend,
                 )
             if (
                 self.expert_int8_weights
@@ -691,6 +748,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
+                quant_config=self.backbone_quant_config,
                 gemm_backend=self.checkpoint.backbone_precision,
                 device=self.device,
                 task=self.task,
@@ -715,6 +773,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
                 gemm_backend=self.checkpoint.refiner_precision,
+                quant_config=self.refiner_quant_config,
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,
