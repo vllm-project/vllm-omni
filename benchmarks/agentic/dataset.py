@@ -19,7 +19,7 @@ A JSONL file is one object per line::
     {"id": "req-001", "category": "coloring_page",
      "prompt": "Black and white coloring page of ...", "aspect_ratio": "3:4"}
 
-``id``, ``category`` and ``prompt`` are required. Give the shape as
+``category`` and ``prompt`` are required; ``id`` defaults to ``line-<n>``. Give the shape as
 ``aspect_ratio`` ("3:4"), as ``size`` ("896x1152"), or leave it out for square.
 Anything else in the object is carried through in ``meta``, where a scorer can
 read it and the report groups by it — so a team's own dimensions (campaign,

@@ -1180,3 +1180,51 @@ def test_gen_param_values_keep_their_json_type_and_the_summary_has_no_endpoint()
     assert args.gen_param == {"true_cfg_scale": 4.0, "negative_prompt": " "}
     args.dataset_size, args.deadline = 0, None
     assert "base_url" not in summarize([], 1.0, args)
+
+
+def test_a_run_where_every_task_is_partial_still_prints_a_report():
+    """tasks() returns no interval when nothing is fully scorable; the report indexed it anyway."""
+
+    class Args:
+        model, judge_model, seed, num_inference_steps = "m", None, 0, 6
+        guidance_scale, image_seed, gen_param, concurrency = None, 1, {}, 1
+        gpu_hour_price, num_gpus, dataset_size, budget = None, 1, 1, None
+
+    rows = [{"id": "a", "subtype": "coloring_page", "ok": True, "passed": True, "latency_s": 1.0, "digest": "d",
+             "checks_passed": True, "score": {"checks": {"aspect_ratio": True}},
+             "meta": {"task": "t", "step": 1, "task_steps": 2}}]  # fmt: skip
+    report = format_report(summarize(rows, 1.0, Args), Path("/tmp/x"))
+    assert "none fully scorable (1 partly scorable" in report
+
+
+def test_form_fields_are_json_encoded(monkeypatch):
+    import benchmarks.accuracy.common as common
+
+    sent = {}
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [{"b64_json": common.pil_to_base64(Image.new("RGB", (8, 8)))}]}
+
+    def post(url, data=None, **kwargs):
+        sent.update(data)
+        return Response()
+
+    monkeypatch.setattr(common.requests, "post", post)
+    common.VllmOmniImageClient("http://x").generate_image_edit(
+        model="m", prompt="p", images=Image.new("RGB", (8, 8)), width=8, height=8,
+        extra={"flag": True, "nothing": None, "text": "a b"},
+    )  # fmt: skip
+    assert (sent["flag"], sent["nothing"], sent["text"]) == ("true", "null", "a b")
+
+
+def test_shared_results_show_home_paths_as_tilde():
+    from benchmarks.agentic.bench import _without_home
+
+    row = {"id": "a", "meta": {"source_image": str(Path.home() / ".cache" / "x.png"), "step": 1}}
+    assert _without_home(row)["meta"] == {"source_image": "~/.cache/x.png", "step": 1}

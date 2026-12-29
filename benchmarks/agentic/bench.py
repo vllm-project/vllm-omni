@@ -387,7 +387,10 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
         w("  " + "  ".join(f"{k}={v}" for k, v in sorted(summary["gen_param"].items())))
     w(bar)
 
-    if at:
+    if at and not at.get("tasks"):
+        w(f"  AGENT TASKS   none fully scorable ({at.get('partial_tasks', 0)} partly scorable, left out)")
+        w("")
+    elif at:
         lo, hi = at["task_success_95ci"]
         rate, n = at["task_success_rate"], at["tasks"]
         per = at["images_per_task"]
@@ -455,7 +458,7 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
             for val, rate in sorted(vals.items(), key=lambda kv: kv[1]):
                 w(f"      {val:<18} {rate:>5.0%} accepted")
 
-    if at and at["first_failing_step"]:
+    if at and at.get("first_failing_step"):
         w("")
         w("  tasks broke first at")
         w("      " + "   ".join(f"step {k}: {v}" for k, v in list(at["first_failing_step"].items())[:6]))
@@ -594,6 +597,13 @@ def breakdowns(ok: list[dict[str, Any]], max_values: int = 8) -> dict[str, dict[
             for v in values
         }
     return out
+
+
+def _without_home(row: dict[str, Any]) -> dict[str, Any]:
+    """The row with the user's home directory in meta paths shown as ``~``, for sharing."""
+    home = str(Path.home())
+    meta = {k: (v.replace(home, "~", 1) if isinstance(v, str) else v) for k, v in row.get("meta", {}).items()}
+    return {**row, "meta": meta}
 
 
 def _revision() -> str | None:
@@ -766,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
     wall = time.perf_counter() - t0
 
     results.sort(key=lambda r: r["id"])
-    write_json(out / "results.json", {"results": results})
+    write_json(out / "results.json", {"results": [_without_home(r) for r in results]})
     summary = summarize(results, wall, args)
     write_json(out / "summary.json", summary)
     print(format_report(summary, out))

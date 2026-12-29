@@ -187,7 +187,7 @@ class VllmOmniImageClient:
         if system_prompt is not None:
             data["system_prompt"] = system_prompt
         for key, value in (extra or {}).items():
-            data.setdefault(key, str(value))
+            data.setdefault(key, value if isinstance(value, str) else json.dumps(value))
 
         files = [
             (
