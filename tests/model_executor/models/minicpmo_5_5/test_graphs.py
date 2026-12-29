@@ -285,6 +285,22 @@ def test_flow_graph_limit_and_non_tensor_cache_fallback(monkeypatch, mocker):
     run.assert_called_once()
 
 
+def test_flow_graph_round_trips_cache_by_name(monkeypatch, mocker):
+    from vllm_omni.model_executor.models.minicpmo_5_5.causal_graphs import _Flow
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    token, speaker = torch.tensor([1]), torch.tensor([2])
+    cache = {"z": token, "a": speaker}
+    flow = mocker.Mock()
+    flow.inference_chunk.return_value = (token, {"a": token, "z": speaker})
+    wrapped = _Flow(flow)
+    run = mocker.patch.object(wrapped.graphs, "run", side_effect=lambda key, forward, *args: forward(*args))
+    mel, updated = wrapped.inference_chunk(token, speaker, cache, True, 4)
+    assert run.call_args.args[0] == (("z", "a"), True, 4)
+    flow.inference_chunk.assert_called_once_with(token=token, spk=speaker, cache=cache, last_chunk=True, n_timesteps=4)
+    assert mel is token and updated["z"] is speaker and updated["a"] is token
+
+
 def test_vision_graph_guards_grid_divisibility_and_casts_dtype():
     frames = [torch.zeros(3, 14, 14 * 6 * 8, dtype=torch.float32)]
     model = SimpleNamespace(
