@@ -1159,6 +1159,29 @@ def _leaf_steps(steps: list) -> list[dict]:
     return leaves
 
 
+@pytest.mark.parametrize(
+    ("tier", "weekly", "e2e_only", "cancel"),
+    [
+        ("ready", "1", True, False),
+        ("ready", "0", True, True),
+        ("ready", "1", False, True),
+        ("ready", "0", False, True),
+        ("merge", "1", True, True),
+    ],
+)
+def test_only_weekly_ready_e2e_disables_cancel_on_build_failing(
+    monkeypatch: pytest.MonkeyPatch, tier: str, weekly: str, e2e_only: bool, cancel: bool
+) -> None:
+    monkeypatch.setenv("WEEKLY", weekly)
+    job = {"label": "inference", "commands": ["pytest"], "cancel_on_build_failing": True}
+    doc = {"steps": [{"group": "E2E Test", "steps": [job]}]}
+    path = Path(f".buildkite/cuda/test-{tier}.yml")
+    rendered = _render_test_pipeline(doc, changed_files=None, pipeline_path=path, e2e_only=e2e_only)
+    (step,) = _leaf_steps(rendered["steps"])
+    assert step.get("cancel_on_build_failing", False) is cancel
+    assert job["cancel_on_build_failing"] is True
+
+
 def test_nightly_yaml_infers_h100_l4_and_b200(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check B200-only routing and matching card counts for shared nightly jobs."""
     src = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))

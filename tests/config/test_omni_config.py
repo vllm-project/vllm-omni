@@ -841,6 +841,7 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
     args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
     resolved = OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
 
+    assert resolved.supports_local_pd_rotation is True
     assert resolved.scheduler_window_policy == (
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
     )
@@ -2526,6 +2527,7 @@ def test_sub_config_fields_match_structured_scopes():
         "dit_load_aware_config",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
+        "supports_local_pd_rotation",
     }
     vllm_load_fields = {f.name for f in fields(VllmLoadConfig)}
     assert issubclass(OmniStageLoadConfig, VllmLoadConfig)

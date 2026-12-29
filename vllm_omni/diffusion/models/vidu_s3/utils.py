@@ -36,6 +36,18 @@ from vllm_omni.platforms import current_omni_platform
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
 
 
+def resolve_moe_backend(parallel_mode: str, backend: str | None) -> str:
+    if parallel_mode not in ("tp", "ep"):
+        raise ValueError("Vidu S3 moe_parallel_mode must be 'tp' or 'ep'")
+    if backend is None:
+        return "fused" if parallel_mode == "ep" else "native"
+    if backend not in ("native", "fused"):
+        raise ValueError("Vidu S3 moe_backend must be 'native' or 'fused'")
+    if parallel_mode == "ep" and backend != "fused":
+        raise ValueError("Vidu S3 EP requires moe_backend='fused'")
+    return backend
+
+
 def resolve_gpu_device(
     device: str | int | torch.device | None = None,
     *,
