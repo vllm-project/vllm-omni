@@ -15,6 +15,7 @@ import torch
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.errors import LifecycleError, PreflightError
 from vllm_omni.diffusion.weight_management.host.layout import build_layout
+from vllm_omni.diffusion.weight_management.interfaces import HostRequest
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 
@@ -426,3 +427,28 @@ def test_catalog_to_layout_counts_tied_parameters_once():
 def test_local_header_rejects_reserved_metadata_name():
     with pytest.raises(PreflightError, match="reserved"):
         layout((Entry("__metadata__"),))
+
+
+@dataclass
+class HostPlan:
+    """The host request seam required by the actual manager."""
+
+    request: HostRequest
+
+    def host_request(self) -> HostRequest:
+        """Return the fixed local-backend tensor request."""
+        return self.request
+
+
+def test_manager_layout_is_single_assignment():
+    from tests.diffusion.weight_management.fakes import make_startup_context
+    from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
+    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest
+
+    manager = HostWeightManagerImpl(make_startup_context())
+    req = HostRequest((), {}, 0, 0, True)
+    plan = HostPlan(req)
+    expected = ExpectedManifest(1, ())
+    assert manager.layout(plan, expected).local_files == ()
+    with pytest.raises(LifecycleError, match="already computed"):
+        manager.layout(plan, expected)

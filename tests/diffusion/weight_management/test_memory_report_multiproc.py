@@ -60,7 +60,6 @@ def test_two_processes_map_one_file_with_apportioned_pss():
             ready.get(timeout=30)
         assert all(before is not None and after is not None for before, after, _ in snapshots)
         delta = sum(after - before for before, after, _ in snapshots)
-        # Small process bookkeeping and copy-on-write activity can change PSS.
         assert size * 0.75 < delta < size * 1.5
         assert [host["shared"] for _, _, host in snapshots] == [size, size]
         reported.set()

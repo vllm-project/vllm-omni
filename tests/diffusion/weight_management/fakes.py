@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -22,6 +23,9 @@ from vllm_omni.diffusion.weight_management.interfaces import (
 )
 from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.host.cohort import CohortClaim
 
 
 class FakeMemoryPools:
@@ -93,6 +97,14 @@ class FakeElection:
     def __init__(self, rank: int = 0) -> None:
         self.rank = rank
         self.close_count = 0
+
+    def cohort_record(self) -> tuple[CohortClaim, ...]:
+        """No fake host files need a coupled anchor."""
+        return ()
+
+    def complete(self, claims: Sequence[tuple[CohortClaim, ...]]) -> None:
+        """Accept the driver's optional cohort round without acquiring resources."""
+        pass
 
     def record(self) -> dict[str, int]:
         return {"rank": self.rank}

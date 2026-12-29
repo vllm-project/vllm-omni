@@ -447,7 +447,7 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
     digest = hashlib.blake2b(_json(fingerprint), digest_size=16).hexdigest() if files else ""
     if files and reason is not None:
         digest += "/private"
-    # Reserve two 256 MiB fallback buffers until host registration succeeds.
-    staging = max(request.staging_bytes, 512 * 1024**2) if request.units else 0
+    fallback_staging_bytes = 2 * 256 * 1024**2
+    staging = max(request.staging_bytes, fallback_staging_bytes) if request.units else 0
     transient = max(request.transient_bytes, max((entries[name].nbytes for name in selected), default=0))
     return HostLayout(digest, tuple(files), staging, transient, reason is None, reason, tuple(shards))

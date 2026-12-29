@@ -4,6 +4,8 @@
 import ctypes
 import gc
 import mmap
+import os
+import secrets
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,9 +13,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.diffusion.weight_management.fakes import make_startup_context
 from tests.diffusion.weight_management.host.lifecycle import fd_links, fork_check, mapped
 from tests.diffusion.weight_management.host.test_layout import (
     Entry,
+    HostPlan,
     ShardComponentRequest,
     ShardRequest,
     ShardUnitRequest,
@@ -21,8 +25,16 @@ from tests.diffusion.weight_management.host.test_layout import (
 )
 from tests.diffusion.weight_management.host.test_local_storage import final_manifest
 from vllm_omni.diffusion.weight_management.errors import AllocationError, FinalizeError, LifecycleError, WriteError
+from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
+from vllm_omni.diffusion.weight_management.host.record import LocalKey, LocalRecord
 from vllm_omni.diffusion.weight_management.host.shard_storage import ShardHostStorage
 from vllm_omni.diffusion.weight_management.host.sysapi import HostMapping, SysApi
+from vllm_omni.diffusion.weight_management.interfaces import (
+    Elections,
+    RankFingerprints,
+    Topology,
+)
+from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalEntry, FinalManifest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 PAGE = max(4096, mmap.PAGESIZE)
@@ -655,3 +667,131 @@ def test_zero_size_reservation_fails_without_advice_or_export(monkeypatch):
         mapping.__init__(-1, 0, noreserve=True)
     assert mapping._buffer is None
     mapping.close()
+
+
+def mixed_storage(deployment, *, scoped=True, local=True, sysapi=None):
+    entries: tuple[Entry, ...] = (entry("a.shard", PAGE * 4),)
+    units = [ShardUnitRequest("a.shard", "a", "sharded", ("a.shard",))]
+    if local:
+        entries += (entry("a.local", PAGE),)
+        units.append(ShardUnitRequest("a.local", "a", "local", ("a.local",)))
+    expected = ExpectedManifest(1, entries)
+    request = ShardRequest(tuple(units), {"a": ShardComponentRequest("a", 4, 1, "thin")}, staging_bytes=0)
+    manager = HostWeightManagerImpl(make_startup_context(), sysapi=sysapi)
+    plan = manager.layout(HostPlan(request), expected)
+    object.__setattr__(plan, "_bound", True)
+    record = LocalRecord(
+        0, os.getpid(), "host", "boot", LocalKey("boot", (1, 2), (3, 4), (5, 6), os.geteuid()), (), 2**40, "test"
+    )
+    manager.local_record = lambda: record
+    topology = Topology(deployment, scoped, 0, 1, (record,), ())
+    names = ("a.local",) if local else ()
+    fingerprints = (RankFingerprints(0, {"a": "content"}, plan.plan_fingerprint, {}, (), names),)
+    sharing = manager.share_plan(topology, fingerprints)
+    election = manager.elect(sharing)
+    elections = Elections(election, (election.record(),))
+    manager.admit(topology, sharing, elections, plan)
+    try:
+        storage = manager.allocate(plan, sharing, elections)
+    finally:
+        election.close()
+    storage.connect_writer()
+    return storage, expected
+
+
+def write_mixed(storage, expected):
+    tensors = {}
+    entries = []
+    with torch.no_grad():
+        for e in expected.entries:
+            tensor = torch.nn.Parameter(storage.view(e.name), requires_grad=False)
+            tensors[e.name] = tensor
+            if not tensor.is_meta:
+                tensor.fill_(43 if e.name == "a.local" else 59)
+            storage.note_written(e.name)
+            entries.append(
+                FinalEntry(e.name, e.component, e.shape, e.dtype, e.stride, "host", e.name, e.aliases, "self")
+            )
+    manifest = FinalManifest(1, expected.digest(), tuple(entries), _live={k: (v,) for k, v in tensors.items()})
+    storage.seal(manifest)
+    return tensors, manifest
+
+
+@pytest.mark.parametrize("role", ["shared", "private", "none"])
+def test_manager_mixed_local_shard_and_shard_only_ownership(role):
+    storage, expected = mixed_storage(secrets.token_hex(16), scoped=role != "private", local=role != "none")
+    try:
+        assert storage._role == {"shared": "coordinator", "private": "private", "none": "none"}[role]
+        tensors, _ = write_mixed(storage, expected)
+        shard_range = storage.ranges(unit("a.shard", "a.shard"))[0]
+        assert shard_range.mapping.kind == "shard" and shard_range.length == PAGE
+        assert tensors["a.shard"][PAGE : 2 * PAGE].eq(59).all()
+        if role != "none":
+            local_range = storage.ranges(unit("a.local", "a.local"))[0]
+            assert local_range.mapping.kind == ("shared" if role == "shared" else "private")
+            assert tensors["a.local"].eq(43).all()
+            with pytest.raises(LifecycleError, match="mixes"):
+                storage.ranges(unit("mixed", "a.local", "a.shard"))
+        with pytest.raises(LifecycleError, match="unknown"):
+            storage.ranges(unit("unknown", "missing"))
+    finally:
+        storage.close()
+
+
+def test_external_local_waiter_still_materializes_own_private_shard():
+    deployment = secrets.token_hex(16)
+    writer, expected = mixed_storage(deployment)
+    waiter = None
+    try:
+        writer_tensors, _ = write_mixed(writer, expected)
+        waiter, expected = mixed_storage(deployment)
+        assert waiter._role == "waiter"
+        assert waiter.view("a.local").is_meta and not waiter.view("a.shard").is_meta
+        waiter_tensors, _ = write_mixed(waiter, expected)
+        assert waiter_tensors["a.local"].eq(43).all()
+        assert waiter.ranges(unit("a.local", "a.local"))[0].read_only
+        assert not waiter.ranges(unit("a.shard", "a.shard"))[0].read_only
+        assert waiter_tensors["a.shard"].data_ptr() != writer_tensors["a.shard"].data_ptr()
+        writer.close()
+        assert waiter_tensors["a.local"].eq(43).all() and waiter_tensors["a.shard"][PAGE : 2 * PAGE].eq(59).all()
+    finally:
+        if waiter is not None:
+            waiter.close()
+        writer.close()
+
+
+def test_shared_allocation_failure_releases_preallocated_private_shard():
+    class Failing(SysApi):
+        def reserve(self, size):
+            mapping = super().reserve(size)
+            self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping.buffer))
+            return mapping
+
+        def create_memfd(self, key, size):
+            raise OSError("local allocation failed after shard reservation")
+
+    api = Failing()
+    with pytest.raises(AllocationError) as failure:
+        mixed_storage(secrets.token_hex(16), sysapi=api)
+    assert isinstance(failure.value.__cause__, OSError)
+    assert not mapped(api.address)
+
+
+@pytest.mark.parametrize("failure", ["missing", "extra", "duplicate", "binding"])
+def test_composite_validates_complete_host_union_before_seal(failure):
+    storage, expected = mixed_storage(secrets.token_hex(16), scoped=False)
+    tensors = {e.name: storage.view(e.name) for e in expected.entries}
+    for e in expected.entries:
+        storage.note_written(e.name)
+    manifest = final_manifest(expected.entries, tensors)
+    if failure == "missing":
+        manifest.entries = manifest.entries[:1]
+    elif failure == "extra":
+        manifest.entries += (SimpleNamespace(**{**vars(manifest.entries[0]), "name": "unknown"}),)
+    elif failure == "duplicate":
+        manifest.entries += manifest.entries[:1]
+    else:
+        tensors["a.shard"] = tensors["a.shard"].clone()
+    with pytest.raises(FinalizeError):
+        storage.seal(manifest)
+    assert storage._phase == "closed"

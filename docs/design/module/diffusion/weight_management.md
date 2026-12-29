@@ -167,6 +167,48 @@ These APIs leave backend selection unchanged. See
 [RFC #9876, section 4](https://github.com/vllm-project/vllm-omni/issues/9876)
 and `tests/diffusion/weight_management/host/`.
 
+## Host descriptor handoff
+
+`host.protocol` exchanges versioned messages over Linux Unix-domain
+`SOCK_SEQPACKET` sockets. The sender retains its file descriptors. The
+receiver owns newly received descriptors and must close them when done.
+A handoff or producer grant uses ordered batches of up to 64 files. Invalid
+batches release partial results. Forked children close their inherited copies.
+The transport does not elect a writer, verify file contents or map weights.
+
+See `tests/diffusion/weight_management/host/test_protocol.py`.
+
+## Host ownership and admission
+
+Workers exchange local capacity, deployment identity and rank coordinates
+before allocation. Rank zero proposes a fresh startup ID for each replica.
+Workers with matching local kernel identities, content and layouts form
+sharing sets. A representative elects a writer for each set. If a tensor
+parallel write spans multiple sets, the ranks agree on a common startup
+owner before assigning producers. Ineligible local files use private storage.
+Sharded files retain their rank-local intervals.
+
+The host manager counts shared files once per host and includes private
+files, shard pages, cold-start space, staging and transient demand. It uses
+the lowest available capacity reported on that host. With no usable
+observation it logs a warning and skips the capacity check. The replica
+must confirm admission before workers allocate weight storage.
+
+The coordinator distributes disjoint producer grants and seals the local
+files after all assigned writes complete. Waiters validate the final
+manifest and map sealed files read-only. The current owner releases
+listeners, descriptors and mappings on failure or shutdown. If owner
+cleanup fails, subsequent startup in that process is rejected.
+
+For pre-sharded checkpoint binding, callers may supply the selected keys
+and files. If an encoder cannot use those bindings, the DiT retry keeps
+the same choices.
+
+These changes leave the legacy default and CLI unchanged. See
+[RFC #9876, sections 5–11](https://github.com/vllm-project/vllm-omni/issues/9876)
+and the host tests for admission, coupled elections, producer grants and
+multiprocess cleanup.
+
 ## Candidate invariants
 
 ### WM-INV-001: Explicit ownership chain
