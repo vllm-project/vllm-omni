@@ -839,10 +839,10 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkp
     assert codec["codec_chunk_frames"] == 25
     assert vocoder["tts_first_flush_min"] == 8
     assert vocoder["tts_cache_setup"]
-    assert vocoder["tts_causal_cuda_graphs"] is False
-    assert vocoder["tts_warmup_variable_chunks"] is False
-    assert vocoder["tts_flow_fp16"] is False
-    assert vocoder["tts_hift_fp16"] is False
+    assert vocoder["tts_causal_cuda_graphs"] is True
+    assert vocoder["tts_warmup_variable_chunks"] is True
+    assert vocoder["tts_flow_fp16"] is True
+    assert vocoder["tts_hift_fp16"] is True
 
 
 def test_sampling_graph_keeps_policy_history_and_draw_order():

@@ -573,13 +573,17 @@ identical decoded PCM, shape and dtype, even if their `cache_salt` values
 differ. To prevent this reuse, set `duplex_cache_ref_audio: false` in
 the Thinker's `hf_overrides`. This setting is independent of KV prefix caching.
 
-The duplex vocoder runs ten Flow steps and uses FP32 for Flow and HiFT.
-To change the vocoder, edit the Code2Wav stage's `additional_config`
-in a copy of `minicpmo_5_5.yaml` and pass it to `--deploy-config` with
-the `duplex` profile selected. Set `tts_flow_fp16: true` to use FP16 Flow.
-FP16 HiFT requires both `tts_causal_cuda_graphs: true` and `tts_hift_fp16: true`.
-Causal graphs and variable-length warmup are off by default because their
-buffers can exhaust GPU 1. Reduced precision can change the waveform.
+The default duplex vocoder runs ten Flow steps with FP16 Flow and HiFT.
+It enables causal CUDA graphs and warms up variable chunk lengths.
+Reduced precision can change the waveform. Graph buffers share GPU 1
+with the Talker and can exhaust its memory during startup.
+
+To adjust these settings, edit the Code2Wav stage's `additional_config`
+in a copy of `minicpmo_5_5.yaml` and pass it to `--deploy-config`.
+For FP32, set `tts_flow_fp16` and `tts_hift_fp16` to `false`.
+To reduce startup memory, set `tts_warmup_variable_chunks: false`.
+To disable graph capture entirely for the vocoder, set
+`tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
 
 For the previous eight-session, text-only TP2 deployment, set
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`. This runs the BF16 Thinker
