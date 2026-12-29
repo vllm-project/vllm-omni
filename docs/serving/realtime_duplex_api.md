@@ -741,10 +741,12 @@ VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
 
 For high concurrency this command starts four API processes sharing one
 set of stage workers. Keep one API process for realtime duplex.
-Turn mode places the Talker (`gpu_memory_utilization: 0.15`) beside the
-BF16 Thinker (`gpu_memory_utilization: 0.65`) on GPU 0 and requires ~140 GB+
-of memory per GPU (such as H200 or L20X). Two Code2Wav replicas share GPU 1
-with FP16 Flow/HiFT and `token2wav_cfg_rate: 0.25`. Keep vLLM's breakable
+Turn mode gives the BF16 Thinker GPU 0 with `gpu_memory_utilization: 0.93`
+to leave room for its KV cache on an RTX 6000D. The Talker shares GPU 1
+with two Code2Wav replicas running FP16 Flow/HiFT at `token2wav_cfg_rate: 0.25`.
+On larger GPUs such as H200 or L20X, you can restore the previous placement
+by adding `--stage-overrides '{"0":{"gpu_memory_utilization":0.65},"1":{"devices":"0"}}'`
+to the command above. Keep vLLM's breakable
 CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
 the stock `turn` profile. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
 for the graph and synthesis settings.

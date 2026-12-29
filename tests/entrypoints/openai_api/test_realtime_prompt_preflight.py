@@ -2108,8 +2108,6 @@ async def test_response_cancel_during_closing_keeps_the_finished_item() -> None:
     active = connection.session.active_response
     assert active is not None and active.closing, "response should be in its closing phase"
 
-    # The cancel lands while the closing events are still being sent; the
-    # handler waits for them instead of tearing the item out.
     cancel_task = asyncio.create_task(
         connection._handle_response_cancel(
             types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
@@ -2134,17 +2132,34 @@ async def test_response_cancel_during_closing_keeps_the_finished_item() -> None:
 
 
 @pytest.mark.asyncio
-async def test_response_cancel_during_generation_still_cancels() -> None:
-    """Control: a cancel while generation is still running keeps today's semantics."""
+@pytest.mark.parametrize("end_during_abort", [False, True])
+async def test_response_cancel_during_generation_still_cancels(end_during_abort: bool) -> None:
+    """Cancellation must not interrupt response.done if the generator exits during abort."""
     started = asyncio.Event()
+    finish = asyncio.Event()
+    sending_done = asyncio.Event()
+    release_done = asyncio.Event()
 
     async def generate(**kwargs):
         started.set()
-        await asyncio.Event().wait()  # stays in the generation loop
-        yield _text_output("never", [1])
+        await finish.wait()
+        yield _text_output("last", [1], finish_reason="stop")
 
-    websocket = _FakeWebSocket()
+    class _GatedDoneSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            if end_during_abort and json.loads(message)["type"] == "response.done":
+                sending_done.set()
+                await asyncio.wait_for(release_done.wait(), timeout=5.0)
+            await super().send_text(message)
+
+    async def abort(_request_id: str) -> None:
+        if end_during_abort:
+            finish.set()
+            await asyncio.wait_for(sending_done.wait(), timeout=5.0)
+
+    websocket = _GatedDoneSocket()
     connection = _make_run_connection(websocket)
+    connection.engine.abort = abort
     connection.engine.generate = generate
     response = _ResolvedResponse(
         input=[],
@@ -2167,11 +2182,14 @@ async def test_response_cancel_during_generation_still_cancels() -> None:
     await connection._handle_response_cancel(
         types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
     )
+    if end_during_abort:
+        assert sending_done.is_set()
+        assert not connection._response_task.done()
+    release_done.set()
     await asyncio.wait_for(connection._response_task, timeout=30.0)
     events = _websocket_events(websocket)
     done = [event for event in events if event["type"] == "response.done"]
     assert [event["response"]["status"] for event in done] == ["cancelled"]
-    # A mid-generation cancel keeps the (empty) item in the conversation.
     assert active.item_id in [getattr(item, "id", None) for item in connection.session.items]
 
 

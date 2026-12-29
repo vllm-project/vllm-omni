@@ -2072,27 +2072,14 @@ class OpenAIFullDuplexConnection:
         active = self.session.active_response
         if active is None:
             return True
+        if not active.closing or not self._connected:
+            self._response_cancel_event.set()
+            try:
+                await self.engine.abort(active.request_id)
+            except Exception:
+                logger.exception("Failed to abort request %s", active.request_id)
+
         if active.closing and self._connected:
-            # Generation already finished and only the closing events are
-            # being sent (#12880): cancelling now would tear the finished
-            # item out of the conversation, so step aside instead. A
-            # cancellation entry point (response.cancel, server-VAD
-            # barge-in) returns immediately: the turn finishes on its own,
-            # and parking the receive loop behind a possibly stuck closing
-            # send would keep a queued disconnect from reaching _cleanup's
-            # teardown. A replacement response.create does need to know the
-            # turn actually committed before supplanting it -- returning
-            # immediately would replace active_response while the closing
-            # events are still being sent, so the old task's
-            # _mark_terminal_response no longer matches (first
-            # response.done lost) and its exit clears active_response from
-            # under the new response (second response never starts,
-            # response.cancel_not_active, prompt missing the finished
-            # item). Its wait is bounded because handle_connection awaits
-            # each dispatch before reading again. shield() keeps the
-            # closing task running even if the enclosing dispatch itself
-            # is cancelled; a disconnect takes _cleanup's path instead,
-            # where _connected is already False.
             if not wait_for_closing:
                 return True
             task = self._response_task
@@ -2107,18 +2094,6 @@ class OpenAIFullDuplexConnection:
                     # down with it.
                     pass
             return True
-        self._response_cancel_event.set()
-        # engine.abort() tears down orchestrator/stage-pool bookkeeping for
-        # the request, but never pushes a completion sentinel through the
-        # per-request output queue -- so it does NOT by itself unblock
-        # _run_response_inner's `async for output in gen:` loop, which would
-        # otherwise wait on that queue forever. Cancelling the task is what
-        # actually stops it (injects CancelledError at the current await),
-        # which _run_response_inner catches to still emit response.done.
-        try:
-            await self.engine.abort(active.request_id)
-        except Exception:
-            logger.exception("Failed to abort request %s", active.request_id)
         if self._response_task and not self._response_task.done():
             self._response_task.cancel()
             try:
