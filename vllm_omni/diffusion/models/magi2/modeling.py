@@ -1223,6 +1223,8 @@ def _use_mhc_kernels(s: torch.Tensor) -> bool:
 
 
 _XPU_MHC_ROWS = 16384
+_A3_MHC_POST_MIN_ROWS = 8192
+_A3_MHC_POST_CHUNK_ROWS = 256
 
 
 def _mhc_slices(s: torch.Tensor) -> list[slice]:
@@ -1324,6 +1326,27 @@ class Magi2HyperConnection(nn.Module):
             from .layers.npu.mhc_kernels import mhc_post_mix
 
             return mhc_post_mix(s, out, h_post, h_res)
+        if (
+            len(s) >= _A3_MHC_POST_MIN_ROWS
+            and _use_npu_kernels(s)
+            and not torch.is_grad_enabled()
+            and not torch.is_autocast_enabled(s.device.type)
+            and s.shape[1:] == (4, 6144)
+            and s.is_contiguous()
+            and out.dtype == h_post.dtype == h_res.dtype == s.dtype
+            and out.shape == (len(s), 6144)
+            and h_post.shape == s.shape[:2]
+            and h_res.shape == (len(s), 4, 4)
+            and torch.npu.get_device_name(s.device.index).lower().startswith(("ascend910_93", "ascend910c"))
+        ):
+            result = torch.empty(s.shape, dtype=s.dtype, device=s.device)
+            for start in range(0, len(s), _A3_MHC_POST_CHUNK_ROWS):
+                part = slice(start, start + _A3_MHC_POST_CHUNK_ROWS)
+                mixed = torch.einsum("tij,tjc->tic", h_res[part].float(), s[part].float())
+                mixed.add_(torch.einsum("tn,tc->tnc", h_post[part].float(), out[part].float()))
+                result[part].copy_(mixed)
+                del mixed
+            return result
         if len(slices := _mhc_slices(s)) > 1:
             mixed = torch.empty_like(s)
             for part in slices:
