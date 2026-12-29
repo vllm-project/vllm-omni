@@ -27,7 +27,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_prompts_are_encoded_at_their_own_length_when_enabled(monkeypatch, enabled):
+def test_each_prompt_is_encoded_once_at_its_own_length_when_enabled(monkeypatch, enabled):
     monkeypatch.setitem(vars(qwen.envs), "VLLM_BATCH_INVARIANT", enabled)
     seen = []
 
@@ -55,11 +55,11 @@ def test_prompts_are_encoded_at_their_own_length_when_enabled(monkeypatch, enabl
         _extract_masked_hidden=lambda h, m: QwenImagePipeline._extract_masked_hidden(None, h, m),
     )
 
-    embeds, mask = QwenImagePipeline._get_qwen_prompt_embeds(pipeline, ["a", "a b c"], dtype=torch.float32)
+    embeds, mask = QwenImagePipeline._get_qwen_prompt_embeds(pipeline, ["a", "a b c", "a"], dtype=torch.float32)
 
-    assert seen == ([(1, 2), (1, 4)] if enabled else [(2, 4)])
-    assert mask.tolist() == [[1, 1, 0, 0], [1, 1, 1, 1]]
-    assert embeds[..., 0].tolist() == [[1, 2, 0, 0], [1, 2, 3, 4]]
+    assert seen == ([(1, 2), (1, 4)] if enabled else [(3, 4)])
+    assert mask.tolist() == [[1, 1, 0, 0], [1, 1, 1, 1], [1, 1, 0, 0]]
+    assert embeds[..., 0].tolist() == [[1, 2, 0, 0], [1, 2, 3, 4], [1, 2, 0, 0]]
 
 
 @pytest.mark.parametrize("override", [None, "4096"])

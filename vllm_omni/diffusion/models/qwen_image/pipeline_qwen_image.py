@@ -550,11 +550,15 @@ class QwenImagePipeline(
             error_context="after applying the Qwen prompt template",
         )
         if envs.VLLM_BATCH_INVARIANT:
-            split_hidden_states = []
-            for input_ids, attention_mask in zip(txt_tokens.input_ids, txt_tokens.attention_mask, strict=True):
-                input_ids = input_ids[attention_mask.bool()].unsqueeze(0)
-                encoder_hidden_states = self.text_encoder(input_ids=input_ids, output_hidden_states=True)
-                split_hidden_states.append(encoder_hidden_states.hidden_states[-1][0])
+            encoded = {}
+            for text, input_ids, attention_mask in zip(
+                txt, txt_tokens.input_ids, txt_tokens.attention_mask, strict=True
+            ):
+                if text not in encoded:
+                    input_ids = input_ids[attention_mask.bool()].unsqueeze(0)
+                    encoder_hidden_states = self.text_encoder(input_ids=input_ids, output_hidden_states=True)
+                    encoded[text] = encoder_hidden_states.hidden_states[-1][0]
+            split_hidden_states = [encoded[text] for text in txt]
         else:
             encoder_hidden_states = self.text_encoder(
                 input_ids=txt_tokens.input_ids,
