@@ -2,15 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import contextlib
+import errno
 import gc
 import multiprocessing as mp
+import os
 import queue
+import signal
+import sys
 import threading
 import time
 from collections import OrderedDict
 from multiprocessing import shared_memory
 from multiprocessing.connection import Connection
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -268,6 +273,271 @@ def test_diffusion_output_numpy_array_round_trips_through_shm() -> None:
     np.testing.assert_array_equal(output.output, frames)
 
 
+@pytest.fixture
+def video_shm(monkeypatch):
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    monkeypatch.setattr(os, "posix_fallocate", getattr(os, "posix_fallocate", lambda *_: None), raising=False)
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        yield stage
+
+
+def _rgb(value=0, frames=3):
+    return np.full((frames, 384, 384, 3), value, dtype=np.uint8)
+
+
+def _assert_unlinked(name):
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=name)
+
+
+def test_streaming_video_shm_views_survive_later_chunks_and_shutdown(video_shm):
+    held = []
+    for index, frames in enumerate((4, 3, 5)):
+        pixels = _rgb(index, frames)
+        pixels[..., 0] = np.arange(384, dtype=np.uint8)
+        video = pixels[:, :, ::-1, :]
+        video.flags.writeable = False
+        output = DiffusionOutput(output={"payload": [video]}, chunk_index=index, finished=index == 2)
+        pack_diffusion_output_shm(output, video_shm=video_shm)
+        handle = output.output["payload"][0]
+        assert handle["borrow_on_unpack"]
+        unpack_diffusion_output_shm(output)
+        result = output.output["payload"][0]
+        _assert_unlinked(handle["name"])
+        np.testing.assert_array_equal(result, video)
+        held.append((np.asarray(result)[1:, :, :, 1], torch.from_numpy(result)[0, :, :, 2]))
+        del output, result
+        assert (video_shm._pending is not None) == (index != 2)
+    video_shm.close()
+    gc.collect()
+    for index, (view, tensor) in enumerate(held):
+        assert np.all(view == index)
+        assert np.all(tensor.numpy() == index)
+
+
+@pytest.mark.parametrize("nonstreaming", [False, True])
+def test_video_shm_copies_nonstreaming_or_low_space_outputs(video_shm, mocker, nonstreaming):
+    if not nonstreaming:
+        mocker.patch.object(diffusion_ipc.shutil, "disk_usage", return_value=SimpleNamespace(free=0))
+    output = DiffusionOutput(output=_rgb(), finished=nonstreaming)
+    pack_diffusion_output_shm(output, video_shm=video_shm)
+    assert "borrow_on_unpack" not in output.output and video_shm._pending is None
+    unpack_diffusion_output_shm(output)
+    assert output.output.flags.owndata
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_streaming_video_shm_prefetch_and_fallback(video_shm, mocker, retry):
+    if retry:
+        mocker.patch.object(video_shm, "_prepare", side_effect=OSError(errno.ENOSPC, "full"))
+    rgb = _rgb(1)
+    output = DiffusionOutput(output=(rgb, np.ones(300_000, dtype=np.float32)), finished=False)
+    pack_diffusion_output_shm(output, video_shm=video_shm)
+    assert "borrow_on_unpack" not in output.output[1]
+    unpack_diffusion_output_shm(output)
+    np.testing.assert_array_equal(output.output[0], rgb)
+    pending = video_shm._pending
+    assert pending is not None
+    second = DiffusionOutput(output=rgb, chunk_index=1, finished=retry)
+    pack_diffusion_output_shm(second, video_shm=video_shm)
+    handle = second.output
+    unpack_diffusion_output_shm(second)
+    np.testing.assert_array_equal(second.output, rgb)
+    if retry:
+        assert isinstance(pending.exception(), OSError) and video_shm._pending is None
+    else:
+        prepared = pending.result()
+        assert handle["name"] == prepared.name and prepared.buf is None
+        assert video_shm._pending is not None and video_shm._pending is not pending
+
+
+@pytest.mark.parametrize("enough_space", [False, True])
+def test_streaming_video_shm_large_chunk_uses_available_space(video_shm, mocker, enough_space):
+    rgb = np.empty((12, 1080, 1920, 3), dtype=np.uint8)
+    free = 4 * rgb.nbytes if enough_space else 4 * rgb.nbytes - 1
+    mocker.patch.object(diffusion_ipc.shutil, "disk_usage", return_value=SimpleNamespace(free=free))
+    mocker.patch.object(diffusion_ipc, "_array_to_shm", return_value={})
+    prepare = mocker.patch.object(video_shm, "_prepare")
+    handle = video_shm.pack(rgb, finished=False)
+    video_shm.close()
+    assert handle.get("borrow_on_unpack", False) is enough_space
+    assert prepare.call_args_list == ([mocker.call(rgb.nbytes)] if enough_space else [])
+
+
+@contextlib.contextmanager
+def _video_worker(target, value):
+    ctx = mp.get_context("spawn")
+    reader, writer = ctx.Pipe()
+    worker = ctx.Process(target=target, args=(writer, value))
+    worker.start()
+    writer.close()
+    try:
+        yield reader
+        worker.join(timeout=20)
+        assert worker.exitcode == 0
+    finally:
+        reader.close()
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=5)
+
+
+def _interrupted_video_worker(conn: Connection, during_submit: bool) -> None:
+    """Interrupt either Thread.start or the next chunk's wait for preparation."""
+    waiting = threading.Event()
+    interrupted = threading.Event()
+
+    def terminate(signum, frame):
+        interrupted.set()
+        raise SystemExit(0)
+
+    def prepare(size):
+        if during_submit:
+            waiting.set()
+        else:
+            assert waiting.wait(10)
+            os.kill(os.getpid(), signal.SIGTERM)
+        assert interrupted.wait(10)
+        shm = diffusion_ipc.StreamingVideoSHM._prepare(size)
+        conn.send(shm.name)
+        return shm
+
+    signal.signal(signal.SIGTERM, terminate)
+    rgb = _rgb()
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        stage._prepare = prepare
+        if during_submit:
+            start = threading.Thread.start
+
+            def interrupt_start(thread):
+                start(thread)
+                assert waiting.wait(10)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            with patch.object(threading.Thread, "start", interrupt_start):
+                stage.pack(rgb, finished=False)
+            raise AssertionError("expected SIGTERM during submission")
+        diffusion_ipc._array_from_shm(stage.pack(rgb, finished=False))
+        future = stage._pending
+        assert future is not None
+        result = future.result
+
+        def wait_for_result():
+            waiting.set()
+            return result(timeout=10)
+
+        future.result = wait_for_result
+        stage.pack(rgb, finished=True)
+        raise AssertionError("expected SIGTERM during the wait")
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fallocate"), reason="requires POSIX prefetch")
+@pytest.mark.parametrize("during_submit", [False, True])
+def test_streaming_video_shm_interrupted_wait_unlinks_unpublished_segment(during_submit):
+    with _video_worker(_interrupted_video_worker, during_submit) as reader:
+        assert reader.poll(90)
+        name = reader.recv()
+    _assert_unlinked(name)
+
+
+def test_streaming_video_shm_thread_start_failure_disables_prefetch(video_shm, mocker):
+    rgb = _rgb(1)
+    prepare = mocker.spy(video_shm, "_prepare")
+    with patch.object(threading.Thread, "start", side_effect=RuntimeError("cannot start thread")):
+        first = video_shm.pack(rgb, finished=False)
+    second = video_shm.pack(rgb, finished=False)
+    for handle in (first, second):
+        np.testing.assert_array_equal(diffusion_ipc._array_from_shm(handle), rgb)
+    video_shm.close()
+    prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("failed_prefetch", [False, True])
+def test_streaming_video_shm_enospc_precedes_copy(video_shm, mocker, failed_prefetch):
+    rgb = _rgb()
+    reserve = mocker.patch.object(os, "posix_fallocate", side_effect=OSError(errno.ENOSPC, "full tmpfs"))
+    copy = mocker.spy(np, "copyto")
+    allocate = mocker.spy(shared_memory, "SharedMemory")
+    if failed_prefetch:
+        video_shm._prefetch(rgb.nbytes)
+    output = DiffusionOutput(output=rgb, chunk_index=1)
+    with pytest.raises(OSError) as exc:
+        pack_diffusion_output_shm(output, video_shm=video_shm)
+    assert exc.value.errno == errno.ENOSPC and output.output is rgb
+    copy.assert_not_called()
+    assert reserve.call_count == 1 + int(failed_prefetch)
+    _assert_unlinked(allocate.spy_return.name)
+
+
+@pytest.fixture
+def prepared_segment(video_shm):
+    diffusion_ipc._array_from_shm(video_shm.pack(_rgb(frames=6), finished=False))
+    prepared = video_shm._pending.result(timeout=5)
+    yield prepared
+    assert video_shm._pending is None and prepared.buf is None
+    _assert_unlinked(prepared.name)
+
+
+def test_streaming_video_shm_close_retries_after_unlink(video_shm, prepared_segment):
+    prepared_segment.close()
+    prepared_segment.unlink()
+    video_shm.close()
+
+
+@pytest.mark.parametrize("tail", ["small", "inline", "audio", "aborted", "error"])
+def test_streaming_video_shm_discards_unused_reservation(video_shm, prepared_segment, tail):
+    rgb = _rgb(1)
+    output = {
+        "small": DiffusionOutput(output=rgb, chunk_index=1),
+        "inline": DiffusionOutput(output=rgb[:1], chunk_index=1),
+        "audio": DiffusionOutput(output=np.ones(300_000, dtype=np.float32), chunk_index=1),
+        "aborted": DiffusionOutput(aborted=True, finished=False),
+        "error": DiffusionOutput(error="failed", finished=False),
+    }[tail]
+    pack_diffusion_output_shm(output, video_shm=video_shm)
+    if tail == "small":
+        if sys.platform == "linux":
+            assert output.output["name"] == prepared_segment.name
+        with contextlib.closing(shared_memory.SharedMemory(name=output.output["name"])) as mapping:
+            assert mapping.size == rgb.nbytes
+    unpack_diffusion_output_shm(output)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux shrinks a prepared segment")
+def test_streaming_video_shm_shrink_failure_does_not_publish(video_shm, prepared_segment, mocker):
+    rgb = _rgb()
+    output = DiffusionOutput(output=rgb, chunk_index=1)
+    mocker.patch.object(os, "ftruncate", side_effect=OSError("shrink failed"))
+    with pytest.raises(OSError, match="shrink failed"):
+        pack_diffusion_output_shm(output, video_shm=video_shm)
+    assert output.output is rgb
+
+
+def _video_producer(conn: Connection, value: int) -> None:
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        for i in range(3):
+            conn.send(stage.pack(_rgb(value + i), finished=i == 2))
+            assert conn.poll(90) and conn.recv() == i
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fallocate"), reason="requires POSIX prefetch")
+def test_streaming_video_shm_concurrent_producers_with_slow_reader():
+    held = []
+    with _video_worker(_video_producer, 0) as first, _video_worker(_video_producer, 10) as second:
+        readers = (first, second)
+        for i in range(3):
+            assert all(reader.poll(90) for reader in readers)
+            for rank, reader in enumerate(readers):
+                handle = reader.recv()
+                assert handle["borrow_on_unpack"]
+                held.append((diffusion_ipc._array_from_shm(handle)[:, :, ::2], rank * 10 + i))
+                _assert_unlinked(handle["name"])
+            for reader in readers:
+                reader.send(i)
+    for view, value in held:
+        assert np.all(view == value)
+
+
 def test_numpy_object_array_stays_inline() -> None:
     values = np.empty(200_000, dtype=object)
     values[:] = "safe-to-pickle"
@@ -314,8 +584,8 @@ def test_numpy_packing_failure_unlinks_all_allocations(
     segments = []
     real_new_shm_array = diffusion_ipc._new_shm_array
 
-    def track_allocation(shape, dtype):
-        shm, array, handle = real_new_shm_array(shape, dtype)
+    def track_allocation(shape, dtype, shm=None):
+        shm, array, handle = real_new_shm_array(shape, dtype, shm)
         segments.append(shm)
         return shm, array, handle
 

@@ -70,6 +70,7 @@ def adapter(monkeypatch):
         used_len=14, video_spans=None, image_spans=None, prefix_len=6, latent_shape=(2, 2, 2)
     )
     rf = SimpleNamespace(precision="bf16", sparse_type="rf_v3", bsa_backend="eagle", sparsity=0.8, image_sparsity=0.0)
+    rf.grouped = False
     rf.parallel = MindIEParallelConfig()
     adapter.impl = SimpleNamespace(rainfusion=rf, softmax_scale=0.125, _resolve_plan=lambda metadata: adapter.plan)
     adapter.attention = Attention.__new__(Attention)

@@ -32,8 +32,12 @@ def test_talker_sampler_supports_upstream_dummy_sampler_profiling():
 
     device, vocab = torch.device("cuda"), 6562
     reqs = RequestState(4, 64, 64, 0, vocab, device)
-    wrapped = _install_mrv2_talker_sampler(Sampler(VllmConfig(), 4, vocab, device, reqs), _talker(max_reqs=4))
+    vllm_config = VllmConfig()
+    wrapped = _install_mrv2_talker_sampler(Sampler(vllm_config, 4, vocab, device, reqs), _talker(max_reqs=4))
     runner = GPUModelRunner.__new__(GPUModelRunner)
+    # maybe_reserve_topk_topp_workspace() reads the runner's config; the Talker is not speculative,
+    # so the default VllmConfig's ``speculative_config=None`` is the right shape here.
+    runner.vllm_config = vllm_config
     runner.sampler = wrapped
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
     runner.input_buffers = InputBuffers(4, 64, device)
