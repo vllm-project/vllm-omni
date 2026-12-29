@@ -24,7 +24,7 @@ const targetTool = {
   },
 }
 
-export function sessionConfig(model, task, mic = false, speak = false) {
+export function sessionConfig(model, task, {mic = false, speak = false, forecast = true} = {}) {
   const realtime = mic || speak
   const voice = task
     ? '语音优先。画面“确认口令”表示用户已说完，调用 set_target。只转写刚听到的中文口令，不要抄画面文字。保留用户说的水果和颜色，忽略之前的任务。'
@@ -33,7 +33,9 @@ export function sessionConfig(model, task, mic = false, speak = false) {
     model, modalities: speak ? ['text','audio'] : ['text'], temperature: 0,
     instructions: '你正在实时玩切水果。'
       + (mic ? voice : '当前任务：' + (task || '等待指定水果或颜色') + '。')
-      + '每帧以画面顶部最新的“只切”指令为准。颜色只看完整果实的外皮，忽略叶片。匹配任一指定目标且未被排除时，调用 click 点击水果中心。优先点击接近最高处的目标。固定网格的白字是格子中心坐标(x,y)，每格宽高200，参考最近的白字估算水果中心坐标。每帧最多点击一次。'
+      + '每帧以画面顶部最新的“只切”指令为准。颜色只看完整果实的外皮，忽略叶片。'
+      + (forecast ? '找到符合目标的水果，读取它身上黑底白字的两个数字，左边是x，右边是y，原样填入 click(x,y)。数字已预估移动后的点击位置。每帧只点击一个目标，看不到符合目标的带数字水果就等待。'
+        : '匹配任一指定目标且未被排除时，调用 click 点击水果中心。优先点击接近最高处的目标。固定网格的白字是格子中心坐标(x,y)，每格宽高200，参考最近的白字估算水果中心坐标。每帧最多点击一次。')
       + '切完立刻看下一帧，连续出刀，不用等待确认。其他水果和炸弹都跳过，没有目标就等待。'
       + (speak ? '每次 set_target 成功后，只说一次“好，只切”加上新目标，随后静默操作。禁止解说游戏。' : '只调用工具，不要说话。'),
     input_audio_format: 'pcm16', sample_rate_hz: 16000, turn_detection: null,
@@ -49,13 +51,14 @@ export function sessionConfig(model, task, mic = false, speak = false) {
 }
 
 export class RealtimePlayer {
-  constructor({endpoint, model, task, snapshot, onReady, onCall, onTarget, onError, onListening, playback}) {
+  constructor({endpoint, model, task, snapshot, onReady, onCall, onTarget, onError, onListening, playback, forecast = true}) {
     Object.assign(this, {endpoint, model, task, snapshot, onReady, onCall, onTarget, onError, onListening, playback})
     this.seen = new Set()
     this.audio = []
     this.seq = 0
     this.completed = 0
-    this.clickableFrames = new Set()
+    this.clickableFrames = new Map()
+    this.leadSeconds = forecast ? .5 : null
     this.voiceUntil = 0
     this.voiceFrame = 0
     if (playback) this.reply = new SpokenReply(playback, e => this.send(e), seq => seq + ROUND)
@@ -75,7 +78,7 @@ export class RealtimePlayer {
       if (this.closed) return
       const socket = this.socket = new WebSocket(url)
       this.timeout = setTimeout(() => this.fail('连接超时，请确认模型服务已就绪'), 18000)
-      const session = sessionConfig(this.model, this.task, mic, !!this.playback)
+      const session = sessionConfig(this.model, this.task, {mic, speak: !!this.playback, forecast: this.leadSeconds !== null})
       this.inputClock = session.extra_body.clock === 'input'
       socket.onopen = () => this.send({type: 'session.update', session})
       socket.onmessage = e => {
@@ -164,9 +167,10 @@ export class RealtimePlayer {
     this.reply?.expire(this.seq)
     const goal = this.voiceUntil ? '确认口令' : this.task
     const hideBoard = this.speaking || (voiced && this.task)
-    const frame = hideBoard ? null : this.snapshot(goal)
+    const captured = performance.now()
+    const frame = hideBoard ? null : this.snapshot(goal, this.leadSeconds)
     this.seq++
-    if (frame && this.task && !this.voiceUntil && !this.warming) this.clickableFrames.add(this.seq)
+    if (frame && this.task && !this.voiceUntil && !this.warming) this.clickableFrames.set(this.seq, captured)
     this.send(observation(this.seq, frame, pcm))
   }
 
@@ -206,9 +210,18 @@ export class RealtimePlayer {
     } else if (!this.task || this.voiceUntil) result = {ok:false, error:'awaiting_target', task:this.task}
     else {
       const point = parseClick(item)
+      const index = this.completed + 1
+      const captured = this.clickableFrames.get(index)
       if (!point) result = {ok:false, error:'invalid_call'}
-      else if (!this.clickableFrames.delete(this.completed + 1)) result = {ok:false, error:'stale_frame'}
-      else result = this.onCall(point)
+      else if (captured === undefined) result = {ok:false, error:'stale_frame'}
+      else {
+        this.clickableFrames.delete(index)
+        if (this.leadSeconds !== null) {
+          const delay = (performance.now() - captured) / 1000
+          this.leadSeconds = .7 * this.leadSeconds + .3 * Math.min(delay, 1.5)
+        }
+        result = this.onCall(point)
+      }
     }
     this.answer(item, result)
   }

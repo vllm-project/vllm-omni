@@ -29,7 +29,7 @@ export function sessionConfig({model, playback, mic = false}) {
     ...(playback ? {playback_commit_policy: 'ack_only', overlap_policy: 'listen_only'} : {}),
     input_audio_format: 'pcm16', audio: {input: {sample_rate_hz: 16000}},
     instructions: '你正在实时玩2048。每张 AUTO 图都必须立刻调用一次 click，连续操作，不要等待。'
-      + '看棋盘选择能移动或合并的方向，点击底部对应按钮。每个按钮上印着方向和中心坐标，读取 x 和 y 两个整数作为 click 的两个参数。每一帧只调用一次 click。'
+      + '看棋盘选择能移动或合并的方向，点击底部对应按钮。只能点击最下方印有 x 和 y 的白色方向按钮，不要点击棋盘中的数字或灰色按钮。读取按钮上的 x 和 y 两个整数，作为 click 的两个参数。每一帧只调用一次 click。'
       + '工具返回后立即观察下一张图并再次点击，无法移动时换一个方向。'
       + (mic ? '语音优先。看到 LISTEN 等待，看到 VOICE 必须调用 command 执行最新口令。指定方向时 action 填 click，x 和 y 填该方向按钮上标出的坐标。自己玩填 auto，停下或我来填 pause，快点填 faster，慢点填 slower。' : '')
       + (playback ? '只有 command 执行后用中文简短确认一次。自动走棋只调用工具。' : '只调用工具，不要说话。'),

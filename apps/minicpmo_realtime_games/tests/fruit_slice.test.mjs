@@ -20,6 +20,21 @@ test('AI opens on one visible fruit matching the requested target', () => {
   assert(r.tap({x:fruit.x,y:fruit.y}).ok)
 })
 
+test('a projected point only hits when the fruit actually reaches it', () => {
+  const round = new Round('ai', 0, () => {})
+  round.next = 30
+  round.fruits = [{kind:0, id:1, flight:6, start:0, x0:.5, drift:.1, apex:.3, spin:0}]
+  round.step(.6, 1230, 810)
+  const [fruit] = round.fruits
+  const previous = {x:fruit.x, y:fruit.y}
+  const aim = round.position(fruit, round.elapsed + .6)
+  assert.equal(round.tap(aim).error, 'miss')
+  round.step(.6, 1230, 810)
+  assert.deepEqual({x:fruit.x, y:fruit.y}, aim)
+  assert.equal(round.tap(previous).error, 'miss')
+  assert(round.tap(aim).ok)
+})
+
 test('off-target calls never slice, score or consume IDs, including across switches', () => {
   const sliced = []
   const r = new Round('ai', -1, f => sliced.push(f.id))
@@ -195,7 +210,9 @@ test('tools are fixed at creation, validate arguments and settle only once', () 
   assert.equal(config.extra_body.clock, 'input')
   assert(!('unit_receipts' in config.extra_body))
   assert(config.instructions.includes('只切苹果'))
-  assert(!sessionConfig('model','只切苹果',true).instructions.includes('只切苹果'))
+  assert(config.instructions.includes('预估'))
+  assert(sessionConfig('model','只切苹果',{forecast:false}).instructions.includes('固定网格'))
+  assert(!sessionConfig('model','只切苹果',{mic:true}).instructions.includes('只切苹果'))
   assert.deepEqual(config.tools[0].parameters.required, ['x','y'])
   const item = {type:'function_call',call_id:'fc_1',name:'click',arguments:'{"x":70,"y":505}'}
   assert.deepEqual(parseClick(item),{x:70,y:505})
@@ -221,7 +238,7 @@ test('tools are fixed at creation, validate arguments and settle only once', () 
 
 test('voice target changes require a microphone, recent audio and a valid fruit name', () => {
   const targets = []
-  const config = sessionConfig('model','',true,true)
+  const config = sessionConfig('model','',{mic:true,speak:true})
   assert.deepEqual(config.tools.map(t => t.name), ['click','set_target'])
   assert.deepEqual(config.tools[1].parameters.required, ['words', 'fruit'])
   assert.deepEqual(config.modalities,['text','audio'])
@@ -510,6 +527,32 @@ test('PCM voice chunks queue in order and interrupted audio is never acknowledge
   assert.equal(nodes[2].onended,null)
 })
 
+test('only a fresh click adjusts the next frame forecast and the click point stays unchanged', t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  const leads = [], points = []
+  const player = new RealtimePlayer({task:'只切苹果',
+    snapshot:(_,lead) => { leads.push(lead); return 'JPEG' },
+    onCall:point => { points.push(point); return {ok:false,error:'miss'} }})
+  player.socket = {bufferedAmount:0}
+  player.send = () => {}
+  const click = call_id => player.receive({type:'response.function_call_arguments.done', name:'click',
+    call_id, arguments:'{"x":123,"y":456}'})
+  player.observe()
+  now = 800
+  click('first')
+  now = 4000
+  click('duplicate')
+  player.observe()
+  player.invalidateClicks()
+  player.finishFrames(1)
+  click('stale')
+  player.observe()
+  assert.deepEqual(points, [{x:123,y:456}])
+  assert(leads[0] < leads[1] && leads[1] < .8)
+  assert.equal(leads[1], leads[2])
+})
+
 test('silent play waits for the matching receipt and samples the latest board', () => {
   const sent = []
   const player = new RealtimePlayer({task:'只切西瓜', snapshot:task=>task})
@@ -533,7 +576,7 @@ test('silent play waits for the matching receipt and samples the latest board', 
     [[1000,'只切西瓜'],[2000,'只切苹果'],[3000,'只切苹果']])
   assert(sent.every(e=>Buffer.from(e.audio,'base64').equals(Buffer.alloc(32000))))
   for (const speak of [false,true]) {
-    const options = sessionConfig('model','只切苹果',true,speak).extra_body
+    const options = sessionConfig('model','只切苹果',{mic:true,speak}).extra_body
     assert.equal(options.force_listen_count, speak ? ROUND+1 : ROUND)
     assert.equal(options.unit_receipts, true)
     assert(!('clock' in options))

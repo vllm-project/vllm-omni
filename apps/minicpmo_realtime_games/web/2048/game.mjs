@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import {agentClick, clickAt} from '../click.mjs';
-import {newGame, play} from './board.mjs';
+import {legalMoves, newGame, play} from './board.mjs';
 import {Player} from './realtime.mjs';
 import {Microphone} from '../microphone.mjs';
 import {VoicePlayback} from '../playback.mjs';
@@ -85,6 +85,10 @@ function paint(result) {
   $('turns').textContent = game.turns;
   tile($('next'), game.next);
   $('undo').disabled = !previous;
+  const available = result?.available ?? legalMoves(game.cells);
+  for (const button of document.querySelectorAll('[data-dir]')) {
+    button.disabled = !available.includes(button.dataset.dir);
+  }
   if (animate && result.points) {
     $('gain').textContent = '+' + result.points;
     $('gain').animate({opacity: [1, 0], translate: ['0 0', '0 -28px']}, 650);
@@ -116,11 +120,12 @@ function snapshot(mode) {
     const x = box.left - rect.left, y = box.top - rect.top;
     const cx = x + box.width / 2, cy = y + box.height / 2;
     const css = getComputedStyle(el);
-    pen.fillStyle = css.backgroundColor;
+    pen.fillStyle = el.disabled ? '#b4c9c5' : css.backgroundColor;
     pen.beginPath();
     pen.roundRect(x, y, box.width, box.height, 9);
     pen.fill();
     pen.fillStyle = css.color;
+    if (el.disabled) continue;
     if (button) {
       const center = [cx / rect.width, cy / rect.height].map(v => Math.round(v * 1000));
       pen.font = 'bold 22px sans-serif';

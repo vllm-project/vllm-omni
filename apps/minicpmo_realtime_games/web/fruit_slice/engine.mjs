@@ -68,6 +68,13 @@ export class Round {
     this.wave++
   }
 
+  position(f, elapsed) {
+    const u = (elapsed - f.start) / f.flight
+    const x = Math.max(f.r, Math.min(this.w - f.r, (f.x0 + f.drift * u) * this.w))
+    const y = this.h + f.r - 4 * u * (1 - u) * (this.h * (1 - f.apex) + f.r)
+    return {x, y}
+  }
+
   step(dt, w, h) {
     this.w = w
     this.h = h
@@ -83,11 +90,9 @@ export class Round {
     } else if (this.elapsed >= this.next && this.elapsed < ROUND - .85) this.spawn()
     const r = Math.min(w * (w < h ? .14 : .082), h * (this.hand ? .108 : .129), 132)
     for (const f of this.fruits) {
-      const u = (this.elapsed - f.start) / f.flight
       f.r = r * (f.kind === BOMB ? .82 : 1)
-      f.x = Math.max(f.r, Math.min(w - f.r, (f.x0 + f.drift * u) * w))
-      f.y = h + f.r - 4 * u * (1 - u) * (h * (1 - f.apex) + f.r)
-      f.rotation = f.spin * (u - .4)
+      Object.assign(f, this.position(f, this.elapsed))
+      f.rotation = f.spin * ((this.elapsed - f.start) / f.flight - .4)
       f.visible = f.y < h && f.y > 0
       if (this.mode === 'ai' && f.visible && this.rule?.kinds.includes(f.kind)) this.visibleTargets.add(f.id)
     }

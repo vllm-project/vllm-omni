@@ -100,7 +100,7 @@ enabled microphone input.
 Select **AI 挑战**, choose a fruit, skin color or **自定义组合** (custom
 combination), then select **连接并开始**. Change targets from the top of
 the playfield without losing time or points. **AI 视野** shows the last
-image sent to the model, including the fixed coordinate grid.
+image sent to the model.
 
 Enable **用麦克风实时指挥** to speak a target. If you start without a target,
 the game clock waits for one. After any speech warmup, the browser skips
@@ -121,10 +121,19 @@ button controls game sound effects independently.
 | 红色不要草莓 | Apples only |
 | 再加上绿色 | Add watermelons to the current selection |
 
-The grid labels mark fixed positions in the image. They never follow
-fruit. The game tests the point against the topmost fruit when the click
-arrives. A moving target may have left that point during inference. The
-game rejects bombs and fruit outside the selected target. A new target,
+**预判落点** (on by default) adds aiming hints to the model view. The
+browser projects each visible fruit along its existing trajectory and
+prints the estimated click coordinates on the fruit, including distractors.
+The forecast starts at half a second and adjusts to the observed time
+between capture and a click call. A fruit expected to leave the field
+has no label. Turn this option off before connecting to use a fixed
+coordinate grid and estimate positions visually.
+
+The model chooses a fruit and returns a point. The browser never adjusts
+that point or snaps to a target. The game tests it against the topmost
+fruit at click time. Prediction error, overlap and recognition mistakes
+can still cause misses. The game rejects bombs and fruit outside the
+selected target. A new target,
 speech, resize, pause or a manual click invalidates pending clicks. The
 two offline replays retain the original numbered recordings and do not
 exercise live mouse control.
@@ -154,9 +163,11 @@ The Thinker profile shows **仅文字回应** and still accepts microphone input
 Noise and recognition errors can cause missed or incorrect moves.
 
 During automatic play the browser renders a compact view of the displayed
-tiles and four direction buttons from their on-page positions. Each button
-shows its center coordinates in this view. The model receives no list of
-legal moves. Speech replaces the tiles with a listening or command prompt.
+tiles and four direction buttons from their on-page positions. The page
+disables directions that cannot change the board. In the model view these
+buttons are grey and only enabled buttons show their center coordinates.
+The model still chooses and clicks a button. The client never substitutes
+another direction. Speech replaces the tiles with a listening or command prompt.
 For a spoken direction the model supplies coordinates in `command` and the
 client checks that the button there matches the transcript. Automatic play,
 pause and speed remain voice controls. The game

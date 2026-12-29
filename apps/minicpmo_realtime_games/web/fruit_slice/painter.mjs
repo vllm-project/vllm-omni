@@ -129,7 +129,7 @@ export class Painter {
     this.camera.height = Math.round(this.h*k)
   }
 
-  drawCamera(task) {
+  drawCamera(task, lead) {
     const g = this.camera.getContext('2d')
     const {width, height} = this.camera
     g.drawImage(this.canvas, 0, 0, width, height)
@@ -142,6 +142,24 @@ export class Painter {
         g.translate(f.x,f.y)
         drawNumber(g, f)
         g.restore()
+      }
+    } else if (lead != null) {
+      const size = Math.round(Math.min(width, height) * .041)
+      const half = size * 2.6
+      g.font = 'bold ' + size + 'px sans-serif'
+      g.textAlign = 'center'
+      g.textBaseline = 'middle'
+      for (const f of this.round.fruits) {
+        if (!f.visible || f.kind === BOMB) continue
+        const aim = this.round.position(f, this.round.elapsed + lead)
+        if (aim.y >= this.h) continue
+        const x = Math.max(half, Math.min(width - half, f.x * width / this.w))
+        const y = Math.min(height - size, (f.y + f.r * .54) * height / this.h)
+        const label = Math.round(1000 * aim.x / this.w) + ',' + Math.round(1000 * aim.y / this.h)
+        g.fillStyle = '#102337'
+        g.fillRect(x - half, y - size * .67, half * 2, size * 1.34)
+        g.fillStyle = '#fff'
+        g.fillText(label, x, y, size * 5)
       }
     } else {
       g.strokeStyle = 'rgba(8,42,78,.52)'
@@ -182,8 +200,8 @@ export class Painter {
     }
   }
 
-  snapshot(task) {
-    this.drawCamera(task)
+  snapshot(task, lead) {
+    this.drawCamera(task, lead)
     return this.camera.toDataURL('image/jpeg', .9).split(',')[1]
   }
 

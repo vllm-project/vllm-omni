@@ -13,8 +13,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 playwright = pytest.importorskip("playwright.async_api")
 
 REALTIME = """
-Math.random = () => .5;
+Math.random = () => location.pathname.startsWith('/2048/') ? .99 : .5;
 window.clicks = [];
+const fillText = CanvasRenderingContext2D.prototype.fillText;
+CanvasRenderingContext2D.prototype.fillText = function(text, ...args) {
+  if (/^[0-9]+,[0-9]+$/.test(text)) window.aim = text.split(',').map(Number);
+  fillText.call(this, text, ...args);
+};
 document.addEventListener('click', e => {
   if (!e.isTrusted) clicks.push([e.clientX, e.clientY]);
 }, true);
@@ -64,12 +69,18 @@ async def test_mouse_control(width: int, height: int, scale: int) -> None:
         assert await page.evaluate("socket.result.error") == "miss"
         await page.evaluate("socket.finish()")
         await page.wait_for_function("socket.frame === 2")
+        assert await page.is_disabled('[data-dir="right"]')
+        assert await page.evaluate("socket.click(880, 950, 'disabled').error") == "miss"
+        assert await page.inner_text("#turns") == "0"
+        await page.evaluate("socket.finish()")
+        await page.wait_for_function("socket.frame === 3")
         assert not await page.evaluate("socket.click(1001, 950, 'outside').ok")
         assert await page.evaluate("socket.click(110, 950, 'left').ok")
         assert not await page.evaluate("socket.click(880, 950, 'duplicate').ok")
         assert await page.inner_text("#turns") == "1"
         await page.evaluate("socket.finish()")
-        await page.wait_for_function("socket.frame === 3")
+        await page.wait_for_function("socket.frame === 4")
+        assert await page.is_enabled('[data-dir="right"]')
         await page.click('[data-dir="right"]')
         await page.evaluate("socket.click(110, 950, 'late')")
         assert await page.inner_text("#turns") == "2"
@@ -83,10 +94,12 @@ async def test_mouse_control(width: int, height: int, scale: int) -> None:
         await page.wait_for_function("!document.getElementById('connect').disabled")
         await page.clock.pause_at(await page.evaluate("new Date(Date.now() + 2000).toISOString()"))
         await page.evaluate("document.getElementById('connect').click()")
-        await page.clock.run_for(2200)
-        assert await page.evaluate("socket.click(500, 410, 'center').ok")
-        assert await page.evaluate("socket.click(500, 410, 'again').error") == "stale_frame"
+        await page.clock.run_for(840)
+        x, y = await page.evaluate("window.aim")
+        assert x == 500
+        assert await page.evaluate("socket.click(...aim, 'forecast').ok")
+        assert await page.evaluate("socket.click(...aim, 'again').error") == "stale_frame"
         await page.clock.run_for(50)
         assert await page.inner_text("#score") == "10"
-        assert await page.evaluate("clicks.at(-1)") == [round(width / 2), int((height - 1) * 0.41 + 0.5)]
+        assert await page.evaluate("clicks.at(-1)") == [round(width / 2), int((height - 1) * y / 1000 + 0.5)]
         await browser.close()

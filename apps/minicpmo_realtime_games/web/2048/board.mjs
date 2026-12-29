@@ -65,9 +65,10 @@ export function play(game, direction, random = Math.random) {
   const {cells, points, moves, merged} = result;
   const added = spawn(cells, game.next, random);
   const state = {cells, score: game.score + points, turns: game.turns + 1, next: nextTile(random)};
+  const available = legalMoves(cells);
   return {
-    state, moves, merged, added, points,
+    state, moves, merged, added, points, available,
     won: Math.max(...game.cells) < 2048 && cells.includes(2048),
-    over: !legalMoves(cells).length,
+    over: !available.length,
   };
 }

@@ -202,7 +202,7 @@ function stopAI() {
   ai = null
   connecting = false
   $('connect').textContent = '连接并开始'
-  for (const id of ['demo','voiceDemo','connect','mic','speech','model','endpoint','target']) $(id).disabled = false
+  for (const id of ['demo','voiceDemo','connect','forecast','mic','speech','model','endpoint','target']) $(id).disabled = false
 }
 function showHome() {
   stopAI()
@@ -298,12 +298,12 @@ function start(which, recording = replay) {
   }
   connecting = true
   $('connect').textContent = $('mic').checked ? '正在打开麦克风…' : '连接中…'
-  for (const id of ['demo','voiceDemo','connect','mic','speech','model','endpoint','target']) $(id).disabled = true
+  for (const id of ['demo','voiceDemo','connect','forecast','mic','speech','model','endpoint','target']) $(id).disabled = true
   const client = ai = new RealtimePlayer({
     endpoint: $('endpoint').value.trim(), model: $('model').value.trim(), task,
-    onReady: begin,
-    snapshot: goal => {
-      if (painter) return painter.snapshot(goal)
+    forecast: $('forecast').checked, onReady: begin,
+    snapshot: (goal, lead) => {
+      if (painter) return painter.snapshot(goal, lead)
       $('connect').textContent = '语音模型预热中…'
       const preview = new Painter(field, $('game'))
       preview.draw(new Round('ai', target))
