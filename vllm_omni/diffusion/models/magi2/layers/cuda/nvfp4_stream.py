@@ -72,8 +72,6 @@ def _dequantize_matrix(packed: torch.Tensor, scales: torch.Tensor, weight_scale:
 
 
 def _dequantize_pair(tensors: _Bank, weight_scale: torch.Tensor) -> _Bank:
-    # Both Blackwell layouts already interleave the gate/up rows. The fifth
-    # packed tensor bounds online activation quantization, unused for BF16.
     gate_up, gate_up_scales, down, down_scales, _ = tensors
     return (
         _dequantize_matrix(gate_up, gate_up_scales, weight_scale).view(512, 4096, 512),
@@ -192,7 +190,6 @@ class NVFP4Stream:
     def __init__(self, config: StreamConfig, layers: tuple[int, ...], device: torch.device):
         self.config = config
         self.device = device
-        # FlashInfer's NVFP4 packer multiplies both expert projections by 1024.
         self.weight_scale = torch.full((), 1 / 1024, device=device, dtype=torch.float32) if config.w4a16 else None
         self.paths = [config.root / "experts" / f"layer-{i:02}.safetensors" for i in layers]
         self.offsets = [positions for path in self.paths for positions in _offsets(path)]
@@ -350,7 +347,6 @@ class NVFP4Stream:
                         outputs[rows, heads] = self.run(
                             x[rows, heads].contiguous(), weights, bias, top_k=bank.top_k, route_scale=bank.route_scale
                         )
-                    # Release this 3 GiB BF16 pair before expanding the next one.
                     del weights, tensors
                 finally:
                     self.consumed[index % 2] = compute.record_event()

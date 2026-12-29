@@ -77,7 +77,6 @@ def test_w4a16_scale_tiles_and_nibble_order(width):
     packed = torch.arange(rows * width // 2, dtype=torch.int32).to(torch.uint8).view(rows, -1)
     scales = torch.linspace(0.015625, 448, rows * width // 16).to(torch.float8_e4m3fn)
     scales = scales.view(rows // 128, width // 64, 32, 4, 4)
-    # Index the hardware scale layout by logical row and K block, independent of the unpacker's permutation.
     row = torch.arange(rows)[:, None]
     group = torch.arange(width // 16)[None, :]
     linear = scales.float()[row // 128, group // 4, row % 32, (row // 32) % 4, group % 4]
@@ -151,7 +150,6 @@ def test_striped_cache_and_restart(tmp_path, monkeypatch, preload, host_pairs, w
             for layer in range(2):
                 y = cache.forward(layer, bank, x)
                 assert torch.equal(y, (expected + 8 * layer)[None, :, None].expand_as(y))
-        # Each pair serves three token chunks but is expanded just once per pass.
         assert decoded == (list(range(16)) * 2 if w4a16 else [])
         assert set(cache.gpu) == {7, 15}
         assert set(cache.ram) == ({5, 6, 14} if host_pairs == 3 else set(range(16)) - {7, 15})

@@ -49,6 +49,11 @@ files. The GPU expands one pair of NVFP4 expert weights to BF16 for
 all token chunks, then releases the pair. The weights remain quantized
 on disk and in the caches. W4A16 still has weight quantization error.
 
+The decoder expects FlashInfer's interleaved gate and up rows and a
+packing multiplier of 1024 for both projections. It restores the block
+scale order and applies the inverse multiplier. Only W4A4 uses the
+fifth tensor, which holds the activation bound.
+
 Allow 3 GiB of extra device memory for the pair plus scale conversion
 and allocator overhead. Reduce the expert VRAM budget before enabling
 W4A16 on a memory-constrained GPU. For example, changing the RTX 5090
