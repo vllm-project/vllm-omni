@@ -19,6 +19,7 @@ class DuplexOptions(BaseModel):
     length_penalty: float = Field(1.0, gt=0)
     max_new_speak_tokens_per_chunk: int = Field(20, ge=3)
     force_listen_count: int = Field(0, ge=0)
+    allow_proactive_speech: bool = False
     ls_decision_mode: Literal["binary", "binary_sample"] = "binary"
     ls_speak_threshold: float = Field(0.3, ge=0, le=1)
     slot_protocol: bool = True

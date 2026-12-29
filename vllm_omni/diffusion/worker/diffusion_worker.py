@@ -1663,6 +1663,9 @@ class DiffusionWorker:
         Args:
             level: Sleep level. Level 1 offloads weights, level 2 also saves buffers.
         """
+        backend = getattr(getattr(self, "model_runner", None), "offload_backend", None)
+        if getattr(backend, "retains_resident_storage", False) is True:
+            raise ValueError("Cannot sleep while DLO retains resident layers")
         progress = getattr(getattr(self, "model_runner", None), "_kv_receive_progress", None)
         if progress is not None and progress.submitted:
             raise RuntimeError("Cannot sleep with live native KV prefetch reservations; finish requests first")

@@ -159,11 +159,6 @@ def _load_fp8_routed_experts(
             "triton",
             marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"})],
         ),
-        pytest.param(
-            "triton",
-            marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": "H100"})],
-            id="triton-h100",
-        ),
         # FlashInfer CUTLASS fused MoE is NVIDIA-only and needs SM90/SM100/SM120.
         # Keep it on H100 in the weekly quantization job.
         pytest.param(
@@ -173,11 +168,6 @@ def _load_fp8_routed_experts(
         pytest.param(
             "triton_lora",
             marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"})],
-        ),
-        pytest.param(
-            "triton_lora",
-            marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": "H100"})],
-            id="triton_lora-h100",
         ),
     ],
 )
