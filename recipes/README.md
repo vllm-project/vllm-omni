@@ -53,10 +53,32 @@ Use the [FastH3 family guide](./FastVideo/README.md) to choose a release,
 or go directly to [FastH3 RefOmni Single Card](<./FastVideo/FastH3 RefOmni Single Card.md>)
 for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 
+## MAGI-2
+
+Choose the recipe that matches your checkpoint.
+
+| Checkpoint | Pipeline | Guides |
+| --- | --- | --- |
+| [`sand-ai/MAGI-2`](./SandAI/MAGI-2/README.md) | `Magi2VideoPipeline` | [Recommended NVIDIA setup](./SandAI/MAGI-2/MAGI-2-CUDA.md#recommended-setup) · [Requests](./SandAI/MAGI-2/MAGI-2-requests.md) · [All hardware](./SandAI/MAGI-2/README.md) |
+| [`sand-ai/MAGI-2-preview`](./SandAI/MAGI-2-preview/README.md) | `Magi2Pipeline` | [NVIDIA L20X](./SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md) · [NPU](./SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md) |
+
+### Open the interactive recipe
+
+Open [vLLM Recipes](https://recipes.vllm.ai/) and search for `sand-ai/MAGI-2`.
+Select **Hardware** and **Request Mode** to generate the server and client
+commands. For NVIDIA GPUs, the Docker tab uses `vllm/vllm-omni:magi-2`.
+
+To preview the [recipe YAML](./models/sand-ai/MAGI-2.yaml) locally, follow
+the [renderer instructions](https://github.com/vllm-project/recipes/blob/main/CONTRIBUTING.md#quick-start).
+Point `sources.local.yaml` at this repository’s `recipes/` directory,
+run `pnpm dev` in the renderer and open the `/sand-ai/MAGI-2` path on
+the local URL printed in the terminal.
+
 ## Available Recipes
 
 | Recipe | Task | Hardware |
 | -------- | ------ | ---------- |
+| [ACE-Music-V1-Flash](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACE-Music/ACE-Music-V1-Flash-CUDA.md) | Streaming text-to-music | 1x 96 GB-class NVIDIA GPU (configuration target) |
 | [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
 | [`AURA/AURA_v2-H200.md`](./AURA/AURA_v2-H200.md) | Full-duplex speech + video assistant (Realtime, tool calls) | 1x or 2x H200 141GB |
 | [`Baidu/ERNIE-Image.md`](./Baidu/ERNIE-Image.md) | Text-to-image online serving (ERNIE-Image 8B) | 1x or 2x RTX 4090 24GB |
@@ -84,11 +106,13 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`fishaudio/Fish-Speech-S2-Pro.md`](./fishaudio/Fish-Speech-S2-Pro.md) | Online serving for TTS | 1x A800 80GB |
 | [`Google/Magenta-RealTime-3.md`](./Google/Magenta-RealTime-3.md) | Full-duplex 48 kHz stereo music accompaniment | 1x RTX PRO 6000 Blackwell 96GB |
 | [`Helios/Helios.md`](./Helios/Helios.md) | Text-to-video, image-to-video, and video-to-video generation | 1x NVIDIA H20 |
+| [`GensPI/Vidu-S3-A800.md`](./GensPI/Vidu-S3-A800.md) | Realtime WebSocket streaming for Avatar Mini and Editing Mini | 1x NVIDIA A800 80GB PCIe |
 | [`GensPI/Vidu-S3-AMD.md`](./GensPI/Vidu-S3-AMD.md) | Offline Avatar and Editing, Mini INT8 | 1x AMD Instinct MI325X 256 GiB |
 | [`GensPI/Vidu-S3-Ascend.md`](./GensPI/Vidu-S3-Ascend.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 4x Ascend 910B4 32 GiB (Mini Ulysses, Pro TP4) |
 | [`GensPI/Vidu-S3-B200.md`](./GensPI/Vidu-S3-B200.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 1x NVIDIA B200 180 GiB (Mini) / 4x NVIDIA B200 (Mini CP4, Pro TP4) |
 | [`GensPI/Vidu-S3-H200.md`](./GensPI/Vidu-S3-H200.md) | Realtime WebSocket streaming for Avatar Mini and Editing Mini | 1x NVIDIA H200 |
 | [`GensPI/Vidu-S3-NPU-950DT.md`](./GensPI/Vidu-S3-NPU-950DT.md) | WebSocket streaming for Avatar and Editing, Mini INT8 and Pro W4A8 | 1x Ascend 950DT (Mini) / 4x Ascend 950DT (Pro TP4) |
+| [`GensPI/Vidu-S3-RTX-4090.md`](./GensPI/Vidu-S3-RTX-4090.md) | Offline Avatar and Editing, Mini INT8 (TE on CPU vs `cuda:1`) | 1x or 2x RTX 4090 24GB (SM89) |
 | [`GensPI/Vidu-S3-RTX-5090.md`](./GensPI/Vidu-S3-RTX-5090.md) | Offline Avatar (audio-driven talking head) and Editing (reference-guided video editing), Mini INT8 and Pro W4A8 | 1x RTX 5090 32GB (Mini) / 2x or 4x RTX 5090 (Mini CP, Pro TP4) |
 | [`GensPI/Vidu-S3-RTX-PRO-6000.md`](./GensPI/Vidu-S3-RTX-PRO-6000.md) | Offline Avatar and Editing, Mini INT8 | 1x RTX PRO 6000 Blackwell Server Edition 96GB |
 | [`Gradium/Phonon-31M-EN-RTX3090.md`](./Gradium/Phonon-31M-EN-RTX3090.md) | English default-voice streaming TTS, B=1, TP=1 | 1x RTX 3090 24GB |
@@ -139,8 +163,13 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`mistralai/Voxtral-TTS.md`](./mistralai/Voxtral-TTS.md) | Online serving for TTS | 1x RTX 4090 24GB |
 | [`Robbyant/LingBot-Video.md`](./Robbyant/LingBot-Video.md) | Native dense and MoE text-to-video serving | Dense: 1x L20X; MoE: 1x L20X (~67.7 GiB peak) or 1x RTX 5090 32GB with layerwise offload |
 | [`Runway/Praxis-1.md`](./Runway/Praxis-1.md) | Closed-loop video/action robot policy (DROID single arm, YAM two arms): offline, OpenPI and Positronic serving | 1x NVIDIA H100 80GB |
-| [`SandAI/MAGI-2-preview-L20X.md`](./SandAI/MAGI-2-preview-L20X.md) | Native Preview-stage text/image-to-video-and-audio generation | 1x/4x NVIDIA L20X 140 GiB qualified |
-| [`SandAI/MAGI-2-preview-NPU.md`](./SandAI/MAGI-2-preview-NPU.md) | Online Preview-stage T2VA at 272p | 4x NPU, 112 GiB each; TP1/SP4 eager |
+| [`SandAI/MAGI-2/MAGI-2-CUDA.md`](./SandAI/MAGI-2/MAGI-2-CUDA.md) | MAGI-2 serving configurations and latency by request type | 8x H100, H200, RTX PRO 6000 Blackwell Server Edition, B200 or B300 |
+| [`SandAI/MAGI-2/MAGI-2-B300.md`](./SandAI/MAGI-2/MAGI-2-B300.md) | MAGI-2 online serving and offline generation | 8x NVIDIA B300, native BF16 and Ulysses 8 |
+| [`SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md`](./SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | MAGI-2 BF16, W8A8-FP8 (Block-128) and W4A16 checkpoints on Moore Threads MUSA | MTT S5000 |
+| [`SandAI/MAGI-2/MAGI-2-NPU.md`](./SandAI/MAGI-2/MAGI-2-NPU.md) | MAGI-2 online serving for builds with `Magi2BasePipeline` | 8x Ascend 950DT |
+| [`SandAI/MAGI-2/MAGI-2-XPU.md`](./SandAI/MAGI-2/MAGI-2-XPU.md) | MAGI-2 T2VA with BF16 offload or online MXFP8 experts | 8x Intel® GPU D-series, 160 GB each |
+| [`SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md`](./SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md) | Native Preview-stage text/image-to-video-and-audio generation | 1x/4x NVIDIA L20X 140 GiB qualified |
+| [`SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md`](./SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md) | Online Preview-stage T2VA at 272p | 4x NPU, 112 GiB each; TP1/SP4 eager |
 | [`Robbyant/LingBot-World-2.0.md`](./Robbyant/LingBot-World-2.0.md) | Offline and streaming interactive world generation | 1x H200/B200 or 2x B200 for TP=2 |
 | [`TaoLiveAIGC/TaoMate-H3.md`](./TaoLiveAIGC/TaoMate-H3.md) | Realtime streaming presenter: MiniMax-H3 + TaoMate LoRA on the AR-Diffusion runtime | 2x H200-class FP8 (USP2) or 4x BF16 (USP4) |
 | [`TaoLiveAIGC/TaoMate-R1.md`](./TaoLiveAIGC/TaoMate-R1.md) | Reference-conditioned realtime streaming: MiniMax-H3 Ref2VA + TaoMate-R1 opening/continuation LoRA banks on the AR-Diffusion runtime | 4x 96 GB FP8 (USP4) |
@@ -151,13 +180,16 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`cosmos3/Cosmos3-Edge.md`](./cosmos3/Cosmos3-Edge.md) | T2I / T2V / I2V + action (Physical-AI) generation on the Nemotron-based Edge transformer | 1x GPU (~8 GiB) |
 | [`cosmos3/Cosmos3-Super.md`](./cosmos3/Cosmos3-Super.md) | 64B T2I / T2V / I2V / V2V generation (+ optional audio) / Action policy | 8x H200/H100/A100 / 2x H200 / B300 |
 | [`cosmos3/Cosmos3-Nano-Transfer-Auto-GB200.md`](./cosmos3/Cosmos3-Nano-Transfer-Auto-GB200.md) | Up-to-11-camera AV video generation (T2V / I2V / WSM transfer / view completion), optional joint numeric LiDAR | 1x / 2x (CFG) GB200 186GB, strict Ulysses CP; TP/HSDP configuration-only |
+| [`OpenBMB/MiniCPM-o-4_5-NPU-950DT.md`](./OpenBMB/MiniCPM-o-4_5-NPU-950DT.md) | MiniCPM-o 4.5 text and speech chat and native duplex serving | 1x Ascend 950DT (A5) |
 | [`OpenBMB/MiniCPM-o-4_5.md`](./OpenBMB/MiniCPM-o-4_5.md) | Online full-duplex serving and offline inference for omni multimodal chat (text / image / audio / video → text + 24 kHz speech) | 2x A100/H100 80GB / 3x mid-tier GPU / 8x RTX 4090 24GB |
+| [`OpenBMB/MiniCPM-o-5_5-H100.md`](./OpenBMB/MiniCPM-o-5_5-H100.md) | Realtime duplex with text or speech output | 2x NVIDIA H100 80GB |
 | [`OpenBMB/VoxCPM2.md`](./OpenBMB/VoxCPM2.md) | Online + offline TTS with native AR pipeline (48 kHz, 30+ languages) | 1x RTX 4090 24GB / 1x Ascend 910B3 64GB |
 | [`OpenMOSS/MOSS-TTS.md`](./OpenMOSS/MOSS-TTS.md) | Online + offline multilingual TTS (MOSS-TTS family, 8B) | 1x H100 80GB |
 | [`OpenMOSS/MOSS-TTS-Realtime-RTX5060Ti-16GB.md`](./OpenMOSS/MOSS-TTS-Realtime-RTX5060Ti-16GB.md) | Streaming voice-cloned TTS baseline | 1x RTX 5060 Ti 16GB |
 | [`OpenMOSS/MOSS-TTS-Nano-NPU.md`](./OpenMOSS/MOSS-TTS-Nano-NPU.md) | Online multilingual voice-cloned TTS | 1x Ascend 910B3 64GB |
 | [`Physis-AI/CausVid-Wan.md`](./Physis-AI/CausVid-Wan.md) | Experimental offline Noisy PP / Chunk PP on CausVid Wan 2.1 1.3B | Multi-GPU CUDA (SF: S=1; Latest-KV: S=D+1) |
 | [`Physis-AI/Physis-Same-Step.md`](./Physis-AI/Physis-Same-Step.md) | Experimental Same-Step video on five Physis checkpoints | Multi-GPU CUDA |
+| [`PrunaAI/P-Image-OSS-H100.md`](./PrunaAI/P-Image-OSS-H100.md) | Eight-step 8 MP text-to-image serving | 1x H100 80GB (measured) |
 | [`NVIDIA/Nemotron-Labs-Audex.md`](./NVIDIA/Nemotron-Labs-Audex.md) | TTS / text-to-audio / audio understanding / cascaded S2S (Audex 2B + 30B-A3B) | 1x H100 80GB |
 | [`NVIDIA/NemotronLabs-VoiceChat.md`](./NVIDIA/NemotronLabs-VoiceChat.md) | Offline speech-to-speech voice chat (11B, frame-locked 12.5 Hz, 3-stage thinker/talker/code2wav) | 1x H100 80GB |
 | [`NVIDIA/PersonaPlex-RTX5080-Laptop-16GB.md`](./NVIDIA/PersonaPlex-RTX5080-Laptop-16GB.md) | Live full-duplex speech-to-speech with per-session voice and persona, Stage 0 in FP8 | 1x RTX 5080 Laptop 16GB |
@@ -172,6 +204,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Qwen/Qwen-Image-Edit.md`](./Qwen/Qwen-Image-Edit.md) | Text-guided single-image editing | 1x or 2x H200 141GB |
 | [`Qwen/Qwen-Image-Edit-2511-NPU-A3.md`](./Qwen/Qwen-Image-Edit-2511-NPU-A3.md) | Multi-image edit performance on Atlas 800I A3 at 1024x1024 and 2048x2048 with 1/2/3 condition images (TP1/TP2/SP2/SP4) | 1x Ascend A3 node (16 physical cards; 1/2/4 visible dies) |
 | [`Qwen/Qwen3-Omni.md`](./Qwen/Qwen3-Omni.md) | Online serving for multimodal chat; offline end-to-end text-to-speech on XPU | 1x A100 80GB / 5x Intel Arc Pro B70 32GB |
+| [`Qwen/Qwen3-Omni-NPU-950DT.md`](./Qwen/Qwen3-Omni-NPU-950DT.md) | Online text chat, speech generation and transcription | 3x Ascend 950DT (A5) 96 GiB |
 | [`Qwen/Qwen3-TTS.md`](./Qwen/Qwen3-TTS.md) | Text-to-speech serving (CustomVoice / VoiceDesign / Base) | 1x H100/A100 80GB / 1x AMD MI300X |
 | [`Qwen/Qwen3-TTS-RTX4070TiSUPER.md`](./Qwen/Qwen3-TTS-RTX4070TiSUPER.md) | Text-to-speech serving on a 16 GB consumer card (0.6B CustomVoice) | 1x RTX 4070 Ti SUPER 16GB |
 | [`Qwen/Qwen3-TTS-Ascend910B3.md`](./Qwen/Qwen3-TTS-Ascend910B3.md) | Text-to-speech serving (1.7B CustomVoice / VoiceDesign / Base), qualified on v0.28.0 | 1x Ascend 910B3 64GB |

@@ -1153,6 +1153,27 @@ def test_untyped_four_tuple_is_not_treated_as_encoded_frame_counts():
     assert _minimax_h3_post_process(output) is output
 
 
+def test_split_decoder_rejects_offline_vae_overrides(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as dec
+
+    for comp in ("video_vae", "audio_vae"):
+        od = OmniDiffusionConfig(
+            model=str(tmp_path), additional_config={"offline_quantization": {"components": {comp: str(tmp_path)}}}
+        )
+        with pytest.raises(ValueError, match="require the complete MiniMaxH3Pipeline"):
+            dec.MiniMaxH3DecoderPipeline(od_config=od)
+    monkeypatch.setattr(dec, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(dec, "resolve_minimax_h3_decoder_model_path", lambda *_a, **_kw: str(tmp_path))
+    monkeypatch.setattr(dec, "MiniMaxH3VideoVAE", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(dec, "MiniMaxH3AudioVAE", lambda *_a, **_kw: SimpleNamespace())
+    for cfg in ({"path": str(tmp_path)}, {"components": {"transformer": str(tmp_path)}}):
+        pipe = dec.MiniMaxH3DecoderPipeline(
+            od_config=OmniDiffusionConfig(model=str(tmp_path), additional_config={"offline_quantization": cfg})
+        )
+        assert hasattr(pipe, "video_vae") and hasattr(pipe, "audio_vae")
+
+
 @pytest.mark.parametrize("num_outputs", [1, 2])
 def test_decoder_stage_preserves_preencoded_frame_counts(monkeypatch, num_outputs):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
@@ -2519,6 +2540,7 @@ def test_no_offload_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2540,6 +2562,7 @@ def test_model_offload_uses_hooked_text_encoder_call():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=True,
         enable_layerwise_offload=False,
@@ -2566,6 +2589,7 @@ def test_legacy_layer_offload_preserves_minimax_stage_lifecycle(enable_layerwise
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         diffusion_offload_config=None,
         enable_cpu_offload=False,
@@ -2594,6 +2618,7 @@ def test_layerwise_encoder_selection_releases_text_encoder():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2619,6 +2644,7 @@ def test_layerwise_dit_only_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
     pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
@@ -2875,8 +2901,9 @@ def test_encode_only_does_not_open_lightvae_checkpoint(monkeypatch):
     assert not hasattr(vae.model, "decoder")
 
 
+@pytest.mark.parametrize("policy", [None, True, False])
 @pytest.mark.parametrize("fail_encode", [False, True])
-def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
+def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode, policy):
     from PIL import Image
 
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
@@ -2885,13 +2912,22 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
     input_image = Image.new("RGB", (32, 32))
 
     @contextmanager
-    def track_context(device):
-        assert device == torch.device("cpu")
+    def track_context(device, *, cudnn_tf32):
+        assert device == torch.device("cpu") and cudnn_tf32 is policy
         events.append("enter")
         try:
             yield
         finally:
             events.append("exit")
+
+    @contextmanager
+    def track_fast_options(self, device):
+        assert device == torch.device("cpu")
+        events.append("fast")
+        try:
+            yield
+        finally:
+            events.append("fast_exit")
 
     class FakeModel(torch.nn.Module):
         def __init__(self):
@@ -2900,7 +2936,7 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
             self.parallel_tiling = True
 
         def encode_images(self, image, *, use_fp16_latent):
-            assert events == ["enter"]
+            assert events == ["enter", "fast"]
             assert image is input_image
             assert use_fp16_latent
             events.append("encode")
@@ -2911,12 +2947,14 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
     video_vae = object.__new__(vae_module.MiniMaxH3VideoVAE)
     torch.nn.Module.__init__(video_vae)
     video_vae.model = FakeModel()
+    video_vae.keyframe_encode_cudnn_tf32 = policy
     video_vae.config_dict = {
         "latent_channels": 1,
         "latents_mean": [0.0],
         "latents_std": [1.0],
     }
     monkeypatch.setattr(vae_module, "_minimax_h3_keyframe_encode_context", track_context)
+    monkeypatch.setattr(vae_module.MiniMaxH3VideoVAE, "_fast_encode_options", track_fast_options)
 
     if fail_encode:
         with pytest.raises(RuntimeError, match="encode failed"):
@@ -2925,7 +2963,7 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
         rows = video_vae.encode_image(input_image)
         torch.testing.assert_close(rows, torch.ones(1, 4))
 
-    assert events == ["enter", "encode", "exit"]
+    assert events == ["enter", "fast", "encode", "fast_exit", "exit"]
     assert video_vae.model.parallel_tiling
 
 

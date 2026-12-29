@@ -168,6 +168,11 @@ class OmniPlatform(Platform):
         return SharedMemoryConnector
 
     @classmethod
+    def validate_diffusion_moe_local_weights(cls, *, activation: str) -> None:
+        """Check support for pre-routed local experts without constructing a runner."""
+        raise ValueError("The selected diffusion MoE backend does not support pre-routed local weights")
+
+    @classmethod
     def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:
         """Return a platform runner, or use the upstream diffusion adapter."""
         return None
@@ -595,6 +600,13 @@ class OmniPlatform(Platform):
         """Whether small device tensors may be pickled inline across the diffusion
         IPC queue with their device intact. Platforms that return False have them
         moved to CPU before pickling."""
+        return True
+
+    @classmethod
+    def supports_signal_window_ops(cls) -> bool:
+        """Whether the device implements the window/sinc kernels (torch.kaiser_window,
+        torch.sinc) used to build audio resampling filters. Platforms that return
+        False build those modules/filters on CPU and move them to the device."""
         return True
 
     @classmethod
