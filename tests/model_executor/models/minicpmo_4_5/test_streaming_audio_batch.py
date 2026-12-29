@@ -64,11 +64,11 @@ def test_streaming_graph_unit_must_fit_position_table(mocker):
         StreamingAudioGraphEncoder(encoder, nn.Identity(), nn.Identity(), unit_frames=24, pool_step=1)
 
 
-def _thinker() -> Any:
+def _thinker(*, max_positions: int = 40) -> Any:
     """The audio half of the thinker: real modules and methods, toy sizes."""
     torch.manual_seed(0)
     config = WhisperConfig(num_mel_bins=N_MELS, d_model=32, encoder_layers=2, encoder_attention_heads=2)
-    config.update(dict(encoder_ffn_dim=128, max_source_positions=40, dropout=0.0, attention_dropout=0.0))
+    config.update(dict(encoder_ffn_dim=128, max_source_positions=max_positions, dropout=0.0, attention_dropout=0.0))
     config._attn_implementation = "sdpa"
     thinker = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
     nn.Module.__init__(thinker)
@@ -293,6 +293,37 @@ def test_graph_build_captures_on_cuda(mocker) -> None:
             torch.testing.assert_close(output, saved, rtol=0, atol=0)
         previous_outputs.extend((output, output.clone()) for output in outputs)
     assert replay.call_count > 0
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_bf16_long_audio_graph_matches_fallback_across_cache_reset(mocker) -> None:
+    def build(buckets):
+        model = _thinker(max_positions=1500).cuda().bfloat16()
+        model._enforce_eager = False
+        model.config.duplex_audio_encoder_cuda_graph_cache_buckets = buckets
+        model.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1]
+        assert model.build_streaming_audio_graph_encoder(unit_frames=104)
+        return model
+
+    short = [250, 500, 750, 900]
+    baseline = build(short)
+    extended = build([*short, *range(950, 1450, 50)])
+    replay = mocker.spy(extended._duplex_audio_cuda_graph_encoder, "_replay")
+    fallback = mocker.spy(baseline._duplex_audio_cuda_graph_encoder, "_replay")
+    cache = reference = None
+    rng = torch.Generator().manual_seed(42)
+    for index in range(31):
+        mel = torch.randn((1, N_MELS, 104 if index else 102), generator=rng)
+        extra = dict(prefix_extra_frames=2 if index else 0, suffix_extra_frames=2)
+        (output,), (cache,) = extended.get_audio_embedding_streaming_batch([StreamingAudioChunk(mel, cache, **extra)])
+        (want,), (reference,) = baseline.get_audio_embedding_streaming_batch(
+            [StreamingAudioChunk(mel, reference, **extra)]
+        )
+        assert cache.length == reference.length == (index % 29 + 1) * 50
+        torch.testing.assert_close(output, want, rtol=0, atol=0)
+        torch.testing.assert_close(cache.history(cache.length), reference.history(reference.length), rtol=0, atol=0)
+    assert replay.call_count - fallback.call_count == 10
 
 
 @pytest.mark.cpu

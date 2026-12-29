@@ -195,12 +195,14 @@ def _to_transport_list(value):
     return value
 
 
-def _codec_config(transfer_manager: Any) -> tuple[int, int]:
+def _codec_config(transfer_manager: Any, *, first_chunk: bool = False) -> tuple[int, int]:
     connector = getattr(transfer_manager, "connector", None)
     raw_config = getattr(connector, "config", {}) or {}
     config = raw_config.get("extra", raw_config) if isinstance(raw_config, dict) else {}
     config = config if isinstance(config, dict) else {}
     chunk_frames = int(config.get("codec_chunk_frames", 25))
+    if first_chunk:
+        chunk_frames = int(config.get("codec_first_chunk_frames", chunk_frames))
     left_context_frames = int(config.get("codec_left_context_frames", 3))
     if chunk_frames <= 0 or left_context_frames < 0:
         raise ValueError(
@@ -442,7 +444,9 @@ def tts2code2wav_async_chunk(
         finished = finished or any(token in stop_ids for token in getattr(request, "sampled_token_ids", ()))
     if finished and condition_key is not None:
         record["last_closed_condition"] = condition_key
-    chunk_frames, left_context_frames = _codec_config(transfer_manager)
+    chunk_frames, left_context_frames = _codec_config(
+        transfer_manager, first_chunk=unit_aligned and not state["codec_end"]
+    )
     flush_pending = finished
     if live:
         last_chunk = bool(flush_pending and live_turn_end)
@@ -450,7 +454,16 @@ def tts2code2wav_async_chunk(
         last_chunk = bool(flush_pending and (not native_duplex or turn_end or speech_flush))
     if unit_aligned:
         left_context_frames = 0
-    if not flush_pending and (unit_aligned or len(pending) < chunk_frames):
+        if not flush_pending:
+            if not native_duplex or live or not 13 <= chunk_frames < MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK - 1:
+                return None
+            if state.get("sent_partial"):
+                return None
+            if len(pending) >= chunk_frames:
+                state["sent_partial"] = True
+        else:
+            state.pop("sent_partial", None)
+    if not flush_pending and len(pending) < chunk_frames:
         return None
 
     # Native duplex may hold a sub-minimum tail across a segment boundary until
@@ -1181,6 +1194,8 @@ def llm2tts(
     *,
     unit_aligned: bool = False,
     spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
+    turn_tts_bos_id: int = 151703,
+    turn_tts_end_ids: tuple[int, ...] = (151704, 151645),
 ):
     """Build Talker conditioning for ordinary and full-duplex streaming."""
     if not source_outputs:
@@ -1293,19 +1308,12 @@ def llm2tts(
         if is_native_duplex_handoff and unit_aligned:
             tts_end_ids.discard(special_token_ids.get("tts_pad_token_id"))
 
-        # Plain-chat (use_tts_template) fallback: non-duplex requests do not
-        # surface special_token_ids, so use MiniCPM-o 4.5's fixed boundaries.
         if tts_bos_id is None and not is_native_duplex_handoff:
-            tts_bos_id = 151703
-            tts_end_ids = set(tts_end_ids) | {151704, 151645}
+            tts_bos_id = turn_tts_bos_id
+            tts_end_ids.update(turn_tts_end_ids)
 
         tts_bos_idx = None
-        # For native duplex the resumable prompt folds every earlier unit, so
-        # a <|tts_bos|> from an already-spoken reply can sit mid-prompt; only
-        # a boundary folded as the FINAL prompt token (this unit's decision)
-        # or one inside the current segment may start the slice, or stale
-        # text would be re-handed to the talker on text-less continuations.
-        search_start = max(0, prompt_token_ids_len - 1) if is_native_duplex_handoff else 0
+        search_start = max(0, prompt_token_ids_len - 1)
         for idx_t in range(search_start, len(full_token_ids)):
             if full_token_ids[idx_t] == tts_bos_id:
                 tts_bos_idx = idx_t + 1
