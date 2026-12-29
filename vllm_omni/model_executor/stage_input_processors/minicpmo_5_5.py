@@ -12,7 +12,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5 import TURN_TTS_STOP_IDS
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.units import parse_unit
 
 from .minicpmo_4_5_omni import llm2tts as _llm2tts
-from .minicpmo_4_5_omni import tts2code2wav_async_chunk, tts2code2wav_async_chunk_batch
+from .minicpmo_4_5_omni import tts2code2wav_async_chunk
 
 
 @lru_cache(maxsize=4)
@@ -90,14 +90,4 @@ def tts2code2wav(transfer_manager, multimodal_output, request, is_finished=False
 if hasattr(tts2code2wav_async_chunk, "update_streaming_prompt_for_condition"):
     tts2code2wav.update_streaming_prompt_for_condition = (  # type: ignore[attr-defined]
         tts2code2wav_async_chunk.update_streaming_prompt_for_condition
-    )
-
-
-def tts2code2wav_batch(transfer_manager, pooling_outputs, requests, is_finished):
-    return tts2code2wav_async_chunk_batch(
-        transfer_manager,
-        pooling_outputs,
-        requests,
-        is_finished,
-        unit_aligned=True,
     )

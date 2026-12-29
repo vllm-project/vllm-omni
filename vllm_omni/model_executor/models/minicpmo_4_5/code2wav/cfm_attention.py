@@ -150,12 +150,16 @@ def _attention(
     has_key_tile_end: tl.constexpr = False,
     key_tile_stride: tl.constexpr = 1,
     mask_is_1d: tl.constexpr = False,
+    split_k: tl.constexpr = 1,
+    tiles_per_split: tl.constexpr = 0,
+    partial_l=None,
+    partial_m=None,
 ):
-    b, h, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    b, h, tile_s = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    tile = tile_s // split_k if split_k > 1 else tile_s
+    sk = tile_s % split_k if split_k > 1 else 0
     # Keys and values of a pooled cache live in row ``kv_rows[b]`` of the pool.
-    kv_b = b
-    if has_kv_rows:
-        kv_b = tl.load(kv_rows + b).to(tl.int64)
+    kv_b = tl.load(kv_rows + b).to(tl.int64) if has_kv_rows else b
     rows = tile * block_m + tl.arange(0, block_m)
     ds = tl.arange(0, block_d)
     cols = tl.arange(0, block_n)
@@ -177,7 +181,9 @@ def _attention(
         # Clamp in the caller's units before scaling, including int32 sentinel bounds.
         bound = tl.minimum(tl.maximum(tl.load(key_tile_end + b), 0), max_tiles)
         n_tiles = tl.minimum(bound * key_tile_stride, max_tiles)
-    for start in range(n_tiles):
+    t_start = sk * tiles_per_split if split_k > 1 else 0
+    t_end = tl.minimum(t_start + tiles_per_split, n_tiles) if split_k > 1 else n_tiles
+    for start in range(t_start, t_end):
         keys = start * block_n + cols
         kval = tl.load(
             k + kv_b * kb + h * kh + keys[None, :] * kt + ds[:, None] * kd,
@@ -218,117 +224,22 @@ def _attention(
             prob.to(values.dtype), values, input_precision=precision
         )
         maximum = new_max
-    result = accumulator / tl.where(denominator > 0, denominator, 1.0)[:, None]
-    tl.store(
-        out + ((b * nq + rows[:, None]) * heads + h) * dim + ds[None, :],
-        result,
-        (rows[:, None] < nq) & (ds[None, :] < dim),
-    )
-
-
-@triton.jit
-def _attention_splitk_stage1(
-    q,
-    k,
-    v,
-    mask,
-    kv_rows,
-    partial_o,
-    partial_l,
-    partial_m,
-    qb: tl.constexpr,
-    qh: tl.constexpr,
-    qt: tl.constexpr,
-    qd: tl.constexpr,
-    kb: tl.constexpr,
-    kh: tl.constexpr,
-    kt: tl.constexpr,
-    kd: tl.constexpr,
-    vb: tl.constexpr,
-    vh: tl.constexpr,
-    vt: tl.constexpr,
-    vd: tl.constexpr,
-    mb: tl.constexpr,
-    mt: tl.constexpr,
-    mk: tl.constexpr,
-    heads: tl.constexpr,
-    nq: tl.constexpr,
-    nk: tl.constexpr,
-    dim: tl.constexpr,
-    has_mask: tl.constexpr,
-    has_kv_rows: tl.constexpr,
-    scale: tl.constexpr,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_d: tl.constexpr,
-    split_k: tl.constexpr,
-    tiles_per_split: tl.constexpr,
-    key_tile_end=None,
-    has_key_tile_end: tl.constexpr = False,
-    key_tile_stride: tl.constexpr = 1,
-    mask_is_1d: tl.constexpr = False,
-):
-    b = tl.program_id(0)
-    h = tl.program_id(1)
-    tile_s = tl.program_id(2)
-    q_tile = tile_s // split_k
-    sk = tile_s % split_k
-    kv_b = tl.load(kv_rows + b).to(tl.int64) if has_kv_rows else b
-    rows = q_tile * block_m + tl.arange(0, block_m)
-    ds = tl.arange(0, block_d)
-    cols = tl.arange(0, block_n)
-    queries = tl.load(
-        q + b * qb + h * qh + rows[:, None] * qt + ds[None, :] * qd,
-        (rows[:, None] < nq) & (ds[None, :] < dim),
-        0.0,
-    )
-    maximum = tl.full((block_m,), -float("inf"), tl.float32)
-    denominator = tl.full((block_m,), 0.0, tl.float32)
-    accumulator = tl.full((block_m, block_d), 0.0, tl.float32)
-    max_tiles = tl.cdiv(nk, block_n)
-    n_tiles = max_tiles
-    if has_key_tile_end:
-        bound = tl.minimum(tl.maximum(tl.load(key_tile_end + b), 0), max_tiles)
-        n_tiles = tl.minimum(bound * key_tile_stride, max_tiles)
-    t_start = sk * tiles_per_split
-    t_end = tl.minimum(t_start + tiles_per_split, n_tiles)
-    for start in range(t_start, t_end):
-        keys = start * block_n + cols
-        kval = tl.load(
-            k + kv_b * kb + h * kh + keys[None, :] * kt + ds[:, None] * kd,
-            (keys[None, :] < nk) & (ds[:, None] < dim),
-            0.0,
+    if split_k > 1:
+        base_bh = (b * heads + h) * split_k + sk
+        tl.store(partial_m + base_bh * nq + rows, maximum, rows < nq)
+        tl.store(partial_l + base_bh * nq + rows, denominator, rows < nq)
+        tl.store(
+            out + (base_bh * nq + rows[:, None]) * dim + ds[None, :],
+            accumulator,
+            (rows[:, None] < nq) & (ds[None, :] < dim),
         )
-        score = tl.dot(queries, kval, input_precision="ieee") * scale
-        valid = (rows[:, None] < nq) & (keys[None, :] < nk)
-        if has_mask:
-            if mask_is_1d:
-                keep = tl.load(mask + b * mb + keys * mk, keys < nk, 0)
-                valid = valid & (keep[None, :] != 0)
-            else:
-                keep = tl.load(mask + b * mb + rows[:, None] * mt + keys[None, :] * mk, valid, 0)
-                valid = valid & (keep != 0)
-        score = tl.where(valid, score, -float("inf"))
-        new_max = tl.maximum(maximum, tl.max(score, 1))
-        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        correction = tl.exp(maximum - safe_max)
-        prob = tl.exp(score - safe_max[:, None])
-        denominator = denominator * correction + tl.sum(prob, 1)
-        values = tl.load(
-            v + kv_b * vb + h * vh + keys[:, None] * vt + ds[None, :] * vd,
-            (keys[:, None] < nk) & (ds[None, :] < dim),
-            0.0,
+    else:
+        result = accumulator / tl.where(denominator > 0, denominator, 1.0)[:, None]
+        tl.store(
+            out + ((b * nq + rows[:, None]) * heads + h) * dim + ds[None, :],
+            result,
+            (rows[:, None] < nq) & (ds[None, :] < dim),
         )
-        accumulator = accumulator * correction[:, None] + tl.dot(prob, values, input_precision="ieee")
-        maximum = new_max
-    base_bh = (b * heads + h) * split_k + sk
-    tl.store(partial_m + base_bh * nq + rows, maximum, rows < nq)
-    tl.store(partial_l + base_bh * nq + rows, denominator, rows < nq)
-    tl.store(
-        partial_o + (base_bh * nq + rows[:, None]) * dim + ds[None, :],
-        accumulator,
-        (rows[:, None] < nq) & (ds[None, :] < dim),
-    )
 
 
 @triton.jit
@@ -376,45 +287,29 @@ def _build_sdpa_mask_1d_kernel(
     mk: tl.constexpr,
     nk: tl.constexpr,
     block_k: tl.constexpr,
+    scatter: tl.constexpr = False,
+    rows_ptr=None,
+    active_ptr=None,
 ):
     b = tl.program_id(0)
     ks = tl.arange(0, block_k)
     kmask = ks < nk
     keep = tl.load(mask_ptr + b * mb + ks * mk, kmask, 0) != 0
     any_valid = tl.sum((keep & kmask).to(tl.int32), 0) > 0
+    if scatter:
+        is_active = tl.load(active_ptr + b) != 0
+        tl.store(valid_q_ptr + b, tl.where(is_active & any_valid, 1.0, 0.0))
+        if not is_active:
+            return
+        dst_b = tl.load(rows_ptr + b).to(tl.int64)
+    else:
+        tl.store(valid_q_ptr + b, tl.where(any_valid, 1.0, 0.0))
+        dst_b = b
     # Keep col 0 finite on all-masked query rows so CUTLASS FMHA never produces NaN;
     # valid_q zeroes those rows after attention.
     safe_keep = keep | ((~any_valid) & (ks == 0))
     vals = tl.where(safe_keep, 0.0, -float("inf"))
-    tl.store(sdpa_mask_ptr + b * nk + ks, vals, kmask)
-    tl.store(valid_q_ptr + b, tl.where(any_valid, 1.0, 0.0))
-
-
-@triton.jit
-def _scatter_pool_sdpa_mask_1d_kernel(
-    mask_ptr,
-    rows_ptr,
-    active_ptr,
-    pool_mask_ptr,
-    valid_q_ptr,
-    mb: tl.constexpr,
-    mk: tl.constexpr,
-    nk: tl.constexpr,
-    block_k: tl.constexpr,
-):
-    b = tl.program_id(0)
-    is_active = tl.load(active_ptr + b) != 0
-    ks = tl.arange(0, block_k)
-    kmask = ks < nk
-    keep = tl.load(mask_ptr + b * mb + ks * mk, kmask, 0) != 0
-    any_valid = tl.sum((keep & kmask).to(tl.int32), 0) > 0
-    tl.store(valid_q_ptr + b, tl.where(is_active & any_valid, 1.0, 0.0))
-    if not is_active:
-        return
-    dst_b = tl.load(rows_ptr + b).to(tl.int64)
-    safe_keep = keep | ((~any_valid) & (ks == 0))
-    vals = tl.where(safe_keep, 0.0, -float("inf"))
-    tl.store(pool_mask_ptr + dst_b * nk + ks, vals, kmask)
+    tl.store(sdpa_mask_ptr + dst_b * nk + ks, vals, kmask)
 
 
 @triton.jit
@@ -431,8 +326,6 @@ def _gather_o_transpose_kernel(
     nq: tl.constexpr,
     dim: tl.constexpr,
     has_rows: tl.constexpr,
-    has_valid_q: tl.constexpr,
-    valid_q_1d: tl.constexpr,
     block_h: tl.constexpr,
     block_d: tl.constexpr,
 ):
@@ -444,10 +337,7 @@ def _gather_o_transpose_kernel(
     mask = (hs < heads) & (ds < dim)
     # Only active slot IDs are range-checked. Mask the read itself so an
     # inactive sentinel cannot address outside the pool or return a live row.
-    read_mask = mask
-    if has_valid_q:
-        vq = tl.load(valid_q_ptr + b) if valid_q_1d else tl.load(valid_q_ptr + b * nq + t)
-        read_mask = mask & (vq != 0)
+    read_mask = mask & (tl.load(valid_q_ptr + b) != 0)
     val = tl.load(o_src_ptr + src_b * ob + hs * oh + t * o_t + ds * od, read_mask, 0.0)
     tl.store(out_ptr + ((b * nq + t) * heads + hs) * dim + ds, val, mask)
 
@@ -456,17 +346,15 @@ def _gather_o_transpose_kernel(
 class CFMSDPAPlan:
     """Per-step reusable SDPA mask/buffer state shared across all DiT layers."""
 
-    mode: str  # "direct" | "qpool" | "gather"
+    mode: str  # "qpool" | "gather"
     sdpa_mask: torch.Tensor | None
     valid_q: torch.Tensor | None
     active_rows: torch.Tensor | None
     q_pool: torch.Tensor | None
     mask: torch.Tensor | None
-    positions: torch.Tensor | None
     q_shape: tuple[int, int, int, int]
     nk: int
     pool_rows: int
-    query_invariant: bool = False
 
 
 def _qpool_rows_are_safe(rows: torch.Tensor, positions: torch.Tensor, pool_rows: int) -> bool:
@@ -542,133 +430,75 @@ def prepare_cfm_sdpa_plan(
         return None
 
     if slots is None:
-        if batch < (12 if nq >= 32 else 16):
-            return None
-        mode = "direct"
+        return None
+    rows, positions = slots
+    if (
+        pool_rows <= 0
+        or tuple(rows.shape) != (batch,)
+        or not rows.is_contiguous()
+        or tuple(positions.shape) != (batch, nq)
+        or rows.device != device
+        or positions.device != device
+        or rows.dtype not in (torch.int32, torch.int64)
+        or positions.dtype not in (torch.int32, torch.int64)
+    ):
+        return None
+    # When active rows cover >= 55% of the resident slot pool (including
+    # compact 2*B prefix views for B >= 8 and B=24/32 on a 40-slot pool),
+    # scattering tiny Q into the pool avoids copying K/V. When full-pool
+    # coverage is lower for medium batches (gB=4..16, batch=8..32), gathering
+    # only the active K/V rows into direct CUTLASS FMHA still beats Triton
+    # SIMT attention while keeping B=1..2 on 0-ULP Triton attention.
+    if batch >= 16 and batch * 20 >= pool_rows * 11 and _qpool_rows_are_safe(rows, positions, pool_rows):
+        mode = "qpool"
+    elif (
+        8 <= batch <= 32 and pool_rows > batch and (batch <= 24 or nq >= 36) and _gather_rows_are_safe(rows, pool_rows)
+    ):
+        mode = "gather"
     else:
-        rows, positions = slots
-        if (
-            pool_rows <= 0
-            or tuple(rows.shape) != (batch,)
-            or not rows.is_contiguous()
-            or tuple(positions.shape) != (batch, nq)
-            or rows.device != device
-            or positions.device != device
-            or rows.dtype not in (torch.int32, torch.int64)
-            or positions.dtype not in (torch.int32, torch.int64)
-        ):
-            return None
-        # When active rows cover >= 55% of the resident slot pool (including
-        # compact 2*B prefix views for B >= 8 and B=24/32 on a 40-slot pool),
-        # scattering tiny Q into the pool avoids copying K/V. When full-pool
-        # coverage is lower for medium batches (gB=4..16, batch=8..32), gathering
-        # only the active K/V rows into direct CUTLASS FMHA still beats Triton
-        # SIMT attention while keeping B=1..2 on 0-ULP Triton attention.
-        if batch >= 16 and batch * 20 >= pool_rows * 11 and _qpool_rows_are_safe(rows, positions, pool_rows):
-            mode = "qpool"
-        elif (
-            8 <= batch <= 32
-            and pool_rows > batch
-            and (batch <= 24 or nq >= 36)
-            and _gather_rows_are_safe(rows, pool_rows)
-        ):
-            mode = "gather"
-        else:
-            return None
+        return None
 
     block_k = max(16, triton.next_power_of_2(nk))
-    if mode in ("direct", "gather"):
-        plan_pool_rows = pool_rows if mode == "gather" else batch
-        if attn_mask is None:
-            return CFMSDPAPlan(
-                mode=mode,
-                sdpa_mask=None,
-                valid_q=None,
-                active_rows=None,
-                q_pool=None,
-                mask=None,
-                positions=None,
-                q_shape=(batch, heads, nq, dim),
-                nk=nk,
-                pool_rows=plan_pool_rows,
-                query_invariant=True,
-            )
-        dev_idx = 0 if device.index is None else int(device.index)
-        sdpa_mask = torch.empty((batch, 1, 1, nk), device=device, dtype=torch.float32)
+    dev_idx = 0 if device.index is None else int(device.index)
+    active_rows = (positions >= 0).any(dim=1) if mode == "qpool" else None
+    q_pool = torch.zeros((pool_rows, heads, nq, dim), device=device, dtype=torch.float32) if mode == "qpool" else None
+    sdpa_mask: torch.Tensor | None = None
+    valid_q: torch.Tensor | None = None
+    if attn_mask is not None:
         valid_q = torch.empty((batch,), device=device, dtype=torch.float32)
         with torch.accelerator.device_index(dev_idx):
-            _build_sdpa_mask_1d_kernel[(batch,)](
-                attn_mask,
-                sdpa_mask,
-                valid_q,
-                attn_mask.stride(0),
-                attn_mask.stride(2),
-                nk,
-                block_k,
-                num_warps=4,
-            )
-        return CFMSDPAPlan(
-            mode=mode,
-            sdpa_mask=sdpa_mask,
-            valid_q=valid_q,
-            active_rows=None,
-            q_pool=None,
-            mask=attn_mask,
-            positions=None,
-            q_shape=(batch, heads, nq, dim),
-            nk=nk,
-            pool_rows=plan_pool_rows,
-            query_invariant=True,
-        )
-
-    rows, positions = slots
-    active_rows = (positions >= 0).any(dim=1)
-    q_pool = torch.zeros((pool_rows, heads, nq, dim), device=device, dtype=torch.float32)
-    if attn_mask is None:
-        return CFMSDPAPlan(
-            mode="qpool",
-            sdpa_mask=None,
-            valid_q=None,
-            active_rows=active_rows,
-            q_pool=q_pool,
-            mask=None,
-            positions=positions,
-            q_shape=(batch, heads, nq, dim),
-            nk=nk,
-            pool_rows=pool_rows,
-            query_invariant=True,
-        )
-
-    # Unused pool rows keep col 0 = 0.0 so CUTLASS FMHA stays finite on every pool row.
-    dev_idx = 0 if device.index is None else int(device.index)
-    pool_mask = torch.full((pool_rows, 1, 1, nk), float("-inf"), device=device, dtype=torch.float32)
-    pool_mask[:, :, :, 0] = 0.0
-    valid_q = torch.empty((batch,), device=device, dtype=torch.float32)
-    with torch.accelerator.device_index(dev_idx):
-        _scatter_pool_sdpa_mask_1d_kernel[(batch,)](
-            attn_mask,
-            rows,
-            active_rows,
-            pool_mask,
-            valid_q,
-            attn_mask.stride(0),
-            attn_mask.stride(2),
-            nk,
-            block_k,
-            num_warps=4,
-        )
+            if mode == "gather":
+                sdpa_mask = torch.empty((batch, 1, 1, nk), device=device, dtype=torch.float32)
+                _build_sdpa_mask_1d_kernel[(batch,)](
+                    attn_mask, sdpa_mask, valid_q, attn_mask.stride(0), attn_mask.stride(2), nk, block_k, num_warps=4
+                )
+            else:
+                # Unused pool rows keep col 0 = 0.0 so CUTLASS FMHA stays finite on every pool row.
+                sdpa_mask = torch.full((pool_rows, 1, 1, nk), float("-inf"), device=device, dtype=torch.float32)
+                sdpa_mask[:, :, :, 0] = 0.0
+                _build_sdpa_mask_1d_kernel[(batch,)](
+                    attn_mask,
+                    sdpa_mask,
+                    valid_q,
+                    attn_mask.stride(0),
+                    attn_mask.stride(2),
+                    nk,
+                    block_k,
+                    scatter=True,
+                    rows_ptr=rows,
+                    active_ptr=active_rows,
+                    num_warps=4,
+                )
     return CFMSDPAPlan(
-        mode="qpool",
-        sdpa_mask=pool_mask,
+        mode=mode,
+        sdpa_mask=sdpa_mask,
         valid_q=valid_q,
         active_rows=active_rows,
         q_pool=q_pool,
         mask=attn_mask,
-        positions=positions,
         q_shape=(batch, heads, nq, dim),
         nk=nk,
         pool_rows=pool_rows,
-        query_invariant=True,
     )
 
 
@@ -687,7 +517,8 @@ def run_cfm_sdpa_plan(
     """
     if q.ndim != 4:
         raise ValueError("CFM SDPA plan requires a rank-4 query tensor")
-    if plan.mode == "qpool":
+    is_qpool = plan.mode == "qpool"
+    if is_qpool:
         if q is not plan.q_pool:
             raise ValueError("CFM SDPA plan qpool mode requires q is plan.q_pool")
         if torch.backends.cuda.matmul.allow_tf32:
@@ -697,12 +528,11 @@ def run_cfm_sdpa_plan(
     else:
         b, heads, nq, dim = q.shape
         expected_q_shape = plan.q_shape
-    expected_k_rows = plan.pool_rows if plan.mode in ("qpool", "gather") else b
     if (
         tuple(q.shape) != expected_q_shape
         or k.ndim != 4
         or v.shape != k.shape
-        or tuple(k.shape) != (expected_k_rows, heads, plan.nk, dim)
+        or tuple(k.shape) != (plan.pool_rows, heads, plan.nk, dim)
         or q.dtype != torch.float32
         or k.dtype != q.dtype
         or v.dtype != q.dtype
@@ -713,74 +543,41 @@ def run_cfm_sdpa_plan(
         raise ValueError("CFM SDPA plan Q/K/V shape, dtype, or device does not match its captured contract")
     if torch.backends.cuda.matmul.allow_tf32:
         return cfm_attention(q, k, v, plan.mask, kv_rows)
-    block_h = max(1, triton.next_power_of_2(heads))
-    block_d = max(16, triton.next_power_of_2(dim))
-    dev_idx = 0 if q.device.index is None else int(q.device.index)
-    if plan.mode in ("direct", "gather"):
-        if plan.mode == "gather":
-            if (
-                kv_rows is None
-                or kv_rows.ndim != 1
-                or tuple(kv_rows.shape) != (b,)
-                or not kv_rows.is_contiguous()
-                or kv_rows.device != q.device
-                or kv_rows.dtype not in (torch.int32, torch.int64)
-            ):
-                raise ValueError("CFM gather kv_rows must be a contiguous CUDA int32/int64 vector matching batch")
-            k_use = k.index_select(0, kv_rows)
-            v_use = v.index_select(0, kv_rows)
-        else:
-            k_use = k
-            v_use = v
-        o = F.scaled_dot_product_attention(q, k_use, v_use, attn_mask=plan.sdpa_mask)
-        if plan.valid_q is None:
-            return o
-        out = torch.empty((b, nq, heads, dim), device=q.device, dtype=q.dtype)
-        with torch.accelerator.device_index(dev_idx):
-            _gather_o_transpose_kernel[(b, nq)](
-                o,
-                q,
-                plan.valid_q,
-                out,
-                *o.stride(),
-                heads,
-                nq,
-                dim,
-                False,
-                True,
-                plan.query_invariant,
-                block_h,
-                block_d,
-                num_warps=4,
-            )
-        return out.transpose(1, 2)
-
-    assert kv_rows is not None and plan.q_pool is not None and plan.active_rows is not None
     if (
-        kv_rows.ndim != 1
+        kv_rows is None
+        or kv_rows.ndim != 1
         or tuple(kv_rows.shape) != (b,)
         or not kv_rows.is_contiguous()
         or kv_rows.device != q.device
         or kv_rows.dtype not in (torch.int32, torch.int64)
     ):
-        raise ValueError("CFM q-pool kv_rows must be a contiguous CUDA int32/int64 vector matching the query batch")
-    o_pool = F.scaled_dot_product_attention(plan.q_pool, k, v, attn_mask=plan.sdpa_mask)
+        raise ValueError("CFM SDPA kv_rows must be a contiguous CUDA int32/int64 vector matching batch")
+    if is_qpool:
+        assert plan.q_pool is not None and plan.active_rows is not None
+        o_src = F.scaled_dot_product_attention(plan.q_pool, k, v, attn_mask=plan.sdpa_mask)
+        valid_vec = plan.valid_q if plan.valid_q is not None else plan.active_rows
+    else:
+        o_src = F.scaled_dot_product_attention(
+            q, k.index_select(0, kv_rows), v.index_select(0, kv_rows), attn_mask=plan.sdpa_mask
+        )
+        if plan.valid_q is None:
+            return o_src
+        valid_vec = plan.valid_q
     out = torch.empty((b, nq, heads, dim), device=q.device, dtype=q.dtype)
+    dev_idx = 0 if q.device.index is None else int(q.device.index)
     with torch.accelerator.device_index(dev_idx):
         _gather_o_transpose_kernel[(b, nq)](
-            o_pool,
+            o_src,
             kv_rows,
-            plan.valid_q if plan.valid_q is not None else plan.active_rows,
+            valid_vec,
             out,
-            *o_pool.stride(),
+            *o_src.stride(),
             heads,
             nq,
             dim,
-            True,
-            True,
-            plan.valid_q is None or plan.query_invariant,
-            block_h,
-            block_d,
+            is_qpool,
+            max(1, triton.next_power_of_2(heads)),
+            max(16, triton.next_power_of_2(dim)),
             num_warps=4,
         )
     return out.transpose(1, 2)
@@ -862,15 +659,13 @@ def cfm_attention(
             partial_l = torch.empty((b, heads, split_k, nq), device=q.device, dtype=torch.float32)
             partial_m = torch.empty((b, heads, split_k, nq), device=q.device, dtype=torch.float32)
             with torch.accelerator.device_index(dev_idx):
-                _attention_splitk_stage1[(b, heads, triton.cdiv(nq, sk_bm) * split_k)](
+                _attention[(b, heads, triton.cdiv(nq, sk_bm) * split_k)](
                     q,
                     k,
                     v,
                     mask,
                     kv_rows,
                     partial_o,
-                    partial_l,
-                    partial_m,
                     *q.stride(),
                     *k.stride(),
                     *v.stride(),
@@ -885,12 +680,15 @@ def cfm_attention(
                     sk_bm,
                     sk_bn,
                     block_d,
-                    split_k,
-                    tps,
+                    precision="ieee",
                     key_tile_end=key_tile_end,
                     has_key_tile_end=key_tile_end is not None,
                     key_tile_stride=sk_stride,
                     mask_is_1d=mask_is_1d,
+                    split_k=split_k,
+                    tiles_per_split=tps,
+                    partial_l=partial_l,
+                    partial_m=partial_m,
                     num_warps=4,
                     num_stages=2,
                 )

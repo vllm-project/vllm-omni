@@ -18,7 +18,7 @@ import math
 import sys
 import weakref
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
@@ -119,55 +119,45 @@ def _cached_hann_window(n_fft: int) -> torch.Tensor:
     return win
 
 
-def _acquire_log_buf(n_mels: int, max_frames: int) -> np.ndarray:
-    key = (n_mels, max_frames)
+def _acquire_f32_pool(pool: dict[Any, list[np.ndarray]], key: Any, shape: int | tuple[int, ...]) -> np.ndarray:
     with _IFB_POOL_LOCK:
-        bucket = _IFB_LOG_BUF_POOL.get(key)
+        bucket = pool.get(key)
         if bucket:
             return bucket.pop()
-    return np.empty((1, n_mels, max_frames), dtype=np.float32)
+    return np.empty(shape, dtype=np.float32)
+
+
+def _release_f32_pool(pool: dict[Any, list[np.ndarray]], arr: np.ndarray | None, key: Any) -> None:
+    if (
+        not isinstance(arr, np.ndarray)
+        or arr.dtype != np.float32
+        or not arr.flags.c_contiguous
+        or not arr.flags.writeable
+        or not arr.flags.owndata
+    ):
+        return
+    with _IFB_POOL_LOCK:
+        bucket = pool.setdefault(key, [])
+        if len(bucket) < _IFB_POOL_CAP_PER_KEY:
+            bucket.append(arr)
+
+
+def _acquire_log_buf(n_mels: int, max_frames: int) -> np.ndarray:
+    return _acquire_f32_pool(_IFB_LOG_BUF_POOL, (n_mels, max_frames), (1, n_mels, max_frames))
 
 
 def _release_log_buf(buf: np.ndarray) -> None:
-    if (
-        buf.ndim != 3
-        or buf.shape[0] != 1
-        or buf.dtype != np.float32
-        or not buf.flags.c_contiguous
-        or not buf.flags.writeable
-        or not buf.flags.owndata
-    ):
-        return
-    key = (int(buf.shape[1]), int(buf.shape[2]))
-    with _IFB_POOL_LOCK:
-        bucket = _IFB_LOG_BUF_POOL.setdefault(key, [])
-        if len(bucket) < _IFB_POOL_CAP_PER_KEY:
-            bucket.append(buf)
+    if buf.ndim == 3 and buf.shape[0] == 1:
+        _release_f32_pool(_IFB_LOG_BUF_POOL, buf, (int(buf.shape[1]), int(buf.shape[2])))
 
 
 def _acquire_ring(needed: int) -> np.ndarray:
-    with _IFB_POOL_LOCK:
-        bucket = _IFB_RING_POOL.get(needed)
-        if bucket:
-            return bucket.pop()
-    return np.empty(needed, dtype=np.float32)
+    return _acquire_f32_pool(_IFB_RING_POOL, needed, needed)
 
 
 def _release_ring(ring: np.ndarray | None) -> None:
-    if (
-        not isinstance(ring, np.ndarray)
-        or ring.ndim != 1
-        or ring.dtype != np.float32
-        or not ring.flags.c_contiguous
-        or not ring.flags.owndata
-        or not ring.flags.writeable
-    ):
-        return
-    size = int(ring.shape[0])
-    with _IFB_POOL_LOCK:
-        bucket = _IFB_RING_POOL.setdefault(size, [])
-        if len(bucket) < _IFB_POOL_CAP_PER_KEY:
-            bucket.append(ring)
+    if isinstance(ring, np.ndarray) and ring.ndim == 1:
+        _release_f32_pool(_IFB_RING_POOL, ring, int(ring.shape[0]))
 
 
 def _stft_segment_len(start: int, stop: int, n_fft: int, hop: int) -> int:
@@ -306,25 +296,6 @@ class _IncrementalFbankMixin:
             current.wait_stream(previous)
 
     @property
-    def _ifb_log_spec(self) -> torch.Tensor | None:
-        if getattr(self, "_ifb_cache_owner", None) is not self:
-            return None
-        buf = self._ifb_log_spec_buf
-        segs = self._ifb_lazy_segs
-        if segs:
-            shape = self._ifb_log_shape
-            if shape is not None:
-                return self._ifb_materialize_log_spec(shape[0], shape[1])
-        return buf
-
-    @_ifb_log_spec.setter
-    def _ifb_log_spec(self, value: torch.Tensor | None) -> None:
-        self._ifb_log_spec_buf = value
-        self._ifb_lazy_segs = None
-        if value is None:
-            self._ifb_log_shape = None
-
-    @property
     def _ifb_prefix_max(self) -> torch.Tensor | None:
         if getattr(self, "_ifb_cache_owner", None) is not self:
             return None
@@ -389,8 +360,6 @@ class _IncrementalFbankMixin:
         self._ifb_guard = None
         self._ifb_guard_nonzero = False
         self._ifb_prefix_max = None
-        self._ifb_prefix_max_f = None
-        self._ifb_prefix_max_gpu = None
         self._ifb_prefix_max_end = 0
         self._ifb_lazy_segs = None
         self._ifb_owned_buf = None
@@ -440,8 +409,6 @@ class _IncrementalFbankMixin:
             self._ifb_lazy_segs = None
             self._ifb_valid = 0
             self._ifb_prefix_max = None
-            self._ifb_prefix_max_f = None
-            self._ifb_prefix_max_gpu = None
             self._ifb_prefix_max_end = 0
         self._ifb_log_shape = (n_mels, max_frames)
         return n_mels, max_frames, changed
@@ -461,8 +428,6 @@ class _IncrementalFbankMixin:
         if changed:
             self._ifb_valid = 0
             self._ifb_prefix_max = None
-            self._ifb_prefix_max_f = None
-            self._ifb_prefix_max_gpu = None
             self._ifb_prefix_max_end = 0
         return buf
 
@@ -629,8 +594,6 @@ class _IncrementalFbankMixin:
             self._ifb_guard = None
             self._ifb_guard_nonzero = False
             self._ifb_prefix_max = None
-            self._ifb_prefix_max_f = None
-            self._ifb_prefix_max_gpu = None
             self._ifb_prefix_max_end = 0
             full = super()._extract_full()
             if slice_start is not None and slice_end is not None:
@@ -657,8 +620,6 @@ class _IncrementalFbankMixin:
                 self._ifb_guard = None
                 self._ifb_guard_nonzero = False
                 self._ifb_prefix_max = None
-                self._ifb_prefix_max_f = None
-                self._ifb_prefix_max_gpu = None
                 self._ifb_prefix_max_end = 0
                 out_len = (
                     max(0, min(slice_end, frames) - max(0, min(slice_start, frames)))
@@ -718,8 +679,6 @@ class _IncrementalFbankMixin:
                 floor = max_val - fe.dynamic_range_db
             else:
                 self._ifb_prefix_max = None
-                self._ifb_prefix_max_f = None
-                self._ifb_prefix_max_gpu = None
                 self._ifb_prefix_max_end = 0
                 floor = torch.tensor(fe.log_floor_db, dtype=log_buf.dtype)
             if slice_start is not None and slice_end is not None:
@@ -819,8 +778,6 @@ class _IncrementalFbankMixin:
         valid, self._ifb_valid = self._ifb_valid, 0
         if valid == 0:
             self._ifb_prefix_max = None
-            self._ifb_prefix_max_f = None
-            self._ifb_prefix_max_gpu = None
             self._ifb_prefix_max_end = 0
             return 0, False, 0
         shift = int(self.left_samples_dropped) - self._ifb_dropped
@@ -837,8 +794,6 @@ class _IncrementalFbankMixin:
         ):
             self._ifb_guard_nonzero = False
             self._ifb_prefix_max = None
-            self._ifb_prefix_max_f = None
-            self._ifb_prefix_max_gpu = None
             self._ifb_prefix_max_end = 0
             return 0, False, 0  # not the same stream (or not a hop-aligned slide of it): start over
         if shift == 0:
@@ -961,11 +916,7 @@ class ShadowFbank:
     window: torch.Tensor
     mel_filters: torch.Tensor
     raw: torch.Tensor
-    max_mid: int = 0
-    raw_prefix_max: torch.Tensor | None = None
-    raw_tail_max: torch.Tensor | None = None
-    raw_prefix_max_f: float | None = None
-    raw_tail_max_f: float | None = None
+    max_split: tuple[int, float, float] | None = None
 
 
 def _same_float32_bytes(a: np.ndarray, b: np.ndarray) -> bool:
@@ -987,7 +938,7 @@ _GPU_MF_T_CACHE: dict[
 ] = {}
 _GPU_SCALAR_CACHE: dict[tuple[torch.device, float], tuple[torch.Tensor, torch.cuda.Event | None]] = {}
 _GPU_PIN_SLOTS = 8
-_GPU_PIN_RINGS: dict[int | None, tuple[list[tuple[torch.Tensor | None, torch.cuda.Event | None]], int]] = {}
+_GPU_PIN_RINGS: dict[int | None, Any] = {}
 _GPU_F32_STAGERS: dict[int | None, Any] = {}
 _GPU_I64_STAGERS: dict[int | None, Any] = {}
 _GPU_RFFT_FRAME_BUCKETS: tuple[int, ...] = (128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120)
@@ -1085,6 +1036,30 @@ def _cached_gpu_scalar(value: float, device: torch.device) -> torch.Tensor:
         return t
 
 
+def _get_cached_gpu_tensor_locked(
+    cache: dict[Any, tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None]],
+    key: Any,
+    src: torch.Tensor,
+    stream: torch.cuda.Stream,
+    upload: Callable[[], torch.Tensor],
+) -> torch.Tensor:
+    entry = cache.get(key)
+    if entry is not None and entry[0] is src:
+        gpu = entry[1]
+        cleared, new_ready = _wait_ready_event(entry[2], stream)
+        if cleared:
+            cache[key] = (src, gpu, new_ready)
+        return gpu
+    if len(cache) >= 8:
+        cache.clear()
+    with torch.inference_mode(False):
+        gpu = upload()
+    ready = torch.cuda.Event()
+    ready.record(stream)
+    cache[key] = (src, gpu, ready)
+    return gpu
+
+
 def _get_gpu_fbank_weights_locked(
     n_fft: int,
     win: torch.Tensor,
@@ -1094,43 +1069,24 @@ def _get_gpu_fbank_weights_locked(
     mf_immutable: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     stream = torch.cuda.current_stream(device)
-    if win is _cached_hann_window(n_fft):
-        wkey = (device, n_fft)
-        entry_w = _GPU_WIN_CACHE.get(wkey)
-        if entry_w is not None and entry_w[0] is win:
-            win_gpu = entry_w[1]
-            cleared, new_ready = _wait_ready_event(entry_w[2], stream)
-            if cleared:
-                _GPU_WIN_CACHE[wkey] = (win, win_gpu, new_ready)
-        else:
-            if len(_GPU_WIN_CACHE) >= 8:
-                _GPU_WIN_CACHE.clear()
-            with torch.inference_mode(False):
-                win_gpu = win.to(device=device, dtype=torch.float32)
-            ready_w = torch.cuda.Event()
-            ready_w.record(stream)
-            _GPU_WIN_CACHE[wkey] = (win, win_gpu, ready_w)
-    else:
-        win_gpu = win.to(device=device, dtype=torch.float32)
-
-    if mf_immutable:
-        mkey = (device, id(mf), tuple(mf.shape))
-        entry_m = _GPU_MF_T_CACHE.get(mkey)
-        if entry_m is not None and entry_m[0] is mf:
-            mf_gpu_t = entry_m[1]
-            cleared, new_ready = _wait_ready_event(entry_m[2], stream)
-            if cleared:
-                _GPU_MF_T_CACHE[mkey] = (mf, mf_gpu_t, new_ready)
-        else:
-            if len(_GPU_MF_T_CACHE) >= 8:
-                _GPU_MF_T_CACHE.clear()
-            with torch.inference_mode(False):
-                mf_gpu_t = mf.T.contiguous().to(device=device, dtype=torch.float32)
-            ready_m = torch.cuda.Event()
-            ready_m.record(stream)
-            _GPU_MF_T_CACHE[mkey] = (mf, mf_gpu_t, ready_m)
-    else:
-        mf_gpu_t = mf.T.contiguous().to(device=device, dtype=torch.float32)
+    win_gpu = (
+        _get_cached_gpu_tensor_locked(
+            _GPU_WIN_CACHE, (device, n_fft), win, stream, lambda: win.to(device=device, dtype=torch.float32)
+        )
+        if win is _cached_hann_window(n_fft)
+        else win.to(device=device, dtype=torch.float32)
+    )
+    mf_gpu_t = (
+        _get_cached_gpu_tensor_locked(
+            _GPU_MF_T_CACHE,
+            (device, id(mf), tuple(mf.shape)),
+            mf,
+            stream,
+            lambda: mf.T.contiguous().to(device=device, dtype=torch.float32),
+        )
+        if mf_immutable
+        else mf.T.contiguous().to(device=device, dtype=torch.float32)
+    )
     win_gpu.record_stream(stream)
     mf_gpu_t.record_stream(stream)
     return win_gpu, mf_gpu_t
@@ -1167,46 +1123,25 @@ def _fill_and_raw_log_mel_cuda_coalesced(
         total_frames += n_jobs * n_frames
     bucket_frames = _select_rfft_frame_bucket(total_frames)
 
+    from vllm_omni.utils.device_copy import PinnedHostBuffer
+
     with _GPU_FBANK_LOCK, torch.accelerator.device_index(dev_idx):
         win_gpu, mf_gpu_t = _get_gpu_fbank_weights_locked(n_fft, win, mf, device, mf_immutable=mf_immutable)
-        ring_state = _GPU_PIN_RINGS.get(dev_idx)
-        if ring_state is None:
-            ring: list[tuple[torch.Tensor | None, torch.cuda.Event | None]] = [(None, None)] * _GPU_PIN_SLOTS
-            slot = 0
-        else:
-            ring, slot = ring_state
-        for offset in range(_GPU_PIN_SLOTS):
-            idx = (slot + offset) % _GPU_PIN_SLOTS
-            _, cand_ev = ring[idx]
-            if cand_ev is None or cand_ev.query():
-                slot = idx
-                break
-        else:
-            ev = ring[slot][1]
-            assert ev is not None
-            ev.synchronize()
-        next_slot = (slot + 1) % _GPU_PIN_SLOTS
-        pin, _ = ring[slot]
-        if pin is None or pin.numel() < need_elems:
-            with torch.inference_mode(False):
-                pin = torch.empty(max(need_elems, 32 * 24000), dtype=torch.float32, device="cpu", pin_memory=True)
-        host_view = pin[:need_elems]
-        host_np = host_view.numpy()
-        for (_, jobs), (n_jobs, seg_len, _nf, s0, s1) in zip(seg_groups, meta, strict=True):
-            grp_np = host_np[s0:s1].reshape(n_jobs, seg_len)
-            for row_i, (_, _, buf, s_start, s_stop) in enumerate(jobs):
-                _fill_stft_segment(grp_np[row_i], buf, s_start, s_stop, n_fft, hop)
+        pin_buf = _GPU_PIN_RINGS.get(dev_idx)
+        if pin_buf is None:
+            pin_buf = _GPU_PIN_RINGS[dev_idx] = PinnedHostBuffer(slots=_GPU_PIN_SLOTS)
 
         prev_tf32 = torch.backends.cuda.matmul.allow_tf32
         if prev_tf32:
             torch.backends.cuda.matmul.allow_tf32 = False
         try:
-            h2d_ev = torch.cuda.Event()
-            ring[slot] = (None, None)
-            x_flat_gpu = host_view.to(device=device, non_blocking=True)
-            h2d_ev.record(torch.cuda.current_stream(device))
-            ring[slot] = (pin, h2d_ev)
-            _GPU_PIN_RINGS[dev_idx] = (ring, next_slot)
+            with pin_buf.stage((need_elems,), torch.float32, device, min_elements=max(need_elems, 32 * 24000)) as hv:
+                host_np = hv.numpy()
+                for (_, jobs), (n_jobs, seg_len, _nf, s0, s1) in zip(seg_groups, meta, strict=True):
+                    grp_np = host_np[s0:s1].reshape(n_jobs, seg_len)
+                    for row_i, (_, _, buf, s_start, s_stop) in enumerate(jobs):
+                        _fill_stft_segment(grp_np[row_i], buf, s_start, s_stop, n_fft, hop)
+                x_flat_gpu = hv.to(device=device, non_blocking=True)
 
             frame_buf = torch.empty((bucket_frames, n_fft), dtype=torch.float32, device=device)
             cursor = 0
@@ -1227,15 +1162,6 @@ def _fill_and_raw_log_mel_cuda_coalesced(
             with torch.autocast(device.type, enabled=False):
                 mel = torch.matmul(mf_gpu_t, power)
             raw = torch.clamp(mel, min=1e-10).log10_()
-        except BaseException:
-            # If submission or recording failed after the copy was queued, do
-            # not release the pinned source until the owner stream is drained.
-            # The ring entry is deliberately discarded after synchronization;
-            # a failed call must not retain a possibly invalid slab.
-            torch.cuda.current_stream(device).synchronize()
-            ring[slot] = (None, None)
-            _GPU_PIN_RINGS[dev_idx] = (ring, next_slot)
-            raise
         finally:
             if prev_tf32:
                 torch.backends.cuda.matmul.allow_tf32 = True
@@ -1272,7 +1198,6 @@ def warmup_gpu_fbank(
     first_frames: int = 103,
     chunk_frames: int = 100,
     n_samples: int = 480000,
-    out_dtype: torch.dtype | None = torch.bfloat16,
 ) -> bool:
     """Pre-allocate GPU fbank pinned ring slots, host ring pool, and warm cuFFT/cuBLAS plans."""
     dev = torch.device(device)
@@ -1300,23 +1225,14 @@ def warmup_gpu_fbank(
     # the first slide does not grow a pinned slab in the request path.
     left_seg_len = _stft_segment_len(0, _ALIGN_FRAMES, n_fft, hop)
     pin_elems = batch * (max(sizes) * hop + n_fft + left_seg_len)
+    from vllm_omni.utils.device_copy import PinnedHostBuffer
+
     with _GPU_FBANK_LOCK, torch.accelerator.device_index(dev_idx), torch.autocast(dev.type, enabled=False):
         win_gpu, mf_gpu_t = _get_gpu_fbank_weights_locked(n_fft, win, mf_t, dev, mf_immutable=mf_imm)
-        ring_state = _GPU_PIN_RINGS.get(dev_idx)
-        if ring_state is None:
-            ring: list[tuple[torch.Tensor | None, torch.cuda.Event | None]] = [(None, None)] * _GPU_PIN_SLOTS
-            slot = 0
-        else:
-            current_ring, slot = ring_state
-            ring = current_ring.copy()
-        for i in range(_GPU_PIN_SLOTS):
-            pin, ev = ring[i]
-            if pin is None or pin.numel() < pin_elems:
-                if ev is not None and not ev.query():
-                    ev.synchronize()
-                with torch.inference_mode(False):
-                    pin = torch.empty(pin_elems, dtype=torch.float32, device="cpu", pin_memory=True)
-                ring[i] = (pin, None)
+        pin_buf = _GPU_PIN_RINGS.get(dev_idx)
+        if pin_buf is None:
+            pin_buf = _GPU_PIN_RINGS[dev_idx] = PinnedHostBuffer(slots=_GPU_PIN_SLOTS)
+        pin_buf.prewarm(pin_elems, torch.float32, dev, count=_GPU_PIN_SLOTS)
         prev_tf32 = torch.backends.cuda.matmul.allow_tf32
         if prev_tf32:
             torch.backends.cuda.matmul.allow_tf32 = False
@@ -1340,7 +1256,6 @@ def warmup_gpu_fbank(
                     _ = torch.matmul(mf_gpu_t, power_2d)
                     warmed_2d_cols.add(total_2d)
             torch.cuda.current_stream(dev).synchronize()
-            _GPU_PIN_RINGS[dev_idx] = (ring, slot)
         finally:
             if prev_tf32:
                 torch.backends.cuda.matmul.allow_tf32 = True
@@ -1510,13 +1425,11 @@ def precompute_incremental_fbank_shadow_batch(
             if guard_end < n_fft:
                 valid_after = 0
             mid = (valid_after // _ALIGN_FRAMES * _ALIGN_FRAMES) - start
-            if 0 < mid < frames - start and raw_slot.numel():
-                pmax = raw_slot[:, :mid].max()
-                tmax = raw_slot[:, mid:].max()
-                pmax_f: float | None = float(pmax.item())
-                tmax_f: float | None = float(tmax.item())
-            else:
-                mid, pmax, tmax, pmax_f, tmax_f = 0, None, None, None, None
+            max_split = (
+                (mid, float(raw_slot[:, :mid].max().item()), float(raw_slot[:, mid:].max().item()))
+                if 0 < mid < frames - start and raw_slot.numel()
+                else None
+            )
             out[id(proc)] = ShadowFbank(
                 weakref.ref(proc),
                 weakref.ref(old_buf),
@@ -1526,11 +1439,7 @@ def precompute_incremental_fbank_shadow_batch(
                 window,
                 filters,
                 raw_slot,
-                mid,
-                pmax,
-                tmax,
-                pmax_f,
-                tmax_f,
+                max_split,
             )
     return out
 
@@ -1766,8 +1675,6 @@ def process_incremental_fbank_cpu_batch(
             log_buf: torch.Tensor | None = None
         elif proc._ifb_valid == 0:
             proc._ifb_prefix_max = None
-            proc._ifb_prefix_max_f = None
-            proc._ifb_prefix_max_gpu = None
             proc._ifb_prefix_max_end = 0
             rebased_valid = 0
             rebased_nonzero = False
@@ -1786,8 +1693,6 @@ def process_incremental_fbank_cpu_batch(
             proc._ifb_guard = None
             proc._ifb_guard_nonzero = False
             proc._ifb_prefix_max = None
-            proc._ifb_prefix_max_f = None
-            proc._ifb_prefix_max_gpu = None
             proc._ifb_prefix_max_end = 0
             proc._ifb_lazy_segs = None
             out_len = max(0, emit_e - emit_s)
@@ -1812,7 +1717,7 @@ def process_incremental_fbank_cpu_batch(
 
         start = rebased_valid // _ALIGN_FRAMES * _ALIGN_FRAMES
         shadow_hit: torch.Tensor | None = None
-        shadow_max: tuple[int, torch.Tensor, torch.Tensor, float | None, float | None] | None = None
+        shadow_max: tuple[int, float, float] | None = None
         if (
             cached is not None
             and trusted
@@ -1851,14 +1756,7 @@ def process_incremental_fbank_cpu_batch(
                         mf_eq_cache[mkey] = mf_ok
                 if mf_ok:
                     shadow_hit = cached.raw
-                    if cached.max_mid > 0 and cached.raw_prefix_max is not None and cached.raw_tail_max is not None:
-                        shadow_max = (
-                            cached.max_mid,
-                            cached.raw_prefix_max,
-                            cached.raw_tail_max,
-                            cached.raw_prefix_max_f,
-                            cached.raw_tail_max_f,
-                        )
+                    shadow_max = cached.max_split
         seg_main_len = _stft_segment_len(start, frames, n_fft, hop)
         seg_left_len = _stft_segment_len(0, _ALIGN_FRAMES, n_fft, hop) if need_left else 0
         pending.append(
@@ -2161,13 +2059,9 @@ def process_incremental_fbank_cpu_batch(
                         gpu_prefix_only_jobs.append((proc, new_end, prefix_gpu, prefix_cpu_f, gp[1]))
                     else:
                         proc._ifb_prefix_max = None
-                        proc._ifb_prefix_max_f = None
-                        proc._ifb_prefix_max_gpu = None
                         proc._ifb_prefix_max_end = 0
                 else:
                     proc._ifb_prefix_max = None
-                    proc._ifb_prefix_max_f = None
-                    proc._ifb_prefix_max_gpu = None
                     proc._ifb_prefix_max_end = 0
                 floor_g = _cached_gpu_scalar(float(fe.log_floor_db), device)
 
@@ -2214,13 +2108,8 @@ def process_incremental_fbank_cpu_batch(
                         log_buf = proc._ifb_materialize_log_spec(n_mels, max_frames)
                         prefix_f = float(log_buf[:, :, :start].max().item())
                 if start == 0 or prefix_f is not None:
-                    if (
-                        shadow_max is not None
-                        and shadow_max[0] == mid
-                        and shadow_max[3] is not None
-                        and shadow_max[4] is not None
-                    ):
-                        stable_f, tail_f = shadow_max[3], shadow_max[4]
+                    if shadow_max is not None and shadow_max[0] == mid:
+                        stable_f, tail_f = shadow_max[1], shadow_max[2]
                     else:
                         stable_f = float(mr_cpu[:, :mid].max().item())
                         tail_f = float(mr_cpu[:, mid:].max().item())
@@ -2258,8 +2147,6 @@ def process_incremental_fbank_cpu_batch(
                 floor_t = max_val - fe.dynamic_range_db
         else:
             proc._ifb_prefix_max = None
-            proc._ifb_prefix_max_f = None
-            proc._ifb_prefix_max_gpu = None
             proc._ifb_prefix_max_end = 0
             floor_f = float(fe.log_floor_db) if not cpu_autocast else None
             if floor_f is None:

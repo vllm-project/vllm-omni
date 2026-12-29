@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import random
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
 from threading import Lock
@@ -68,10 +68,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     is_homogeneous_fused_philox_draw,
     make_device_state,
     prepare_codec_logits,
-    sample_kstep_controls_cuda,
     warmup_fused_prelude,
     warmup_fused_tail,
-    warmup_kstep_controls,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     VOCAB_SIZE as _CODEC_VOCAB_SIZE,
@@ -641,35 +639,22 @@ class _CudaKStepRequestBank:
                 if not cuda_history_refresh or cuda_history_refresh[0][0] != slot:
                     hist_row = [-1] * (HISTORY_WINDOW - len(history)) + history
                     hist_t = self.tensors["history"]
-                    self.tensors["history"][slot].copy_(
-                        _to_dev_i64(hist_row).to(dtype=hist_t.dtype)
-                        if use_stager
-                        else index_to_device(hist_row, self.device, dtype=hist_t.dtype)
-                    )
+                    hist_t[slot].copy_(_to_dev_i64(hist_row).to(dtype=hist_t.dtype))
                     self.tensors["last_tokens"][slot].fill_(history[-1] if history else 0)
             else:
                 n_ref = len(refresh)
                 cuda_slot_set = {slot for slot, _ in cuda_history_refresh}
-                if use_stager:
-                    packed_meta = _to_dev_i64(
-                        [slot for slot, _, _ in refresh]
-                        + [int(signature[0]) for _, signature, _ in refresh]
-                        + [1 if signature[1] else 0 for _, signature, _ in refresh]
+                packed_meta = _to_dev_i64(
+                    [slot for slot, _, _ in refresh]
+                    + [int(signature[0]) for _, signature, _ in refresh]
+                    + [1 if signature[1] else 0 for _, signature, _ in refresh]
+                )
+                updated_slots = packed_meta[:n_ref]
+                for idx_col, name in ((1, "steps"), (2, "finished")):
+                    t = self.tensors[name]
+                    t.index_copy_(
+                        0, updated_slots, packed_meta[idx_col * n_ref : (idx_col + 1) * n_ref].to(dtype=t.dtype)
                     )
-                    updated_slots = packed_meta[:n_ref]
-                    steps_t = self.tensors["steps"]
-                    fin_t = self.tensors["finished"]
-                    steps_t.index_copy_(0, updated_slots, packed_meta[n_ref : 2 * n_ref].to(dtype=steps_t.dtype))
-                    fin_t.index_copy_(0, updated_slots, packed_meta[2 * n_ref :].to(dtype=fin_t.dtype))
-                else:
-                    updated_slots = index_to_device([slot for slot, _, _ in refresh], self.device)
-                    scalar_values = {
-                        "steps": [signature[0] for _, signature, _ in refresh],
-                        "finished": [signature[1] for _, signature, _ in refresh],
-                    }
-                    for name, data in scalar_values.items():
-                        tensor = self.tensors[name]
-                        tensor.index_copy_(0, updated_slots, index_to_device(data, self.device, dtype=tensor.dtype))
                 cpu_hist_refresh = [(slot, history) for slot, _, history in refresh if slot not in cuda_slot_set]
                 if cpu_hist_refresh:
                     cpu_slots = (
@@ -677,77 +662,50 @@ class _CudaKStepRequestBank:
                         if len(cpu_hist_refresh) == n_ref
                         else _to_dev_i64([slot for slot, _ in cpu_hist_refresh])
                     )
-                    hist_t = self.tensors["history"]
-                    last_t = self.tensors["last_tokens"]
-                    if use_stager:
-                        n_ch = len(cpu_hist_refresh)
-                        flat_hist: list[int] = []
-                        for _, history in cpu_hist_refresh:
-                            flat_hist.extend([-1] * (HISTORY_WINDOW - len(history)))
-                            flat_hist.extend(history)
-                        last_vals = [history[-1] if history else 0 for _, history in cpu_hist_refresh]
-                        hist_len = len(flat_hist)
-                        packed_hist = _to_dev_i64(flat_hist + last_vals)
-                        hist_t.index_copy_(
-                            0,
-                            cpu_slots,
-                            packed_hist[:hist_len].view(n_ch, HISTORY_WINDOW).to(dtype=hist_t.dtype),
-                        )
-                        last_t.index_copy_(0, cpu_slots, packed_hist[hist_len:].to(dtype=last_t.dtype))
-                    else:
-                        hist_values = {
-                            "history": [
-                                [-1] * (HISTORY_WINDOW - len(history)) + history for _, history in cpu_hist_refresh
-                            ],
-                            "last_tokens": [history[-1] if history else 0 for _, history in cpu_hist_refresh],
-                        }
-                        for name, data in hist_values.items():
-                            tensor = self.tensors[name]
-                            tensor.index_copy_(0, cpu_slots, index_to_device(data, self.device, dtype=tensor.dtype))
+                    n_ch = len(cpu_hist_refresh)
+                    flat_hist: list[int] = []
+                    for _, history in cpu_hist_refresh:
+                        flat_hist.extend([-1] * (HISTORY_WINDOW - len(history)))
+                        flat_hist.extend(history)
+                    last_vals = [history[-1] if history else 0 for _, history in cpu_hist_refresh]
+                    packed_hist = _to_dev_i64(flat_hist + last_vals)
+                    hist_t, last_t = self.tensors["history"], self.tensors["last_tokens"]
+                    hist_t.index_copy_(
+                        0, cpu_slots, packed_hist[: len(flat_hist)].view(n_ch, HISTORY_WINDOW).to(dtype=hist_t.dtype)
+                    )
+                    last_t.index_copy_(0, cpu_slots, packed_hist[len(flat_hist) :].to(dtype=last_t.dtype))
         if cuda_history_refresh:
-            hist_tensor = self.tensors["history"]
-            last_tensor = self.tensors["last_tokens"]
-            hist_dtype = hist_tensor.dtype
-            last_dtype = last_tensor.dtype
-            if len(cuda_history_refresh) >= 2:
-                trimmed = [(slot, tail.reshape(-1)[-HISTORY_WINDOW:]) for slot, tail in cuda_history_refresh]
-                lens = {int(t.numel()) for _, t in trimmed}
-                if len(lens) == 1:
-                    n_el = next(iter(lens))
-                    slot_idx = _to_dev_i64([slot for slot, _ in trimmed])
-                    if n_el == 0:
+            hist_tensor, last_tensor = self.tensors["history"], self.tensors["last_tokens"]
+            hist_dtype, last_dtype = hist_tensor.dtype, last_tensor.dtype
+            trimmed = [(slot, tail.reshape(-1)[-HISTORY_WINDOW:]) for slot, tail in cuda_history_refresh]
+            lens = {int(t.numel()) for _, t in trimmed}
+            if len(trimmed) >= 2 and len(lens) == 1:
+                n_el = next(iter(lens))
+                slot_idx = _to_dev_i64([slot for slot, _ in trimmed])
+                if n_el == 0:
+                    hist_tensor.index_fill_(0, slot_idx, -1)
+                    last_tensor.index_fill_(0, slot_idx, 0)
+                else:
+                    stacked = torch.stack([t for _, t in trimmed], dim=0)
+                    if n_el < HISTORY_WINDOW:
                         rows_buf = torch.full((len(trimmed), HISTORY_WINDOW), -1, dtype=hist_dtype, device=self.device)
+                        rows_buf[:, HISTORY_WINDOW - n_el :].copy_(stacked.to(dtype=hist_dtype))
                         hist_tensor.index_copy_(0, slot_idx, rows_buf)
-                        last_tensor.index_copy_(
-                            0, slot_idx, torch.zeros((len(trimmed),), dtype=last_dtype, device=self.device)
-                        )
                     else:
-                        stacked = torch.stack([t for _, t in trimmed], dim=0)
-                        if n_el < HISTORY_WINDOW:
-                            rows_buf = torch.full(
-                                (len(trimmed), HISTORY_WINDOW), -1, dtype=hist_dtype, device=self.device
-                            )
-                            rows_buf[:, HISTORY_WINDOW - n_el :].copy_(stacked.to(dtype=hist_dtype))
-                            hist_tensor.index_copy_(0, slot_idx, rows_buf)
-                        else:
-                            hist_tensor.index_copy_(0, slot_idx, stacked.to(dtype=hist_dtype))
-                        last_tensor.index_copy_(0, slot_idx, stacked[:, -1].to(dtype=last_dtype))
-                    trimmed = []
+                        hist_tensor.index_copy_(0, slot_idx, stacked.to(dtype=hist_dtype))
+                    last_tensor.index_copy_(0, slot_idx, stacked[:, -1].to(dtype=last_dtype))
             else:
-                trimmed = None
-            if trimmed is None or trimmed:
-                for slot, tail in cuda_history_refresh:
-                    tail_1d = tail.reshape(-1)[-HISTORY_WINDOW:]
+                for slot, tail_1d in trimmed:
                     n_el = int(tail_1d.numel())
                     row = hist_tensor[slot]
                     if n_el == 0:
                         row.fill_(-1)
-                        last_tensor[slot].fill_(0)
-                    else:
-                        if n_el < HISTORY_WINDOW:
-                            row[: HISTORY_WINDOW - n_el].fill_(-1)
-                        row[HISTORY_WINDOW - n_el :].copy_(tail_1d.to(dtype=hist_dtype))
-                        last_tensor[slot].copy_(tail_1d[-1].to(dtype=last_dtype))
+                        last_tensor[slot].zero_()
+                        continue
+                    if n_el < HISTORY_WINDOW:
+                        row[: HISTORY_WINDOW - n_el].fill_(-1)
+                    row[HISTORY_WINDOW - n_el :].copy_(tail_1d.to(dtype=hist_dtype))
+                    last_tensor[slot].copy_(tail_1d[-1].to(dtype=last_dtype))
 
         indices = self.indices.get(slots)
         if indices is None:
@@ -789,6 +747,20 @@ def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple
     if rows == previous:
         return
     names = ("min_tokens", "max_tokens", "temperatures", "penalties", "top_k", "top_p", "stop_mask")
+
+    def _stage_param(target: torch.Tensor, fill_fn: Callable[[torch.Tensor], None]) -> None:
+        bufs = getattr(workspace, "_param_host_bufs", None)
+        if bufs is None:
+            bufs = workspace._param_host_bufs = {}
+        buf = bufs.get(target.dtype)
+        if buf is None:
+            buf = bufs[target.dtype] = PinnedHostBuffer(slots=16)
+        needed = int(target.numel())
+        min_elems = max(needed, max(int(target.shape[0]), 32) * (needed // max(int(target.shape[0]), 1)))
+        with buf.stage(target.shape, target.dtype, target.device, min_elements=min_elems) as staged:
+            fill_fn(staged)
+            target.copy_(staged, non_blocking=True)
+
     for column, (name, values) in enumerate(zip(names, zip(*rows, strict=True), strict=True)):
         if previous and all(value == row[column] for value, row in zip(values, previous, strict=True)):
             continue
@@ -802,45 +774,24 @@ def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple
                         target[:, values[0][0]].fill_(True)
                     else:
                         target[:, list(values[0])] = True
-            elif target.is_cuda:
-                bufs = getattr(workspace, "_param_host_bufs", None)
-                if bufs is None:
-                    bufs = workspace._param_host_bufs = {}
-                buf = bufs.get(target.dtype)
-                if buf is None:
-                    buf = bufs[target.dtype] = PinnedHostBuffer(slots=16)
-                needed_elems = int(target.numel())
-                min_elems = max(
-                    needed_elems, max(int(target.shape[0]), 32) * (needed_elems // max(int(target.shape[0]), 1))
-                )
-                with buf.stage(target.shape, target.dtype, target.device, min_elements=min_elems) as staged:
-                    staged.zero_()
-                    for row, stop_ids in enumerate(values):
-                        if stop_ids:
-                            staged[row, list(stop_ids)] = True
-                    target.copy_(staged, non_blocking=True)
             else:
-                mask = torch.zeros(target.shape, dtype=target.dtype, device="cpu")
-                for row, stop_ids in enumerate(values):
-                    if stop_ids:
-                        mask[row, list(stop_ids)] = True
-                target.copy_(mask, non_blocking=True)
+
+                def _fill_mask(dst: torch.Tensor, stop_rows: tuple[Any, ...] = values) -> None:
+                    dst.zero_()
+                    for row, stop_ids in enumerate(stop_rows):
+                        if stop_ids:
+                            dst[row, list(stop_ids)] = True
+
+                if target.is_cuda:
+                    _stage_param(target, _fill_mask)
+                else:
+                    mask = torch.zeros(target.shape, dtype=target.dtype, device="cpu")
+                    _fill_mask(mask)
+                    target.copy_(mask, non_blocking=True)
         elif uniform:
             target.fill_(values[0])
         elif target.is_cuda:
-            bufs = getattr(workspace, "_param_host_bufs", None)
-            if bufs is None:
-                bufs = workspace._param_host_bufs = {}
-            buf = bufs.get(target.dtype)
-            if buf is None:
-                buf = bufs[target.dtype] = PinnedHostBuffer(slots=16)
-            needed_elems = int(target.numel())
-            min_elems = max(
-                needed_elems, max(int(target.shape[0]), 32) * (needed_elems // max(int(target.shape[0]), 1))
-            )
-            with buf.stage(target.shape, target.dtype, target.device, min_elements=min_elems) as staged:
-                staged.numpy()[...] = values
-                target.copy_(staged, non_blocking=True)
+            _stage_param(target, lambda staged, vals=values: staged.numpy().__setitem__(Ellipsis, vals))
         else:
             target.copy_(torch.tensor(values, dtype=target.dtype, device="cpu"), non_blocking=True)
     workspace._bound_parameters = rows
@@ -957,20 +908,12 @@ def _apply_prefill_kstep_async_entry(model: Any, entry: tuple[Any, ...]) -> None
 
 def _flush_prefill_kstep_async(model: Any, request_ids: tuple[str | None, ...] | None = None) -> None:
     """Complete deferred single-frame CUDA prefill D2H copies and commit host mirrors."""
-    legacy = getattr(model, "_kstep_pending_async", None)
     queue: deque | None = getattr(model, "_kstep_pending_async_queue", None)
-    if legacy is not None and (queue is None or legacy not in queue):
-        if queue is None:
-            queue = deque()
-            model._kstep_pending_async_queue = queue
-        queue.appendleft(legacy)
     if not queue:
-        model._kstep_pending_async = None
         return
     if request_ids is None:
         pending_list = list(queue)
         queue.clear()
-        model._kstep_pending_async = None
         for entry in pending_list:
             _apply_prefill_kstep_async_entry(model, entry)
         return
@@ -984,16 +927,14 @@ def _flush_prefill_kstep_async(model: Any, request_ids: tuple[str | None, ...] |
         last_overlap = len(queue) - 1
     else:
         for idx, entry in enumerate(queue):
-            prefill_ids = entry[4] if len(entry) >= 5 else {row[0] for row in entry[2]}
+            prefill_ids = entry[4]
             if not prefill_ids or (req_set and not req_set.isdisjoint(prefill_ids)):
                 last_overlap = idx
     flushed = 0
     while queue and (flushed <= last_overlap or queue[0][0].query()):
         entry = queue.popleft()
         flushed += 1
-        model._kstep_pending_async = queue[-1] if queue else None
         _apply_prefill_kstep_async_entry(model, entry)
-    model._kstep_pending_async = queue[-1] if queue else None
 
 
 def _flush_cuda_kstep_only(model: Any) -> None:
@@ -1018,7 +959,7 @@ def _flush_cuda_kstep_host_pending(model: Any) -> None:
 def _flush_cuda_kstep_host_pending_for_requests(model: Any, request_ids: Iterable[str | None] | None) -> None:
     """Defer host feedback only when every reader is known to be disjoint."""
     req_ids = None if request_ids is None else tuple(request_ids)
-    if getattr(model, "_kstep_pending_async", None) is not None or getattr(model, "_kstep_pending_async_queue", None):
+    if getattr(model, "_kstep_pending_async_queue", None):
         _flush_prefill_kstep_async(model, req_ids)
     pending = getattr(model, "_cuda_kstep_pending", None)
     if pending is None:
@@ -1369,24 +1310,6 @@ class MiniCPMO45TalkerSampler(OmniSampler):
 
     def _sample_kstep_controls(self, logits: torch.Tensor, input_batch: InputBatch) -> Mrv2SamplerOutput:
         width = int(self.talker._k_step_frames)
-        if logits.is_cuda and get_num_sampled_and_rejected is _DEFAULT_GET_NUM_SAMPLED_AND_REJECTED:
-            fused = sample_kstep_controls_cuda(
-                logits,
-                input_batch.cu_num_logits,
-                input_batch.seq_lens,
-                input_batch.idx_mapping,
-                self.req_states.prefill_len.gpu,
-                width,
-            )
-            if fused is not None:
-                packed, num_sampled, num_rejected = fused
-                return Mrv2SamplerOutput(
-                    sampled_token_ids=packed,
-                    logprobs_tensors=None,
-                    num_nans=None,
-                    num_sampled=num_sampled,
-                    num_rejected=num_rejected,
-                )
         starts = input_batch.cu_num_logits[:-1].long()
         lengths = input_batch.cu_num_logits[1:] - input_batch.cu_num_logits[:-1]
         positions = torch.arange(width, device=logits.device)
@@ -2505,30 +2428,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if buf is None or buf.shape[0] < max_r or buf.dtype != torch.int32:
                 with torch.inference_mode(False):
                     ring[i] = torch.empty((max_r, 3), dtype=torch.int32, pin_memory=True)
-        pending_pinned = getattr(self, "_kstep_pending_pinned", None)
-        if pending_pinned is None or pending_pinned.shape[0] < max_r or pending_pinned.dtype != torch.int32:
-            with torch.inference_mode(False):
-                self._kstep_pending_pinned = torch.empty((max_r, 3), dtype=torch.int32, pin_memory=True)
         projector = getattr(self, "projector_semantic", None)
         first_layer = getattr(projector, "linear1", projector)
         hidden_dim = int(getattr(first_layer, "in_features", 0) or 0)
         if hidden_dim > 0:
             h_ring = getattr(self, "_tts_hidden_pin_ring", None)
             if h_ring is None:
-                h_ring = self._tts_hidden_pin_ring = [PinnedHostBuffer() for _ in range(16)]
-                self._tts_hidden_pin_cursor = 0
-            min_elems = max(128, max_r * 4) * hidden_dim
-            # Stage 0 handoff hidden states arrive as float32; prewarm float32
-            # across all ring slots so live C=32 prefills avoid cudaHostAlloc.
-            for hbuf in h_ring:
-                with hbuf.stage((1, hidden_dim), torch.float32, device, min_elements=min_elems):
-                    pass
+                h_ring = self._tts_hidden_pin_ring = PinnedHostBuffer(slots=16)
+            h_ring.prewarm(max(128, max_r * 4) * hidden_dim, torch.float32, device, count=16)
         from .talker_codec_sample import prewarm_scalar_i32_pinned_buffers
 
         prewarm_scalar_i32_pinned_buffers(device)
-        from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import prewarm_codec_delta_d2h_pin
-
-        prewarm_codec_delta_d2h_pin()
 
     def _stage_i64(self, values: np.ndarray | Sequence[int], device: torch.device) -> torch.Tensor:
         if device.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing():
@@ -2546,68 +2456,31 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             return stager(values, device)
         return index_to_device(values, device, dtype=torch.float32)
 
-    def _stage_hidden_rows_h2d(
-        self,
-        group: list[_TalkerPrefillRow],
-        device: torch.device,
-        *,
-        _reuse_dev_buf: bool = False,
-    ) -> torch.Tensor:
+    def _stage_hidden_rows_h2d(self, group: list[_TalkerPrefillRow], device: torch.device) -> torch.Tensor:
         if device.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing():
             ring = getattr(self, "_tts_hidden_pin_ring", None)
             if ring is None:
-                ring = self._tts_hidden_pin_ring = [PinnedHostBuffer() for _ in range(16)]
-                self._tts_hidden_pin_cursor = 0
-            cursor = getattr(self, "_tts_hidden_pin_cursor", 0)
+                ring = self._tts_hidden_pin_ring = PinnedHostBuffer(slots=16)
             total_rows = sum(int(row.hidden_states.shape[0]) for row in group)
             hidden_dim = int(group[0].hidden_states.shape[1])
             dtype = group[0].hidden_states.dtype
-            needed = total_rows * hidden_dim
-            min_elements = max(needed, 128 * hidden_dim)
-            n_ring = len(ring)
-            chosen = -1
-            for off in range(n_ring):
-                cand = (cursor + off) % n_ring
-                cbuf = ring[cand]
-                hbuf = cbuf._host
-                done = cbuf._done
-                if (
-                    hbuf is not None
-                    and hbuf.dtype == dtype
-                    and hbuf.numel() >= needed
-                    and (done is None or done.query())
-                ):
-                    chosen = cand
-                    break
-            if chosen < 0:
-                chosen = cursor
-                for off in range(n_ring):
-                    cand = (cursor + off) % n_ring
-                    done = ring[cand]._done
-                    if done is None or done.query():
-                        chosen = cand
-                        break
-            host_buf = ring[chosen]
-            self._tts_hidden_pin_cursor = (chosen + 1) % n_ring
-            with host_buf.stage((total_rows, hidden_dim), dtype, device, min_elements=min_elements) as staged_host:
+            min_elements = max(total_rows * hidden_dim, 128 * hidden_dim)
+            with ring.stage((total_rows, hidden_dim), dtype, device, min_elements=min_elements) as staged_host:
                 offset = 0
                 for row in group:
                     n_rows = int(row.hidden_states.shape[0])
                     staged_host[offset : offset + n_rows].copy_(row.hidden_states)
                     offset += n_rows
-                if _reuse_dev_buf:
-                    dev_cache = getattr(self, "_tts_hidden_dev_bufs", None)
-                    if dev_cache is None:
-                        dev_cache = self._tts_hidden_dev_bufs = {}
-                    buf_key = (device, dtype, hidden_dim)
-                    dev_buf = dev_cache.get(buf_key)
-                    if dev_buf is None or int(dev_buf.shape[0]) < total_rows:
-                        with torch.inference_mode(False):
-                            dev_buf = torch.empty((max(total_rows, 128), hidden_dim), dtype=dtype, device=device)
-                        dev_cache[buf_key] = dev_buf
-                    staged_dev = dev_buf[:total_rows]
-                else:
-                    staged_dev = torch.empty((total_rows, hidden_dim), dtype=dtype, device=device)
+                dev_cache = getattr(self, "_tts_hidden_dev_bufs", None)
+                if dev_cache is None:
+                    dev_cache = self._tts_hidden_dev_bufs = {}
+                buf_key = (device, dtype, hidden_dim)
+                dev_buf = dev_cache.get(buf_key)
+                if dev_buf is None or int(dev_buf.shape[0]) < total_rows:
+                    with torch.inference_mode(False):
+                        dev_buf = torch.empty((max(total_rows, 128), hidden_dim), dtype=dtype, device=device)
+                    dev_cache[buf_key] = dev_buf
+                staged_dev = dev_buf[:total_rows]
                 staged_dev.copy_(staged_host, non_blocking=True)
             return staged_dev
         packed = torch.cat([row.hidden_states for row in group])
@@ -2714,7 +2587,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             )
         )
         for group in host_groups.values():
-            staged = self._stage_hidden_rows_h2d(group, device, _reuse_dev_buf=True)
+            staged = self._stage_hidden_rows_h2d(group, device)
             if batch_condition:
                 staged = staged.to(dtype=weight.dtype)
             sizes = [row.hidden_states.shape[0] for row in group]
@@ -3361,7 +3234,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             warmup_frame_io(
                 target, dtype, frames, self._hidden_size, self._codec_eos_id, self._codec_fused_prelude, max_rows
             )
-            warmup_kstep_controls(target, int(frames))
         # The exponential fill draws on throwaway generators: warming it must not
         # advance the RNG stream a real request depends on. Its state table is
         # packed (3, rows), so an odd row count leaves the offset pointer off the
@@ -3974,27 +3846,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if device_budgets is not None:
                 device_budgets.pop(request_id, None)
         frames = workspace.tokens.shape[0]
-        rows_count = workspace.tokens.shape[1]
-        packed = None
-        if workspace.tokens.is_cuda and torch.version.hip is None:
-            from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import pack_kstep_commit_i32
-
-            pack_cache = getattr(self, "_cuda_kstep_commit_pack_bufs", None)
-            if pack_cache is None:
-                pack_cache = self._cuda_kstep_commit_pack_bufs = {}
-            pack_key = (frames, rows_count, workspace.tokens.device)
-            pack_buf = pack_cache.get(pack_key)
-            if pack_buf is None:
-                with torch.inference_mode(False):
-                    pack_buf = torch.empty((frames, rows_count, 3), dtype=torch.int32, device=workspace.tokens.device)
-                pack_cache[pack_key] = pack_buf
-            if pack_kstep_commit_i32(workspace.tokens, workspace.emits, workspace.stops, pack_buf):
-                packed = pack_buf
-        if packed is None:
-            packed = torch.stack(
-                (workspace.tokens.to(torch.int32), workspace.emits.to(torch.int32), workspace.stops.to(torch.int32)),
-                dim=-1,
-            )
+        packed = torch.stack(
+            (workspace.tokens.to(torch.int32), workspace.emits.to(torch.int32), workspace.stops.to(torch.int32)),
+            dim=-1,
+        )
         native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         variable = native_valid_counts is not None and None in native_valid_counts
         if packed.is_cuda:
@@ -4271,60 +4126,44 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 dim=1,
             )
 
+        def _append_skipped(*, stop: bool = False) -> None:
+            nonlocal ba_all_stop_rows_contiguous
+            ba_all_stop_rows_contiguous = False
+            stop_rows.append(row_stop if stop else row_continue)
+            codec_deltas.append(empty_delta)
+            terminal_flags.append(flag_true if stop else flag_false)
+            if codec_valids is not None:
+                codec_valids.append(empty_delta.reshape(-1).bool())
+
         for index, info in enumerate(infos):
             if not isinstance(info, dict):
-                ba_all_stop_rows_contiguous = False
-                stop_rows.append(row_continue)
-                codec_deltas.append(empty_delta)
-                terminal_flags.append(flag_false)
-                if codec_valids is not None:
-                    codec_valids.append(empty_delta.reshape(-1).bool())
+                _append_skipped()
                 continue
             start, end = spans[index]
             end = min(int(end), int(hidden.shape[0]))
             if int(start) >= end:
-                ba_all_stop_rows_contiguous = False
-                stop_rows.append(row_continue)
-                codec_deltas.append(empty_delta)
-                terminal_flags.append(flag_false)
-                if codec_valids is not None:
-                    codec_valids.append(empty_delta.reshape(-1).bool())
+                _append_skipped()
                 continue
             request_id = _request_key(info, index)
             state = info["audio_state"]
             if (batched is not None or batched_async is not None) and (
                 request_id in getattr(self, "_deferred_cleanup_ids", ()) or request_states.get(request_id) is not state
             ):
-                ba_all_stop_rows_contiguous = False
-                stop_rows.append(row_continue)
-                codec_deltas.append(empty_delta)
-                terminal_flags.append(flag_false)
-                if codec_valids is not None:
-                    codec_valids.append(empty_delta.reshape(-1).bool())
+                _append_skipped()
                 continue
             if state.get("finished"):
-                ba_all_stop_rows_contiguous = False
                 # Keep the terminal flag high for every row this finished
                 # request still occupies (until vLLM's sampler finishes it and
                 # the row disappears): the stop frame first raises it in
                 # flush_kstep_pending, and a consumer that only sees a later
                 # frame must still learn the audio stream ended.
-                stop_rows.append(row_stop)
-                codec_deltas.append(empty_delta)
-                terminal_flags.append(flag_true)
-                if codec_valids is not None:
-                    codec_valids.append(empty_delta.reshape(-1).bool())
+                _append_skipped(stop=True)
                 continue
             if not sample_eligible[index]:
-                ba_all_stop_rows_contiguous = False
                 # vLLM computes a logit row for incomplete chunked prefills but
                 # discards its sampled token. Advancing codec/RNG state here
                 # would make output depend on prefill chunking and compaction.
-                stop_rows.append(row_continue)
-                codec_deltas.append(empty_delta)
-                terminal_flags.append(flag_false)
-                if codec_valids is not None:
-                    codec_valids.append(empty_delta.reshape(-1).bool())
+                _append_skipped()
                 continue
             assert head_logits_all is not None
             projection_index = projection_indices[index]
@@ -4556,9 +4395,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             queue = getattr(self, "_kstep_pending_async_queue", None)
             if queue is None:
                 queue = self._kstep_pending_async_queue = deque()
-            legacy_pending = getattr(self, "_kstep_pending_async", None)
-            if legacy_pending is not None and legacy_pending not in queue:
-                _flush_prefill_kstep_async(self)
             while queue and queue[0][0].query():
                 _apply_prefill_kstep_async_entry(self, queue.popleft())
             if len(queue) >= _PREFILL_ASYNC_RING_SLOTS:
@@ -4578,7 +4414,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 ring = self._kstep_prefill_async_ring = [None] * _PREFILL_ASYNC_RING_SLOTS
                 self._kstep_prefill_async_cursor = 0
             slot = getattr(self, "_kstep_prefill_async_cursor", 0)
-            while any(len(entry) >= 6 and entry[5] == slot for entry in queue):
+            while any(entry[5] == slot for entry in queue):
                 _apply_prefill_kstep_async_entry(self, queue.popleft())
             self._kstep_prefill_async_cursor = (slot + 1) % _PREFILL_ASYNC_RING_SLOTS
             pinned_async = ring[slot]
@@ -4598,7 +4434,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 slot,
             )
             queue.append(entry)
-            self._kstep_pending_async = entry
         # Flush before the stop rows freeze into batch_stop_logits: a
         # repetition/quiet-drain stop revealed by the host readback must
         # rewrite this step's stop row, not the next frame's.

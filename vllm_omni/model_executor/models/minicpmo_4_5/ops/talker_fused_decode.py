@@ -20,6 +20,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import itertools
 import math
 import weakref
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
+_PLAN_ID_SEQ = itertools.count(1)
 
 _DEFAULT_SPLIT_K = 4
 _SMALLM_DOT_MAX_BATCH = 32
@@ -39,7 +41,7 @@ _SMALLM_DOT_MAX_HIDDEN = 2048
 
 
 @triton.jit
-def _smallm_dot_bf16_kernel(
+def _smallm_dot_kernel(
     x_ptr,
     w_ptr,
     y_ptr,
@@ -51,86 +53,17 @@ def _smallm_dot_bf16_kernel(
     block_m: tl.constexpr,
     block_n: tl.constexpr,
     block_k: tl.constexpr,
+    out_f32: tl.constexpr = False,
+    split_k: tl.constexpr = 1,
 ):
-    """Multi-row coalesced BF16 small-M GEMM loading each weight tile once across B rows."""
+    """Multi-row coalesced BF16 small-M GEMM with optional FP32 output or split-K partial store."""
     pid_n = tl.program_id(0)
-    offs_m = tl.arange(0, block_m)
-    offs_n = pid_n * block_n + tl.arange(0, block_n)
-    mm = offs_m < m_dim
-    nm = offs_n < n_dim
-    acc = tl.zeros((block_m, block_n), dtype=tl.float32)
-    m_i64 = offs_m[:, None].to(tl.int64)
-    n_i64 = offs_n[:, None].to(tl.int64)
-    for k0 in range(0, k_dim, block_k):
-        offs_k = k0 + tl.arange(0, block_k)
-        x = tl.load(x_ptr + m_i64 * stride_xm + offs_k[None, :], mask=mm[:, None], other=0.0)
-        w = tl.load(w_ptr + n_i64 * k_dim + offs_k[None, :], mask=nm[:, None], other=0.0)
-        acc = tl.dot(x, tl.trans(w), acc)
-    tl.store(
-        y_ptr + m_i64 * stride_ym + offs_n[None, :],
-        acc.to(tl.bfloat16),
-        mask=mm[:, None] & nm[None, :],
-    )
-
-
-@triton.jit
-def _smallm_dot_f32_out_kernel(
-    x_ptr,
-    w_ptr,
-    y_ptr,
-    m_dim,
-    n_dim,
-    k_dim: tl.constexpr,
-    stride_xm,
-    stride_ym,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-):
-    """Multi-row coalesced BF16->FP32 projection (e.g. Talker head_code without cast kernel)."""
-    pid_n = tl.program_id(0)
-    offs_m = tl.arange(0, block_m)
-    offs_n = pid_n * block_n + tl.arange(0, block_n)
-    mm = offs_m < m_dim
-    nm = offs_n < n_dim
-    acc = tl.zeros((block_m, block_n), dtype=tl.float32)
-    m_i64 = offs_m[:, None].to(tl.int64)
-    n_i64 = offs_n[:, None].to(tl.int64)
-    for k0 in range(0, k_dim, block_k):
-        offs_k = k0 + tl.arange(0, block_k)
-        x = tl.load(x_ptr + m_i64 * stride_xm + offs_k[None, :], mask=mm[:, None], other=0.0)
-        w = tl.load(w_ptr + n_i64 * k_dim + offs_k[None, :], mask=nm[:, None], other=0.0)
-        acc = tl.dot(x, tl.trans(w), acc)
-    tl.store(
-        y_ptr + m_i64 * stride_ym + offs_n[None, :],
-        acc,
-        mask=mm[:, None] & nm[None, :],
-    )
-
-
-@triton.jit
-def _smallm_dot_splitk_s1(
-    x_ptr,
-    w_ptr,
-    part_ptr,
-    m_dim,
-    n_dim,
-    k_dim: tl.constexpr,
-    stride_xm,
-    block_m: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-    split_k: tl.constexpr,
-):
-    """Split-K coalesced BF16 small-M GEMM stage 1 for narrow-N projections (o_proj/down_proj)."""
-    pid_n = tl.program_id(0)
-    pid_s = tl.program_id(1)
     offs_m = tl.arange(0, block_m)
     offs_n = pid_n * block_n + tl.arange(0, block_n)
     mm = offs_m < m_dim
     nm = offs_n < n_dim
     k_per_split: tl.constexpr = k_dim // split_k
-    k_start = pid_s * k_per_split
+    k_start = tl.program_id(1) * k_per_split if split_k > 1 else 0
     acc = tl.zeros((block_m, block_n), dtype=tl.float32)
     m_i64 = offs_m[:, None].to(tl.int64)
     n_i64 = offs_n[:, None].to(tl.int64)
@@ -139,8 +72,15 @@ def _smallm_dot_splitk_s1(
         x = tl.load(x_ptr + m_i64 * stride_xm + offs_k[None, :], mask=mm[:, None], other=0.0)
         w = tl.load(w_ptr + n_i64 * k_dim + offs_k[None, :], mask=nm[:, None], other=0.0)
         acc = tl.dot(x, tl.trans(w), acc)
-    base = pid_s.to(tl.int64) * m_dim * n_dim + m_i64 * n_dim + offs_n[None, :]
-    tl.store(part_ptr + base, acc, mask=mm[:, None] & nm[None, :])
+    if split_k > 1:
+        dst = tl.program_id(1).to(tl.int64) * m_dim * n_dim + m_i64 * n_dim + offs_n[None, :]
+        tl.store(y_ptr + dst, acc, mask=mm[:, None] & nm[None, :])
+    else:
+        tl.store(
+            y_ptr + m_i64 * stride_ym + offs_n[None, :],
+            acc if out_f32 else acc.to(tl.bfloat16),
+            mask=mm[:, None] & nm[None, :],
+        )
 
 
 @triton.jit
@@ -488,64 +428,22 @@ class TalkerFusedDecodePlan:
             self.part_l = torch.empty((rows * max_heads * num_splits,), device=device, dtype=torch.float32)
             self.splitk_buf = torch.empty((max_sk, rows, hidden_size), device=device, dtype=torch.float32)
 
-        self.key = (
-            "talker_fused_decode_v2",
-            rows,
-            hidden_size,
-            inter_size,
-            num_splits,
-            self.norm_out.data_ptr(),
-            self.qkv_buf.data_ptr(),
-            self.attn_buf.data_ptr(),
-            self.silu_out.data_ptr(),
-            self.part_out.data_ptr(),
-            self.splitk_buf.data_ptr(),
-            final_norm_w.data_ptr(),
-            final_norm_eps,
-            tuple(
-                (
-                    s.norm1_w.data_ptr(),
-                    s.qkv_w.data_ptr(),
-                    s.o_w.data_ptr(),
-                    s.norm2_w.data_ptr(),
-                    s.gate_up_w.data_ptr(),
-                    s.down_w.data_ptr(),
-                    s.cos_sin_cache.data_ptr(),
-                    s.kv_cache.data_ptr(),
-                    tuple(s.kv_cache.shape),
-                    s.kv_cache.stride(),
-                    s.slot_mapping.data_ptr(),
-                    s.seq_lens.data_ptr(),
-                    s.block_table.data_ptr(),
-                    tuple(s.block_table.shape),
-                    s.block_table.stride(),
-                    s.norm1_eps,
-                    s.norm2_eps,
-                    s.scale,
-                    s.num_heads,
-                    s.num_kv_heads,
-                    s.head_dim,
-                    s.block_size,
-                )
-                for s in layers
-            ),
-        )
+        self.key = ("talker_fused_decode_v2", next(_PLAN_ID_SEQ))
 
     def project_head_f32(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """Project final Talker hidden state directly to FP32 codec logits without cast kernel."""
-        if (
-            not hidden.is_cuda
-            or hidden.device != self.device
-            or hidden.dtype != torch.bfloat16
-            or hidden.ndim != 2
-            or hidden.shape != (self.rows, self.hidden_size)
-            or not hidden.is_contiguous()
-            or not weight.is_cuda
-            or weight.device != self.device
-            or weight.dtype != torch.bfloat16
-            or weight.ndim != 2
-            or int(weight.shape[1]) != self.hidden_size
-            or not weight.is_contiguous()
+        if not (
+            hidden.is_cuda
+            and hidden.device == self.device
+            and hidden.dtype == torch.bfloat16
+            and hidden.shape == (self.rows, self.hidden_size)
+            and hidden.is_contiguous()
+            and weight.is_cuda
+            and weight.device == self.device
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and int(weight.shape[1]) == self.hidden_size
+            and weight.is_contiguous()
         ):
             return F.linear(hidden, weight).float()
         vocab = int(weight.shape[0])
@@ -557,7 +455,7 @@ class TalkerFusedDecodePlan:
                 out = torch.empty((self.rows, vocab), device=self.device, dtype=torch.float32)
             self._head_f32_bufs[vocab] = out
         with torch.accelerator.device_index(self.device.index):
-            _smallm_dot_f32_out_kernel[(triton.cdiv(vocab, 64),)](
+            _smallm_dot_kernel[(triton.cdiv(vocab, 64),)](
                 hidden,
                 weight,
                 out,
@@ -569,6 +467,7 @@ class TalkerFusedDecodePlan:
                 block_m=self._smallm_bm,
                 block_n=64,
                 block_k=self._smallm_bk_h,
+                out_f32=True,
                 num_warps=4,
                 num_stages=3,
             )
@@ -598,11 +497,51 @@ class TalkerFusedDecodePlan:
         sk_dn = self._smallm_sk_dn
         norm_bn = self._smallm_norm_bn
         splitk_buf = self.splitk_buf
-        assert splitk_buf is not None
+
+        def _splitk_proj_add_norm(
+            inp: torch.Tensor,
+            weight: torch.Tensor,
+            in_dim: int,
+            block_n: int,
+            block_k: int,
+            split_k: int,
+            norm_w: torch.Tensor,
+            norm_eps: float,
+        ) -> None:
+            _smallm_dot_kernel[(triton.cdiv(h_dim, block_n), split_k)](
+                inp,
+                weight,
+                splitk_buf,
+                rows,
+                h_dim,
+                in_dim,
+                in_dim,
+                h_dim,
+                block_m=bm,
+                block_n=block_n,
+                block_k=block_k,
+                out_f32=True,
+                split_k=split_k,
+                num_warps=4,
+                num_stages=3,
+            )
+            _splitk_red_add_rmsnorm[(rows,)](
+                splitk_buf,
+                r,
+                norm_w,
+                self.norm_out,
+                rows,
+                h_dim,
+                norm_eps,
+                split_k=split_k,
+                block_n=norm_bn,
+                num_warps=4,
+            )
+
         for li, spec in enumerate(self.layers):
             qkv_dim = int(spec.qkv_w.shape[0])
             qkv = self.qkv_buf[:, :qkv_dim]
-            _smallm_dot_bf16_kernel[(triton.cdiv(qkv_dim, 16),)](
+            _smallm_dot_kernel[(triton.cdiv(qkv_dim, 16),)](
                 self.norm_out,
                 spec.qkv_w,
                 qkv,
@@ -662,35 +601,7 @@ class TalkerFusedDecodePlan:
                 num_splits=num_splits,
                 num_warps=2,
             )
-
-            _smallm_dot_splitk_s1[(triton.cdiv(h_dim, 16), sk_o)](
-                self.attn_buf,
-                spec.o_w,
-                splitk_buf,
-                rows,
-                h_dim,
-                h_dim,
-                h_dim,
-                block_m=bm,
-                block_n=16,
-                block_k=bk_h,
-                split_k=sk_o,
-                num_warps=4,
-                num_stages=3,
-            )
-            _splitk_red_add_rmsnorm[(rows,)](
-                splitk_buf,
-                r,
-                spec.norm2_w,
-                self.norm_out,
-                rows,
-                h_dim,
-                spec.norm2_eps,
-                split_k=sk_o,
-                block_n=norm_bn,
-                num_warps=4,
-            )
-
+            _splitk_proj_add_norm(self.attn_buf, spec.o_w, h_dim, 16, bk_h, sk_o, spec.norm2_w, spec.norm2_eps)
             _smallm_gate_up_silu_dot_kernel[(triton.cdiv(i_dim, 32),)](
                 self.norm_out,
                 spec.gate_up_w,
@@ -704,39 +615,11 @@ class TalkerFusedDecodePlan:
                 num_warps=4,
                 num_stages=3,
             )
-            _smallm_dot_splitk_s1[(triton.cdiv(h_dim, 32), sk_dn)](
-                self.silu_out,
-                spec.down_w,
-                splitk_buf,
-                rows,
-                h_dim,
-                i_dim,
-                i_dim,
-                block_m=bm,
-                block_n=32,
-                block_k=bk_i,
-                split_k=sk_dn,
-                num_warps=4,
-                num_stages=3,
-            )
             if li + 1 < num_layers:
-                next_norm_w = self.layers[li + 1].norm1_w
-                next_norm_eps = self.layers[li + 1].norm1_eps
+                next_norm_w, next_norm_eps = self.layers[li + 1].norm1_w, self.layers[li + 1].norm1_eps
             else:
-                next_norm_w = self.final_norm_w
-                next_norm_eps = self.final_norm_eps
-            _splitk_red_add_rmsnorm[(rows,)](
-                splitk_buf,
-                r,
-                next_norm_w,
-                self.norm_out,
-                rows,
-                h_dim,
-                next_norm_eps,
-                split_k=sk_dn,
-                block_n=norm_bn,
-                num_warps=4,
-            )
+                next_norm_w, next_norm_eps = self.final_norm_w, self.final_norm_eps
+            _splitk_proj_add_norm(self.silu_out, spec.down_w, i_dim, 32, bk_i, sk_dn, next_norm_w, next_norm_eps)
         return self.norm_out
 
 
@@ -879,7 +762,6 @@ def build_talker_fused_decode_plan(
 
     specs: list[_FusedLayerSpec] = []
     inter_size: int | None = None
-    first_layer_name: str | None = None
 
     for idx in range(start_layer, end_layer):
         layer = raw_layers[idx]
@@ -964,8 +846,6 @@ def build_talker_fused_decode_plan(
             return None
         if getattr(impl, "dcp_world_size", 1) != 1:
             return None
-        if first_layer_name is None:
-            first_layer_name = layer_name
         if (
             getattr(impl, "attn_type", None) != AttentionType.DECODER
             or getattr(impl, "kv_cache_dtype", None) != "auto"
@@ -1120,40 +1000,39 @@ def build_talker_fused_decode_plan(
             inter_size,
             plan.num_splits,
         )
-    if first_layer_name is not None:
-        if fast_cache is None:
-            fast_cache = tts_model._omni_fused_decode_fast = {}
-        if len(fast_cache) >= 64:
-            fast_cache.pop(next(iter(fast_cache)))
-        layer_checks = tuple(
+    if fast_cache is None:
+        fast_cache = tts_model._omni_fused_decode_fast = {}
+    if len(fast_cache) >= 64:
+        fast_cache.pop(next(iter(fast_cache)))
+    layer_checks = tuple(
+        (
+            raw_layers[start_layer + idx].self_attn.attn.layer_name,
+            raw_layers[start_layer + idx],
+            raw_layers[start_layer + idx].self_attn,
+            raw_layers[start_layer + idx].mlp,
+            raw_layers[start_layer + idx].self_attn.attn.impl,
+            spec.scale,
+            metadata_map[raw_layers[start_layer + idx].self_attn.attn.layer_name],
+            spec.kv_cache,
             (
-                raw_layers[start_layer + idx].self_attn.attn.layer_name,
-                raw_layers[start_layer + idx],
-                raw_layers[start_layer + idx].self_attn,
-                raw_layers[start_layer + idx].mlp,
-                raw_layers[start_layer + idx].self_attn.attn.impl,
-                spec.scale,
-                metadata_map[raw_layers[start_layer + idx].self_attn.attn.layer_name],
-                spec.kv_cache,
-                (
-                    spec.kv_cache.data_ptr(),
-                    spec.slot_mapping.data_ptr(),
-                    spec.seq_lens.data_ptr(),
-                    spec.block_table.data_ptr(),
-                    spec.qkv_w.data_ptr(),
-                    spec.o_w.data_ptr(),
-                    spec.gate_up_w.data_ptr(),
-                    spec.down_w.data_ptr(),
-                ),
-            )
-            for idx, spec in enumerate(specs)
+                spec.kv_cache.data_ptr(),
+                spec.slot_mapping.data_ptr(),
+                spec.seq_lens.data_ptr(),
+                spec.block_table.data_ptr(),
+                spec.qkv_w.data_ptr(),
+                spec.o_w.data_ptr(),
+                spec.gate_up_w.data_ptr(),
+                spec.down_w.data_ptr(),
+            ),
         )
-        fast_cache[fast_key] = (
-            weakref.ref(narrow),
-            len(caches),
-            tts_model.norm,
-            final_norm_w.data_ptr(),
-            layer_checks,
-            plan,
-        )
+        for idx, spec in enumerate(specs)
+    )
+    fast_cache[fast_key] = (
+        weakref.ref(narrow),
+        len(caches),
+        tts_model.norm,
+        final_norm_w.data_ptr(),
+        layer_checks,
+        plan,
+    )
     return plan

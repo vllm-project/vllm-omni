@@ -1244,67 +1244,30 @@ def _async_copy_mm_value(
     pin_memory: bool | None = None,
     preserve_immutable: bool = False,
 ) -> Any:
-    if isinstance(value, torch.Tensor):
-        return _async_copy_tensor(
-            value,
-            copy_stream=copy_stream,
-            pin_memory=pin_memory,
-            preserve_immutable=preserve_immutable,
-        )
-    if isinstance(value, Mapping):
-        return {
-            key: _async_copy_mm_value(
-                val,
-                copy_stream=copy_stream,
-                pin_memory=pin_memory,
-                preserve_immutable=preserve_immutable,
+    def _rec(item: Any) -> Any:
+        if isinstance(item, torch.Tensor):
+            return _async_copy_tensor(
+                item, copy_stream=copy_stream, pin_memory=pin_memory, preserve_immutable=preserve_immutable
             )
-            for key, val in value.items()
-        }
-    if isinstance(value, (list, UserList)):
-        if len(value) > 1 and isinstance(value[0], torch.Tensor) and value[0].device.type == "cpu":
-            first = value[0]
-            if all(val is first for val in value):
-                if preserve_immutable and id(first) in _IMMUTABLE_CPU_TENSORS:
-                    return list(value)
-                # One shared per-step host tensor (e.g. every request's sample
-                # rate): one copy serves all entries.
-                return [_async_copy_tensor(first)] * len(value)
-        return [
-            _async_copy_mm_value(
-                val,
-                copy_stream=copy_stream,
-                pin_memory=pin_memory,
-                preserve_immutable=preserve_immutable,
-            )
-            for val in value
-        ]
-    if isinstance(value, tuple):
-        return tuple(
-            _async_copy_mm_value(
-                val,
-                copy_stream=copy_stream,
-                pin_memory=pin_memory,
-                preserve_immutable=preserve_immutable,
-            )
-            for val in value
-        )
-    if type(value) not in _IMMUTABLE_POOLER_SCALARS:
-        leaves, spec = tree_flatten(value)
-        if not spec.is_leaf():
-            return tree_unflatten(
-                [
-                    _async_copy_mm_value(
-                        item,
-                        copy_stream=copy_stream,
-                        pin_memory=pin_memory,
-                        preserve_immutable=preserve_immutable,
-                    )
-                    for item in leaves
-                ],
-                spec,
-            )
-    return value
+        if isinstance(item, Mapping):
+            return {k: _rec(v) for k, v in item.items()}
+        if isinstance(item, (list, UserList)):
+            if len(item) > 1 and isinstance(item[0], torch.Tensor) and item[0].device.type == "cpu":
+                first = item[0]
+                if all(v is first for v in item):
+                    if preserve_immutable and id(first) in _IMMUTABLE_CPU_TENSORS:
+                        return list(item)
+                    return [_async_copy_tensor(first)] * len(item)
+            return [_rec(v) for v in item]
+        if isinstance(item, tuple):
+            return tuple(_rec(v) for v in item)
+        if type(item) not in _IMMUTABLE_POOLER_SCALARS:
+            leaves, spec = tree_flatten(item)
+            if not spec.is_leaf():
+                return tree_unflatten([_rec(leaf) for leaf in leaves], spec)
+        return item
+
+    return _rec(value)
 
 
 def _async_copy_mm(
@@ -1325,15 +1288,9 @@ def _async_copy_mm(
             own_borrowed_cpu=True,
             preserve_immutable=preserve_immutable,
         )
-    return {
-        key: _async_copy_mm_value(
-            value,
-            copy_stream=copy_stream,
-            pin_memory=pin_memory,
-            preserve_immutable=preserve_immutable,
-        )
-        for key, value in mm_outputs.items()
-    }
+    return _async_copy_mm_value(
+        mm_outputs, copy_stream=copy_stream, pin_memory=pin_memory, preserve_immutable=preserve_immutable
+    )
 
 
 def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -1825,18 +1782,20 @@ def _slice_pooler_value(
             )
             for key, item in value.items()
         }
-    if isinstance(value, list):
-        if vtype is list:
+    if isinstance(value, (list, tuple)):
+        is_list = isinstance(value, list)
+        if vtype in (list, tuple):
             if not value:
-                return []
+                return [] if is_list else ()
             if type(value[0]) in _IMMUTABLE_POOLER_SCALARS and all(
                 type(item) in _IMMUTABLE_POOLER_SCALARS for item in value
             ):
-                return list(value)
-        return [
+                return list(value) if is_list else value
+        child_req = None if is_list else req_index
+        sliced = [
             _slice_pooler_value(
                 item,
-                req_index=None,
+                req_index=child_req,
                 start=start,
                 end=end,
                 total_tokens=total_tokens,
@@ -1846,27 +1805,7 @@ def _slice_pooler_value(
             )
             for item in value
         ]
-    if isinstance(value, tuple):
-        if vtype is tuple:
-            if not value:
-                return ()
-            if type(value[0]) in _IMMUTABLE_POOLER_SCALARS and all(
-                type(item) in _IMMUTABLE_POOLER_SCALARS for item in value
-            ):
-                return value
-        return tuple(
-            _slice_pooler_value(
-                item,
-                req_index=req_index,
-                start=start,
-                end=end,
-                total_tokens=total_tokens,
-                padded_total_tokens=padded_total_tokens,
-                owned_snapshot=owned_snapshot,
-                owned_tensors=owned_tensors,
-            )
-            for item in value
-        )
+        return sliced if is_list else tuple(sliced)
     # D2H also traverses registered pytrees (e.g. deque). An opaque row
     # container can reach a dict or scalar_data with borrowed leaves intact.
     return tree_map_only(torch.Tensor, lambda tensor: tensor.clone(), value)

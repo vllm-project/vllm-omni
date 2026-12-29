@@ -279,7 +279,6 @@ if _HAS_TRITON:
         k_ptr,
         lut_ptr,
         h_in,
-        h_out,
         w_out,
         rows: tl.constexpr,
         cols: tl.constexpr,
@@ -373,13 +372,16 @@ def resize_and_pack_chw_u8_batch_to_bf16_patches(
         else:
             tmp = _pillow_1d_gather_u8(chw.reshape(bc, h_in, w_in), xm, xc, kx, pbx, dim=2)
 
-    if h_in == h_out:
+    def _pack_u8_to_bf16(u8_hw: torch.Tensor) -> torch.Tensor:
         return (
-            lut_u16.view(torch.bfloat16)[tmp.reshape(batch, channels, rows, patch, cols, patch).int()]
+            lut_u16.view(torch.bfloat16)[u8_hw.reshape(batch, channels, rows, patch, cols, patch).int()]
             .permute(0, 1, 3, 2, 4, 5)
             .reshape(batch, channels, patch, -1)
             .contiguous()
         )
+
+    if h_in == h_out:
+        return _pack_u8_to_bf16(tmp)
 
     ym, yc, ky, ksize_y, pby = _get_pillow_bicubic_tables(h_in, h_out, device)
     if use_triton and ksize_y <= 64:
@@ -394,7 +396,6 @@ def resize_and_pack_chw_u8_batch_to_bf16_patches(
                 ky,
                 lut_u16,
                 h_in,
-                h_out,
                 w_out,
                 rows=rows,
                 cols=cols,
@@ -405,13 +406,7 @@ def resize_and_pack_chw_u8_batch_to_bf16_patches(
             )
         return out_u16.view(torch.bfloat16)
 
-    resized = _pillow_1d_gather_u8(tmp, ym, yc, ky, pby, dim=1)
-    return (
-        lut_u16.view(torch.bfloat16)[resized.reshape(batch, channels, rows, patch, cols, patch).int()]
-        .permute(0, 1, 3, 2, 4, 5)
-        .reshape(batch, channels, patch, -1)
-        .contiguous()
-    )
+    return _pack_u8_to_bf16(_pillow_1d_gather_u8(tmp, ym, yc, ky, pby, dim=1))
 
 
 def resize_rgb(pixels: torch.Tensor, height: int, width: int, filters: tuple[torch.Tensor, ...]) -> torch.Tensor:

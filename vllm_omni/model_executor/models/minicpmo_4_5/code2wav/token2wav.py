@@ -665,9 +665,6 @@ class BatchedToken2Wav(nn.Module):
         )
         self._timeline_cache: dict[tuple[int, torch.device, torch.dtype], tuple[torch.Tensor, list[float]]] = {}
         self.hift_graph_wrapper: HiFTGraphWrapper | None = None
-        # CFG-interleaved row order for the batched per-request cache split,
-        # cached per (batch_size, device); see ``_split_flow_cache``.
-        self._split_order_2n: dict[int, torch.Tensor] = {}
         graph_config = dict(hift_graph_config or {})
         if bool(graph_config.get("enabled", False)):
             if hift_parameter is None:
@@ -1378,19 +1375,24 @@ class BatchedToken2Wav(nn.Module):
             new_offset1 = offset1 + int(xs.shape[1])
             pos_emb = encoder.embed.position_encoding(offset=None, size=new_offset1)
             chunk_masks = torch.zeros((0, 0, 0))
-            for idx, layer in enumerate(encoder.encoders):
-                dst = new_att_out[idx, :, :, :new_offset1]
-                self_attn = getattr(layer, "self_attn", None)
-                has_out_hook = getattr(self_attn, "_history_out_supported", False)
-                if has_out_hook:
-                    self_attn._history_out = dst
-                try:
-                    xs, _, this_new_att, _ = layer(xs, chunk_masks, pos_emb, att_cache=att_cache1[idx])
-                finally:
+
+            def _run_layer_block(layers: Any, src_att: torch.Tensor, dst_att: torch.Tensor, mask: torch.Tensor) -> None:
+                nonlocal xs
+                for idx, layer in enumerate(layers):
+                    dst = dst_att[idx]
+                    self_attn = getattr(layer, "self_attn", None)
+                    has_out_hook = getattr(self_attn, "_history_out_supported", False)
                     if has_out_hook:
-                        self_attn._history_out = None
-                if this_new_att.data_ptr() != dst.data_ptr() or this_new_att.stride() != dst.stride():
-                    dst.copy_(this_new_att)
+                        self_attn._history_out = dst
+                    try:
+                        xs, _, this_new_att, _ = layer(xs, mask, pos_emb, att_cache=src_att[idx])
+                    finally:
+                        if has_out_hook:
+                            self_attn._history_out = None
+                    if this_new_att.data_ptr() != dst.data_ptr() or this_new_att.stride() != dst.stride():
+                        dst.copy_(this_new_att)
+
+            _run_layer_block(encoder.encoders, att_cache1, new_att_out[:split, :, :, :new_offset1], chunk_masks)
             if split:
                 new_att_out[:split, :, :, new_offset1:].copy_(new_att_out[:split, :, :, :new_offset1])
             xs = xs.transpose(1, 2).contiguous()
@@ -1400,20 +1402,9 @@ class BatchedToken2Wav(nn.Module):
             pos_emb = encoder.embed.position_encoding(
                 offset=None, size=offset1 * encoder.up_layer.stride + int(xs.shape[1])
             )
-            chunk_masks = torch.zeros((0, 0, 0), dtype=torch.bfloat16)
-            for idx, layer in enumerate(encoder.up_encoders):
-                dst = new_att_out[split + idx]
-                self_attn = getattr(layer, "self_attn", None)
-                has_out_hook = getattr(self_attn, "_history_out_supported", False)
-                if has_out_hook:
-                    self_attn._history_out = dst
-                try:
-                    xs, _, this_new_att, _ = layer(xs, chunk_masks, pos_emb, att_cache=att_cache2[idx])
-                finally:
-                    if has_out_hook:
-                        self_attn._history_out = None
-                if this_new_att.data_ptr() != dst.data_ptr() or this_new_att.stride() != dst.stride():
-                    dst.copy_(this_new_att)
+            _run_layer_block(
+                encoder.up_encoders, att_cache2, new_att_out[split:], torch.zeros((0, 0, 0), dtype=torch.bfloat16)
+            )
             if encoder.normalize_before:
                 xs = encoder.after_norm(xs)
             torch.cat((new_cnn_cache1, new_cnn_cache2), dim=2, out=new_cnn_out)
@@ -2838,19 +2829,12 @@ class BatchedToken2Wav(nn.Module):
             else cache["conformer_att_cache"].detach().clone()
         )
         ecnn = cache["estimator_cnn_cache"].detach()
-        ecnn_rows = ecnn.unflatten(2, (2, batch_size)) if ecnn.ndim >= 3 and ecnn.shape[2] == 2 * batch_size else None
-        ecnn_split = None
-        if ecnn_rows is None:
-            dev = estimator_att.device if stacked_att else cache["conformer_cnn_cache"].device
-            order_2n = self._split_order_2n.get(batch_size)
-            if order_2n is None or order_2n.device != dev:
-                order_2n = torch.tensor(
-                    [i for row in range(batch_size) for i in (row, batch_size + row)],
-                    device=dev,
-                    dtype=torch.long,
-                )
-                self._split_order_2n[batch_size] = order_2n
-            ecnn_split = ecnn.index_select(2, order_2n)
+        ecnn_rows = (
+            ecnn.unflatten(2, (2, ecnn.shape[2] // 2))[:, :, :, :batch_size]
+            if ecnn.ndim >= 3 and ecnn.shape[2] >= 2 * batch_size and ecnn.shape[2] % 2 == 0
+            else None
+        )
+        assert ecnn_rows is not None
         result: list[dict[str, torch.Tensor]] = []
         for row in range(batch_size):
             if stacked_att:
@@ -2868,9 +2852,7 @@ class BatchedToken2Wav(nn.Module):
                 {
                     "conformer_cnn_cache": cnn_split[row : row + 1],
                     "conformer_att_cache": catt_split[:, row : row + 1],
-                    "estimator_cnn_cache": (
-                        ecnn_rows[:, :, :, row] if ecnn_rows is not None else ecnn_split[:, :, row * 2 : row * 2 + 2]
-                    ),
+                    "estimator_cnn_cache": ecnn_rows[:, :, :, row],
                     "estimator_att_cache": request_att,
                 }
             )

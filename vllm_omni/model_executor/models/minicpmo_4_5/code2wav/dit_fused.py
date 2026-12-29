@@ -98,62 +98,71 @@ def _weight_t(linear: nn.Module) -> torch.Tensor:
     return _cached(linear, "_nn_weight_t", (linear.weight,), lambda: linear.weight.detach().t().contiguous())
 
 
-def _linear_nn_fp32(rows: torch.Tensor, linear: nn.Module, bias: torch.Tensor | None) -> torch.Tensor:
-    weight = linear.weight
-    if (
+def _can_nn_fp32(
+    rows: torch.Tensor,
+    weights: tuple[torch.Tensor, ...],
+    biases: tuple[torch.Tensor | None, ...],
+) -> bool:
+    return (
         not torch.is_grad_enabled()
         and rows.is_cuda
         and rows.dtype == torch.float32
-        and weight.is_cuda
-        and weight.dtype == torch.float32
-        and weight.device == rows.device
-        and weight.ndim == 2
         and rows.ndim == 2
-        and weight.shape[1] == rows.shape[1]
-        and (
-            bias is None
-            or (
-                bias.is_cuda
-                and bias.dtype == torch.float32
-                and bias.device == rows.device
-                and bias.ndim == 1
-                and bias.shape[0] == weight.shape[0]
-            )
+        and all(
+            w.is_cuda
+            and w.dtype == torch.float32
+            and w.device == rows.device
+            and w.ndim == 2
+            and w.shape[1] == rows.shape[1]
+            for w in weights
         )
-    ):
+        and all(
+            b is None
+            or (
+                b.is_cuda
+                and b.dtype == torch.float32
+                and b.device == rows.device
+                and b.ndim == 1
+                and b.shape[0] == w.shape[0]
+            )
+            for b, w in zip(biases, weights, strict=True)
+        )
+    )
+
+
+def _linear_nn_fp32(rows: torch.Tensor, linear: nn.Module, bias: torch.Tensor | None) -> torch.Tensor:
+    weight = linear.weight
+    if _can_nn_fp32(rows, (weight,), (bias,)):
         w_t = _weight_t(linear)
         return torch.mm(rows, w_t) if bias is None else torch.addmm(bias, rows, w_t)
     return F.linear(rows, weight, bias)
 
 
-def packed_qkv(attn: nn.Module) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """``[to_q; to_k; to_v]`` weight and bias as one projection, rebuilt only when a source changes."""
+def _build_packed_qkv(attn: nn.Module, *, attr: str, transpose: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
     weights = (attn.to_q.weight, attn.to_k.weight, attn.to_v.weight)
     biases = (attn.to_q.bias, attn.to_k.bias, attn.to_v.bias)
 
     def build():
-        weight = torch.cat(weights, dim=0).contiguous()
-        bias = None
-        if any(b is not None for b in biases):
-            bias = torch.cat([b if b is not None else w.new_zeros(w.shape[0]) for b, w in zip(biases, weights)])
+        cat = torch.cat(weights, dim=0)
+        weight = cat.detach().t().contiguous() if transpose else cat.contiguous()
+        bias = (
+            torch.cat([b if b is not None else w.new_zeros(w.shape[0]) for b, w in zip(biases, weights)])
+            if any(b is not None for b in biases)
+            else None
+        )
         return weight, bias
 
-    return _cached(attn, "_packed_qkv", (*weights, *biases), build)
+    return _cached(attn, attr, (*weights, *biases), build)
+
+
+def packed_qkv(attn: nn.Module) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``[to_q; to_k; to_v]`` weight and bias as one projection, rebuilt only when a source changes."""
+    return _build_packed_qkv(attn, attr="_packed_qkv", transpose=False)
 
 
 def _packed_qkv_t(attn: nn.Module) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Contiguous ``(K, 3*N)`` packed QKV weight and bias for strict-IEEE FP32 NN SGEMM."""
-    weights = (attn.to_q.weight, attn.to_k.weight, attn.to_v.weight)
-    biases = (attn.to_q.bias, attn.to_k.bias, attn.to_v.bias)
-
-    def build():
-        weight_t = torch.cat(weights, dim=0).detach().t().contiguous()
-        bias = None
-        if any(b is not None for b in biases):
-            bias = torch.cat([b if b is not None else w.new_zeros(w.shape[0]) for b, w in zip(biases, weights)])
-        return weight_t, bias
-
-    return _cached(attn, "_packed_qkv_t", (*weights, *biases), build)
+    return _build_packed_qkv(attn, attr="_packed_qkv_t", transpose=True)
 
 
 def _conv_taps_weight(conv: nn.Conv1d) -> torch.Tensor:
@@ -236,28 +245,7 @@ def _mlp(
     use_nn_fp32: bool = False,
 ) -> torch.Tensor:
     rows = hidden.reshape(-1, int(hidden.shape[-1]))
-    fc1_nn = (
-        use_nn_fp32
-        and not torch.is_grad_enabled()
-        and rows.is_cuda
-        and rows.dtype == torch.float32
-        and mlp.fc1.weight.is_cuda
-        and mlp.fc1.weight.dtype == torch.float32
-        and mlp.fc1.weight.device == rows.device
-        and mlp.fc1.weight.ndim == 2
-        and rows.ndim == 2
-        and mlp.fc1.weight.shape[1] == rows.shape[1]
-        and (
-            mlp.fc1.bias is None
-            or (
-                mlp.fc1.bias.is_cuda
-                and mlp.fc1.bias.dtype == torch.float32
-                and mlp.fc1.bias.device == rows.device
-                and mlp.fc1.bias.ndim == 1
-                and mlp.fc1.bias.shape[0] == mlp.fc1.weight.shape[0]
-            )
-        )
-    )
+    fc1_nn = use_nn_fp32 and _can_nn_fp32(rows, (mlp.fc1.weight,), (mlp.fc1.bias,))
     if mlp.act.approximate == "tanh" and rows.is_cuda and mlp.fc1.bias is not None:
         # cuBLASLt applies bias + tanh-GELU in the GEMM epilogue; contiguous (K, N)
         # avoids slow magma_sgemmEx_kernel on strict-IEEE FP32 batched DiT shapes.
@@ -297,31 +285,7 @@ def _attention(
     x2d = hidden.reshape(batch * frames, -1)
     qkv_weights = (attn.to_q.weight, attn.to_k.weight, attn.to_v.weight)
     qkv_biases = (attn.to_q.bias, attn.to_k.bias, attn.to_v.bias)
-    if (
-        use_nn_fp32
-        and not torch.is_grad_enabled()
-        and x2d.is_cuda
-        and x2d.dtype == torch.float32
-        and all(
-            weight.is_cuda
-            and weight.dtype == torch.float32
-            and weight.device == x2d.device
-            and weight.ndim == 2
-            and weight.shape[1] == x2d.shape[1]
-            for weight in qkv_weights
-        )
-        and all(
-            bias is None
-            or (
-                bias.is_cuda
-                and bias.dtype == torch.float32
-                and bias.device == x2d.device
-                and bias.ndim == 1
-                and bias.shape[0] == weight.shape[0]
-            )
-            for bias, weight in zip(qkv_biases, qkv_weights, strict=True)
-        )
-    ):
+    if use_nn_fp32 and _can_nn_fp32(x2d, qkv_weights, qkv_biases):
         weight_t, bias = _packed_qkv_t(attn)
         qkv_2d = torch.mm(x2d, weight_t) if (defer_bias or bias is None) else torch.addmm(bias, x2d, weight_t)
         qkv = qkv_2d.view(batch, frames, -1)
@@ -450,81 +414,43 @@ def blocks_forward_chunk_fused(
         mask_summary = summarize_cfm_mask(attn_mask)
     sdpa_plan = None
     if (
-        x.is_cuda
+        slots is not None
+        and x.is_cuda
         and torch.version.hip is None
         and x.dtype == torch.float32
         and not torch.backends.cuda.matmul.allow_tf32
         and tiled_attention_supported(x.get_device())
         and depth > 0
+        and isinstance(att_cache_buffer, torch.Tensor)
+        and att_cache_buffer.ndim == 6
+        and att_cache_buffer.shape[0] >= depth
+        and att_cache_buffer.shape[1] == 2
+        and att_cache_buffer.dtype == torch.float32
+        and att_cache_buffer.device == x.device
+        and att_cache_buffer.stride(-1) == 1
     ):
-        kv0 = (
-            att_cache_buffer[0]
-            if isinstance(att_cache_buffer, torch.Tensor)
-            and att_cache_buffer.ndim == 6
-            and att_cache_buffer.shape[0] >= depth
-            else None
-        )
-        if isinstance(kv0, torch.Tensor) and kv0.ndim == 5 and kv0.shape[0] == 2:
-            first_attn = blocks[0].attn
-            heads0 = int(first_attn.num_heads)
-            dim0 = int(first_attn.head_dim)
-            cache_inputs_ok = att_cache is None or (
-                hasattr(att_cache, "__len__")
-                and len(att_cache) >= depth
-                and all(
-                    item is None or (isinstance(item, torch.Tensor) and item.ndim == 5) for item in att_cache[:depth]
-                )
-            )
-            if slots is not None:
-                nk0 = int(kv0.shape[3])
-                pool_rows0 = int(kv0.shape[1])
-            elif cache_inputs_ok:
-                cached0 = 0 if att_cache is None or att_cache[0] is None else int(att_cache[0].shape[-2])
-                nk0 = frames + cached0
-                pool_rows0 = rows
-            else:
-                nk0 = 0
-                pool_rows0 = 0
-            cache_buffers_ok = cache_inputs_ok and all(
-                isinstance(att_cache_buffer[i], torch.Tensor)
-                and att_cache_buffer[i].ndim == 5
-                and att_cache_buffer[i].shape[0] == 2
-                and att_cache_buffer[i].shape[1] == pool_rows0
-                and att_cache_buffer[i].shape[2] == heads0
-                and att_cache_buffer[i].shape[3] >= nk0
-                and att_cache_buffer[i].shape[4] == dim0
-                and att_cache_buffer[i].dtype == torch.float32
-                and att_cache_buffer[i].device == x.device
-                and att_cache_buffer[i].stride(-1) == 1
-                for i in range(depth)
-            )
-            uniform_attn = cache_inputs_ok and all(
-                int(b.attn.num_heads) == heads0
-                and int(b.attn.head_dim) == dim0
-                and (
-                    slots is not None
-                    or (0 if att_cache is None or att_cache[i] is None else int(att_cache[i].shape[-2])) == nk0 - frames
-                )
-                for i, b in enumerate(blocks)
-            )
-            if slots is None and att_cache is None:
-                uniform_attn = all(int(b.attn.num_heads) == heads0 and int(b.attn.head_dim) == dim0 for b in blocks)
-            if cache_buffers_ok and cache_inputs_ok and uniform_attn:
-                from .cfm_attention import prepare_cfm_sdpa_plan
+        heads0 = int(blocks[0].attn.num_heads)
+        dim0 = int(blocks[0].attn.head_dim)
+        if (
+            att_cache_buffer.shape[3] == heads0
+            and att_cache_buffer.shape[5] == dim0
+            and all(int(b.attn.num_heads) == heads0 and int(b.attn.head_dim) == dim0 for b in blocks)
+        ):
+            from .cfm_attention import prepare_cfm_sdpa_plan
 
-                sdpa_plan = prepare_cfm_sdpa_plan(
-                    batch=rows,
-                    heads=heads0,
-                    nq=frames,
-                    nk=nk0,
-                    dim=dim0,
-                    dtype=x.dtype,
-                    device=x.device,
-                    attn_mask=attn_mask,
-                    slots=slots,
-                    pool_rows=pool_rows0,
-                    query_invariant_mask=query_invariant_mask,
-                )
+            sdpa_plan = prepare_cfm_sdpa_plan(
+                batch=rows,
+                heads=heads0,
+                nq=frames,
+                nk=int(att_cache_buffer.shape[4]),
+                dim=dim0,
+                dtype=x.dtype,
+                device=x.device,
+                attn_mask=attn_mask,
+                slots=slots,
+                pool_rows=int(att_cache_buffer.shape[2]),
+                query_invariant_mask=query_invariant_mask,
+            )
     key_tile_end = None
     if (
         sdpa_plan is None

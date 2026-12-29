@@ -2735,19 +2735,11 @@ def test_build_async_chunk_outputs_fused_parity_and_isolation():
     q_loc = np.array([0, 1, 3])
     counts = np.array([1, 2])
 
+    common = (q_loc, counts, 2, 3, None, ["r0", "r1"], "latent")
+    ro_kw = dict(owned_snapshot=True, read_only_inter_stage=True)
+
     # read_only_inter_stage=True shares read-only inter-stage tensors while keeping client-facing tensors isolated.
-    inter, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
-        mm,
-        q_loc,
-        counts,
-        2,
-        3,
-        None,
-        ["r0", "r1"],
-        "latent",
-        owned_snapshot=True,
-        read_only_inter_stage=True,
-    )
+    inter, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(mm, *common, **ro_kw)
     assert inter is not None and client is not None
     assert inter[0]["meta.tok_id"] is shared_tok and inter[1]["meta.tok_id"] is shared_tok
     assert client[0]["sr"].data_ptr() != client[1]["sr"].data_ptr()
@@ -2758,25 +2750,8 @@ def test_build_async_chunk_outputs_fused_parity_and_isolation():
 
     # Per-request list under a nested key cleanly falls back to generic path.
     mm_per_req = {"meta": [{"chunk_seq": 10}, {"chunk_seq": 20}]}
-    assert (
-        _build_async_chunk_outputs_fused(
-            mm_per_req,
-            q_loc,
-            counts,
-            2,
-            3,
-            None,
-            ["r0", "r1"],
-            "latent",
-            (),
-            owned_snapshot=True,
-            read_only_inter_stage=True,
-        )
-        is None
-    )
-    fallback_inter, _ = OmniARModelRunner._build_async_chunk_outputs_from_mm(
-        mm_per_req, q_loc, counts, 2, 3, None, ["r0", "r1"], "latent"
-    )
+    assert _build_async_chunk_outputs_fused(mm_per_req, *common, (), **ro_kw) is None
+    fallback_inter, _ = OmniARModelRunner._build_async_chunk_outputs_from_mm(mm_per_req, *common)
     assert fallback_inter == [{"meta.chunk_seq": 10}, {"meta.chunk_seq": 20}]
 
 

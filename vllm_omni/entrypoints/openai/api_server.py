@@ -29,7 +29,7 @@ from typing import Annotated, Any, Literal, cast
 import torch
 import uvloop
 import vllm.envs as envs
-from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 from starlette.datastructures import State
@@ -425,7 +425,7 @@ def _limit_api_server_torch_threads() -> None:
 
 
 def _configure_duplex_ws(uvicorn_kwargs: dict[str, Any]) -> None:
-    """Select the uncompressed protocol only when the caller left ws unset."""
+    """Select the uncompressed Sans-I/O protocol only when the caller left ws unset."""
     uvicorn_kwargs.setdefault("ws_per_message_deflate", False)
     if "ws" in uvicorn_kwargs:
         return
@@ -433,14 +433,6 @@ def _configure_duplex_ws(uvicorn_kwargs: dict[str, Any]) -> None:
     from uvicorn.config import WS_PROTOCOLS
     from uvicorn.importer import ImportFromStringError, import_from_string
 
-    if uvicorn_kwargs["ws_per_message_deflate"] is False:
-        try:
-            from vllm_omni.entrypoints.duplex.fast_ws_server import FastWebSocketProtocol
-        except ImportError:
-            logger.warning("FastWebSocketProtocol unavailable, falling back to websockets-sansio")
-        else:
-            uvicorn_kwargs["ws"] = FastWebSocketProtocol
-            return
     sansio = WS_PROTOCOLS.get("websockets-sansio")
     if sansio:
         try:
@@ -449,39 +441,6 @@ def _configure_duplex_ws(uvicorn_kwargs: dict[str, Any]) -> None:
             logger.warning("WebSocket Sans-I/O backend unavailable, using Uvicorn's default")
         else:
             uvicorn_kwargs["ws"] = "websockets-sansio"
-
-
-def _enable_direct_realtime(app: FastAPI, args: Namespace, provider: object | None) -> None:
-    """Skip dependency solving only on the registered, dependency-free duplex route.
-
-    Keep routing, middleware, FastAPI exit stacks and exception handling intact.
-    The endpoint owns query parsing and checks the live worker topology.
-    """
-    from fastapi.routing import APIWebSocketRoute, websocket_session
-    from starlette.middleware.cors import CORSMiddleware
-
-    count = getattr(app.state, "api_server_count", None)
-    if (
-        provider is not None
-        or getattr(app, "_is_instrumented_by_opentelemetry", False)
-        or getattr(args, "api_key", None)
-        or envs.VLLM_API_KEY
-        or getattr(args, "middleware", None)
-        or any(m.cls is not CORSMiddleware for m in app.user_middleware)
-        or type(count) is not int
-        or count != 1
-        or getattr(app.state, "openai_serving_duplex", None) is None
-    ):
-        return
-    for route in app.routes:
-        if (
-            type(route) is APIWebSocketRoute
-            and route.path == "/v1/realtime"
-            and route.endpoint is realtime_websocket
-            and not route.dependant.dependencies
-        ):
-            route.app = websocket_session(realtime_websocket)
-            return
 
 
 async def omni_run_server_worker(
@@ -738,7 +697,6 @@ async def omni_run_server_worker(
             uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
         if isinstance(engine_client, DuplexOmni):
             _configure_duplex_ws(uvicorn_kwargs)
-            _enable_direct_realtime(app, args, provider)
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),

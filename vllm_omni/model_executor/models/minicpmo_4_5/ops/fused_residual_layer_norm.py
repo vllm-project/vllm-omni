@@ -90,6 +90,62 @@ def _residual_layer_norm_kernel(
     tl.store(out_ptr + n * stride_on + t * stride_out_t + cols, normalized, mask=mask)
 
 
+if HAS_TRITON:
+
+    @triton.jit
+    def _fused_add_layernorm_kernel(
+        res_ptr,
+        add_ptr,
+        w_ptr,
+        b_ptr,
+        out_ptr,
+        d_dim: tl.constexpr,
+        block_d: tl.constexpr,
+        eps: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, block_d).to(tl.int64)
+        mask = offs < d_dim
+        base = row * d_dim + offs
+        r = tl.load(res_ptr + base, mask=mask, other=0.0)
+        a = tl.load(add_ptr + base, mask=mask, other=0.0)
+        h = (r.to(tl.float32) + a.to(tl.float32)).to(r.dtype)
+        tl.store(res_ptr + base, h, mask=mask)
+        hf = h.to(tl.float32)
+        mean = tl.sum(hf, axis=0) / d_dim
+        diff = tl.where(mask, hf - mean, 0.0)
+        var = tl.sum(diff * diff, axis=0) / d_dim
+        inv = tl.rsqrt(var + eps)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        y = (diff * inv * w + b).to(r.dtype)
+        tl.store(out_ptr + base, y, mask=mask)
+
+
+def fused_add_layernorm(
+    res: torch.Tensor,
+    add: torch.Tensor,
+    ln: torch.nn.LayerNorm,
+    out: torch.Tensor,
+    *,
+    num_warps: int | None = None,
+) -> None:
+    """In-place ``res += add`` followed by ``out = ln(res)`` in one Triton pass."""
+    d = int(res.shape[-1])
+    n_rows = res.numel() // d
+    _fused_add_layernorm_kernel[(n_rows,)](
+        res,
+        add,
+        ln.weight,
+        ln.bias,
+        out,
+        d_dim=d,
+        block_d=triton.next_power_of_2(d),
+        eps=float(ln.eps),
+        num_warps=(4 if d <= 1024 else 8) if num_warps is None else num_warps,
+    )
+
+
 def _check_rows(name: str, tensor: torch.Tensor, rows: int, frames: int, width: int) -> None:
     if tensor.dim() != 3 or int(tensor.shape[0]) != rows or int(tensor.shape[1]) < frames:
         raise ValueError(f"residual_layer_norm: {name} must be (N, >= T, C), got {tuple(tensor.shape)}")

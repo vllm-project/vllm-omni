@@ -4,7 +4,7 @@
 
 import threading
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import astuple, replace
+from dataclasses import astuple, dataclass, replace
 from typing import Any
 
 import torch
@@ -57,40 +57,18 @@ from .graphs import UnitGraphs
 logger = init_logger(__name__)
 
 
+@dataclass(slots=True, kw_only=True)
 class _MiniCPMO55PendingSamples:
     """A deferred Stage-0 MiniCPM-o 5.5 duplex step awaiting its host commit."""
 
-    __slots__ = (
-        "host",
-        "event",
-        "row_idxs",
-        "record_text_gen",
-        "repetition_window_sizes",
-        "token_ids",
-        "row_sessions",
-        "row_payloads",
-    )
-
-    def __init__(
-        self,
-        *,
-        host: torch.Tensor,
-        event: Any,
-        row_idxs: list[int],
-        record_text_gen: list[bool],
-        repetition_window_sizes: list[int],
-        token_ids: dict[str, int],
-        row_sessions: dict[int, str] | None,
-        row_payloads: dict[int, dict[str, Any]] | None,
-    ) -> None:
-        self.host = host
-        self.event = event
-        self.row_idxs = row_idxs
-        self.record_text_gen = record_text_gen
-        self.repetition_window_sizes = repetition_window_sizes
-        self.token_ids = token_ids
-        self.row_sessions = row_sessions
-        self.row_payloads = row_payloads
+    host: torch.Tensor
+    event: Any
+    row_idxs: list[int]
+    record_text_gen: list[bool]
+    repetition_window_sizes: list[int]
+    token_ids: dict[str, int]
+    row_sessions: dict[int, str] | None
+    row_payloads: dict[int, dict[str, Any]] | None
 
 
 class _DuplexVisionStaticGraphCache:
@@ -228,20 +206,6 @@ class _DuplexVisionStaticGraphCache:
             caller_stream.wait_event(done_event)
         return out
 
-    def _replay_single(
-        self, all_pixels: torch.Tensor, *, dev_idx: int, h0: int, w0: int, mode: str
-    ) -> torch.Tensor | None:
-        return self._replay_bucket(
-            all_pixels, bucket=int(all_pixels.shape[0]), dev_idx=dev_idx, h0=h0, w0=w0, mode=mode
-        )
-
-    def _replay_padded(
-        self, all_pixels: torch.Tensor, *, bucket: int, dev_idx: int, h0: int, w0: int, mode: str
-    ) -> torch.Tensor | None:
-        if int(all_pixels.shape[0]) >= bucket:
-            return None
-        return self._replay_bucket(all_pixels, bucket=bucket, dev_idx=dev_idx, h0=h0, w0=w0, mode=mode)
-
     @torch.no_grad()
     def try_replay(
         self,
@@ -261,7 +225,8 @@ class _DuplexVisionStaticGraphCache:
             if all_pixels.device.index is None
             else int(all_pixels.device.index)
         )
-        exact = self._replay_single(all_pixels, dev_idx=dev_idx, h0=h0, w0=w0, mode=mode)
+        batch_size = int(all_pixels.shape[0])
+        exact = self._replay_bucket(all_pixels, bucket=batch_size, dev_idx=dev_idx, h0=h0, w0=w0, mode=mode)
         if exact is not None:
             return exact
         # Decompose uncaptured uniform batch sizes (e.g., B=25 -> 24+1, B=3 -> 2+1)
@@ -269,7 +234,6 @@ class _DuplexVisionStaticGraphCache:
         # decomposition would require >=3 serial replays and a slightly larger
         # bucket is available (e.g., B=31 -> 32, B=7 -> 8, B=23 -> 24), one
         # zero-padded replay is strictly faster and keeps exact B=1 untouched.
-        batch_size = int(all_pixels.shape[0])
         patch_width = int(all_pixels.shape[-1])
         with self._lock:
             keys = tuple(self._graphs)
@@ -296,20 +260,10 @@ class _DuplexVisionStaticGraphCache:
                 rem -= b
         if rem == 0 and len(plan) >= 3:
             larger = [b for b in avail if b > batch_size]
-            if larger:
-                next_bucket = larger[-1]
-                pad = next_bucket - batch_size
-                if pad <= 4:
-                    padded = self._replay_padded(
-                        all_pixels,
-                        bucket=next_bucket,
-                        dev_idx=dev_idx,
-                        h0=h0,
-                        w0=w0,
-                        mode=mode,
-                    )
-                    if padded is not None:
-                        return padded
+            if larger and larger[-1] - batch_size <= 4:
+                padded = self._replay_bucket(all_pixels, bucket=larger[-1], dev_idx=dev_idx, h0=h0, w0=w0, mode=mode)
+                if padded is not None:
+                    return padded
         if rem != 0:
             return None
         caller_stream = torch.cuda.current_stream(all_pixels.device)
@@ -402,9 +356,6 @@ class DuplexThinker(MiniCPMO5_5):
         if not self._enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_vision_graphs", False):
             self._vision_graphs = UnitGraphs("duplex vision", 8)
         self._duplex_vision_graph_cache = _DuplexVisionStaticGraphCache()
-        from .gdn_prefill_inplace import install_inplace_gdn_prefill
-
-        install_inplace_gdn_prefill(self.language_model)
 
     def init_audio_module(self, *, vllm_config: VllmConfig, prefix: str = ""):
         audio = self.config.audio_config
@@ -1177,21 +1128,24 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     spans[-1] = (spans[-1][0], start + length)
                 else:
                     spans.append((start, start + length))
+            _TYPECODES = {torch.int64: "q", torch.int32: "i"}
             source: torch.Tensor | None = None
-            if input_ids.dtype == torch.int64:
+            tc = _TYPECODES.get(input_ids.dtype)
+            if tc is not None:
                 try:
-                    buf = _array.array("q", flat_ids)
-                    source = torch.frombuffer(buf, dtype=torch.int64)
-                except (OverflowError, TypeError, ValueError):
-                    source = None
-            elif input_ids.dtype == torch.int32:
-                try:
-                    buf = _array.array("i", flat_ids)
-                    source = torch.frombuffer(buf, dtype=torch.int32)
+                    source = torch.frombuffer(_array.array(tc, flat_ids), dtype=input_ids.dtype)
                 except (OverflowError, TypeError, ValueError):
                     source = None
             if source is None:
                 source = torch.as_tensor(flat_ids, dtype=input_ids.dtype, device="cpu")
+
+            def _scatter_spans(src: torch.Tensor, *, non_blocking: bool) -> None:
+                offset = 0
+                for start, end in spans:
+                    width = end - start
+                    input_ids[start:end].copy_(src[offset : offset + width], non_blocking=non_blocking)
+                    offset += width
+
             if input_ids.device.type in {"cuda", "npu", "xpu"}:
                 pinned = getattr(self, "_prefill_ids_pinned", None)
                 if pinned is None:
@@ -1199,17 +1153,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     self._prefill_ids_pinned = pinned
                 with pinned.stage(source.shape, input_ids.dtype, input_ids.device, min_elements=16384) as host:
                     host.copy_(source)
-                    offset = 0
-                    for start, end in spans:
-                        width = end - start
-                        input_ids[start:end].copy_(host[offset : offset + width], non_blocking=True)
-                        offset += width
+                    _scatter_spans(host, non_blocking=True)
             else:
-                offset = 0
-                for start, end in spans:
-                    width = end - start
-                    input_ids[start:end].copy_(source[offset : offset + width])
-                    offset += width
+                _scatter_spans(source, non_blocking=False)
         return results
 
     def preprocess_decode_batch_mrv2(
@@ -1309,16 +1255,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
 
     def prepare_duplex_sampling(self, logits, sampling_metadata, rows):
         """Bind sessions for the unit-boundary Listen/Speak decision in _sample_unit_token."""
-        self._minicpmo45_active_duplex_rows = [row.row_idx for row in rows]
-        self._minicpmo45_duplex_row_sessions = {
-            row.row_idx: row.session_id for row in rows if row.session_id is not None
-        }
-        self._minicpmo45_duplex_request_session_map().update(
-            {row.request_id: row.session_id for row in rows if row.session_id is not None}
-        )
-        self._minicpmo45_duplex_row_payloads = {row.row_idx: row.payload for row in rows if row.payload is not None}
-        self._minicpmo45_capture_step = self._action_capture().begin_step(rows, logits.device)
-        self._minicpmo45_duplex_pinned_rows = {}
+        self._begin_duplex_sampling_rows(rows, logits.device)
 
     def _sample_minicpmo45_native_duplex_stage0(self, logits, sampling_metadata, *, duplex_rows=None):
         if self.vllm_config.model_config.session_mode == "turn":
@@ -1489,6 +1426,53 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         finally:
             self._minicpmo45_duplex_row_sessions, self._minicpmo45_duplex_row_payloads = saved
 
+    def _prepare_duplex_text_logits(
+        self,
+        logits: torch.Tensor,
+        group: Sequence[tuple[int, Any, Any]],
+        *,
+        sampling_dtype: str,
+        slot_protocol: bool,
+        full_in_order: bool = False,
+    ) -> torch.Tensor:
+        if full_in_order:
+            values = logits.to(torch.float32, copy=True) if sampling_dtype == "float32" else logits.clone()
+        else:
+            selected = logits.index_select(0, index_to_device([row for row, _, _ in group], logits.device))
+            values = selected.to(torch.float32) if sampling_dtype == "float32" else selected
+        sampler = self.unit_sampler
+        for local_i, (_, _, options) in enumerate(group):
+            if options.length_penalty != 1:
+                eos = values[local_i, sampler.turn_eos]
+                values[local_i, sampler.turn_eos] = torch.where(
+                    eos > 0, eos / options.length_penalty, eos * options.length_penalty
+                )
+        self._mask_duplex_text_controls(values, slot_protocol)
+        return values
+
+    def _greedy_duplex_text_tokens(
+        self,
+        logits: torch.Tensor,
+        group: Sequence[tuple[int, Any, Any]],
+        *,
+        sampling_dtype: str,
+        slot_protocol: bool,
+        full_in_order: bool = False,
+    ) -> torch.Tensor:
+        sampler = self.unit_sampler
+        values = self._prepare_duplex_text_logits(
+            logits, group, sampling_dtype=sampling_dtype, slot_protocol=slot_protocol, full_in_order=full_in_order
+        )
+        peak, pre = values.max(dim=-1)
+        mask2 = self._cached_duplex_sampling_idx(
+            ("mask2", None, logits.device), [sampler.chunk_eos, *sampler.forbidden], logits.device
+        )
+        values.index_fill_(1, mask2, -torch.inf)
+        self._apply_batched_duplex_repetition_penalty(values, list(group))
+        text_peak, second = values.max(dim=-1)
+        valid = torch.isfinite(peak) & torch.isfinite(text_peak) & (pre != sampler.chunk_eos)
+        return torch.where(valid, second, sampler.chunk_eos)
+
     def _sample_minicpmo45_native_duplex_rows_deferred(
         self,
         logits: torch.Tensor,
@@ -1560,6 +1544,12 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
 
         final: torch.Tensor | None = None
 
+        def _init_final_with_forced() -> torch.Tensor:
+            final_host = [0] * num_rows
+            for pos, tok in forced.items():
+                final_host[pos] = tok
+            return index_to_device(final_host, device, torch.long)
+
         if binary_rows:
             action_idx = self._cached_duplex_sampling_idx(
                 ("actions", None, device), [sampler.listen, sampler.speak], device
@@ -1581,51 +1571,26 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if len(binary_rows) == num_rows:
                 final = dec_tokens
             else:
-                final_host = [0] * num_rows
-                for pos, tok in forced.items():
-                    final_host[pos] = tok
-                final = index_to_device(final_host, device, torch.long)
-                dec_pos = index_to_device([pos for pos, _, _ in binary_rows], device)
-                final[dec_pos] = dec_tokens
+                final = _init_final_with_forced()
+                final[index_to_device([pos for pos, _, _ in binary_rows], device)] = dec_tokens
 
         for (sampling_dtype, slot_protocol), group in greedy_groups.items():
             full_in_order = (
                 len(group) == logits.shape[0] and len(group) == num_rows and all(pos == row for pos, row, _, _ in group)
             )
-            if full_in_order:
-                values = logits.to(torch.float32, copy=True) if sampling_dtype == "float32" else logits.clone()
-            else:
-                row_t = index_to_device([row for _, row, _, _ in group], device)
-                selected = logits.index_select(0, row_t)
-                values = selected.to(torch.float32) if sampling_dtype == "float32" else selected
-            for local_i, (_, _, _, options) in enumerate(group):
-                if options.length_penalty != 1:
-                    eos = values[local_i, sampler.turn_eos]
-                    values[local_i, sampler.turn_eos] = torch.where(
-                        eos > 0, eos / options.length_penalty, eos * options.length_penalty
-                    )
-            self._mask_duplex_text_controls(values, slot_protocol)
-            peak, pre = values.max(dim=-1)
-            mask2 = self._cached_duplex_sampling_idx(
-                ("mask2", None, device), [sampler.chunk_eos, *sampler.forbidden], device
+            chosen = self._greedy_duplex_text_tokens(
+                logits,
+                [(row, state, options) for _, row, state, options in group],
+                sampling_dtype=sampling_dtype,
+                slot_protocol=slot_protocol,
+                full_in_order=full_in_order,
             )
-            values.index_fill_(1, mask2, -torch.inf)
-            self._apply_batched_duplex_repetition_penalty(
-                values, [(row, state, options) for _, row, state, options in group]
-            )
-            text_peak, second = values.max(dim=-1)
-            valid = torch.isfinite(peak) & torch.isfinite(text_peak) & (pre != sampler.chunk_eos)
-            chosen = torch.where(valid, second, sampler.chunk_eos)
             if final is None and len(group) == num_rows and all(pos == idx for idx, (pos, _, _, _) in enumerate(group)):
                 final = chosen
             else:
                 if final is None:
-                    final_host = [0] * num_rows
-                    for pos, tok in forced.items():
-                        final_host[pos] = tok
-                    final = index_to_device(final_host, device, torch.long)
-                grp_pos = index_to_device([pos for pos, _, _, _ in group], device)
-                final[grp_pos] = chosen
+                    final = _init_final_with_forced()
+                final[index_to_device([pos for pos, _, _, _ in group], device)] = chosen
 
         assert final is not None
         ring = getattr(self, "_duplex_sample_host_ring", None)
@@ -1813,23 +1778,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if len(group) == 1:
                 fallback_rows.append(group[0][0])
                 continue
-            row_t = index_to_device([r for r, _, _ in group], logits.device)
-            values = logits.index_select(0, row_t)
-            values = values.to(torch.float32, copy=True) if sampling_dtype == "float32" else values.clone()
-            for local_i, (_, _, options) in enumerate(group):
-                if options.length_penalty != 1:
-                    eos = values[local_i, sampler.turn_eos]
-                    values[local_i, sampler.turn_eos] = torch.where(
-                        eos > 0, eos / options.length_penalty, eos * options.length_penalty
-                    )
-            self._mask_duplex_text_controls(values, slot_protocol)
-            peak, pre = values.max(dim=-1)
-            mask2 = _cached_idx(("mask2", None, logits.device), [sampler.chunk_eos, *sampler.forbidden])
-            values.index_fill_(1, mask2, -torch.inf)
-            _apply_batched_repetition_penalty(values, group)
-            text_peak, second = values.max(dim=-1)
-            valid = torch.isfinite(peak) & torch.isfinite(text_peak) & (pre != sampler.chunk_eos)
-            chosen = torch.where(valid, second, sampler.chunk_eos).tolist()
+            chosen = self._greedy_duplex_text_tokens(
+                logits, group, sampling_dtype=sampling_dtype, slot_protocol=slot_protocol
+            ).tolist()
             for (row, state, options), tok in zip(group, chosen, strict=True):
                 token = int(tok)
                 if token not in sampler.controls and options.repetition_window_size:
@@ -1844,16 +1795,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if len(group) == 1:
                 fallback_rows.append(group[0][0])
                 continue
-            row_t = index_to_device([r for r, _, _ in group], logits.device)
-            values = logits.index_select(0, row_t)
-            values = values.to(torch.float32, copy=True) if sampling_dtype == "float32" else values.clone()
-            for local_i, (_, _, options) in enumerate(group):
-                if options.length_penalty != 1:
-                    eos = values[local_i, sampler.turn_eos]
-                    values[local_i, sampler.turn_eos] = torch.where(
-                        eos > 0, eos / options.length_penalty, eos * options.length_penalty
-                    )
-            self._mask_duplex_text_controls(values, slot_protocol)
+            values = self._prepare_duplex_text_logits(
+                logits, group, sampling_dtype=sampling_dtype, slot_protocol=slot_protocol
+            )
             eos_lse = torch.logsumexp(values.float(), dim=-1)
             p_chunk_eos = torch.exp(values[:, sampler.chunk_eos].float() - eos_lse)
             choose_chunk_eos = torch.rand(len(group), device=logits.device, dtype=torch.float32) < p_chunk_eos

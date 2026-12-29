@@ -7,88 +7,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import torch
-from vllm.sampling_params import SamplingParams
-from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-from vllm.v1.request import Request, RequestStatus
 
-from vllm_omni.core.sched.fast_allocate import install_decode_allocate_fast_path
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import _same_float32_bytes
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-def test_fast_allocate_handles_num_decode_step_tokens_and_unknown_kwargs() -> None:
-    block = 16
-    spec = AttentionSpec(block_size=block, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    layer = FullAttentionManager.layer_config(spec)
-    config = KVCacheConfig(
-        num_blocks=6,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroup({"layer0": layer.spec}, layer.manager_config, layer.spec.block_size, layer.spec.dcp_sharded)
-        ],
-    )
-    fallback_calls: list[int] = []
-
-    class _DecodeStepAwareKVCacheManager(KVCacheManager):
-        def allocate_slots(
-            self,
-            request,
-            num_new_tokens,
-            num_new_computed_tokens=0,
-            new_computed_blocks=None,
-            num_lookahead_tokens=0,
-            num_external_computed_tokens=0,
-            delay_cache_blocks=False,
-            num_encoder_tokens=0,
-            full_sequence_must_fit=False,
-            reserved_blocks=0,
-            has_scheduled_reqs=True,
-            skip_zeroing_group_ids=(),
-            num_decode_step_tokens=0,
-        ):
-            fallback_calls.append(num_decode_step_tokens)
-            if num_decode_step_tokens > 0 and full_sequence_must_fit:
-                return None
-            return super().allocate_slots(
-                request,
-                num_new_tokens,
-                num_new_computed_tokens=num_new_computed_tokens,
-                new_computed_blocks=new_computed_blocks,
-                num_lookahead_tokens=num_lookahead_tokens,
-                num_external_computed_tokens=num_external_computed_tokens,
-                delay_cache_blocks=delay_cache_blocks,
-                num_encoder_tokens=num_encoder_tokens,
-                full_sequence_must_fit=full_sequence_must_fit,
-                reserved_blocks=reserved_blocks,
-                has_scheduled_reqs=has_scheduled_reqs,
-                skip_zeroing_group_ids=skip_zeroing_group_ids,
-            )
-
-    mgr = _DecodeStepAwareKVCacheManager(
-        config, max_model_len=256, scheduler_block_size=block, hash_block_size=block, enable_caching=False
-    )
-    req = Request("r1", list(range(block)), SamplingParams(max_tokens=32), None)
-    assert mgr.allocate_slots(req, block) is not None
-    fallback_calls.clear()
-    assert install_decode_allocate_fast_path(mgr) is True
-    req.status = RequestStatus.RUNNING
-    req.num_computed_tokens = block - 1
-    free = mgr.block_pool.get_num_free_blocks()
-    # Passing num_decode_step_tokens=1 pushes full_need to 17 > 16, bypassing fast path cleanly.
-    res = mgr.allocate_slots(
-        req,
-        1,
-        full_sequence_must_fit=True,
-        reserved_blocks=free,
-        num_decode_step_tokens=1,
-    )
-    assert res is None
-    assert fallback_calls == [1]
-    with pytest.raises(TypeError, match="unknown_option"):
-        mgr.allocate_slots(req, 1, unknown_option=True)  # type: ignore[call-arg]
 
 
 def test_same_float32_bytes_native_memoryview_semantics() -> None:
@@ -101,69 +23,190 @@ def test_same_float32_bytes_native_memoryview_semantics() -> None:
 
 
 def test_stage0_ref_audio_cache_honors_explicit_false_and_bundled_only_default(monkeypatch) -> None:
-    """Verify duplex_cache_ref_audio=False disables all caching, and omitted default caches bundled refs only."""
+    """Verify real-constructor ref-audio cache policy: explicit false, single-entry custom, and LoRA bypass."""
     import base64
     from types import SimpleNamespace
 
-    import numpy as np
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+        MiniCPMO45Stage0DuplexRuntime,
+        _MiniCPMO45Stage0SessionState,
+    )
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 
-    pcm = np.linspace(-0.2, 0.2, 320, dtype=np.float32)
-    b64 = base64.b64encode(pcm.tobytes()).decode("ascii")
+    pcm_a = np.linspace(-0.2, 0.2, 320, dtype=np.float32)
+    pcm_b = np.linspace(0.2, -0.2, 320, dtype=np.float32)
+    b64_a = base64.b64encode(pcm_a.tobytes()).decode("ascii")
+    b64_b = base64.b64encode(pcm_b.tobytes()).decode("ascii")
 
-    def _run_two_sessions(cfg_cache_ref: bool | None, *, bundled: bool) -> int:
-        rt = MiniCPMO55Stage0DuplexRuntime.__new__(MiniCPMO55Stage0DuplexRuntime)
-        rt.thinker = SimpleNamespace(
+    def _run_sequence(
+        clips: list[str],
+        *,
+        cfg_cache_ref: bool | None,
+        bundled: bool,
+        lora_config: object | None = None,
+        cfg_cache_default: bool | None = None,
+        clear_after_first: bool = False,
+    ) -> tuple[int, int, int, MiniCPMO55Stage0DuplexRuntime]:
+        cfg_kwargs: dict[str, object] = {}
+        if cfg_cache_ref is not None:
+            cfg_kwargs["duplex_cache_ref_audio"] = cfg_cache_ref
+        if cfg_cache_default is not None:
+            cfg_kwargs["duplex_cache_default_reference"] = cfg_cache_default
+        stage_model = SimpleNamespace(
+            config=SimpleNamespace(**cfg_kwargs),
+            vllm_config=SimpleNamespace(lora_config=lora_config),
+            processor=SimpleNamespace(process_audio=lambda *a, **k: {}, tokenizer=None),
             get_audio_embedding=lambda *a, **k: torch.ones((2, 4)),
             parameters=lambda: iter([torch.zeros(1)]),
         )
-        rt.stage_model = rt.thinker
-        rt.processor = SimpleNamespace(process_audio=lambda *a, **k: {})
-        rt.slot_ids = None
-        rt._cache_default_reference = cfg_cache_ref is not False
-        rt._cache_ref_audio = cfg_cache_ref is True
-        rt._last_ref = None
-        rt._last_ref_raw_key = None
-        rt._ref_raw_embed_cache = {}
-        rt._session_context_cache = {}
-        rt._context_embedding_signature = None
+        rt = MiniCPMO55Stage0DuplexRuntime(stage_model, model_path="", device="cpu")
         rt.unit_token_id = 1
         rt.audio_start_token_id = 2
         rt.audio_end_token_id = 3
 
         encode_calls = 0
+        decode_calls = 0
+        embed_calls = 0
+        orig_decode = rt._decode_ref_audio_from_session_config
 
-        def _fake_encode(ref_audio, *, state=None):
+        def _fake_base_encode(self, ref_audio, *, state=None):
             nonlocal encode_calls
             encode_calls += 1
             return torch.ones((2, 4))
 
+        def _counted_decode(session_cfg):
+            nonlocal decode_calls
+            decode_calls += 1
+            return orig_decode(session_cfg)
+
+        def _counted_embed(ids):
+            nonlocal embed_calls
+            embed_calls += 1
+            return [torch.zeros((1, 4)) for _ in ids]
+
+        monkeypatch.setattr(MiniCPMO45Stage0DuplexRuntime, "_stage_ref_audio_embeddings", _fake_base_encode)
+        monkeypatch.setattr(rt, "_decode_ref_audio_from_session_config", _counted_decode)
         monkeypatch.setattr(rt, "_stage_runtime_ready", lambda: True)
         monkeypatch.setattr(rt, "_require_special_token_ids", lambda: None)
         monkeypatch.setattr(rt, "_token_embedding_signature", lambda: ("sig",))
-        monkeypatch.setattr(rt, "_reference_is_stateless", lambda: True)
         monkeypatch.setattr(rt, "_encode_text_cached", lambda text: [10] if text else [])
-        monkeypatch.setattr(rt, "_embed_tokens_batch", lambda ids: [torch.zeros((1, 4)) for _ in ids])
-        monkeypatch.setattr(rt, "_stage_ref_audio_embeddings", _fake_encode)
+        monkeypatch.setattr(rt, "_embed_tokens_batch", _counted_embed)
         monkeypatch.setattr(rt, "_vision_embedding_placeholder_token_id", lambda: 9)
         monkeypatch.setattr(rt, "_required_token_id", lambda name: 1)
 
-        runtime_cfg = {
-            "ref_audio_data": b64,
-            "ref_audio_format": "pcm_f32le",
-            "duplex_default_reference": bundled,
-            OPTIONS_KEY: {"slot_protocol": False},
-        }
-        for sid in ("s1", "s2"):
-            state = _MiniCPMO45Stage0SessionState(session_id=sid)
-            rt._prepare_session_context(state, {}, runtime_config=runtime_cfg)
-        return encode_calls
+        for idx, clip in enumerate(clips):
+            state = _MiniCPMO45Stage0SessionState(session_id=f"s{idx}")
+            rt._prepare_session_context(
+                state,
+                {},
+                runtime_config={
+                    "ref_audio_data": clip,
+                    "ref_audio_format": "pcm_f32le",
+                    "duplex_default_reference": bundled,
+                    OPTIONS_KEY: {"slot_protocol": False},
+                },
+            )
+            if clear_after_first and idx == 0:
+                rt.clear_weight_caches()
+        return encode_calls, decode_calls, embed_calls, rt
 
-    assert _run_two_sessions(False, bundled=True) == 2
-    assert _run_two_sessions(False, bundled=False) == 2
-    assert _run_two_sessions(None, bundled=False) == 2
-    assert _run_two_sessions(None, bundled=True) == 1
-    assert _run_two_sessions(True, bundled=False) == 1
+    # Explicit false disables all reference caching (bundled and custom).
+    assert _run_sequence([b64_a, b64_a], cfg_cache_ref=False, bundled=True)[0] == 2
+    assert _run_sequence([b64_a, b64_a], cfg_cache_ref=False, bundled=False)[0] == 2
+    # Omitted default caches bundled references only.
+    assert _run_sequence([b64_a, b64_a], cfg_cache_ref=None, bundled=False)[0] == 2
+    assert _run_sequence([b64_a, b64_a], cfg_cache_ref=None, bundled=True)[0] == 1
+    # Custom clips with duplex_cache_ref_audio=True use strict single-entry raw+context caching
+    # (A->A reuses packed context without re-decoding or re-embedding; A->B->A evicts A)
+    # and never populate the inherited 64-entry caches.
+    calls_aa, dec_aa, emb_aa, rt_aa = _run_sequence([b64_a, b64_a], cfg_cache_ref=True, bundled=False)
+    assert calls_aa == 1
+    assert dec_aa == 1
+    assert emb_aa == 2
+    assert not getattr(rt_aa, "_ref_raw_embed_cache", None)
+    assert not getattr(rt_aa, "_reference_embed_cache", None)
+    assert not getattr(rt_aa, "_session_context_cache", None)
+    assert getattr(rt_aa, "_last_custom_ref_raw", None) is not None
+    assert getattr(rt_aa, "_last_custom_session_context", None) is not None
+    calls_aba, dec_aba, _, rt_aba = _run_sequence([b64_a, b64_b, b64_a], cfg_cache_ref=True, bundled=False)
+    assert calls_aba == 3
+    assert dec_aba == 3
+    assert not getattr(rt_aba, "_ref_raw_embed_cache", None)
+    assert not getattr(rt_aba, "_session_context_cache", None)
+    # clear_weight_caches evicts the single-entry custom raw+context caches too.
+    calls_clr, dec_clr, _, _ = _run_sequence([b64_a, b64_a], cfg_cache_ref=True, bundled=False, clear_after_first=True)
+    assert calls_clr == 2
+    assert dec_clr == 2
+    # Active LoRA disables bundled and custom ref caching even when YAML overrides enable both.
+    calls_lora, _, _, rt_lora = _run_sequence(
+        [b64_a, b64_a], cfg_cache_ref=True, cfg_cache_default=True, bundled=True, lora_config=object()
+    )
+    assert calls_lora == 2
+    assert rt_lora._reference_is_stateless() is False
+    assert not getattr(rt_lora, "_session_context_cache", None)
+    assert getattr(rt_lora, "_last_custom_ref_raw", None) is None
+    assert getattr(rt_lora, "_last_custom_session_context", None) is None
+
+
+def test_streaming_audio_encoder_imports_without_minicpmv4_6(monkeypatch) -> None:
+    """Audio-only imports must not depend on MiniCPM-V 4.6 / 5.5 vision modules."""
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.minicpmv4_6", None)
+    monkeypatch.delitem(
+        sys.modules, "vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder", raising=False
+    )
+    mod = importlib.import_module("vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder")
+    assert hasattr(mod, "StreamingAudioGraphEncoder")
+
+
+def test_minicpmo55_plugin_split_committed_audio_accepts_raw_bytes_and_base64() -> None:
+    """Tool-calling audio split must accept both raw pcm_f32le bytes and base64 payloads."""
+    import base64
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import TOOLS
+
+    plugin = MiniCPMO55DuplexPlugin(lambda *a, **k: None)
+    assert plugin.prefers_stage0_unit_pacing is True
+    raw = (np.ones(16000 + 8000, dtype=np.float32) * 0.25).tobytes()
+    runtime_cfg: dict[str, object] = {TOOLS: [{"name": "ping"}]}
+
+    units_raw, tail_raw = plugin.split_committed_audio({"format": "pcm_f32le", "audio": raw}, runtime_cfg)
+    assert len(units_raw) == 1
+    assert isinstance(units_raw[0]["audio"], bytes) and len(units_raw[0]["audio"]) == 16000 * 4
+    assert isinstance(tail_raw["audio"], bytes) and len(tail_raw["audio"]) == 16000 * 4
+
+    b64 = base64.b64encode(raw).decode("ascii")
+    units_b64, tail_b64 = plugin.split_committed_audio({"format": "pcm_f32le", "audio": b64}, runtime_cfg)
+    assert len(units_b64) == 1
+    assert isinstance(units_b64[0]["audio"], str) and base64.b64decode(units_b64[0]["audio"]) == units_raw[0]["audio"]
+    assert isinstance(tail_b64["audio"], str) and base64.b64decode(tail_b64["audio"]) == tail_raw["audio"]
+
+
+def test_talker_precapture_skips_low_gpu_memory_utilization() -> None:
+    """Low Stage-1 gpu_memory_utilization (e.g. colocated single-GPU 4.5 CI) skips startup precapture."""
+    from types import SimpleNamespace
+
+    from vllm_omni.worker.talker_cuda_graph import precapture_talker_kstep_graphs
+
+    owner = SimpleNamespace(
+        _enforce_eager=False,
+        config=SimpleNamespace(duplex_talker_nonterminal_graph=True),
+        prepare_cuda_kstep=lambda *a, **k: None,
+    )
+    runner = SimpleNamespace(
+        _kstep_frames=25,
+        device=torch.device("cuda", 0),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=False),
+            cache_config=SimpleNamespace(gpu_memory_utilization=0.15),
+        ),
+        kv_caches=[object()],
+        _talker_cuda_narrow_cache=None,
+        pcp_manager=None,
+        model=owner,
+    )
+    assert precapture_talker_kstep_graphs(runner) == 0

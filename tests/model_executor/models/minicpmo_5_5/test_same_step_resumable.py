@@ -184,14 +184,7 @@ def test_finish_requests_preserves_same_step_resumable_listen_slots_and_tears_do
         presence_penalty=0.0,
         repetition_penalty=1.0,
         stop_token_ids=(),
-        bad_words_token_ids=None,
-        logit_bias=None,
-        allowed_token_ids=None,
         min_tokens=0,
-        logprobs=None,
-        prompt_logprobs=None,
-        structured_outputs=None,
-        extra_args=None,
     )
 
     def make_req(req_id: str, sid: str, tokens: list[int], num_computed: int, *, interruption: bool = False) -> Any:
@@ -240,12 +233,13 @@ def test_finish_requests_preserves_same_step_resumable_listen_slots_and_tears_do
         num_speculative_steps=0,
     )
     sp_sig = runner._resumable_sampling_signature(sp)
-    runner._resumable_append_cache = {
-        "r_same": (0, 4, sp_sig, [10, 11, 12, 13], ([0],), ("s0", 0)),
-        "r_real_preempt": (1, 4, sp_sig, [10, 11, 12, 13], ([0],), ("s1", 0)),
-        "r_parked": (2, 4, sp_sig, [10, 11, 12, 13], ([0],), ("s2", 0)),
-        "r_interrupt": (3, 4, sp_sig, [10, 11, 12, 13], ([0],), ("s3", 0)),
-    }
+
+    def cache_rows(specs):
+        return {rid: (slot, 4, sp_sig, [10, 11, 12, 13], ([0],), (sid, 0)) for slot, (rid, sid) in enumerate(specs)}
+
+    runner._resumable_append_cache = cache_rows(
+        [("r_same", "s0"), ("r_real_preempt", "s1"), ("r_parked", "s2"), ("r_interrupt", "s3")]
+    )
 
     super_seen: list[set[str]] = []
 
@@ -302,10 +296,7 @@ def test_finish_requests_preserves_same_step_resumable_listen_slots_and_tears_do
     super_seen.clear()
     runner.model_state.removed.clear()
     runner.model_state.preempted.clear()
-    runner._resumable_append_cache = {
-        "r_same": (0, 4, sp_sig, [10, 11, 12, 13], ([0],), ("s0", 0)),
-        "r_real_preempt": (1, 4, sp_sig, [10, 11, 12, 13], ([0],), ("s1", 0)),
-    }
+    runner._resumable_append_cache = cache_rows([("r_same", "s0"), ("r_real_preempt", "s1")])
     out_mixed = _FakeSchedOut(
         finished_req_ids=set(),
         preempted_req_ids={"r_same", "r_real_preempt"},

@@ -16,38 +16,39 @@ from tests.helpers.mark import hardware_test
 pytestmark = [pytest.mark.core_model]
 
 
-@pytest.mark.cpu
-def test_resumable_sampler_skip_handles_omni_delegation_and_neutralized_duplex(monkeypatch) -> None:
+def _make_fake_sampler_env(monkeypatch, n: int = 4):
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
     import vllm_omni.worker.omni_model_runner as runner_module
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
-    from vllm_omni.worker.omni_sampler import OmniSampler
 
     class FakeLogitBiasState:
         def __init__(self) -> None:
-            self.min_lens = SimpleNamespace(
-                np=np.zeros(4, dtype=np.int32),
-                copy_to_uva=Mock(),
-            )
-            self.num_stop_token_ids = SimpleNamespace(np=np.zeros(4, dtype=np.int32))
+            self.min_lens = SimpleNamespace(np=np.zeros(n, dtype=np.int32), copy_to_uva=Mock())
+            self.num_stop_token_ids = SimpleNamespace(np=np.zeros(n, dtype=np.int32))
 
     monkeypatch.setattr(runner_module, "LogitBiasState", FakeLogitBiasState)
 
     def make_base():
         base = object.__new__(Sampler)
         base.trace_replay_state = None
-        base.penalties_state = SimpleNamespace(use_penalty=np.zeros(4, dtype=bool))
+        base.penalties_state = SimpleNamespace(use_penalty=np.zeros(n, dtype=bool))
         base.sampling_states = SimpleNamespace(
-            seeds=SimpleNamespace(
-                np=np.zeros(4, dtype=np.int64),
-                copy_to_uva=Mock(),
-            )
+            seeds=SimpleNamespace(np=np.zeros(n, dtype=np.int64), copy_to_uva=Mock())
         )
         base.logits_processors = [FakeLogitBiasState()]
-        base.needs_logits_processing = np.zeros(4, dtype=bool)
+        base.needs_logits_processing = np.zeros(n, dtype=bool)
         base.return_sampling_mask = False
         return base
+
+    return runner_module, make_base
+
+
+@pytest.mark.cpu
+def test_resumable_sampler_skip_handles_omni_delegation_and_neutralized_duplex(monkeypatch) -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
+    from vllm_omni.worker.omni_sampler import OmniSampler
+
+    runner_module, make_base = _make_fake_sampler_env(monkeypatch, 4)
 
     # OmniSampler has no class-level add_request; lifecycle delegation is via
     # __getattr__ and must not make the fast-path type check raise or reject it.
@@ -109,22 +110,10 @@ def test_resumable_sampler_skip_handles_omni_delegation_and_neutralized_duplex(m
 
 @pytest.mark.cpu
 def test_resumable_sampler_skip_rejects_min_tokens_and_active_penalty(monkeypatch) -> None:
-    from vllm.v1.worker.gpu.sample.sampler import Sampler
-
-    import vllm_omni.worker.omni_model_runner as runner_module
     from vllm_omni.worker.omni_sampler import OmniSampler
 
-    class FakeLogitBiasState:
-        def __init__(self) -> None:
-            self.min_lens = SimpleNamespace(np=np.zeros(2, dtype=np.int32), copy_to_uva=Mock())
-            self.num_stop_token_ids = SimpleNamespace(np=np.zeros(2, dtype=np.int32))
-
-    monkeypatch.setattr(runner_module, "LogitBiasState", FakeLogitBiasState)
-    base = object.__new__(Sampler)
-    base.trace_replay_state = None
-    base.penalties_state = SimpleNamespace(use_penalty=np.zeros(2, dtype=bool))
-    base.sampling_states = SimpleNamespace(seeds=SimpleNamespace(np=np.zeros(2, dtype=np.int64), copy_to_uva=Mock()))
-    base.logits_processors = [FakeLogitBiasState()]
+    runner_module, make_base = _make_fake_sampler_env(monkeypatch, 2)
+    base = make_base()
     runner = object.__new__(runner_module.OmniGPUModelRunner)
     runner.sampler = OmniSampler(base)
     runner.model = SimpleNamespace()

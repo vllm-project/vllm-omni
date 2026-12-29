@@ -51,6 +51,10 @@ except ImportError:
 
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_omni.model_executor.models.minicpmo_4_5.ops.fused_residual_layer_norm import (
+    fused_add_layernorm as _fused_add_layernorm,
+)
+
 if HAS_TRITON:
 
     @triton.jit
@@ -124,13 +128,6 @@ if HAS_TRITON:
         k_base = base + (qkv_stride + h_off) * stride_d
         v_base = base + (2 * qkv_stride + h_off) * stride_d
 
-        q0_raw = tl.load(qkv_ptr + q_base + 0 * stride_l, mask=mask, other=0.0)
-        out_dtype = q0_raw.dtype
-        q0 = q0_raw.to(tl.float32)
-        q1 = tl.load(qkv_ptr + q_base + 1 * stride_l, mask=mask, other=0.0).to(tl.float32)
-        q2 = tl.load(qkv_ptr + q_base + 2 * stride_l, mask=mask, other=0.0).to(tl.float32)
-        q3 = tl.load(qkv_ptr + q_base + 3 * stride_l, mask=mask, other=0.0).to(tl.float32)
-
         k0 = tl.load(qkv_ptr + k_base + 0 * stride_l, mask=mask, other=0.0).to(tl.float32)
         k1 = tl.load(qkv_ptr + k_base + 1 * stride_l, mask=mask, other=0.0).to(tl.float32)
         k2 = tl.load(qkv_ptr + k_base + 2 * stride_l, mask=mask, other=0.0).to(tl.float32)
@@ -143,61 +140,21 @@ if HAS_TRITON:
 
         out_base = n * out_stride_n + h_off
 
-        # Query 0
-        s0 = tl.sum(q0 * k0) * scale
-        s1 = tl.sum(q0 * k1) * scale
-        s2 = tl.sum(q0 * k2) * scale
-        s3 = tl.sum(q0 * k3) * scale
-        m = tl.maximum(tl.maximum(s0, s1), tl.maximum(s2, s3))
-        p0 = tl.exp(s0 - m)
-        p1 = tl.exp(s1 - m)
-        p2 = tl.exp(s2 - m)
-        p3 = tl.exp(s3 - m)
-        inv = 1.0 / (p0 + p1 + p2 + p3)
-        o0 = ((p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3) * inv).to(out_dtype)
-        tl.store(out_ptr + out_base + 0 * out_stride_l, o0, mask=mask)
-
-        # Query 1
-        s0 = tl.sum(q1 * k0) * scale
-        s1 = tl.sum(q1 * k1) * scale
-        s2 = tl.sum(q1 * k2) * scale
-        s3 = tl.sum(q1 * k3) * scale
-        m = tl.maximum(tl.maximum(s0, s1), tl.maximum(s2, s3))
-        p0 = tl.exp(s0 - m)
-        p1 = tl.exp(s1 - m)
-        p2 = tl.exp(s2 - m)
-        p3 = tl.exp(s3 - m)
-        inv = 1.0 / (p0 + p1 + p2 + p3)
-        o1 = ((p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3) * inv).to(out_dtype)
-        tl.store(out_ptr + out_base + 1 * out_stride_l, o1, mask=mask)
-
-        # Query 2
-        s0 = tl.sum(q2 * k0) * scale
-        s1 = tl.sum(q2 * k1) * scale
-        s2 = tl.sum(q2 * k2) * scale
-        s3 = tl.sum(q2 * k3) * scale
-        m = tl.maximum(tl.maximum(s0, s1), tl.maximum(s2, s3))
-        p0 = tl.exp(s0 - m)
-        p1 = tl.exp(s1 - m)
-        p2 = tl.exp(s2 - m)
-        p3 = tl.exp(s3 - m)
-        inv = 1.0 / (p0 + p1 + p2 + p3)
-        o2 = ((p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3) * inv).to(out_dtype)
-        tl.store(out_ptr + out_base + 2 * out_stride_l, o2, mask=mask)
-
-        # Query 3
-        s0 = tl.sum(q3 * k0) * scale
-        s1 = tl.sum(q3 * k1) * scale
-        s2 = tl.sum(q3 * k2) * scale
-        s3 = tl.sum(q3 * k3) * scale
-        m = tl.maximum(tl.maximum(s0, s1), tl.maximum(s2, s3))
-        p0 = tl.exp(s0 - m)
-        p1 = tl.exp(s1 - m)
-        p2 = tl.exp(s2 - m)
-        p3 = tl.exp(s3 - m)
-        inv = 1.0 / (p0 + p1 + p2 + p3)
-        o3 = ((p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3) * inv).to(out_dtype)
-        tl.store(out_ptr + out_base + 3 * out_stride_l, o3, mask=mask)
+        for q_idx in tl.static_range(4):
+            q_raw = tl.load(qkv_ptr + q_base + q_idx * stride_l, mask=mask, other=0.0)
+            q = q_raw.to(tl.float32)
+            s0 = tl.sum(q * k0) * scale
+            s1 = tl.sum(q * k1) * scale
+            s2 = tl.sum(q * k2) * scale
+            s3 = tl.sum(q * k3) * scale
+            m = tl.maximum(tl.maximum(s0, s1), tl.maximum(s2, s3))
+            p0 = tl.exp(s0 - m)
+            p1 = tl.exp(s1 - m)
+            p2 = tl.exp(s2 - m)
+            p3 = tl.exp(s3 - m)
+            inv = 1.0 / (p0 + p1 + p2 + p3)
+            out_val = ((p0 * v0 + p1 * v1 + p2 * v2 + p3 * v3) * inv).to(q_raw.dtype)
+            tl.store(out_ptr + out_base + q_idx * out_stride_l, out_val, mask=mask)
 
     @triton.jit
     def _win4_res_mean_prenorm_kernel(
@@ -265,38 +222,6 @@ if HAS_TRITON:
         w3 = tl.load(pw_ptr + 3 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
         b3 = tl.load(pb_ptr + 3 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
         tl.store(prenorm_out_ptr + base + 3 * d_dim + offs, (d3 * inv * w3 + b3).to(r0.dtype), mask=mask)
-
-    @triton.jit
-    def _fused_add_layernorm_kernel(
-        res_ptr,
-        add_ptr,
-        w_ptr,
-        b_ptr,
-        out_ptr,
-        n_rows,
-        d_dim: tl.constexpr,
-        block_d: tl.constexpr,
-        eps: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        if row >= n_rows:
-            return
-        offs = tl.arange(0, block_d).to(tl.int64)
-        mask = offs < d_dim
-        base = row * d_dim + offs
-        r = tl.load(res_ptr + base, mask=mask, other=0.0)
-        a = tl.load(add_ptr + base, mask=mask, other=0.0)
-        h = (r.to(tl.float32) + a.to(tl.float32)).to(r.dtype)
-        tl.store(res_ptr + base, h, mask=mask)
-        hf = h.to(tl.float32)
-        mean = tl.sum(hf, axis=0) / d_dim
-        diff = tl.where(mask, hf - mean, 0.0)
-        var = tl.sum(diff * diff, axis=0) / d_dim
-        inv = tl.rsqrt(var + eps)
-        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        y = (diff * inv * w + b).to(r.dtype)
-        tl.store(out_ptr + base, y, mask=mask)
 
 
 _MAX_GRID_X = (1 << 31) - 1
@@ -529,23 +454,6 @@ def fused_vit_merger_uniform(
         return (y + down_res).view(batch_size, nh * nw, dim)
 
 
-def _fused_add_layernorm(res: torch.Tensor, add: torch.Tensor, ln: nn.LayerNorm, out: torch.Tensor) -> None:
-    d = res.shape[-1]
-    n_rows = res.numel() // d
-    _fused_add_layernorm_kernel[(n_rows,)](
-        res,
-        add,
-        ln.weight,
-        ln.bias,
-        out,
-        n_rows,
-        d_dim=d,
-        block_d=triton.next_power_of_2(d),
-        eps=float(ln.eps),
-        num_warps=4,
-    )
-
-
 def _standard_layer(layer: nn.Module, dim: int, ref: torch.Tensor) -> bool:
     """Validate the entire block before running any projection."""
     return (
@@ -673,7 +581,7 @@ def fused_vpm_encoder_layers(
                 attn_out = layer.self_attn(norm_buf, attention_mask=None, varlen=None)
             if not _matches(attn_out, res.shape, res):
                 return None
-            _fused_add_layernorm(res, attn_out.contiguous(), layer.layer_norm2, norm_buf)
+            _fused_add_layernorm(res, attn_out.contiguous(), layer.layer_norm2, norm_buf, num_warps=4)
             del attn_out
 
             mlp = layer.mlp
@@ -690,7 +598,7 @@ def fused_vpm_encoder_layers(
             next_norm = layers[idx + 1].layer_norm1 if idx + 1 < len(layers) else post_layernorm
             if next_norm is None:
                 return res.add_(mlp_out)
-            _fused_add_layernorm(res, mlp_out.contiguous(), next_norm, norm_buf)
+            _fused_add_layernorm(res, mlp_out.contiguous(), next_norm, norm_buf, num_warps=4)
             del mlp_out
 
         return norm_buf

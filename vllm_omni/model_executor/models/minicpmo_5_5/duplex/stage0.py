@@ -84,11 +84,12 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             early_cpu_preprocessing=early_cpu_preprocessing,
         )
         # MiniCPM-o 5.5 enables 0-ULP incremental fbank and default reference caching
-        # out of the box unless explicitly disabled in hf_overrides.
+        # out of the box unless LoRA is active or explicitly disabled in hf_overrides.
+        no_lora = getattr(getattr(stage_model, "vllm_config", None), "lora_config", None) is None
         if getattr(config, "duplex_incremental_fbank", None) is None:
             self._incremental_fbank = True
         cfg_cache_ref = getattr(config, "duplex_cache_ref_audio", None)
-        if cfg_cache_ref is False:
+        if not no_lora or cfg_cache_ref is False:
             self._cache_default_reference = False
         elif getattr(config, "duplex_cache_default_reference", None) is None:
             self._cache_default_reference = True
@@ -102,7 +103,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
                     self._early_vision_slots = BoundedSemaphore(batches)
         self.slot_ids = None
         self._marker_embeddings = {}
-        no_lora = getattr(getattr(stage_model, "vllm_config", None), "lora_config", None) is None
         self._cache_markers = early_cpu_preprocessing and no_lora
         self._scaled_jpeg = getattr(config, "duplex_scaled_jpeg", False) is True
         self._overlap_camera_decode = self._scaled_jpeg
@@ -129,6 +129,9 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
     def clear_weight_caches(self) -> None:
         self._marker_embeddings.clear()
         self._last_ref = None
+        self._last_ref_raw_key = None
+        self._last_custom_ref_raw = None
+        self._last_custom_session_context = None
         if self._silent_prefix is not None:
             self._silent_prefix.units.clear()
         for attr in ("_slot_embed_cache", "_slot_run_embed_cache", "_special_token_embed_cache"):
@@ -227,6 +230,8 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         embeds = super()._stage_ref_audio_embeddings(ref_audio, state=state)
         if embeds is not None:
             self._last_ref = (key, embeds.clone())
+            self._last_custom_ref_raw = None
+            self._last_custom_session_context = None
         return embeds
 
     def _decode_video_frames_payload(self, payload):

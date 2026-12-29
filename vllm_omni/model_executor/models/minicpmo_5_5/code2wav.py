@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from copy import copy
 from dataclasses import dataclass, replace
@@ -161,6 +162,33 @@ class _SharedPoolGraphBase:
             self._pools[dev] = torch.cuda.graph_pool_handle()
         return self._pools[dev], self._streams[dev][1]
 
+    def _warmup_on_side_stream(
+        self, fn: Callable[[], Any], current: torch.cuda.Stream, side_stream: torch.cuda.Stream
+    ) -> None:
+        fn()
+        side_stream.wait_stream(current)
+        try:
+            with torch.cuda.stream(side_stream):
+                for _ in range(2):
+                    fn()
+        finally:
+            current.wait_stream(side_stream)
+
+    def _capture_with_oom_fallback(
+        self,
+        capture_fn: Callable[[], torch.Tensor],
+        eager_fn: Callable[[], torch.Tensor],
+        label: str,
+    ) -> torch.Tensor:
+        try:
+            return capture_fn()
+        except torch.OutOfMemoryError:
+            self._disable()
+            if self._precapturing:
+                raise
+            logger.warning("Insufficient memory for %s graph capture, using eager fallback", label)
+        return eager_fn()
+
 
 class _F0PredictorGraphWrapper(_SharedPoolGraphBase):
     """Bounded CUDA-Graph wrapper for FP32 ``CausalConvRNNF0Predictor``.
@@ -214,17 +242,14 @@ class _F0PredictorGraphWrapper(_SharedPoolGraphBase):
                 graph.replay()
                 return static_out[:batch].clone()
 
-        if not self._should_capture(key):
+        def _eager() -> torch.Tensor:
             return self._f0_fn(x if x.is_contiguous() else x.contiguous(), finalize=finalize)
 
-        try:
-            return self._capture(key, x, finalize, current)
-        except torch.OutOfMemoryError:
-            self._disable()
-            if self._precapturing:
-                raise
-            logger.warning("Insufficient memory for CausalHiFT f0_predictor graph capture, using eager f0")
-        return self._f0_fn(x if x.is_contiguous() else x.contiguous(), finalize=finalize)
+        if not self._should_capture(key):
+            return _eager()
+        return self._capture_with_oom_fallback(
+            lambda: self._capture(key, x, finalize, current), _eager, "CausalHiFT f0_predictor"
+        )
 
     def _capture(
         self,
@@ -235,14 +260,7 @@ class _F0PredictorGraphWrapper(_SharedPoolGraphBase):
     ) -> torch.Tensor:
         pool, side_stream = self._get_pool_and_side_stream(x.device.index, x.device, current)
         x_c = x if x.is_contiguous() else x.contiguous()
-        self._f0_fn(x_c, finalize=finalize)
-        side_stream.wait_stream(current)
-        try:
-            with torch.cuda.stream(side_stream):
-                for _ in range(2):
-                    self._f0_fn(x_c, finalize=finalize)
-        finally:
-            current.wait_stream(side_stream)
+        self._warmup_on_side_stream(lambda: self._f0_fn(x_c, finalize=finalize), current, side_stream)
 
         with torch.inference_mode(False), torch.no_grad():
             static_x = x_c.detach().clone()
@@ -458,7 +476,7 @@ class _CausalHiFTDecodeGraphWrapper(_SharedPoolGraphBase):
                 graph.replay()
                 return (static_out[:batch, emit_start:] if emit_start > 0 else static_out[:batch]).clone()
 
-        if not self._should_capture(key):
+        def _eager() -> torch.Tensor:
             out = self._decode_fn(
                 x if x.is_contiguous() else x.contiguous(),
                 s if s.is_contiguous() else s.contiguous(),
@@ -466,21 +484,14 @@ class _CausalHiFTDecodeGraphWrapper(_SharedPoolGraphBase):
             )
             return out[:, emit_start:] if emit_start > 0 else out
 
-        try:
+        if not self._should_capture(key):
+            return _eager()
+
+        def _cap() -> torch.Tensor:
             out = self._capture(key, x, s, finalize, current)
             return out[:, emit_start:] if emit_start > 0 else out
-        except torch.OutOfMemoryError:
-            self._disable()
-            if self._precapturing:
-                raise
-            logger.warning("Insufficient memory for CausalHiFT graph capture, using eager decode")
-        # The failed capture's traceback must release its tensors before retry.
-        out = self._decode_fn(
-            x if x.is_contiguous() else x.contiguous(),
-            s if s.is_contiguous() else s.contiguous(),
-            finalize=finalize,
-        )
-        return out[:, emit_start:] if emit_start > 0 else out
+
+        return self._capture_with_oom_fallback(_cap, _eager, "CausalHiFT")
 
     def _capture(
         self,
@@ -493,17 +504,8 @@ class _CausalHiFTDecodeGraphWrapper(_SharedPoolGraphBase):
         pool, side_stream = self._get_pool_and_side_stream(x.device.index, x.device, current)
         x_c = x if x.is_contiguous() else x.contiguous()
         s_c = s if s.is_contiguous() else s.contiguous()
-        # Prime ISTFT and cuDNN on the device's own capture stream. PyTorch's
-        # implicit capture stream may have been initialized on another device.
-        self._decode_fn(x_c, s_c, finalize=finalize)
-        side_stream.wait_stream(current)
-        try:
-            with torch.cuda.stream(side_stream):
-                for _ in range(2):
-                    self._decode_fn(x_c, s_c, finalize=finalize)
-        finally:
-            # A failed warmup can still have queued reads of the caller's inputs.
-            current.wait_stream(side_stream)
+        # Prime ISTFT and cuDNN on the device's own capture stream.
+        self._warmup_on_side_stream(lambda: self._decode_fn(x_c, s_c, finalize=finalize), current, side_stream)
 
         with torch.inference_mode(False), torch.no_grad():
             static_x = x_c.detach().clone()
@@ -520,25 +522,39 @@ class _CausalHiFTDecodeGraphWrapper(_SharedPoolGraphBase):
         self._seen.pop(key, None)
         return static_out.clone()
 
+    def expand_keys(
+        self,
+        keys: Iterable[tuple[Any, ...]],
+        device: torch.device,
+        batches: tuple[int, ...],
+        *,
+        finalize: bool = False,
+        single_only: set[tuple[Any, ...]] | None = None,
+    ) -> None:
+        """Expand B1 keys in ``keys`` across ``batches`` in the existing graph pool."""
+        for key in keys:
+            if single_only and key in single_only:
+                continue
+            x, s, x_dtype, s_dtype, is_final, dev = key[:6]
+            if is_final is not finalize or dev != device.index or x[0] != 1 or s[0] != 1:
+                continue
+            tail = key[6:]
+            for batch in batches:
+                if len(self._graphs) >= self._max_graphs:
+                    return
+                cand = ((batch, *x[1:]), (batch, *s[1:]), x_dtype, s_dtype, finalize, dev, *tail)
+                if cand not in self._graphs:
+                    self(
+                        torch.zeros(cand[0], device=device, dtype=x_dtype),
+                        torch.zeros(cand[1], device=device, dtype=s_dtype),
+                        finalize=finalize,
+                    )
+
     def precapture_batches(
         self, device: torch.device, max_batch: int, *, single_only: set[tuple[Any, ...]] | None = None
     ) -> None:
         """Expand observed B1 non-final shapes except those from serial-only decoding."""
-        batches = _hift_batches(max_batch, dense=True)
-        for key in list(self._graphs):
-            if single_only and key in single_only:
-                continue
-            x, s, x_dtype, s_dtype, final, dev = key[:6]
-            tail = key[6:]
-            if final or dev != device.index or x[0] != 1 or s[0] != 1:
-                continue
-            for batch in batches:
-                if len(self._graphs) >= self._max_graphs:
-                    return
-                mel, src = (batch, *x[1:]), (batch, *s[1:])
-                if (mel, src, x_dtype, s_dtype, False, dev, *tail) in self._graphs:
-                    continue
-                self(torch.zeros(mel, device=device, dtype=x_dtype), torch.zeros(src, device=device, dtype=s_dtype))
+        self.expand_keys(list(self._graphs), device, _hift_batches(max_batch, dense=True), single_only=single_only)
 
     def precapture_nonfinal(
         self,
@@ -588,18 +604,7 @@ class _CausalHiFTDecodeGraphWrapper(_SharedPoolGraphBase):
                     if key in self._graphs:
                         keys.append(key)
 
-        batches = _hift_batches(max_batch, dense=False)
-        for k in sorted(keys, key=lambda item: item[0][2]):
-            x, src, xd, sd, _, dev = k[:6]
-            tail = k[6:]
-            for b in batches:
-                if len(self._graphs) >= self._max_graphs:
-                    return
-                mel_shape, src_shape = (b, *x[1:]), (b, *src[1:])
-                if (mel_shape, src_shape, xd, sd, False, dev, *tail) not in self._graphs:
-                    self(
-                        torch.zeros(mel_shape, device=device, dtype=xd), torch.zeros(src_shape, device=device, dtype=sd)
-                    )
+        self.expand_keys(sorted(keys, key=lambda item: item[0][2]), device, _hift_batches(max_batch, dense=False))
 
 
 def _is_real_cuda_decoder(decoder: Any) -> bool:
@@ -792,15 +797,11 @@ def _fast_bv_source(self_bv: Any, f0: torch.Tensor, frame_offset: int) -> torch.
                     self_bv.cache["phase"] = next_phase
                     return out
 
-    harmonics = _source_harmonics(self_bv.model, f0)
-    increments = (f0[:, :, None] * harmonics / self_bv.model.sampling_rate).remainder(1)
-    cycles = increments.double().cumsum(dim=1) * self_bv.hop + self_bv.cache["phase"]
-    self_bv.cache["phase"] = cycles[:, -1:].remainder(1).clone()
-    sine = (cycles.remainder(1) * (2 * math.pi)).sin().to(f0).repeat_interleave(self_bv.hop, dim=1)
-    voiced = (f0[:, :, None] > osc.voiced_threshold).to(f0).repeat_interleave(self_bv.hop, dim=1)
-    noise_amplitude = voiced * osc.noise_std + (1 - voiced) * osc.sine_amp / 3
-    excitation = sine * osc.sine_amp * voiced + noise_amplitude * noise
-    return self_bv.model.m_source.l_tanh(self_bv.model.m_source.l_linear(excitation)).transpose(1, 2)
+    out, next_phase = _FastBvSourceGraphWrapper._run_eager(
+        self_bv.model, f0, self_bv.cache["phase"], noise, hop=self_bv.hop
+    )
+    self_bv.cache["phase"] = next_phase.clone()
+    return out
 
 
 def _optimize_causal_hift(
@@ -1021,6 +1022,47 @@ def _get_prefix_wave_notch_gain(
     return gain
 
 
+def _try_batch_vocode_postprocess(
+    batched_speech: torch.Tensor,
+    caches: list[dict[str, torch.Tensor]],
+    first_flags: list[bool],
+    *,
+    num_samples: int,
+    finalize: bool,
+    source_cache_len: int,
+    hop_samples: int,
+    prefix_wave_notch: tuple[float, float] | None,
+) -> tuple[bool, torch.Tensor, bool, bool, int]:
+    """Batch uniform onset zero-pad + prefix wave notch; returns ``(done, speech, clear_first, has_gate, prepend)``."""
+    all_first = all(first_flags)
+    if not (all_first or not any(first_flags)):
+        return False, batched_speech, False, False, 0
+    has_gate = prefix_wave_notch is not None and all("gate_pos" in cache for cache in caches)
+    gate_positions = [int(cache["gate_pos"].item()) for cache in caches] if has_gate else None
+    if gate_positions is not None and len(set(gate_positions)) != 1:
+        return False, batched_speech, False, False, 0
+    batch_fresh = False
+    prepend = 0
+    if all_first and not finalize and source_cache_len > 0:
+        silence = batched_speech.new_zeros(batched_speech.shape[0], source_cache_len)
+        batched_speech = torch.cat([silence, batched_speech], dim=1)
+        batch_fresh = True
+        prepend = source_cache_len
+    if gate_positions is not None and prefix_wave_notch is not None:
+        before = gate_positions[0]
+        centre_frames, half_frames = (float(v) for v in prefix_wave_notch)
+        centre, half = centre_frames * hop_samples, half_frames * hop_samples
+        if half > 0 and before < centre + half and before + num_samples > centre - half:
+            gain = _get_prefix_wave_notch_gain(
+                batched_speech.device, batched_speech.dtype, before, num_samples, centre, half
+            )
+            if not batch_fresh:
+                batched_speech = batched_speech.clone()
+            n_tot = int(batched_speech.shape[-1])
+            batched_speech[:, n_tot - num_samples :].mul_(gain)
+    return True, batched_speech, all_first, gate_positions is not None, prepend
+
+
 def _apply_vocode_postprocess(
     speech: torch.Tensor,
     cache: dict[str, torch.Tensor],
@@ -1093,6 +1135,46 @@ def _vocode_single(
         bv.cache = prev_cache
 
 
+def _vocode_row_geometry(
+    bounded_vocoder: Any,
+    cache: dict[str, torch.Tensor],
+    frames: int,
+    *,
+    finalize: bool,
+) -> tuple[int, int, int, int, int, int, int, tuple[int, int, int, int, int, int]] | None:
+    """Return ``(mel_offset, source_offset, source_end, emitted, f0_start, dec_start, received, shape)``."""
+    block_frames = bounded_vocoder.block_frames
+    hop = bounded_vocoder.hop
+    if frames < 0 or frames > block_frames or bool(cache["finalized"].item()):
+        return None
+    if not finalize and frames == 0:
+        return None
+    mel_offset = int(cache["mel_offset"].item())
+    source_offset = int(cache["source_offset"].item())
+    source_end = int(cache["source_end"].item())
+    emitted = int(cache["speech_offset"].item()) // hop
+    received = mel_offset + int(cache["mel"].shape[-1]) + frames
+    available_source = max(0, received - (0 if finalize else bounded_vocoder.f0_right))
+    f0_delta = available_source - source_end
+    if f0_delta <= 0 or f0_delta > block_frames:
+        return None
+    f0_start = max(0, source_end - bounded_vocoder.f0_left)
+    available_speech = max(0, available_source - (0 if finalize else bounded_vocoder.decoder_right))
+    speech_delta = available_speech - emitted
+    if speech_delta <= 0:
+        return None
+    dec_start = max(0, emitted - bounded_vocoder.history)
+    shape = (
+        received - f0_start,
+        f0_delta,
+        source_end - f0_start,
+        available_source - dec_start,
+        emitted - dec_start,
+        speech_delta,
+    )
+    return (mel_offset, source_offset, source_end, emitted, f0_start, dec_start, received, shape)
+
+
 def _vocode_process_shape(
     bounded_vocoder: Any,
     cache: dict[str, torch.Tensor],
@@ -1101,35 +1183,8 @@ def _vocode_process_shape(
     finalize: bool,
 ) -> tuple[int, int, int, int, int, int] | None:
     """Return the relative ``_process`` shape key for a row, or ``None`` if ineligible."""
-    block_frames = bounded_vocoder.block_frames
-    hop = bounded_vocoder.hop
-    f0_left = bounded_vocoder.f0_left
-    f0_right = bounded_vocoder.f0_right
-    history = bounded_vocoder.history
-    decoder_right = bounded_vocoder.decoder_right
-    if frames < 0 or frames > block_frames or bool(cache["finalized"].item()):
-        return None
-    if not finalize and frames == 0:
-        return None
-    mel_offset = int(cache["mel_offset"].item())
-    source_end = int(cache["source_end"].item())
-    emitted = int(cache["speech_offset"].item()) // hop
-    received = mel_offset + int(cache["mel"].shape[-1]) + frames
-    available_source = max(0, received - (0 if finalize else f0_right))
-    f0_delta = available_source - source_end
-    if f0_delta <= 0 or f0_delta > block_frames:
-        return None
-    f0_start = max(0, source_end - f0_left)
-    f0_in_len = received - f0_start
-    f0_slice = source_end - f0_start
-    available_speech = max(0, available_source - (0 if finalize else decoder_right))
-    speech_delta = available_speech - emitted
-    if speech_delta <= 0:
-        return None
-    dec_start = max(0, emitted - history)
-    dec_in_len = available_source - dec_start
-    dec_emit = emitted - dec_start
-    return (f0_in_len, f0_delta, f0_slice, dec_in_len, dec_emit, speech_delta)
+    geom = _vocode_row_geometry(bounded_vocoder, cache, frames, finalize=finalize)
+    return None if geom is None else geom[7]
 
 
 def _stack_or_view_dim0(tensors: list[torch.Tensor]) -> torch.Tensor:
@@ -1165,36 +1220,6 @@ def _stack_or_view_dim0(tensors: list[torch.Tensor]) -> torch.Tensor:
             numel_total = count * step
             if off0 + numel_total <= storage.nbytes() // first.element_size():
                 return torch.as_strided(first, target_shape, s0, off0)
-    return torch.cat(list(tensors), dim=0)
-
-
-def _stack_or_view_flat(tensors: list[torch.Tensor]) -> torch.Tensor:
-    """Return a zero-copy 1D contiguous view if ``tensors`` are consecutive 1D slices of one buffer."""
-    count = len(tensors)
-    if count == 1:
-        return tensors[0]
-    first = tensors[0]
-    if first.ndim == 1 and first.numel() > 0 and first.is_contiguous():
-        storage = first.untyped_storage()
-        base_ptr = storage.data_ptr()
-        off0 = first.storage_offset()
-        running = int(first.numel())
-        ok = True
-        for i in range(1, count):
-            t = tensors[i]
-            if (
-                t.ndim != 1
-                or not t.is_contiguous()
-                or t.dtype != first.dtype
-                or t.device != first.device
-                or t.untyped_storage().data_ptr() != base_ptr
-                or t.storage_offset() != off0 + running
-            ):
-                ok = False
-                break
-            running += int(t.numel())
-        if ok and (running == 0 or off0 + running <= storage.nbytes() // first.element_size()):
-            return torch.as_strided(first, (running,), (1,), off0)
     return torch.cat(list(tensors), dim=0)
 
 
@@ -1342,6 +1367,60 @@ def _synthesize_batched_harmonic_source(
     return cycles, new_sources
 
 
+def _run_f0_and_hift_batch(
+    model: Any,
+    f0_batch_in: torch.Tensor,
+    f0_slice: int,
+    f0_delta: int,
+    caches: list[dict[str, torch.Tensor]],
+    source_ends: list[int],
+    *,
+    hop: int,
+    finalize: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    raw_f0 = getattr(model.f0_predictor, "_raw_fp32_f0_predictor", None) or getattr(
+        model, "_raw_fp32_f0_predictor", None
+    )
+    if raw_f0 is not None:
+        if not isinstance(raw_f0, _F0PredictorGraphWrapper) and not f0_batch_in.is_contiguous():
+            f0_batch_in = f0_batch_in.contiguous()
+        f0_all = raw_f0(
+            f0_batch_in if f0_batch_in.dtype == torch.float32 else f0_batch_in.float(), finalize=finalize
+        ).to(f0_batch_in)
+    else:
+        if not f0_batch_in.is_contiguous():
+            f0_batch_in = f0_batch_in.contiguous()
+        f0_all = model.f0_predictor(f0_batch_in.double(), finalize=finalize).to(f0_batch_in)
+    f0_new = f0_all[:, f0_slice:]
+    if f0_new.shape != (len(caches), f0_delta):
+        raise RuntimeError(f"Unexpected batched causal f0 shape {tuple(f0_new.shape)}")
+    return _synthesize_batched_harmonic_source(model, f0_new, caches, source_ends, hop=hop)
+
+
+def _decode_hift_sliced(
+    model: Any,
+    dec_features: torch.Tensor,
+    dec_sources: torch.Tensor,
+    *,
+    finalize: bool,
+    emit_start: int,
+    expected_samples: int,
+) -> torch.Tensor:
+    if isinstance(model.decode, _CausalHiFTDecodeGraphWrapper):
+        speech = model.decode.decode_sliced(dec_features, dec_sources, finalize=finalize, emit_start=emit_start)
+    else:
+        if not dec_features.is_contiguous():
+            dec_features = dec_features.contiguous()
+        if not dec_sources.is_contiguous():
+            dec_sources = dec_sources.contiguous()
+        speech = model.decode(dec_features, dec_sources, finalize=finalize)[:, emit_start:]
+    if speech.shape != (int(dec_features.shape[0]), expected_samples):
+        raise RuntimeError(
+            f"HiFT returned {tuple(speech.shape)}, expected {(int(dec_features.shape[0]), expected_samples)}"
+        )
+    return speech
+
+
 @torch.inference_mode()
 def _batched_vocode_process_group(
     bounded_vocoder: Any,
@@ -1361,16 +1440,13 @@ def _batched_vocode_process_group(
         return None
     hop = bounded_vocoder.hop
     f0_left = bounded_vocoder.f0_left
-    f0_right = bounded_vocoder.f0_right
     history = bounded_vocoder.history
-    decoder_right = bounded_vocoder.decoder_right
     model = bounded_vocoder.model
 
     if not (hasattr(model, "f0_predictor") and hasattr(model, "m_source") and hasattr(model, "decode")):
         return None
 
     # Validate uniform relative shapes across the batch in a single scalar-read pass.
-    block_frames = bounded_vocoder.block_frames
     meta: list[tuple[int, int, int, int, int, int, int, int, bool]] = []
     shape_ref: tuple[int, int, int, int, int, int] | None = None
     ref_dev = mels[0].device if mels is not None else caches[0]["mel"].device
@@ -1390,31 +1466,13 @@ def _batched_vocode_process_group(
             frames = int(mel.shape[2])
         else:
             frames = 0
-        if frames < 0 or frames > block_frames or bool(cache["finalized"].item()):
+        geom = _vocode_row_geometry(bounded_vocoder, cache, frames, finalize=finalize)
+        if geom is None:
             return None
-        if not finalize and frames == 0:
-            return None
-        mel_offset = int(cache["mel_offset"].item())
-        source_offset = int(cache["source_offset"].item())
-        source_end = int(cache["source_end"].item())
-        emitted = int(cache["speech_offset"].item()) // hop
+        mel_offset, source_offset, source_end, emitted, f0_start, dec_start, received, shape = geom
         mel_hist_len = int(c_mel.shape[-1])
-        received = mel_offset + mel_hist_len + frames
-        new_source_end = max(0, received - (0 if finalize else f0_right))
-        f0_delta = new_source_end - source_end
-        if f0_delta <= 0 or f0_delta > block_frames:
-            return None
-        f0_start = max(0, source_end - f0_left)
-        f0_in_len = received - f0_start
-        f0_slice = source_end - f0_start
-        available_speech = max(0, new_source_end - (0 if finalize else decoder_right))
-        speech_delta = available_speech - emitted
-        if speech_delta <= 0:
-            return None
-        dec_start = max(0, emitted - history)
-        dec_in_len = new_source_end - dec_start
-        dec_emit = emitted - dec_start
-        shape = (f0_in_len, f0_delta, f0_slice, dec_in_len, dec_emit, speech_delta)
+        new_source_end = source_end + shape[1]
+        available_speech = emitted + shape[5]
         if shape_ref is None:
             shape_ref = shape
         elif shape != shape_ref:
@@ -1488,30 +1546,15 @@ def _batched_vocode_process_group(
     full_srcs: torch.Tensor | None = None
     full_sources: list[torch.Tensor] = []
     with torch.amp.autocast(ref_dev.type, enabled=False):
-        raw_f0 = getattr(model.f0_predictor, "_raw_fp32_f0_predictor", None) or getattr(
-            model, "_raw_fp32_f0_predictor", None
-        )
-        if raw_f0 is not None:
-            if not isinstance(raw_f0, _F0PredictorGraphWrapper) and not f0_batch_in.is_contiguous():
-                f0_batch_in = f0_batch_in.contiguous()
-            f0_all = raw_f0(
-                f0_batch_in if f0_batch_in.dtype == torch.float32 else f0_batch_in.float(),
-                finalize=finalize,
-            ).to(f0_batch_in)
-        else:
-            if not f0_batch_in.is_contiguous():
-                f0_batch_in = f0_batch_in.contiguous()
-            f0_all = model.f0_predictor(f0_batch_in.double(), finalize=finalize).to(f0_batch_in)
-        f0_new = f0_all[:, f0_slice_ref:]
-        if f0_new.shape != (batch_size, f0_delta_ref):
-            raise RuntimeError(f"Unexpected batched causal f0 shape {tuple(f0_new.shape)}")
-
-        cycles, new_sources = _synthesize_batched_harmonic_source(
+        cycles, new_sources = _run_f0_and_hift_batch(
             model,
-            f0_new,
+            f0_batch_in,
+            f0_slice_ref,
+            f0_delta_ref,
             caches,
             [row_meta[2] for row_meta in meta],
             hop=hop,
+            finalize=finalize,
         )
         next_phases = cycles[:, -1:].remainder(1).clone()
 
@@ -1533,25 +1576,15 @@ def _batched_vocode_process_group(
             dec_features = torch.cat(dec_features_list, dim=0)
             dec_sources = torch.cat(dec_sources_list, dim=0)
 
-        if isinstance(model.decode, _CausalHiFTDecodeGraphWrapper):
-            batched_speech = model.decode.decode_sliced(
-                dec_features,
-                dec_sources,
-                finalize=finalize,
-                emit_start=dec_emit_ref * hop,
-            )
-        else:
-            if not dec_features.is_contiguous():
-                dec_features = dec_features.contiguous()
-            if not dec_sources.is_contiguous():
-                dec_sources = dec_sources.contiguous()
-            batched_speech = model.decode(dec_features, dec_sources, finalize=finalize)
-            batched_speech = batched_speech[:, dec_emit_ref * hop :]
         expected_samples = speech_delta_ref * hop
-        if batched_speech.shape != (batch_size, expected_samples):
-            raise RuntimeError(
-                f"HiFT returned {tuple(batched_speech.shape)}, expected {(batch_size, expected_samples)}"
-            )
+        batched_speech = _decode_hift_sliced(
+            model,
+            dec_features,
+            dec_sources,
+            finalize=finalize,
+            emit_start=dec_emit_ref * hop,
+            expected_samples=expected_samples,
+        )
 
     # 3. Materialize kept cache slices, run _observe(), and batch uniform postprocessing.
     kept_mels = full_mels[:, :, keep_mel_rel:].clone() if use_uniform and full_mels is not None else None
@@ -1590,44 +1623,18 @@ def _batched_vocode_process_group(
             source_cache_frames=src_cache_f,
         )
 
-    batch_post_done = False
-    clear_first_flags = False
-    advance_gate_pos = False
+    batch_post_done = clear_first_flags = advance_gate_pos = False
     if apply_postprocess and expected_samples > 0:
-        first_flags = [row_meta[8] for row_meta in meta]
-        all_first = all(first_flags)
-        if all_first or not any(first_flags):
-            gate_positions: list[int] | None = None
-            if prefix_wave_notch is not None and all("gate_pos" in cache for cache in caches):
-                gate_positions = [int(cache["gate_pos"].item()) for cache in caches]
-            if gate_positions is None or len(set(gate_positions)) == 1:
-                batch_fresh = False
-                if all_first:
-                    clear_first_flags = True
-                    if not finalize:
-                        silence = batched_speech.new_zeros(batch_size, source_cache_len)
-                        batched_speech = torch.cat([silence, batched_speech], dim=1)
-                        batch_fresh = True
-                if gate_positions is not None and prefix_wave_notch is not None:
-                    before = gate_positions[0]
-                    advance_gate_pos = True
-                    centre_frames, half_frames = (float(v) for v in prefix_wave_notch)
-                    centre = centre_frames * hop_samples
-                    half = half_frames * hop_samples
-                    if half > 0 and before < centre + half and before + expected_samples > centre - half:
-                        gain = _get_prefix_wave_notch_gain(
-                            batched_speech.device,
-                            batched_speech.dtype,
-                            before,
-                            expected_samples,
-                            centre,
-                            half,
-                        )
-                        if not batch_fresh:
-                            batched_speech = batched_speech.clone()
-                        n_tot = int(batched_speech.shape[-1])
-                        batched_speech[:, n_tot - expected_samples :].mul_(gain)
-                batch_post_done = True
+        batch_post_done, batched_speech, clear_first_flags, advance_gate_pos, _ = _try_batch_vocode_postprocess(
+            batched_speech,
+            caches,
+            [row_meta[8] for row_meta in meta],
+            num_samples=expected_samples,
+            finalize=finalize,
+            source_cache_len=source_cache_len,
+            hop_samples=hop_samples,
+            prefix_wave_notch=prefix_wave_notch,
+        )
 
     # 4. Update each row's bounded cache and run fallback per-row postprocessing if needed.
     need_stage = not _already_staged and apply_postprocess and not batch_post_done
@@ -1841,19 +1848,14 @@ def _batched_vocode_step1_padded(
 
     meta: list[tuple[int, int, int, int, int, int, int, int, int, int]] = []
     for w, cache in zip(widths, caches, strict=True):
-        mel_offset = int(cache["mel_offset"].item())
-        source_offset = int(cache["source_offset"].item())
-        source_end = int(cache["source_end"].item())
-        emitted = int(cache["speech_offset"].item()) // hop
-        mel_hist = int(cache["mel"].shape[-1])
-        true_received = mel_offset + mel_hist + w
-        true_src_end = max(0, true_received - f0_right)
-        true_f0_delta = true_src_end - source_end
-        true_avail_sp = max(0, true_src_end - decoder_right)
-        true_sp_delta = true_avail_sp - emitted
-        f0_start = max(0, source_end - f0_left)
-        dec_start = max(0, emitted - history)
-        if true_f0_delta <= 0 or true_f0_delta > pad_f0_delta or true_sp_delta <= 0 or true_sp_delta > pad_sp_delta:
+        geom = _vocode_row_geometry(bounded_vocoder, cache, w, finalize=False)
+        if geom is None:
+            return None
+        mel_offset, source_offset, source_end, emitted, f0_start, dec_start, _, shape = geom
+        true_f0_delta, true_sp_delta = shape[1], shape[5]
+        true_src_end = source_end + true_f0_delta
+        true_avail_sp = emitted + true_sp_delta
+        if true_f0_delta > pad_f0_delta or true_sp_delta > pad_sp_delta:
             return None
         meta.append(
             (
@@ -1876,13 +1878,10 @@ def _batched_vocode_step1_padded(
     mel_hist0, src_hist0, src_end_rel0, _, f0_rel0, dec_src_rel0 = prefix_ref
     dec_mel_rel0 = dec_src_rel0 + src_end_rel0 - (src_hist0 // hop)
     pad_src_end_rel = src_end_rel0 + pad_f0_delta
-    if all(w == pad_w for w in widths):
-        batched_mel = torch.cat([m.float() for m in mels], dim=0)
-    else:
-        batched_mel = mels[0].new_zeros((batch_size, mel_ch, pad_w), dtype=torch.float32)
-        for idx, (mel, w) in enumerate(zip(mels, widths, strict=True)):
-            if w > 0:
-                batched_mel[idx, :, :w].copy_(mel[0])
+    batched_mel = mels[0].new_zeros((batch_size, mel_ch, pad_w), dtype=torch.float32)
+    for idx, (mel, w) in enumerate(zip(mels, widths, strict=True)):
+        if w > 0:
+            batched_mel[idx, :, :w].copy_(mel[0])
     if mel_hist0 > 0:
         batched_mel_hist = torch.cat([c["mel"] for c in caches], dim=0)
         full_mels = torch.cat((batched_mel_hist, batched_mel), dim=2)
@@ -1890,82 +1889,43 @@ def _batched_vocode_step1_padded(
         full_mels = batched_mel
 
     with torch.amp.autocast(ref_dev.type, enabled=False):
-        f0_batch_in = full_mels[:, :, f0_rel0:]
-        raw_f0 = getattr(model.f0_predictor, "_raw_fp32_f0_predictor", None) or getattr(
-            model, "_raw_fp32_f0_predictor", None
-        )
-        if raw_f0 is not None:
-            f0_all = raw_f0(f0_batch_in.float(), finalize=False).to(f0_batch_in)
-        else:
-            f0_all = model.f0_predictor(f0_batch_in.double(), finalize=False).to(f0_batch_in)
-        f0_new = f0_all[:, pad_f0_slice:]
-        if f0_new.shape != (batch_size, pad_f0_delta):
-            raise RuntimeError(f"Unexpected padded Step 1 f0 shape {tuple(f0_new.shape)}")
-
-        cycles, new_sources = _synthesize_batched_harmonic_source(
+        cycles, new_sources = _run_f0_and_hift_batch(
             model,
-            f0_new,
+            full_mels[:, :, f0_rel0:],
+            pad_f0_slice,
+            pad_f0_delta,
             caches,
             [row_meta[2] for row_meta in meta],
             hop=hop,
+            finalize=False,
         )
-
         if src_hist0 > 0:
-            batched_src_hist = torch.cat([c["source"] for c in caches], dim=0)
-            full_sources = torch.cat((batched_src_hist, new_sources), dim=2)
+            full_sources = torch.cat((torch.cat([c["source"] for c in caches], dim=0), new_sources), dim=2)
         else:
             full_sources = new_sources
-        dec_features = full_mels[:, :, dec_mel_rel0:pad_src_end_rel]
-        dec_sources = full_sources[:, :, dec_src_rel0 * hop :]
-        if isinstance(model.decode, _CausalHiFTDecodeGraphWrapper):
-            batched_speech = model.decode.decode_sliced(
-                dec_features,
-                dec_sources,
-                finalize=False,
-                emit_start=pad_dec_emit * hop,
-            )
-        else:
-            batched_speech = model.decode(dec_features, dec_sources, finalize=False)
-            batched_speech = batched_speech[:, pad_dec_emit * hop :]
-        if batched_speech.shape != (batch_size, pad_sp_delta * hop):
-            expected_shape = (batch_size, pad_sp_delta * hop)
-            raise RuntimeError(f"Padded Step 1 HiFT returned {tuple(batched_speech.shape)}, expected {expected_shape}")
+        batched_speech = _decode_hift_sliced(
+            model,
+            full_mels[:, :, dec_mel_rel0:pad_src_end_rel],
+            full_sources[:, :, dec_src_rel0 * hop :],
+            finalize=False,
+            emit_start=pad_dec_emit * hop,
+            expected_samples=pad_sp_delta * hop,
+        )
 
     staged = caches if _already_staged else [_copy_vocoder_cache(cache) for cache in caches]
-    batch_s1_post_done = False
+    batch_s1_post_done = s1_clear_first = False
     s1_prepend_len = 0
-    s1_clear_first = False
     if apply_postprocess and pad_sp_delta > 0:
-        first_flags = [bool(cache["first_chunk"].item()) for cache in staged]
-        all_first = all(first_flags)
-        none_first = not any(first_flags)
-        if all_first or none_first:
-            has_gates = prefix_wave_notch is not None and all("gate_pos" in cache for cache in staged)
-            gate_positions = [int(cache["gate_pos"].item()) for cache in staged] if has_gates else None
-            if gate_positions is None or len(set(gate_positions)) == 1:
-                pad_samples = pad_sp_delta * hop
-                if gate_positions is not None and prefix_wave_notch is not None:
-                    before = gate_positions[0]
-                    centre_frames, half_frames = (float(v) for v in prefix_wave_notch)
-                    centre = centre_frames * hop_samples
-                    half = half_frames * hop_samples
-                    if half > 0 and before < centre + half and before + pad_samples > centre - half:
-                        gain_pad = _get_prefix_wave_notch_gain(
-                            batched_speech.device,
-                            batched_speech.dtype,
-                            before,
-                            pad_samples,
-                            centre,
-                            half,
-                        )
-                        batched_speech = batched_speech * gain_pad
-                if all_first:
-                    if source_cache_len > 0:
-                        silence = batched_speech.new_zeros(batch_size, source_cache_len)
-                        batched_speech = torch.cat([silence, batched_speech], dim=1)
-                        s1_prepend_len = source_cache_len
-                    s1_clear_first = True
-                batch_s1_post_done = True
+        batch_s1_post_done, batched_speech, s1_clear_first, _, s1_prepend_len = _try_batch_vocode_postprocess(
+            batched_speech,
+            staged,
+            [bool(cache["first_chunk"].item()) for cache in staged],
+            num_samples=pad_sp_delta * hop,
+            finalize=False,
+            source_cache_len=source_cache_len,
+            hop_samples=hop_samples,
+            prefix_wave_notch=prefix_wave_notch,
+        )
 
     # Vectorize per-row cache writeback (phase + bucketed mel/source clones)
     # so C=32 does ~3 GPU launches instead of 3*B=96 per-row clones.
@@ -1982,12 +1942,8 @@ def _batched_vocode_step1_padded(
         return index_to_device(vals, dev, dtype=torch.long)
 
     f0_deltas = [row_meta[7] for row_meta in meta]
-    if len(set(f0_deltas)) == 1:
-        d0 = f0_deltas[0]
-        next_phases = cycles[:, d0 - 1 : d0].remainder(1).clone()
-    else:
-        idx_all = _stage_s1_idx(list(range(batch_size)) + [d - 1 for d in f0_deltas], cycles.device)
-        next_phases = cycles[idx_all[:batch_size], idx_all[batch_size:]].unsqueeze(1).remainder(1).clone()
+    idx_all = _stage_s1_idx(list(range(batch_size)) + [d - 1 for d in f0_deltas], cycles.device)
+    next_phases = cycles[idx_all[:batch_size], idx_all[batch_size:]].unsqueeze(1).remainder(1).clone()
 
     mel_slices: list[tuple[int, int, int, int]] = []
     src_slices: list[tuple[int, int, int, int]] = []
@@ -2006,33 +1962,20 @@ def _batched_vocode_step1_padded(
         mel_buckets.setdefault((mel_rel_start, true_mel_len), []).append(idx)
         src_buckets.setdefault((src_rel_start, true_src_len), []).append(idx)
 
-    kept_mel_views: list[torch.Tensor | None] = [None] * batch_size
-    for (s_rel, e_rel), grp in mel_buckets.items():
-        if len(grp) == batch_size:
-            buf = full_mels[:, :, s_rel:e_rel].clone()
-            for i in range(batch_size):
-                kept_mel_views[i] = buf[i : i + 1]
-        elif len(grp) >= 2:
-            buf = full_mels.index_select(0, _stage_s1_idx(grp, full_mels.device))[:, :, s_rel:e_rel].clone()
-            for pos, i in enumerate(grp):
-                kept_mel_views[i] = buf[pos : pos + 1]
-        else:
-            i0 = grp[0]
-            kept_mel_views[i0] = full_mels[i0 : i0 + 1, :, s_rel:e_rel].clone()
+    def _extract_bucketed(tensor: torch.Tensor, buckets: dict[tuple[int, int], list[int]]) -> list[torch.Tensor | None]:
+        views: list[torch.Tensor | None] = [None] * batch_size
+        for (s_rel, e_rel), grp in buckets.items():
+            if len(grp) >= 2:
+                buf = tensor.index_select(0, _stage_s1_idx(grp, tensor.device))[:, :, s_rel:e_rel].clone()
+                for pos, i in enumerate(grp):
+                    views[i] = buf[pos : pos + 1]
+            else:
+                i0 = grp[0]
+                views[i0] = tensor[i0 : i0 + 1, :, s_rel:e_rel].clone()
+        return views
 
-    kept_src_views: list[torch.Tensor | None] = [None] * batch_size
-    for (s_rel, e_rel), grp in src_buckets.items():
-        if len(grp) == batch_size:
-            buf = full_sources[:, :, s_rel:e_rel].clone()
-            for i in range(batch_size):
-                kept_src_views[i] = buf[i : i + 1]
-        elif len(grp) >= 2:
-            buf = full_sources.index_select(0, _stage_s1_idx(grp, full_sources.device))[:, :, s_rel:e_rel].clone()
-            for pos, i in enumerate(grp):
-                kept_src_views[i] = buf[pos : pos + 1]
-        else:
-            i0 = grp[0]
-            kept_src_views[i0] = full_sources[i0 : i0 + 1, :, s_rel:e_rel].clone()
+    kept_mel_views = _extract_bucketed(full_mels, mel_buckets)
+    kept_src_views = _extract_bucketed(full_sources, src_buckets)
 
     outputs: list[torch.Tensor] = []
     max_mel_buf = 0
@@ -2553,6 +2496,27 @@ class _SharedTerminalFlowGraphs:
                 return False
         return True
 
+    def _select_from(
+        self,
+        table: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, Any]],
+        count: int,
+        lengths: list[int],
+        states: list[BatchedToken2WavState],
+        *,
+        device: torch.device,
+        min_count: int = 1,
+    ) -> tuple[int, int, torch.cuda.CUDAGraph, Any] | None:
+        if device.type != "cuda" or count < max(1, min_count) or count != len(lengths) or count != len(states):
+            return None
+        if not table or not self.compatible(device):
+            return None
+        max_len = max(lengths)
+        candidates = [(r * w, r, w, g, o) for (r, w), (g, o) in table.items() if r >= count and w >= max_len]
+        if not candidates or not self._validate_states(states):
+            return None
+        _, rows, width, graph, payload = min(candidates, key=lambda item: item[:3])
+        return rows, width, graph, payload
+
     def select(
         self,
         count: int,
@@ -2562,16 +2526,9 @@ class _SharedTerminalFlowGraphs:
         device: torch.device,
         min_count: int = 2,
     ) -> tuple[int, int, torch.cuda.CUDAGraph, torch.Tensor] | None:
-        if device.type != "cuda" or count < max(1, min_count) or count != len(lengths) or count != len(states):
+        if not lengths or min(lengths) < 2:
             return None
-        if min(lengths) < 2 or not self.graphs or not self.compatible(device):
-            return None
-        max_len = max(lengths)
-        candidates = [(r * w, r, w, g, h) for (r, w), (g, h) in self.graphs.items() if r >= count and w >= max_len]
-        if not candidates or not self._validate_states(states):
-            return None
-        _, rows, width, graph, hidden = min(candidates, key=lambda item: item[:3])
-        return rows, width, graph, hidden
+        return self._select_from(self.graphs, count, lengths, states, device=device, min_count=min_count)
 
     def select_nonfinal(
         self,
@@ -2582,22 +2539,36 @@ class _SharedTerminalFlowGraphs:
         *,
         device: torch.device,
     ) -> tuple[int, int, torch.cuda.CUDAGraph, tuple[torch.Tensor, ...]] | None:
-        if device.type != "cuda" or count < 1 or count != len(lengths) or count != len(states):
-            return None
-        if len(valid_lengths) != count or any(
-            v < 2 or v != n - self.lookahead for n, v in zip(lengths, valid_lengths, strict=True)
+        if (
+            len(lengths) != count
+            or len(valid_lengths) != count
+            or any(v < 2 or v != n - self.lookahead for n, v in zip(lengths, valid_lengths, strict=True))
         ):
             return None
-        if not self.nonfinal_graphs or not self.compatible(device):
-            return None
-        max_len = max(lengths)
-        candidates = [
-            (r * w, r, w, g, outs) for (r, w), (g, outs) in self.nonfinal_graphs.items() if r >= count and w >= max_len
-        ]
-        if not candidates or not self._validate_states(states):
-            return None
-        _, rows, width, graph, outputs = min(candidates, key=lambda item: item[:3])
-        return rows, width, graph, outputs
+        return self._select_from(self.nonfinal_graphs, count, lengths, states, device=device)
+
+    def _overflow_chunk_rows(
+        self,
+        table: dict[tuple[int, int], tuple[torch.cuda.CUDAGraph, Any]],
+        count: int,
+        max_len: int,
+        states: list[BatchedToken2WavState],
+        *,
+        device: torch.device,
+        min_count: int = 1,
+    ) -> int:
+        if not table or count < max(1, min_count) or not self.compatible(device):
+            return 0
+        chunk_rows = max((r for r, w in table if w >= max_len), default=0)
+        return chunk_rows if (0 < chunk_rows < count and self._validate_states(states)) else 0
+
+    def _stage_meta_rows(self, rows: int, device: torch.device, meta_rows: list[list[int]]) -> None:
+        meta_gpu = self._meta_h2d_ring.copy_rows_to_device(meta_rows, device)
+        targets = (
+            (self.lengths, self.offsets) if len(meta_rows) == 2 else (self.lengths, self.valid_lengths, self.offsets)
+        )
+        for idx, dst in enumerate(targets):
+            dst[:rows].copy_(meta_gpu[idx])
 
     def _load_caches(self, count: int, states: list[BatchedToken2WavState]) -> list[int]:
         caches = [s.flow_cache["conformer_att_cache"] for s in states]
@@ -2629,23 +2600,22 @@ class _SharedTerminalFlowGraphs:
         batch_size, width = int(tokens.shape[0]), int(tokens.shape[1])
         picked = self.select(batch_size, [width] * batch_size, states, device=tokens.device, min_count=min_count)
         if picked is None:
-            if (
-                self.graphs
-                and batch_size >= max(1, min_count)
-                and width >= 2
-                and len(states) == batch_size
-                and self.compatible(tokens.device)
-            ):
-                chunk_rows = max((r for r, w in self.graphs if w >= width), default=0)
-                if chunk_rows > 0 and batch_size > chunk_rows and self._validate_states(states):
-                    parts: list[torch.Tensor] = []
-                    for start in range(0, batch_size, chunk_rows):
-                        end = min(start + chunk_rows, batch_size)
-                        part = self.run_homogeneous(tokens[start:end], states[start:end], min_count=1)
-                        if part is None:
-                            return None
-                        parts.append(part)
-                    return torch.cat(parts, dim=0)
+            chunk_rows = (
+                self._overflow_chunk_rows(
+                    self.graphs, batch_size, width, states, device=tokens.device, min_count=min_count
+                )
+                if width >= 2 and len(states) == batch_size
+                else 0
+            )
+            if chunk_rows:
+                parts: list[torch.Tensor] = []
+                for start in range(0, batch_size, chunk_rows):
+                    end = min(start + chunk_rows, batch_size)
+                    part = self.run_homogeneous(tokens[start:end], states[start:end], min_count=1)
+                    if part is None:
+                        return None
+                    parts.append(part)
+                return torch.cat(parts, dim=0)
             return None
         rows, bucket_width, graph, hidden = picked
         if batch_size < rows or width < bucket_width:
@@ -2674,18 +2644,23 @@ class _SharedTerminalFlowGraphs:
         term_states = [states[i] for i in terminal_idxs]
         picked = self.select(count, lengths, term_states, device=device, min_count=min_count)
         if picked is None:
-            if self.graphs and count >= max(1, min_count) and min(lengths) >= 2 and self.compatible(device):
-                max_len = max(lengths)
-                chunk_rows = max((r for r, w in self.graphs if w >= max_len), default=0)
-                if chunk_rows > 0 and count > chunk_rows and self._validate_states(term_states):
-                    out_parts: list[torch.Tensor] = []
-                    for start in range(0, count, chunk_rows):
-                        sub_idxs = terminal_idxs[start : start + chunk_rows]
-                        part = self.run_ragged(sub_codes, states, sub_idxs, device=device, min_count=1)
-                        if part is None:
-                            return None
-                        out_parts.extend(part)
-                    return out_parts
+            chunk_rows = (
+                self._overflow_chunk_rows(
+                    self.graphs, count, max(lengths), term_states, device=device, min_count=min_count
+                )
+                if lengths and min(lengths) >= 2
+                else 0
+            )
+            if chunk_rows:
+                out_parts: list[torch.Tensor] = []
+                for start in range(0, count, chunk_rows):
+                    part = self.run_ragged(
+                        sub_codes, states, terminal_idxs[start : start + chunk_rows], device=device, min_count=1
+                    )
+                    if part is None:
+                        return None
+                    out_parts.extend(part)
+                return out_parts
             return None
         rows, width, graph, hidden = picked
         offsets = self._load_caches(count, term_states)
@@ -2698,12 +2673,7 @@ class _SharedTerminalFlowGraphs:
             dst=self.tokens[:rows],
         )
         unused = rows - count
-        meta_gpu = self._meta_h2d_ring.copy_rows_to_device(
-            [lengths + [width] * unused, offsets + [0] * unused],
-            device,
-        )
-        self.lengths[:rows].copy_(meta_gpu[0])
-        self.offsets[:rows].copy_(meta_gpu[1])
+        self._stage_meta_rows(rows, device, [lengths + [width] * unused, offsets + [0] * unused])
         graph.replay()
         out_all = hidden[:count].clone()
         return [out_all[dst : dst + 1, : lengths[dst] * 2] for dst in range(count)]
@@ -2739,39 +2709,32 @@ class _SharedTerminalFlowGraphs:
         nf_states = [states[i] for i in idxs]
         picked = self.select_nonfinal(count, lengths, valid_lengths, nf_states, device=device)
         if picked is None:
-            if (
-                self.nonfinal_graphs
-                and count >= 1
-                and lookahead == self.lookahead
-                and min(valid_lengths) >= 2
-                and self.compatible(device)
-            ):
-                max_len = max(lengths)
-                chunk_rows = max((r for r, w in self.nonfinal_graphs if w >= max_len), default=0)
-                if chunk_rows > 0 and count > chunk_rows and self._validate_states(nf_states):
-                    out_nf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-                    for start in range(0, count, chunk_rows):
-                        end = min(start + chunk_rows, count)
-                        if isinstance(sub_codes, torch.Tensor):
-                            part = self.run_nonfinal_ragged(
-                                sub_codes[start:end],
-                                states[start:end],
-                                list(range(end - start)),
-                                lookahead=lookahead,
-                                device=device,
-                            )
-                        else:
-                            part = self.run_nonfinal_ragged(
-                                sub_codes,
-                                states,
-                                idxs[start:end],
-                                lookahead=lookahead,
-                                device=device,
-                            )
-                        if part is None:
-                            return None
-                        out_nf.extend(part)
-                    return out_nf
+            chunk_rows = (
+                self._overflow_chunk_rows(self.nonfinal_graphs, count, max(lengths), nf_states, device=device)
+                if min(valid_lengths) >= 2
+                else 0
+            )
+            if chunk_rows:
+                out_nf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                for start in range(0, count, chunk_rows):
+                    end = min(start + chunk_rows, count)
+                    part = (
+                        self.run_nonfinal_ragged(
+                            sub_codes[start:end],
+                            states[start:end],
+                            list(range(end - start)),
+                            lookahead=lookahead,
+                            device=device,
+                        )
+                        if isinstance(sub_codes, torch.Tensor)
+                        else self.run_nonfinal_ragged(
+                            sub_codes, states, idxs[start:end], lookahead=lookahead, device=device
+                        )
+                    )
+                    if part is None:
+                        return None
+                    out_nf.extend(part)
+                return out_nf
             return None
         rows, width, graph, (hidden, cnn_low, cnn_high, next_low, next_high) = picked
         offsets = self._load_caches(count, nf_states)
@@ -2789,13 +2752,11 @@ class _SharedTerminalFlowGraphs:
                 dst=self.tokens[:rows],
             )
         unused = rows - count
-        meta_gpu = self._meta_h2d_ring.copy_rows_to_device(
-            [lengths + [width] * unused, valid_lengths + [width - lookahead] * unused, offsets + [0] * unused],
+        self._stage_meta_rows(
+            rows,
             device,
+            [lengths + [width] * unused, valid_lengths + [width - lookahead] * unused, offsets + [0] * unused],
         )
-        self.lengths[:rows].copy_(meta_gpu[0])
-        self.valid_lengths[:rows].copy_(meta_gpu[1])
-        self.offsets[:rows].copy_(meta_gpu[2])
         graph.replay()
         result: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
         for dst in range(count):
@@ -3212,38 +3173,20 @@ class CausalVocoder:
             )
 
         def vocode_rows(batch_rows: list[_ActiveDecodeRow], mels: list[torch.Tensor], *, final: bool) -> None:
+            common_kw = dict(
+                source_cache_len=source_cache_len, hop_samples=hop_samples, prefix_wave_notch=prefix_wave_notch
+            )
             speeches = None
             if len(batch_rows) > 1:
-                if final:
-                    speeches = _batched_vocode_final(
-                        bv,
-                        mels,
-                        [r.hift_cache for r in batch_rows],
-                        source_cache_len=source_cache_len,
-                        hop_samples=hop_samples,
-                        prefix_wave_notch=prefix_wave_notch,
-                        max_batch=self._max_graph_batch,
-                    )
-                else:
-                    speeches = _batched_vocode_nonfinal(
-                        bv,
-                        mels,
-                        [r.hift_cache for r in batch_rows],
-                        source_cache_len=source_cache_len,
-                        hop_samples=hop_samples,
-                        prefix_wave_notch=prefix_wave_notch,
-                    )
+                caches_b = [r.hift_cache for r in batch_rows]
+                speeches = (
+                    _batched_vocode_final(bv, mels, caches_b, max_batch=self._max_graph_batch, **common_kw)
+                    if final
+                    else _batched_vocode_nonfinal(bv, mels, caches_b, **common_kw)
+                )
             if speeches is None:
                 speeches = [
-                    _vocode_single(
-                        bv,
-                        mel,
-                        row.hift_cache,
-                        last_chunk=final,
-                        source_cache_len=source_cache_len,
-                        hop_samples=hop_samples,
-                        prefix_wave_notch=prefix_wave_notch,
-                    )
+                    _vocode_single(bv, mel, row.hift_cache, last_chunk=final, **common_kw)
                     for row, mel in zip(batch_rows, mels, strict=True)
                 ]
             for row, speech in zip(batch_rows, speeches, strict=True):
@@ -3366,102 +3309,86 @@ class CausalVocoder:
                 else:
                     exact_entries.append(entry)
 
-            for bucket in ragged_buckets.values():
-                # If a bucket already collapses into one homogeneous exact group, route it
-                # through the zero-mask exact path below.
-                exact_sigs = {
-                    (is_last, len(codes), state_shape_signature(BatchedToken2WavState(row.flow_cache, {})))
-                    for row, codes, is_last in bucket
-                }
-                if len(bucket) < 2 or len(exact_sigs) == 1:
-                    exact_entries.extend(bucket)
-                    continue
-                # Sort descending by (len(codes), not is_last, conformer history) so wider
-                # steady chunks with matching histories fill full homogeneous sub-batches
-                # (hitting FlowEncoder + HiFT graphs) and shorter terminal chunks pack into
-                # compact Whole-Euler buckets.
-                ordered = sorted(
-                    bucket,
-                    key=lambda e: (
-                        len(e[1]),
-                        not e[2],
-                        int(e[0].flow_cache["conformer_att_cache"].shape[3])
-                        if isinstance(e[0].flow_cache.get("conformer_att_cache"), torch.Tensor)
-                        and e[0].flow_cache["conformer_att_cache"].ndim >= 4
-                        else 0,
-                    ),
-                    reverse=True,
-                )
-                for start in range(0, len(ordered), self._max_graph_batch):
-                    sub = ordered[start : start + self._max_graph_batch]
-                    sub_sigs = {
+            try:
+                for bucket in ragged_buckets.values():
+                    # If a bucket already collapses into one homogeneous exact group, route it
+                    # through the zero-mask exact path below.
+                    exact_sigs = {
                         (is_last, len(codes), state_shape_signature(BatchedToken2WavState(row.flow_cache, {})))
-                        for row, codes, is_last in sub
+                        for row, codes, is_last in bucket
                     }
-                    if len(sub) < 2 or len(sub_sigs) == 1:
-                        exact_entries.extend(sub)
+                    if len(bucket) < 2 or len(exact_sigs) == 1:
+                        exact_entries.extend(bucket)
                         continue
-                    sub_rows = [e[0] for e in sub]
-                    sub_codes = [e[1] for e in sub]
-                    sub_last = [e[2] for e in sub]
-                    try:
-                        row_mels_raw, next_flow_caches = self._run_flow_ragged_batch(
-                            flow_backend,
-                            sub_codes,
-                            sub_rows,
-                            sub_last,
-                            device=device,
-                        )
-                    except Exception:
-                        restore_prior_layouts()
-                        raise
-                    nf_rows: list[_ActiveDecodeRow] = []
-                    nf_mels: list[torch.Tensor] = []
-                    for idx, row in enumerate(sub_rows):
-                        row.flow_cache = next_flow_caches[idx]
-                        mel_row = row_mels_raw[idx].float()
-                        mel_row, row.mel_floor = _apply_prefix_mel_floor(mel_row, row.mel_floor)
-                        if sub_last[idx]:
-                            final_rows.append(row)
-                            final_mels.append(mel_row)
-                        else:
-                            nf_rows.append(row)
-                            nf_mels.append(mel_row)
-                    try:
-                        _vocode_nonfinal_grouped(nf_rows, nf_mels)
-                    except Exception:
-                        restore_prior_layouts()
-                        raise
-
-            flow_groups: dict[tuple[Any, ...], list[tuple[_ActiveDecodeRow, list[int], bool]]] = {}
-            for row, codes, is_last in exact_entries:
-                sig = state_shape_signature(BatchedToken2WavState(row.flow_cache, {}))
-                mels = getattr(row.features, "mels", None)
-                if mels is not None:
-                    # Cross-voice Flow batching: equal prompt mel length & cache shape;
-                    # _batch_conditioning projects each speaker at M=1 to preserve parity.
-                    group_key = (is_last, len(codes), int(mels.shape[1]), sig, device, getattr(mels, "dtype", None))
-                else:
-                    group_key = (is_last, len(codes), row.prompt_key, sig)
-                flow_groups.setdefault(group_key, []).append((row, codes, is_last))
-
-            # Run batched Flow + batched CausalHiFT per shape-matched group.
-            for group in flow_groups.values():
-                for start in range(0, len(group), self._max_graph_batch):
-                    sub = group[start : start + self._max_graph_batch]
-                    sub_rows = [entry[0] for entry in sub]
-                    sub_codes = [entry[1] for entry in sub]
-                    is_last = sub[0][2]
-
-                    # FlowEncoderGraphs precaptures token buffers with dtype=torch.long;
-                    # matching int64 here avoids silent dtype-mismatch misses to eager.
-                    tokens_t = _get_h2d_ring(self).copy_rows_to_device(sub_codes, device)
-                    batch_features = (
-                        sub_rows[0].features
-                        if len({r.prompt_key for r in sub_rows}) == 1
-                        else [r.features for r in sub_rows]
+                    # Sort descending by (len(codes), not is_last, conformer history) so wider
+                    # steady chunks with matching histories fill full homogeneous sub-batches
+                    # (hitting FlowEncoder + HiFT graphs) and shorter terminal chunks pack into
+                    # compact Whole-Euler buckets.
+                    ordered = sorted(
+                        bucket,
+                        key=lambda e: (
+                            len(e[1]),
+                            not e[2],
+                            int(e[0].flow_cache["conformer_att_cache"].shape[3])
+                            if isinstance(e[0].flow_cache.get("conformer_att_cache"), torch.Tensor)
+                            and e[0].flow_cache["conformer_att_cache"].ndim >= 4
+                            else 0,
+                        ),
+                        reverse=True,
                     )
-                    try:
+                    for start in range(0, len(ordered), self._max_graph_batch):
+                        sub = ordered[start : start + self._max_graph_batch]
+                        sub_sigs = {
+                            (is_last, len(codes), state_shape_signature(BatchedToken2WavState(row.flow_cache, {})))
+                            for row, codes, is_last in sub
+                        }
+                        if len(sub) < 2 or len(sub_sigs) == 1:
+                            exact_entries.extend(sub)
+                            continue
+                        sub_rows = [e[0] for e in sub]
+                        sub_codes = [e[1] for e in sub]
+                        sub_last = [e[2] for e in sub]
+                        row_mels_raw, next_flow_caches = self._run_flow_ragged_batch(
+                            flow_backend, sub_codes, sub_rows, sub_last, device=device
+                        )
+                        nf_rows: list[_ActiveDecodeRow] = []
+                        nf_mels: list[torch.Tensor] = []
+                        for idx, row in enumerate(sub_rows):
+                            row.flow_cache = next_flow_caches[idx]
+                            mel_row, row.mel_floor = _apply_prefix_mel_floor(row_mels_raw[idx].float(), row.mel_floor)
+                            if sub_last[idx]:
+                                final_rows.append(row)
+                                final_mels.append(mel_row)
+                            else:
+                                nf_rows.append(row)
+                                nf_mels.append(mel_row)
+                        _vocode_nonfinal_grouped(nf_rows, nf_mels)
+
+                flow_groups: dict[tuple[Any, ...], list[tuple[_ActiveDecodeRow, list[int], bool]]] = {}
+                for row, codes, is_last in exact_entries:
+                    sig = state_shape_signature(BatchedToken2WavState(row.flow_cache, {}))
+                    mels = getattr(row.features, "mels", None)
+                    group_key: tuple[Any, ...] = (
+                        (is_last, len(codes), int(mels.shape[1]), sig, device, getattr(mels, "dtype", None))
+                        if mels is not None
+                        else (is_last, len(codes), row.prompt_key, sig)
+                    )
+                    flow_groups.setdefault(group_key, []).append((row, codes, is_last))
+
+                # Run batched Flow + batched CausalHiFT per shape-matched group.
+                for group in flow_groups.values():
+                    for start in range(0, len(group), self._max_graph_batch):
+                        sub = group[start : start + self._max_graph_batch]
+                        sub_rows = [entry[0] for entry in sub]
+                        sub_codes = [entry[1] for entry in sub]
+                        is_last = sub[0][2]
+
+                        tokens_t = _get_h2d_ring(self).copy_rows_to_device(sub_codes, device)
+                        batch_features = (
+                            sub_rows[0].features
+                            if len({r.prompt_key for r in sub_rows}) == 1
+                            else [r.features for r in sub_rows]
+                        )
                         chunk_mels, next_flow_caches = self._run_flow_batch(
                             flow_backend,
                             tokens_t,
@@ -3469,47 +3396,37 @@ class CausalVocoder:
                             [BatchedToken2WavState(r.flow_cache, {}) for r in sub_rows],
                             last_chunk=is_last,
                         )
-                    except Exception:
-                        restore_prior_layouts()
-                        raise
 
-                    # Apply per-row prefix mel floor and prepare [1, 80, T] float32 mels.
-                    row_mels: list[torch.Tensor] = []
-                    if len(sub_rows) > 1 and all(r.mel_floor == sub_rows[0].mel_floor for r in sub_rows):
-                        common_floor = int(sub_rows[0].mel_floor)
-                        chunk_mels_f = chunk_mels if chunk_mels.dtype == torch.float32 else chunk_mels.float()
-                        floor_frames = min(common_floor, int(chunk_mels_f.shape[2]))
-                        next_floor = max(common_floor - floor_frames, 0)
-                        if floor_frames > 0:
-                            chunk_mels_f = chunk_mels_f.clone()
-                            chunk_mels_f[:, :, :floor_frames] = chunk_mels_f.amin(dim=2, keepdim=True)
-                        for idx, row in enumerate(sub_rows):
-                            row.flow_cache = next_flow_caches[idx]
-                            row.mel_floor = next_floor
-                            row_mels.append(chunk_mels_f[idx : idx + 1])
-                    else:
-                        for idx, row in enumerate(sub_rows):
-                            row.flow_cache = next_flow_caches[idx]
-                            mel_row = chunk_mels[idx : idx + 1].float()
-                            mel_row, row.mel_floor = _apply_prefix_mel_floor(mel_row, row.mel_floor)
-                            row_mels.append(mel_row)
+                        # Apply per-row prefix mel floor and prepare [1, 80, T] float32 mels.
+                        row_mels: list[torch.Tensor] = []
+                        if len(sub_rows) > 1 and all(r.mel_floor == sub_rows[0].mel_floor for r in sub_rows):
+                            chunk_mels_f, next_floor = _apply_prefix_mel_floor(
+                                chunk_mels if chunk_mels.dtype == torch.float32 else chunk_mels.float(),
+                                int(sub_rows[0].mel_floor),
+                            )
+                            for idx, row in enumerate(sub_rows):
+                                row.flow_cache = next_flow_caches[idx]
+                                row.mel_floor = next_floor
+                                row_mels.append(chunk_mels_f[idx : idx + 1])
+                        else:
+                            for idx, row in enumerate(sub_rows):
+                                row.flow_cache = next_flow_caches[idx]
+                                mel_row, row.mel_floor = _apply_prefix_mel_floor(
+                                    chunk_mels[idx : idx + 1].float(), row.mel_floor
+                                )
+                                row_mels.append(mel_row)
 
-                    if is_last:
-                        final_rows.extend(sub_rows)
-                        final_mels.extend(row_mels)
-                    else:
-                        try:
+                        if is_last:
+                            final_rows.extend(sub_rows)
+                            final_mels.extend(row_mels)
+                        else:
                             vocode_rows(sub_rows, row_mels, final=False)
-                        except Exception:
-                            restore_prior_layouts()
-                            raise
 
-            if final_rows:
-                try:
+                if final_rows:
                     vocode_rows(final_rows, final_mels, final=True)
-                except Exception:
-                    restore_prior_layouts()
-                    raise
+            except Exception:
+                restore_prior_layouts()
+                raise
 
         # 3. Assemble final waveforms and immutable _TurnState per row.
         assembled_gpu: list[torch.Tensor | None] = []
@@ -3549,7 +3466,7 @@ class CausalVocoder:
                 for idx, sl in zip(cuda_indices, cat_gpu.split(lengths), strict=True):
                     cpu_audios[idx] = sl
             else:
-                cat_gpu = cuda_tensors[0] if len(cuda_tensors) == 1 else _stack_or_view_flat(cuda_tensors)
+                cat_gpu = cuda_tensors[0] if len(cuda_tensors) == 1 else torch.cat(cuda_tensors, dim=0)
                 cpu_copy = self._stage_audio(cat_gpu)
                 if cpu_copy is not None:
                     for idx, sl in zip(cuda_indices, cpu_copy.split(lengths), strict=True):
@@ -3719,10 +3636,6 @@ class CausalVocoder:
             **split_kwargs,
         )
         for cache, row_prompt_len in zip(new_flow, prompt_lengths, strict=True):
-            if row_prompt_len != prompt_len:
-                cache["conformer_att_cache"] = flow_backend._trim_conformer_cache(
-                    cache["conformer_att_cache"], row_prompt_len
-                )
             cache["estimator_att_cache"] = _trim_streaming_cache(
                 cache["estimator_att_cache"], row_prompt_len, flow_backend._flow_cache_suffix
             )
@@ -3755,117 +3668,23 @@ class CausalVocoder:
         conformer_att_rows: list[torch.Tensor | None] = [None] * batch_size
         terminal_groups = {k: v for k, v in encoder_groups.items() if k[3] and k[2] >= 2}
         terminal_idxs = [idx for idxs in terminal_groups.values() for idx in idxs]
-
-        def _can_batch_padded_terminal() -> bool:
-            if device.type != "cuda" or len(terminal_idxs) < 2 or len(terminal_groups) < 2:
-                return False
-            if not (
-                callable(getattr(flow_backend, "_forward_padded_flow_encoder", None))
-                and callable(getattr(flow_backend, "_ensure_relpos_pe", None))
-                and callable(getattr(flow_backend, "_upsample_stride", None))
-                and flow_backend._upsample_stride() == 2
-            ):
-                return False
-            flow_mod = getattr(flow_backend, "flow", None)
-            enc = getattr(flow_mod, "encoder", None)
-            encoders = getattr(enc, "encoders", None)
-            up_encoders = getattr(enc, "up_encoders", None)
-            if encoders is None or up_encoders is None:
-                return False
-            total_layers = len(encoders) + len(up_encoders)
-            ref_att = states[terminal_idxs[0]].flow_cache["conformer_att_cache"]
-            ref_cnn = states[terminal_idxs[0]].flow_cache["conformer_cnn_cache"]
-            if (
-                not isinstance(ref_att, torch.Tensor)
-                or not isinstance(ref_cnn, torch.Tensor)
-                or ref_att.ndim != 5
-                or ref_cnn.ndim != 3
-                or ref_att.shape[0] != total_layers
-                or ref_att.shape[1] != 1
-                or ref_cnn.shape[0] != 1
-                or ref_cnn.shape[2] != 6
-                or ref_att.device != device
-                or ref_cnn.device != device
-            ):
-                return False
-            max_hist = 0
-            for i in terminal_idxs:
-                att = states[i].flow_cache["conformer_att_cache"]
-                cnn = states[i].flow_cache["conformer_cnn_cache"]
-                if (
-                    att.ndim != 5
-                    or cnn.ndim != 3
-                    or att.shape[0] != total_layers
-                    or att.shape[1] != 1
-                    or att.shape[2] != ref_att.shape[2]
-                    or att.shape[4] != ref_att.shape[4]
-                    or att.shape[3] % 2 != 0
-                    or att.dtype != ref_att.dtype
-                    or att.device != device
-                    or cnn.shape != ref_cnn.shape
-                    or cnn.dtype != ref_cnn.dtype
-                    or cnn.device != device
-                ):
-                    return False
-                max_hist = max(max_hist, int(att.shape[3]))
-            return max_hist > 0
-
-        batched_terminal = _can_batch_padded_terminal()
-        groups_to_run = [(k, v) for k, v in encoder_groups.items() if not batched_terminal or k not in terminal_groups]
-        copy_outputs = len(groups_to_run) > 1
+        groups_to_run = list(encoder_groups.items())
         with flow_backend._autocast(device):
             term_graphs = getattr(flow_backend, "_minicpmo55_terminal_flow_graphs", None)
             if getattr(getattr(flow_backend, "flow", None), "training", False):
                 term_graphs = None
 
-            if batched_terminal:
-                graphed_term = (
-                    term_graphs.run_ragged(sub_codes, states, terminal_idxs, device=device)
-                    if term_graphs is not None
-                    else None
-                )
+            if (
+                device.type == "cuda"
+                and len(terminal_idxs) >= 2
+                and len(terminal_groups) >= 2
+                and term_graphs is not None
+            ):
+                graphed_term = term_graphs.run_ragged(sub_codes, states, terminal_idxs, device=device)
                 if graphed_term is not None:
                     for row_idx, h_row in zip(terminal_idxs, graphed_term, strict=True):
                         hidden_rows[row_idx] = h_row
-                else:
-                    split = len(flow_backend.flow.encoder.encoders)
-                    term_caches = [states[i].flow_cache["conformer_att_cache"] for i in terminal_idxs]
-                    history = max(int(c.shape[3]) for c in term_caches)
-                    lengths = [len(sub_codes[i]) for i in terminal_idxs]
-                    width = max(lengths)
-                    offsets = [history - int(c.shape[3]) for c in term_caches]
-                    h2d_ring = _get_h2d_ring(flow_backend)
-                    padded_tokens = h2d_ring.copy_rows_to_device(
-                        [sub_codes[row_idx] for row_idx in terminal_idxs], device, cols=width, zero_pad=True
-                    )
-                    convolution = torch.cat([states[i].flow_cache["conformer_cnn_cache"] for i in terminal_idxs])
-                    low = torch.cat(
-                        [
-                            F.pad(c[:split, :, :, : c.shape[3] // 2], (0, 0, o // 2, 0))
-                            for c, o in zip(term_caches, offsets, strict=True)
-                        ],
-                        dim=1,
-                    )
-                    high = torch.cat(
-                        [F.pad(c[split:], (0, 0, o, 0)) for c, o in zip(term_caches, offsets, strict=True)],
-                        dim=1,
-                    )
-                    ref_c = term_caches[0]
-                    probe = ref_c.new_empty((ref_c.shape[0], 1, ref_c.shape[2], history, ref_c.shape[4]))
-                    flow_backend._ensure_relpos_pe(padded_tokens, probe)
-                    lengths_t, offsets_t = h2d_ring.copy_rows_to_device([lengths, offsets], device)
-                    term_hidden = flow_backend._forward_padded_flow_encoder(
-                        padded_tokens,
-                        convolution,
-                        low,
-                        high,
-                        lengths_t,
-                        lengths_t,
-                        offsets_t,
-                        terminal_only=True,
-                    )
-                    for gi, row_idx in enumerate(terminal_idxs):
-                        hidden_rows[row_idx] = term_hidden[gi : gi + 1, : lengths[gi] * 2]
+                    groups_to_run = [(k, v) for k, v in groups_to_run if k not in terminal_groups]
 
             nonfinal_groups = [(k, v) for k, v in groups_to_run if not k[3]]
             nonfinal_idxs = [idx for _, idxs in nonfinal_groups for idx in idxs]
@@ -3881,6 +3700,7 @@ class CausalVocoder:
                         conformer_att_rows[row_idx] = c_att
                     groups_to_run = [(k, v) for k, v in groups_to_run if k[3]]
 
+            copy_outputs = len(groups_to_run) > 1
             for (*_, is_last), idxs in groups_to_run:
                 g_codes = [sub_codes[i] for i in idxs]
                 g_states = [states[i] for i in idxs]
@@ -4174,15 +3994,12 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
         is_f0_graph = isinstance(f0_graph, _F0PredictorGraphWrapper)
         source_graph = getattr(hift_wrapper, "_source_graph_wrapper", None) if hift_wrapper is not None else None
         is_source_graph = isinstance(source_graph, _FastBvSourceGraphWrapper)
-        if is_hift_graph:
-            was_precapturing = hift_graph._precapturing
-            hift_graph._precapturing = True
-        if is_f0_graph:
-            was_f0_precapturing = f0_graph._precapturing
-            f0_graph._precapturing = True
-        if is_source_graph:
-            was_src_precapturing = source_graph._precapturing
-            source_graph._precapturing = True
+        aux_graphs = [
+            g for ok, g in ((is_hift_graph, hift_graph), (is_f0_graph, f0_graph), (is_source_graph, source_graph)) if ok
+        ]
+        saved_precapturing = [(g, g._precapturing) for g in aux_graphs]
+        for g in aux_graphs:
+            g._precapturing = True
         try:
             with torch.inference_mode(), _stage_matmul_policy(self._tf32_mode):
                 prompt_wav, prompt_id = self._normalized_default_prompt()
@@ -4263,34 +4080,55 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 dummy_tokens = torch.full((CODES_PER_SECOND,), SILENCE_CODE, dtype=torch.int32)
                 states: list[_TurnState | None] = []
                 single_only = None
+
+                def _warmup_item(
+                    rid: str,
+                    tokens: torch.Tensor,
+                    *,
+                    output_index: int = 0,
+                    last_chunk: bool = False,
+                    previous: _RequestState | None = None,
+                    chunk_seq: int = 0,
+                    tts_is_last_chunk: bool = False,
+                    segment_end: bool = False,
+                    turn_end: bool = False,
+                ) -> _WorkItem:
+                    return _WorkItem(
+                        output_index=output_index,
+                        request_id=rid,
+                        state_id=rid,
+                        tokens=tokens,
+                        last_chunk=last_chunk,
+                        prompt_cache_id=prompt_id,
+                        prompt_wav=prompt_wav,
+                        runtime_prompt_key=None,
+                        previous=previous,
+                        duplex_epoch=0,
+                        duplex_turn_id=0,
+                        segment_text_utf8=b"",
+                        tts_is_last_chunk=tts_is_last_chunk,
+                        cache_epoch=0,
+                        chunk_seq=chunk_seq,
+                        segment_end=segment_end,
+                        turn_end=turn_end,
+                        text_without_audio=False,
+                        has_payload=True,
+                    )
+
                 for batch_size in warmup_batches:
                     states = [None] * batch_size
                     for seq in range(3):
                         batch_items = [
-                            _WorkItem(
+                            _warmup_item(
+                                f"__warmup_{batch_size}_{idx}__",
+                                dummy_tokens,
                                 output_index=idx,
-                                request_id=f"__warmup_{batch_size}_{idx}__",
-                                state_id=f"__warmup_{batch_size}_{idx}__",
-                                tokens=dummy_tokens,
-                                last_chunk=False,
-                                prompt_cache_id=prompt_id,
-                                prompt_wav=prompt_wav,
-                                runtime_prompt_key=None,
                                 previous=(
                                     _RequestState(0, seq - 1, prompt_id, prompt_wav, states[idx])
                                     if states[idx] is not None
                                     else None
                                 ),
-                                duplex_epoch=0,
-                                duplex_turn_id=0,
-                                segment_text_utf8=b"",
-                                tts_is_last_chunk=False,
-                                cache_epoch=0,
                                 chunk_seq=seq,
-                                segment_end=False,
-                                turn_end=False,
-                                text_without_audio=False,
-                                has_payload=True,
                             )
                             for idx in range(batch_size)
                         ]
@@ -4298,37 +4136,19 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                     # Also warm 1 terminal chunk (last_chunk=True) per batch size so the first
                     # live turn-end flush does not pay a cold CUDA-graph capture stall.
                     if batch_size == 1:
-                        term_item = _WorkItem(
-                            output_index=0,
-                            request_id="__warmup_term__",
-                            state_id="__warmup_term__",
-                            tokens=dummy_tokens[:12],
+                        term_item = _warmup_item(
+                            "__warmup_term__",
+                            dummy_tokens[:12],
                             last_chunk=True,
-                            prompt_cache_id=prompt_id,
-                            prompt_wav=prompt_wav,
-                            runtime_prompt_key=None,
                             previous=_RequestState(0, 2, prompt_id, prompt_wav, states[0]),
-                            duplex_epoch=0,
-                            duplex_turn_id=0,
-                            segment_text_utf8=b"",
-                            tts_is_last_chunk=True,
-                            cache_epoch=0,
                             chunk_seq=3,
+                            tts_is_last_chunk=True,
                             segment_end=True,
                             turn_end=True,
-                            text_without_audio=False,
-                            has_payload=True,
                         )
                         self.backend.decode_batch([term_item])
                         del term_item
-                        short_onset = replace(
-                            batch_items[0],
-                            request_id="__warmup_short_onset__",
-                            state_id="__warmup_short_onset__",
-                            tokens=dummy_tokens[:11],
-                            previous=None,
-                            chunk_seq=0,
-                        )
+                        short_onset = _warmup_item("__warmup_short_onset__", dummy_tokens[:11])
                         short_result = self.backend.decode_batch([short_onset])
                         short_st = short_result[0][1] if short_result else None
                         if is_hift_graph and short_st is not None and short_st.flushed:
@@ -4352,48 +4172,15 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                             # plus 18/17 remainder) so CausalHiFT graphs for partial Unit 1
                             # packets are captured at startup with zero live capture stalls.
                             for first_n in (7, 8):
-                                early_p1 = _WorkItem(
-                                    output_index=0,
-                                    request_id=f"__warmup_early_{first_n}__",
-                                    state_id=f"__warmup_early_{first_n}__",
-                                    tokens=dummy_tokens[:first_n],
-                                    last_chunk=False,
-                                    prompt_cache_id=prompt_id,
-                                    prompt_wav=prompt_wav,
-                                    runtime_prompt_key=None,
-                                    previous=None,
-                                    duplex_epoch=0,
-                                    duplex_turn_id=0,
-                                    segment_text_utf8=b"",
-                                    tts_is_last_chunk=False,
-                                    cache_epoch=0,
-                                    chunk_seq=0,
-                                    segment_end=False,
-                                    turn_end=False,
-                                    text_without_audio=False,
-                                    has_payload=True,
-                                )
+                                early_p1 = _warmup_item(f"__warmup_early_{first_n}__", dummy_tokens[:first_n])
                                 early_st = self.backend.decode_batch([early_p1])[0][1]
-                                early_p2 = _WorkItem(
-                                    output_index=0,
-                                    request_id=f"__warmup_early_{first_n}__",
-                                    state_id=f"__warmup_early_{first_n}__",
+                                early_p2 = replace(
+                                    early_p1,
                                     tokens=dummy_tokens[: CODES_PER_SECOND - first_n],
-                                    last_chunk=False,
-                                    prompt_cache_id=prompt_id,
-                                    prompt_wav=prompt_wav,
-                                    runtime_prompt_key=None,
                                     previous=_RequestState(0, 0, prompt_id, prompt_wav, early_st),
-                                    duplex_epoch=0,
-                                    duplex_turn_id=0,
-                                    segment_text_utf8=b"",
                                     tts_is_last_chunk=True,
-                                    cache_epoch=0,
                                     chunk_seq=1,
                                     segment_end=True,
-                                    turn_end=False,
-                                    text_without_audio=False,
-                                    has_payload=True,
                                 )
                                 self.backend.decode_batch([early_p2])
                                 del early_st, early_p2
@@ -4414,48 +4201,30 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                     hop_s = int(self.backend.decoder.hop_samples)
                     notch = self.backend.decoder.prefix_wave_notch
                     steady_hift_cache = states[0].hift_cache
-                    for n_mel in (0, *range(2, max_mel + 1, 2)):
-                        if len(hift_graph._graphs) >= hift_graph._max_graphs:
-                            break
-                        mel_in = torch.zeros((1, 80, n_mel), device=hift_dev, dtype=torch.float32)
-                        _ = _vocode_single(
-                            bv,
-                            mel_in,
-                            _copy_vocoder_cache(steady_hift_cache),
-                            last_chunk=True,
-                            source_cache_len=src_cache_len,
-                            hop_samples=hop_s,
-                            prefix_wave_notch=notch,
+
+                    def _warm_vocode(
+                        widths: Iterable[int], cache_fn: Callable[[], dict[str, torch.Tensor]], *, last: bool
+                    ) -> None:
+                        for n_mel in widths:
+                            if len(hift_graph._graphs) >= hift_graph._max_graphs:
+                                break
+                            _vocode_single(
+                                bv,
+                                torch.zeros((1, 80, n_mel), device=hift_dev, dtype=torch.float32),
+                                cache_fn(),
+                                last_chunk=last,
+                                source_cache_len=src_cache_len,
+                                hop_samples=hop_s,
+                                prefix_wave_notch=notch,
+                            )
+
+                    _warm_vocode(
+                        (0, *range(2, max_mel + 1, 2)), lambda: _copy_vocoder_cache(steady_hift_cache), last=True
+                    )
+                    if _supports_two_step_final(bv) and cap_b > 1:
+                        hift_graph.expand_keys(
+                            list(hift_graph._graphs), hift_dev, _hift_batches(cap_b, dense=True), finalize=True
                         )
-                    uses_two_step_final = _supports_two_step_final(bv)
-                    if uses_two_step_final and cap_b > 1:
-                        steady_final_keys = [
-                            k
-                            for k in hift_graph._graphs
-                            if k[0][0] == 1 and k[1][0] == 1 and k[4] is True and k[5] == hift_dev.index
-                        ]
-                        final_batches = _hift_batches(cap_b, dense=True)
-                        for k in steady_final_keys:
-                            x_shape, s_shape, x_dtype, s_dtype, _, _ = k[:6]
-                            tail = k[6:]
-                            for b in final_batches:
-                                if len(hift_graph._graphs) >= hift_graph._max_graphs:
-                                    break
-                                if (
-                                    (b, *x_shape[1:]),
-                                    (b, *s_shape[1:]),
-                                    x_dtype,
-                                    s_dtype,
-                                    True,
-                                    hift_dev.index,
-                                    *tail,
-                                ) in hift_graph._graphs:
-                                    continue
-                                hift_graph(
-                                    torch.zeros((b, *x_shape[1:]), device=hift_dev, dtype=x_dtype),
-                                    torch.zeros((b, *s_shape[1:]), device=hift_dev, dtype=s_dtype),
-                                    finalize=True,
-                                )
                         hift_graph.precapture_nonfinal(
                             bv, hift_dev, max_mel=max_mel, max_batch=cap_b, single_only=single_only
                         )
@@ -4463,52 +4232,20 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                     # both terminal (last_chunk=True) and non-final first-chunk onset widths
                     # (last_chunk=False) to avoid eager CausalHiFT stalls.
                     onset_nf_before = set(hift_graph._graphs)
-                    # Non-final Flow emits at most 25 codes. Wider or split
-                    # blocks cannot be batched by _vocode_process_shape.
                     onset_max = min(CODES_PER_SECOND * 2, bv.block_frames)
-                    for n_mel in range(2 * max(2, FIRST_FLUSH_MIN - lookahead), onset_max + 1, 2):
-                        if len(hift_graph._graphs) >= hift_graph._max_graphs:
-                            break
-                        mel_in = torch.zeros((1, 80, n_mel), device=hift_dev, dtype=torch.float32)
-                        _ = _vocode_single(
-                            bv,
-                            mel_in,
-                            _new_bounded_vocoder_cache(bv),
-                            last_chunk=False,
-                            source_cache_len=src_cache_len,
-                            hop_samples=hop_s,
-                            prefix_wave_notch=notch,
+                    _warm_vocode(
+                        range(2 * max(2, FIRST_FLUSH_MIN - lookahead), onset_max + 1, 2),
+                        lambda: _new_bounded_vocoder_cache(bv),
+                        last=False,
+                    )
+                    if cap_b >= 4:
+                        hift_graph.expand_keys(
+                            sorted(set(hift_graph._graphs) - onset_nf_before),
+                            hift_dev,
+                            _hift_batches(cap_b, dense=False),
+                            single_only=single_only,
                         )
-                    onset_batches = _hift_batches(cap_b, dense=False) if cap_b >= 4 else ()
-                    if onset_batches:
-                        for k in sorted(set(hift_graph._graphs) - onset_nf_before - (single_only or set())):
-                            x_shape, s_shape, x_dtype, s_dtype, is_final, dev_i = k[:6]
-                            tail = k[6:]
-                            if is_final or dev_i != hift_dev.index or x_shape[0] != 1 or s_shape[0] != 1:
-                                continue
-                            for b in onset_batches:
-                                if len(hift_graph._graphs) >= hift_graph._max_graphs:
-                                    break
-                                cand = ((b, *x_shape[1:]), (b, *s_shape[1:]), x_dtype, s_dtype, False, dev_i, *tail)
-                                if cand not in hift_graph._graphs:
-                                    hift_graph(
-                                        torch.zeros(cand[0], device=hift_dev, dtype=x_dtype),
-                                        torch.zeros(cand[1], device=hift_dev, dtype=s_dtype),
-                                        finalize=False,
-                                    )
-                    for n_mel in range(16, max_mel + 1, 2):
-                        if len(hift_graph._graphs) >= hift_graph._max_graphs:
-                            break
-                        mel_in = torch.zeros((1, 80, n_mel), device=hift_dev, dtype=torch.float32)
-                        _ = _vocode_single(
-                            bv,
-                            mel_in,
-                            _new_bounded_vocoder_cache(bv),
-                            last_chunk=True,
-                            source_cache_len=src_cache_len,
-                            hop_samples=hop_s,
-                            prefix_wave_notch=notch,
-                        )
+                    _warm_vocode(range(16, max_mel + 1, 2), lambda: _new_bounded_vocoder_cache(bv), last=True)
                     if is_f0_graph and cap_b > 1:
                         f0_graph.precapture_batches(hift_dev, cap_b)
                 if states and getattr(states[0], "flow_cache", None):
@@ -4618,22 +4355,14 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             if getattr(getattr(self.backend._flow_backend, "_chunk_encoder_graph", None), "_failed", False):
                 raise
             if isinstance(exc, torch.OutOfMemoryError):
-                if is_hift_graph:
-                    hift_graph._disable()
-                if is_f0_graph:
-                    f0_graph._disable()
-                if is_source_graph:
-                    source_graph._disable()
+                for g in aux_graphs:
+                    g._disable()
                 logger.warning("Insufficient memory for Stage 2 warmup, skipping auxiliary graphs", exc_info=True)
             else:
                 logger.warning("MiniCPM-o 5.5 Stage 2 auxiliary graph warmup skipped", exc_info=True)
         finally:
-            if is_hift_graph:
-                hift_graph._precapturing = was_precapturing
-            if is_f0_graph:
-                f0_graph._precapturing = was_f0_precapturing
-            if is_source_graph:
-                source_graph._precapturing = was_src_precapturing
+            for g, prev in saved_precapturing:
+                g._precapturing = prev
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:
         if self._batched_turn:

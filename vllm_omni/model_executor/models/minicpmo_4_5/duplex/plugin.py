@@ -15,15 +15,14 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import threading
 from binascii import Error as BinasciiError
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
-from functools import lru_cache, partial
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -840,74 +839,18 @@ def _apply_first_append_context_tokens(
     )
 
 
-_ORIG_GET_IMAGE_PROCESSOR_DICT = ImageProcessingMixin.get_image_processor_dict
-
-
-def _read_local_processor_config_bytes(model_path: str) -> tuple[bytes | None, bytes | None] | None:
-    if not os.path.isdir(model_path):
-        return None
-    out: list[bytes | None] = []
-    for filename in ("processor_config.json", "preprocessor_config.json"):
-        file_path = os.path.join(model_path, filename)
-        try:
-            with open(file_path, "rb") as handle:
-                out.append(handle.read())
-        except FileNotFoundError:
-            out.append(None)
-        except OSError:
-            return None
-    return (out[0], out[1]) if any(value is not None for value in out) else None
-
-
-@lru_cache(maxsize=32)
-def _cached_vision_tile_side(model_path: str, signature: tuple[bytes | None, bytes | None]) -> object:
-    """Cache only stable local resolutions. A failed or racing lookup must be retried."""
-    processor_dict, _ = _ORIG_GET_IMAGE_PROCESSOR_DICT(model_path, local_files_only=True)
-    if _read_local_processor_config_bytes(model_path) != signature:
-        raise OSError("Processor configuration changed during resolution")
-    return processor_dict.get("scale_resolution")
-
-
 def _copy_context_tokens_entry(entry: Mapping[str, object]) -> dict[str, object]:
-    copied: dict[str, object] = {}
-    for key, value in entry.items():
-        if isinstance(value, list):
-            copied[key] = list(value)
-        elif isinstance(value, dict):
-            copied[key] = dict(value)
-        else:
-            copied[key] = value
-    return copied
+    return {k: list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v for k, v in entry.items()}
 
 
 def _model_vision_tile_pixels(model_config: ModelConfig | None) -> int | None:
-    """Area of one normalization tile, as the processor that does the slicing sees it.
-
-    Stage0 slices with the checkpoint's own processor
-    (``MiniCPMO45Stage0DuplexRuntime._load_processor_from_path``), whose
-    ``MiniCPMVImageProcessor`` takes ``scale_resolution`` from the checkpoint's
-    image-processor config: a nested ``image_processor`` entry in
-    ``processor_config.json`` if there is one, else ``preprocessor_config.json``.
-    ``get_image_processor_dict`` is that lookup. ``hf_config`` has its own
-    ``slice_config.scale_resolution`` and ``image_size``; they agree on the
-    released checkpoint, but reading them here would under-reserve as soon as
-    one side changes alone (``--hf-overrides`` reaches only ``hf_config``).
-    Local files only, like ``_load_tokenizer``. ``None`` when it cannot be
-    read, which keeps the reservation at the sliced count.
-    """
+    """Area of one normalization tile, as the processor that does the slicing sees it."""
     model_path = getattr(model_config, "model", None)
     if not isinstance(model_path, str) or not model_path:
         return None
     try:
-        get_dict = ImageProcessingMixin.get_image_processor_dict
-        raw_fn = getattr(get_dict, "__func__", None)
-        original = raw_fn is not None and raw_fn is getattr(_ORIG_GET_IMAGE_PROCESSOR_DICT, "__func__", None)
-        signature = _read_local_processor_config_bytes(model_path) if original else None
-        if signature is not None:
-            side = _cached_vision_tile_side(model_path, signature)
-        else:
-            processor_dict, _ = get_dict(model_path, local_files_only=True)
-            side = processor_dict.get("scale_resolution")
+        processor_dict, _ = ImageProcessingMixin.get_image_processor_dict(model_path, local_files_only=True)
+        side = processor_dict.get("scale_resolution")
     except Exception:
         return None
     if not isinstance(side, int) or isinstance(side, bool) or side <= 0:
@@ -1419,6 +1362,41 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             if len(ctx_cache) > 64:
                 ctx_cache.popitem(last=False)
 
+    async def _single_flight_ref_cache(
+        self,
+        key: Any,
+        cache: OrderedDict[Any, tuple[str, int]],
+        flights: dict[Any, _ReferenceFlight],
+        decode_coro: Callable[[], Any],
+        *,
+        max_entries: int,
+        should_cache: Callable[[tuple[str, int]], bool] | None = None,
+    ) -> tuple[str, int]:
+        cached = cache.get(key)
+        if cached is not None:
+            if len(cache) > 1:
+                cache.move_to_end(key)
+            return cached
+        flight = flights.get(key)
+        if flight is None:
+            task = asyncio.create_task(decode_coro())
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            flight = flights[key] = _ReferenceFlight(task)
+        flight.waiters += 1
+        try:
+            result = await asyncio.shield(flight.task)
+            if should_cache is None or should_cache(result):
+                cache[key] = result
+                if len(cache) > max_entries:
+                    cache.popitem(last=False)
+            return result
+        finally:
+            flight.waiters -= 1
+            if not flight.waiters:
+                flights.pop(key, None)
+                if not flight.task.done():
+                    flight.task.cancel()
+
     async def _reference_audio(self, uri: str, model_config: ModelConfig | None) -> tuple[str, int]:
         async def decode() -> tuple[str, int]:
             wav, sr = await resolve_ref_audio(uri, model_config=model_config)
@@ -1427,37 +1405,14 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         # Never reuse mutable resources or bypass a session's media access checks.
         if not isinstance(uri, str) or not uri.startswith("data:"):
             return await decode()
-        cache = self._data_ref_audio_cache
-        cached = cache.get(uri)
-        if cached is not None:
-            if len(cache) > 1:
-                cache.move_to_end(uri)
-            return cached
-
-        flights = self._data_ref_audio_inflight
-        flight = flights.get(uri)
-        if flight is None:
-            task = asyncio.create_task(decode())
-            # The last waiter can disconnect just as the decoder fails.
-            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            flight = flights[uri] = _ReferenceFlight(task)
-        flight.waiters += 1
-        try:
-            # The creator is a waiter too. One disconnect cannot cancel a peer.
-            result = await asyncio.shield(flight.task)
-            # Bound retained media as well as the entry count. Oversized voices
-            # still use the same normalization and can share an in-flight decode.
-            if len(uri) + len(result[0]) <= 2 * 1024 * 1024:
-                cache[uri] = result
-                if len(cache) > 64:
-                    cache.popitem(last=False)
-            return result
-        finally:
-            flight.waiters -= 1
-            if not flight.waiters:
-                flights.pop(uri)
-                if not flight.task.done():
-                    flight.task.cancel()
+        return await self._single_flight_ref_cache(
+            uri,
+            self._data_ref_audio_cache,
+            self._data_ref_audio_inflight,
+            decode,
+            max_entries=64,
+            should_cache=lambda result: len(uri) + len(result[0]) <= 2 * 1024 * 1024,
+        )
 
     async def _encode_default_reference_cached(
         self,
@@ -1470,32 +1425,15 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         if not isinstance(raw, bytes) or not samples.flags.c_contiguous or samples.nbytes != len(raw):
             raw = samples.tobytes()
         key = (raw, samples.shape, int(sample_rate))
-        cache = self._default_ref_encoded_cache
-        cached = cache.get(key)
-        if cached is not None:
-            cache.move_to_end(key)
-            return cached
-
-        flights = self._default_ref_encoded_inflight
-        flight = flights.get(key)
-        if flight is None:
-            snapshot = np.frombuffer(raw, dtype=np.float32).reshape(samples.shape)
-            task = asyncio.create_task(asyncio.to_thread(_encode_reference, snapshot, int(sample_rate)))
-            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            flight = flights[key] = _ReferenceFlight(task)
-        flight.waiters += 1
-        try:
-            ref_b64, ref_sample_count = await asyncio.shield(flight.task)
-            cache[key] = (ref_b64, ref_sample_count)
-            if len(cache) > 8:
-                cache.popitem(last=False)
-            return ref_b64, ref_sample_count
-        finally:
-            flight.waiters -= 1
-            if not flight.waiters:
-                flights.pop(key, None)
-                if not flight.task.done():
-                    flight.task.cancel()
+        return await self._single_flight_ref_cache(
+            key,
+            self._default_ref_encoded_cache,
+            self._default_ref_encoded_inflight,
+            lambda: asyncio.to_thread(
+                _encode_reference, np.frombuffer(raw, dtype=np.float32).reshape(samples.shape), int(sample_rate)
+            ),
+            max_entries=8,
+        )
 
     async def prepare_runtime_config(
         self, config: DuplexSessionConfig, *, model_config: ModelConfig | None

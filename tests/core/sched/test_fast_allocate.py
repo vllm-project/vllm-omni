@@ -232,3 +232,60 @@ def test_empty_computed_blocks_hits_fast_path(monkeypatch):
     assert _ids(got) == _ids(exp)
     assert fast.get_block_ids(request.request_id) == ref.get_block_ids(request.request_id)
     assert fast.block_pool.get_num_free_blocks() == ref.block_pool.get_num_free_blocks()
+
+
+def test_fast_allocate_handles_num_decode_step_tokens_and_unknown_kwargs() -> None:
+    base = _manager(num_blocks=6)
+    fallback_calls: list[int] = []
+
+    class _DecodeStepAwareKVCacheManager(KVCacheManager):
+        def allocate_slots(
+            self,
+            request,
+            num_new_tokens,
+            num_new_computed_tokens=0,
+            new_computed_blocks=None,
+            num_lookahead_tokens=0,
+            num_external_computed_tokens=0,
+            delay_cache_blocks=False,
+            num_encoder_tokens=0,
+            full_sequence_must_fit=False,
+            reserved_blocks=0,
+            has_scheduled_reqs=True,
+            skip_zeroing_group_ids=(),
+            num_decode_step_tokens=0,
+        ):
+            fallback_calls.append(num_decode_step_tokens)
+            if num_decode_step_tokens > 0 and full_sequence_must_fit:
+                return None
+            return super().allocate_slots(
+                request,
+                num_new_tokens,
+                num_new_computed_tokens=num_new_computed_tokens,
+                new_computed_blocks=new_computed_blocks,
+                num_lookahead_tokens=num_lookahead_tokens,
+                num_external_computed_tokens=num_external_computed_tokens,
+                delay_cache_blocks=delay_cache_blocks,
+                num_encoder_tokens=num_encoder_tokens,
+                full_sequence_must_fit=full_sequence_must_fit,
+                reserved_blocks=reserved_blocks,
+                has_scheduled_reqs=has_scheduled_reqs,
+                skip_zeroing_group_ids=skip_zeroing_group_ids,
+            )
+
+    mgr = _DecodeStepAwareKVCacheManager(
+        base.kv_cache_config, max_model_len=256, scheduler_block_size=BLOCK, hash_block_size=BLOCK, enable_caching=False
+    )
+    req = _request("r1", BLOCK)
+    assert mgr.allocate_slots(req, BLOCK) is not None
+    fallback_calls.clear()
+    assert install_decode_allocate_fast_path(mgr) is True
+    req.status = RequestStatus.RUNNING
+    req.num_computed_tokens = BLOCK - 1
+    free = mgr.block_pool.get_num_free_blocks()
+    assert (
+        mgr.allocate_slots(req, 1, full_sequence_must_fit=True, reserved_blocks=free, num_decode_step_tokens=1) is None
+    )
+    assert fallback_calls == [1]
+    with pytest.raises(TypeError, match="unknown_option"):
+        mgr.allocate_slots(req, 1, unknown_option=True)  # type: ignore[call-arg]

@@ -55,14 +55,8 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def atomic_segment_digest(self, key: str) -> str:
         """Return cached hex SHA-256 filename for ``key`` inside ``_atomic_dir``."""
-        lock = getattr(self, "_atomic_digest_lock", None)
-        if lock is None:
-            lock = self._atomic_digest_lock = threading.Lock()
-        with lock:
-            cache: dict[str, str] | None = getattr(self, "_atomic_digest_cache", None)
-            if cache is None:
-                cache = {}
-                self._atomic_digest_cache: dict[str, str] = cache
+        with self._atomic_digest_lock:
+            cache = self._atomic_digest_cache
             digest = cache.get(key)
             if digest is None:
                 digest = hashlib.sha256(key.encode()).hexdigest()
@@ -162,7 +156,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._atomic_dir: str | None = None
         self._atomic_basename = None
         self._atomic_digest_lock = threading.Lock()
-        self._atomic_digest_cache = {}
+        self._atomic_digest_cache: dict[str, str] = {}
         self._blob_lock = threading.Lock()
         self._published_blobs: set[str] = set()
         self._blob_bytes_id_cache: OrderedDict[int, tuple[bytes, str]] = OrderedDict()
@@ -419,6 +413,25 @@ class SharedMemoryConnector(OmniConnectorBase):
                     # Other receivers may still own FIFOs in this deployment.
                     pass
 
+    def _write_and_link_tmpfile(
+        self, directory: str, path: str, payload: memoryview, *, ignore_exists: bool = False
+    ) -> None:
+        fd = os.open(directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
+        try:
+            mv = payload
+            while mv:
+                n = os.write(fd, mv)
+                if not n:
+                    raise OSError("Short write to shared memory")
+                mv = mv[n:]
+            try:
+                os.link(f"/proc/self/fd/{fd}", path, src_dir_fd=fd, follow_symlinks=True)
+            except FileExistsError:
+                if not ignore_exists:
+                    raise
+        finally:
+            os.close(fd)
+
     def _publish_blob_once(self, digest: str, payload: memoryview) -> bool:
         """Atomically publish an immutable content-addressed blob in ``_atomic_dir``."""
         atomic_dir = self._atomic_dir
@@ -436,20 +449,7 @@ class SharedMemoryConnector(OmniConnectorBase):
             # and publish a referencing chunk before this blob exists.
             path = f"{atomic_dir}/blob_{digest}"
             try:
-                fd = os.open(atomic_dir, os.O_TMPFILE | os.O_WRONLY, 0o600)
-                try:
-                    mv = payload
-                    while mv:
-                        n = os.write(fd, mv)
-                        if not n:
-                            raise OSError("Short write to shared memory blob")
-                        mv = mv[n:]
-                    try:
-                        os.link(f"/proc/self/fd/{fd}", path, src_dir_fd=fd, follow_symlinks=True)
-                    except FileExistsError:
-                        pass
-                finally:
-                    os.close(fd)
+                self._write_and_link_tmpfile(atomic_dir, path, payload, ignore_exists=True)
             except OSError:
                 self._published_blobs.discard(digest)
                 return False
@@ -625,17 +625,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         return obj
 
     def _publish_atomic(self, name: str, payload: memoryview) -> None:
-        path = f"{self.shm_directory}/{name}"
-        fd = os.open(self.shm_directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
-        try:
-            while payload:
-                n = os.write(fd, payload)
-                if not n:
-                    raise OSError("Short write to shared memory")
-                payload = payload[n:]
-            os.link(f"/proc/self/fd/{fd}", path, src_dir_fd=fd, follow_symlinks=True)
-        finally:
-            os.close(fd)
+        self._write_and_link_tmpfile(self.shm_directory, f"{self.shm_directory}/{name}", payload)
 
     def _consume_atomic(self, key: str) -> tuple[Any, int] | None:
         path = f"{self.shm_directory}/{self._shm_name(key)}"
@@ -650,14 +640,8 @@ class SharedMemoryConnector(OmniConnectorBase):
                 pass
             with self._pending_keys_lock:
                 self._pending_keys.pop(key, None)
-            lock = getattr(self, "_atomic_digest_lock", None)
-            cache = getattr(self, "_atomic_digest_cache", None)
-            if cache is not None:
-                if lock is not None:
-                    with lock:
-                        cache.pop(key, None)
-                else:
-                    cache.pop(key, None)
+            with self._atomic_digest_lock:
+                self._atomic_digest_cache.pop(key, None)
             with os.fdopen(fd, "rb", closefd=False) as src:
                 raw = src.read()
             obj = self._resolve_ref_blob(self._serde.deserialize(raw))

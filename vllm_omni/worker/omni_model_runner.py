@@ -555,6 +555,25 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._same_step_resumed_matches = matches
         return reused
 
+    def _evict_request_slots(self, remove_ids: set[str], suspend_ids: set[str]) -> None:
+        suspend_state = getattr(self.model_state, "on_request_preempted", None)
+        if suspend_ids and callable(suspend_state):
+            for req_id in suspend_ids:
+                idx = self.req_states.req_id_to_index.get(req_id)
+                if idx is not None:
+                    suspend_state(req_id, idx)
+        cache = getattr(self, "_resumable_append_cache", None)
+        highwater = getattr(self, "_resumable_computed_highwater", None)
+        if cache is not None:
+            for req_id in remove_ids:
+                cache.pop(req_id, None)
+                if highwater is not None:
+                    highwater.pop(req_id, None)
+        for req_id in remove_ids:
+            idx = self.req_states.req_id_to_index.get(req_id)
+            if idx is not None:
+                self.model_state.remove_request(idx)
+
     def _teardown_same_step_resumed(
         self,
         scheduler_output: SchedulerOutput,
@@ -579,23 +598,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if matches:
             for req_id in stale:
                 matches.pop(req_id, None)
-        suspend_state = getattr(self.model_state, "on_request_preempted", None)
-        if callable(suspend_state):
-            for req_id in stale:
-                idx = self.req_states.req_id_to_index.get(req_id)
-                if idx is not None:
-                    suspend_state(req_id, idx)
-        cache = getattr(self, "_resumable_append_cache", None)
-        highwater = getattr(self, "_resumable_computed_highwater", None)
-        if cache is not None:
-            for req_id in stale:
-                cache.pop(req_id, None)
-                if highwater is not None:
-                    highwater.pop(req_id, None)
-        for req_id in stale:
-            idx = self.req_states.req_id_to_index.get(req_id)
-            if idx is not None:
-                self.model_state.remove_request(idx)
+        self._evict_request_slots(stale, stale)
         super().finish_requests(replace(scheduler_output, finished_req_ids=set(), preempted_req_ids=stale))
 
     def _try_resumable_append_in_place(self, new_req_data: Any) -> bool:
@@ -2026,24 +2029,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             else set()
         )
         effective_preempted = preempted - same_step_resumed if same_step_resumed else preempted
-        suspend_state = getattr(self.model_state, "on_request_preempted", None)
-        if effective_preempted and callable(suspend_state):
-            for req_id in effective_preempted - finished:
-                idx = self.req_states.req_id_to_index.get(req_id)
-                if idx is not None:
-                    suspend_state(req_id, idx)
         all_done = finished | effective_preempted if effective_preempted else finished
-        cache = getattr(self, "_resumable_append_cache", None)
-        highwater = getattr(self, "_resumable_computed_highwater", None)
-        if cache is not None:
-            for req_id in all_done:
-                cache.pop(req_id, None)
-                if highwater is not None:
-                    highwater.pop(req_id, None)
-        for req_id in all_done:
-            idx = self.req_states.req_id_to_index.get(req_id)
-            if idx is not None:
-                self.model_state.remove_request(idx)
+        self._evict_request_slots(all_done, effective_preempted - finished if effective_preempted else set())
         super_output = (
             replace(scheduler_output, preempted_req_ids=effective_preempted) if same_step_resumed else scheduler_output
         )

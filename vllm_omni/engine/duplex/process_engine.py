@@ -664,30 +664,33 @@ class _DuplexProcessWorker:
                 else:
                     await self.send_event(message.session_id, message.event)
 
+    async def _run_control(self, operation: str, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        if operation == "open_session_async":
+            session_id = args[0]
+            args[1] = msgspec.convert(args[1], type=DuplexSessionConfig)
+            buffer = _ProcessOutputBuffer(
+                self.engine.duplex_session_config, partial(self.notify_invalidation, session_id)
+            )
+            self.buffers[session_id] = buffer
+            self.tasks.start_soon(self.pump_session, session_id, buffer)
+            try:
+                result = await self.engine.open_session_async(*args, output_buffer=buffer, **kwargs)
+                if not result.ok:
+                    buffer.close()
+                return result
+            except BaseException:
+                buffer.close()
+                raise
+        if operation == "check_health":
+            await self.runtime.check_health()
+            return None
+        return await getattr(self.engine, operation)(*args, **kwargs)
+
     async def control(self, request_id: int, operation: str, args: list[Any], kwargs: dict[str, Any]) -> None:
         """Keep close, resume and touch replies behind already queued events and invalidations."""
         priority = operation in _PRIORITY_OPERATIONS
         try:
-            if operation == "open_session_async":
-                session_id = args[0]
-                args[1] = msgspec.convert(args[1], type=DuplexSessionConfig)
-                buffer = _ProcessOutputBuffer(
-                    self.engine.duplex_session_config, partial(self.notify_invalidation, session_id)
-                )
-                self.buffers[session_id] = buffer
-                self.tasks.start_soon(self.pump_session, session_id, buffer)
-                try:
-                    result = await self.engine.open_session_async(*args, output_buffer=buffer, **kwargs)
-                    if not result.ok:
-                        buffer.close()
-                except BaseException:
-                    buffer.close()
-                    raise
-            elif operation == "check_health":
-                await self.runtime.check_health()
-                result = None
-            else:
-                result = await getattr(self.engine, operation)(*args, **kwargs)
+            result = await self._run_control(operation, args, kwargs)
             await self.channel.send(("result", request_id, True, result), priority=priority)
         except Exception as exc:
             await self.channel.send(("result", request_id, False, _error(exc)), priority=priority)
@@ -792,76 +795,68 @@ class _DirectDuplexProcessWorker(_DuplexProcessWorker):
     def _start_direct_drain(self, buffer: _DirectProcessOutputBuffer) -> None:
         self.tasks.start_soon(buffer.drain)
 
-    async def control(self, request_id: int, operation: str, args: list[Any], kwargs: dict[str, Any]) -> None:
+    async def _run_control(self, operation: str, args: list[Any], kwargs: dict[str, Any]) -> Any:
         """Execute duplex controls directly against ``DuplexSessionManager`` on this loop."""
-        priority = operation in _PRIORITY_OPERATIONS
-        try:
-            if operation == "open_session_async":
-                session_id = args[0]
-                if session_id in self.buffers:
-                    raise DuplexSessionError(
-                        "Duplex session already exists", code="session_exists", session_id=session_id
-                    )
-                config = msgspec.convert(args[1], type=DuplexSessionConfig)
-                timeout = kwargs.get("timeout", 60.0)
-                buffer = _DirectProcessOutputBuffer(
-                    self.engine.duplex_session_config,
-                    session_id,
-                    self.channel,
-                    on_start_drain=self._start_direct_drain,
-                    on_retired=self._retire_direct_buffer,
-                )
-                self.buffers[session_id] = buffer
-                try:
-                    open_msg = OpenDuplexSessionMessage(
-                        control_id=uuid.uuid4().hex,
-                        session_id=session_id,
-                        session_config=config,
-                        output_buffer=buffer,
-                        trace_headers=capture_trace_headers(),
-                    )
-                    result = await self._manager.execute_control_direct(open_msg, operation="open", timeout=timeout)
-                    if not result.ok:
-                        buffer.close()
-                except BaseException:
-                    buffer.close()
-                    raise
-            elif operation == "close_session_async":
-                close_msg = CloseDuplexSessionMessage(
+        if operation == "open_session_async":
+            session_id = args[0]
+            if session_id in self.buffers:
+                raise DuplexSessionError("Duplex session already exists", code="session_exists", session_id=session_id)
+            config = msgspec.convert(args[1], type=DuplexSessionConfig)
+            buffer = _DirectProcessOutputBuffer(
+                self.engine.duplex_session_config,
+                session_id,
+                self.channel,
+                on_start_drain=self._start_direct_drain,
+                on_retired=self._retire_direct_buffer,
+            )
+            self.buffers[session_id] = buffer
+            try:
+                open_msg = OpenDuplexSessionMessage(
                     control_id=uuid.uuid4().hex,
-                    session_id=args[0],
-                    reason=kwargs.get("reason", "client_close"),
+                    session_id=session_id,
+                    session_config=config,
+                    output_buffer=buffer,
+                    trace_headers=capture_trace_headers(),
                 )
                 result = await self._manager.execute_control_direct(
-                    close_msg, operation="close", timeout=kwargs.get("timeout", 10.0)
+                    open_msg, operation="open", timeout=kwargs.get("timeout", 60.0)
                 )
-            elif operation == "resume_session_async":
-                resume_msg = ResumeDuplexSessionMessage(
+                if not result.ok:
+                    buffer.close()
+                return result
+            except BaseException:
+                buffer.close()
+                raise
+        if operation == "close_session_async":
+            return await self._manager.execute_control_direct(
+                CloseDuplexSessionMessage(
+                    control_id=uuid.uuid4().hex, session_id=args[0], reason=kwargs.get("reason", "client_close")
+                ),
+                operation="close",
+                timeout=kwargs.get("timeout", 10.0),
+            )
+        if operation == "resume_session_async":
+            return await self._manager.execute_control_direct(
+                ResumeDuplexSessionMessage(
                     control_id=kwargs.get("control_id") or uuid.uuid4().hex,
                     session_id=args[0],
                     expected_lease_generation=kwargs["expected_lease_generation"],
-                )
-                result = await self._manager.execute_control_direct(
-                    resume_msg, operation="resume", timeout=kwargs.get("timeout", 10.0)
-                )
-            elif operation == "touch_session_async":
-                touch_msg = TouchDuplexSessionMessage(
+                ),
+                operation="resume",
+                timeout=kwargs.get("timeout", 10.0),
+            )
+        if operation == "touch_session_async":
+            return await self._manager.execute_control_direct(
+                TouchDuplexSessionMessage(
                     control_id=uuid.uuid4().hex,
                     session_id=args[0],
                     activity=kwargs["activity"],
                     expected_lease_generation=kwargs.get("expected_lease_generation"),
-                )
-                result = await self._manager.execute_control_direct(
-                    touch_msg, operation="touch", timeout=kwargs.get("timeout", 10.0)
-                )
-            elif operation == "check_health":
-                await self.runtime.check_health()
-                result = None
-            else:
-                result = await getattr(self.engine, operation)(*args, **kwargs)
-            await self.channel.send(("result", request_id, True, result), priority=priority)
-        except Exception as exc:
-            await self.channel.send(("result", request_id, False, _error(exc)), priority=priority)
+                ),
+                operation="touch",
+                timeout=kwargs.get("timeout", 10.0),
+            )
+        return await super()._run_control(operation, args, kwargs)
 
     async def _submit_command(self, session_id: str, command: commands.DuplexCommand) -> None:
         self._manager.dispatch(DuplexSessionCommandMessage(session_id=session_id, command=command))

@@ -116,6 +116,16 @@ def _make_ragged_backend(
     return backend
 
 
+def _item(n_tokens: int, *, last: bool = False, previous: object = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        previous=previous,
+        tokens=torch.arange(n_tokens, dtype=torch.int32),
+        last_chunk=last,
+        prompt_cache_id="v1",
+        prompt_wav="v1.wav",
+    )
+
+
 def test_decode_batch_ragged_flow_merges_mixed_cache_and_terminal_rows(monkeypatch):
     cfm_calls: list[list[int]] = []
     backend = _make_ragged_backend(monkeypatch, flow_backend=_DummyFlowBackend(cfm_calls=cfm_calls))
@@ -132,29 +142,8 @@ def test_decode_batch_ragged_flow_merges_mixed_cache_and_terminal_rows(monkeypat
     prev_hift = c2w._new_bounded_vocoder_cache(backend.decoder.bounded_vocoder)
     prev_hift["first_chunk"].zero_()
     prev_state = c2w._TurnState(prev_cache, prev_hift, pending=(1, 2, 3), flushed=True, mel_floor=0)
-    items = [
-        SimpleNamespace(
-            previous=None,
-            tokens=torch.arange(25, dtype=torch.int32),
-            last_chunk=False,
-            prompt_cache_id="v1",
-            prompt_wav="v1.wav",
-        ),
-        SimpleNamespace(
-            previous=SimpleNamespace(token2wav=prev_state),
-            tokens=torch.arange(25, dtype=torch.int32),
-            last_chunk=False,
-            prompt_cache_id="v1",
-            prompt_wav="v1.wav",
-        ),
-        SimpleNamespace(
-            previous=SimpleNamespace(token2wav=prev_state),
-            tokens=torch.arange(9, dtype=torch.int32),
-            last_chunk=True,
-            prompt_cache_id="v1",
-            prompt_wav="v1.wav",
-        ),
-    ]
+    prev = SimpleNamespace(token2wav=prev_state)
+    items = [_item(25), _item(25, previous=prev), _item(9, last=True, previous=prev)]
     out = backend.decode_batch(items)
     assert len(out) == 3
     assert cfm_calls == [[50, 50, 24]]
@@ -178,16 +167,7 @@ def test_decode_batch_homogeneous_terminal_rows_keep_exact_path(monkeypatch):
         "_run_flow_ragged_batch",
         staticmethod(lambda *a, **k: pytest.fail("homogeneous terminal rows used ragged Flow")),
     )
-    items = [
-        SimpleNamespace(
-            previous=None,
-            tokens=torch.arange(9, dtype=torch.int32),
-            last_chunk=True,
-            prompt_cache_id="v1",
-            prompt_wav="v1.wav",
-        )
-        for _ in range(2)
-    ]
+    items = [_item(9, last=True) for _ in range(2)]
 
     out = backend.decode_batch(items)
     assert len(out) == 2
@@ -222,22 +202,7 @@ def test_decode_batch_ragged_flow_error_restores_resident_layout(monkeypatch):
         raise RuntimeError("ragged Flow failure")
 
     monkeypatch.setattr(CausalVocoder, "_run_flow_ragged_batch", staticmethod(fail_ragged))
-    items = [
-        SimpleNamespace(
-            previous=None,
-            tokens=torch.arange(25, dtype=torch.int32),
-            last_chunk=False,
-            prompt_cache_id="v1",
-            prompt_wav="v1.wav",
-        ),
-        SimpleNamespace(
-            previous=None,
-            tokens=torch.arange(9, dtype=torch.int32),
-            last_chunk=True,
-            prompt_cache_id="v1",
-            prompt_wav="v1.wav",
-        ),
-    ]
+    items = [_item(25), _item(9, last=True)]
 
     with pytest.raises(RuntimeError, match="ragged Flow failure"):
         backend.decode_batch(items)

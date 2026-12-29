@@ -367,15 +367,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 min_frames = 0
         elif spec_tokens:
             num_spec_tokens = int(getattr(self, "num_spec_tokens", 0) or 0)
-            early_k = int(getattr(self, "_tts_early_first_packet_tokens", 0) or 0)
-            allowed_specs = {num_spec_tokens}
-            if early_k > 1 and early_k - 1 < num_spec_tokens:
-                allowed_specs.add(early_k - 1)
-            spec_lens = {len(v) for v in spec_tokens.values()}
-            uniform_full = (
-                len(spec_tokens) == len(num_scheduled_tokens)
-                and len(spec_lens) == 1
-                and next(iter(spec_lens)) in allowed_specs
+            uniform_full = len(spec_tokens) == len(num_scheduled_tokens) and all(
+                len(v) == num_spec_tokens for v in spec_tokens.values()
             )
             if not uniform_full:
                 # A narrower K-step is not executable: the static-shape decode

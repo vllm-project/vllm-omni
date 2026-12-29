@@ -95,16 +95,7 @@ class OmniMsgpackEncoder:
 
     _DTYPE_STR_CACHE: dict[torch.dtype, str] = {}
     _DIRECT_NUMPY_DTYPES = frozenset(
-        (
-            torch.int64,
-            torch.int32,
-            torch.uint8,
-            torch.float32,
-            torch.float16,
-            torch.int16,
-            torch.int8,
-            torch.bool,
-        )
+        (torch.int64, torch.int32, torch.uint8, torch.float32, torch.float16, torch.int16, torch.int8, torch.bool)
     )
 
     def _encode_tensor(self, tensor: torch.Tensor) -> dict[str, Any]:
@@ -256,18 +247,7 @@ class OmniMsgpackDecoder:
     """
 
     _STR_DTYPE_CACHE: dict[str, torch.dtype] = {}
-    _DIRECT_FROMBUFFER_DTYPES = frozenset(
-        (
-            torch.int64,
-            torch.int32,
-            torch.uint8,
-            torch.float32,
-            torch.float16,
-            torch.int16,
-            torch.int8,
-            torch.bool,
-        )
-    )
+    _DIRECT_FROMBUFFER_DTYPES = OmniMsgpackEncoder._DIRECT_NUMPY_DTYPES
     _OMNI_REQUEST_OUTPUT_FIELDS: frozenset[str] | None = None
 
     def __init__(self):

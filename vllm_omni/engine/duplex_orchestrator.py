@@ -149,7 +149,14 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         # Checkpoint rollback can supersede a running generation without a segment stop.
         # Keep those controls on the direct path so a missing park cannot stall the session.
         capabilities = plugin.capabilities(max_sessions=duplex_session_config.max_sessions)
-        self._stage0_max_inflight_units = 0 if capabilities.supports_rollback_to_checkpoint else 2
+        self._stage0_max_inflight_units = (
+            2
+            if (
+                not capabilities.supports_rollback_to_checkpoint
+                and getattr(plugin, "prefers_stage0_unit_pacing", False) is True
+            )
+            else 0
+        )
         self._stage0_inflight_units: dict[str, int] = {}
         self._stage0_bound_replicas: dict[str, int] = {}
         self._stage0_pending_updates: dict[str, deque[EngineCoreRequest]] = {}
@@ -1135,56 +1142,26 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 pool.bind_request_to_replica(context.request_id, pinned_replica_id)
             route_kwargs: dict[str, Any] = {} if pinned_replica_id is None else {"pinned_replica_id": pinned_replica_id}
             request_state.streaming.enabled = submission.resumable
-            if submission.resumable:
-                prompt_dict = dict(submission.prompt)
-                has_precomputed = (
-                    prompt_dict.get("prompt_token_ids") is not None or prompt_dict.get("prompt_embeds") is not None
+            prompt_dict = dict(submission.prompt)
+            has_precomputed = submission.resumable and (
+                prompt_dict.get("prompt_token_ids") is not None or prompt_dict.get("prompt_embeds") is not None
+            )
+            if has_precomputed:
+                request = build_engine_core_request_from_tokens(
+                    request_id=context.request_id,
+                    prompt=prompt_dict,
+                    params=context.stage_sampling_params,
+                    model_config=self.stage_pools[context.stage_id].stage_vllm_config.model_config,
+                    resumable=True,
                 )
-                if has_precomputed:
-                    request = build_engine_core_request_from_tokens(
-                        request_id=context.request_id,
-                        prompt=prompt_dict,
-                        params=context.stage_sampling_params,
-                        model_config=self.stage_pools[context.stage_id].stage_vllm_config.model_config,
-                        resumable=True,
-                    )
-                else:
-                    # Preserve additional_information (e.g. TTS speaker/model metadata)
-                    # without leaking Stage0's model_intermediate_buffer downstream.
+            else:
+                if submission.resumable:
+                    # Preserve additional_information without leaking Stage0's model_intermediate_buffer downstream.
                     addl_info = prompt_dict.get("additional_information")
                     if isinstance(addl_info, dict):
                         request_state.prompt = {"additional_information": dict(addl_info)}
-                    validation = (
-                        {}
-                        if submission.input_capacity is None
-                        else {"validate_input_tokens": self._input_capacity_validator(submission.input_capacity)}
-                    )
-                    request = await self._build_next_stage_request(
-                        context.request_id,
-                        context.stage_id,
-                        prompt_dict,
-                        context.stage_sampling_params,
-                        resumable=True,
-                        **validation,
-                    )
-                    if self.request_states.get(context.request_id) is not request_state:
-                        raise RuntimeError("duplex request cancelled during input preprocessing")
-                if keeps_window and isinstance(request.model_intermediate_buffer, dict):
-                    duplex = request.model_intermediate_buffer.get("duplex")
-                    if isinstance(duplex, dict):
-                        duplex["session_window_owned"] = context.session_id in self._window_replicas
-                if has_precomputed and submission.input_capacity is not None:
-                    self._input_capacity_validator(submission.input_capacity)(
-                        length_from_prompt_token_ids_or_embeds(request.prompt_token_ids, request.prompt_embeds)
-                    )
-            else:
-                # Keep raw Stage0 prompt (additional_information / multi_modal_data) for
-                # stage input processors via process_engine_inputs. Resumable requests
-                # leave it unset: their prompt is one append with Stage0's duplex
-                # buffer, which the async-chunk prewarm would copy downstream.
-                request_state.prompt = dict(submission.prompt)
-                # Use the ordinary multimodal input processor for turn-model plugins.
-                # Its CPU preprocessing runs off the session/orchestrator event loop.
+                else:
+                    request_state.prompt = dict(submission.prompt)
                 validation = (
                     {}
                     if submission.input_capacity is None
@@ -1193,13 +1170,22 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 request = await self._build_next_stage_request(
                     context.request_id,
                     context.stage_id,
-                    dict(submission.prompt),
+                    prompt_dict,
                     context.stage_sampling_params,
-                    resumable=False,
+                    resumable=submission.resumable,
                     **validation,
                 )
                 if self.request_states.get(context.request_id) is not request_state:
                     raise RuntimeError("duplex request cancelled during input preprocessing")
+            if submission.resumable:
+                if keeps_window and isinstance(request.model_intermediate_buffer, dict):
+                    duplex = request.model_intermediate_buffer.get("duplex")
+                    if isinstance(duplex, dict):
+                        duplex["session_window_owned"] = context.session_id in self._window_replicas
+                if has_precomputed and submission.input_capacity is not None:
+                    self._input_capacity_validator(submission.input_capacity)(
+                        length_from_prompt_token_ids_or_embeds(request.prompt_token_ids, request.prompt_embeds)
+                    )
             request.external_req_id = request.request_id
             mm_features = getattr(request, "mm_features", None)
             if mm_features is not None:
@@ -1225,8 +1211,6 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 elif inflight or rid in self._stage0_pending_updates:
                     replica_id = self._stage0_bound_replicas[rid]
                     pending_queue = self._stage0_pending_updates.setdefault(rid, deque())
-                    if len(pending_queue) >= 64:
-                        raise RuntimeError(f"duplex Stage-0 pending update queue overflow for {rid}")
                     pending_queue.append(request)
                     request_state.stage0_has_video = has_video
                     if inflight < self._stage0_inflight_limit(request_state):

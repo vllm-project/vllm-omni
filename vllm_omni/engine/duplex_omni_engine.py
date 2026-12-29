@@ -409,30 +409,6 @@ class DuplexOmniEngine(AsyncOmniEngine):
             raise DuplexSessionError(str(exc), code="engine_error", session_id=session_id) from exc
         return self._validate_control_result(result, operation=operation, session_id=session_id)
 
-    def _open_session(
-        self,
-        session_id: str,
-        session_config: DuplexSessionConfig,
-        *,
-        output_buffer: DuplexOutputBuffer,
-        timeout: float | None = _DEFAULT_OPEN_TIMEOUT_S,
-        trace_headers: dict[str, str] | None = None,
-    ) -> DuplexControlResultMessage:
-        control_id = uuid.uuid4().hex
-        return self._execute_control(
-            OpenDuplexSessionMessage(
-                control_id=control_id,
-                session_id=session_id,
-                session_config=session_config,
-                output_buffer=output_buffer,
-                trace_headers=capture_trace_headers(trace_headers),
-            ),
-            control_id=control_id,
-            operation="open",
-            session_id=session_id,
-            timeout=timeout,
-        )
-
     async def open_session_async(
         self,
         session_id: str,
@@ -452,26 +428,6 @@ class DuplexOmniEngine(AsyncOmniEngine):
             ),
             control_id=control_id,
             operation="open",
-            session_id=session_id,
-            timeout=timeout,
-        )
-
-    def _close_session(
-        self,
-        session_id: str,
-        *,
-        reason: str = "client_close",
-        timeout: float | None = _DEFAULT_CONTROL_TIMEOUT_S,
-    ) -> DuplexControlResultMessage:
-        control_id = uuid.uuid4().hex
-        return self._execute_control(
-            CloseDuplexSessionMessage(
-                control_id=control_id,
-                session_id=session_id,
-                reason=reason,
-            ),
-            control_id=control_id,
-            operation="close",
             session_id=session_id,
             timeout=timeout,
         )
@@ -538,29 +494,6 @@ class DuplexOmniEngine(AsyncOmniEngine):
             )
         return DuplexActionRecordSet.from_wire(records)
 
-    def _resume_session(
-        self,
-        session_id: str,
-        *,
-        expected_lease_generation: int,
-        control_id: str | None = None,
-        timeout: float | None = _DEFAULT_CONTROL_TIMEOUT_S,
-    ) -> DuplexControlResultMessage:
-        # A caller-supplied id makes the resume replayable: the engine answers
-        # a repeated id with the generation that resume produced.
-        control_id = control_id or uuid.uuid4().hex
-        return self._execute_control(
-            ResumeDuplexSessionMessage(
-                control_id=control_id,
-                session_id=session_id,
-                expected_lease_generation=expected_lease_generation,
-            ),
-            control_id=control_id,
-            operation="resume",
-            session_id=session_id,
-            timeout=timeout,
-        )
-
     async def resume_session_async(
         self,
         session_id: str,
@@ -578,28 +511,6 @@ class DuplexOmniEngine(AsyncOmniEngine):
             ),
             control_id=control_id,
             operation="resume",
-            session_id=session_id,
-            timeout=timeout,
-        )
-
-    def _touch_session(
-        self,
-        session_id: str,
-        *,
-        activity: str,
-        expected_lease_generation: int | None = None,
-        timeout: float | None = _DEFAULT_CONTROL_TIMEOUT_S,
-    ) -> DuplexControlResultMessage:
-        control_id = uuid.uuid4().hex
-        return self._execute_control(
-            TouchDuplexSessionMessage(
-                control_id=control_id,
-                session_id=session_id,
-                activity=activity,
-                expected_lease_generation=expected_lease_generation,
-            ),
-            control_id=control_id,
-            operation="touch",
             session_id=session_id,
             timeout=timeout,
         )

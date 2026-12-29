@@ -110,14 +110,15 @@ def _get_causal_conv1d_ieee_kernel() -> Any:
         y_ptrs = y_ptr + (b_idx * c_out_i64 + m_offs[:, None].to(tl.int64)) * t_dim_i64 + t_offs[None, :].to(tl.int64)
         if has_dual_snake:
             tl.store(y_ptrs, acc, mask=t_out_mask[None, :])
+        if has_dual_snake or has_snake:
             alpha = tl.load(snake_alpha_ptr + m_offs)
             if snake_logscale:
                 alpha = libdevice.exp(alpha)
             inv_alpha = tl.div_rn(1.0, alpha + snake_eps)
             sn = libdevice.sin(acc * alpha[:, None])
-            sq = sn * sn
-            prod = inv_alpha[:, None] * sq
-            acc_s = tl.inline_asm_elementwise(
+            prod = inv_alpha[:, None] * (sn * sn)
+            # Match causal_hift_snake.py exact 0-ULP FP32 mul.rn + add.rn without FMA contraction.
+            acc = tl.inline_asm_elementwise(
                 "add.rn.f32 $0, $1, $2;",
                 "=f,f,f",
                 [acc, prod],
@@ -125,30 +126,14 @@ def _get_causal_conv1d_ieee_kernel() -> Any:
                 is_pure=True,
                 pack=1,
             )
+        if has_dual_snake:
             ys_ptrs = (
                 y_snake_ptr
                 + (b_idx * c_out_i64 + m_offs[:, None].to(tl.int64)) * t_dim_i64
                 + t_offs[None, :].to(tl.int64)
             )
-            tl.store(ys_ptrs, acc_s, mask=t_out_mask[None, :])
+            tl.store(ys_ptrs, acc, mask=t_out_mask[None, :])
         else:
-            if has_snake:
-                alpha = tl.load(snake_alpha_ptr + m_offs)
-                if snake_logscale:
-                    alpha = libdevice.exp(alpha)
-                inv_alpha = tl.div_rn(1.0, alpha + snake_eps)
-                sn = libdevice.sin(acc * alpha[:, None])
-                sq = sn * sn
-                prod = inv_alpha[:, None] * sq
-                # Match causal_hift_snake.py exact 0-ULP FP32 mul.rn + add.rn without FMA contraction.
-                acc = tl.inline_asm_elementwise(
-                    "add.rn.f32 $0, $1, $2;",
-                    "=f,f,f",
-                    [acc, prod],
-                    dtype=tl.float32,
-                    is_pure=True,
-                    pack=1,
-                )
             tl.store(y_ptrs, acc, mask=t_out_mask[None, :])
 
     _TRITON_KERNEL = _causal_conv1d_ieee_kernel
@@ -190,31 +175,9 @@ def _get_packed_weight_koc(conv: nn.Conv1d) -> torch.Tensor | None:
     weight = conv.weight
     if not isinstance(weight, torch.Tensor) or not weight.is_cuda or weight.dtype != torch.float32 or weight.ndim != 3:
         return None
-    is_inf = weight.is_inference()
-    sig = (
-        id(weight),
-        int(weight.data_ptr()),
-        None if is_inf else int(getattr(weight, "_version", -1)),
-        str(weight.device),
-        weight.dtype,
-        tuple(weight.shape),
-    )
-    cached = getattr(conv, "_omni_packed_weight_koc", None)
-    if not is_inf and getattr(conv, "_omni_packed_weight_sig", None) == sig and cached is not None:
-        return cached
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.dit_fused import _cached
 
-    # Inference tensors have no version counter, so an in-place update made in
-    # inference mode cannot invalidate a persistent packed copy.  Repack them
-    # on every use, and query capture state on the weight's device so a graph
-    # pool allocation is never retained on the module.
-    with torch.accelerator.device_index(weight.device.index):
-        is_capturing = torch.cuda.is_current_stream_capturing()
-    with torch.no_grad():
-        packed = weight.detach().permute(2, 0, 1).contiguous()
-    if not is_inf and not is_capturing:
-        conv._omni_packed_weight_sig = sig
-        conv._omni_packed_weight_koc = packed
-    return packed
+    return _cached(conv, "_omni_packed_weight_koc", (weight,), lambda: weight.detach().permute(2, 0, 1).contiguous())
 
 
 def _select_causal_conv_tile(
@@ -477,7 +440,6 @@ def patch_causal_hift_convs(hift: nn.Module) -> int:
         CausalSnake = None
 
     patched = 0
-    patched_conv_ids: set[int] = set()
 
     # 1. Patch ResBlocks (72 CausalConv1d + 36 fused 0-ULP Snake epilogues + 36 fused residual adds).
     for module in hift.modules():
@@ -495,7 +457,6 @@ def patch_causal_hift_convs(hift: nn.Module) -> int:
         for c in (*convs1, *convs2):
             _get_packed_weight_koc(c)
             c._omni_conv_fused = True
-            patched_conv_ids.add(id(c))
         orig_rb_forward = module.forward
 
         def _make_rb_forward(orig_fn):
@@ -520,22 +481,18 @@ def patch_causal_hift_convs(hift: nn.Module) -> int:
                     xt = self_rb.activations1[idx](x) if xt_next is None else xt_next
                     xt_next = None
                     snake_cfg = _extract_eligible_snake(act2, xt, CausalSnake)
-                    if snake_cfg is not None:
-                        out1 = _try_conv_module(
-                            c1,
-                            xt,
-                            snake_alpha=snake_cfg[0],
-                            snake_eps=snake_cfg[1],
-                            snake_logscale=snake_cfg[2],
+                    out1 = (
+                        _try_conv_module(
+                            c1, xt, snake_alpha=snake_cfg[0], snake_eps=snake_cfg[1], snake_logscale=snake_cfg[2]
                         )
-                        if isinstance(out1, torch.Tensor):
-                            xt = out1
-                        else:
-                            out1 = _try_conv_module(c1, xt)
-                            xt = act2(out1 if isinstance(out1, torch.Tensor) else c1(xt))
+                        if snake_cfg is not None
+                        else None
+                    )
+                    if isinstance(out1, torch.Tensor):
+                        xt = out1
                     else:
-                        out1 = _try_conv_module(c1, xt)
-                        xt = act2(out1 if isinstance(out1, torch.Tensor) else c1(xt))
+                        plain = _try_conv_module(c1, xt)
+                        xt = act2(plain if isinstance(plain, torch.Tensor) else c1(xt))
                     if use_dual and idx + 1 < n_layers:
                         next_snake = _extract_eligible_snake(self_rb.activations1[idx + 1], x, CausalSnake)
                         if next_snake is not None:
@@ -562,62 +519,40 @@ def patch_causal_hift_convs(hift: nn.Module) -> int:
         patched += len(convs1) + len(convs2)
 
     # 2. Patch CausalConv1dUpsample (ups.0/1/2) and remaining standalone left CausalConv1d.
-    for module in hift.modules():
-        if id(module) in patched_conv_ids or getattr(module, "_omni_conv_fused", False):
-            continue
-        if (
-            type(module) is CausalConv1dUpsample
-            and getattr(module, "causal_type", "left") == "left"
-            and _is_eligible_left_causal_conv(module)
-        ):
-            _get_packed_weight_koc(module)
-            orig_up_forward = module.forward
-
-            def _make_up_forward(orig_fn):
-                def _fast_up_forward(self_m: nn.Module, x: torch.Tensor, cache: torch.Tensor | None = None):
+    def _make_conv_forward(orig_fn, *, upsample: bool):
+        def _fast_conv_forward(self_m: nn.Module, x: torch.Tensor, cache: torch.Tensor | None = None):
+            if cache is None or (cache.ndim >= 3 and cache.size(2) == 0):
+                if upsample:
                     if (
-                        (cache is None or (cache.ndim >= 3 and cache.size(2) == 0))
-                        and not self_m.training
+                        not self_m.training
                         and not torch.is_grad_enabled()
                         and not torch.compiler.is_compiling()
                         and x.is_cuda
                         and x.dtype == torch.float32
                     ):
                         up_factor = _fused_nearest_upsample_factor(self_m)
-                        if up_factor > 1:
-                            out = _try_conv_module(self_m, x, upsample_factor=up_factor)
-                            if isinstance(out, torch.Tensor):
-                                return out
-                        xu = self_m.upsample(x)
-                        out = _try_conv_module(self_m, xu)
+                        out = _try_conv_module(self_m, x, upsample_factor=up_factor) if up_factor > 1 else None
                         if isinstance(out, torch.Tensor):
                             return out
-                    return orig_fn(x) if cache is None else orig_fn(x, cache)
-
-                return _fast_up_forward
-
-            module.forward = _make_up_forward(orig_up_forward).__get__(module, type(module))
-            module._omni_conv_fused = True
-            patched += 1
-        elif (
-            type(module) is CausalConv1d
-            and getattr(module, "causal_type", None) == "left"
-            and _is_eligible_left_causal_conv(module)
-        ):
-            _get_packed_weight_koc(module)
-            orig_c_forward = module.forward
-
-            def _make_c_forward(orig_fn):
-                def _fast_c_forward(self_m: nn.Module, x: torch.Tensor, cache: torch.Tensor | None = None):
-                    if cache is None or (cache.ndim >= 3 and cache.size(2) == 0):
-                        out = _try_conv_module(self_m, x)
-                        if out is not None:
+                        out = _try_conv_module(self_m, self_m.upsample(x))
+                        if isinstance(out, torch.Tensor):
                             return out
-                    return orig_fn(x) if cache is None else orig_fn(x, cache)
+                else:
+                    out = _try_conv_module(self_m, x)
+                    if out is not None:
+                        return out
+            return orig_fn(x) if cache is None else orig_fn(x, cache)
 
-                return _fast_c_forward
+        return _fast_conv_forward
 
-            module.forward = _make_c_forward(orig_c_forward).__get__(module, type(module))
+    for module in hift.modules():
+        if getattr(module, "_omni_conv_fused", False):
+            continue
+        is_up = type(module) is CausalConv1dUpsample and getattr(module, "causal_type", "left") == "left"
+        is_plain = type(module) is CausalConv1d and getattr(module, "causal_type", None) == "left"
+        if (is_up or is_plain) and _is_eligible_left_causal_conv(module):
+            _get_packed_weight_koc(module)
+            module.forward = _make_conv_forward(module.forward, upsample=is_up).__get__(module, type(module))
             module._omni_conv_fused = True
             patched += 1
 

@@ -372,7 +372,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
-        self._tts_early_first_packet_tokens = int(extra.get("tts_early_first_packet_tokens", 0) or 0)
         self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
@@ -1103,37 +1102,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return
         runnable = [req for req in running if self._request_is_runnable(req)]
         target_spec = num_spec
-        early_k = int(getattr(self, "_tts_early_first_packet_tokens", 0) or 0)
-        if runnable and len(runnable) <= 2 and early_k > 1 and early_k - 1 < num_spec:
-            all_first_onset = True
-            for req in runnable:
-                prompt_len = (
-                    len(req.prompt_token_ids)
-                    if getattr(req, "prompt_token_ids", None) is not None
-                    else int(getattr(req, "num_prompt_tokens", -1))
-                )
-                if int(getattr(req, "num_computed_tokens", 0) or 0) != prompt_len:
-                    all_first_onset = False
-                    break
-                meta = None
-                for attr in ("model_intermediate_buffer", "additional_information"):
-                    raw = getattr(req, attr, None)
-                    if raw is None:
-                        continue
-                    info = raw if isinstance(raw, Mapping) else deserialize_additional_information(raw)
-                    if isinstance(info, Mapping) and isinstance(info.get("meta"), Mapping):
-                        meta = info["meta"]
-                        break
-                if not isinstance(meta, Mapping) or not meta.get("unit_aligned") or not meta.get("turn_start"):
-                    all_first_onset = False
-                    break
-            if all_first_onset:
-                target_spec = early_k - 1
-                logger.info_once(
-                    "[kstep] early first-packet onset active: target_spec=%d (K=%d)",
-                    target_spec,
-                    target_spec + 1,
-                )
         lens = sorted({len(getattr(req, "spec_token_ids", ()) or ()) for req in runnable})
         if not runnable or lens == [target_spec]:
             return

@@ -42,12 +42,10 @@ def _key_fingerprint(state_key: Any) -> str:
 _SEQ_BOUND_CEIL = 4096
 _MAX_NARROW_CACHE_ENTRIES = 128
 _UNROLLED_KSTEP_MAX_ROWS = 32
-_UNROLLED_KSTEP_EXTRA_ROWS: frozenset[int] = frozenset()
-_UNROLLED_KSTEP_MAX_FRAMES = 32
 
 
 def _is_unrolled_kstep_rows(rows: int) -> bool:
-    return 0 < rows <= _UNROLLED_KSTEP_MAX_ROWS or rows in _UNROLLED_KSTEP_EXTRA_ROWS
+    return 0 < rows <= _UNROLLED_KSTEP_MAX_ROWS
 
 
 _TALKER_PREFILL_EXACT_B1_TOKENS: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8)
@@ -448,8 +446,6 @@ def _run_cuda_framewise_step(
             tokens=workspace.tokens[:1].clone(),
             emits=workspace.emits[:1].clone(),
             stops=workspace.stops[:1].clone(),
-            exponential_noise=workspace.exponential_noise,
-            rng_state=workspace.rng_state,
         )
         mini._replay_cursor = torch.zeros((), dtype=torch.long, device=narrow.inputs_embeds.device)
         mini._hidden_frames = narrow.inputs_embeds.new_empty(
@@ -523,10 +519,7 @@ def _run_cuda_unrolled_step(
     capture_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Capture and replay all K Talker frames in one single CUDA graph launch."""
-    from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import (
-        pack_unrolled_stops,
-        select_frame_and_embed,
-    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import select_frame_and_embed
     from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_fused_decode import (
         _is_plain_unquantized_bf16_linear,
         build_talker_fused_decode_plan,
@@ -605,9 +598,8 @@ def _run_cuda_unrolled_step(
                 if emb_w is None or not select_frame_and_embed(narrow, frame + 1, tokens, emb_w):
                     narrow.inputs_embeds.copy_(emb_code0(tokens).reshape(rows, -1))
                     narrow.select(frame + 1)
-        if not pack_unrolled_stops(workspace.stops, stop_out):
-            stop_idx = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
-            stop_out.fill_(float("-inf")).scatter_(1, stop_idx, 0.0)
+        stop_idx = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
+        stop_out.fill_(float("-inf")).scatter_(1, stop_idx, 0.0)
 
     emb_ptr = 0 if emb_w is None else emb_w.data_ptr()
     unrolled_key = (
@@ -725,8 +717,8 @@ def run_cuda_fused_step(
     )
     unrolled = bool(
         framewise
+        and narrow.frames <= 32
         and _is_unrolled_kstep_rows(narrow.rows)
-        and narrow.frames <= _UNROLLED_KSTEP_MAX_FRAMES
         and hasattr(owner, "head_code")
         and hasattr(owner, "emb_code")
         and not getattr(owner, "omni_pooler_payload_include_hidden", False)
@@ -766,10 +758,9 @@ def run_cuda_fused_step(
     )
     if unrolled:
         logger.info_once(
-            "[kstep-cuda-unrolled] Single-launch %d-frame CUDA graph active for B<=%d and B in %s",
+            "[kstep-cuda-unrolled] Single-launch %d-frame CUDA graph active for B<=%d",
             narrow.frames,
             _UNROLLED_KSTEP_MAX_ROWS,
-            tuple(sorted(_UNROLLED_KSTEP_EXTRA_ROWS)),
         )
         out = _run_cuda_unrolled_step(
             narrow,
@@ -1154,9 +1145,6 @@ def _precapture_request_state(owner: Any) -> Iterator[None]:
 
 @dataclass
 class _CapturedTalkerPrefillGraph:
-    b_cap: int
-    t_cap: int
-    seq_bound: int
     block_table_cols: int
     max_num_splits: int
     stream: Any
@@ -1573,9 +1561,6 @@ def _capture_talker_prefill_graphs(runner: Any, owner: Any, hidden_size: int) ->
                 if not isinstance(output, torch.Tensor) or output.shape[0] < t_cap:
                     continue
                 cache[(b_cap, t_cap, seq_bound, device)] = _CapturedTalkerPrefillGraph(
-                    b_cap=b_cap,
-                    t_cap=t_cap,
-                    seq_bound=seq_bound,
                     block_table_cols=int(buf_block_table.shape[1]),
                     max_num_splits=int(getattr(source, "max_num_splits", 0) or 0),
                     stream=stream,
@@ -1633,6 +1618,12 @@ def precapture_talker_kstep_graphs(runner: Any, *, max_rows: int | None = None) 
     if getattr(owner, "_enforce_eager", False):
         return 0
     if getattr(getattr(owner, "config", None), "duplex_talker_nonterminal_graph", False) is not True:
+        return 0
+    # Avoid pushing colocated single-GPU deployments (e.g. 4.5 CI with low
+    # Stage-1 gpu_memory_utilization) past the shared VRAM budget at startup.
+    cache_cfg = getattr(getattr(runner, "vllm_config", None), "cache_config", None)
+    gpu_util = getattr(cache_cfg, "gpu_memory_utilization", None)
+    if isinstance(gpu_util, (int, float)) and gpu_util < 0.20:
         return 0
 
     if (

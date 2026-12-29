@@ -274,25 +274,24 @@ class _PinnedD2HSlabRing:
         with self._lock:
             n = len(self._slabs)
             slot = -1
+            fallback = -1
             # Prefer an already-allocated free slot large enough to avoid live cudaHostAlloc.
             for offset in range(n):
                 idx = (self._cursor + offset) % n
+                if self._in_use[idx]:
+                    continue
+                if fallback < 0:
+                    fallback = idx
                 cand = self._slabs[idx]
-                if not self._in_use[idx] and cand is not None and cand.dtype == dtype and cand.numel() >= numel:
+                if cand is not None and cand.dtype == dtype and cand.numel() >= numel:
                     slot = idx
-                    self._in_use[idx] = True
-                    self._cursor = (idx + 1) % n
                     break
             if slot < 0:
-                for offset in range(n):
-                    idx = (self._cursor + offset) % n
-                    if not self._in_use[idx]:
-                        slot = idx
-                        self._in_use[idx] = True
-                        self._cursor = (idx + 1) % n
-                        break
+                slot = fallback
             if slot < 0:
                 return None
+            self._in_use[slot] = True
+            self._cursor = (slot + 1) % n
             slab = self._slabs[slot]
         try:
             if slab is None or slab.dtype != dtype or slab.numel() < numel:
@@ -638,24 +637,23 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
                 slab_ring=slab_ring,
             )
             if finite_check is not None:
-                if finite_check.is_cuda and PIN_MEMORY and finite_ring is not None and finite_check.numel() == 1:
-                    acquired = finite_ring.acquire(1, finite_check.dtype)
-                    if acquired is not None:
-                        slot, staged_view = acquired
-                        self._finite_slab = _StagedSlab(finite_ring, slot, staged_view)
-                        staged_view.copy_(finite_check.detach().reshape(1), non_blocking=True)
-                        finite_check.record_stream(copy_stream)
-                        self._finite_check_cpu = staged_view
-                    else:
-                        self._finite_check_cpu = _async_copy_tensor(
-                            finite_check, copy_stream=copy_stream, pin_memory=PIN_MEMORY
-                        )
-                else:
-                    self._finite_check_cpu = (
-                        _async_copy_tensor(finite_check, copy_stream=copy_stream, pin_memory=PIN_MEMORY)
-                        if finite_check.is_cuda
-                        else finite_check
+                acquired = (
+                    finite_ring.acquire(1, finite_check.dtype)
+                    if (finite_check.is_cuda and PIN_MEMORY and finite_ring is not None and finite_check.numel() == 1)
+                    else None
+                )
+                if acquired is not None and finite_ring is not None:
+                    slot, staged_view = acquired
+                    self._finite_slab = _StagedSlab(finite_ring, slot, staged_view)
+                    staged_view.copy_(finite_check.detach().reshape(1), non_blocking=True)
+                    finite_check.record_stream(copy_stream)
+                    self._finite_check_cpu = staged_view
+                elif finite_check.is_cuda:
+                    self._finite_check_cpu = _async_copy_tensor(
+                        finite_check, copy_stream=copy_stream, pin_memory=PIN_MEMORY
                     )
+                else:
+                    self._finite_check_cpu = finite_check
             if pending_aux_output is not None:
                 # Generation stages emit no sampled/rejected token IDs.
                 counts = np.zeros(num_reqs, dtype=np.int32)

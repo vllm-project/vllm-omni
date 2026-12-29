@@ -298,17 +298,6 @@ def _codec_config(transfer_manager: Any, *, first_chunk: bool = False) -> tuple[
     return chunk_frames, left_context_frames
 
 
-def _early_first_packet_tokens(transfer_manager: Any) -> int:
-    connector = getattr(transfer_manager, "connector", None)
-    raw_config = getattr(connector, "config", {}) or {}
-    config = raw_config.get("extra", raw_config) if isinstance(raw_config, dict) else {}
-    config = config if isinstance(config, dict) else {}
-    early_first_tokens = int(config.get("tts_early_first_packet_tokens", 0) or 0)
-    if early_first_tokens < 0:
-        raise ValueError(f"Invalid MiniCPM-o early first-packet token count: {early_first_tokens}")
-    return early_first_tokens
-
-
 def _request_intermediate_section(request: object, section: str) -> dict[str, object]:
     merged: dict[str, object] = {}
     for attribute in ("additional_information", "model_intermediate_buffer"):
@@ -453,9 +442,6 @@ def tts2code2wav_async_chunk(
     is_finished: bool = False,
     *,
     unit_aligned: bool = False,
-    _preextracted_delta: list[int] | None = None,
-    _codec_cfg: tuple[int, int] | None = None,
-    _early_first_tokens: int | None = None,
 ) -> OmniPayloadStruct | None:
     """Stream request-owned MiniCPM-o codec windows to Code2Wav."""
     external_id = getattr(request, "external_req_id", None)
@@ -573,9 +559,7 @@ def tts2code2wav_async_chunk(
         container[_MINICPMO45_ASYNC_STATE] = state
 
     pending = state["pending"]
-    delta = (
-        _preextracted_delta if _preextracted_delta is not None else _extract_codec_delta(multimodal_output, request_id)
-    )
+    delta = _extract_codec_delta(multimodal_output, request_id)
     pending.extend(delta)
     pending_text_utf8 = state.get("pending_text_utf8")
     if pending_text_utf8 is None:
@@ -610,37 +594,24 @@ def tts2code2wav_async_chunk(
     if finished and condition_key is not None:
         record["last_closed_condition"] = condition_key
     is_first_unit_chunk = unit_aligned and not state["codec_end"]
-    if _codec_cfg is None or is_first_unit_chunk:
-        chunk_frames, left_context_frames = _codec_config(transfer_manager, first_chunk=is_first_unit_chunk)
-    else:
-        chunk_frames, left_context_frames = _codec_cfg
-    early_first_tokens = (
-        _early_first_packet_tokens(transfer_manager) if _early_first_tokens is None else _early_first_tokens
-    )
+    chunk_frames, left_context_frames = _codec_config(transfer_manager, first_chunk=is_first_unit_chunk)
     flush_pending = finished
     if live:
         last_chunk = bool(flush_pending and live_turn_end)
     else:
         last_chunk = bool(flush_pending and (not native_duplex or turn_end or speech_flush))
-    early_first_flush = False
     if unit_aligned:
         left_context_frames = 0
-        early_first_flush = (
-            early_first_tokens > 0
-            and not flush_pending
-            and int(state["codec_end"]) == 0
-            and len(pending) >= early_first_tokens
-        )
-        if not flush_pending and not early_first_flush:
+        if not flush_pending:
             if not native_duplex or live or not 13 <= chunk_frames < MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK - 1:
                 return None
             if state.get("sent_partial"):
                 return None
             if len(pending) >= chunk_frames:
                 state["sent_partial"] = True
-        elif flush_pending:
+        else:
             state.pop("sent_partial", None)
-    if not flush_pending and not early_first_flush and len(pending) < chunk_frames:
+    if not flush_pending and len(pending) < chunk_frames:
         return None
 
     # Native duplex may hold a sub-minimum tail across a segment boundary until
@@ -654,7 +625,7 @@ def tts2code2wav_async_chunk(
         and not last_chunk
         and 0 < len(pending) < _MINICPMO45_MIN_STREAM_BODY_FRAMES
     )
-    new_token_count = 0 if hold_short_unit else (len(pending) if (flush_pending or early_first_flush) else chunk_frames)
+    new_token_count = 0 if hold_short_unit else (len(pending) if flush_pending else chunk_frames)
     new_codes = pending[:new_token_count]
     del pending[:new_token_count]
     codec_start = int(state["codec_end"])
@@ -766,144 +737,6 @@ def tts2code2wav_async_chunk(
         record["chunk_seq"] = 0
         _drop_codec_state(transfer_manager, request_id)
     return payload
-
-
-_CODEC_D2H_PIN_LOCK = threading.Lock()
-_CODEC_D2H_PIN_BUF: torch.Tensor | None = None
-
-
-def prewarm_codec_delta_d2h_pin(min_elements: int = 4096) -> None:
-    """Pre-allocate the shared pinned codec D2H scratch buffer at startup."""
-    global _CODEC_D2H_PIN_BUF
-    if not torch.cuda.is_available() or torch.version.hip is not None:
-        return
-    with _CODEC_D2H_PIN_LOCK:
-        if _CODEC_D2H_PIN_BUF is None or int(_CODEC_D2H_PIN_BUF.numel()) < min_elements:
-            with torch.inference_mode(False):
-                _CODEC_D2H_PIN_BUF = torch.empty(min_elements, dtype=torch.long, pin_memory=True)
-
-
-def _batch_extract_codec_deltas(
-    pooling_outputs: Sequence[Any],
-    requests: Sequence[Any],
-) -> list[list[int] | None]:
-    """Coalesce device-to-host copies of per-request codec deltas across a step."""
-    deltas: list[list[int] | None] = [None] * len(pooling_outputs)
-    by_device: dict[torch.device, list[tuple[int, bool, torch.Tensor]]] = {}
-    audio_rows: dict[int, torch.Tensor] = {}
-    masks: dict[int, torch.Tensor] = {}
-
-    for idx, (output, request) in enumerate(zip(pooling_outputs, requests, strict=True)):
-        if not isinstance(output, Mapping):
-            continue
-        external_id = getattr(request, "external_req_id", None)
-        request_id = str(external_id if external_id is not None else getattr(request, "request_id", None))
-        if not _codec_route_matches(output, request_id):
-            continue
-        audio, valid = _codec_fields(output)
-        if not isinstance(audio, torch.Tensor) or (valid is not None and not isinstance(valid, torch.Tensor)):
-            continue
-        if audio.device.type == "cpu" and (valid is None or valid.device.type == "cpu"):
-            if audio.numel() == 0 and (valid is None or valid.numel() == 0):
-                deltas[idx] = []
-            continue
-        if valid is not None:
-            if not valid.numel() or audio.numel() % valid.numel():
-                # Let the scalar path handle empty prefill and report malformed rows per request.
-                continue
-            mask = valid.detach().reshape(-1).bool()
-            if mask.device.type == "cpu":
-                masks[idx] = mask
-            else:
-                by_device.setdefault(mask.device, []).append((idx, True, mask.long()))
-        flat = audio.detach().reshape(-1).long()
-        if flat.device.type == "cpu":
-            audio_rows[idx] = flat
-        else:
-            by_device.setdefault(flat.device, []).append((idx, False, flat))
-
-    for dev, entries in by_device.items():
-        combined_dev = entries[0][2] if len(entries) == 1 else torch.cat([tensor for _, _, tensor in entries])
-        if dev.type == "cuda" and torch.version.hip is None:
-            global _CODEC_D2H_PIN_BUF
-            n_elems = int(combined_dev.numel())
-            with _CODEC_D2H_PIN_LOCK:
-                pin_buf = _CODEC_D2H_PIN_BUF
-                if pin_buf is None or int(pin_buf.numel()) < n_elems:
-                    with torch.inference_mode(False):
-                        pin_buf = torch.empty(max(n_elems, 4096), dtype=torch.long, pin_memory=True)
-                    _CODEC_D2H_PIN_BUF = pin_buf
-                combined = pin_buf[:n_elems]
-                combined.copy_(combined_dev, non_blocking=False)
-                combined_np = combined.numpy()
-                offset = 0
-                for idx, is_mask, tensor in entries:
-                    end = offset + int(tensor.numel())
-                    if is_mask:
-                        masks[idx] = combined_np[offset:end].astype(bool, copy=True)
-                    else:
-                        audio_rows[idx] = combined_np[offset:end].copy()
-                    offset = end
-        else:
-            combined = combined_dev.cpu()
-            offset = 0
-            for idx, is_mask, tensor in entries:
-                end = offset + tensor.numel()
-                if is_mask:
-                    masks[idx] = combined[offset:end].bool()
-                else:
-                    audio_rows[idx] = combined[offset:end]
-                offset = end
-
-    for idx, audio in audio_rows.items():
-        mask = masks.get(idx)
-        if isinstance(audio, torch.Tensor):
-            if mask is not None:
-                mask_t = mask if isinstance(mask, torch.Tensor) else torch.from_numpy(mask)
-                if not bool(mask_t.all()):
-                    audio = audio.reshape(mask_t.numel(), -1)[mask_t].reshape(-1)
-            deltas[idx] = audio.tolist()
-        else:
-            if mask is not None:
-                mask_np = mask.numpy() if isinstance(mask, torch.Tensor) else mask
-                if not bool(mask_np.all()):
-                    audio = audio.reshape(mask_np.size, -1)[mask_np].reshape(-1)
-            deltas[idx] = audio.tolist()
-    return deltas
-
-
-def tts2code2wav_async_chunk_batch(
-    transfer_manager: Any,
-    pooling_outputs: list[Any],
-    requests: list[Any],
-    is_finished: list[bool],
-    *,
-    unit_aligned: bool = False,
-) -> list[OmniPayloadStruct | Exception | None]:
-    """Batch-coalesced peer of ``tts2code2wav_async_chunk`` (one D2H per device per step)."""
-    if not (len(pooling_outputs) == len(requests) == len(is_finished)):
-        raise ValueError("batch codec inputs must have identical lengths")
-    deltas = _batch_extract_codec_deltas(pooling_outputs, requests)
-    codec_cfg = _codec_config(transfer_manager)
-    early_first_tokens = _early_first_packet_tokens(transfer_manager)
-    payloads: list[OmniPayloadStruct | Exception | None] = []
-    for pooling_output, request, finished, delta in zip(pooling_outputs, requests, is_finished, deltas):
-        try:
-            payloads.append(
-                tts2code2wav_async_chunk(
-                    transfer_manager=transfer_manager,
-                    multimodal_output=pooling_output,
-                    request=request,
-                    is_finished=finished,
-                    unit_aligned=unit_aligned,
-                    _preextracted_delta=delta,
-                    _codec_cfg=codec_cfg,
-                    _early_first_tokens=early_first_tokens,
-                )
-            )
-        except OmniClientError as exc:
-            payloads.append(exc)
-    return payloads
 
 
 def tts2code2wav_full_payload(

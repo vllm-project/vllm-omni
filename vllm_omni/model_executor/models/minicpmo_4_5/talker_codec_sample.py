@@ -52,10 +52,7 @@ _SAMPLING_EPS = 1e-5
 _FUSED_PRELUDE_OK = True
 _FUSED_PRELUDE_WARMED = False
 _CUDA_FUSED_PRELUDE_OK = True
-_CUDA_STATE_ADVANCE_OK = True
 _CUDA_FUSED_PRELUDE_WARMED = False
-_CUDA_KSTEP_CONTROLS_OK = True
-_CUDA_KSTEP_CONTROLS_WARMED = False
 _PRELUDE_BLOCK = 1024
 
 # Engine step 7d (top-k + top-p) runs as one Triton kernel on NPU when both
@@ -122,53 +119,6 @@ try:  # Triton is optional; unsupported backends keep the eager prologue.
         x = tl.where(x < 0.0, x * alpha, tl.div_rn(x, alpha))
         x = tl.div_rn(x, temp)
         tl.store(out_ptr + row * vocab_size + offs, x, mask=mask)
-
-    @triton.jit
-    def _cuda_codec_state_advance_kernel(
-        hist_in_ptr,
-        hlen_in_ptr,
-        step_in_ptr,
-        max_ptr,
-        fin_in_ptr,
-        sampled_ptr,
-        hist_out_ptr,
-        hlen_out_ptr,
-        step_out_ptr,
-        fin_out_ptr,
-        emit_out_ptr,
-        eos_id: tl.constexpr,
-        ignore_eos: tl.constexpr,
-        hist_len: tl.constexpr,
-    ):
-        """Single-block exact B=1 codec device-state transition (0-ULP)."""
-        sampled = tl.load(sampled_ptr).to(tl.int32)
-        fin_in = tl.load(fin_in_ptr) != 0
-        step_in = tl.load(step_in_ptr).to(tl.int32)
-        max_tok = tl.load(max_ptr).to(tl.int32)
-        hlen_in = tl.load(hlen_in_ptr).to(tl.int32)
-
-        active = ~fin_in
-        next_step = tl.where(active, step_in + 1, step_in)
-        is_eos = False if ignore_eos else (sampled == eos_id)
-        reached_limit = active & (next_step >= max_tok)
-        fin_out = fin_in | is_eos | reached_limit
-        emit = active & (~is_eos) & (~reached_limit)
-
-        idx = tl.arange(0, hist_len)
-        cur_h = tl.load(hist_in_ptr + idx).to(tl.int32)
-        shift_src = tl.minimum(idx + 1, hist_len - 1)
-        shifted = tl.where(idx < hist_len - 1, tl.load(hist_in_ptr + shift_src).to(tl.int32), sampled)
-        append_at = tl.maximum(0, tl.minimum(hlen_in, hist_len - 1))
-        appended = tl.where(idx == append_at, sampled, cur_h)
-        cand = tl.where(hlen_in >= hist_len, shifted, appended)
-        new_h = tl.where(emit, cand, cur_h)
-
-        tl.store(hist_out_ptr + idx, new_h)
-        new_hlen = tl.minimum(hlen_in + emit.to(tl.int32), hist_len)
-        tl.store(hlen_out_ptr, new_hlen)
-        tl.store(step_out_ptr, next_step)
-        tl.store(fin_out_ptr, fin_out.to(tl.int8))
-        tl.store(emit_out_ptr, emit.to(tl.int8))
 
     @triton.jit
     def _rep_pen_temp_kernel(
@@ -355,52 +305,6 @@ try:  # Triton is optional; unsupported backends keep the eager prologue.
         token = tl.argmax(r, 0, tie_break_left=True)
         tl.store(output, token.to(tl.int64))
         tl.store(valid, legal)
-
-    @triton.jit
-    def _cuda_sample_kstep_controls_kernel(
-        logits_ptr,
-        stride0,
-        stride1,
-        cu_num_logits_ptr,
-        seq_lens_ptr,
-        idx_mapping_ptr,
-        prefill_len_ptr,
-        packed_ptr,
-        num_sampled_ptr,
-        num_rejected_ptr,
-        total_rows,
-        width: tl.constexpr,
-        block: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        pos = tl.arange(0, block)
-        in_width = pos < width
-
-        start = tl.load(cu_num_logits_ptr + row).to(tl.int64)
-        end = tl.load(cu_num_logits_ptr + row + 1).to(tl.int64)
-        length = (end - start).to(tl.int32)
-
-        req_state_idx = tl.load(idx_mapping_ptr + row).to(tl.int64)
-        seq_len = tl.load(seq_lens_ptr + row).to(tl.int32)
-        prefill_len = tl.load(prefill_len_ptr + req_state_idx).to(tl.int32)
-        is_chunked_prefilling = seq_len < prefill_len
-
-        valid = in_width & (pos < length)
-        idx = tl.minimum(start + pos.to(tl.int64), total_rows - 1)
-        l0 = tl.load(logits_ptr + idx * stride0, mask=in_width, other=0.0)
-        l1 = tl.load(logits_ptr + idx * stride0 + stride1, mask=in_width, other=0.0)
-        ctrl = tl.where(l1 > l0, 1, 0).to(tl.int32)
-
-        stops = valid & (ctrl == 1)
-        first_stop = tl.min(tl.where(stops, pos, width), axis=0)
-        counts = tl.minimum(length, first_stop + 1)
-        num_sampled = tl.where(is_chunked_prefilling, 0, counts)
-        num_rejected = tl.where(is_chunked_prefilling, 0, length - num_sampled)
-
-        out_val = tl.where(pos < num_sampled, ctrl, -1)
-        tl.store(packed_ptr + row * width + pos, out_val, mask=in_width)
-        tl.store(num_sampled_ptr + row, num_sampled)
-        tl.store(num_rejected_ptr + row, num_rejected)
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover - triton missing/CPU
@@ -871,16 +775,15 @@ class TalkerCudaKStepState:
         return self.last_tokens
 
 
-_SCALAR_I32_PINNED_BUFFERS: dict[int, tuple[list[PinnedHostBuffer], list[int]]] = {}
+_SCALAR_I32_PINNED_BUFFERS: dict[int, PinnedHostBuffer] = {}
 _SCALAR_I32_RING_SLOTS = 8
 
 
-def _get_scalar_i32_ring(device_idx: int) -> tuple[list[PinnedHostBuffer], list[int]]:
-    entry = _SCALAR_I32_PINNED_BUFFERS.get(device_idx)
-    if entry is None:
-        entry = ([PinnedHostBuffer() for _ in range(_SCALAR_I32_RING_SLOTS)], [0])
-        _SCALAR_I32_PINNED_BUFFERS[device_idx] = entry
-    return entry
+def _get_scalar_i32_ring(device_idx: int) -> PinnedHostBuffer:
+    buf = _SCALAR_I32_PINNED_BUFFERS.get(device_idx)
+    if buf is None:
+        buf = _SCALAR_I32_PINNED_BUFFERS[device_idx] = PinnedHostBuffer(slots=_SCALAR_I32_RING_SLOTS)
+    return buf
 
 
 def prewarm_scalar_i32_pinned_buffers(device: torch.device) -> None:
@@ -888,10 +791,7 @@ def prewarm_scalar_i32_pinned_buffers(device: torch.device) -> None:
     if device.type != "cuda" or torch.version.hip is not None or torch.cuda.is_current_stream_capturing():
         return
     idx = device.index if device.index is not None else torch.accelerator.current_device_index()
-    ring, _ = _get_scalar_i32_ring(idx)
-    for buf in ring:
-        with buf.stage((3,), torch.int32, device, min_elements=16):
-            pass
+    _get_scalar_i32_ring(idx).prewarm(16, torch.int32, device, count=_SCALAR_I32_RING_SLOTS)
 
 
 def _stage_owned_i32_scalars(values: tuple[int, int, int], device: torch.device) -> torch.Tensor:
@@ -899,28 +799,7 @@ def _stage_owned_i32_scalars(values: tuple[int, int, int], device: torch.device)
     if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
         return index_to_device(values, device, dtype=torch.int32)
     idx = device.index if device.index is not None else torch.accelerator.current_device_index()
-    ring, cursor_box = _get_scalar_i32_ring(idx)
-    n_ring = len(ring)
-    start = cursor_box[0]
-    chosen = -1
-    for off in range(n_ring):
-        cand = (start + off) % n_ring
-        cbuf = ring[cand]
-        hbuf = cbuf._host
-        done = cbuf._done
-        if hbuf is not None and hbuf.dtype == torch.int32 and hbuf.numel() >= 3 and (done is None or done.query()):
-            chosen = cand
-            break
-    if chosen < 0:
-        chosen = start
-        for off in range(n_ring):
-            cand = (start + off) % n_ring
-            done = ring[cand]._done
-            if done is None or done.query():
-                chosen = cand
-                break
-    buf = ring[chosen]
-    cursor_box[0] = (chosen + 1) % n_ring
+    buf = _get_scalar_i32_ring(idx)
     out = torch.empty((len(values),), dtype=torch.int32, device=device)
     with buf.stage((len(values),), torch.int32, device, min_elements=16) as host_view:
         host_view[0] = values[0]
@@ -945,8 +824,7 @@ def make_device_state(
         history[0, : recent.numel()].copy_(recent)
     if codes.is_cuda:
         # Pack the 3 scalar setup ints into one reusable pinned non-blocking H2D
-        # upload instead of per-call cudaHostAlloc or blocking pageable copies,
-        # and omit rep_counts when the CUDA fused prelude bypasses it.
+        # upload instead of per-call cudaHostAlloc or blocking pageable copies.
         scalars = _stage_owned_i32_scalars((int(recent.numel()), int(step), int(max_tokens)), codes.device)
         finished_t = torch.full((1,), bool(finished), dtype=torch.bool, device=codes.device)
         rep_counts = (
@@ -972,101 +850,6 @@ def make_device_state(
         full_bins=full_bins,
         rep_counts=torch.zeros((1, VOCAB_SIZE), dtype=torch.float32, device=codes.device),
     )
-
-
-def sample_kstep_controls_cuda(
-    logits: torch.Tensor,
-    cu_num_logits: torch.Tensor,
-    seq_lens: torch.Tensor,
-    idx_mapping: torch.Tensor,
-    prefill_len: torch.Tensor,
-    width: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Fused single-kernel K-step control packing + num_sampled/num_rejected on CUDA."""
-    global _CUDA_KSTEP_CONTROLS_OK
-    if (
-        not _CUDA_KSTEP_CONTROLS_OK
-        or not _HAS_TRITON
-        or not logits.is_cuda
-        or torch.version.hip is not None
-        or logits.ndim != 2
-        or logits.shape[1] != 2
-        or logits.shape[0] <= 0
-        or width <= 0
-        or width > 256
-    ):
-        return None
-    device = logits.device
-    num_reqs = int(idx_mapping.shape[0])
-    if (
-        num_reqs <= 0
-        or not cu_num_logits.is_cuda
-        or cu_num_logits.device != device
-        or not cu_num_logits.is_contiguous()
-        or cu_num_logits.shape[0] != num_reqs + 1
-        or not seq_lens.is_cuda
-        or seq_lens.device != device
-        or not seq_lens.is_contiguous()
-        or seq_lens.shape[0] < num_reqs
-        or not idx_mapping.is_cuda
-        or idx_mapping.device != device
-        or not idx_mapping.is_contiguous()
-        or not prefill_len.is_cuda
-        or prefill_len.device != device
-        or not prefill_len.is_contiguous()
-    ):
-        return None
-    packed = torch.empty((num_reqs, width), dtype=torch.int32, device=device)
-    num_sampled = torch.empty((num_reqs,), dtype=seq_lens.dtype, device=device)
-    num_rejected = torch.empty((num_reqs,), dtype=seq_lens.dtype, device=device)
-    block = triton.next_power_of_2(width)
-    try:
-        with torch.accelerator.device_index(device.index):
-            _cuda_sample_kstep_controls_kernel[(num_reqs,)](
-                logits,
-                logits.stride(0),
-                logits.stride(1),
-                cu_num_logits,
-                seq_lens,
-                idx_mapping,
-                prefill_len,
-                packed,
-                num_sampled,
-                num_rejected,
-                int(logits.shape[0]),
-                width=int(width),
-                block=block,
-                num_warps=1,
-            )
-    except Exception as exc:
-        _CUDA_KSTEP_CONTROLS_OK = False
-        logger.warning("fused CUDA K-step control sampler disabled after a kernel failure: %s", exc)
-        return None
-    return packed, num_sampled, num_rejected
-
-
-def warmup_kstep_controls(device: torch.device, width: int) -> None:
-    """Precompile the K-step control packing Triton kernel outside live serving."""
-    global _CUDA_KSTEP_CONTROLS_WARMED
-    if (
-        _CUDA_KSTEP_CONTROLS_WARMED
-        or not _CUDA_KSTEP_CONTROLS_OK
-        or not _HAS_TRITON
-        or device.type != "cuda"
-        or torch.version.hip is not None
-        or width <= 0
-        or width > 256
-    ):
-        return
-    if torch.cuda.is_current_stream_capturing():
-        return
-    _CUDA_KSTEP_CONTROLS_WARMED = True
-    logits = torch.zeros((max(1, width), 2), dtype=torch.float32, device=device)
-    cu = torch.tensor([0, max(1, width)], dtype=torch.int32, device=device)
-    seq_lens = torch.tensor([max(1, width)], dtype=torch.int32, device=device)
-    idx_map = torch.tensor([0], dtype=torch.int32, device=device)
-    prefill_len = torch.tensor([1], dtype=torch.int32, device=device)
-    sample_kstep_controls_cuda(logits, cu, seq_lens, idx_map, prefill_len, int(width))
 
 
 def _stop_id_tuple(eos_token_id: int, min_tokens_stop_ids: tuple[int, ...]) -> tuple[int, ...]:
@@ -1334,78 +1117,6 @@ def _cuda_censor_rep_pen_temp_fused(
     return out
 
 
-def _cuda_codec_state_advance_fused(
-    state: TalkerCodecDeviceState,
-    sampled_token: torch.Tensor,
-    *,
-    eos_token_id: int,
-    ignore_eos: bool,
-) -> TalkerCodecSampleResult | None:
-    """Single-kernel B=1 CUDA codec device-state transition (0-ULP)."""
-    global _CUDA_STATE_ADVANCE_OK
-    if (
-        not _CUDA_STATE_ADVANCE_OK
-        or not _HAS_TRITON
-        or not sampled_token.is_cuda
-        or torch.version.hip is not None
-        or state.full_bins is not None
-        or not state.history.is_cuda
-        or state.history.device != sampled_token.device
-        or not state.history.is_contiguous()
-        or state.history.shape != (1, HISTORY_WINDOW)
-        or state.history.dtype not in (torch.int32, torch.int64)
-        or state.history_len.device != sampled_token.device
-        or state.history_len.numel() != 1
-        or state.step.device != sampled_token.device
-        or state.step.numel() != 1
-        or state.max_tokens.device != sampled_token.device
-        or state.max_tokens.numel() != 1
-        or state.finished.device != sampled_token.device
-        or state.finished.numel() != 1
-        or state.finished.dtype != torch.bool
-    ):
-        return None
-    sampled = sampled_token.reshape(1).to(torch.int32)
-    hist_out = torch.empty_like(state.history)
-    hlen_out = torch.empty_like(state.history_len)
-    step_out = torch.empty_like(state.step)
-    fin_out = torch.empty_like(state.finished)
-    emit_out = torch.empty_like(state.finished)
-    try:
-        with torch.accelerator.device_index(sampled.device.index):
-            _cuda_codec_state_advance_kernel[(1,)](
-                state.history,
-                state.history_len,
-                state.step,
-                state.max_tokens,
-                state.finished,
-                sampled,
-                hist_out,
-                hlen_out,
-                step_out,
-                fin_out,
-                emit_out,
-                eos_id=int(eos_token_id),
-                ignore_eos=bool(ignore_eos),
-                hist_len=HISTORY_WINDOW,
-                num_warps=1,
-            )
-    except Exception as exc:
-        _CUDA_STATE_ADVANCE_OK = False
-        logger.warning("fused CUDA talker codec state advance disabled after a kernel failure: %s", exc)
-        return None
-    next_state = TalkerCodecDeviceState(
-        hist_out,
-        hlen_out,
-        step_out,
-        state.max_tokens,
-        fin_out,
-        state.full_bins,
-        state.rep_counts,
-    )
-    return TalkerCodecSampleResult(sampled_token=sampled, state=next_state, emit=emit_out)
-
-
 def warmup_fused_prelude(device: torch.device, enabled: bool = True) -> None:
     """Compile the fused kernel once, before any graph capture.
 
@@ -1421,9 +1132,7 @@ def warmup_fused_prelude(device: torch.device, enabled: bool = True) -> None:
     if not enabled or not _HAS_TRITON:
         return
     if device.type == "cuda" and torch.version.hip is None:
-        if _CUDA_FUSED_PRELUDE_WARMED:
-            return
-        if torch.cuda.is_current_stream_capturing():
+        if _CUDA_FUSED_PRELUDE_WARMED or torch.cuda.is_current_stream_capturing():
             return
         _CUDA_FUSED_PRELUDE_WARMED = True
         state = TalkerCodecDeviceState(
@@ -1446,8 +1155,6 @@ def warmup_fused_prelude(device: torch.device, enabled: bool = True) -> None:
                 eos_token_id=VOCAB_SIZE - 1,
                 eos_window_masked=eos_wm,
             )
-        sample_tok = torch.zeros(1, dtype=torch.int32, device=device)
-        _cuda_codec_state_advance_fused(state, sample_tok, eos_token_id=VOCAB_SIZE - 1, ignore_eos=False)
         return
     if _FUSED_PRELUDE_WARMED or device.type != "npu":
         return
@@ -1797,15 +1504,6 @@ def codec_sample_result(
     stop_token_ids: tuple[int, ...] = (),
 ) -> TalkerCodecSampleResult:
     """Advance device state and retain the device-side emit decision."""
-    if not stop_token_ids or (not ignore_eos and all(int(sid) == int(eos_token_id) for sid in stop_token_ids)):
-        fused = _cuda_codec_state_advance_fused(
-            state,
-            sampled_token,
-            eos_token_id=eos_token_id,
-            ignore_eos=ignore_eos,
-        )
-        if fused is not None:
-            return fused
     sampled = sampled_token.reshape(1).to(torch.int32)
     is_eos, is_stop = _classify_stop(
         sampled,

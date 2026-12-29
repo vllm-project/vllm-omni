@@ -349,6 +349,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         self._bundled_zh_ref_cache: dict[str, tuple[_FileVersion, str]] = {}
         self._bundled_zh_ref_inflight: dict[tuple[int, str, _FileVersion], _BundledRefFlight] = {}
         self._capabilities_cache: dict[int, DuplexCapabilities] = {}
+        self.prefers_stage0_unit_pacing = True
 
     def create_session_state(self):
         return replace(super().create_session_state(), audio_buffer=_MiniCPMO55PcmAppendBuffer())
@@ -393,6 +394,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         opts, opts_full_dump, opts_sampling_dump = _parse_options_bundle(config, defaults)
         if config.extra_body.get("realtime_tools") and not opts.slot_protocol:
             raise DuplexRuntimeConfigError("Function calling requires the slot protocol")
+        used_bundled_zh_ref = False
         if (
             config.ref_audio is None
             and "ref_audio" not in config.extra_body
@@ -405,7 +407,10 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
                 uri = await _bundled_zh_ref(model_ref, self._bundled_zh_ref_cache, self._bundled_zh_ref_inflight)
                 if uri is not None:
                     config = replace(config, ref_audio=uri)
+                    used_bundled_zh_ref = True
         runtime = await super().prepare_runtime_config(config, model_config=model_config)
+        if used_bundled_zh_ref:
+            runtime["duplex_default_reference"] = True
         return _apply_options(runtime, opts, full_dump=opts_full_dump, sampling_dump=opts_sampling_dump)
 
     async def _prepare_first_append_context(
@@ -464,17 +469,28 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         self, payload: dict[str, object], runtime_config: Mapping[str, object]
     ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
         audio = payload_audio(payload)
-        if TOOLS not in runtime_config or payload.get("format") != "pcm_f32le" or not isinstance(audio, str):
+        is_raw = isinstance(audio, (bytes, bytearray, memoryview))
+        if (
+            TOOLS not in runtime_config
+            or payload.get("format") != "pcm_f32le"
+            or not (is_raw or isinstance(audio, str))
+        ):
             return (), payload
         unit_bytes = _AUDIO_UNIT_SAMPLES * PCM_F32LE_BYTES_PER_SAMPLE
-        if (base64_decoded_size(audio) or 0) <= unit_bytes:
-            return (), payload
-        raw = decode_pcm_f32le_base64(audio, check_finite=False)
+        if is_raw:
+            raw = bytes(audio)
+            if len(raw) <= unit_bytes:
+                return (), payload
+        else:
+            assert isinstance(audio, str)
+            if (base64_decoded_size(audio) or 0) <= unit_bytes:
+                return (), payload
+            raw = decode_pcm_f32le_base64(audio, check_finite=False)
         units = []
         unit_pcm_bytes = payload.get("unit_pcm_bytes")
         for start in range(0, len(raw), unit_bytes):
             chunk = raw[start : start + unit_bytes].ljust(unit_bytes, b"\0")
-            part = {**payload, "audio": pybase64.b64encode(chunk).decode("ascii")}
+            part = {**payload, "audio": chunk if is_raw else pybase64.b64encode(chunk).decode("ascii")}
             part.pop("data", None)
             if isinstance(unit_pcm_bytes, list):
                 part["unit_pcm_bytes"] = [unit_pcm_bytes[len(units)]]

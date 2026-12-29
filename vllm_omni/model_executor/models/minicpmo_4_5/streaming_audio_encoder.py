@@ -9,7 +9,7 @@ import itertools
 import math
 import threading
 import weakref
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field
@@ -133,8 +133,8 @@ if HAS_TRITON:
 
 
 if HAS_TRITON:
-    from vllm_omni.model_executor.models.minicpmo_5_5.vit_merger_fused import (
-        _fused_add_layernorm_kernel as _fused_whisper_add_ln_kernel,
+    from vllm_omni.model_executor.models.minicpmo_4_5.ops.fused_residual_layer_norm import (
+        fused_add_layernorm as _fused_whisper_add_ln_op,
     )
 
     @triton.jit
@@ -1369,19 +1369,7 @@ class StreamingAudioGraphEncoder:
             for t in (res, add, out)
         ):
             raise ValueError("Invalid Whisper fused residual or layer norm layout")
-        n_rows = res.numel() // d
-        _fused_whisper_add_ln_kernel[(n_rows,)](
-            res,
-            add,
-            ln.weight,
-            ln.bias,
-            out,
-            n_rows,
-            d_dim=d,
-            block_d=triton.next_power_of_2(d),
-            eps=float(ln.eps),
-            num_warps=4 if d <= 1024 else 8,
-        )
+        _fused_whisper_add_ln_op(res, add, ln, out)
 
     def _forward_paged(self, mel: torch.Tensor, position_ids: torch.Tensor, *, is_chunk0: bool) -> torch.Tensor:
         assert self._paged_k_pool is not None and self._paged_v_pool is not None and self._paged_q_buf is not None
@@ -1600,19 +1588,25 @@ class StreamingAudioGraphEncoder:
         # Overlapping Whisper and SigLIP replays must not alias graph intermediates.
         pool = None if self.isolated_pool else current_platform.get_global_graph_pool()
         current_stream = torch.cuda.current_stream(self.device)
-        for key in itertools.product(sdpa_batch_sizes, self.cache_buckets):
-            views = self._views(*key)
+
+        def _capture_one(fn: Callable[[], torch.Tensor]) -> tuple[torch.cuda.CUDAGraph, torch.Tensor]:
+            nonlocal pool
             warmup_stream = torch.cuda.Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
             with torch.cuda.stream(warmup_stream), torch.inference_mode():
                 for _ in range(3):
-                    self._forward(*views, key[1])
+                    fn()
             current_stream.wait_stream(warmup_stream)
             graph = torch.cuda.CUDAGraph()
             with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph, pool=pool):
-                self._graphs[key] = (graph, self._forward(*views, key[1]))
+                out = fn()
             if self.isolated_pool and pool is None:
                 pool = graph.pool()
+            return graph, out
+
+        for key in itertools.product(sdpa_batch_sizes, self.cache_buckets):
+            views = self._views(*key)
+            self._graphs[key] = _capture_one(lambda v=views, c=key[1]: self._forward(*v, c))
         if self._chunk0_eligible:
             for bsz in sdpa_batch_sizes:
                 mel0 = self._mel[:bsz, :, : self.chunk0_frames]
@@ -1621,17 +1615,9 @@ class StreamingAudioGraphEncoder:
                 pos0 = self._position_ids[:bsz]
                 mask0.fill_(0.0)
                 pos0.copy_(self._positions[: self.unit_length].unsqueeze(0))
-                warmup_stream = torch.cuda.Stream(device=self.device)
-                warmup_stream.wait_stream(current_stream)
-                with torch.cuda.stream(warmup_stream), torch.inference_mode():
-                    for _ in range(3):
-                        self._forward(mel0, cache0, mask0, pos0, 0, is_chunk0=True)
-                current_stream.wait_stream(warmup_stream)
-                graph0 = torch.cuda.CUDAGraph()
-                with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph0, pool=pool):
-                    self._chunk0_graphs[bsz] = (graph0, self._forward(mel0, cache0, mask0, pos0, 0, is_chunk0=True))
-                if self.isolated_pool and pool is None:
-                    pool = graph0.pool()
+                self._chunk0_graphs[bsz] = _capture_one(
+                    lambda m=mel0, c=cache0, mk=mask0, p=pos0: self._forward(m, c, mk, p, 0, is_chunk0=True)
+                )
         if self._use_paged_flash_pool:
             for bsz in paged_batch_sizes:
                 # Warmup and capture route all rows to dummy_slot so live slots stay untouched.
@@ -1639,33 +1625,14 @@ class StreamingAudioGraphEncoder:
                 mel_p = self._mel[:bsz]
                 pos_p = self._position_ids[:bsz]
                 pos_p.copy_(self._positions[: self.unit_length].unsqueeze(0))
-                warmup_stream = torch.cuda.Stream(device=self.device)
-                warmup_stream.wait_stream(current_stream)
-                with torch.cuda.stream(warmup_stream), torch.inference_mode():
-                    for _ in range(3):
-                        self._forward_paged(mel_p, pos_p, is_chunk0=False)
-                current_stream.wait_stream(warmup_stream)
-                graph_p = torch.cuda.CUDAGraph()
-                with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph_p, pool=pool):
-                    self._paged_graphs[bsz] = (graph_p, self._forward_paged(mel_p, pos_p, is_chunk0=False))
-                if self.isolated_pool and pool is None:
-                    pool = graph_p.pool()
+                self._paged_graphs[bsz] = _capture_one(
+                    lambda m=mel_p, p=pos_p: self._forward_paged(m, p, is_chunk0=False)
+                )
                 if self._chunk0_eligible:
                     mel0_p = self._mel[:bsz, :, : self.chunk0_frames]
-                    warmup_stream = torch.cuda.Stream(device=self.device)
-                    warmup_stream.wait_stream(current_stream)
-                    with torch.cuda.stream(warmup_stream), torch.inference_mode():
-                        for _ in range(3):
-                            self._forward_paged(mel0_p, pos_p, is_chunk0=True)
-                    current_stream.wait_stream(warmup_stream)
-                    graph0_p = torch.cuda.CUDAGraph()
-                    with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph0_p, pool=pool):
-                        self._paged_chunk0_graphs[bsz] = (
-                            graph0_p,
-                            self._forward_paged(mel0_p, pos_p, is_chunk0=True),
-                        )
-                    if self.isolated_pool and pool is None:
-                        pool = graph0_p.pool()
+                    self._paged_chunk0_graphs[bsz] = _capture_one(
+                        lambda m=mel0_p, p=pos_p: self._forward_paged(m, p, is_chunk0=True)
+                    )
 
     def _forward(
         self,
