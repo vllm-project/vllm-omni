@@ -62,6 +62,16 @@ class VisionBlock(nn.Module):
         return x + self.down(F.gelu(self.up(self.norm2(x).to(dtype)), approximate="tanh"))
 
 
+def _image_patches(images: torch.Tensor, patch_size: int) -> torch.Tensor:
+    """Arrange RGB patches in spatial merge order and duplicate the temporal slot."""
+    views, h, w, _ = images.shape
+    p = patch_size
+    frames = (images.permute(0, 3, 1, 2).float() - 127.5) / 127.5
+    patches = frames.reshape(views, 3, h // (2 * p), 2, p, w // (2 * p), 2, p).permute(0, 2, 5, 3, 6, 1, 4, 7)
+    patches = patches.reshape(-1, 3, p, p)
+    return torch.stack((patches, patches), dim=2)
+
+
 class Vision(nn.Module):
     def __init__(self, w: Weights, cfg, height=480, width=640):
         super().__init__()
@@ -80,13 +90,8 @@ class Vision(nn.Module):
 
     def forward(self, images):
         """Project RGB patches in spatial merge order and add the learned positions."""
-        views, h, w, _ = images.shape
-        p = self.patch.shape[-1]
-        frames = (images.permute(0, 3, 1, 2).float() - 127.5) / 127.5
-        patches = frames.reshape(views, 3, h // (2 * p), 2, p, w // (2 * p), 2, p).permute(0, 2, 5, 3, 6, 1, 4, 7)
-        patches = (
-            patches.unsqueeze(-3).expand(*patches.shape[:-2], 2, p, p).reshape(-1, 3, 2, p, p).to(self.patch.dtype)
-        )
+        views = images.shape[0]
+        patches = _image_patches(images, self.patch.shape[-1]).to(self.patch.dtype)
         x = F.linear(patches.flatten(1), self.patch.flatten(1), self.bias)
         x = x.reshape(views, -1, self.patch.shape[0]) + self.learned
         for block in self.blocks:

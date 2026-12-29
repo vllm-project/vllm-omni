@@ -50,7 +50,7 @@ def replay(endpoint, directory, seed):
 
 @pytest.mark.full_model
 @pytest.mark.diffusion
-@hardware_test(res={"cuda": ["H100", "H200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["H100", "H200"], "npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(
     not os.getenv("DM1_ENDPOINT") or not os.getenv("DM1_CHECKPOINT"), reason="requires a running DM1-Flash server"
 )

@@ -17,7 +17,7 @@ from vllm_omni.diffusion.models.dm1_flash.backbone import Backbone, rotary
 from vllm_omni.diffusion.models.dm1_flash.expert import Expert
 from vllm_omni.diffusion.models.dm1_flash.model import DM1Flash, sample_noise
 from vllm_omni.diffusion.models.dm1_flash.processor import CAMERAS, Processor, restore_tcp, task_body, tcp_anchor
-from vllm_omni.diffusion.models.dm1_flash.vision import Vision
+from vllm_omni.diffusion.models.dm1_flash.vision import Vision, _image_patches
 from vllm_omni.diffusion.models.dm1_flash.weights import Weights
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -168,6 +168,38 @@ def test_no_silent_fallback():
     for bad in invalid:
         with pytest.raises(ValueError):
             p.prepare(bad)
+
+
+def test_image_patches_respect_ascend_copy_rank_limit():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class CheckCopyRank(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func in (torch.ops.aten.clone.default, torch.ops.aten.copy_.default):
+                assert args[0].ndim <= 8
+            return func(*args, **(kwargs or {}))
+
+    with CheckCopyRank():
+        _image_patches(torch.zeros(3, 8, 12, 3, dtype=torch.uint8), patch_size=2)
+
+
+def test_image_patches_preserve_view_and_merge_order():
+    images = torch.arange(3 * 8 * 12 * 3).reshape(3, 8, 12, 3).to(torch.uint8)
+    patches = _image_patches(images, patch_size=2)
+    frames = (images.float() - 127.5) / 127.5
+    expected = torch.stack(
+        [
+            view[y : y + 2, x : x + 2].permute(2, 0, 1)
+            for view in frames
+            for top in range(0, 8, 4)
+            for left in range(0, 12, 4)
+            for y in (top, top + 2)
+            for x in (left, left + 2)
+        ]
+    )
+    assert patches.shape == (72, 3, 2, 2, 2)
+    assert torch.equal(patches[:, :, 0], expected)
+    assert torch.equal(patches[:, :, 1], expected)
 
 
 class Tiny(Weights):
