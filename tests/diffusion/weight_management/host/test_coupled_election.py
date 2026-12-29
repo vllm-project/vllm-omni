@@ -85,7 +85,7 @@ def exchange(channel: GroupConfirmation, point: str, payload=None, pending: Weig
     return tuple(row.payload for row in rows)
 
 
-def worker(global_rank, replicas, port, deployment, scenario, early, late, finish, results):
+def worker(global_rank, replicas, port, deployment, scenario, early, late, finish, claims_ready, results):
     """Run actual point-0/point-1, memfd allocation, scalar MAX and sealed handoff."""
     configure_cpu_collective_worker()
     from vllm_omni.diffusion.weight_management.host import election as election_module
@@ -155,6 +155,7 @@ def worker(global_rank, replicas, port, deployment, scenario, early, late, finis
             decision = manager.elect(sharing)
         claims = exchange(channel, "point1_cohorts", decision.cohort_record())
         if scenario == "death":
+            claims_ready.wait()
             owner = next(claim.owner_startup_id for row in claims for claim in row)
             if topology.replica_startup_id == owner and rank == 1:
                 assert late.wait(30)
@@ -277,6 +278,7 @@ def run_case(replicas: int, scenario: Literal["success", "late", "mismatch", "de
     context = collective_context("cpu")
     early = (context.Event(), context.Event())
     late, finish = context.Event(), context.Event()
+    claims_ready = context.Barrier(2 * replicas, timeout=30) if scenario == "death" else None
     deployment = secrets.token_hex(16)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
@@ -285,7 +287,7 @@ def run_case(replicas: int, scenario: Literal["success", "late", "mismatch", "de
     processes = [
         context.Process(
             target=worker,
-            args=(rank, replicas, port, deployment, scenario, early, late, finish, connections[rank][1]),
+            args=(rank, replicas, port, deployment, scenario, early, late, finish, claims_ready, connections[rank][1]),
         )
         for rank in range(2 * replicas)
     ]
