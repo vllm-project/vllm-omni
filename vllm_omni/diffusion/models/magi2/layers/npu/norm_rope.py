@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in MAGI-2 Preview QKV post-processing for Ascend 950."""
+"""NPU QKV post-processing for MAGI-2 and MAGI-2 Preview."""
 
 import math
+from functools import cache
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -11,6 +13,9 @@ from vllm_omni.platforms.npu import is_a5
 
 from ...common_layers import ModalityDispatcher
 from .normalization import MultiModalityRMSNorm
+
+if TYPE_CHECKING:
+    from ...modeling import ForwardContext, Magi2Attention, Magi2RMSNorm
 
 _MAX_GRID = 65535
 _cann = getattr(getattr(tl, "extra", None), "cann", None) if HAS_TRITON else None
@@ -158,3 +163,118 @@ def try_fused_qkv(
                 qkv, wq, wk, rope, inv, mods, q, k, v, n, offset, q_norm.num_modality == 3, q_norm.eps
             )
     return q, k, v
+
+
+@cache
+def _npu_fused_norm_rope_supports_fp32_gamma(heads: int, groups: int, dim: int, rotary_dim: int) -> bool:
+    """Older SDKs export the same V2 API but reject FP32 gamma on the packed path."""
+    qkv = torch.empty(1, heads + 2 * groups, dim, device="meta", dtype=torch.bfloat16)
+    gamma = torch.empty(dim, device="meta", dtype=torch.float32)
+    phase = torch.empty(1, rotary_dim // 2, device="meta", dtype=torch.float32)
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat_v2
+
+        eagle_split_norm_rope_concat_v2(
+            qkv,
+            gamma,
+            gamma,
+            phase,
+            phase,
+            split_sizes=[heads, groups, groups],
+            norm_type=3,
+            rope_mode=1,
+            rotary_dim=[rotary_dim],
+            output_bnsd=False,
+            norm_out_fp32=True,
+        )
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def npu_fused_norm_rope_supported(attention: "Magi2Attention", qkv: torch.Tensor, rope: torch.Tensor) -> bool:
+    """Check hardware, local tensor layout and the installed MindIE-SD operator contract."""
+    if torch.is_grad_enabled() or not is_a5(qkv.device):
+        return False
+
+    heads, groups, dim = attention.num_heads_q, attention.num_heads_kv, attention.head_dim
+    q_norm, k_norm = attention.q_norm, attention.k_norm
+    return (
+        qkv.ndim == 3
+        and qkv.shape[0] > 0
+        and qkv.shape[1:] == (heads + 2 * groups, dim)
+        and qkv.numel() <= torch.iinfo(torch.int32).max
+        and rope.ndim == 2
+        and rope.shape[0] == qkv.shape[0]
+        and rope.dtype == q_norm.weight.dtype == k_norm.weight.dtype == torch.float32
+        and q_norm.eps == k_norm.eps
+        and _npu_fused_norm_rope_supports_fp32_gamma(heads, groups, dim, rope.shape[-1])
+    )
+
+
+def npu_fused_norm_rope(
+    attention: "Magi2Attention", qkv: torch.Tensor, rope: torch.Tensor, ctx: "ForwardContext"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run MindIE-SD Eagle V2 on sequence-ordered MAGI-2 QKV when supported."""
+    from mindiesd.fused_ops import eagle_split_norm_rope_concat_v2
+
+    q_norm, k_norm = attention.q_norm, attention.k_norm
+    dim = attention.head_dim
+    if ctx.freqs_cache is None or ctx.freqs_cache[0] is not rope:
+        sin, cos = rope.chunk(2, dim=-1)
+        ctx.freqs_cache = (rope, cos.contiguous(), sin.contiguous())
+    _, cos, sin = ctx.freqs_cache
+
+    gq = q_norm.weight.view(-1, dim)
+    gk = k_norm.weight.view(-1, dim)
+    if q_norm.num_modality == 1:
+        return eagle_split_norm_rope_concat_v2(
+            qkv,
+            gq[0],
+            gk[0],
+            cos,
+            sin,
+            split_sizes=[attention.num_heads_q, attention.num_heads_kv, attention.num_heads_kv],
+            norm_type=3,
+            rope_mode=1,
+            rotary_dim=[rope.shape[-1]],
+            epsilon=q_norm.eps,
+            output_bnsd=False,
+            norm_out_fp32=True,
+        )
+
+    outputs = []
+    start = 0
+    for kind, length in ctx.seq_runs:
+        part = slice(start, start + length)
+        outputs.append(
+            eagle_split_norm_rope_concat_v2(
+                qkv[part],
+                gq[kind],
+                gk[kind],
+                cos[part],
+                sin[part],
+                split_sizes=[attention.num_heads_q, attention.num_heads_kv, attention.num_heads_kv],
+                norm_type=3,
+                rope_mode=1,
+                rotary_dim=[rope.shape[-1]],
+                epsilon=q_norm.eps,
+                output_bnsd=False,
+                norm_out_fp32=True,
+            )
+        )
+        start += length
+    if len(outputs) == 1:
+        return outputs[0]
+    q, k, v = zip(*outputs, strict=True)
+    return torch.cat(q), torch.cat(k), torch.cat(v)
+
+
+def npu_qk_norm_in_sequence_order(x: torch.Tensor, norm: "Magi2RMSNorm", ctx: "ForwardContext") -> torch.Tensor:
+    """Apply NPU RMSNorm with shared gamma or the original gamma for each modality run."""
+    weight, sizes = norm.weight, ctx.sizes
+    if norm.num_modality > 1 and x.shape[0]:
+        gamma = weight.view(norm.num_modality, -1)
+        weight = torch.stack([gamma[kind] for kind, _ in ctx.seq_runs])
+        sizes = [length for _, length in ctx.seq_runs]
+    return MultiModalityRMSNorm.forward_sorted(x, weight, sizes, norm.eps, norm.out_dtype)

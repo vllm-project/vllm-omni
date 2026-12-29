@@ -2703,9 +2703,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             ):
                 return None
             if native_valid_counts is not None:
-                # During a continuation every sampled stop ID is masked up to
-                # the floor. The only possible stop in this block is therefore
-                # the known condition ceiling, whose final token does not emit.
                 step = _codec_int_param(state, "step", 0)
                 ceiling = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
                 floor = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
@@ -2713,18 +2710,26 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 if (
                     state.get("finished")
                     or step + 1 >= ceiling
-                    or min(step + frames, ceiling) > floor
                     or meta.get(SPEECH_FLUSH_KEY)
                     or meta.get(TEXT_WITHOUT_AUDIO_KEY)
-                    or _native_duplex_row_meta(info)[-1]
                 ):
                     return None
-                native_valid_counts.append(min(frames, ceiling - step - 1))
+                turn_end = _native_duplex_row_meta(info)[-1]
+                if turn_end or min(step + frames, ceiling) > floor:
+                    if (
+                        not meta.get("unit_aligned")
+                        or getattr(self.config, "duplex_talker_unit_graph", False) is not True
+                    ):
+                        return None
+                    native_valid_counts.append(None)
+                else:
+                    native_valid_counts.append(min(frames, ceiling - step - 1))
             states.append(state)
             request_ids.append(request_id)
         if native_valid_counts:
-            logger.info_once("MiniCPM-o native duplex Talker admitted a fixed-width nonterminal codec block")
-            if min(native_valid_counts) < frames:
+            if None in native_valid_counts:
+                logger.info_once("MiniCPM-o native duplex Talker admitted a variable-length codec block")
+            elif min(native_valid_counts) < frames:
                 logger.info_once("MiniCPM-o native duplex Talker admitted a block ending at its condition ceiling")
         key = (len(infos), int(frames), hidden.device, hidden.dtype)
         cache = getattr(self, "_cuda_kstep_workspaces", None)
@@ -2857,8 +2862,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     def commit_cuda_kstep(self, hidden: torch.Tensor) -> OmniOutput:
         """Return fixed-width device deltas and defer packed host bookkeeping.
 
-        ``codec_frame_valid`` identifies emitted frames. The next host-state
-        reader synchronizes the pinned copy before updating counters and RNG.
+        ``codec_frame_valid`` identifies emitted frames. For fixed-width
+        blocks the next host-state reader commits counters and RNG.
         """
         workspace, infos, states, request_ids = self._cuda_kstep_binding
         self._cuda_kstep_request_bank.scatter(workspace, self._cuda_kstep_bank_indices)
@@ -2881,7 +2886,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 device_budgets.pop(request_id, None)
         frames = workspace.tokens.shape[0]
         packed = torch.stack((workspace.tokens, workspace.emits.long(), workspace.stops.long()), dim=-1)
-        if packed.is_cuda:
+        native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
+        variable = native_valid_counts is not None and None in native_valid_counts
+        if packed.is_cuda and not variable:
             if getattr(self, "_cuda_kstep_pending", None) is not None:
                 # Every host-state reader flushes first, so this only fires
                 # when a step somehow skipped them; apply before overwriting.
@@ -2902,11 +2909,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 getattr(self, "_cuda_kstep_rng_increment", 0),
             )
         else:
-            # CPU tensors only occur in unit tests; keep the bookkeeping
-            # synchronous so the read-after-commit contract holds there.
+            host = packed.tolist()
+            if variable:
+                native_valid_counts = [sum(emit for _, emit, _ in row) for row in zip(*host, strict=True)]
             _apply_cuda_kstep_host_frames(
                 self,
-                packed.tolist(),
+                host,
                 frames,
                 states,
                 request_ids,
@@ -2921,7 +2929,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         valids = list(emits.unbind())
         finished_flags = list(workspace.finished.clone().split(1))
         last_codes = workspace.last_tokens.clone().split(1)
-        native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
@@ -2935,8 +2942,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # Prefill seeds ``codes`` on the host. Trim before transferring
             # the retained window to the device that emits ``delta``.
             old_codes = old_codes.reshape(-1)[-HISTORY_WINDOW:].to(delta.device, non_blocking=True)
-            # For a native continuation the emitted prefix length is known before
-            # replay. Padded tokens must not seed a later condition's penalty.
             current = delta if native_valid_counts is None else delta[: native_valid_counts[row]]
             current = current.reshape(-1)
             state["codes"] = torch.cat((old_codes, current))[-HISTORY_WINDOW:]
