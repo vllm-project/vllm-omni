@@ -12,6 +12,12 @@ with 32 GiB each and run one offline request at a time through `Omni`.
 | `avatar-mini`, `editing-mini` | Dense INT8 | `ulysses_degree=4` | CPU |
 | `avatar-pro`, `editing-pro` | MoE W4A8 | `tensor_parallel_size=4` | Sharded across the four TP ranks |
 
+On Ascend 910B (A2), Avatar Mini automatically fuses RMS normalization and
+modulation for contiguous BF16 inputs of width 4096 when Triton-Ascend is
+available. After attention, one kernel produces both the residual update
+and the MLP input. Other layouts and devices, including A3 and A5, keep
+the existing implementations. No configuration change is required.
+
 ## Environment
 
 Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)

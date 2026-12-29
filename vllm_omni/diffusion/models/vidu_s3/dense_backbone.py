@@ -17,6 +17,7 @@ from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels.fused import backbone_affine, backbone_affine_pair
 from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO, ViduS3PagedHistory
@@ -1346,7 +1347,7 @@ class DenseBlock(ViduS3BackboneBlock):
     ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
         attended, kv = self.self_attention(
-            self.norm(video) * scale,
+            backbone_affine(self.norm, video, scale),
             conditions,
             history,
             video_rope,
@@ -1354,8 +1355,8 @@ class DenseBlock(ViduS3BackboneBlock):
             prepared_kv=prepared_kv,
             write=write,
         )
-        video = video + self.norm(attended) * gate
-        video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate
+        video, mlp_input = backbone_affine_pair(self.norm, attended, gate, video, mlp_scale)
+        video = backbone_affine(self.norm, self.x_mlp(mlp_input), mlp_gate, video)
         return video, kv
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):

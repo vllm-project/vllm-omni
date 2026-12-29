@@ -772,6 +772,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
+                variant=self.variant,
                 gemm_backend=self.checkpoint.refiner_precision,
                 quant_config=self.refiner_quant_config,
                 device=self.device,

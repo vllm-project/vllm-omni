@@ -3926,6 +3926,7 @@ def test_avatar_selector_block_output_bytes(scalar):
 
     block = ref.RefinerBlock.__new__(ref.RefinerBlock)
     torch.nn.Module.__init__(block)
+    block.prefer_fused_affine = True
     block.x_modulation = torch.linspace(-0.75, 1.25, 2 * 4 * 128).view(2, 4, 128)
     block.self_attention = lambda video, audio, *_: (video, audio)
     block.x_mlp = torch.nn.Identity()
