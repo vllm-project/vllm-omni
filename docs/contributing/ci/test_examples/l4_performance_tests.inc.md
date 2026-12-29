@@ -4,14 +4,14 @@ Qwen3-Omni CUDA nightly uses a
 [combined accuracy and performance suite](./qwen3_omni_benchmark.md) so the
 full accuracy requests run only once. Its smaller performance runs use the
 same benchmark CLI. A3 nightly runs Qwen3-Omni on Seed-TTS and
-Omni-DuplexEval. The `random` and `random-mm` configurations remain available
-for AMD nightly and manual runs.
+Omni-DuplexEval. AMD nightly runs the `random` and `random-mm` workloads
+on MI325. The same JSON files support manual runs on H100 and B200.
 
 #### Config file layout (in-tree examples)
 
 | Model type | Runner | Example JSON files |
 | ---------- | ------ | ------------------ |
-| Omni (nightly) | `run_benchmark.py` | `test_qwen3_omni_no_async_chunk.json`, `test_qwen3_omni_async_chunk.json` (`full_model` in `mark`) |
+| Omni (AMD nightly) | `run_benchmark.py` | `test_qwen3_omni_no_async_chunk.json`, `test_qwen3_omni_async_chunk.json` (`full_model` in `mark`) |
 | TTS | `run_benchmark.py` | `test_tts.json`, `test_voxcpm2.json`, `test_higgs_audio_v3.json` |
 | Diffusion (`/v1/images/generations`, `/v1/images/edits`, `/v1/videos`) | `run_benchmark.py` | `test_wan22_i2v_vllm_omni.json`, `test_cosmos3_vllm_omni.json`, … |
 
@@ -21,7 +21,7 @@ Without **`--test-config-file`**, `run_benchmark.py` loads every `*.json` under 
 
 #### Running perf cases
 
-Pass **`--test-config-file`** to load one JSON file, or omit it for the bulk scan above. In either mode, pytest **`-m`** filters each case using its JSON `mark`. A single file can contain nightly and platform-specific case objects. For example, the object in `test_qwen3_omni_async_chunk.json` declares H100, B200, A3, and MI325. Use `-m "H100 and full_model"` or `-m "npu"` to select the intended platform.
+Pass **`--test-config-file`** to load one JSON file, or omit it for the bulk scan above. In either mode, pytest **`-m`** filters each case using its JSON `mark`. A single file can contain nightly and platform-specific case objects. For example, `test_qwen3_omni_async_chunk.json` declares H100, B200 and MI325. Use `-m "H100 and full_model"` for a manual H100 run.
 
 ```JSON
 {
@@ -155,7 +155,7 @@ their normal output behavior.
 # Bulk load + filter by JSON mark
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py -m "full_model and omni and H100"
 
-# Single file (same selectors as the CI Perf steps)
+# Run a single configuration file
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
   --test-config-file tests/dfx/perf/tests/test_cosmos3_vllm_omni.json \
   -m "H100 and B200 and cards_2"
@@ -164,7 +164,7 @@ pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
   -m "H100 and full_model"
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
   --test-config-file tests/dfx/perf/tests/test_qwen3_omni_async_chunk.json \
-  -m "npu"
+  -m "full_model and omni and rocm and MI325 and cards_2"
 ```
 
 <!-- markdownlint-disable-next-line MD051 -->

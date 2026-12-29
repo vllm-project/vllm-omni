@@ -1,13 +1,12 @@
 [
   {
     "test_name": "test_qwen3_omni",
-    "description": "random row: fixed workload (Thinker 900 / Talker 1536 tokens, min_tokens == max_tokens) for comparable audio RTF, see #8100. H100 and A3 baselines use equal-weight daily means from 2026-10-08 through 2026-10-14 (H100: 5 comparable days; A3: 6 days), after verifying recorded per-request stage token counts; no added margin.",
+    "description": "Fixed lengths for the random workload (Thinker 900 / Talker 1536 tokens, min_tokens == max_tokens) keep audio RTF comparable. See #8100. The H100 baseline weights the daily means from five comparable days between 2026-10-08 and 2026-10-14 equally. Per-request stage token counts were verified and no margin was added.",
     "mark": [
       {
         "hardware_marks": {
           "res": {
             "cuda": ["H100", "B200"],
-            "npu": "A3",
             "rocm": "MI325"
           },
           "num_cards": 2
@@ -111,50 +110,6 @@
               0.28095853079442107,
               0.3616977591821319,
               0.49654511009871566
-            ]
-          },
-          "A3": {
-            "request_throughput": [
-              0.0118,
-              0.0419,
-              0.0746,
-              0.0802,
-              0.1195
-            ],
-            "mean_ttft_ms": [
-              185.8747,
-              273.8283,
-              351.3893,
-              530.2135,
-              800.1341
-            ],
-            "mean_tpot_ms": [
-              23.8044,
-              24.5385,
-              26.1599,
-              50.6796,
-              120.7271
-            ],
-            "mean_e2el_ms": [
-              84747.8649,
-              95132.8379,
-              106398.81,
-              196967.751,
-              254060.8547
-            ],
-            "mean_audio_ttfp_ms": [
-              84726.2215,
-              95110.5892,
-              106336.0305,
-              196926.7138,
-              254015.5895
-            ],
-            "mean_audio_rtf": [
-              0.6903,
-              0.7749,
-              0.8666,
-              1.6044,
-              2.0696
             ]
           },
           "H100": {
@@ -266,26 +221,6 @@
             "mean_audio_ttfp_ms": [
               3656.9404
             ]
-          },
-          "A3": {
-            "mean_audio_rtf": [
-              0.6604
-            ],
-            "request_throughput": [
-              0.0866
-            ],
-            "mean_ttft_ms": [
-              429.5701
-            ],
-            "mean_tpot_ms": [
-              22.8736
-            ],
-            "mean_e2el_ms": [
-              18548.9835
-            ],
-            "mean_audio_ttfp_ms": [
-              18545.2217
-            ]
           }
         }
       },
@@ -353,26 +288,6 @@
             ],
             "mean_audio_ttfp_ms": [
               3879.4399
-            ]
-          },
-          "A3": {
-            "mean_audio_rtf": [
-              0.9169
-            ],
-            "request_throughput": [
-              0.3808
-            ],
-            "mean_ttft_ms": [
-              421.6469
-            ],
-            "mean_tpot_ms": [
-              25.3269
-            ],
-            "mean_e2el_ms": [
-              24385.7204
-            ],
-            "mean_audio_ttfp_ms": [
-              24381.6313
             ]
           }
         }
@@ -443,26 +358,6 @@
             ],
             "mean_audio_ttfp_ms": [
               4626.1506
-            ]
-          },
-          "A3": {
-            "mean_audio_rtf": [
-              1.6271
-            ],
-            "request_throughput": [
-              0.6464
-            ],
-            "mean_ttft_ms": [
-              741.0625
-            ],
-            "mean_tpot_ms": [
-              47.28
-            ],
-            "mean_e2el_ms": [
-              44815.6252
-            ],
-            "mean_audio_ttfp_ms": [
-              44811.2584
             ]
           }
         }

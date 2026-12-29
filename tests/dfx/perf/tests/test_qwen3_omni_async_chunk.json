@@ -6,7 +6,6 @@
         "hardware_marks": {
           "res": {
             "cuda": ["H100", "B200"],
-            "npu": "A3",
             "rocm": "MI325"
           },
           "num_cards": 2
@@ -88,26 +87,6 @@
             "mean_audio_ttfp_ms": [
               392.3001
             ]
-          },
-          "A3": {
-            "mean_audio_rtf": [
-              0.5798
-            ],
-            "request_throughput": [
-              0.0895
-            ],
-            "mean_ttft_ms": [
-              436.9827
-            ],
-            "mean_tpot_ms": [
-              24.4773
-            ],
-            "mean_e2el_ms": [
-              16120.9861
-            ],
-            "mean_audio_ttfp_ms": [
-              615.6653
-            ]
           }
         }
       },
@@ -175,26 +154,6 @@
             ],
             "mean_audio_ttfp_ms": [
               384.6186
-            ]
-          },
-          "A3": {
-            "mean_audio_rtf": [
-              0.7993
-            ],
-            "request_throughput": [
-              0.3925
-            ],
-            "mean_ttft_ms": [
-              389.6241
-            ],
-            "mean_tpot_ms": [
-              26.8248
-            ],
-            "mean_e2el_ms": [
-              21233.5475
-            ],
-            "mean_audio_ttfp_ms": [
-              654.2138
             ]
           }
         }
@@ -266,26 +225,6 @@
             "mean_audio_ttfp_ms": [
               597.01
             ]
-          },
-          "A3": {
-            "mean_audio_rtf": [
-              1.5779
-            ],
-            "request_throughput": [
-              0.69
-            ],
-            "mean_ttft_ms": [
-              726.6705
-            ],
-            "mean_tpot_ms": [
-              44.8081
-            ],
-            "mean_e2el_ms": [
-              43297.8976
-            ],
-            "mean_audio_ttfp_ms": [
-              1261.4826
-            ]
           }
         }
       },
@@ -344,20 +283,6 @@
             ],
             "mean_tpot_ms": [
               4.6254
-            ]
-          },
-          "A3": {
-            "mean_e2el_ms": [
-              2436.1048
-            ],
-            "request_throughput": [
-              0.0974
-            ],
-            "mean_ttft_ms": [
-              372.9308
-            ],
-            "mean_tpot_ms": [
-              22.769
             ]
           }
         }
@@ -419,20 +344,6 @@
             ],
             "mean_tpot_ms": [
               5.1925
-            ]
-          },
-          "A3": {
-            "mean_e2el_ms": [
-              2534.4575
-            ],
-            "request_throughput": [
-              0.4852
-            ],
-            "mean_ttft_ms": [
-              326.4584
-            ],
-            "mean_tpot_ms": [
-              24.706
             ]
           }
         }
@@ -496,20 +407,6 @@
             ],
             "mean_tpot_ms": [
               6.111
-            ]
-          },
-          "A3": {
-            "mean_e2el_ms": [
-              3460.0385
-            ],
-            "request_throughput": [
-              0.963
-            ],
-            "mean_ttft_ms": [
-              593.346
-            ],
-            "mean_tpot_ms": [
-              36.0758
             ]
           }
         }

@@ -222,28 +222,20 @@ def test_qwen3_omni_accuracy_uses_the_rocm_cold_start_timeout() -> None:
 def test_qwen3_omni_perf_counts_and_existing_baselines_are_preserved() -> None:
     nightly = _pipeline_steps(NIGHTLY_PIPELINE)
     assert nightly["Qwen3-Omni Async-Chunk Perf"]["retry"]["automatic"] == [{"exit_status": 42, "limit": 2}]
-    expected_resources = {
-        "Qwen3-Omni No-Async-Chunk Perf": [{"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}],
-        "Qwen3-Omni Async-Chunk Perf": [
-            {"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"},
-        ],
-    }
-    expected_baseline_keys = {
-        "Qwen3-Omni No-Async-Chunk Perf": [{"A3", "H100", "MI300"}] * 4,
-        "Qwen3-Omni Async-Chunk Perf": [{"A3", "H100", "MI300"}] * 6,
-    }
 
     for label, path in PERF_CONFIGS.items():
         configs = json.loads(path.read_text(encoding="utf-8"))
-        assert [config["mark"][0]["hardware_marks"]["res"] for config in configs] == expected_resources[label]
-        rocm_configs = [config for config in configs if config["mark"][0]["hardware_marks"]["res"].get("rocm")]
-        test_count = sum(len(config["benchmark_params"]) for config in rocm_configs)
-        result_count = sum(_sweep_count(params) for config in rocm_configs for params in config["benchmark_params"])
-        assert str(test_count) == JOB_SPECS[label]["tests"]
-        assert str(result_count) == JOB_SPECS[label]["results"]
-        baseline_keys = [set(params.get("baseline", {})) for config in configs for params in config["benchmark_params"]]
-        assert baseline_keys == expected_baseline_keys[label]
-        assert all("MI325" not in keys for keys in baseline_keys)
+        rocm_params = [
+            params
+            for config in configs
+            if config["mark"][0]["hardware_marks"]["res"].get("rocm") == "MI325"
+            for params in config["benchmark_params"]
+        ]
+        assert str(len(rocm_params)) == JOB_SPECS[label]["tests"]
+        assert str(sum(_sweep_count(params) for params in rocm_params)) == JOB_SPECS[label]["results"]
+        for params in rocm_params:
+            assert params["baseline"].get("MI300")
+            assert "MI325" not in params["baseline"]
 
 
 def test_qwen3_omni_perf_uses_default_v2_profile_and_cold_start_timeout() -> None:
