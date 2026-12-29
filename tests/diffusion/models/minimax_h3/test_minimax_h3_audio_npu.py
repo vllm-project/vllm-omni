@@ -253,9 +253,8 @@ def test_offline_audio_checkpoint_skips_residue_install(monkeypatch, vae, mode):
     assert not any("_conv_forward" in vars(m) for m in model.model.decoder.modules())
 
 
-@pytest.mark.parametrize("case", ["default", "enabled", "disabled", "ref2va", "fp32", "fp16"])
-def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, vae, case):
-    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder
+@pytest.fixture
+def fake_audio_decoder(monkeypatch, vae):
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 
     remote = nn.Module()
@@ -269,6 +268,45 @@ def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, vae, case)
     )
     monkeypatch.setattr(vae_module, "_load_remote_component", lambda *a, **kw: remote)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda _: "Ascend910B2"), raising=False)
+    return remote
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_full_pipeline_audio_default_and_opt_out(tmp_path, monkeypatch, fake_audio_decoder, disabled):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
+
+    model = tmp_path / "FL2VA"
+    (model / "transformer").mkdir(parents=True)
+    (model / "model_index.json").write_text('{"_minimax_h3":{"partition":"fl2va","tasks":["t2va","fl2va"]}}')
+    (model / "transformer" / "config.json").write_text("{}")
+    options = {"minimax_h3_npu_lora_expand": False}
+    if disabled:
+        options[audio_npu.AUDIO_VAE_FAST_OPS_CONFIG] = False
+    config = OmniDiffusionConfig(
+        model=str(model),
+        task_type="fl2va",
+        dtype=torch.bfloat16,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+        additional_config=options,
+    )
+    monkeypatch.setattr(h3, "get_local_device", lambda: SimpleNamespace(type="npu", index=0))
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    for name in ("MiniMaxH3DiTModel", "MiniMaxH3Qwen3VLEncoder", "MiniMaxH3VideoVAE"):
+        monkeypatch.setattr(h3, name, lambda *a, **kw: nn.Module())
+    for cls in (h3.Qwen2TokenizerFast, h3.Qwen3VLProcessor):
+        monkeypatch.setattr(cls, "from_pretrained", lambda *a, **kw: None)
+    pipeline = h3.MiniMaxH3Pipeline(od_config=config)
+    assert pipeline.audio_vae.remote is fake_audio_decoder
+    assert sum("_conv_forward" in vars(m) for m in fake_audio_decoder.modules()) == (0 if disabled else 42)
+
+
+@pytest.mark.parametrize("case", ["default", "enabled", "disabled", "ref2va", "fp32", "fp16"])
+def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, fake_audio_decoder, case):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder
+
+    remote = fake_audio_decoder
+
     monkeypatch.setattr(decoder, "get_local_device", lambda: SimpleNamespace(type="npu", index=0))
     partition = "Ref2VA" if case == "ref2va" else "FL2VA"
     monkeypatch.setattr(decoder, "resolve_minimax_h3_decoder_model_path", lambda *a: partition)
