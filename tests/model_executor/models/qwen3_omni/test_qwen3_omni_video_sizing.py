@@ -3,6 +3,7 @@
 """Qwen3 video profiling uses the native dummy builder's sizing contract."""
 
 from types import SimpleNamespace
+from typing import get_type_hints
 
 import pytest
 from transformers.models.qwen3_omni_moe.processing_qwen3_omni_moe import Qwen3OmniMoeProcessorKwargs
@@ -20,19 +21,39 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture
 def video_dummy_builder(mocker):
     info = object.__new__(Qwen3OmniMoeThinkerProcessingInfo)
-    video_processor = SimpleNamespace(size={"shortest_edge": 784, "longest_edge": 50176}, do_resize=True)
+    # vLLM's get_supported_mm_processor_kwargs resolves the processor's kwargs
+    # scopes via `valid_processor_kwargs` and each sub-processor's `valid_kwargs`.
+    kwargs_scopes = get_type_hints(Qwen3OmniMoeProcessorKwargs)
+    video_processor = SimpleNamespace(
+        size={"shortest_edge": 784, "longest_edge": 50176},
+        do_resize=True,
+        valid_kwargs=kwargs_scopes["videos_kwargs"],
+    )
+    image_processor = SimpleNamespace(
+        size={"shortest_edge": 3136, "longest_edge": 1003520},
+        do_resize=True,
+        valid_kwargs=kwargs_scopes["images_kwargs"],
+    )
     processor = SimpleNamespace(
+        valid_processor_kwargs=Qwen3OmniMoeProcessorKwargs,
         feature_extractor=SimpleNamespace(chunk_length=30, sampling_rate=16000),
+        image_processor=image_processor,
         video_processor=video_processor,
         tokenizer=SimpleNamespace(init_kwargs={}),
         _merge_kwargs=mocker.Mock(return_value={"videos_kwargs": {"size": video_processor.size}}),
     )
-    info.ctx = SimpleNamespace(get_merged_mm_kwargs=lambda _: {})
+
+    # Inputs and configured kwargs are empty in these tests, so the merge is empty too.
+    info.ctx = SimpleNamespace(get_merged_mm_kwargs=lambda _, supported_mm_processor_kwargs=None: {})
     mocker.patch.object(info, "get_hf_processor", return_value=processor)
     mocker.patch.object(
         info,
         "get_hf_config",
-        return_value=SimpleNamespace(vision_config=SimpleNamespace(patch_size=14, spatial_merge_size=2)),
+        return_value=SimpleNamespace(
+            # temporal_patch_size mirrors the real Qwen3-Omni vision config; vLLM's
+            # get_num_video_tokens reads it when sizing the default dummy video.
+            vision_config=SimpleNamespace(patch_size=14, spatial_merge_size=2, temporal_patch_size=2)
+        ),
     )
     mocker.patch.object(info, "get_image_size_with_most_features", return_value=ImageSize(width=224, height=224))
     mocker.patch.object(info, "get_num_frames_with_most_features", return_value=2)

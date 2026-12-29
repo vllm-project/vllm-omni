@@ -129,6 +129,12 @@ measured numbers in the
 — so keep `--max-num-seqs 1` unless you need step-level scheduling. Consult the
 selected pipeline's documentation and source for the latest support status.
 
+MAGI-2 supports `--step-execution --max-num-seqs 1` on the full
+pipeline. Set `--cache-backend cache_dit` to opt into residual reuse within
+each request. Keep the cache disabled for reference comparisons. Each tick
+updates video and audio together. The default schedule has 16 steps. The
+completed clip is returned once after the last step.
+
 ## Streaming Output
 
 Use `--diffusion-streaming-output` for a pipeline that can produce intermediate
@@ -264,9 +270,9 @@ For step execution, set `step_execution: true` and remove
 - Different LoRA adapters or scales run in separate batches.
 - FIFO scheduling can cause an incompatible request to block later compatible
   requests.
-- All diffusion cache backends are unsupported in step mode. KV transfer is
-  supported for newly admitted step requests; some other request-mode extras
-  remain unsupported.
+- Step execution supports Cache-DiT on MAGI-2 with one active request.
+  Keep other diffusion cache backends disabled in step mode.
+- Newly admitted step requests can receive KV transfers.
 - If request-mode startup reports that the pipeline does not support batching,
   use `--max-num-seqs 1`.
 - If step-mode startup mentions `prepare_encode()`, `denoise_step()`,

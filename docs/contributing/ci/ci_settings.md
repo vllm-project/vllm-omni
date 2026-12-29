@@ -91,7 +91,12 @@ declaration, both forms of the Ready command apply the same platform skip
 rules and changed-file filtering as the Ready label. The command supplies the
 Ready trigger even if the PR has no `ready` label. This also applies when
 declarations are disabled or only match an earlier commit.
-A declaration with an invalid job selector fails the build. A new commit requires a declaration with its SHA.
+If any declared key or label is missing from the checked-out Ready YAML,
+the uploader logs the missing job, discards the entire selection and applies
+regular Ready filtering. This can happen when a job is renamed on the base
+branch after a review. Explicit job commands still fail on a missing job.
+Ambiguous matches and explicit non-Ready tier prefixes in declarations still
+fail the build. A new commit requires a declaration with its SHA.
 A build triggered by the Ready label combination reports the normal platform commit status,
 so the declared jobs are its merge gate. A slash comment build reports the
 comment status. When declarations are enabled, the bootstrap queue needs
@@ -223,7 +228,7 @@ Canonical layout (prefer these paths for new changes):
 
     **Simple · CPU Coverage Test** is in `test-nightly.yml` and runs when `NIGHTLY=1`.
 
-    **`--e2e`:** when uploading ready/merge on a release line (`main` or `release/vX.Y.Z[rcN]`) with **`WEEKLY=1`**, bootstrap passes `--e2e` so only the **E2E Test** group is kept (same flag `run_cov_split.sh` uses to enable per-model coverage).
+    On a release line (`main` or `release/vX.Y.Z[rcN]`), `WEEKLY=1` makes the CUDA Ready and Merge uploaders pass `--e2e` to select the **E2E Test** group. For this weekly upload, Ready drops `cancel_on_build_failing` so its E2E jobs can finish even if another job fails. Failures still count toward the build result. Other Ready uploads and all Merge uploads keep their configured cancellation policy. The weekly run also enables per-model coverage in `run_cov_split.sh`.
 
     **Upload:** `upload_pipeline.py --upload` expands uploader-only keys before Buildkite upload.
 
@@ -649,6 +654,15 @@ CUDA/NPU retain the `ready` label trigger; `merge-test`, `nightly-test`, and `we
 #### Bootstrap skip {#bootstrap-skip}
 
 [`skip_ci.py`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/scripts/skip_ci.py) classifies the git diff into buckets (docs / qualifying skip-mark / whitelisted L2·L3·L4/L5 YAML / other), then picks one decision path. CUDA/NPU apply that decision by injecting Buildkite `if` on `bootstrap-upload-steps.yml` step keys; AMD/Intel call `gate_bootstrap_ci <platform> <l2|l3>`.
+
+Buildkite counts files under `docs/`, `.md` files anywhere, and `mkdocs.yml` as documentation. The following recipe files also qualify.
+
+- Images under `recipes/` with the extensions `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, or `.webp`
+- `recipes/manifest.yaml` and `.yaml` or `.yml` files under `recipes/models/`
+
+For renames, both the old and new paths count toward the CI decision. Moving a test asset into `recipes/` still triggers CI for its removal from the original path.
+
+The [Recipes workflow](https://github.com/vllm-project/vllm-omni/blob/main/.github/workflows/recipes.yml) still runs on GitHub for the manifest and changes under `recipes/models/`. Runtime inputs such as `recipes/attention/*.json` and deployment YAML under `recipes/FastVideo/` still trigger normal CI.
 
 ##### Decision overview
 

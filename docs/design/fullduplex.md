@@ -50,12 +50,11 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 
 ### MiniCPM-o encoder placement
 
-For a local, unsharded three-stage deployment on one CUDA GPU with one
-Thinker replica, the MiniCPM-o 4.5 duplex plugin enables a managed encoder,
-early CPU frame preparation and local P/D rotation after resolving overrides.
-It respects explicit Stage 0 options and skips the managed encoder when
-external endpoints are set. Set `duplex_encoder_config` to `null` to run both
-towers in the Thinker.
+By default, both audio and vision towers run inside the Thinker with Stage 0's
+configured encoder graphs. Managed encoder separation (`duplex_encoder_config`),
+early CPU frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and
+local P/D rotation (`minicpmo_duplex_split_prefill_decode`) are all opt-in via
+Stage 0 `additional_config` and disabled by default.
 The Thinker always owns the language KV cache for combined prefill and decode.
 Talker and Code2Wav remain downstream stages.
 
@@ -380,9 +379,16 @@ duplex_session:
     history_policy: incremental
 ```
 
-By default `incremental` keeps the latest eight messages and summarizes older complete
-turns in batches of up to eight messages. Media pressure can trigger earlier
-work. Standalone camera frames can be summarized before the first question.
+A deployment overlay replaces the entire `duplex_session` section of its
+`base_config`. When overriding history limits, include `history_policy` and
+any other session settings you want to keep in the same section.
+
+With the built-in `incremental` policy, compression starts when unsummarized
+input exceeds 15360 tokens. Qwen aims to keep 8192 recent dialogue tokens
+and 2048 recent image tokens. Dialogue summaries target 768 tokens with a
+4096-token cap. Three intermediate visual summaries trigger a merge.
+Media pressure can trigger earlier work. Standalone camera frames can be
+summarized before the first question.
 Clients can continue sending ordinary image items without timestamps.
 
 For existing deployments, check the [migration table](#migrating-qwen-history-settings).
@@ -627,6 +633,42 @@ and combines repeated observations across frames into one memory.
 
 ### Migrating Qwen history settings
 
+The recommended defaults for experimental Qwen incremental history use a
+15360-token trigger with no message window or message batch limit. The runtime
+also applies these budgets to external `QwenHistoryPolicy` implementations
+that define their own `next_batch()`. For ordinary text, it defers a proposed
+batch until unsummarized input exceeds the trigger and trims the batch to
+retain up to 8192 tokens of recent dialogue in whole turns.
+
+If a custom policy controls its own trigger and retention, set
+`compression_trigger_tokens: null` under `history_limits` to disable the
+shared trigger and implicit retention targets. Model capacity and media
+limits still apply.
+
+`HistoryLimits` defines the shared budgets. The server resolves overrides once. Setting
+`compression_trigger_tokens: 20000` changes only the trigger. Setting it to
+15360 gives the same budgets as omitting it. On successful model binding,
+the server logs the resolved window, summary targets and context length.
+
+- Both message counts default to `null`. To restore the old eight-message
+  window and batch size, set `recent_messages: 8` and `chunk_messages: 8`.
+  To restore the previous summary budgets too, set
+  `max_dialogue_summary_tokens: 512` and `visual_summaries_per_merge: 5`.
+- The trigger must exceed the sum of both retention targets. The defaults
+  total 10240 tokens. A trigger of 10240 or less requires smaller targets
+  or explicit `null` values. For example, a 6000-token trigger works with
+  `keep_recent_dialogue_tokens: 3000` and the default 2048 image tokens.
+  Set both targets to `null` to use a trigger without separate retention
+  targets. Invalid combinations fail during configuration.
+- Choose a trigger that leaves room for memory, the current input and
+  generated output. A trigger at or above stage 0's `max_model_len`
+  produces a warning once per trigger and context length after validation.
+  Each active summary output cap must be below the context limit. For
+  contexts of 4096 tokens or less, lower
+  `max_dialogue_summary_tokens` even for audio or text alone. When images
+  are enabled, also lower `max_visual_summary_tokens`. The runtime keeps
+  configured budgets across binds.
+
 Update existing `duplex_session.model_custom_options` overlays before starting
 the server. Qwen rejects removed names during server configuration, even
 for an `incremental` overlay that only sets `summary_tokens`.
@@ -639,7 +681,7 @@ for an `incremental` overlay that only sets `summary_tokens`.
 | `history_limits.chunk_tokens` | Use `dialogue_input_tokens_per_summary` for the dialogue batch size. |
 | `history_limits.summary_tokens` | Set both `max_dialogue_summary_tokens` and `max_visual_summary_tokens` to preserve the old output caps. |
 | `history_limits.visual_chunk_images` | Use `max_images_per_summary`. The default changed from 8 to 100. |
-| `history_limits.visual_mid_group` | Use `visual_summaries_per_merge`. |
+| `history_limits.visual_mid_group` | Use `visual_summaries_per_merge`. The default changed from 5 to 3. |
 | `history_limits.visual_max_long` | Use `max_long_term_visual_summaries`. |
 
 The [migrated token example](#dialogue-and-visual-summary-limits) keeps both
@@ -667,16 +709,6 @@ duplex_session:
     history_policy: incremental
     history_camera_timestamps: true
     history_limits:
-      compression_trigger_tokens: 15360
-      keep_recent_dialogue_tokens: 8192
-      keep_recent_image_tokens: 2048
-      max_dialogue_summary_tokens: 4096
-      summary_target_tokens: 768
-      max_visual_summary_tokens: 4096
-      visual_summary_repetition_penalty: 1.05
-      max_images_per_summary: 100
-      visual_summaries_per_merge: 3
-      max_long_term_visual_summaries: 15
       max_session_images: 640
       max_session_image_bytes: 134217728
       max_visual_items: 640
@@ -688,7 +720,9 @@ stages:
 ```
 
 Pass the overlay with `vllm serve ... --omni --deploy-config /path/to/history.yaml`.
-The keys under `history_limits` are the keyword arguments of `HistoryLimits`.
+The keys under `history_limits` are fields of `HistoryLimits`.
+Python callers can use `HistoryLimits.from_options(options)` for the same
+override rules as the deployment loader.
 Omitting the policy selects `full_history`. Set `history_policy` to
 `your_package.policy:YourPolicy` for
 a server-importable class with a no-argument constructor. Subclass
@@ -721,16 +755,15 @@ above enables timestamps for continuous video. The browser demo's
 deletes old frames.
 
 `keep_recent_image_tokens` only sets the desired size of the recent image
-window. When omitted, token-based compression uses the shared trigger as
-the image retention target. Visual priority and removal of fully summarized
-observations also apply with the default message window.
-A trigger at or above the Thinker's `max_model_len` produces a startup warning
-because a foreground request can lose older turns before compression starts.
+window. When you set it to `null`, Qwen uses the trigger as the image
+retention target. Visual priority and removal of fully summarized
+observations also apply with a message window.
 
 ### Dialogue and visual summary limits
 
 For a fixed input target, set `dialogue_input_tokens_per_summary` and omit
-`keep_recent_dialogue_tokens`. The target counts original dialogue, including
+`keep_recent_dialogue_tokens`. This replaces the default dialogue retention
+target. The input target counts original dialogue, including
 audio, selected for one summary. It excludes the previous summary, the
 compression instructions and the generated output. A single audio turn can
 exceed the target if it fits the model context and media limits.
@@ -738,7 +771,9 @@ exceed the target if it fits the model context and media limits.
 For example, these settings trigger compression above 6000 original tokens.
 With 7000 tokens of dialogue, Qwen selects roughly 2000 tokens from the
 oldest turns and generates at most 512 summary tokens. About 5000 original
-tokens remain alongside the summary.
+tokens remain alongside the summary. This example keeps the default image
+retention target of 2048 tokens. For a trigger of 2048 tokens or less, lower
+`keep_recent_image_tokens` below the trigger or set it to `null`.
 
 ```yaml
 base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
@@ -754,9 +789,10 @@ duplex_session:
 ```
 
 `max_dialogue_summary_tokens` limits dialogue and audio summary output
-(default 512). The built-in compressor asks for 75% of that limit by
-default to leave room for generation to finish. Set `summary_target_tokens`
-below `max_dialogue_summary_tokens` to request a specific length. The
+(default 4096). By default the prompt asks for the smaller of 768 tokens
+and 75% of the cap, rounded down to at least one token. Setting
+`summary_target_tokens: null` uses 75% of the cap even for larger budgets.
+An explicit target must be below `max_dialogue_summary_tokens`. The
 generation and storage limit stays the same. A length-truncated result
 cannot advance source coverage.
 
@@ -788,7 +824,6 @@ and storage for both frame summaries and visual-note consolidation. Changing
 `max_dialogue_summary_tokens` or `summary_target_tokens` does not change those visual limits.
 When image input and visual compression are enabled, `max_visual_summary_tokens` must be
 below the Thinker's `max_model_len`. Initialization rejects an unusable reservation.
-For a context of 4096 tokens or less, lower the default visual output limit.
 Noncompressing policies do not reserve visual summary output.
 Both visual paths apply `visual_summary_repetition_penalty` (default 1.05) to
 reduce repeated-token generation. The value must be finite and positive;
@@ -837,11 +872,16 @@ This scheduling option does not complete the response or truncate its audio.
 It provides additional compute overlap, whose latency and throughput effects
 must be measured for the actual stage placement.
 
-With no token targets, Qwen uses `recent_messages` and `chunk_messages`
-(both default to 8). `compression_trigger_tokens` overrides `recent_messages`.
-Either `dialogue_input_tokens_per_summary` or `keep_recent_dialogue_tokens`
-overrides `chunk_messages`. Token targets must be positive integers. Audio count,
-audio bytes and image count can independently trigger compression.
+`recent_messages` opts into a message window when there is no explicit
+token trigger or retention target. `chunk_messages` limits how many eligible
+messages go into one dialogue summary without splitting a turn. With a token
+trigger, visual compression considers the full candidate range and uses
+`max_images_per_summary` for its own batch limit. Both retention targets
+remain in effect. An explicit
+`dialogue_input_tokens_per_summary` takes precedence over the batch count.
+An omitted count imposes no message limit. If both the trigger and
+`recent_messages` are `null`, dialogue length alone cannot trigger compression.
+Audio count, audio bytes and image count can independently trigger work.
 
 The image retention target controls how many original frames Qwen tries
 to keep after compression. In the video example, crossing 2048 image
@@ -931,12 +971,12 @@ batches. Raw audio is not split by the text algorithm.
 Visual input uses existing `input_image` items with JPEG/PNG data URLs, including
 client-extracted video frames. No video-file decoder or audio-append frame path
 is added. Completed visual sources become eligible when selected dialogue needs
-compression, when they leave the recent-message target, or when unsummarized
+compression, when they leave the recent window, or when unsummarized
 images reach the per-request image limit. The runtime processes up to
 `max_images_per_summary` (default 100) at a time, shrinking to the actual processor
-capacity. Five intermediate summaries (`visual_summaries_per_merge`) trigger a long-term
-merge; at most 15 long-term summaries (`max_long_term_visual_summaries`) are retained. Each
-visual output is limited by `max_visual_summary_tokens`, default 4096. Oldest long-term
+capacity. A long-term merge runs after `visual_summaries_per_merge` intermediate
+notes (default 3). At most 15 long-term summaries
+(`max_long_term_visual_summaries`) are retained. Each visual output is limited by `max_visual_summary_tokens`, default 4096. Oldest long-term
 summaries are retired beyond this bound. Source message positions label visual
 evidence. Frame labels retain only a standalone video timestamp from a text
 part. Mixed-message questions stay in dialogue. A visual result containing
@@ -2378,7 +2418,7 @@ nonzero windows still processed by the checkpoint. The Thinker can pass prompt
 IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
 and legacy lists.
 
-MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
+MiniCPM-o 4.5 deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
 profiles. Talker and NPU attention settings are unchanged. This aligns the
 Thinker backend selection; it does not establish accuracy or performance parity
@@ -2830,6 +2870,315 @@ cancels its tasks and releases its recordings.
   `InlineDuplexClient`), `tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py`
   (admission, resume, takeover, expiry).
 
+## MiniCPM-o 5.5 duplex
+
+The [default CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
+uses `minicpmo_5_5.yaml` for both session modes. Checkpoint discovery reads
+the selected pipeline from the same file as an explicit launch.
+With `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`,
+the three-stage speech pipeline runs the full BF16 Thinker on GPU 0
+and shares GPU 1 between the Talker and vocoder. Set it to `thinker`
+for the eager TP2 Thinker with up to eight text-only sessions or
+`turn` for turn-based speech with FP16 Flow and HiFT.
+The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
+The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
+Thinker-only pipeline independently of the default profile.
+Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
+`<|video_pad|>` markers. The legacy image and video markers and the
+checkpoint's unparenthesized audio marker reuse the same prompt ranges.
+For turn-based speech the 5.5 bridge supplies its own TTS boundaries.
+Only the final prompt token or a marker in the current reply can open a
+speech span. Plain chat without a marker uses the assistant reply.
+Realtime duplex reuses the MiniCPM-o 4.5 transport and session lifecycle.
+Both model versions declare rotation, the reference audio key and the
+chat audio handoff in `PipelineConfig.capabilities`. The chat handler reads
+the selected pipeline. Stage construction passes rotation support to the
+Thinker, where it still requires duplex mode and the deployment opt-in.
+For older clients with only an architecture name, the registry uses the
+capabilities only when all matching static pipelines agree.
+`MiniCPMO55DuplexPlugin.plan_append` reserves tokens for each unsliced
+frame grid and, when `slot_protocol` is enabled, for the slot boundaries
+that Stage 0 inserts. Consecutive frames share one video slot. Without
+tools, the next append closes the previous spoken slot. Forced listening
+counts from the start of the current epoch across natural turn boundaries.
+A forced interruption starts a fresh epoch and restarts the count.
+
+At the start of each unit, the Thinker honors forced listening first and
+continues an unfinished answer next. In a session without tools, an idle
+turn stays in Listen on a non-speech unit unless a reply is pending, the
+client requests a response, or `allow_proactive_speech` is enabled. Stage 0
+marks user speech and standalone video as pending input, so a quiet unit
+can still start the answer. The gate does not run during token decoding.
+
+MiniCPM-o 5.5 advertises `tool_mode: declared`. Tool sessions require
+`slot_protocol`. The Thinker closes the spoken slot within the unit and
+continues decoding a non-spoken slot. Only spoken tokens condition the
+Talker. Repetition and length penalties apply only to spoken text.
+`ToolStream` carries unfinished XML into the next unit only when the
+non-spoken budget runs out. It discards incomplete calls on abort,
+no-action or EOS and validates completed calls against the declared
+schema before the session publishes them. The tool adapter loads
+`get_tool_serializer` and `OrdinaryTokenizer` from the trusted checkpoint.
+It also accepts the earlier `get_o5_tool_serializer` and
+`O5OrdinaryTokenizer` exports. The next accepted
+observation carries queued tool events after the user input
+slots. `reconcile_submitted_runtime` removes only the events in that append.
+
+When a tool session commits several seconds of buffered audio, the plugin
+splits it into one-second units. The runner queues them in order on the
+same request. Each unit gets its own decode. When enabled, the input
+clock counts only the original samples in each unit, excluding padding.
+The original commit retains the byte reservation until the last unit
+settles or a submission fails. Only the last unit carries the commit ID.
+
+In a manual session, a commit with `create_response=False` can leave
+audio pending. If either of two successive audio commits carries video,
+the runner submits the retained audio as a listen-only prefix. This keeps
+each frame group with its own audio even if the first unit has no frame.
+The prefix keeps its byte reservation until submission or discard.
+Unit receipts count the original PCM samples once, excluding frames
+and any padding in the prefix or final unit. For audio-only commits,
+the buffer preserves each unit's PCM byte count. With tools enabled,
+two merged half-second commits yield receipts at 0.5 and 1.0 seconds.
+Without tools, the merged audio yields one receipt at 1.0 seconds.
+
+Tool start and result events supply context for the next decision. They
+preserve an ongoing spoken turn and leave Listen available after a closed
+turn. MiniCPM-o 4.5 retains its delegated backend response policy.
+
+The Thinker maps each frame grid to three Canvas M-RoPE axes and carries
+the position delta into decode. Turn-based requests use the native
+Thinker's image positions and delta. Duplex preprocessing stores the
+scheduled positions in each request's buffer. The native runner consumes
+those slices in batch order using `seq_token_counts` and updates the static
+position tensor before graph replay. The eager forward also accepts
+unconsumed slices. The default `duplex` profile enables decode-only CUDA graphs
+in vLLM and alternates prefill and decode in the local Thinker scheduler.
+The optional `minicpmo_duplex_vision_graphs` path replays the native vision
+tower for unpadded frames of one grid size. Patch embedding uses the
+device grid. The final merger reads each grid as a Python list, so its
+sizes stay on the CPU to avoid synchronizing the GPU during capture.
+The separate
+`minicpmo_duplex_prefill_graphs` path records short prefills on a single
+worker after Canvas preparation. A mixed batch requires the ordered row
+lengths from the scheduler. Distinct layouts get distinct graphs even if
+their total token counts match. Replay refreshes the per-layer slot
+mappings, FlashAttention block tables and recurrent GDN state indices.
+Checkpointed prefills and unknown layouts use ordinary execution. The
+graph key distinguishes an absent padding mask from one that aliases a
+metadata tensor.
+FlashAttention uses one split and computes its schedule at runtime. Reusing
+an eager schedule would bind it to the KV lengths at capture time. The
+GDN convolution launch metadata points to the same live batch and token
+offset buffers as the recurrent kernels. Only buffers that already alias
+each other can share a graph input.
+
+The worker captures recurring signatures after two eager calls, warming
+the capture stream on the second call and sharing one CUDA graph memory
+pool per cache. The
+capture stream waits for the caller before recording, with automatic
+garbage collection paused during capture. The caller waits for that
+stream before either replay or eager fallback. The worker copies
+the outputs before another session can replay the graph and overwrite
+them. A capture failure disables new captures for that cache. Previously
+captured signatures remain usable. Random draws and host validation stay
+outside the captured sampler.
+The profile places the entire Thinker on device 0 and shares device 1 between the Talker and
+Code2Wav. Use devices with enough memory for the unsharded Thinker.
+Sliding-window eviction would require replaying the Canvas and recurrent
+state. A forced interruption starts a new epoch and discards the old
+request's KV cache. The Talker uses 1D rotary positions.
+
+The `duplex` and `turn` profiles load the Thinker and its routed experts in BF16. Allow
+enough memory on device 0 for the full weights, KV cache and CUDA graphs.
+The Thinker enables FlashInfer autotuning on supported GPUs. The first
+startup can take longer while FlashInfer builds and tunes its kernels.
+The prefill admission limit bounds new prefills per scheduling step.
+Paused streams retain their slots, and the scheduler restores the original
+capacity before the next step. It does not cap the number of decodes.
+
+The `duplex` profile also overlaps the encoders and prepares camera frames
+on the CPU as soon as they arrive. Early preprocessing is limited to TP1.
+The streaming audio encoder uses pinned host transfers and captures its
+CUDA graphs during model loading, before KV cache sizing. It captures
+batches of one and two and splits larger groups at replay. To keep long
+listening intervals on the graph path, set the Thinker's
+`duplex_audio_encoder_cuda_graph_cache_buckets` in the duplex
+`hf_overrides` to
+`[250, 500, 750, 900, 950, 1000, 1050, 1100, 1150, 1200, 1250, 1300, 1350, 1400]`.
+Each extra bucket matches one 50-position step before the existing
+1500-position cache reset. These extra captures consume GPU memory
+that would otherwise be available for the Thinker's KV cache.
+
+With vision graphs enabled, repeated camera sizes also reuse a graph for
+bicubic resizing, patch packing and byte normalization. The resize uses Pillow's 22-bit fixed-point coefficients. It rounds
+to bytes after each axis and falls back to Pillow for unsupported sizes
+and axis orders. A camera graph owns its index and filter buffers, so
+evicting a resolution from the coefficient cache cannot invalidate replay. The GPU normalizer indexes a table computed on the CPU
+to avoid rounding differences at BF16 boundaries. The incremental
+filterbank reuses unchanged STFT frames after a bitwise self-check against
+the checkpoint processor. If that check fails, it recomputes the window.
+For a new accelerator, check the selected MoE kernel and compare response
+accuracy and busy RTF on the same sessions.
+
+For live camera input, the `duplex` profile keeps the 448² target
+area and all input frames. Scaled JPEG decoding can change pixel values.
+A JPEG with a valid header and an undecodable body fails its own append.
+Other sessions in the same batch retain their prepared frames.
+The camera thread stages decoded RGB bytes in pinned host memory. For
+bounded frame sizes, the GPU worker applies separable bicubic filters
+with Pillow's per-axis byte rounding and packs the result in patch order.
+Larger frames and shapes where Pillow may resize vertically first use the
+CPU resampler. A 256-entry lookup table preserves the CPU processor's
+FP32 normalization values before
+the cast to the vision tower's dtype. The worker can start
+encoding audio while a background thread decodes a camera frame.
+When causal vocoder graphs are enabled, the worker folds weight normalization
+into the fixed convolution filters before capture. With `tts_hift_fp16`
+enabled, it also casts the waveform decoder's filters once while keeping
+the pitch predictor in its native precision.
+The Thinker admits one new prefill per scheduling step to limit the cost
+of uncommon batch layouts. Up to 32 sessions can remain active and
+share decode steps.
+
+With `duplex_cache_ref_audio` enabled and no LoRA, each Thinker worker
+caches one reference embedding keyed by the decoded PCM bytes, shape
+and dtype. A hit returns a clone. This cache is independent of Thinker
+KV prefix caching, which is disabled in the supplied profiles.
+Changing `cache_salt` does not partition the reference embedding cache.
+Set `duplex_cache_ref_audio: false` in the Thinker's `hf_overrides` to
+disable this cross-session reuse. When vLLM finishes reloading weights
+in checkpoint or kernel format, the worker clears the reference embedding,
+cached marker embeddings and silent-prefix units.
+
+The profile also enables `duplex_cache_silent_prefix` for a single
+streaming audio input per encoder call. For up to 29 initial units
+before the 1500-position cache reset with
+exactly matching silent log-mel frames, the worker can copy the stored
+embedding and new KV rows into the session's own buffers. Every unit
+still advances the streaming processor and the Thinker. After any
+non-silent input, cache discontinuity or different layout, the session
+uses the normal encoder. A batched call clears the prefix cursor for
+each participating session before encoding. A singleton consumes its
+cursor even on a miss, so it cannot keep a retired KV buffer alive.
+Conversation and synthesis state stay local to each session.
+
+In tool sessions a spoken slot with no condition ends at the Thinker.
+The `<|tts_pad|>` token is a Talker condition. It travels with its own
+hidden row even when the slot contains no text. A turn end closes the text condition and
+finishes within one codec unit. The Talker retains its KV cache across units
+and starts a fresh repetition window for each unit. The causal vocoder owns
+the lookahead, so the connector forwards only fresh codes. In duplex
+mode the Talker verifies up to 13 frames per step. At the start of a
+turn the connector can send the first 13 codes to the causal vocoder
+while the Talker generates the rest. It then submits complete units to
+reduce vocoder launches. A full unit contains 25 codes and spans one
+second. The vocoder keeps its three lookahead codes across blocks. Only
+a confirmed end of speech flushes the remaining lookahead. Short units
+can finish without reaching the first block. The connector's
+`codec_first_chunk_frames` sets the opening block size for transport and
+vocoder warmup. If a split opening unit ends early and speech continues,
+the vocoder fills the rest of the unit with silence codes before decoding.
+This lets Flow and HiFT emit the delayed speech before the silence.
+Empty initial chunks advance the sequence number without starting the vocoder.
+If a Talker unit has no codes, the connector keeps its transcript for the
+next unit with codes or the final flush, whichever comes first.
+If the vocoder needs more codes before it can emit
+audio, it holds the corresponding text and emits it once with the next
+waveform. If a turn closes without producing audio, Code2Wav marks the
+remaining transcript for delivery once. The speech bridge uses the fast
+tokenizer's incremental decoder across spoken units so a UTF-8 sequence
+can span two units. Each request and turn starts with fresh decoder state.
+
+The MiniCPM and generic presets in `barge_in_client.py` write audio to files.
+The client reserves the first response before sending the interruption
+and updates the acknowledgement if additional audio arrives. It sets
+`silence_continuation_max_lead_units` to zero so a long reply can finish
+before the next acknowledgement. Live clients should acknowledge
+playback as audio plays.
+
+Changing block boundaries can change the waveform and the measured
+interval between packets. Compare playback deadlines and audio duration
+alongside packet latency.
+
+The default `duplex` profile uses the same speech and sampling settings for all
+sessions. All three stages share the 32-session limit. The
+Thinker captures decode graphs for batches of one through eight and
+for larger batches up to 32. For repeated sampling policies it replays
+temperature, top-k, top-p and softmax in a CUDA graph. Random draws and
+the check for the end of a chunk stay outside the graph.
+
+For the 5.5 duplex Talker, set `duplex_talker_unit_graph: true` alongside
+`duplex_talker_nonterminal_graph: true` in the Talker's `hf_overrides`
+to replay the 13-frame decode loop for unit-aligned opening and closing
+blocks. The option is off by default. These blocks can end
+at any frame. The worker reads their packed results once per block,
+advances each request's RNG through the stop frame and retains only
+emitted codes in its history. Fixed-length continuations keep their
+deferred host update. Speech flushes and conditions with special
+turn-end draining rules still use frame-by-frame sampling.
+
+The vocoder allows the first flush at eight buffered codes, including
+the silence prefix. This covers the three-code Flow lookahead, four
+codes of HiFT delay and one code of fresh audio.
+
+The StepAudio2 solver can return views into shared scratch buffers. Before serving another
+request the vocoder copies any such views into the current turn's state.
+The scratch buffers hold only the configured number of Euler steps.
+The default CUDA duplex profile runs ten Flow steps with `tts_flow_fp16`
+and `tts_hift_fp16` enabled. FP16 HiFT requires causal CUDA graphs.
+Reduced precision can change the generated waveform.
+The optional
+`tts_cache_setup` stores one reference setup snapshot. Each turn receives
+private Flow and HiFT state, and evicting the voice drops its snapshot.
+With `tts_causal_cuda_graphs` enabled, the worker captures recurring
+Flow and causal HiFT shapes and processes up to 50 mel frames per internal
+HiFT block. The vocoder still receives fresh codes and keeps its original
+lookahead and final flush. Graph replay owns private copies of the returned
+state. The causal graph path bypasses the eager TorchDynamo wrapper on
+the StepAudio2 chunk encoder to avoid retracing live input shapes.
+In the causal backend each stream owns its pitch history, source offsets
+and HiFT counters. Warmup runs three complete units after a partial first
+flush to fill both 100-frame histories before testing the final length.
+The default profile enables both `tts_causal_cuda_graphs` and
+`tts_warmup_variable_chunks` to capture partial first and final blocks
+for the bundled voice. The extra graph buffers
+can exhaust the GPU shared with the Talker, especially in FP32.
+Other reference lengths may still need new graphs.
+On CUDA MRv2, the n-gram configuration on stage 1 reserves the output
+slots for the synchronous Talker loop. The Talker samples each frame
+autoregressively and stops at the first stop control.
+
+For text-to-speech over chat completions, set
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn` before launching the same
+deployment. The Thinker uses full decode graphs and breakable prefill
+graphs with separate capture sizes. Graph breaks let attention and GDN
+read the metadata for the current batch. Turn mode loads Flow and
+`hift_original.pt` from
+the 5.5 checkpoint's `assets/token2wav_causal_vocoder` directory. This
+path reuses the batched Flow and overlap-add HiFT backend with a
+three-code overlap at the connector. The causal duplex backend must
+receive fresh codes only. The Turn profile uses the bundled
+`assets/ref_audio_en.wav` for graph warmup and as its fallback voice.
+Supply per-request reference audio for voice cloning. Use the standalone
+`s3tokenizer==0.3.0` for Turn reference graphs. Variants that call
+`.item()` while generating the padding mask cannot be captured.
+The fast profiles change the synthesis configuration,
+so compare quality as well as latency before deploying them.
+
+The CUDA turn deployment targets high-concurrency verbatim speech.
+It needs two ~140 GB+ CUDA devices (to co-locate the BF16 Thinker at 0.65
+and Talker at 0.15 on GPU 0) and the NVIDIA MPS
+control daemon on the executable path. It relies on vLLM's breakable CUDA
+graph support (leave `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled). The Thinker verifies up to 15
+prompt n-gram tokens per step. The Talker shares its GPU. Two Code2Wav
+replicas share the other GPU and receive 50-code chunks, which can delay
+the first packet at low load. Reference-based routing preserves cache
+locality. Use the TTS template with greedy text decoding. The Talker
+samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT
+with ten Flow steps (`token2wav_n_timesteps: 10`) and a classifier-free guidance rate of 0.25. Omit
+`token2wav_cfg_rate` to keep the checkpoint's guidance rate.
+
 ## Realtime-Venus delegation speech condition
 
 Realtime-Venus selects the native duplex engine by default through
@@ -2859,7 +3208,7 @@ request/turn-local and accepts spans split across text deltas. A repetition of
 the same completed span within that model turn cannot execute a second call.
 The application
 executes the call; the shared session ledger owns result admission, deadlines,
-repeat suppression and interruption policy. MiniCPM-o continues to advertise
+repeat suppression and interruption policy. MiniCPM-o 4.5 advertises
 `tool_mode: none`.
 
 Accepted Venus results are tokenized as `<backend>result</backend>` into a
@@ -2966,7 +3315,7 @@ original-message selection.
 Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
 evidence. This trades additional prefill for exact replay. The low watermark
 is evaluated before adding newly archived frames. No cross-session storage or
-retrieval of evicted results is provided. MiniCPM-o shares window code but
+retrieval of evicted results is provided. MiniCPM-o 4.5 shares window code but
 does not advertise native tools.
 
 Run `tests/engine/duplex/test_tool_result_after_history_compression.py` to
@@ -2979,9 +3328,8 @@ that compression ran.
 
 ## Independent early CPU frame preparation
 
-MiniCPM-o Stage 0 accepts the boolean additional-config option
-`minicpmo_duplex_early_cpu_preprocessing`. It defaults to `true` for the
-[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. In native duplex,
+MiniCPM-o Stage 0 accepts the opt-in boolean additional-config option
+`minicpmo_duplex_early_cpu_preprocessing`. It defaults to `false`. In native duplex,
 the option enables the existing append-admission CPU frame prefetch hook and
 its CPU-budgeted worker pools even when the encoders remain in the Thinker.
 The engine binds the hook only for `UniProcExecutor` (including subclasses)
@@ -2998,11 +3346,11 @@ warning once and leaves the duplex hook unbound.
 
 ## Local P/D phase rotation
 
-The boolean Stage 0 additional-config option
-`minicpmo_duplex_split_prefill_decode` defaults to `true` for the
-[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. It applies only
-to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
-or other models logs a warning once and keeps normal scheduling). When
+The Stage 0 option `minicpmo_duplex_split_prefill_decode` defaults to
+`false`. The default MiniCPM-o 5.5 `duplex` profile enables it.
+It applies only to MiniCPM-o 4.5 and 5.5 native-duplex Thinkers. Enabling
+it in turn mode, on the Talker or on other models logs a warning once
+and keeps normal scheduling. When
 enabled, ready prefill and decode requests run in separate local scheduler
 steps while all running and queued requests use native duplex. An ordinary
 chat request in either group, or an active seeded-isolation step, suspends

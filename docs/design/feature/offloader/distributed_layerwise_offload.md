@@ -26,6 +26,7 @@ Legend: ✅ supported, ⚠️ compatibility path or limited validation, ❌ unsu
 | **SP** | ✅ When DP=1, DLO uses the SP group for weight sharding. | ✅ SP remains active without a DLO weight collective. |
 | **TP > 1** | ⚠️ Ordinary TP-aware loader only; no direct checkpoint mmap. | ⚠️ Ordinary TP-aware loader only; no direct checkpoint mmap. |
 | **HSDP** | ❌ Rejected to avoid double-sharding parameters. | ⚠️ Limited end-to-end coverage. |
+| **MAGI-2** | ❌ SP ranks have different expert heads. | ⚠️ TP1 BF16 uses local mmap slices. TP > 1 and W8A16 use the ordinary loader. |
 | **Per-tensor online FP8 linears** | ✅ Ordinary loader finalizes weights and scales before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online INT8 linears** | ✅ Ordinary loader finalizes the int8 weight (contiguous or transposed view) and fp32 scale before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online MXFP8 linears** | ✅ Ordinary loader finalizes the fp8 weight (contiguous) and e8m0 block scale (contiguous or transposed view) before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
@@ -245,8 +246,8 @@ use the original projection path. The TP2 path stages on demand.
 
 Resident layers normally release their device backing at denoise-stage exit.
 `OffloadPlan.retain_resident_storage` is an explicit exception for a pipeline
-with independent CPU staging and a positive resident-layer count. Its default
-is false. On scope exit, DLO restores placeholder parameter bindings while
+with a positive resident-layer count and either independent CPU staging
+or immutable whole blocks under rank-local DLO. Its default is false. On scope exit, DLO restores placeholder parameter bindings while
 keeping the backing allocations. The next scope rebinds those allocations
 without another H2D copy.
 
@@ -651,3 +652,31 @@ change the Phase A direct-mmap TP1 support boundary.
   the Phase A shared-mmap support scope.
 - Prefer **HSDP alone** for production HSDP deployments until the combined
   HSDP + DLO no-AllGather path has broader end-to-end coverage.
+
+### Immutable whole blocks
+
+MAGI-2 can retain a rank-local DiT set between requests. The model
+declares immutable weights and owns admission for updates and sleep.
+Resident bindings exist only inside denoise scopes. On load failure a
+successful peer must also discard the backing before a retry. Disable
+restores CPU tensors. Terminal shutdown drains transfers and releases
+retained storage, including the first streamed block prefetched by the
+last hook. Keep the update guard until cleanup succeeds.
+
+A qualified stack may select streamed blocks explicitly. The indices must
+be strictly increasing, unique and in bounds. Their complement must have
+the configured resident count. This changes placement only. The model
+still executes all layers in order. With the CUDA consumer wait enabled,
+a streamed layer enqueues its successor's transfer before computing. The
+next streamed layer waits on that event before reading the slot, allowing
+intervening resident layers to run concurrently with the transfer. Copy
+streams still wait before overwriting slots. A failed rebind invalidates
+ownership so retry cannot accept a partial view.
+
+The optional pinned host cache holds transformed tensors in the same
+physical layout as normal staging. Each worker packs only whole blocks
+that fit its byte budget, after allocating mandatory shared buffers. A
+cached block can be copied directly into either device slot. Other blocks
+retain their staging events. The original checkpoint views remain valid
+for restoration. An allocation failure stops further caching. A weight
+transformation failure aborts loading.
