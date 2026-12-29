@@ -118,9 +118,14 @@ def get_magi2_replica_group(data_parallel_size: int) -> Magi2ParallelGroup:
 
     if not dist.is_available() or not dist.is_initialized():
         return Magi2ParallelGroup(None, 1, 0)
-    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
+    try:
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 
-    coordinator = get_sp_group() if data_parallel_size > 1 else get_world_group()
+        coordinator = get_sp_group() if data_parallel_size > 1 else get_world_group()
+    except (AssertionError, RuntimeError):
+        if data_parallel_size > 1:
+            return Magi2ParallelGroup(None, 1, 0)
+        return Magi2ParallelGroup(dist.group.WORLD, dist.get_world_size(), dist.get_rank())
     return Magi2ParallelGroup(
         group=coordinator.device_group if data_parallel_size > 1 else dist.group.WORLD,
         world_size=coordinator.world_size,
