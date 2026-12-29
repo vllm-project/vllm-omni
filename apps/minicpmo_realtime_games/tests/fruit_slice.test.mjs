@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {Round, ROUND, BOMB, fruitNames, intersects} from '../web/fruit_slice/engine.mjs'
+import {targetFor, taskFor} from '../web/fruit_slice/targets.mjs'
+import {parseCall, RealtimePlayer, sessionConfig, VoicePlayback} from '../web/fruit_slice/realtime.mjs'
+import {replay, voiceReplay} from '../web/fruit_slice/recording.mjs'
+
+test('AI opens on one visible single-digit fruit matching the requested target', () => {
+  const r = new Round('ai', 3, () => {})
+  r.step(0, 1280, 720)
+  r.step(1, 1280, 720)
+  assert.equal(r.fruits.length, 1)
+  const [fruit] = r.fruits
+  assert(fruit.visible && fruit.id >= 1 && fruit.id <= 9)
+  assert.equal(fruit.kind, 3)
+  assert(!r.ids.includes(fruit.id))
+})
+
+test('off-target calls never slice, score or consume IDs, including across switches', () => {
+  const sliced = []
+  const r = new Round('ai', -1, f => sliced.push(f.id))
+  r.fruits = fruitNames.map((name, kind) => ({kind, id:kind+10, visible:true}))
+  assert.equal(r.cut(10).error, 'no_target')
+  for (let target=0; target<fruitNames.length; target++) {
+    r.target = target
+    for (const f of r.fruits) {
+      if (target === f.kind) continue
+      assert.deepEqual(r.cut(f.id), {
+        ok:false, error:'wrong_target', id:f.id, fruit:fruitNames[f.kind], target:fruitNames[target],
+      })
+    }
+    assert.equal(r.fruits.length, fruitNames.length)
+  }
+  assert.deepEqual([r.score, r.combo, r.hits, sliced.length], [0,0,0,0])
+  r.target = 0
+  assert.equal(r.cut(10).fruit, '西瓜')
+  r.fruits.push({id:41, kind:0, visible:true})
+  r.target = 1
+  assert.equal(r.cut(41).error, 'wrong_target')
+  assert.deepEqual([r.score,r.combo,r.hits], [10,1,1])
+  assert.equal(r.cut(11).fruit, '苹果')
+  assert.deepEqual(sliced, [10,11])
+})
+
+test('count a visible target once across switches, including a cut between frames', () => {
+  const r = new Round('ai', 0, () => {})
+  r.next = 30
+  r.fruits = [0,1,2].map(kind => ({kind,id:kind+1,flight:6,start:0,x0:.5,drift:0,apex:.4,spin:0}))
+  r.step(0,1280,720)
+  assert.equal(r.visibleTargets.size, 0)
+  r.step(1,1280,720)
+  r.target = 1
+  r.step(1,1280,720)
+  r.target = 0
+  r.step(1,1280,720)
+  assert.equal(r.visibleTargets.size, 2)
+  assert.equal(r.cut(3).error, 'wrong_target')
+  assert.equal(r.rejectedTargets, 1)
+  r.target = 2
+  assert(r.cut(3).ok)
+  assert.equal(r.visibleTargets.size, 3)
+  assert.equal(r.hits, 1)
+})
+
+test('skin color groups, unions and exclusions round-trip without matching bombs', () => {
+  const cases = [
+    ['只切红色的水果', ['苹果','草莓']],
+    ['绿色', ['西瓜']], ['黄色', ['菠萝']], ['橙色', ['橙子']], ['紫色', ['葡萄']],
+    ['红色和黄色的都切', ['苹果','草莓','菠萝']],
+    ['除了绿色的都切', ['苹果','橙子','草莓','菠萝','葡萄']],
+    ['切红色的，但是不要切草莓', ['苹果']],
+    ['苹果、红色、苹果', ['苹果','草莓']],
+  ]
+  for (const [command, expected] of cases) {
+    const rule = targetFor(command)
+    assert.deepEqual(rule.kinds.map(i => fruitNames[i]), expected, command)
+    assert.deepEqual(targetFor(taskFor(rule.label)), rule)
+    const r = new Round('ai', rule.label, () => {})
+    r.fruits = [...fruitNames, '炸弹'].map((_,kind) => ({id:kind+1,kind,visible:true}))
+    for (const f of [...r.fruits]) {
+      const result = r.cut(f.id)
+      assert.equal(result.ok, expected.includes(fruitNames[f.kind]), command)
+    }
+    assert.equal(r.hits, expected.length)
+    assert.equal(r.bombs, 0)
+    assert(r.fruits.some(f => f.kind === BOMB))
+  }
+  for (const command of ['红色和蓝色','红色不要苹果和草莓','除了炸弹都切','再加上绿色','随便','蓝色','',null])
+    assert.equal(targetFor(command), null)
+})
+
+test('color waves include both red skins and use the same rule for counts and late cuts', () => {
+  const round = new Round('ai', '红色', () => {})
+  round.step(0, 1280, 720)
+  round.step(1, 1280, 720)
+  const first = round.fruits[0]
+  assert.equal(fruitNames[first.kind], '苹果')
+  assert.equal(round.visibleTargets.size, 1)
+  round.step(.5, 1280, 720)
+  round.fruits.find(f => f !== first).kind = 2
+  round.step(1.5, 1280, 720)
+  assert(round.fruits.some(f => fruitNames[f.kind] === '草莓'))
+  round.target = '绿色'
+  assert.equal(round.cut(first.id).error, 'wrong_target')
+  assert.equal(round.score, 0)
+  round.target = '红色'
+  assert(round.cut(first.id).ok)
+  assert.equal(round.hits, 1)
+  assert.equal(round.visibleTargets.size, 1)
+})
+
+test('confirmed voice commands add, exclude and replace targets without reconnecting', () => {
+  const goals = []
+  const p = new RealtimePlayer({task:'', onTarget: label => goals.push(label)})
+  p.mic = {}
+  const set = fruit => {
+    p.voiceUntil = performance.now() + 4000
+    return p.setVoiceTarget({arguments:JSON.stringify({words:fruit, fruit})})
+  }
+  assert(set('红色').ok)
+  assert(set('再加上黄色').ok)
+  assert.deepEqual(targetFor(p.task).kinds, [1,3,4])
+  assert(set('不要草莓').ok)
+  assert.deepEqual(targetFor(p.task).kinds, [1,4])
+  assert.equal(set('炸弹').error, 'invalid_target')
+  assert.equal(set('除了蓝色都切').error, 'invalid_target')
+  assert.deepEqual(targetFor(p.task).kinds, [1,4])
+  assert(set('换成葡萄').ok)
+  assert.deepEqual(goals, ['红色','红色、黄色','红色、黄色不含草莓','葡萄'])
+  assert.equal(p.task, '只切葡萄')
+})
+
+test('single-use IDs, no duplicate hits and no late cuts', () => {
+  const ids = new Set()
+  const r = new Round('ai', -1, () => {})
+  while (r.elapsed < ROUND) {
+    r.step(.1, 960, 540)
+    for (const f of r.fruits) {
+      if (f.tested) continue
+      assert(!ids.has(f.id) && f.id >= 1 && f.id <= 99)
+      ids.add(f.id)
+      f.tested = true
+    }
+    for (const f of [...r.fruits]) {
+      if (!f.visible || f.kind === BOMB) continue
+      r.target = f.kind
+      assert(r.cut(f.id).ok)
+      assert(!r.cut(f.id).ok)
+    }
+  }
+  assert(ids.size > 35)
+  assert(!r.cut(1).ok)
+})
+
+test('a long swipe sweeps across multiple targets, bombs break combos', () => {
+  const r = new Round('hand', -1, () => {})
+  r.fruits = [0,1,BOMB].map((kind,i) => ({id:i+1,x:50+i*60,y:90,r:20,kind,visible:true}))
+  assert(!intersects(r.fruits[0], {x:5,y:90}, {x:5,y:90}))
+  r.swipe({x:0,y:90},{x:135,y:90})
+  assert.equal(r.score,22)
+  assert.equal(r.combo,2)
+  assert(!r.cut(3).ok)
+  r.swipe({x:160,y:90},{x:200,y:90})
+  assert.equal(r.combo,0)
+  assert.equal(r.score,0)
+})
+
+test('tools are fixed at creation, validate arguments and settle only once', () => {
+  const config = sessionConfig('model','只切苹果')
+  assert.equal(config.tools[0].name,'slice_fruit')
+  assert.equal(config.tools.length,1)
+  assert.equal(config.extra_body.slot_protocol,true)
+  assert.equal(config.extra_body.force_listen_count, 3 * ROUND)
+  assert.equal(config.extra_body.clock, 'input')
+  assert(!('unit_receipts' in config.extra_body))
+  assert(config.instructions.includes('只切苹果'))
+  const item = {type:'function_call',call_id:'fc_1',name:'slice_fruit',arguments:'{"id":7}'}
+  assert.equal(parseCall(item),7)
+  for (const args of ['[]','null','oops','{"id":0}','{"id":2.1}','{"id":"7"}','{"id":100}','{"id":7,"foo":0}']) {
+    assert.equal(parseCall({...item, arguments:args}),null)
+  }
+  const calls = [], sent = []
+  const player = new RealtimePlayer({onCall:id=>{calls.push(id);return {ok:true}}})
+  player.send = e => sent.push(e)
+  player.receive({ ...item, type:'response.function_call_arguments.done' })
+  player.receive({ type:'response.output_item.done',item })
+  player.pause(true)
+  player.receive({ type:'response.output_item.done',item:{...item,call_id:'fc_2'} })
+  assert.deepEqual(calls,[7])
+  assert.equal(sent.length,2)
+  assert.equal(sent[0].item.type,'function_call_output')
+  assert.equal(JSON.parse(sent[1].item.output).error,'paused')
+  player.close()
+})
+
+test('voice target changes require a microphone, recent audio and a valid fruit name', () => {
+  const targets = []
+  const config = sessionConfig('model','',true,true)
+  assert.deepEqual(config.tools.map(t => t.name), ['slice_fruit','set_target'])
+  assert.deepEqual(config.tools[1].parameters.required, ['words', 'fruit'])
+  assert.deepEqual(config.modalities,['text','audio'])
+  assert.equal(config.extra_body.force_listen_count, ROUND+1)
+  const p = new RealtimePlayer({task:'', onTarget: name => targets.push(name)})
+  const cmd = {name:'set_target', arguments:'{"words":"只切葡萄","fruit":"葡萄"}'}
+  assert.equal(p.setVoiceTarget(cmd).error,'no_voice_command')
+  p.mic = {}
+  assert.equal(p.setVoiceTarget(cmd).error,'no_voice_command')
+  p.voiceUntil = performance.now()+1000
+  for (const args of ['{"words":"只切炸弹","fruit":"炸弹"}','{"fruit":"苹果"}','{"words":" ","fruit":"苹果"}',
+    '{"words":"苹果","fruit":"苹果","id":1}','null','oops'])
+    assert(!p.setVoiceTarget({...cmd, arguments:args}).ok)
+  assert.deepEqual(p.setVoiceTarget(cmd), {ok:true, target:'葡萄'})
+  assert.equal(p.setVoiceTarget(cmd).error,'no_voice_command')
+  assert.deepEqual(targets,['葡萄'])
+})
+
+test('a spoken change cannot silently reuse a conflicting previous target', () => {
+  const targets = []
+  const p = new RealtimePlayer({task:'只切西瓜', onTarget: target => targets.push(target)})
+  p.mic = {}
+  p.voiceUntil = performance.now() + 4000
+  const command = fruit => p.setVoiceTarget({arguments:JSON.stringify({words:'只切苹果', fruit})})
+  assert.equal(command('西瓜').error, 'conflicting_target')
+  assert.equal(p.task, '只切西瓜')
+  assert.deepEqual(command('苹果'), {ok:true, target:'苹果'})
+  assert.deepEqual(targets, ['苹果'])
+})
+
+test('an incomplete color command blocks even a valid cut for the old goal', () => {
+  const player = new RealtimePlayer({task:'只切苹果', onCall:()=>assert.fail('stale cut ran')})
+  const outputs = []
+  player.send = event => outputs.push(JSON.parse(event.item.output))
+  player.voiceUntil = performance.now() + 4000
+  player.receive({type:'response.function_call_arguments.done', name:'slice_fruit',
+    call_id:'late', arguments:'{"id":7}'})
+  assert.equal(outputs[0].error, 'awaiting_target')
+  assert.equal(player.task, '只切苹果')
+})
+
+test('speech and manual target changes keep camera, clock, call IDs and socket continuous', () => {
+  const cuts = []
+  const p = new RealtimePlayer({task:'', onCall:id=>{cuts.push(id);return {ok:true}}, onTarget:()=>true,
+    snapshot:task=>'JPEG-'+task})
+  const sent = []
+  p.send = msg => sent.push(msg)
+  const socket = p.socket = {bufferedAmount:0, close(){assert.fail('reconnected')}}
+  p.mic = {}
+  p.audio = [new Int16Array(1600).fill(3000)]
+  p.observe()
+  assert.deepEqual(sent[0].video_frames,['JPEG-听口令'])
+  const cut = call_id=>p.receive({type:'response.function_call_arguments.done', name:'slice_fruit',call_id,arguments:'{"id":7}'})
+  cut('c1')
+  assert.equal(JSON.parse(sent[1].item.output).error,'awaiting_target')
+  const target = {type:'response.function_call_arguments.done', name:'set_target', call_id:'c2',arguments:'{"words":"只切苹果","fruit":"苹果"}'}
+  p.receive(target)
+  assert.equal(JSON.parse(sent[2].item.output).error,'still_speaking')
+  p.observe()
+  p.receive({...target,call_id:'c2-confirm'})
+  p.observe()
+  cut('c3')
+  p.changeTask('只切草莓')
+  cut('c4')
+  p.observe()
+  cut('c3')
+  assert.deepEqual(cuts,[7])
+  assert.equal(p.socket,socket)
+  assert.deepEqual(sent.filter(m=>m.audio).map(m=>[m.audio_end_ms,m.video_frames[0]]),
+    [[1000,'JPEG-听口令'],[2000,'JPEG-确认口令'],[3000,'JPEG-只切苹果'],[4000,'JPEG-只切草莓']])
+})
+
+test('a confirmed voice command opens one spoken turn and returns to tool-only mode', () => {
+  const sent = []
+  const p = new RealtimePlayer({task:'只切苹果', snapshot:goal=>goal, onTarget:()=>true,
+    playback:{push(){}, clear(){}}})
+  p.socket = {bufferedAmount:0}
+  p.send = e => sent.push(e)
+  p.mic = {}
+  p.voiceUntil = performance.now()+1000
+  p.observe()
+  p.receive({type:'response.function_call_arguments.done',name:'set_target',call_id:'t1',arguments:'{"words":"只切西瓜","fruit":"西瓜"}'})
+  assert.equal(sent[1].type,'conversation.item.create')
+  assert.deepEqual(sent[2],{type:'session.update',session:{extra_body:{force_listen_count:0}}})
+  p.observe()
+  p.receive({type:'response.output_audio.delta',response_id:'r',delta:'AA=='})
+  p.receive({type:'response.output_audio.done',response_id:'other'})
+  p.observe()
+  assert.equal(sent.filter(e=>e.type==='session.update').length,1)
+  p.receive({type:'response.output_audio.done',response_id:'r'})
+  p.observe()
+  assert.equal(sent.at(-2).session.extra_body.force_listen_count, ROUND+3)
+  assert.deepEqual(sent.at(-1).video_frames,['只切西瓜'])
+})
+
+test('PCM voice chunks queue in order and interrupted audio is never acknowledged', () => {
+  const nodes=[],acks=[]
+  const context = {
+    currentTime:1,
+    createBuffer:(_,size,rate)=>({duration:size/rate, getChannelData:()=>new Float32Array(size)}),
+    createBufferSource(){
+      const node={connect(){},disconnect(){},start(at){this.at=at},stop(){this.stopped=true}}
+      nodes.push(node)
+      return node
+    },
+  }
+  const audio = new VoicePlayback(context)
+  const e = {response_id:'r',item_id:'i',delta:Buffer.alloc(24000).toString('base64'),sample_rate_hz:24000}
+  for(let i=0;i<3;i++)audio.push(e,msg=>acks.push(msg))
+  assert.deepEqual(nodes.map(n=>n.at),[1,1.5,2])
+  assert.equal(acks.length,0)
+  nodes[0].onended()
+  nodes[1].onended()
+  audio.clear()
+  assert.deepEqual(acks.map(m=>m.played_ms),[500,1000])
+  assert.equal(nodes[2].stopped,true)
+  assert.equal(nodes[2].onended,null)
+})
+
+test('silent play waits for the matching receipt and samples the latest board', () => {
+  const sent = []
+  const player = new RealtimePlayer({task:'只切西瓜', snapshot:task=>task})
+  player.inputClock = true
+  player.socket = {bufferedAmount:0}
+  player.send = event => sent.push(event)
+  player.observe()
+  player.changeTask('只切苹果')
+  player.observe()
+  assert(player.awaitingFrame)
+  player.receive({type:'input_audio_buffer.processed', input_index:1})
+  player.observe()
+  player.receive({type:'input_audio_buffer.processed', input_index:1})
+  player.observe()
+  player.pause(true)
+  player.receive({type:'input_audio_buffer.processed', input_index:2})
+  player.observe()
+  player.pause(false)
+  player.observe()
+  assert.deepEqual(sent.map(e=>[e.audio_end_ms, e.video_frames[0]]),
+    [[1000,'只切西瓜'],[2000,'只切苹果'],[3000,'只切苹果']])
+  assert(sent.every(e=>Buffer.from(e.audio,'base64').equals(Buffer.alloc(32000))))
+  for (const speak of [false,true]) {
+    const options = sessionConfig('model','只切苹果',true,speak).extra_body
+    assert.equal(options.force_listen_count, speak ? ROUND+1 : ROUND)
+    assert.equal(options.unit_receipts, true)
+    assert(!('clock' in options))
+  }
+})
+
+test('spoken games wait for the empty board receipt before starting the round', () => {
+  const sent = []
+  let starts = 0
+  const p = new RealtimePlayer({task:'只切苹果', playback:{clear() {}},
+    snapshot:()=> 'empty', onReady:()=>starts++})
+  p.socket = {bufferedAmount:0, close() {}}
+  p.send = e => sent.push(e)
+  try {
+    p.receive({type:'session.updated'})
+    p.receive({type:'session.updated'})
+    assert.equal(sent.length,1)
+    assert.deepEqual(sent[0].video_frames,['empty'])
+    assert(Buffer.from(sent[0].audio,'base64').equals(Buffer.alloc(32000)))
+    p.receive({type:'response.function_call_arguments.done',name:'slice_fruit',
+      call_id:'early', arguments:'{"id":5}'})
+    assert.equal(JSON.parse(sent[1].item.output).error,'warming_up')
+    p.receive({type:'input_audio_buffer.unit_done',audio_end_us:0})
+    assert.equal(starts,0)
+    assert(!p.ready && !p.timer)
+    p.receive({type:'input_audio_buffer.unit_done',audio_end_us:1000000})
+    p.receive({type:'session.updated'})
+    assert.equal(starts,1)
+    assert(p.ready && p.timer)
+    p.observe()
+    assert.equal(sent[2].audio_end_ms,2000)
+  } finally { p.close() }
+})
+
+test('the observation contains only a JPEG and one second of mono PCM', () => {
+  const player = new RealtimePlayer({snapshot:()=> 'JPEG'})
+  player.socket = {bufferedAmount:0}
+  const sent = []
+  player.send = msg => sent.push(msg)
+  player.observe()
+  player.pause(true)
+  player.observe()
+  assert.equal(sent.length,1)
+  assert.deepEqual(sent[0].video_frames,['JPEG'])
+  assert.equal(Buffer.from(sent[0].audio,'base64').length,32000)
+  assert.equal(sent[0].audio_end_ms,1000)
+  assert(!('fruits' in sent[0]))
+})
+
+test('voice replay follows both target changes and preserves rejected calls', () => {
+  const hits = []
+  const r = new Round('demo', -1, f => {
+    assert.equal(f.kind, r.target)
+    hits.push(fruitNames[f.kind])
+  }, voiceReplay)
+  while (r.elapsed < ROUND) r.step(1/30, 390, 844)
+  assert.deepEqual(hits, [...Array(7).fill('葡萄'), ...Array(8).fill('苹果'), ...Array(7).fill('西瓜')])
+  assert.equal(r.rejectedTargets, 2)
+  assert.equal(r.score, voiceReplay.score)
+})
+
+test('real replay retains the captured score in landscape and portrait', () => {
+  assert(replay.calls.length > 0)
+  for (const [w,h,fps] of [[1280,720,60],[390,844,30],[820,700,12]]) {
+    const r = new Round('demo',-1,f=>assert.equal(f.kind, replay.target), replay)
+    while (r.elapsed < ROUND) r.step(1/fps,w,h)
+    assert.equal(r.score,replay.score)
+    assert.equal(r.hits,replay.calls.filter(c=>c.hit).length)
+  }
+})

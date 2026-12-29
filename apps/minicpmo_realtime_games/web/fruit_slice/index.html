@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+  <meta name="theme-color" content="#049bd4">
+  <title>切水果 · MiniCPM-o 5.5</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.87em' font-size='87'%3E🍉%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+  <svg class="defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-cup" viewBox="0 0 32 32">
+      <path d="M9 6H3q0 11 10 11M23 6h6q0 11-10 11M16 18v8m-6 2h12" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/>
+      <path d="M7 3h18q0 18-9 18T7 3" fill="currentColor"/>
+      <path d="m16 5.5 1.6 3.3 3.5.4-2.6 2.6.6 3.6-3.1-1.7-3.1 1.7.6-3.6-2.6-2.6 3.5-.4z" fill="#fff9cc"/>
+    </symbol>
+    <symbol id="i-sound" viewBox="0 0 32 32"><path d="M3 11h6l8-7v24l-8-7H3z" fill="currentColor" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M22 11q4 5 0 10m4-15q8 10 0 20" class="line"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 32 32"><path d="M3 11h6l8-7v24l-8-7H3z" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m22 12 8 8m0-8-8 8" class="line"/></symbol>
+    <symbol id="i-help" viewBox="0 0 32 32"><path d="M9.4 10c.8-8.8 14.5-7.7 13.4.6-.6 4.6-6.7 4-6.7 9" class="line" style="stroke-width:4.6"/><circle cx="16" cy="26" r="2.7" fill="currentColor"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 32 32"><rect x="6" y="5" width="7.5" height="22" rx="2.5" fill="currentColor"/><rect x="18.5" y="5" width="7.5" height="22" rx="2.5" fill="currentColor"/></symbol>
+    <symbol id="i-play" viewBox="0 0 32 32"><path d="M6 5Q6 1 10 3L28 14Q31 16 28 18L10 29Q6 31 6 27Z" fill="currentColor"/></symbol>
+    <symbol id="i-bot" viewBox="0 0 36 36"><path d="M18 9V5M3 16v6m30-6v6" class="line"/><rect x="6" y="9" width="24" height="20" rx="7" fill="currentColor"/><rect x="9" y="13" width="18" height="11" rx="5" fill="#12638d"/><circle cx="14" cy="18.5" r="1.9" fill="#fff"/><circle cx="22" cy="18.5" r="1.9" fill="#fff"/><circle cx="18" cy="4" r="2.7" fill="currentColor"/></symbol>
+    <symbol id="i-close" viewBox="0 0 32 32"><path class="line" d="m8 8 16 16M8 24 24 8"/></symbol>
+    <symbol id="i-timer" viewBox="0 0 32 32"><circle cx="16" cy="18" r="11.6" class="line"/><path d="M12 2h8m-4 10v6l5 2M25 8l2-2" class="line"/></symbol>
+  </svg>
+  <main id="game">
+    <section id="home" aria-label="切水果">
+      <picture class="splash"><source media="(max-aspect-ratio: 1/1)" srcset="art/phone.webp"><img src="art/cover.webp" alt="切水果"></picture>
+      <div id="glints" aria-hidden="true"></div>
+      <div class="record glass"><svg><use href="#i-cup"/></svg><span>最高分</span><b id="best">0</b></div>
+      <div class="actions">
+        <button class="big gold" id="play"><svg><use href="#i-play"/></svg>开始游戏</button>
+        <button class="big blue" id="ai"><svg><use href="#i-bot"/></svg>AI 挑战</button>
+      </div>
+      <div class="signature">MiniCPM-o 5.5<span></span>实时视觉互动</div>
+    </section>
+    <section id="round" aria-label="游戏中" hidden>
+      <canvas id="field" aria-label="水果场，用手指或鼠标划过水果，也可打开数字键提示后按键切水果"></canvas>
+      <div class="hud">
+        <div class="points glass"><svg><use href="#i-cup"/></svg><b id="score">0</b></div>
+        <div class="time glass"><svg><use href="#i-timer"/></svg><b id="time">60</b></div>
+      </div>
+      <select id="liveTarget" aria-label="更换当前目标" hidden><option value="" disabled>选择目标</option></select>
+      <div id="combo" hidden></div>
+      <div id="live" class="glass" hidden><svg><use href="#i-bot"/></svg><div><strong id="player"></strong><span id="log" aria-live="polite"></span></div></div>
+      <aside id="viewTools">
+        <div id="preview" hidden></div>
+        <button type="button" id="toggleView" aria-pressed="false">AI 视野</button>
+      </aside>
+      <div id="hint" role="status"></div>
+    </section>
+    <div class="tools">
+      <button class="circle" id="sound" aria-label="关闭音效"><svg><use href="#i-sound"/></svg></button>
+      <button class="circle" id="help" aria-label="游戏说明"><svg><use href="#i-help"/></svg></button>
+      <button class="circle" id="pause" aria-label="暂停" hidden><svg><use href="#i-pause"/></svg></button>
+    </div>
+  </main>
+  <dialog id="panel" aria-labelledby="heading">
+    <button class="circle close" id="close" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
+    <h2 id="heading"></h2>
+    <section id="guide" hidden>
+      <p><b>手动挑战</b>在 60 秒内划过水果，或打开「数字键提示」后按对应数字键。每颗 10 分，快速连切还有加分。小心黑色炸弹，切中扣 30 分。</p>
+      <p><b>AI 挑战</b>可按种类或果皮颜色选目标。红色包括苹果和草莓，西瓜算绿色。点「AI 视野」查看模型读到的编号。</p>
+      <p><b>语音指挥</b>打开麦克风，说“只切红色”“再加上黄色”或“换成苹果”。看顶部确认目标。模型只接收游戏画面及你授权的声音。</p>
+      <button class="big gold" id="understood">知道了</button>
+    </section>
+    <section id="setup" hidden>
+      <p class="lead">按水果或颜色选目标，AI 看图出刀</p>
+      <label>本局目标<select id="target"><option value="">请选择水果或颜色</option></select></label>
+      <label class="mic"><input id="mic" type="checkbox">用麦克风实时指挥</label>
+      <label class="mic" id="speechRow" hidden><input id="speech" type="checkbox" checked>听 MiniCPM-o 语音回应</label>
+      <p id="micHelp" hidden>说“只切红色”“再加上黄色”或“换成西瓜”。未选目标时，等你指定后才开始计时。</p>
+      <details id="settings">
+        <summary>模型连接设置</summary>
+        <label>Realtime WebSocket<input id="endpoint" spellcheck="false" type="url" autocomplete="off"></label>
+        <label>模型名<input id="model" spellcheck="false" value="minicpmo-5.5"></label>
+        <small>仅连接你信任的服务。远程部署请填写 wss 地址。</small>
+      </details>
+      <p id="availability" role="status" hidden></p>
+      <p id="error" role="alert" hidden></p>
+      <button class="big gold" id="connect">连接并开始</button>
+      <div class="replays">
+        <button class="plain" id="demo">西瓜局回放</button>
+        <button class="plain" id="voiceDemo">换目标回放</button>
+      </div>
+    </section>
+    <section id="break" hidden>
+      <div id="result" hidden><span id="award">本局得分</span><b id="total"></b><p id="stats"></p></div>
+      <button class="big gold" id="resume">继续游戏</button>
+      <button class="big blue" id="restart">再来一局</button>
+      <button class="plain" id="homeBtn">回到首页</button>
+    </section>
+  </dialog>
+  <dialog id="custom" aria-labelledby="customHeading">
+    <form id="customForm">
+      <h2 id="customHeading">组合目标</h2>
+      <label>输入水果、颜色或排除条件
+        <input id="expression" maxlength="48" placeholder="例如，红色和黄色" autocomplete="off" required>
+      </label>
+      <div id="examples">
+        <button type="button">红色和黄色</button>
+        <button type="button">除了绿色都切</button>
+        <button type="button">红色不要草莓</button>
+      </div>
+      <p id="matches" role="status"></p>
+      <button class="big gold" id="apply" type="submit">确定目标</button>
+      <button class="plain" type="button" id="cancelRule">取消</button>
+    </form>
+  </dialog>
+  <script src="app.mjs" type="module"></script>
+</body>
+</html>
