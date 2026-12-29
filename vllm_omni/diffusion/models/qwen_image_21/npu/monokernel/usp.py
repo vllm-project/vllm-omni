@@ -77,6 +77,7 @@ class SequencePlan(DecodePlan):
                 out = block.attn.attn(q, k, v, md).contiguous()
             else:
                 out = self.exchange(key, value)
+            # Only a 5-D NCDHW result needs a fresh 4-D BSND buffer for the raw projection.
             if self.get_format(out) == _NCDHW:
                 out = out.view(1, self.m, HEADS, HEAD_DIM).clone()
             self._check(out, (1, self.m, HEADS, HEAD_DIM))

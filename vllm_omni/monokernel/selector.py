@@ -3,14 +3,13 @@
 """Resolve a model's lazy factories without importing inactive backends."""
 
 from collections.abc import Callable, Mapping
-from typing import Any
 
 from .base import MonoKernelExecutor
 
 
 def select_executor(
     enabled: bool,
-    additional_config: Mapping[str, Any],
+    additional_config: Mapping[str, object],
     factories: Mapping[str, Callable[[], MonoKernelExecutor]],
     *,
     default: str,

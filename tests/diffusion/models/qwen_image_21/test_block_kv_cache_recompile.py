@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -92,6 +93,33 @@ def test_each_block_gets_its_own_layer_cache():
     assert len(seen) == 6
     assert all(got is cache[index % 3] for index, got in enumerate(seen))
     assert all("key" in layer["cond"] for layer in cache)
+
+
+@pytest.mark.parametrize("use_step", [False, True])
+def test_monokernel_only_plans_decode_and_preserves_cache_dispatch(use_step):
+    transformer = _tiny_transformer(num_layers=3)
+    assert transformer._monokernel is None
+    seen = []
+    for block in transformer.transformer_blocks:
+        block.register_forward_pre_hook(lambda _m, _a, kwargs: seen.append(kwargs["kv_cache"]), with_kwargs=True)
+
+    step = Mock(side_effect=lambda blocks, x, *args: x)
+    executor = Mock()
+    executor.plan.return_value = step if use_step else None
+    transformer._monokernel = executor
+    cache = _prefill_and_decode(transformer)
+
+    executor.plan.assert_called_once()
+    assert executor.plan.call_args.args[3] == cache[0]["cond"]["key"].shape[1]
+    assert len(seen) == (3 if use_step else 6)
+    assert all(got is cache[index % 3] for index, got in enumerate(seen))
+    if use_step:
+        step.assert_called_once()
+        assert step.call_args.args[4] is cache
+    else:
+        step.assert_not_called()
+    transformer.release_captured_graphs()
+    executor.invalidate.assert_called_once_with()
 
 
 def test_regional_compile_does_not_recompile_per_block():

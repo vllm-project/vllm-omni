@@ -199,8 +199,8 @@ provides the BF16 `catlass_split` plan. Use `--monokernel --enforce-eager`
 to enable it. The model selects its executor once, checks the library on
 every worker, and asks the executor for a callable on each decode pass.
 Prefill creates the original prefix KV cache. If the executor returns
-`None`, the regular block loop runs. This preserves the layer cache list
-used by Cache-DiT. Single-device split decode submits pre-attention,
+`None`, the regular loop passes each block its own cache. Cache-DiT
+still receives the full list. Single-device split decode submits pre-attention,
 FlashAttention and post-attention in order on one stream. Request geometry
 owns RoPE, metadata and workspace. The model drops packed weights on
 reload, sleep or detection of dynamic LoRA wrappers.
