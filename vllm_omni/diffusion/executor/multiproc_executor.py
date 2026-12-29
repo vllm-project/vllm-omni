@@ -34,6 +34,7 @@ from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
 from vllm_omni.diffusion.ipc import (
     DIFFUSION_RPC_RESULT_ENVELOPE,
+    discard_diffusion_output_shm,
     release_consumer_shm_ring,
     unpack_diffusion_output_shm,
 )
@@ -337,8 +338,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 expected_wave_id,
                 method,
             )
+            discard_diffusion_output_shm(response)
             discards += 1
             response = self._dequeue_one_with_failure_polling(deadline, method, result_mq)
+        discard_diffusion_output_shm(response)
         raise TimeoutError(
             f"Discarded {self._MAX_STALE_DISCARDS} stale RPC responses "
             f"without finding wave_id={expected_wave_id} for method={method}."

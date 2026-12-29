@@ -1430,3 +1430,157 @@ def test_shm_ring_spawn_cross_process_roundtrip_resize_and_shutdown(
     for name in set(seen_names):
         with pytest.raises(FileNotFoundError):
             shared_memory.SharedMemory(name=name)
+
+
+def test_discard_diffusion_output_shm_releases_ring_and_unlinks_oneshot(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_shm_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "2")
+
+    t0 = torch.full((_large_numel(torch.float32),), 10.0, dtype=torch.float32)
+    t1 = torch.full((_large_numel(torch.float32),), 20.0, dtype=torch.float32)
+    t2 = torch.full((_large_numel(torch.float32),), 30.0, dtype=torch.float32)
+
+    stale_dp = {
+        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+        "wave_id": 1,
+        "result": {"dp_rank": 0, "output": DiffusionOutput(output=t0)},
+    }
+    stale_batch = {
+        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+        "wave_id": 1,
+        "result": BatchRunnerOutput.from_list(
+            [
+                RunnerOutput(request_id="r1", finished=True, result=DiffusionOutput(output=t1)),
+                RunnerOutput(request_id="r2", finished=True, result=DiffusionOutput(output=t2)),
+            ]
+        ),
+    }
+
+    pack_diffusion_output_shm(stale_dp)
+    pack_diffusion_output_shm(stale_batch)
+
+    ring_handle_0 = stale_dp["result"]["output"].output
+    ring_handle_1 = stale_batch["result"].runner_outputs[0].result.output
+    oneshot_handle = stale_batch["result"].runner_outputs[1].result.output
+    assert ring_handle_0["ring_slot"] is True
+    assert ring_handle_1["ring_slot"] is True
+    assert not oneshot_handle.get("ring_slot")
+    assert _ring_slot_flag(ring_handle_0["name"]) == 1
+    assert _ring_slot_flag(ring_handle_1["name"]) == 1
+
+    diffusion_ipc.discard_diffusion_output_shm(stale_dp)
+    diffusion_ipc.discard_diffusion_output_shm(stale_batch)
+
+    assert _ring_slot_flag(ring_handle_0["name"]) == 0
+    assert _ring_slot_flag(ring_handle_1["name"]) == 0
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=oneshot_handle["name"])
+
+    reused_a = DiffusionOutput(output=t0 + 1.0)
+    reused_b = DiffusionOutput(output=t1 + 1.0)
+    pack_diffusion_output_shm(reused_a)
+    pack_diffusion_output_shm(reused_b)
+    assert {reused_a.output["name"], reused_b.output["name"]} == {
+        ring_handle_0["name"],
+        ring_handle_1["name"],
+    }
+    unpack_diffusion_output_shm(reused_a)
+    unpack_diffusion_output_shm(reused_b)
+    torch.testing.assert_close(reused_a.output, t0 + 1.0)
+    torch.testing.assert_close(reused_b.output, t1 + 1.0)
+
+
+def test_validate_wave_id_reclaims_stale_ring_slots_for_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_shm_ring_state: None,
+) -> None:
+    monkeypatch.setenv("VLLM_OMNI_DIFFUSION_SHM_RING", "2")
+
+    stale_tensor_0 = torch.full((_large_numel(torch.float32),), 1.0, dtype=torch.float32)
+    stale_tensor_1 = torch.full((_large_numel(torch.float32),), 2.0, dtype=torch.float32)
+    active_tensor = torch.full((_large_numel(torch.float32),), 99.0, dtype=torch.float32)
+
+    stale_reply_0 = {
+        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+        "wave_id": 1,
+        "result": {"dp_rank": 0, "output": DiffusionOutput(output=stale_tensor_0)},
+    }
+    stale_reply_1 = {
+        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+        "wave_id": 1,
+        "result": DiffusionOutput(output=stale_tensor_1),
+    }
+    active_reply = {
+        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+        "wave_id": 2,
+        "result": {"dp_rank": 0, "output": DiffusionOutput(output=active_tensor)},
+    }
+
+    pack_diffusion_output_shm(stale_reply_0)
+    pack_diffusion_output_shm(stale_reply_1)
+    pack_diffusion_output_shm(active_reply)
+
+    stale_handle_0 = stale_reply_0["result"]["output"].output
+    stale_handle_1 = stale_reply_1["result"].output
+    active_handle = active_reply["result"]["output"].output
+    slot_names = {stale_handle_0["name"], stale_handle_1["name"]}
+    assert stale_handle_0["ring_slot"] is True
+    assert stale_handle_1["ring_slot"] is True
+    assert len(slot_names) == 2
+    assert _ring_slot_flag(stale_handle_0["name"]) == 1
+    assert _ring_slot_flag(stale_handle_1["name"]) == 1
+    assert not active_handle.get("ring_slot")
+
+    queued = iter([stale_reply_1, active_reply])
+    executor = object.__new__(MultiprocDiffusionExecutor)
+    monkeypatch.setattr(
+        executor,
+        "_dequeue_one_with_failure_polling",
+        lambda _deadline, _method, _mq=None: next(queued),
+    )
+
+    accepted = executor._validate_wave_id(stale_reply_0, expected_wave_id=2, deadline=None, method="execute_model")
+    assert accepted is active_reply
+    assert _ring_slot_flag(stale_handle_0["name"]) == 0
+    assert _ring_slot_flag(stale_handle_1["name"]) == 0
+
+    unpack_diffusion_output_shm(accepted)
+    torch.testing.assert_close(accepted["result"]["output"].output, active_tensor)
+
+    next_wave_0 = DiffusionOutput(output=active_tensor + 1.0)
+    next_wave_1 = DiffusionOutput(output=active_tensor + 2.0)
+    pack_diffusion_output_shm(next_wave_0)
+    pack_diffusion_output_shm(next_wave_1)
+    assert next_wave_0.output["ring_slot"] is True
+    assert next_wave_1.output["ring_slot"] is True
+    assert {next_wave_0.output["name"], next_wave_1.output["name"]} == slot_names
+    unpack_diffusion_output_shm(next_wave_0)
+    unpack_diffusion_output_shm(next_wave_1)
+    torch.testing.assert_close(next_wave_0.output, active_tensor + 1.0)
+    torch.testing.assert_close(next_wave_1.output, active_tensor + 2.0)
+
+    overflow_0 = {
+        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+        "wave_id": 3,
+        "result": DiffusionOutput(output=stale_tensor_0),
+    }
+    overflow_1 = {
+        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+        "wave_id": 3,
+        "result": DiffusionOutput(output=stale_tensor_1),
+    }
+    pack_diffusion_output_shm(overflow_0)
+    pack_diffusion_output_shm(overflow_1)
+    overflow_queue = iter([overflow_1])
+    monkeypatch.setattr(executor, "_MAX_STALE_DISCARDS", 1)
+    monkeypatch.setattr(
+        executor,
+        "_dequeue_one_with_failure_polling",
+        lambda _deadline, _method, _mq=None: next(overflow_queue),
+    )
+    with pytest.raises(TimeoutError, match="Discarded 1 stale RPC responses"):
+        executor._validate_wave_id(overflow_0, expected_wave_id=4, deadline=None, method="execute_model")
+    assert _ring_slot_flag(overflow_0["result"].output["name"]) == 0
+    assert _ring_slot_flag(overflow_1["result"].output["name"]) == 0

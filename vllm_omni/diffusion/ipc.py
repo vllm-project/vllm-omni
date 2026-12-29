@@ -1240,6 +1240,74 @@ def _unpack_diffusion_fields(output: DiffusionOutput) -> DiffusionOutput:
     return output
 
 
+def _discard_shm_handle(handle: dict[str, object]) -> None:
+    """Release a consumer-received SHM handle without copying payload bytes."""
+    if handle.get("ring_slot"):
+        name = handle.get("name")
+        if not isinstance(name, str) or not name:
+            return
+        owner_pid = handle.get("owner_pid")
+        slot_idx = handle.get("slot_idx")
+        owner_tracker_id = handle.get("owner_tracker_id")
+        tracker_id = (
+            owner_tracker_id
+            if (
+                isinstance(owner_tracker_id, tuple)
+                and len(owner_tracker_id) == 2
+                and isinstance(owner_tracker_id[0], int)
+                and isinstance(owner_tracker_id[1], int)
+            )
+            else None
+        )
+        try:
+            cache_key, shm = _open_consumer_ring_shm(
+                name,
+                owner_pid if isinstance(owner_pid, int) else None,
+                slot_idx if isinstance(slot_idx, int) else None,
+                tracker_id,
+            )
+        except OSError:
+            return
+        _release_consumer_ring_shm(cache_key, shm)
+        return
+    _unlink_shm_handle(handle)
+
+
+def _discard_if_shm_handle(val: object) -> None:
+    """Recursively release SHM handles inside *val* without copying data."""
+    if isinstance(val, dict):
+        if val.get("__tensor_shm__") or val.get("__ndarray_shm__"):
+            _discard_shm_handle(val)
+            return
+        if val.get("__type__") == _DIFFUSION_MEDIA_WIRE_TYPE:
+            video = val.get("video")
+            if isinstance(video, dict):
+                _discard_if_shm_handle(video.get("tensor"))
+            return
+        for value in val.values():
+            _discard_if_shm_handle(value)
+        return
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            _discard_if_shm_handle(item)
+
+
+def discard_diffusion_output_shm(output: object) -> None:
+    """Release SHM handles carried by a discarded worker payload without unpacking.
+
+    Mirrors ``unpack_diffusion_output_shm`` across bare ``DiffusionOutput``
+    objects, DP-tagged dicts, RPC result envelopes, ``RunnerOutput``, and
+    ``BatchRunnerOutput``. Ring slots are returned to ``FREE`` via consumer
+    release (never unlinked); one-shot segments are unlinked.
+    """
+    for item in _iter_diffusion_outputs(output):
+        _discard_if_shm_handle(item.output)
+        _discard_if_shm_handle(item.media)
+        _discard_if_shm_handle(item.trajectory_latents)
+        _discard_if_shm_handle(item.trajectory_timesteps)
+        _discard_if_shm_handle(item.trajectory_log_probs)
+
+
 def unpack_diffusion_output_shm(output: object) -> object:
     """Reconstruct tensors from SHM handles in diffusion worker outputs."""
     if isinstance(output, DiffusionOutput):
