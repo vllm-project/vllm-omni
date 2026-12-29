@@ -28,6 +28,8 @@ Weight layout on disk::
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 import torch
@@ -189,6 +191,8 @@ class ViduS3VideoCodec(nn.Module):
     ``None`` for single-GPU inference.
     """
 
+    stage_decode_group: dist.ProcessGroup | None = None
+
     def __init__(
         self,
         teacher: Path,
@@ -332,7 +336,12 @@ class ViduS3VideoCodec(nn.Module):
         self.causal_decode_started = False
 
     @torch.inference_mode()
-    def decode_chunk(self, z: torch.Tensor) -> torch.Tensor:
+    def decode_chunk(
+        self,
+        z: torch.Tensor,
+        *,
+        transport_guard: Callable[[], AbstractContextManager[None]] | None = None,
+    ) -> torch.Tensor:
         """Causally decode one latent window; preserves decoder ``_feat_map``.
 
         Returns ``[1, 3, F, H, W]`` float32 in ``[-1, 1]``.
@@ -342,13 +351,14 @@ class ViduS3VideoCodec(nn.Module):
         the interleaved ``encode()`` calls that build the next chunk's editing
         reference.
         """
-        size = 1 if self.group is None else dist.get_world_size(self.group)
+        group = self.stage_decode_group if self.stage_decode_group is not None else self.group
+        size = 1 if group is None else dist.get_world_size(group)
         z_scaled = self.from_latent(z)
 
         if size == 1:
             return self.decode_local(z_scaled)
 
-        rank = dist.get_rank(self.group)
+        rank = dist.get_rank(group)
         axis = -2 if z_scaled.size(-2) >= z_scaled.size(-1) else -1
         total = z_scaled.size(axis)
         halo = 4
@@ -366,15 +376,27 @@ class ViduS3VideoCodec(nn.Module):
         left = max(0, start - halo)
         end = min(total, start + widths[rank] + halo)
         local = z_scaled.narrow(axis, left, end - left)
-        pixels = self.decode_local(local)
-        pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
-        pad = (max(widths) - widths[rank]) * 16
-        padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
-        parts = [torch.empty_like(padded) for rank_width in widths]
-        dist.all_gather(parts, padded, group=self.group)
-        return torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
+        guard = nullcontext if transport_guard is None else transport_guard
+        with guard():
+            pixels = (
+                self.decode_local(local, cast_float=False)
+                if self.stage_decode_group is not None
+                else self.decode_local(local)
+            )
+            pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
+            pad = (max(widths) - widths[rank]) * 16
+            padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
+            if self.stage_decode_group is not None:
+                packed = padded.new_empty((size, *padded.shape))
+                dist.all_gather_into_tensor(packed.flatten(0, 1), padded.contiguous(), group=group)
+                parts = packed.unbind()
+            else:
+                parts = [torch.empty_like(padded) for _ in widths]
+                dist.all_gather(parts, padded, group=group)
+        frames = torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
+        return frames.float()
 
-    def decode_local(self, z_scaled: torch.Tensor) -> torch.Tensor:
+    def decode_local(self, z_scaled: torch.Tensor, *, cast_float: bool = True) -> torch.Tensor:
         """Single-rank frame-by-frame causal decode via ``_decode_temporal``."""
         result = self.vae._decode_temporal(
             z_scaled,
@@ -384,4 +406,4 @@ class ViduS3VideoCodec(nn.Module):
         )
         self.causal_decode_started = True
         # _decode_temporal(keep_cache=True) returns a tuple (tensor,)
-        return result[0].float()
+        return result[0].float() if cast_float else result[0]

@@ -312,7 +312,7 @@ The following tables show which models support each feature:
 > distributed layerwise offload combine with all three; HSDP does not reduce memory
 > together with distributed layerwise offload, so use one or the other.
 >
-> 7\. Vidu S3 Mini uses Ulysses only (`ulysses_degree` 1, 2, 4 or 8, no ring
+> 7\. Standard Vidu S3 Mini uses Ulysses only (`ulysses_degree` 1, 2, 4 or 8, no ring
 > or allgather). Pro uses TP4 across four devices. On Ascend, MindIE-SD can
 > distribute Pro experts with static EP4 over those same four ranks while
 > attention stays on TP4. When Mini runs on multiple devices, it shards VAE
@@ -328,6 +328,9 @@ The following tables show which models support each feature:
 > [B200 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-B200.md),
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md),
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
+> The experimental [eight-NPU Ascend Avatar Mini profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend-910B2C.md)
+> uses request-mode streaming with four Backbone ranks and four Refiner and LightVAE ranks.
+> Leave `vae_patch_parallel_size` at 1. Only the Refiner ranks share decoded tiles.
 
 > 8\. Invoker-Render uses full forwards for files and step execution for live proxy frames.
 > Earlier H200 runs covered BF16 TP4 file generation and FP8 streaming. The current streaming
