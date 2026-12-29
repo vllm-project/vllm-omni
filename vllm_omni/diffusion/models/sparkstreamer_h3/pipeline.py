@@ -111,7 +111,7 @@ def load_history(mode: str, path: object, *, height: int, width: int) -> Prepare
     if mode == "self":
         return None
     if not isinstance(path, str | Path):
-        raise ValueError("SparkStreamer GT history needs extra_args.sparkstreamer_history_path")
+        raise ValueError("SparkStreamer GT history needs an offline history path")
     from safetensors.torch import load_file
 
     tensors = load_file(str(path), device="cpu")
@@ -166,7 +166,7 @@ class SparkARRequest:
 
 def _prepared_condition(value: object, *, num_frames: int, height: int, width: int):
     if not isinstance(value, (str, Path)):
-        raise ValueError("SparkStreamer extra_args.sparkstreamer_condition must be a condition.safetensors path")
+        raise ValueError("SparkStreamer offline condition must be a condition.safetensors path")
     from safetensors.torch import load_file
 
     tensors = load_file(str(value), device="cpu")
@@ -217,6 +217,8 @@ def parse_request(
     width: int,
     max_frames: int | None = RELEASED_MAX_FRAMES,
     num_steps: int = DENOISING_STEPS,
+    offline_condition: Path | None = None,
+    offline_history: tuple[str, Path] | None = None,
 ) -> SparkARRequest:
     if not isinstance(prompt, Mapping) or not isinstance(prompt.get("prompt"), str):
         raise ValueError("SparkStreamer requires a prompt mapping with a string 'prompt'")
@@ -259,20 +261,24 @@ def parse_request(
     extra = getattr(sampling, "extra_args", None) or {}
     if not isinstance(extra, Mapping):
         raise ValueError("SparkStreamer extra_args must be a mapping")
+    if (
+        "sparkstreamer_condition" in extra
+        or "sparkstreamer_history_path" in extra
+        or extra.get("sparkstreamer_history", "self") != "self"
+    ):
+        raise ValueError("SparkStreamer file diagnostics are offline only")
     for key, expected in (("flow_shift", 12.0), ("audio_flow_shift", 3.0)):
         if key in extra and float(extra[key]) != expected:
             raise ValueError(f"SparkStreamer Stage2 requires {key}={expected:g}")
     if "ar_diffusion_tick" in extra:
         raise ValueError("SparkStreamer uses offline or stepwise requests; deprecated ticks are unsupported")
     condition = None
-    if "sparkstreamer_condition" in extra:
+    if offline_condition is not None:
         if "camera" in extra:
             raise ValueError(
                 "SparkStreamer prepared conditions carry their cameras; do not also pass extra_args.camera"
             )
-        condition, prepared = _prepared_condition(
-            extra["sparkstreamer_condition"], num_frames=num_frames, height=height, width=width
-        )
+        condition, prepared = _prepared_condition(offline_condition, num_frames=num_frames, height=height, width=width)
     else:
         camera = extra.get("camera")
         if not isinstance(camera, Mapping) or camera.get("schema") != CAMERA_SCHEMA:
@@ -299,13 +305,9 @@ def parse_request(
     if not isinstance(multimodal, Mapping) or set(multimodal) != {"image"}:
         raise ValueError("SparkStreamer requires exactly one multi_modal_data.image")
     image = multimodal["image"]
-    if isinstance(image, (str, Path)):
-        with Image.open(image) as source:
-            image = ImageOps.exif_transpose(source).convert("RGB").copy()
-    elif isinstance(image, Image.Image):
-        image = ImageOps.exif_transpose(image).convert("RGB").copy()
-    else:
-        raise ValueError("SparkStreamer image must be a PIL image or local file path")
+    if not isinstance(image, Image.Image):
+        raise ValueError("SparkStreamer image must be a decoded PIL image")
+    image = ImageOps.exif_transpose(image).convert("RGB").copy()
     image = image.resize((width, height), Image.Resampling.LANCZOS)
     image_digest = hashlib.sha256(image.tobytes()).hexdigest()
     generator = getattr(sampling, "generator", None)
@@ -314,10 +316,8 @@ def parse_request(
     seed = getattr(sampling, "seed", None)
     if seed is None:
         seed = generator.initial_seed() if generator is not None else 0
-    history_mode = extra.get("sparkstreamer_history", "self")
-    if history_mode not in HISTORY_MODES:
-        raise ValueError(f"SparkStreamer history must be one of {HISTORY_MODES}, got {history_mode!r}")
-    history = load_history(history_mode, extra.get("sparkstreamer_history_path"), height=height, width=width)
+    history_mode, history_path = offline_history if offline_history is not None else ("self", None)
+    history = load_history(history_mode, history_path, height=height, width=width)
     return SparkARRequest(
         text,
         image,
@@ -587,6 +587,7 @@ class _SparkARSession:
     audio_noise: torch.Tensor | None = None
     audio_out: list = field(default_factory=list)
     av_layouts: dict = field(default_factory=dict)
+    visible_windows: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
 class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDiscovery):
@@ -1186,13 +1187,11 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         from .attention import (
             reset_prefix_mlp_cache,
             reset_segment_cache,
-            reset_visible_window,
         )
 
         if getattr(self, "transformer", None) is not None:
             reset_prefix_mlp_cache(self.transformer)
         reset_segment_cache()
-        reset_visible_window()
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         session = self._sessions.pop(session_id, None)
@@ -1430,6 +1429,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             session.next_chunk,
             cache,
             commit_cache=commit,
+            visible_windows=session.visible_windows,
         )
         with writing(
             (commit if writes is None else writes)
@@ -1491,6 +1491,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             session.next_chunk,
             cache,
             commit_cache=commit,
+            visible_windows=session.visible_windows,
             av_plan=session.av_plan,
         )
         rows = audio.permute(0, 1, 3, 2).reshape(1, 2 * count, 32)
@@ -1768,12 +1769,10 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             from .attention import (
                 reset_prefix_mlp_cache,
                 reset_segment_cache,
-                reset_visible_window,
             )
 
             reset_prefix_mlp_cache(self.transformer)
             reset_segment_cache()
-            reset_visible_window()
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.accelerator.synchronize(self.device)
             current_omni_platform.empty_cache()

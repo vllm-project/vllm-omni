@@ -473,3 +473,43 @@ def test_visible_window_matches_uncached_across_writer_switch(monkeypatch):
             monkeypatch.setattr(attention, "_VISIBLE_ENABLED", True)
             actual = attention.visible_window(0, 1, windows=windows, **parts)
             torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"sparkstreamer_condition": "condition.safetensors"},
+        {"sparkstreamer_history": "gt", "sparkstreamer_history_path": "history.safetensors"},
+        {"sparkstreamer_history_path": "history.safetensors"},
+        {"sparkstreamer_history": "gt_video"},
+    ],
+)
+def test_request_rejects_file_diagnostics_before_read(monkeypatch, extra):
+    import safetensors.torch
+
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("request attempted a file read")
+
+    monkeypatch.setattr(safetensors.torch, "load_file", unexpected_read)
+    monkeypatch.setattr(pipeline.Path, "read_bytes", unexpected_read)
+    monkeypatch.setattr(pipeline.Image, "open", unexpected_read)
+    with pytest.raises(ValueError, match="offline"):
+        pipeline.parse_request({"prompt": "test"}, SimpleNamespace(extra_args=extra), height=256, width=256)
+
+
+def test_request_requires_decoded_image(monkeypatch):
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline
+
+    prepared = SimpleNamespace(viewmats=torch.eye(4)[None])
+    monkeypatch.setattr(pipeline, "prepare_camera", lambda *args, **kwargs: prepared)
+    monkeypatch.setattr(pipeline.Image, "open", lambda *_: pytest.fail("request opened a local image"))
+    camera = {"schema": pipeline.CAMERA_SCHEMA, "c2w": [], "intrinsics": []}
+    sampling = SimpleNamespace(extra_args={"camera": camera})
+    prompt = {"prompt": "test", "multi_modal_data": {"image": "frame.png"}}
+    with pytest.raises(ValueError, match="decoded PIL"):
+        pipeline.parse_request(prompt, sampling, height=256, width=256)
+    prompt = {"prompt": "test", "multi_modal_data": {"image": pipeline.Image.new("RGB", (16, 16))}}
+    request = pipeline.parse_request(prompt, sampling, height=256, width=256)
+    assert request.image.size == (256, 256)
