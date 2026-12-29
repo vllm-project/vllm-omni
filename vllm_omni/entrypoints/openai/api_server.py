@@ -22,6 +22,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -1121,6 +1122,17 @@ def _init_chat_services(
     state.online_renderer.warmup()
 
 
+class _TextCompletionClient:
+    """Limit /v1/completions to text so later media outputs cannot replace the completion."""
+
+    def __init__(self, engine_client: AsyncOmni) -> None:
+        self._client = engine_client
+        self.generate = partial(engine_client.generate, output_modalities=["text"])
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._client, name)
+
+
 class _UnsupportedAnthropicMessages:
     """Reject Anthropic Messages API calls on servers without an LLM stage.
 
@@ -1430,9 +1442,12 @@ async def omni_init_app_state(
         else None
     )
 
+    completion_client = engine_client
+    if isinstance(engine_client, AsyncOmni) and "text" in engine_client.output_modalities:
+        completion_client = cast(EngineClient, _TextCompletionClient(engine_client))
     state.openai_serving_completion = (
         OpenAIServingCompletion(
-            engine_client,
+            completion_client,
             state.openai_serving_models,
             online_renderer=state.online_renderer,
             request_logger=request_logger,
