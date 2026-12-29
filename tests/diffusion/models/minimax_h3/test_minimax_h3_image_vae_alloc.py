@@ -68,7 +68,6 @@ def test_transformer_block_scaled_residual_reuses_branch_and_matches_reference(d
     rope = (cos, sin)
 
     with torch.inference_mode():
-        # Reference out-of-place arithmetic.
         ref = x + block.attn(image_vae._fp32_norm(block.norm1, x), rope) * block.scale1
         ref = ref + block.ff(image_vae._fp32_norm(block.norm2, ref)) * block.scale2
 
@@ -94,13 +93,11 @@ def test_transformer_block_scaled_residual_fallbacks() -> None:
     sin = torch.randn(1, 6, 1, 8)
     rope = (cos, sin)
 
-    # 1. Grad-enabled fallback preserves autograd without in-place mutation errors.
     x_grad = torch.randn(1, 6, 32, requires_grad=True)
     out_grad = block(x_grad, rope)
     out_grad.sum().backward()
     assert x_grad.grad is not None and torch.isfinite(x_grad.grad).all()
 
-    # 2. Mixed-dtype fallback preserves PyTorch type promotion.
     x_fp32 = torch.randn(1, 6, 32, dtype=torch.float32)
     branch_bf16 = torch.randn(1, 6, 32, dtype=torch.bfloat16)
     scale_bf16 = torch.randn(32, dtype=torch.bfloat16)
@@ -110,7 +107,6 @@ def test_transformer_block_scaled_residual_fallbacks() -> None:
     assert actual_mixed.dtype == torch.float32
     assert torch.equal(actual_mixed, expected_mixed)
 
-    # 3. Aliased branch fallback never mutates caller's x.
     x_alias = torch.randn(1, 6, 32, dtype=torch.float32)
     x_alias_orig = x_alias.clone()
     scale_fp32 = torch.randn(32, dtype=torch.float32)
@@ -120,7 +116,6 @@ def test_transformer_block_scaled_residual_fallbacks() -> None:
     assert torch.equal(x_alias, x_alias_orig)
     assert torch.equal(actual_alias, expected_alias)
 
-    # 4. Non-contiguous / broadcast branch fallback never mutates shared storage.
     base_branch = torch.randn(1, 1, 32, dtype=torch.float32)
     base_branch_orig = base_branch.clone()
     expanded_branch = base_branch.expand(1, 6, 32)
@@ -143,7 +138,6 @@ def test_decode_latent_denorm_in_place_and_matches_reference(tiling: bool) -> No
     latent_orig = latent.clone()
     expected_image_shape = (1, 3, 48, 64)
 
-    # Capture the exact pre-denorm decoded tensor to build a bit-exact reference.
     with torch.inference_mode():
         raw = latent.to(device=vae.device, dtype=torch.float32)
         raw = raw * vae.latents_std.to(raw.device) + vae.latents_mean.to(raw.device)
@@ -164,7 +158,6 @@ def test_decode_latent_denorm_in_place_and_matches_reference(tiling: bool) -> No
     assert actual.dtype == torch.float32
     assert actual.device == latent.device
     assert torch.equal(actual, expected)
-    # Denormalization must not allocate out-of-place [B, 3, H, W] mul/add temporaries.
     assert counter.count == 0
 
 
