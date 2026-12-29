@@ -42,11 +42,15 @@ def test_causal_flow_replay_keeps_independent_histories():
         torch.testing.assert_close(second, token * 21)
         torch.testing.assert_close(saved["history"], token * 6)
         torch.testing.assert_close(other["history"], token * 11)
+        for history, expected_mel in [(saved, 18), (other, 23)]:
+            mel, _ = decoder.flow.inference_chunk(token, token, history)
+            torch.testing.assert_close(mel, token * expected_mel)
+        assert runner.stats == {"captures": 1, "hits": 4, "failed": 0}
         for final, steps in [(True, 10), (False, 8)]:
             actual = decoder.flow.inference_chunk(token, token, saved, final, steps)
             expected = eager.inference_chunk(token, token, saved, final, steps)
             torch.testing.assert_close(actual, expected)
-        assert runner.stats["hits"] == 2
+        assert runner.stats["hits"] == 4
 
 
 def test_stage_installs_graphs_with_configured_budget(monkeypatch, tmp_path):
