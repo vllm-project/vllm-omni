@@ -11,6 +11,7 @@ from vllm.config.load import LoadConfig
 from vllm.distributed import parallel_state
 
 from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _FakeAttention
+from tests.diffusion.offloader.helpers import patch_offload_runtime
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_mmap_plan
@@ -22,7 +23,7 @@ from vllm_omni.diffusion.models.minimax_h3.single_file import (
     BASE_REVISION,
     base_source,
 )
-from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadBackend
+from vllm_omni.diffusion.offloader import distributed_layerwise_backend
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent
 from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_encoder_model_root
 
@@ -160,7 +161,9 @@ def _config(path, checkpoint_tensors, **options):
         ),
     ],
 )
-def test_loads_weights(tmp_path, checkpoint_tensors, base, task, as_symlink, custom_args, relative_path, dtype):
+def test_loads_weights(
+    tmp_path, checkpoint_tensors, base, monkeypatch, task, as_symlink, custom_args, relative_path, dtype
+):
     path = tmp_path / relative_path
     path.parent.mkdir(parents=True, exist_ok=True)
     save_file(checkpoint_tensors, path.parent / "unrelated.safetensors")
@@ -208,7 +211,7 @@ def test_loads_weights(tmp_path, checkpoint_tensors, base, task, as_symlink, cus
     targets = pipeline.state_dict()
     assert {binding.file_path for binding in plan.bindings.values()} == {str(path)}
 
-    backend = object.__new__(DistributedLayerwiseOffloadBackend)
+    backend = object.__new__(distributed_layerwise_backend.DistributedLayerwiseOffloadBackend)
     backend._mmap_transforms_by_tensor_id = {}
     backend._mmap_fused_by_tensor_id = {}
     backend._load_weights_via_mmap(
@@ -216,6 +219,22 @@ def test_loads_weights(tmp_path, checkpoint_tensors, base, task, as_symlink, cus
     )
     torch.testing.assert_close(pipeline.state_dict(), targets, rtol=0, atol=0)
     assert id(transformer.time_embedder.table) not in backend._mmap_transforms_by_tensor_id
+
+    patch_offload_runtime(monkeypatch, distributed_layerwise_backend.current_omni_platform)
+    hook = distributed_layerwise_backend.DistributedLayerwiseOffloadHook(
+        next_block=torch.nn.ModuleList([transformer.blocks[0], transformer.time_embedder]),
+        device=torch.device("cpu"),
+        dp_group=None,
+        dp_size=1,
+        rank=0,
+        pin_memory=False,
+        rank_local_mmap=True,
+        tensor_transforms=backend._mmap_transforms_by_tensor_id,
+    )
+    hook.initialize_hook(torch.nn.Identity())
+    hook.cpu_staging_buffers = backend._allocate_shared_cpu_staging_buffers([hook])
+    hook.prefetch_layer(slot=0, non_blocking=False)
+    torch.testing.assert_close(pipeline.state_dict(), targets, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
