@@ -260,7 +260,7 @@ The following tables show which models support each feature:
 | Model                        | ⚡TeaCache | ⚡Cache-DiT | 🔀SP (Ulysses & Ring) | 🔀CFG-Parallel | 🔀Tensor-Parallel | Pipeline-Parallel | 🔀HSDP | 💾CPU Offload (Layerwise) | 💾VAE-Patch-Parallel | 💾Quantization | 🔄Step Execution |
 |------------------------------|:---------:|:----------:|:---------------------:|:--------------:|:-----------------:|:-----------------:|:------:|:-------------------------:|:--------------------:|:--------------:|:----------------:|
 | **Wan2.2**                   |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ✅         |   ✅    |             ✅             |  ✅ (encode/decode)   |       ❌        |        ❌         |
-| **Vidu S3 (Mini/Pro)**      |     ❌     |     ❌      | ✅ (Mini, Ulysses only) |       ❌        | ✅ (Pro, TP4)      |         ❌         |   ❌    |             ❌             |  ✅ (Mini, encode/decode)   |       ❌        | ✅ (AR Diffusion) |
+| **Vidu S3 (Mini/Pro)**      |     ❌     |     ❌      | ✅ (Mini, Ulysses only) |       ❌        | ✅ (Pro, TP4)      |         ❌         |   ❌    |             ❌             |  ✅ (Mini, encode/decode)   | ✅ (A5 MXFP8) | ✅ (AR Diffusion) |
 | **ABot-World**               |     ❌     |     ❌      |           ❌           |       ❌        |         ✅         |         ❌         |   ❌    |             ❓             |          ❌           |       ❌        |   ✅ (one request) |
 | **ABot-World 0.5 Iris**      |     ❌     |     ❌      |           ❌           |       ❌        |         ❓         |         ❌         |   ❌    |             ❓             |          ❌           |       ❌        |   ✅ (one request) |
 | **Praxis-1**                 |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
@@ -312,14 +312,17 @@ The following tables show which models support each feature:
 > distributed layerwise offload combine with all three; HSDP does not reduce memory
 > together with distributed layerwise offload, so use one or the other.
 >
-> 7\. Vidu S3 supports one topology per variant: Mini uses Ulysses only
-> (`ulysses_degree` 1, 2, 4 or 8, no ring or allgather), Pro uses TP4 over four
-> GPUs, and any other parallel axis is rejected at construction. Multi-GPU Mini
-> shards VAE encode and decode spatially when `vae_patch_parallel_size` equals
-> `ulysses_degree`; Pro always shards its VAE over its four TP ranks and requires
-> `vae_patch_parallel_size` to stay at 1. Both variants
-> ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization
-> column is ❌: vLLM-Omni's online quantization knobs do not apply. The realtime
+> 7\. Vidu S3 Mini uses Ulysses only (`ulysses_degree` 1, 2, 4 or 8, no ring
+> or allgather). Pro uses TP4 across four devices. On Ascend, MindIE-SD can
+> distribute Pro experts with static EP4 over those same four ranks while
+> attention stays on TP4. When Mini runs on multiple devices, it shards VAE
+> encoding and decoding spatially if `vae_patch_parallel_size` equals
+> `ulysses_degree`. Pro always shards its VAE over its four TP ranks and requires
+> `vae_patch_parallel_size` to stay at 1. Both variants default to pre-quantized
+> backbones (Mini INT8 W8A8, Pro W4A8). On Ascend A5, the backbone and refiner
+> independently support online MXFP8. See
+> the [950DT recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-NPU-950DT.md#online-mxfp8-quantization)
+> for component settings and MindIE-SD expert placement. The realtime
 > profiles run one active session with AR-Diffusion paged KV and stream each
 > generated window through `/v1/realtime/video`. See the
 > [B200 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-B200.md),
