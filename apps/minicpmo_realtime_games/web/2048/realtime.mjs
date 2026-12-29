@@ -133,6 +133,12 @@ export class Player {
     this.handlers.error(reason);
   }
 
+  closeIfFull(speaking, queuedAudio) {
+    if (this.sequence < 64 || this.pending || speaking || queuedAudio) return false;
+    this.close();
+    return true;
+  }
+
   close() {
     clearTimeout(this.timeout);
     this.ready = false;

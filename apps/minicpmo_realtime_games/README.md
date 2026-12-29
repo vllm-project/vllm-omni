@@ -123,8 +123,9 @@ command. Noise and recognition errors can cause missed or incorrect moves.
 During automatic play the model sees a settled board and legal directions.
 Speech temporarily replaces it with a listening or command prompt. The game
 allows one action per observation and invalidates pending actions on manual
-takeover. It reconnects after 180 observations when speech is idle to limit
-context use while keeping the current board.
+takeover. After 64 observations the client reconnects to leave room for tool
+calls and replies in the model context. It waits for the current observation,
+speech and queued audio to finish, then continues from the same board.
 
 ## What the browser sends
 

@@ -123,3 +123,48 @@ test('worklet fragments produce complete 16 kHz units with lead-in and final sil
   assert.equal(events[1].pcm[6000], 1200);
   assert.equal(mic.active, false);
 });
+
+test('long AUTO sessions rotate between frames without losing state or accepting stale moves', () => {
+  let turn = 0;
+  const sessions = [];
+  function connect() {
+    const player = new Player({}, {
+      action() { turn++; return {ok: true}; },
+      done() {},
+      error: assert.fail,
+    });
+    player.ready = true;
+    player.send = event => {
+      if (event.type === 'input_audio_buffer.append') {
+        assert.deepEqual(event.video_frames, [`board-${turn}`]);
+      }
+    };
+    return player;
+  }
+
+  let player = connect();
+  try {
+    for (let i = 0; i < 180; i++) {
+      const previous = player;
+      if (player.closeIfFull(false, 0)) {
+        sessions.push(player.sequence);
+        assert.equal(player.ready, false);
+        player = connect();
+      }
+      player.observe('AUTO', `board-${i}`);
+      if (previous !== player) {
+        previous.receive({type: 'response.output_item.done', item: call('move', 'up', 'late')});
+        assert.equal(turn, i);
+      }
+      assert.equal(player.closeIfFull(false, 0), false);
+      player.receive({type: 'response.output_item.done', item: call('move', 'left', String(i))});
+      player.receive({type: 'input_audio_buffer.processed', input_index: player.sequence});
+      assert.equal(player.closeIfFull(true, 0), false);
+      assert.equal(player.closeIfFull(false, 1), false);
+    }
+    assert.deepEqual([...sessions, player.sequence], [64, 64, 52]);
+    assert.equal(turn, 180);
+  } finally {
+    player.close();
+  }
+});

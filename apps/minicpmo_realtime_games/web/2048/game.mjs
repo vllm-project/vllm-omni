@@ -245,10 +245,7 @@ function pump() {
     return;
   }
   if (player?.pending) return;
-  if (player?.sequence >= 180 && !utterance.active && !audio.length) {
-    player.close();
-    player = null;
-  }
+  if (player?.closeIfFull(utterance.active, audio.length)) player = null;
   if (!player) {
     status('正在连接模型…');
     player = new Player(config, {
