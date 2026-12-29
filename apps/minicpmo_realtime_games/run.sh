@@ -23,6 +23,7 @@ trap 'kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true; 
 sleep 1
 kill -0 "$web_pid"
 echo "Open http://127.0.0.1:$web_port/ to play while the model starts."
+# shellcheck disable=SC2016
 "$@" bash -c 'echo loading > "$1"; shift; exec "$@"' games "$state" \
     vllm-omni serve "$MODEL_PATH" --served-model-name minicpmo-5.5 --omni \
     --trust-remote-code --host 127.0.0.1 --port "$model_port" --deploy-config "$profile" \

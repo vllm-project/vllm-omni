@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from yarl import URL
 
 from apps.minicpmo_realtime_games.server import create_app
 
@@ -25,6 +26,16 @@ async def test_games_and_shared_worklet() -> None:
             assert script.status == 200 and "javascript" in script.content_type
         assert "registerProcessor('mono-pcm'" in await (await client.get("/mic.js")).text()
         assert (await client.get("/server.py")).status == 404
+
+
+async def test_redirect_keeps_query_on_the_game_path() -> None:
+    async with TestClient(TestServer(create_app())) as client:
+        for game in ("2048", "fruit_slice"):
+            params = {"model": "//example.org/path?x=1&y=2", "replay": "voice"}
+            response = await client.get(f"/{game}", params=params, allow_redirects=False)
+            assert response.status == 302
+            assert URL(response.headers["Location"]) == URL(f"/{game}/").with_query(params)
+        assert (await client.get("/unknown", allow_redirects=False)).status == 404
 
 
 async def test_proxy_rejects_cross_origin() -> None:

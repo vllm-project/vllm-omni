@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, ClientWebSocketResponse, WSMsgType, web
+from yarl import URL
 
 WEB = Path(__file__).resolve().parent / "web"
 Socket = ClientWebSocketResponse | web.WebSocketResponse
@@ -75,19 +76,23 @@ def create_app(model_port: int = 18755, state_file: Path | None = None, voice: P
             await ws.close()
         return ws
 
-    async def index(request: web.Request) -> web.FileResponse:
-        directory = WEB / request.match_info.get("game", "")
-        return web.FileResponse(directory / "index.html", headers={"Cache-Control": "no-cache"})
+    def add_page(path: str, directory: Path) -> None:
+        async def index(request: web.Request) -> web.FileResponse:
+            return web.FileResponse(directory / "index.html", headers={"Cache-Control": "no-cache"})
 
-    async def redirect(request: web.Request) -> web.Response:
-        raise web.HTTPFound(location=request.rel_url.with_path(request.path + "/", keep_query=True))
+        async def redirect(request: web.Request) -> web.Response:
+            raise web.HTTPFound(location=URL(path).with_query(request.query))
+
+        app.router.add_get(path, index)
+        if path != "/":
+            app.router.add_get(path.rstrip("/"), redirect)
 
     app = web.Application()
     app.router.add_get("/api/model-status", model_status)
     app.router.add_get("/v1/realtime", realtime)
-    app.router.add_get("/", index)
-    app.router.add_get("/{game:fruit_slice|2048}", redirect)
-    app.router.add_get("/{game:fruit_slice|2048}/", index)
+    add_page("/", WEB)
+    add_page("/fruit_slice/", WEB / "fruit_slice")
+    add_page("/2048/", WEB / "2048")
     app.router.add_static("/", WEB)
     return app
 
