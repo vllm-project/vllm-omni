@@ -67,9 +67,10 @@ class _StubRequest:
         self.request_id = request_id
         self.resumable = False
         self.status = status
-        self.resumable = False
         self.rank: int | None = None
         self.num_computed_tokens = num_computed_tokens
+        self.num_prompt_tokens: int = 0
+        self.num_tokens: int = 0
         self.priority = 0
         self.arrival_time = 0.0
         extra_args = None
