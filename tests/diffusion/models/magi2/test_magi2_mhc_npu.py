@@ -318,3 +318,56 @@ def test_mhc_multimodal_chunked_projection_parity_and_bounded_memory(monkeypatch
         assert value.dtype == target.dtype == torch.bfloat16 and value.shape == target.shape
         assert torch.isfinite(value).all()
         assert (value.float() - target.float()).norm() / target.float().norm().clamp_min(1e-8) < 1e-3
+
+
+@torch.inference_mode()
+def test_mhc_multimodal_chunk_only_with_fusion_disabled(monkeypatch):
+    from vllm_omni.diffusion.models.magi2 import modeling as model
+    from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
+
+    rows = 4096
+    sizes = [2048, 0, 2048]
+    layer = model.Magi2HyperConnection(model.Magi2Config(), 3).npu()
+    layer.proj.weight.normal_(0, 0.006)
+    layer.bias.normal_()
+    s = torch.randn(rows, 4, 6144, device="npu", dtype=torch.bfloat16)
+    modality = torch.repeat_interleave(torch.arange(3), torch.tensor(sizes))
+    ctx = model.ForwardContext(modality, rows, [rows])
+    assert not model._use_npu_mhc_kernels(s)
+
+    hits = []
+    orig_chunk = model._project_mhc_chunked
+    orig_mix = mhc_kernels.mhc_pre_mix
+    monkeypatch.setattr(model, "_project_mhc_chunked", lambda *a, **kw: (hits.append("chunk"), orig_chunk(*a, **kw))[1])
+    monkeypatch.setattr(mhc_kernels, "mhc_pre_mix", lambda *a, **kw: (hits.append("mix"), orig_mix(*a, **kw))[1])
+
+    torch.accelerator.synchronize()
+    base_mem = torch.accelerator.memory_allocated()
+    torch.accelerator.reset_peak_memory_stats()
+    _ = orig_chunk(s.flatten(1), layer.proj, ctx.sizes)
+    torch.accelerator.synchronize()
+    proj_peak = torch.accelerator.max_memory_allocated() - base_mem
+    assert proj_peak < (256 << 20)
+
+    torch.accelerator.synchronize()
+    base_mem = torch.accelerator.memory_allocated()
+    torch.accelerator.reset_peak_memory_stats()
+    chunked = layer.pre(s, ctx)
+    torch.accelerator.synchronize()
+    chunk_peak = torch.accelerator.max_memory_allocated() - base_mem
+    assert hits == ["chunk"]
+
+    hits.clear()
+    monkeypatch.setattr(layer.proj, "tp_group", MagicMock(world_size=2))
+    torch.accelerator.synchronize()
+    base_mem = torch.accelerator.memory_allocated()
+    torch.accelerator.reset_peak_memory_stats()
+    unchunked = layer.pre(s, ctx)
+    torch.accelerator.synchronize()
+    unchunked_peak = torch.accelerator.max_memory_allocated() - base_mem
+    assert hits == []
+    assert chunk_peak < unchunked_peak
+    for value, target in zip(chunked, unchunked, strict=True):
+        assert value.dtype == target.dtype == torch.bfloat16 and value.shape == target.shape
+        assert torch.isfinite(value).all()
+        assert (value.float() - target.float()).norm() / target.float().norm().clamp_min(1e-8) < 1e-3
