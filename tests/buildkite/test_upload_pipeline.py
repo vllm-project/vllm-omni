@@ -41,6 +41,7 @@ CUDA_BOOTSTRAP_STEPS = Path(".buildkite/cuda/bootstrap-upload-steps.yml")
 NPU_BOOTSTRAP_STEPS = Path(".buildkite/npu/bootstrap-upload-steps.yml")
 CUDA_READY_YAML = Path(".buildkite/cuda/test-ready.yml")
 NIGHTLY_YAML = Path(".buildkite/cuda/test-nightly.yml")
+NPU_SEED_TTS_KEY = "nightly-omni-qwen3-omni-npu-async-prefix-seed-tts"
 BOOTSTRAP_STEPS_TEMPLATE = """steps:
   - key: image-build
   - key: upload-ready-pipeline
@@ -85,12 +86,7 @@ def _render(changed_files: list[str]) -> str:
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-npu-ipc-weight-sharing", "ready-npu-ipc-weight-sharing", "image-build-a2"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test-310p", "ready-platforms-test-310p", "image-build-310p"),
-        (
-            NPU_BOOTSTRAP_STEPS,
-            "/ci-npu nightly-omni-performance-async-chunk",
-            "nightly-omni-performance-async-chunk",
-            "image-build-a3",
-        ),
+        (NPU_BOOTSTRAP_STEPS, f"/ci-npu {NPU_SEED_TTS_KEY}", NPU_SEED_TTS_KEY, "image-build-a3"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu lingbot-npu-nightly-accuracy", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-cuda ready-platforms-test", None, None),
     ],
@@ -392,8 +388,8 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
                 [
                     ("selected", "ready-platforms-test | ready/ready-npu-ipc-weight-sharing"),
                     ("old-head", "ready-platforms-test"),
-                    ("invalid-job", "nightly/nightly-omni-performance-async-chunk"),
-                    ("missing", "nightly-omni-performance-async-chunk"),
+                    ("invalid-job", f"nightly/{NPU_SEED_TTS_KEY}"),
+                    ("missing", NPU_SEED_TTS_KEY),
                     ("review-missing", "ready-platforms-test | ready/renamed-job"),
                 ],
             ),

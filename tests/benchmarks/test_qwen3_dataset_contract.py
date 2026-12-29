@@ -264,8 +264,9 @@ def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():
     steps = [step for group in pipeline["steps"] if "steps" in group for step in group["steps"]]
     commands = "\n".join(command for step in steps for command in step.get("commands", []))
     assert "test_qwen3_omni.py -m" in commands
-    assert "test_qwen3_omni_no_async_chunk.json" in commands
-    assert "test_qwen3_omni_async_chunk.json" in commands
+    assert "test_qwen3_omni_no_async_chunk.json" not in commands
+    assert "test_qwen3_omni_async_chunk.json" not in commands
+    assert "test_qwen3_omni_duplex_omni_duplex_eval.json" in commands
 
     seed_tts = next(step for step in steps if step.get("key") == "nightly-omni-qwen3-omni-npu-async-prefix-seed-tts")
     assert seed_tts["mirror_hardwares"] == "a3_npu_4"
