@@ -62,7 +62,7 @@ LEGACY_OFFLOAD_QUERIES = frozenset(
     }
 )
 
-SELECTOR_FUNCS = frozenset({"is_unified_stack", "is_unified", "process_weight_stack", "is_building_structure"})
+SELECTOR_FUNCS = frozenset({"using_unified_weights", "is_unified", "process_weight_backend", "is_building_structure"})
 
 
 def _is_type_checking_guard(node: ast.If) -> bool:
@@ -172,7 +172,7 @@ def _scan_model_tree(root: Path, hook_names: set[str]) -> tuple[set[str], set[st
     offloader_files: set[str] = set()
     hook_files: set[str] = set()
     config_files: set[str] = set()
-    stack_field_files: set[str] = set()
+    backend_field_files: set[str] = set()
     for sub in ("models", "lora", "cache"):
         base = root / sub
         if not base.exists():
@@ -191,10 +191,10 @@ def _scan_model_tree(root: Path, hook_names: set[str]) -> tuple[set[str], set[st
                 elif (field := _config_field(node)) in CONFIG_FIELDS:
                     config_files.add(rel)
                     if field == "weight_backend":
-                        stack_field_files.add(rel)
+                        backend_field_files.add(rel)
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in hook_names:
                     hook_files.add(rel)
-    return offloader_files, hook_files, config_files, stack_field_files
+    return offloader_files, hook_files, config_files, backend_field_files
 
 
 def _scan_calls(root: Path) -> tuple[Counter[str], Counter[str]]:
@@ -247,7 +247,7 @@ def _scan_calls(root: Path) -> tuple[Counter[str], Counter[str]]:
             names = {name} | {target.rsplit(".", 1)[-1] for target in targets}
             site = f"{rel}::{scope or '<module>'}"
             if not internal and names & SELECTOR_FUNCS:
-                assert not model or names & SELECTOR_FUNCS <= {"is_unified_stack", "is_building_structure"}, site
+                assert not model or names & SELECTOR_FUNCS <= {"using_unified_weights", "is_building_structure"}, site
                 selectors[site] += 1
             if (
                 not model
@@ -322,14 +322,14 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 def test_t3_t4_t5_model_lora_cache_boundaries():
     hook_names = _legacy_hook_names()
     assert hook_names == {"distributed_layerwise_offload", "layerwise_offload", "sequential_offload"}
-    offloader_files, hook_files, config_files, stack_field_files = _scan_model_tree(DIFFUSION_ROOT, hook_names)
+    offloader_files, hook_files, config_files, backend_field_files = _scan_model_tree(DIFFUSION_ROOT, hook_names)
 
     assert offloader_files <= registry.OFFLOADER_IMPORT_ALLOWLIST, sorted(
         offloader_files - registry.OFFLOADER_IMPORT_ALLOWLIST
     )
     assert hook_files <= registry.HOOK_NAME_ALLOWLIST, sorted(hook_files - registry.HOOK_NAME_ALLOWLIST)
     assert config_files <= registry.CONFIG_FIELD_ALLOWLIST, sorted(config_files - registry.CONFIG_FIELD_ALLOWLIST)
-    assert stack_field_files == set(), f"model code must not read weight_backend directly: {stack_field_files}"
+    assert backend_field_files == set(), f"model code must not read weight_backend directly: {backend_field_files}"
 
 
 def test_t6_t7_registered_selectors_and_legacy_queries():
@@ -367,11 +367,11 @@ def test_synthetic_violations_are_detected(tmp_path):
         "    return cfg.weight_backend\n",
         encoding="utf-8",
     )
-    offloader_f, hook_f, cfg_f, stack_f = _scan_model_tree(tmp_path, _legacy_hook_names())
+    offloader_f, hook_f, cfg_f, backend_f = _scan_model_tree(tmp_path, _legacy_hook_names())
     assert "models/bad/pipeline_bad.py" in offloader_f
     assert "models/bad/pipeline_bad.py" in hook_f
     assert "models/bad/pipeline_bad.py" in cfg_f
-    assert "models/bad/pipeline_bad.py" in stack_f
+    assert "models/bad/pipeline_bad.py" in backend_f
 
     bad_sites = tmp_path / "sites"
     bad_sites.mkdir()

@@ -131,12 +131,11 @@ def test_independent_requests_own_distinct_noise_and_abort_releases_retired_batc
     torch.testing.assert_close(a.extra["initial_noise"], b.extra["initial_noise"], rtol=0, atol=0)
     a_buffer = weakref.ref(a.extra["initial_noise"])
     b_buffer = weakref.ref(b.extra["initial_noise"])
-    runner = SimpleNamespace(
-        state_cache={"a": a, "b": b},
-        pipeline=pipeline,
-        input_batch=SimpleNamespace(request_ids=["a", "b"], states=states),
-    )
-    DiffusionModelRunner.release_step_requests(runner, ["a"])
+    runner = object.__new__(DiffusionModelRunner)
+    runner.state_cache = {"a": a, "b": b}
+    runner.pipeline = pipeline
+    runner.input_batch = SimpleNamespace(request_ids=["a", "b"], states=states)
+    runner.release_step_requests(["a"])
     assert runner.input_batch is None and set(runner.state_cache) == {"b"}
     del a, states
     gc.collect()
