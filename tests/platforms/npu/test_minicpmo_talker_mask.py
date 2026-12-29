@@ -21,9 +21,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
 def attention(monkeypatch):
     """Run the real backend with a small, checkpoint-free paged KV cache."""
     monkeypatch.setattr(backend.AscendAttentionBackendImpl, "__init__", lambda self: None)
+    # vLLM-Ascend exposes the layout as an instance flag or a read-only property.
+    monkeypatch.setattr(backend.OmniStaticShapeAttentionBackendImpl, "use_bnsd_kv_cache", False, raising=False)
     impl = backend.OmniStaticShapeAttentionBackendImpl.__new__(backend.OmniStaticShapeAttentionBackendImpl)
     impl.num_heads, impl.num_kv_heads, impl.head_size = 12, 2, 64
-    impl.use_bnsd_kv_cache = False
     impl.scale = impl.head_size**-0.5
     impl.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
