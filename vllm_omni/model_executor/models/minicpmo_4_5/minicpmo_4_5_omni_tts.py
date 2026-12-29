@@ -806,39 +806,13 @@ def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple
                 bufs = getattr(workspace, "_param_host_bufs", None)
                 if bufs is None:
                     bufs = workspace._param_host_bufs = {}
-                slot_entry = bufs.get(target.dtype)
-                if slot_entry is None:
-                    slot_entry = bufs[target.dtype] = [[PinnedHostBuffer() for _ in range(16)], 0]
-                ring, cursor = slot_entry
-                n_ring = len(ring)
+                buf = bufs.get(target.dtype)
+                if buf is None:
+                    buf = bufs[target.dtype] = PinnedHostBuffer(slots=16)
                 needed_elems = int(target.numel())
                 min_elems = max(
                     needed_elems, max(int(target.shape[0]), 32) * (needed_elems // max(int(target.shape[0]), 1))
                 )
-                chosen = -1
-                for off in range(n_ring):
-                    cand = (cursor + off) % n_ring
-                    cbuf = ring[cand]
-                    hbuf = cbuf._host
-                    done = cbuf._done
-                    if (
-                        hbuf is not None
-                        and hbuf.dtype == target.dtype
-                        and hbuf.numel() >= needed_elems
-                        and (done is None or done.query())
-                    ):
-                        chosen = cand
-                        break
-                if chosen < 0:
-                    chosen = cursor
-                    for off in range(n_ring):
-                        cand = (cursor + off) % n_ring
-                        done = ring[cand]._done
-                        if done is None or done.query():
-                            chosen = cand
-                            break
-                buf = ring[chosen]
-                slot_entry[1] = (chosen + 1) % n_ring
                 with buf.stage(target.shape, target.dtype, target.device, min_elements=min_elems) as staged:
                     staged.zero_()
                     for row, stop_ids in enumerate(values):
@@ -857,39 +831,13 @@ def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple
             bufs = getattr(workspace, "_param_host_bufs", None)
             if bufs is None:
                 bufs = workspace._param_host_bufs = {}
-            slot_entry = bufs.get(target.dtype)
-            if slot_entry is None:
-                slot_entry = bufs[target.dtype] = [[PinnedHostBuffer() for _ in range(16)], 0]
-            ring, cursor = slot_entry
-            n_ring = len(ring)
+            buf = bufs.get(target.dtype)
+            if buf is None:
+                buf = bufs[target.dtype] = PinnedHostBuffer(slots=16)
             needed_elems = int(target.numel())
             min_elems = max(
                 needed_elems, max(int(target.shape[0]), 32) * (needed_elems // max(int(target.shape[0]), 1))
             )
-            chosen = -1
-            for off in range(n_ring):
-                cand = (cursor + off) % n_ring
-                cbuf = ring[cand]
-                hbuf = cbuf._host
-                done = cbuf._done
-                if (
-                    hbuf is not None
-                    and hbuf.dtype == target.dtype
-                    and hbuf.numel() >= needed_elems
-                    and (done is None or done.query())
-                ):
-                    chosen = cand
-                    break
-            if chosen < 0:
-                chosen = cursor
-                for off in range(n_ring):
-                    cand = (cursor + off) % n_ring
-                    done = ring[cand]._done
-                    if done is None or done.query():
-                        chosen = cand
-                        break
-            buf = ring[chosen]
-            slot_entry[1] = (chosen + 1) % n_ring
             with buf.stage(target.shape, target.dtype, target.device, min_elements=min_elems) as staged:
                 staged.numpy()[...] = values
                 target.copy_(staged, non_blocking=True)
@@ -3430,16 +3378,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             steps = torch.empty((frames, rows, _CODEC_VOCAB_SIZE), dtype=torch.float32, device=target)
             fill_exponential_steps(steps, tuple(generators))
             if rows == 1:
-                from .ops.codec_nucleus import draw_frame_noise, fused_nucleus_philox_draw
+                from .ops.codec_nucleus import draw_frame_noise
 
                 scores = _truncate_codec_logits(torch.zeros_like(steps[0]), top_k=32, top_p=0.5)
                 cursor = torch.zeros((), dtype=torch.long, device=target)
                 draw_frame_noise(scores.softmax(-1), steps, cursor)
-                if target.type == "cuda" and torch.version.hip is None:
-                    rng_state = torch.zeros((2, rows), dtype=torch.int64, device=target)
-                    stage_exponential_seeds_offsets(rng_state, tuple(generators), _CODEC_VOCAB_SIZE)
-                    fused_nucleus_philox_draw(torch.zeros_like(steps[0]), 25, 0.85, rng_state, cursor=cursor)
-                    fused_nucleus_philox_draw(torch.zeros_like(steps[0]), 25, 0.85, rng_state, cursor=None, frame=0)
         # Warm single-row prefill/sampling kernels (prelude, tail, multinomial,
         # text embedding, projector_semantic, F.normalize, head_code) so the
         # first live Talker prefill avoids cold Triton/cuBLAS compilation stalls.
@@ -4097,39 +4040,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         valids = list(emits.unbind())
         finished_flags = list(workspace.finished.clone().split(1))
         last_codes = workspace.last_tokens.clone().split(1)
-        batched_codes: dict[int, torch.Tensor] = {}
-        if frames < HISTORY_WINDOW and len(infos) >= 2:
-            same_len_groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
-            tok_dev = tokens.device
-            tok_dtype = tokens.dtype
-            for row, state in enumerate(states):
-                vc = None if native_valid_counts is None else native_valid_counts[row]
-                if vc is not None and vc != frames:
-                    continue
-                old_codes = state.get("codes")
-                if isinstance(old_codes, torch.Tensor) and old_codes.device == tok_dev and old_codes.dtype == tok_dtype:
-                    trimmed_old = old_codes.reshape(-1)[-HISTORY_WINDOW:]
-                    same_len_groups.setdefault(int(trimmed_old.numel()), []).append((row, trimmed_old))
-            for old_len, grp in same_len_groups.items():
-                if len(grp) < 2:
-                    continue
-                if old_len == 0:
-                    for row_idx, _ in grp:
-                        batched_codes[row_idx] = tokens[row_idx]
-                    continue
-                if len(grp) == len(infos):
-                    tok_part = tokens
-                else:
-                    stage_i64 = getattr(self, "_stage_i64", None)
-                    row_idx_t = (
-                        stage_i64([r for r, _ in grp], tok_dev)
-                        if stage_i64 is not None
-                        else index_to_device([r for r, _ in grp], tok_dev)
-                    )
-                    tok_part = tokens.index_select(0, row_idx_t)
-                merged = torch.cat((torch.stack([t for _, t in grp], dim=0), tok_part), dim=1)[:, -HISTORY_WINDOW:]
-                for (row_idx, _), updated_row in zip(grp, merged.unbind(0), strict=True):
-                    batched_codes[row_idx] = updated_row
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
@@ -4140,10 +4050,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             valid_count = None if native_valid_counts is None else native_valid_counts[row]
             current = delta if valid_count is None else delta[:valid_count]
             current = current.reshape(-1)
-            updated_codes = batched_codes.get(row)
-            if updated_codes is not None:
-                state["codes"] = updated_codes
-            elif int(current.numel()) >= HISTORY_WINDOW:
+            if int(current.numel()) >= HISTORY_WINDOW:
                 state["codes"] = current[-HISTORY_WINDOW:]
             else:
                 old_codes = state.get("codes")

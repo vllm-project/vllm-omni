@@ -45,7 +45,6 @@ from .graphs import (
     PromptBackedAttCache,
     ResidentAttCache,
     SegmentedAttCache,
-    SplitKVCFMGraphWrapper,
     StreamingAttCache,
     WholeEulerCFMGraphWrapper,
     _att_keep_ranges,
@@ -665,7 +664,6 @@ class BatchedToken2Wav(nn.Module):
             persistent=False,
         )
         self._timeline_cache: dict[tuple[int, torch.device, torch.dtype], tuple[torch.Tensor, list[float]]] = {}
-        self._split_kv_mod_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor]] = {}
         self.hift_graph_wrapper: HiFTGraphWrapper | None = None
         # CFG-interleaved row order for the batched per-request cache split,
         # cached per (batch_size, device); see ``_split_flow_cache``.
@@ -699,7 +697,6 @@ class BatchedToken2Wav(nn.Module):
                 # Captured by the first forward (``precapture_hift``): graphs
                 # captured while vLLM loads the weights hold far more memory.
         self._cfm_graph_wrapper: CFMGraphWrapper | None = None
-        self._split_kv_cfm_graph_wrapper: SplitKVCFMGraphWrapper | None = None
         self._whole_euler_graph_wrapper: WholeEulerCFMGraphWrapper | None = None
         # Whether the ragged DiT body is the fused one (``dit_fused.py``).
         self._ragged_fused_body = False
@@ -824,12 +821,6 @@ class BatchedToken2Wav(nn.Module):
                     graph_fn=estimator.blocks_forward_chunk,
                     max_graphs=max_graphs,
                 )
-                if slot_pool and self._whole_euler_graph_wrapper is not None and _supports_ragged_kernel(estimator):
-                    self._split_kv_cfm_graph_wrapper = SplitKVCFMGraphWrapper(
-                        estimator=estimator,
-                        body_fn=self._ragged_body,
-                        max_graphs=min(max_graphs, 16),
-                    )
                 logger.info("CFM device graph enabled (max_graphs=%d)", max_graphs)
             else:
                 logger.info(
@@ -1964,67 +1955,6 @@ class BatchedToken2Wav(nn.Module):
             int(row.shape[5]) + int(length) > slot_pool.frames for row, length in zip(att_rows, mel_frames, strict=True)
         )
 
-    def _split_kv_modulation(
-        self,
-        estimator: nn.Module,
-        timeline: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Precompute timestep embeddings and adaLN tables for split-KV overflow graphs."""
-        if (
-            not self._ragged_fused_body
-            or not timeline.is_cuda
-            or torch.version.hip is not None
-            or estimator.training
-            or timeline.dtype not in (torch.float32, torch.float16)
-            or not supports_fused_body(estimator)
-        ):
-            return None
-        embedder = getattr(estimator, "t_embedder", None)
-        if embedder is None:
-            return None
-        sources: list[torch.Tensor] = list(embedder.parameters())
-        for block in estimator.blocks:
-            sources.extend(block.adaLN_modulation.parameters())
-        sources.extend(estimator.final_layer.adaLN_modulation.parameters())
-        has_inference_source = any(t.is_inference() for t in sources)
-        # Replacing a parameter changes id/data_ptr, but inference tensors have
-        # no version counter and can still be mutated by an explicit reload, so
-        # do not cache when one is present.
-        version_sig = tuple(
-            (id(t), t.data_ptr(), None if t.is_inference() else t._version, t.dtype, t.stride()) for t in sources
-        )
-        timeline_sig = (
-            id(timeline),
-            timeline.data_ptr(),
-            None if timeline.is_inference() else timeline._version,
-            timeline.stride(),
-        )
-        autocast_sig = (
-            torch.is_autocast_enabled("cuda"),
-            torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
-        )
-        cache_key = (
-            id(estimator),
-            timeline.device,
-            timeline.dtype,
-            bool(torch.backends.cuda.matmul.allow_tf32),
-            len(timeline),
-            timeline_sig,
-            autocast_sig,
-            version_sig,
-        )
-        cached = self._split_kv_mod_cache.get(cache_key)
-        if cached is None or has_inference_source or timeline.is_inference():
-            with torch.inference_mode(False), torch.no_grad():
-                embs = [self._time_embedding(estimator, timeline[s : s + 1]).unsqueeze(1) for s in range(len(timeline))]
-                mods = [dit_modulation(estimator, emb) for emb in embs]
-                cached = (torch.stack(embs, dim=0), torch.stack(mods, dim=0))
-            if not has_inference_source and not timeline.is_inference():
-                if len(self._split_kv_mod_cache) >= 8:
-                    self._split_kv_mod_cache.clear()
-                self._split_kv_mod_cache[cache_key] = cached
-        return cached
-
     def _estimator_step(
         self,
         estimator: nn.Module,
@@ -2041,11 +1971,7 @@ class BatchedToken2Wav(nn.Module):
         valid_frames: int | None = None,
         time_embedding: torch.Tensor | None = None,
         allow_graph: bool = True,
-        split_kv_overflow: bool = False,
-        skip_att_output: bool = False,
-        modulation: torch.Tensor | None = None,
-        reuse_mask: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self._trt_stepper is not None and valid_lengths is None:
             out, new_cnn, new_att = self._trt_stepper.step(
                 x=x,
@@ -2073,32 +1999,8 @@ class BatchedToken2Wav(nn.Module):
         old_att: Any = att_cache if att_cache is not None else [None] * len(estimator.blocks)
         if isinstance(old_att, torch.Tensor) and old_att.dtype != estimator_input.dtype:
             old_att = old_att.to(dtype=estimator_input.dtype)
-        if (
-            allow_graph
-            and split_kv_overflow
-            and self._split_kv_cfm_graph_wrapper is not None
-            and self._split_kv_cfm_graph_wrapper.enabled
-            and cnn_cache is not None
-            and isinstance(old_att, torch.Tensor)
-            and old_att.ndim == 6
-        ):
-            cnn_out = cnn_cache.new_empty(cnn_cache.shape)
-            return self._split_kv_cfm_graph_wrapper.replay(
-                estimator_input,
-                time_embedding,
-                cnn_cache,
-                old_att,
-                cnn_out,
-                None,
-                attn_mask,
-                valid_lengths=valid_lengths,
-                clone_outputs=False,
-                skip_att_output=skip_att_output,
-                modulation=modulation,
-                reuse_mask=reuse_mask,
-            )
         cnn_out, att_out = self._estimator_buffers(estimator, estimator_input, att_cache)
-        if allow_graph and not split_kv_overflow and self._cfm_graph_wrapper is not None and valid_lengths is None:
+        if allow_graph and self._cfm_graph_wrapper is not None and valid_lengths is None:
             graph_cnn = torch.zeros_like(cnn_out) if cnn_cache is None else cnn_cache
             graph_att = (
                 estimator_input.new_zeros(att_out.shape[:4] + (0,) + att_out.shape[5:])
@@ -2698,14 +2600,7 @@ class BatchedToken2Wav(nn.Module):
         discard_rows = discard_att_rows if terminal_caches is not None else [False] * batch_size
         assert discard_rows is not None
         discard_all = terminal_caches is not None and all(discard_rows)
-        step_options: dict[str, Any] = {}
-        split_kv_mod_pair: tuple[torch.Tensor, torch.Tensor] | None = None
-        if cold_prompt_miss or (slot_pool_overflow and max_row_offset == 0):
-            step_options = {"allow_graph": False}
-        elif slot_pool_overflow:
-            step_options = {"split_kv_overflow": True, "skip_att_output": discard_all}
-            if self._split_kv_cfm_graph_wrapper is not None and self._split_kv_cfm_graph_wrapper.enabled:
-                split_kv_mod_pair = self._split_kv_modulation(estimator, timeline)
+        step_options: dict[str, Any] = {"allow_graph": False} if (cold_prompt_miss or slot_pool_overflow) else {}
         segmented_input = att_rows is not None and any(isinstance(row, SegmentedAttCache) for row in att_rows)
         if att_rows is not None:
             att_rows = _materialize_att_rows(att_rows, keep_segmented=True)
@@ -2736,16 +2631,6 @@ class BatchedToken2Wav(nn.Module):
                     old_att = att_cache[step] if att_cache is not None else None
                 step_time = timeline[step].expand(2 * batch_size)
                 model_x = x.to(dtype=mu.dtype) if self._cfm_npu_float16 else x
-                step_extra = step_options
-                if split_kv_mod_pair is not None:
-                    step_extra = {
-                        **step_options,
-                        "time_embedding": split_kv_mod_pair[0][step].expand(2 * batch_size, -1, -1),
-                        "modulation": split_kv_mod_pair[1][step],
-                        "reuse_mask": step > 0,
-                    }
-                elif step_options.get("split_kv_overflow"):
-                    step_extra = {**step_options, "reuse_mask": step > 0}
                 estimate, step_cnn, step_att = self._estimator_step(
                     estimator,
                     x=torch.cat((model_x, model_x), dim=0),
@@ -2761,7 +2646,7 @@ class BatchedToken2Wav(nn.Module):
                     valid_lengths=cfg_lengths if valid_lengths is not None else None,
                     valid_frames=mel_frames if pad_frames else None,
                     # Platform overrides retain the original estimator signature.
-                    **step_extra,
+                    **step_options,
                 )
                 if pad_frames:
                     _zero_padded_cnn_cache(step_cnn, estimator, pad_frames)
@@ -3162,47 +3047,6 @@ class BatchedToken2Wav(nn.Module):
         with _autocast_disabled(wrapper.device):
             wrapper.capture()
         return len(wrapper.graph)
-
-    @torch.inference_mode()
-    @_cfm_matmul_tf32
-    def precapture_overflow_step_graphs(
-        self,
-        features: PromptFeatures,
-        *,
-        batch_sizes: tuple[int, ...] = (1, 2),
-        query_frames: int = 50,
-        cached_frames: int = 974,
-    ) -> int:
-        """Pre-capture bucketed split-KV step graphs for long-reference overflow."""
-        wrapper = self._split_kv_cfm_graph_wrapper
-        we = self._whole_euler_graph_wrapper
-        if wrapper is None or not wrapper.enabled or we is None or not we.enabled or we.slot_pool is None:
-            return 0
-        estimator = self.flow.decoder.estimator
-        in_channels = getattr(getattr(estimator, "in_proj", None), "in_features", None)
-        if not isinstance(in_channels, int) or not we.time_steps:
-            return 0
-        arena = we.arena
-        with self._cfm_autocast(wrapper.device):
-            timeline, _ = self._get_timeline(wrapper.device, arena.dtype)
-            mod_pair = self._split_kv_modulation(estimator, timeline)
-            time_dim = (
-                int(mod_pair[0].shape[-1])
-                if mod_pair is not None
-                else int(self._time_embedding(estimator, we.time_steps[0].expand(2)).shape[-1])
-            )
-            return wrapper.precapture_buckets(
-                batch_sizes=batch_sizes,
-                query_frames=query_frames,
-                cached_frames=cached_frames,
-                in_channels=in_channels,
-                time_dim=time_dim,
-                cnn_shape_per_row=(arena.depth, arena.cnn_channels, arena.cnn_width),
-                att_shape_per_row=(arena.depth, arena.heads, arena.head_dim),
-                dtype=arena.dtype,
-                att_dtype=arena.att_cache_dtype,
-                modulation=mod_pair[1][0] if mod_pair is not None else None,
-            )
 
     @torch.inference_mode()
     @_cfm_matmul_tf32

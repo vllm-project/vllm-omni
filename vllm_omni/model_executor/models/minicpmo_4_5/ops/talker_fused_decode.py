@@ -34,7 +34,6 @@ from vllm.triton_utils import tl, triton
 logger = init_logger(__name__)
 
 _DEFAULT_SPLIT_K = 4
-_GEMV_MAX_BATCH = 4
 _SMALLM_DOT_MAX_BATCH = 32
 _SMALLM_DOT_MAX_HIDDEN = 2048
 
@@ -204,79 +203,6 @@ def _smallm_gate_up_silu_dot_kernel(
         acc_u = tl.dot(x, tl.trans(wu), acc_u)
     out = (acc_g * tl.sigmoid(acc_g) * acc_u).to(tl.bfloat16)
     tl.store(y_ptr + m_i64 * inter_dim + offs_n[None, :], out, mask=mm[:, None] & nm[None, :])
-
-
-@triton.jit
-def _gemv_bf16_kernel(
-    x_ptr,
-    w_ptr,
-    y_ptr,
-    n_dim,
-    y_stride_b,
-    k_dim: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-):
-    pid_n = tl.program_id(0)
-    b = tl.program_id(1)
-    n_offs = pid_n * block_n + tl.arange(0, block_n)
-    nm = n_offs < n_dim
-    acc = tl.zeros((block_n,), dtype=tl.float32)
-    x_row = x_ptr + b.to(tl.int64) * k_dim
-    n_i64 = n_offs.to(tl.int64)
-    for k0 in range(0, k_dim, block_k):
-        k_offs = k0 + tl.arange(0, block_k)
-        km = k_offs < k_dim
-        xv = tl.load(x_row + k_offs, mask=km, other=0.0).to(tl.float32)
-        wv = tl.load(
-            w_ptr + n_i64[:, None] * k_dim + k_offs[None, :],
-            mask=nm[:, None] & km[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc += tl.sum(wv * xv[None, :], axis=1)
-    tl.store(y_ptr + b.to(tl.int64) * y_stride_b.to(tl.int64) + n_i64, acc.to(tl.bfloat16), mask=nm)
-
-
-@triton.jit
-def _gemv_gate_up_silu_bf16_kernel(
-    x_ptr,
-    w_ptr,
-    y_ptr,
-    inter_dim: tl.constexpr,
-    k_dim: tl.constexpr,
-    block_n: tl.constexpr,
-    block_k: tl.constexpr,
-):
-    pid_n = tl.program_id(0)
-    b = tl.program_id(1)
-    n_offs = pid_n * block_n + tl.arange(0, block_n)
-    nm = n_offs < inter_dim
-    acc_g = tl.zeros((block_n,), dtype=tl.float32)
-    acc_u = tl.zeros((block_n,), dtype=tl.float32)
-    x_row = x_ptr + b.to(tl.int64) * k_dim
-    n_i64 = n_offs.to(tl.int64)
-    for k0 in range(0, k_dim, block_k):
-        k_offs = k0 + tl.arange(0, block_k)
-        km = k_offs < k_dim
-        xv = tl.load(x_row + k_offs, mask=km, other=0.0).to(tl.float32)
-        wg = tl.load(
-            w_ptr + n_i64[:, None] * k_dim + k_offs[None, :],
-            mask=nm[:, None] & km[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        wu = tl.load(
-            w_ptr + (n_i64[:, None] + inter_dim) * k_dim + k_offs[None, :],
-            mask=nm[:, None] & km[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        acc_g += tl.sum(wg * xv[None, :], axis=1)
-        acc_u += tl.sum(wu * xv[None, :], axis=1)
-    silu_g = acc_g * tl.sigmoid(acc_g)
-    tl.store(
-        y_ptr + b.to(tl.int64) * inter_dim + n_i64,
-        (silu_g * acc_u).to(tl.bfloat16),
-        mask=nm,
-    )
 
 
 @triton.jit
@@ -540,15 +466,6 @@ class TalkerFusedDecodePlan:
         self.final_norm_eps = final_norm_eps
         self.device = device
         self.num_splits = num_splits
-        self.use_gemv = rows <= _GEMV_MAX_BATCH and hidden_size % 256 == 0
-        self.use_smallm_dot = (
-            rows <= _SMALLM_DOT_MAX_BATCH
-            and hidden_size <= _SMALLM_DOT_MAX_HIDDEN
-            and hidden_size >= 64
-            and hidden_size % 64 == 0
-            and inter_size >= 64
-            and inter_size % 64 == 0
-        )
         self._smallm_bm = 16 if rows <= 16 else 32
         self._smallm_bk_h = 128 if hidden_size % 128 == 0 else 64
         self._smallm_bk_i = 128 if inter_size % 128 == 0 else 64
@@ -560,21 +477,16 @@ class TalkerFusedDecodePlan:
         max_qkv = max(int(spec.qkv_w.shape[0]) for spec in layers)
         max_heads = max(spec.num_heads for spec in layers)
         max_hd = max(spec.head_dim for spec in layers)
-        max_sk = max(self._smallm_sk_o, self._smallm_sk_dn) if self.use_smallm_dot else 1
+        max_sk = max(self._smallm_sk_o, self._smallm_sk_dn)
         with torch.inference_mode(False):
             self.norm_out = torch.empty((rows, hidden_size), device=device, dtype=torch.bfloat16)
             self.qkv_buf = torch.empty((rows, max_qkv), device=device, dtype=torch.bfloat16)
             self.attn_buf = torch.empty((rows, hidden_size), device=device, dtype=torch.bfloat16)
-            self.o_buf = torch.empty((rows, hidden_size), device=device, dtype=torch.bfloat16)
             self.silu_out = torch.empty((rows, inter_size), device=device, dtype=torch.bfloat16)
             self.part_out = torch.empty((rows * max_heads * num_splits, max_hd), device=device, dtype=torch.float32)
             self.part_m = torch.empty((rows * max_heads * num_splits,), device=device, dtype=torch.float32)
             self.part_l = torch.empty((rows * max_heads * num_splits,), device=device, dtype=torch.float32)
-            self.splitk_buf = (
-                torch.empty((max_sk, rows, hidden_size), device=device, dtype=torch.float32)
-                if self.use_smallm_dot
-                else None
-            )
+            self.splitk_buf = torch.empty((max_sk, rows, hidden_size), device=device, dtype=torch.float32)
 
         self.key = (
             "talker_fused_decode_v2",
@@ -582,15 +494,12 @@ class TalkerFusedDecodePlan:
             hidden_size,
             inter_size,
             num_splits,
-            self.use_gemv,
-            self.use_smallm_dot,
             self.norm_out.data_ptr(),
             self.qkv_buf.data_ptr(),
             self.attn_buf.data_ptr(),
-            self.o_buf.data_ptr(),
             self.silu_out.data_ptr(),
             self.part_out.data_ptr(),
-            0 if self.splitk_buf is None else self.splitk_buf.data_ptr(),
+            self.splitk_buf.data_ptr(),
             final_norm_w.data_ptr(),
             final_norm_eps,
             tuple(
@@ -625,8 +534,7 @@ class TalkerFusedDecodePlan:
     def project_head_f32(self, hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         """Project final Talker hidden state directly to FP32 codec logits without cast kernel."""
         if (
-            not self.use_smallm_dot
-            or not hidden.is_cuda
+            not hidden.is_cuda
             or hidden.device != self.device
             or hidden.dtype != torch.bfloat16
             or hidden.ndim != 2
@@ -676,185 +584,39 @@ class TalkerFusedDecodePlan:
         rows = self.rows
         h_dim = self.hidden_size
         i_dim = self.inter_size
-        use_gemv = self.use_gemv
-        use_smallm = self.use_smallm_dot
         num_splits = self.num_splits
         num_layers = len(self.layers)
 
         # Preserve caller's inputs_embeds with guaranteed contiguous layout for split-K kernels.
         r = inputs_embeds.clone(memory_format=torch.contiguous_format)
         ops.rms_norm(self.norm_out, r, self.layers[0].norm1_w, self.layers[0].norm1_eps)
-        h = self.norm_out
 
-        if use_smallm:
-            bm = self._smallm_bm
-            bk_h = self._smallm_bk_h
-            bk_i = self._smallm_bk_i
-            sk_o = self._smallm_sk_o
-            sk_dn = self._smallm_sk_dn
-            norm_bn = self._smallm_norm_bn
-            splitk_buf = self.splitk_buf
-            assert splitk_buf is not None
-            for li, spec in enumerate(self.layers):
-                qkv_dim = int(spec.qkv_w.shape[0])
-                qkv = self.qkv_buf[:, :qkv_dim]
-                _smallm_dot_bf16_kernel[(triton.cdiv(qkv_dim, 16),)](
-                    self.norm_out,
-                    spec.qkv_w,
-                    qkv,
-                    rows,
-                    qkv_dim,
-                    h_dim,
-                    h_dim,
-                    int(qkv.stride(0)),
-                    block_m=bm,
-                    block_n=16,
-                    block_k=bk_h,
-                    num_warps=4,
-                    num_stages=4,
-                )
-
-                kv = spec.kv_cache
-                max_kv_slots = int(kv.shape[0]) * spec.block_size
-                group_size = spec.num_heads // spec.num_kv_heads
-                _fused_rope_kv_paged_attn_splitk_s1[(rows, spec.num_heads, num_splits)](
-                    qkv,
-                    spec.cos_sin_cache,
-                    positions,
-                    spec.slot_mapping,
-                    kv,
-                    spec.block_table,
-                    spec.seq_lens,
-                    self.part_out,
-                    self.part_m,
-                    self.part_l,
-                    spec.scale,
-                    int(spec.cos_sin_cache.shape[0]),
-                    max_kv_slots,
-                    int(kv.shape[0]),
-                    int(spec.block_table.shape[1]),
-                    int(qkv.stride(0)),
-                    int(spec.block_table.stride(0)),
-                    int(kv.stride(0)),
-                    int(kv.stride(1)),
-                    int(kv.stride(2)),
-                    num_heads=spec.num_heads,
-                    num_kv_heads=spec.num_kv_heads,
-                    group_size=group_size,
-                    head_dim=spec.head_dim,
-                    half_hd=spec.head_dim // 2,
-                    block_size=spec.block_size,
-                    block_n=32,
-                    num_splits=num_splits,
-                    num_warps=4,
-                )
-                _fused_rope_kv_paged_attn_splitk_red[(rows, spec.num_heads)](
-                    self.part_out,
-                    self.part_m,
-                    self.part_l,
-                    self.attn_buf,
-                    num_heads=spec.num_heads,
-                    head_dim=spec.head_dim,
-                    num_splits=num_splits,
-                    num_warps=2,
-                )
-
-                _smallm_dot_splitk_s1[(triton.cdiv(h_dim, 16), sk_o)](
-                    self.attn_buf,
-                    spec.o_w,
-                    splitk_buf,
-                    rows,
-                    h_dim,
-                    h_dim,
-                    h_dim,
-                    block_m=bm,
-                    block_n=16,
-                    block_k=bk_h,
-                    split_k=sk_o,
-                    num_warps=4,
-                    num_stages=3,
-                )
-                _splitk_red_add_rmsnorm[(rows,)](
-                    splitk_buf,
-                    r,
-                    spec.norm2_w,
-                    self.norm_out,
-                    rows,
-                    h_dim,
-                    spec.norm2_eps,
-                    split_k=sk_o,
-                    block_n=norm_bn,
-                    num_warps=4,
-                )
-
-                _smallm_gate_up_silu_dot_kernel[(triton.cdiv(i_dim, 32),)](
-                    self.norm_out,
-                    spec.gate_up_w,
-                    self.silu_out,
-                    rows,
-                    i_dim,
-                    h_dim,
-                    block_m=bm,
-                    block_n=32,
-                    block_k=bk_h,
-                    num_warps=4,
-                    num_stages=3,
-                )
-                _smallm_dot_splitk_s1[(triton.cdiv(h_dim, 32), sk_dn)](
-                    self.silu_out,
-                    spec.down_w,
-                    splitk_buf,
-                    rows,
-                    h_dim,
-                    i_dim,
-                    i_dim,
-                    block_m=bm,
-                    block_n=32,
-                    block_k=bk_i,
-                    split_k=sk_dn,
-                    num_warps=4,
-                    num_stages=3,
-                )
-                if li + 1 < num_layers:
-                    next_norm_w = self.layers[li + 1].norm1_w
-                    next_norm_eps = self.layers[li + 1].norm1_eps
-                else:
-                    next_norm_w = self.final_norm_w
-                    next_norm_eps = self.final_norm_eps
-                _splitk_red_add_rmsnorm[(rows,)](
-                    splitk_buf,
-                    r,
-                    next_norm_w,
-                    self.norm_out,
-                    rows,
-                    h_dim,
-                    next_norm_eps,
-                    split_k=sk_dn,
-                    block_n=norm_bn,
-                    num_warps=4,
-                )
-            return self.norm_out
-
+        bm = self._smallm_bm
+        bk_h = self._smallm_bk_h
+        bk_i = self._smallm_bk_i
+        sk_o = self._smallm_sk_o
+        sk_dn = self._smallm_sk_dn
+        norm_bn = self._smallm_norm_bn
+        splitk_buf = self.splitk_buf
+        assert splitk_buf is not None
         for li, spec in enumerate(self.layers):
-            if li > 0:
-                ops.fused_add_rms_norm(h, r, spec.norm1_w, spec.norm1_eps)
-
             qkv_dim = int(spec.qkv_w.shape[0])
-            if use_gemv:
-                qkv = self.qkv_buf[:, :qkv_dim]
-                _gemv_bf16_kernel[(triton.cdiv(qkv_dim, 16), rows)](
-                    h,
-                    spec.qkv_w,
-                    qkv,
-                    qkv_dim,
-                    int(qkv.stride(0)),
-                    h_dim,
-                    block_n=16,
-                    block_k=256,
-                    num_warps=4,
-                )
-            else:
-                qkv = F.linear(h, spec.qkv_w)
+            qkv = self.qkv_buf[:, :qkv_dim]
+            _smallm_dot_bf16_kernel[(triton.cdiv(qkv_dim, 16),)](
+                self.norm_out,
+                spec.qkv_w,
+                qkv,
+                rows,
+                qkv_dim,
+                h_dim,
+                h_dim,
+                int(qkv.stride(0)),
+                block_m=bm,
+                block_n=16,
+                block_k=bk_h,
+                num_warps=4,
+                num_stages=4,
+            )
 
             kv = spec.kv_cache
             max_kv_slots = int(kv.shape[0]) * spec.block_size
@@ -901,43 +663,81 @@ class TalkerFusedDecodePlan:
                 num_warps=2,
             )
 
-            if use_gemv:
-                _gemv_bf16_kernel[(triton.cdiv(h_dim, 8), rows)](
-                    self.attn_buf,
-                    spec.o_w,
-                    self.o_buf,
-                    h_dim,
-                    int(self.o_buf.stride(0)),
-                    h_dim,
-                    block_n=8,
-                    block_k=256,
-                    num_warps=4,
-                )
-                h = self.o_buf
+            _smallm_dot_splitk_s1[(triton.cdiv(h_dim, 16), sk_o)](
+                self.attn_buf,
+                spec.o_w,
+                splitk_buf,
+                rows,
+                h_dim,
+                h_dim,
+                h_dim,
+                block_m=bm,
+                block_n=16,
+                block_k=bk_h,
+                split_k=sk_o,
+                num_warps=4,
+                num_stages=3,
+            )
+            _splitk_red_add_rmsnorm[(rows,)](
+                splitk_buf,
+                r,
+                spec.norm2_w,
+                self.norm_out,
+                rows,
+                h_dim,
+                spec.norm2_eps,
+                split_k=sk_o,
+                block_n=norm_bn,
+                num_warps=4,
+            )
+
+            _smallm_gate_up_silu_dot_kernel[(triton.cdiv(i_dim, 32),)](
+                self.norm_out,
+                spec.gate_up_w,
+                self.silu_out,
+                rows,
+                i_dim,
+                h_dim,
+                block_m=bm,
+                block_n=32,
+                block_k=bk_h,
+                num_warps=4,
+                num_stages=3,
+            )
+            _smallm_dot_splitk_s1[(triton.cdiv(h_dim, 32), sk_dn)](
+                self.silu_out,
+                spec.down_w,
+                splitk_buf,
+                rows,
+                h_dim,
+                i_dim,
+                i_dim,
+                block_m=bm,
+                block_n=32,
+                block_k=bk_i,
+                split_k=sk_dn,
+                num_warps=4,
+                num_stages=3,
+            )
+            if li + 1 < num_layers:
+                next_norm_w = self.layers[li + 1].norm1_w
+                next_norm_eps = self.layers[li + 1].norm1_eps
             else:
-                h = F.linear(self.attn_buf, spec.o_w)
-
-            ops.fused_add_rms_norm(h, r, spec.norm2_w, spec.norm2_eps)
-
-            if use_gemv:
-                _gemv_gate_up_silu_bf16_kernel[(triton.cdiv(i_dim, 8), rows)](
-                    h,
-                    spec.gate_up_w,
-                    self.silu_out,
-                    i_dim,
-                    h_dim,
-                    block_n=8,
-                    block_k=256,
-                    num_warps=4,
-                )
-            else:
-                gu = F.linear(h, spec.gate_up_w)
-                torch.ops._C.silu_and_mul(self.silu_out, gu)
-
-            h = F.linear(self.silu_out, spec.down_w)
-
-        ops.fused_add_rms_norm(h, r, self.final_norm_w, self.final_norm_eps)
-        return h
+                next_norm_w = self.final_norm_w
+                next_norm_eps = self.final_norm_eps
+            _splitk_red_add_rmsnorm[(rows,)](
+                splitk_buf,
+                r,
+                next_norm_w,
+                self.norm_out,
+                rows,
+                h_dim,
+                next_norm_eps,
+                split_k=sk_dn,
+                block_n=norm_bn,
+                num_warps=4,
+            )
+        return self.norm_out
 
 
 def build_talker_fused_decode_plan(
@@ -945,9 +745,9 @@ def build_talker_fused_decode_plan(
     narrow: Any,
     caches: dict[str, torch.Tensor],
 ) -> TalkerFusedDecodePlan | None:
-    """Validate and return a cached ``TalkerFusedDecodePlan`` for ``B >= 2``, or ``None``."""
+    """Validate and return a cached ``TalkerFusedDecodePlan`` for ``2 <= B <= 32``, or ``None``."""
     rows = int(getattr(narrow, "rows", 0))
-    if rows < 2 or torch.version.hip is not None or torch.is_grad_enabled():
+    if not 2 <= rows <= _SMALLM_DOT_MAX_BATCH or torch.version.hip is not None or torch.is_grad_enabled():
         return None
     embeds = getattr(narrow, "inputs_embeds", None)
     positions = getattr(narrow, "positions", None)
@@ -973,6 +773,8 @@ def build_talker_fused_decode_plan(
 
     device = embeds.device
     hidden_size = int(embeds.shape[1])
+    if not (64 <= hidden_size <= _SMALLM_DOT_MAX_HIDDEN and hidden_size % 64 == 0):
+        return None
     metadata_map = getattr(narrow, "metadata", None)
     if not isinstance(metadata_map, dict):
         return None
@@ -1112,6 +914,8 @@ def build_talker_fused_decode_plan(
         if gu_w.shape[1] != hidden_size or gu_w.shape[0] % 2 != 0:
             return None
         cur_inter = int(gu_w.shape[0]) // 2
+        if cur_inter < 64 or cur_inter % 64 != 0:
+            return None
         if inter_size is None:
             inter_size = cur_inter
         elif cur_inter != inter_size:
@@ -1310,12 +1114,11 @@ def build_talker_fused_decode_plan(
         plan_cache[sig] = plan
         logger.info_once(
             "[talker-fused-decode] Enabled lossless BF16 fused Talker decode backbone "
-            "(layers=%d, hidden=%d, inter=%d, split_k=%d, gemv_max_b=%d)",
+            "(layers=%d, hidden=%d, inter=%d, split_k=%d)",
             len(specs),
             hidden_size,
             inter_size,
             plan.num_splits,
-            _GEMV_MAX_BATCH,
         )
     if first_layer_name is not None:
         if fast_cache is None:

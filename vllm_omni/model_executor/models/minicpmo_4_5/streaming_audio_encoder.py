@@ -132,46 +132,10 @@ if HAS_TRITON:
         tl.store(d_base + dst_off, val, mask=mask)
 
 
-def _is_power_of_two_scale(scale: float) -> bool:
-    """Check the scale's form. BF16 underflow and dot-product overflow still need verification."""
-    return scale > 0.0 and math.isfinite(scale) and math.frexp(scale)[0] == 0.5
-
-
 if HAS_TRITON:
-
-    @triton.jit
-    def _fused_qkv_split_cache_kernel(
-        qkv_ptr,
-        q_out_ptr,
-        k_dst_ptr,
-        v_dst_ptr,
-        stride_kb,
-        stride_kt,
-        unit_len: tl.constexpr,
-        num_heads: tl.constexpr,
-        head_dim: tl.constexpr,
-        embed_dim: tl.constexpr,
-        block_hd: tl.constexpr,
-        q_scale: tl.constexpr,
-    ):
-        bt = tl.program_id(0).to(tl.int64)
-        h = tl.program_id(1).to(tl.int64)
-        b = bt // unit_len
-        t = bt % unit_len
-        offs_hd = tl.arange(0, block_hd)
-        m = offs_hd < head_dim
-        d_off = h * head_dim + offs_hd
-        qkv_base = bt * (3 * embed_dim)
-        q_val = tl.load(qkv_ptr + qkv_base + d_off, mask=m)
-        k_val = tl.load(qkv_ptr + qkv_base + embed_dim + d_off, mask=m)
-        v_val = tl.load(qkv_ptr + qkv_base + 2 * embed_dim + d_off, mask=m)
-        q_off = ((b * num_heads + h) * unit_len + t) * head_dim + offs_hd
-        if q_scale != 1.0:
-            q_val = (q_val.to(tl.float32) * q_scale).to(tl.bfloat16)
-        tl.store(q_out_ptr + q_off, q_val, mask=m)
-        kv_off = b * stride_kb + t * stride_kt + d_off
-        tl.store(k_dst_ptr + kv_off, k_val, mask=m)
-        tl.store(v_dst_ptr + kv_off, v_val, mask=m)
+    from vllm_omni.model_executor.models.minicpmo_5_5.vit_merger_fused import (
+        _fused_add_layernorm_kernel as _fused_whisper_add_ln_kernel,
+    )
 
     @triton.jit
     def _fused_qkv_scatter_paged_pool_kernel(
@@ -203,37 +167,6 @@ if HAS_TRITON:
             dst = slot * slot_stride + (past + t) * pos_stride + offs
             tl.store(k_pool_ptr + dst, kv, mask=mask)
             tl.store(v_pool_ptr + dst, vv, mask=mask)
-
-    @triton.jit
-    def _fused_whisper_add_ln_kernel(
-        res_ptr,
-        add_ptr,
-        w_ptr,
-        b_ptr,
-        out_ptr,
-        n_rows,
-        d_dim: tl.constexpr,
-        block_d: tl.constexpr,
-        eps: tl.constexpr,
-    ):
-        row = tl.program_id(0).to(tl.int64)
-        if row >= n_rows:
-            return
-        offs = tl.arange(0, block_d).to(tl.int64)
-        mask = offs < d_dim
-        base = row * d_dim + offs
-        r = tl.load(res_ptr + base, mask=mask, other=0.0)
-        a = tl.load(add_ptr + base, mask=mask, other=0.0)
-        h = (r.to(tl.float32) + a.to(tl.float32)).to(r.dtype)
-        tl.store(res_ptr + base, h, mask=mask)
-        hf = h.to(tl.float32)
-        mean = tl.sum(hf, axis=0) / d_dim
-        diff = tl.where(mask, hf - mean, 0.0)
-        var = tl.sum(diff * diff, axis=0) / d_dim
-        inv = tl.rsqrt(var + eps)
-        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out_ptr + base, (diff * inv * w + b).to(r.dtype), mask=mask)
 
 
 def _kv_triton_block_d(embed_dim: int) -> tuple[int, int]:
@@ -948,8 +881,6 @@ class StreamingAudioGraphEncoder:
         self._slot_token_seq = 0
         self._fused_qkv: list[_FusedQKV | None] = []
         self._use_triton_kv = HAS_TRITON and torch.version.cuda is not None and self.dtype in _SUPPORTED_DTYPES
-        self._use_triton_qkv_split = False
-        self._triton_qkv_prescale = 1.0
         self._session_page_positions = min(self.max_positions, self.page_positions)
         if self.max_cache_bucket >= 900 and self.page_positions == DEFAULT_KV_PAGE_POSITIONS:
             self._session_page_positions = min(self.max_positions, 1000)
@@ -1020,74 +951,6 @@ class StreamingAudioGraphEncoder:
             if entry is not None:
                 entry.sync_if_stale()
 
-    def _triton_qkv_split_into_cache(
-        self,
-        qkv: torch.Tensor,
-        k_dst: torch.Tensor,
-        v_dst: torch.Tensor,
-        batch: int,
-        head_dim: int,
-    ) -> torch.Tensor:
-        q = torch.empty((batch, self.num_heads, self.unit_length, head_dim), dtype=self.dtype, device=self.device)
-        _fused_qkv_split_cache_kernel[(batch * self.unit_length, self.num_heads)](
-            qkv,
-            q,
-            k_dst,
-            v_dst,
-            k_dst.stride(0),
-            k_dst.stride(1),
-            unit_len=self.unit_length,
-            num_heads=self.num_heads,
-            head_dim=head_dim,
-            embed_dim=self.embed_dim,
-            block_hd=triton.next_power_of_2(head_dim),
-            q_scale=self._triton_qkv_prescale,
-            num_warps=2 if head_dim <= 64 else 4,
-        )
-        return q
-
-    def _project_qkv_into_cache(
-        self,
-        layer_index: int,
-        attention: nn.Module,
-        normed: torch.Tensor,
-        k_dst: torch.Tensor,
-        v_dst: torch.Tensor,
-        batch: int,
-        head_dim: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
-        """Write KV and return Q heads, current K/V rows and SDPA scale. Keep chunk-0 fallback strides."""
-        fused_entry = self._fused_qkv[layer_index] if self._fused_qkv else None
-        if (
-            self._use_triton_qkv_split
-            and fused_entry is not None
-            and _is_power_of_two_scale(scale := float(attention.scaling))
-            and self._triton_qkv_prescale in (1.0, scale)
-            and self.num_heads * head_dim == self.embed_dim
-            and k_dst.shape == v_dst.shape == (batch, self.unit_length, self.embed_dim)
-            and k_dst.device == v_dst.device == self.device
-            and k_dst.dtype == v_dst.dtype == self.dtype
-            and not (k_dst.is_neg() or v_dst.is_neg())
-            and k_dst.stride() == v_dst.stride()
-            and k_dst.stride(-1) == 1
-            and k_dst.stride(1) >= self.embed_dim
-            and k_dst.stride(0) >= self.unit_length * k_dst.stride(1)
-        ):
-            qkv = fused_entry.project(normed)
-            if (
-                qkv.is_contiguous()
-                and not qkv.is_neg()
-                and qkv.shape == (batch, self.unit_length, 3 * self.embed_dim)
-                and qkv.device == self.device
-                and qkv.dtype == self.dtype
-            ):
-                q = self._triton_qkv_split_into_cache(qkv, k_dst, v_dst, batch, head_dim)
-                return q, k_dst, v_dst, scale if self._triton_qkv_prescale == 1.0 else 1.0
-        query, key, value = self._project_qkv(layer_index, attention, normed)
-        k_dst.copy_(key)
-        v_dst.copy_(value)
-        return query.view(batch, self.unit_length, self.num_heads, head_dim).transpose(1, 2), key, value, 1.0
-
     def _project_qkv(
         self, layer_index: int, attention: nn.Module, normed: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1099,62 +962,8 @@ class StreamingAudioGraphEncoder:
             query, key, value = attention.q_proj(normed), attention.k_proj(normed), attention.v_proj(normed)
         return query * attention.scaling, key, value
 
-    def _verify_triton_qkv_split(self, scale: float, hd: int) -> bool:
-        """Compare the split and SDPA against the original layouts for every capture geometry."""
-        check_batches = tuple(b for b in self.batch_sizes if b <= self._cache.shape[2])
-        if not check_batches:
-            return False
-        t = self.unit_length
-        probe = torch.randn(
-            (self.max_batch, t, 3 * self.embed_dim),
-            generator=torch.Generator(device=self.device).manual_seed(0),
-            dtype=self.dtype,
-            device=self.device,
-        )
-        # A power-of-two scale can still round a subnormal Q or prevent QK overflow.
-        if scale < 1.0:
-            q, k, v = probe[0].view(t, 3, self.num_heads, hd).unbind(1)
-            q[:, 0] = torch.finfo(self.dtype).tiny * 1.03125
-            k[:, 0] = v[:, 0] = 0
-            k[0, 0] = 2.0**123
-            v[0, 0] = 1
-            if self.num_heads > 1:
-                q[:, 1] = 2.0**120
-                k[:, 1] = v[:, 1] = 0
-                k[0, 1] = 256.0 / hd
-                v[0, 1] = 1
-
-        def heads(x: torch.Tensor) -> torch.Tensor:
-            return x.unflatten(-1, (self.num_heads, hd)).transpose(1, 2)
-
-        sdpa_scale = scale if self._triton_qkv_prescale == 1.0 else 1.0
-        lengths = (0, *self.cache_buckets) if self._chunk0_eligible else self.cache_buckets
-        for batch, past in itertools.product(check_batches, lengths):
-            _, cache, mask, _ = self._views(batch, past)
-            k_all, v_all = cache[0].unbind(0)
-            k_dst, v_dst = k_all[:, past:], v_all[:, past:]
-            q_ref, k_ref, v_ref = probe[:batch].split(self.embed_dim, dim=-1)
-            q_out = self._triton_qkv_split_into_cache(probe[:batch], k_dst, v_dst, batch, hd)
-            if not (torch.equal(k_dst, k_ref) and torch.equal(v_dst, v_ref)):
-                return False
-            if not torch.equal(q_out, heads(q_ref * self._triton_qkv_prescale)):
-                return False
-            if past:
-                mask[..., :past].fill_(_NEG_INF)
-                k_ref, v_ref = k_all, v_all
-            ref = _attend(heads(q_ref * scale), heads(k_ref), heads(v_ref), mask, "sdpa")
-            got = _attend(q_out, heads(k_all), heads(v_all), mask, "sdpa", scale=sdpa_scale)
-            if not torch.equal(got, ref):
-                return False
-            k_dst.zero_()
-            v_dst.zero_()
-            mask.zero_()
-        return True
-
     def _warmup_triton_kv(self) -> None:
         """Compile on a private session before entering any CUDA graph pool."""
-        self._use_triton_qkv_split = False
-        self._triton_qkv_prescale = 1.0
         if not self._use_triton_kv:
             return
         if not self._valid_kv_view(self._cache, 1, self.max_cache_bucket, commit=True):
@@ -1172,35 +981,6 @@ class StreamingAudioGraphEncoder:
         except Exception:
             logger.warning("Whisper Triton KV warmup failed, using torch copies", exc_info=True)
             self._use_triton_kv = False
-
-        if (
-            not self._use_triton_kv
-            or self.implementation != "sdpa"
-            or self.dtype != torch.bfloat16
-            or not any(e is not None for e in self._fused_qkv)
-        ):
-            return
-        hd = self.embed_dim // self.num_heads
-        scale = float(self.encoder.layers[0].self_attn.scaling)
-        if (
-            not _is_power_of_two_scale(scale)
-            or not 0 < hd <= 256
-            or hd * self.num_heads != self.embed_dim
-            or any(float(layer.self_attn.scaling) != scale for layer in self.encoder.layers)
-        ):
-            return
-        for prescale in (1.0, scale) if scale != 1.0 else (1.0,):
-            self._triton_qkv_prescale = prescale
-            try:
-                if self._verify_triton_qkv_split(scale, hd):
-                    self._use_triton_qkv_split = True
-                    break
-            except Exception:
-                logger.warning("Whisper QKV split warmup failed, using torch projections", exc_info=True)
-                break
-            finally:
-                self._cache[0].zero_()
-                self._mask.zero_()
 
     def _valid_kv_view(self, cache: torch.Tensor, n: int, cache_len: int, *, commit: bool) -> bool:
         """Accept non-overlapping prefixes of the graph storage within CUDA launch limits."""
@@ -1845,11 +1625,11 @@ class StreamingAudioGraphEncoder:
                 warmup_stream.wait_stream(current_stream)
                 with torch.cuda.stream(warmup_stream), torch.inference_mode():
                     for _ in range(3):
-                        self._forward_chunk0(mel0, cache0, mask0, pos0)
+                        self._forward(mel0, cache0, mask0, pos0, 0, is_chunk0=True)
                 current_stream.wait_stream(warmup_stream)
                 graph0 = torch.cuda.CUDAGraph()
                 with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph0, pool=pool):
-                    self._chunk0_graphs[bsz] = (graph0, self._forward_chunk0(mel0, cache0, mask0, pos0))
+                    self._chunk0_graphs[bsz] = (graph0, self._forward(mel0, cache0, mask0, pos0, 0, is_chunk0=True))
                 if self.isolated_pool and pool is None:
                     pool = graph0.pool()
         if self._use_paged_flash_pool:
@@ -1894,12 +1674,14 @@ class StreamingAudioGraphEncoder:
         mask: torch.Tensor,
         position_ids: torch.Tensor,
         cache_len: int,
+        *,
+        is_chunk0: bool = False,
     ) -> torch.Tensor:
         encoder = self.encoder
         batch = mel.shape[0]
         hidden = nn.functional.gelu(encoder.conv1(mel))
         hidden = nn.functional.gelu(encoder.conv2(hidden)).permute(0, 2, 1)
-        prefix = _extra_context_trim(STEADY_PREFIX_EXTRA_FRAMES)
+        prefix = 0 if is_chunk0 else _extra_context_trim(STEADY_PREFIX_EXTRA_FRAMES)
         hidden = hidden[:, prefix : prefix + self.unit_length, :]
         hidden = hidden + encoder.embed_positions(position_ids)
         head_dim = self.embed_dim // self.num_heads
@@ -1907,49 +1689,19 @@ class StreamingAudioGraphEncoder:
             attention = layer.self_attn
             residual = hidden
             normed = layer.self_attn_layer_norm(hidden)
-            k_dst = cache[layer_index, 0, :, cache_len : cache_len + self.unit_length, :]
-            v_dst = cache[layer_index, 1, :, cache_len : cache_len + self.unit_length, :]
-            q, _, _, sdpa_scale = self._project_qkv_into_cache(
-                layer_index, attention, normed, k_dst, v_dst, batch, head_dim
-            )
-            k_all = cache[layer_index, 0].view(batch, -1, self.num_heads, head_dim).transpose(1, 2)
-            v_all = cache[layer_index, 1].view(batch, -1, self.num_heads, head_dim).transpose(1, 2)
-            attended = _attend(q, k_all, v_all, mask, self.implementation, scale=sdpa_scale)
-            attended = attended.transpose(1, 2).reshape(batch, self.unit_length, self.embed_dim)
-            hidden = residual + attention.out_proj(attended)
-            residual = hidden
-            hidden = layer.activation_fn(layer.fc1(layer.final_layer_norm(hidden)))
-            hidden = residual + layer.fc2(hidden)
-        hidden = encoder.layer_norm(hidden)
-        embeds = self.projection(hidden)
-        return self.pooler(embeds.transpose(1, 2)).transpose(1, 2)
-
-    def _forward_chunk0(
-        self,
-        mel: torch.Tensor,
-        cache: torch.Tensor,
-        mask: torch.Tensor,
-        position_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        encoder = self.encoder
-        batch = mel.shape[0]
-        hidden = nn.functional.gelu(encoder.conv1(mel))
-        hidden = nn.functional.gelu(encoder.conv2(hidden)).permute(0, 2, 1)
-        hidden = hidden[:, : self.unit_length, :]
-        hidden = hidden + encoder.embed_positions(position_ids)
-        head_dim = self.embed_dim // self.num_heads
-        for layer_index, layer in enumerate(encoder.layers):
-            attention = layer.self_attn
-            residual = hidden
-            normed = layer.self_attn_layer_norm(hidden)
-            k_dst = cache[layer_index, 0]
-            v_dst = cache[layer_index, 1]
-            q, key, value, sdpa_scale = self._project_qkv_into_cache(
-                layer_index, attention, normed, k_dst, v_dst, batch, head_dim
-            )
-            k_all = key.view(batch, self.unit_length, self.num_heads, head_dim).transpose(1, 2)
-            v_all = value.view(batch, self.unit_length, self.num_heads, head_dim).transpose(1, 2)
-            attended = _attend(q, k_all, v_all, mask, self.implementation, scale=sdpa_scale)
+            query, key, value = self._project_qkv(layer_index, attention, normed)
+            if is_chunk0:
+                cache[layer_index, 0].copy_(key)
+                cache[layer_index, 1].copy_(value)
+                k_src, v_src = key, value
+            else:
+                cache[layer_index, 0, :, cache_len : cache_len + self.unit_length, :].copy_(key)
+                cache[layer_index, 1, :, cache_len : cache_len + self.unit_length, :].copy_(value)
+                k_src, v_src = cache[layer_index, 0], cache[layer_index, 1]
+            q = query.view(batch, self.unit_length, self.num_heads, head_dim).transpose(1, 2)
+            k_all = k_src.view(batch, -1, self.num_heads, head_dim).transpose(1, 2)
+            v_all = v_src.view(batch, -1, self.num_heads, head_dim).transpose(1, 2)
+            attended = _attend(q, k_all, v_all, mask, self.implementation)
             attended = attended.transpose(1, 2).reshape(batch, self.unit_length, self.embed_dim)
             hidden = residual + attention.out_proj(attended)
             residual = hidden

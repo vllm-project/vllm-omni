@@ -151,19 +151,6 @@ def _batch_error(reason: str, **details: Any) -> RuntimeError:
     return RuntimeError(f"MiniCPMO45Code2WavBatchError {json.dumps(payload, sort_keys=True)}")
 
 
-_LOOKUP_VERIFIED_F32_DIGEST: Any = None
-
-
-def _get_lookup_verified_f32_digest():
-    global _LOOKUP_VERIFIED_F32_DIGEST
-    fn = _LOOKUP_VERIFIED_F32_DIGEST
-    if fn is None:
-        from vllm_omni.distributed.omni_connectors.connectors.shm_connector import lookup_verified_f32_digest
-
-        fn = _LOOKUP_VERIFIED_F32_DIGEST = lookup_verified_f32_digest
-    return fn
-
-
 _EMPTY_U8_CPU = torch.empty(0, dtype=torch.uint8)
 _EMPTY_LONG_CPU = torch.empty(0, dtype=torch.long)
 
@@ -750,35 +737,31 @@ class MiniCPMO45Code2Wav(nn.Module):
         if can_use_raw_cache:
             n_elems = int(ref_audio.numel())
             ref_max_s = float(self._ref_max_seconds)
-            raw_digest = _get_lookup_verified_f32_digest()(ref_audio)
-            if raw_digest is None:
-                raw_u8 = ref_audio.detach().numpy().view(np.uint8)
-                nbytes = int(raw_u8.size)
-                mid = nbytes >> 1
-                fast_bytes_key = (
-                    sample_rate_hz,
-                    n_elems,
-                    ref_max_s,
-                    raw_u8[:64].tobytes(),
-                    raw_u8[mid : mid + 64].tobytes(),
-                    raw_u8[-64:].tobytes(),
-                )
-                fast_cache = getattr(self, "_raw_ref_bytes_fast_cache", None)
-                if fast_cache is not None and fast_bytes_key in fast_cache:
-                    snap_u8, cached_key, cached_entry = fast_cache[fast_bytes_key]
-                    if (
-                        self._runtime_prompts.get(cached_key) is cached_entry
-                        and os.path.isfile(cached_entry.path)
-                        and _u8_bytes_equal(raw_u8, snap_u8)
-                    ):
-                        self._runtime_prompts.move_to_end(cached_key)
-                        fast_cache.move_to_end(fast_bytes_key)
-                        return cached_key, cached_entry
-                    if self._runtime_prompts.get(cached_key) is not cached_entry or not os.path.isfile(
-                        cached_entry.path
-                    ):
-                        fast_cache.pop(fast_bytes_key, None)
-                raw_digest = sha256(raw_u8).digest()
+            raw_u8 = ref_audio.detach().numpy().view(np.uint8)
+            nbytes = int(raw_u8.size)
+            mid = nbytes >> 1
+            fast_bytes_key = (
+                sample_rate_hz,
+                n_elems,
+                ref_max_s,
+                raw_u8[:64].tobytes(),
+                raw_u8[mid : mid + 64].tobytes(),
+                raw_u8[-64:].tobytes(),
+            )
+            fast_cache = getattr(self, "_raw_ref_bytes_fast_cache", None)
+            if fast_cache is not None and fast_bytes_key in fast_cache:
+                snap_u8, cached_key, cached_entry = fast_cache[fast_bytes_key]
+                if (
+                    self._runtime_prompts.get(cached_key) is cached_entry
+                    and os.path.isfile(cached_entry.path)
+                    and _u8_bytes_equal(raw_u8, snap_u8)
+                ):
+                    self._runtime_prompts.move_to_end(cached_key)
+                    fast_cache.move_to_end(fast_bytes_key)
+                    return cached_key, cached_entry
+                if self._runtime_prompts.get(cached_key) is not cached_entry or not os.path.isfile(cached_entry.path):
+                    fast_cache.pop(fast_bytes_key, None)
+            raw_digest = sha256(raw_u8).digest()
             raw_key = (
                 sample_rate_hz,
                 n_elems,
@@ -1031,7 +1014,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         tts_is_last_chunk = bool(_scalar(meta.get("tts_is_last_chunk"), False))
         codes = info.get("codes")
         audio = codes.get("audio") if isinstance(codes, Mapping) else None
-        keep_tokens_cpu = bool(getattr(type(self), "_keep_codec_tokens_on_cpu", False))
+        keep_tokens_cpu = bool(getattr(self, "_keep_codec_tokens_on_cpu", False))
         tokens = _codec_tensor(audio, segment, keep_on_cpu=keep_tokens_cpu)
         if int(_scalar(meta.get("code_flat_numel"), tokens.numel())) == 0:
             # The generation scheduler reserves one placeholder token for an
@@ -1093,9 +1076,11 @@ class MiniCPMO45Code2Wav(nn.Module):
             )
         text_without_audio = bool(_scalar(meta.get(TEXT_WITHOUT_AUDIO_KEY), False))
         segment_text_utf8 = meta.get("llm_output_text_utf8")
-        # On a zero-code placeholder the bridge still owns the transcript.
-        # Only a text-only boundary transfers it without codec frames.
-        if not isinstance(segment_text_utf8, torch.Tensor) or (not tokens.numel() and not text_without_audio):
+        # On a non-final zero-code placeholder the bridge still owns the transcript.
+        # Final unit-aligned chunks and text-only boundaries transfer it without codec frames.
+        if not isinstance(segment_text_utf8, torch.Tensor) or (
+            not tokens.numel() and not text_without_audio and not last_chunk
+        ):
             segment_text_utf8 = _EMPTY_U8_CPU
         return _WorkItem(
             output_index=index,

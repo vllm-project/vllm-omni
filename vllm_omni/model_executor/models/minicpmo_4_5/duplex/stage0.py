@@ -883,7 +883,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         raw_ref_cache_key: tuple[int, bytes] | None = None
         cached_ref_embeds: torch.Tensor | None = None
         ref_audio: NDArray[np.float32] | None = None
-        cache_reference = getattr(self, "_cache_default_reference", False) and self._reference_is_stateless()
+        is_bundled_ref = rt.get("duplex_default_reference") is True
+        allow_custom_ref = getattr(self, "_cache_ref_audio", False) is True
+        cache_reference = self._reference_is_stateless() and (
+            allow_custom_ref or (getattr(self, "_cache_default_reference", False) and is_bundled_ref)
+        )
         raw_str = rt.get("ref_audio_data")
         if cache_reference and isinstance(raw_str, str):
             fmt = rt.get("ref_audio_format") or "pcm_f32le"
@@ -3141,68 +3145,6 @@ class MiniCPMO45Stage0DuplexRuntime:
                         vision_payload = {"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes}
                     with torch.no_grad():
                         hidden = get_hidden(vision_payload)
-                elif (
-                    device.type == "cuda"
-                    and dtype == torch.bfloat16
-                    and processed
-                    and all(isinstance(frame, dict) and "rgb_u8" in frame for frame in processed)
-                ):
-                    u8_list = [frame["rgb_u8"] for frame in processed]
-                    for frame in processed:
-                        for image_tgt in frame["tgt_sizes"]:
-                            tgt_tensor = image_tgt if hasattr(image_tgt, "reshape") else torch.tensor(image_tgt)
-                            flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))
-                        slices_per_frame.append(1)
-                    tgt_sizes = torch.cat(flat_tgt, dim=0).to(device="cpu", dtype=torch.int64)
-                    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import (
-                        _BF16_RGB_LUT_U16,
-                        unpack_rgb_u8_batch_to_bf16_patches,
-                    )
-
-                    cur_stream = torch.cuda.current_stream(device)
-                    lut_gpu = getattr(self, "_vision_bf16_lut_gpu", None)
-                    lut_ev = getattr(self, "_vision_bf16_lut_ready", None)
-                    if lut_gpu is None or lut_gpu.device != device:
-                        with torch.inference_mode(False):
-                            lut_gpu = torch.from_numpy(_BF16_RGB_LUT_U16.copy()).view(torch.bfloat16).to(device=device)
-                        lut_ev = torch.cuda.Event()
-                        lut_ev.record(cur_stream)
-                        self._vision_bf16_lut_gpu = lut_gpu
-                        self._vision_bf16_lut_ready = lut_ev
-                    elif lut_ev is not None:
-                        if lut_ev.query():
-                            self._vision_bf16_lut_ready = None
-                        else:
-                            cur_stream.wait_event(lut_ev)
-                    lut_gpu.record_stream(cur_stream)
-
-                    n_frames = len(u8_list)
-                    grids_u8 = tgt_sizes.tolist()
-                    if (
-                        all(t.shape == u8_list[0].shape for t in u8_list)
-                        and len({(int(r), int(c)) for r, c in grids_u8}) == 1
-                    ):
-                        rows0, cols0 = int(grids_u8[0][0]), int(grids_u8[0][1])
-                        u8_shape = u8_list[0].shape
-                        with self._vision_u8_pinned.stage((n_frames, *u8_shape), torch.uint8, device) as host:
-                            torch.stack(u8_list, out=host)
-                            g_u8 = host.to(device=device, non_blocking=True)
-                        all_pixels = unpack_rgb_u8_batch_to_bf16_patches(g_u8, rows0, cols0, lut_gpu)
-                        vision_payload = {
-                            "all_pixels": all_pixels,
-                            "pixel_values": [all_pixels[i] for i in range(n_frames)],
-                            "tgt_sizes": tgt_sizes,
-                        }
-                    else:
-                        flat_pixels = [
-                            unpack_rgb_u8_batch_to_bf16_patches(
-                                t.unsqueeze(0).to(device=device), int(r), int(c), lut_gpu
-                            )[0]
-                            for t, (r, c) in zip(u8_list, grids_u8, strict=True)
-                        ]
-                        vision_payload = {"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes}
-                    with torch.no_grad():
-                        hidden = get_hidden(vision_payload)
                 else:
                     for frame in processed:
                         num_slices = 0
@@ -3219,20 +3161,6 @@ class MiniCPMO45Stage0DuplexRuntime:
                                 frame["raw_chw_u8"].unsqueeze(0), r0, c0, lut_u16
                             )[0]
                             raw_slices.append(packed.to(dtype=dtype) if packed.dtype != dtype else packed)
-                            flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))
-                            num_slices = 1
-                        elif "rgb_u8" in frame:
-                            from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import (
-                                _FP32_RGB_LUT,
-                                unpack_rgb_u8_batch_to_bf16_patches,
-                            )
-
-                            tgt_tensor = frame["tgt_sizes"][0]
-                            r0, c0 = int(tgt_tensor[0, 0]), int(tgt_tensor[0, 1])
-                            lut_cpu = _FP32_RGB_LUT.to(dtype=dtype)
-                            raw_slices.append(
-                                unpack_rgb_u8_batch_to_bf16_patches(frame["rgb_u8"].unsqueeze(0), r0, c0, lut_cpu)[0]
-                            )
                             flat_tgt.append(torch.as_tensor(tgt_tensor).reshape(-1, 2))
                             num_slices = 1
                         else:

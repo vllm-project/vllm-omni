@@ -178,7 +178,6 @@ def warmup_frame_io(
         lengths = torch.ones_like(positions, dtype=torch.int32)
         outputs = tuple(value.new_empty((rows,)) for value in (positions, positions, lengths))
         _upload_group(cursor, (positions, positions, lengths), outputs)
-        _select_frame_static_group(0, (positions, positions, lengths), outputs)
         emb_w = torch.zeros((4, hidden_size), dtype=dtype, device=device)
         out_emb = torch.empty((rows, hidden_size), dtype=dtype, device=device)
         tok_ids = torch.zeros((rows,), dtype=torch.long, device=device)
@@ -206,84 +205,6 @@ def warmup_frame_io(
             hidden.new_empty((rows, frames, hidden_size)),
             stop.new_empty((rows, frames, 2)),
         )
-
-
-@triton.jit
-def _select_frame_static_kernel(
-    positions,
-    slots,
-    lengths,
-    out_positions,
-    out_slots,
-    out_lengths,
-    frame,
-    ps0: tl.constexpr,
-    ps1: tl.constexpr,
-    ss0: tl.constexpr,
-    ss1: tl.constexpr,
-    ls0: tl.constexpr,
-    ls1: tl.constexpr,
-    op0: tl.constexpr,
-    os0: tl.constexpr,
-    ol0: tl.constexpr,
-):
-    row = tl.program_id(0)
-    tl.store(out_positions + row * op0, tl.load(positions + row * ps0 + frame * ps1))
-    tl.store(out_slots + row * os0, tl.load(slots + row * ss0 + frame * ss1))
-    tl.store(out_lengths + row * ol0, tl.load(lengths + row * ls0 + frame * ls1))
-
-
-def _select_frame_static_group(frame: int, step_inputs, step_outputs) -> None:
-    positions, slots, lengths = step_inputs
-    out_positions, out_slots, out_lengths = step_outputs
-    with torch.accelerator.device_index(positions.device.index):
-        _select_frame_static_kernel[(positions.size(0),)](
-            positions,
-            slots,
-            lengths,
-            out_positions,
-            out_slots,
-            out_lengths,
-            frame=int(frame),
-            ps0=positions.stride(0),
-            ps1=positions.stride(1),
-            ss0=slots.stride(0),
-            ss1=slots.stride(1),
-            ls0=lengths.stride(0),
-            ls1=lengths.stride(1),
-            op0=out_positions.stride(0),
-            os0=out_slots.stride(0),
-            ol0=out_lengths.stride(0),
-            num_warps=1,
-        )
-
-
-def select_frame_static(narrow: CUDANarrowStep, frame: int) -> bool:
-    """Copy positions/slot_mapping/seq_lens for a constant frame in 1 Triton kernel."""
-    if not narrow.positions.is_cuda or torch.version.hip is not None:
-        return False
-    bindings = narrow._unique_step_bindings
-    if bindings is None:
-        copied = set()
-        for name, metadata in narrow.metadata.items():
-            slots, lengths = narrow.layer_steps.get(name, (narrow.step_slots, narrow.step_seq_lens))
-            key = (id(metadata.slot_mapping), id(metadata.seq_lens), id(slots), id(lengths))
-            if key in copied:
-                continue
-            copied.add(key)
-            _select_frame_static_group(
-                frame,
-                (narrow.step_positions, slots, lengths),
-                (narrow.positions, metadata.slot_mapping, metadata.seq_lens),
-            )
-        return True
-    for _, metadata, slots, lengths in bindings:
-        _select_frame_static_group(
-            frame,
-            (narrow.step_positions, slots, lengths),
-            (narrow.positions, metadata.slot_mapping, metadata.seq_lens),
-        )
-    return True
 
 
 @triton.jit

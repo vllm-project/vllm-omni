@@ -60,6 +60,7 @@ stages:
       duplex_incremental_fbank: true
       duplex_cache_silent_start: true
       duplex_cache_default_reference: true
+      duplex_cache_ref_audio: true
       duplex_audio_encoder_pinned_h2d: true
       duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2, 4, 8, 16, 32]
       # Keep buckets >= 250 for strict greedy BF16 parity (smaller [50,100,150]

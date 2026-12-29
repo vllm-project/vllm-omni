@@ -33,8 +33,6 @@ try:
 except ImportError as exc:  # pragma: no cover - example dependency
     raise SystemExit("Install websockets first: pip install websockets") from exc
 
-from vllm_omni.clients.fast_ws import FastAsyncWebSocket, validate_websocket_request
-
 try:
     import orjson
 
@@ -149,20 +147,12 @@ class RealtimeDuplexClient:
         self._media_clock_ms = 0
 
     async def __aenter__(self) -> RealtimeDuplexClient:
-        if urlsplit(self.url).scheme == "ws":
-            self._ws = await FastAsyncWebSocket.connect(
-                self.url,
-                max_size=self.max_size,
-                additional_headers=self.additional_headers,
-            )
-        else:
-            validate_websocket_request(self.url, self.additional_headers)
-            self._ws = await websockets.connect(
-                self.url,
-                max_size=self.max_size,
-                additional_headers=self.additional_headers,
-                compression=None,
-            )
+        self._ws = await websockets.connect(
+            self.url,
+            max_size=self.max_size,
+            additional_headers=self.additional_headers,
+            compression=None,
+        )
         self._reader_task = asyncio.create_task(self._read_events())
         return self
 

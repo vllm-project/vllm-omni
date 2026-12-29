@@ -70,7 +70,6 @@ _SHORT_COMPACT_QUERY_FRAMES = 12
 _COMPACT_QUERY_FRAMES = 24
 _MID_COMPACT_QUERY_FRAMES = 36
 _COMPACT_QUERY_BUCKETS = (_SHORT_COMPACT_QUERY_FRAMES, _COMPACT_QUERY_FRAMES, _MID_COMPACT_QUERY_FRAMES)
-_OVERFLOW_FLOW_HISTORY = 1024
 _TERMINAL_SINGLE_PASS_EXTRA_TOKENS = 1
 
 
@@ -84,14 +83,6 @@ def _terminal_single_pass_tokens(lookahead: int, block_frames: int) -> int:
     block = CODES_PER_SECOND + int(lookahead)
     limit = block + _TERMINAL_SINGLE_PASS_EXTRA_TOKENS
     return limit if int(block_frames) >= limit * 2 else block
-
-
-def _terminal_overflow_query_cap(query_frames: int) -> int:
-    """Return the split-KV query bucket used for a terminal mel width."""
-    frames = int(query_frames)
-    if frames <= 58:
-        return 58
-    return ((frames + 15) // 16) * 16
 
 
 @dataclass(frozen=True)
@@ -123,24 +114,18 @@ def _cuda_precision_amp_key() -> tuple[Any, ...]:
     )
 
 
-class _F0PredictorGraphWrapper:
-    """Bounded CUDA-Graph wrapper for FP32 ``CausalConvRNNF0Predictor``.
+class _SharedPoolGraphBase:
+    """Shared CUDA-graph memory pool, stream tracking, and capture-after gate."""
 
-    Reuses a single shared CUDA graph memory pool per device and supports
-    padded batch replay (each batch row is independent Conv1d + ELU) under
-    strict IEEE-754 FP32 (B=1 exact 0-ULP; padded batch <=1-2 ULP).
-    """
-
-    def __init__(self, f0_fn, *, max_graphs: int = 256, capture_after: int = 16):
-        self._f0_fn = f0_fn
-        self._max_graphs = max(1, int(max_graphs))
+    def __init__(self, *, max_graphs: int, capture_after: int) -> None:
+        self._max_graphs = max(0, int(max_graphs))
         self._capture_after = max(1, int(capture_after))
         self._precapturing = False
+        self._disabled = False
         self._graphs: dict[tuple[Any, ...], tuple[Any, ...]] = {}
         self._seen: OrderedDict[tuple[Any, ...], int] = OrderedDict()
         self._pools: dict[int, Any] = {}
         self._streams: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
-        self._disabled = False
 
     def _disable(self) -> None:
         self._disabled = True
@@ -155,6 +140,39 @@ class _F0PredictorGraphWrapper:
         self._pools.clear()
         self._streams.clear()
         self._seen.clear()
+
+    def _should_capture(self, key: tuple[Any, ...]) -> bool:
+        if len(self._graphs) >= self._max_graphs:
+            return False
+        if self._precapturing or self._capture_after <= 1:
+            return True
+        count = self._seen.get(key, 0) + 1
+        self._seen[key] = count
+        self._seen.move_to_end(key)
+        if len(self._seen) > 512:
+            self._seen.popitem(last=False)
+        return count >= self._capture_after
+
+    def _get_pool_and_side_stream(
+        self, dev: int, device: torch.device, current: torch.cuda.Stream
+    ) -> tuple[Any, torch.cuda.Stream]:
+        if dev not in self._streams:
+            self._streams[dev] = (current, create_cuda_stream(device))
+            self._pools[dev] = torch.cuda.graph_pool_handle()
+        return self._pools[dev], self._streams[dev][1]
+
+
+class _F0PredictorGraphWrapper(_SharedPoolGraphBase):
+    """Bounded CUDA-Graph wrapper for FP32 ``CausalConvRNNF0Predictor``.
+
+    Reuses a single shared CUDA graph memory pool per device and supports
+    padded batch replay (each batch row is independent Conv1d + ELU) under
+    strict IEEE-754 FP32 (B=1 exact 0-ULP; padded batch <=1-2 ULP).
+    """
+
+    def __init__(self, f0_fn, *, max_graphs: int = 256, capture_after: int = 16):
+        super().__init__(max_graphs=max(1, int(max_graphs)), capture_after=capture_after)
+        self._f0_fn = f0_fn
 
     def __call__(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         if len(args) == 1 and not kwargs:
@@ -196,17 +214,8 @@ class _F0PredictorGraphWrapper:
                 graph.replay()
                 return static_out[:batch].clone()
 
-        if len(self._graphs) >= self._max_graphs:
+        if not self._should_capture(key):
             return self._f0_fn(x if x.is_contiguous() else x.contiguous(), finalize=finalize)
-
-        if not self._precapturing and self._capture_after > 1:
-            count = self._seen.get(key, 0) + 1
-            self._seen[key] = count
-            self._seen.move_to_end(key)
-            if len(self._seen) > 512:
-                self._seen.popitem(last=False)
-            if count < self._capture_after:
-                return self._f0_fn(x if x.is_contiguous() else x.contiguous(), finalize=finalize)
 
         try:
             return self._capture(key, x, finalize, current)
@@ -224,12 +233,7 @@ class _F0PredictorGraphWrapper:
         finalize: bool,
         current: torch.cuda.Stream,
     ) -> torch.Tensor:
-        dev = x.device.index
-        if dev not in self._streams:
-            pool = torch.cuda.graph_pool_handle()
-            self._streams[dev] = (current, torch.cuda.Stream(device=x.device))
-            self._pools[dev] = pool
-        _, side_stream = self._streams[dev]
+        pool, side_stream = self._get_pool_and_side_stream(x.device.index, x.device, current)
         x_c = x if x.is_contiguous() else x.contiguous()
         self._f0_fn(x_c, finalize=finalize)
         side_stream.wait_stream(current)
@@ -243,7 +247,7 @@ class _F0PredictorGraphWrapper:
         with torch.inference_mode(False), torch.no_grad():
             static_x = x_c.detach().clone()
         graph = torch.cuda.CUDAGraph()
-        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=self._pools[dev], stream=side_stream):
+        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=pool, stream=side_stream):
             static_out = self._f0_fn(static_x, finalize=finalize)
         graph.replay()
         self._graphs[key] = (graph, static_x, static_out)
@@ -372,7 +376,7 @@ def _get_harmonic_triton_kernels() -> tuple[Any, Any] | None:
     return _HARMONIC_TRITON_KERNELS
 
 
-class _CausalHiFTDecodeGraphWrapper:
+class _CausalHiFTDecodeGraphWrapper(_SharedPoolGraphBase):
     """Bounded CUDA-Graph wrapper for ``CausalHiFTGenerator.decode``.
 
     Uses a single shared CUDA graph memory pool per device so distinct
@@ -381,44 +385,8 @@ class _CausalHiFTDecodeGraphWrapper:
     """
 
     def __init__(self, decode_fn, *, max_graphs: int = 256, capture_after: int = 1):
+        super().__init__(max_graphs=max(1, int(max_graphs)), capture_after=capture_after)
         self._decode_fn = decode_fn
-        self._max_graphs = max(1, int(max_graphs))
-        self._capture_after = max(1, int(capture_after))
-        self._precapturing = False
-        self._graphs: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-        self._seen: OrderedDict[tuple[Any, ...], int] = OrderedDict()
-        self._pools: dict[int, Any] = {}
-        self._streams: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
-        self._extra_lanes: list[_CausalHiFTDecodeGraphWrapper] = []
-        self._lane_streams: dict[int, list[torch.cuda.Stream]] = {}
-        self._terminal_active = False
-        self._disabled = False
-
-    def _clear_terminal_lanes(self) -> None:
-        """Drain replays before releasing graph pools and their capture-stream allocations."""
-        for streams in self._lane_streams.values():
-            for stream in streams:
-                stream.synchronize()
-        self._lane_streams.clear()
-        for lane in self._extra_lanes:
-            lane._disable()
-        self._extra_lanes.clear()
-
-    def _disable(self) -> None:
-        # A shared pool and all graphs referring to it retire together.
-        self._disabled = True
-        self._clear_terminal_lanes()
-        for primary, side in self._streams.values():
-            primary.synchronize()
-            side.synchronize()
-        for entry in self._graphs.values():
-            graph = entry[0]
-            if hasattr(graph, "reset"):
-                graph.reset()
-        self._graphs.clear()
-        self._pools.clear()
-        self._streams.clear()
-        self._seen.clear()
 
     def __call__(self, x: torch.Tensor, s: torch.Tensor | None = None, finalize: bool = False) -> torch.Tensor:
         return self.decode_sliced(x, s, finalize=finalize, emit_start=0)
@@ -433,7 +401,7 @@ class _CausalHiFTDecodeGraphWrapper:
     ) -> torch.Tensor:
         if s is None:
             s = x.new_zeros((x.shape[0], 1, 0))
-        if self._disabled or self._terminal_active or not x.is_cuda or torch.is_grad_enabled() or x.device != s.device:
+        if self._disabled or not x.is_cuda or torch.is_grad_enabled() or x.device != s.device:
             out = self._decode_fn(
                 x if x.is_contiguous() else x.contiguous(),
                 s if s.is_contiguous() else s.contiguous(),
@@ -490,28 +458,13 @@ class _CausalHiFTDecodeGraphWrapper:
                 graph.replay()
                 return (static_out[:batch, emit_start:] if emit_start > 0 else static_out[:batch]).clone()
 
-        # Do not evict one graph from a live shared pool to capture a new shape.
-        if len(self._graphs) >= self._max_graphs:
+        if not self._should_capture(key):
             out = self._decode_fn(
                 x if x.is_contiguous() else x.contiguous(),
                 s if s.is_contiguous() else s.contiguous(),
                 finalize=finalize,
             )
             return out[:, emit_start:] if emit_start > 0 else out
-
-        if not self._precapturing and self._capture_after > 1:
-            count = self._seen.get(key, 0) + 1
-            self._seen[key] = count
-            self._seen.move_to_end(key)
-            if len(self._seen) > 512:
-                self._seen.popitem(last=False)
-            if count < self._capture_after:
-                out = self._decode_fn(
-                    x if x.is_contiguous() else x.contiguous(),
-                    s if s.is_contiguous() else s.contiguous(),
-                    finalize=finalize,
-                )
-                return out[:, emit_start:] if emit_start > 0 else out
 
         try:
             out = self._capture(key, x, s, finalize, current)
@@ -536,27 +489,17 @@ class _CausalHiFTDecodeGraphWrapper:
         s: torch.Tensor,
         finalize: bool,
         current: torch.cuda.Stream,
-        *,
-        warmup_iters: int = 2,
-        prime_on_current: bool = True,
-        replay_after_capture: bool = True,
     ) -> torch.Tensor:
-        dev = x.device.index
-        if dev not in self._streams:
-            pool = torch.cuda.graph_pool_handle()
-            self._streams[dev] = (current, torch.cuda.Stream(device=x.device))
-            self._pools[dev] = pool
-        _, side_stream = self._streams[dev]
+        pool, side_stream = self._get_pool_and_side_stream(x.device.index, x.device, current)
         x_c = x if x.is_contiguous() else x.contiguous()
         s_c = s if s.is_contiguous() else s.contiguous()
         # Prime ISTFT and cuDNN on the device's own capture stream. PyTorch's
         # implicit capture stream may have been initialized on another device.
-        if prime_on_current:
-            self._decode_fn(x_c, s_c, finalize=finalize)
+        self._decode_fn(x_c, s_c, finalize=finalize)
         side_stream.wait_stream(current)
         try:
             with torch.cuda.stream(side_stream):
-                for _ in range(max(1, int(warmup_iters))):
+                for _ in range(2):
                     self._decode_fn(x_c, s_c, finalize=finalize)
         finally:
             # A failed warmup can still have queued reads of the caller's inputs.
@@ -569,95 +512,13 @@ class _CausalHiFTDecodeGraphWrapper:
         with (
             retain_istft_tensors() as retained,
             pause_gc_during_capture(),
-            torch.cuda.graph(graph, pool=self._pools[dev], stream=side_stream),
+            torch.cuda.graph(graph, pool=pool, stream=side_stream),
         ):
             static_out = self._decode_fn(static_x, static_s, finalize=finalize)
-        if replay_after_capture:
-            graph.replay()
+        graph.replay()
         self._graphs[key] = (graph, static_x, static_s, static_out, retained)
         self._seen.pop(key, None)
-        return static_out.clone() if replay_after_capture else static_out
-
-    def precapture_terminal_lanes(
-        self,
-        device: torch.device,
-        keys: list[tuple[Any, ...]],
-        *,
-        num_lanes: int = 8,
-    ) -> None:
-        """Clone captured B=1 terminal graphs into independent per-lane pools for multi-stream replay."""
-        if self._disabled or self._terminal_active or num_lanes <= 1 or device.type != "cuda":
-            return
-        dev_idx = torch.accelerator.current_device_index() if device.index is None else device.index
-        valid_keys = [k for k in keys if k in self._graphs and k[5] == dev_idx and k[0][0] == 1 and k[1][0] == 1]
-        if not valid_keys:
-            return
-        with torch.accelerator.device_index(dev_idx):
-            primary = self._streams.get(dev_idx)
-            if (
-                primary is None
-                or torch.cuda.current_stream(device) != primary[0]
-                or torch.cuda.is_current_stream_capturing()
-            ):
-                return
-        self._clear_terminal_lanes()
-
-        extra_lanes: list[_CausalHiFTDecodeGraphWrapper] = []
-        try:
-            with torch.accelerator.device_index(dev_idx):
-                current = torch.cuda.current_stream(device)
-                streams = [torch.cuda.Stream(device=device) for _ in range(num_lanes)]
-                for _ in range(num_lanes - 1):
-                    lane = _CausalHiFTDecodeGraphWrapper(
-                        self._decode_fn,
-                        max_graphs=max(len(valid_keys), 1),
-                        capture_after=1,
-                    )
-                    lane._precapturing = True
-                    extra_lanes.append(lane)
-                    for key in valid_keys:
-                        x_shape, s_shape, x_dtype, s_dtype, finalize, _ = key[:6]
-                        x = torch.zeros(x_shape, device=device, dtype=x_dtype)
-                        s = torch.zeros(s_shape, device=device, dtype=s_dtype)
-                        lane._capture(
-                            key,
-                            x,
-                            s,
-                            finalize,
-                            current,
-                            warmup_iters=1,
-                            prime_on_current=False,
-                            replay_after_capture=False,
-                        )
-                    lane._precapturing = False
-            self._extra_lanes = extra_lanes
-            self._lane_streams[dev_idx] = streams
-        except torch.OutOfMemoryError:
-            for lane in extra_lanes:
-                lane._disable()
-            logger.warning(
-                "Insufficient VRAM for %d-lane terminal CausalHiFT graphs, keeping single-lane pool",
-                num_lanes,
-            )
-
-    def get_terminal_lanes(
-        self,
-        device: torch.device,
-    ) -> tuple[list[_CausalHiFTDecodeGraphWrapper], list[torch.cuda.Stream]] | None:
-        """Return ``(lanes, streams)`` if concurrent B=1 multi-lane replay is safe on ``device``."""
-        if self._disabled or self._terminal_active or not self._extra_lanes or device.type != "cuda":
-            return None
-        dev_idx = torch.accelerator.current_device_index() if device.index is None else device.index
-        streams = self._lane_streams.get(dev_idx)
-        if not streams or len(streams) != len(self._extra_lanes) + 1:
-            return None
-        with torch.accelerator.device_index(dev_idx):
-            if torch.cuda.is_current_stream_capturing():
-                return None
-            primary = self._streams.get(dev_idx)
-            if primary is None or torch.cuda.current_stream(device) != primary[0]:
-                return None
-        return [self, *self._extra_lanes], streams
+        return static_out.clone()
 
     def precapture_batches(
         self, device: torch.device, max_batch: int, *, single_only: set[tuple[Any, ...]] | None = None
@@ -771,35 +632,11 @@ def _source_harmonics(model: Any, f0: torch.Tensor) -> torch.Tensor:
     return harmonics
 
 
-class _FastBvSourceGraphWrapper:
+class _FastBvSourceGraphWrapper(_SharedPoolGraphBase):
     """Bit-exact (0-ULP) CUDA Graph wrapper for singleton ``_fast_bv_source``."""
 
     def __init__(self, *, max_graphs: int = 32, capture_after: int = 16) -> None:
-        self._max_graphs = max(0, int(max_graphs))
-        self._capture_after = max(1, int(capture_after))
-        self._precapturing = False
-        self._disabled = False
-        self._graphs: dict[
-            tuple[Any, ...],
-            tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-        ] = {}
-        self._hits: OrderedDict[tuple[Any, ...], int] = OrderedDict()
-        self._pools: dict[int, Any] = {}
-        self._streams: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
-
-    def _disable(self) -> None:
-        self._disabled = True
-        for primary, side in self._streams.values():
-            primary.synchronize()
-            side.synchronize()
-        for entry in self._graphs.values():
-            graph = entry[0]
-            if hasattr(graph, "reset"):
-                graph.reset()
-        self._graphs.clear()
-        self._pools.clear()
-        self._streams.clear()
-        self._hits.clear()
+        super().__init__(max_graphs=max_graphs, capture_after=capture_after)
 
     @staticmethod
     def _run_eager(
@@ -865,26 +702,11 @@ class _FastBvSourceGraphWrapper:
                 graph.replay()
                 return static_out.clone(), static_next_phase.clone()
 
-            if len(self._graphs) >= self._max_graphs:
+            if not self._should_capture(key):
                 return None
-            if not self._precapturing:
-                hits = self._hits.get(key, 0) + 1
-                self._hits[key] = hits
-                self._hits.move_to_end(key)
-                if len(self._hits) > 512:
-                    self._hits.popitem(last=False)
-                if hits < self._capture_after:
-                    return None
 
             try:
-                if streams is None:
-                    cap_stream = create_cuda_stream(f0.device)
-                    pool = torch.cuda.graph_pool_handle()
-                    self._streams[dev_idx] = (current_stream, cap_stream)
-                    self._pools[dev_idx] = pool
-                else:
-                    _, cap_stream = streams
-                    pool = self._pools[dev_idx]
+                pool, cap_stream = self._get_pool_and_side_stream(dev_idx, f0.device, current_stream)
                 with torch.inference_mode(False), torch.no_grad():
                     static_f0 = f0.detach().clone()
                     static_phase = phase.detach().clone()
@@ -904,7 +726,7 @@ class _FastBvSourceGraphWrapper:
                     finally:
                         current_stream.wait_stream(cap_stream)
                 self._graphs[key] = (graph, static_f0, static_phase, static_noise, static_out, static_next_phase)
-                self._hits.pop(key, None)
+                self._seen.pop(key, None)
                 static_f0.copy_(f0)
                 static_phase.copy_(phase)
                 static_noise.copy_(noise)
@@ -1636,10 +1458,13 @@ def _batched_vocode_process_group(
 
     assert shape_ref is not None
     f0_in_len, f0_delta_ref, f0_slice_ref, dec_in_len, dec_emit_ref, speech_delta_ref = shape_ref
+    use_uniform = uniform_rel and rel_key_ref is not None
 
-    # Uniform-shape steady fast path: replace ~5*B per-row cat/clone launches with
-    # 4-6 batched tensor ops + zero-copy sibling views (exact bit-for-bit parity).
-    if uniform_rel and rel_key_ref is not None:
+    # 1. Append fresh mel (when provided) and gather batched f0 inputs.
+    full_mels: torch.Tensor | None = None
+    appended_mels: list[torch.Tensor] = []
+    if use_uniform:
+        assert rel_key_ref is not None
         f0_rel, dec_mel_start, dec_mel_end, dec_src_start, keep_mel_rel, keep_src_rel = rel_key_ref
         mel_hist_batch = _stack_or_view_dim0([cache["mel"] for cache in caches])
         if mels is not None:
@@ -1649,181 +1474,38 @@ def _batched_vocode_process_group(
             full_mels = torch.cat((mel_hist_batch, mel_new_batch), dim=2)
         else:
             full_mels = mel_hist_batch
-
-        with torch.amp.autocast(ref_dev.type, enabled=False):
-            f0_batch_in = full_mels[:, :, f0_rel:]
-            raw_f0 = getattr(model.f0_predictor, "_raw_fp32_f0_predictor", None) or getattr(
-                model, "_raw_fp32_f0_predictor", None
-            )
-            if raw_f0 is not None:
-                if not isinstance(raw_f0, _F0PredictorGraphWrapper) and not f0_batch_in.is_contiguous():
-                    f0_batch_in = f0_batch_in.contiguous()
-                f0_all = raw_f0(
-                    f0_batch_in if f0_batch_in.dtype == torch.float32 else f0_batch_in.float(),
-                    finalize=finalize,
-                ).to(f0_batch_in)
-            else:
-                if not f0_batch_in.is_contiguous():
-                    f0_batch_in = f0_batch_in.contiguous()
-                f0_all = model.f0_predictor(f0_batch_in.double(), finalize=finalize).to(f0_batch_in)
-            f0_new = f0_all[:, f0_slice_ref:]
-            if f0_new.shape != (batch_size, f0_delta_ref):
-                raise RuntimeError(f"Unexpected batched causal f0 shape {tuple(f0_new.shape)}")
-
-            cycles, new_sources = _synthesize_batched_harmonic_source(
-                model,
-                f0_new,
-                caches,
-                [row_meta[2] for row_meta in meta],
-                hop=hop,
-            )
-            next_phases = cycles[:, -1:].remainder(1).clone()
-
-            src_hist_batch = _stack_or_view_dim0([cache["source"] for cache in caches])
-            full_srcs = torch.cat((src_hist_batch, new_sources), dim=2)
-            dec_features = full_mels[:, :, dec_mel_start:dec_mel_end]
-            dec_sources = full_srcs[:, :, dec_src_start:]
-            if isinstance(model.decode, _CausalHiFTDecodeGraphWrapper):
-                batched_speech = model.decode.decode_sliced(
-                    dec_features,
-                    dec_sources,
-                    finalize=finalize,
-                    emit_start=dec_emit_ref * hop,
-                )
-            else:
-                if not dec_features.is_contiguous():
-                    dec_features = dec_features.contiguous()
-                if not dec_sources.is_contiguous():
-                    dec_sources = dec_sources.contiguous()
-                batched_speech = model.decode(dec_features, dec_sources, finalize=finalize)
-                batched_speech = batched_speech[:, dec_emit_ref * hop :]
-            expected_samples = speech_delta_ref * hop
-            if batched_speech.shape != (batch_size, expected_samples):
-                raise RuntimeError(
-                    f"HiFT returned {tuple(batched_speech.shape)}, expected {(batch_size, expected_samples)}"
-                )
-
-        # Materialize one owned batch buffer per kept cache tensor and slice sibling views.
-        kept_mels = full_mels[:, :, keep_mel_rel:].clone()
-        kept_srcs = full_srcs[:, :, keep_src_rel:].clone()
-        # Run _observe() and uniform batch postprocessing BEFORE mutating caches so any
-        # exception leaves caller caches untouched without cloning 7*B scalar tensors.
-        observe = getattr(bounded_vocoder, "_observe", None)
-        if callable(observe):
-            observe(
-                mel_buffer_frames=int(full_mels.shape[-1]) if mels is not None else 0,
-                source_buffer_frames=int(full_srcs.shape[-1]) // hop,
-                f0_input_frames=f0_in_len,
-                cumsum_frames=f0_delta_ref,
-                decoder_input_frames=dec_in_len,
-                mel_cache_frames=int(kept_mels.shape[-1]),
-                source_cache_frames=int(kept_srcs.shape[-1]) // hop,
-            )
-        batch_post_done = False
-        clear_first_flags = False
-        advance_gate_pos = False
-        if apply_postprocess and expected_samples > 0:
-            first_flags = [row_meta[8] for row_meta in meta]
-            all_first = all(first_flags)
-            none_first = not any(first_flags)
-            if all_first or none_first:
-                gate_positions: list[int] | None = None
-                if prefix_wave_notch is not None and all("gate_pos" in cache for cache in caches):
-                    gate_positions = [int(cache["gate_pos"].item()) for cache in caches]
-                uniform_gate = gate_positions is None or len(set(gate_positions)) == 1
-                if uniform_gate:
-                    batch_fresh = False
-                    if all_first:
-                        clear_first_flags = True
-                        if not finalize:
-                            silence = batched_speech.new_zeros(batch_size, source_cache_len)
-                            batched_speech = torch.cat([silence, batched_speech], dim=1)
-                            batch_fresh = True
-                    if gate_positions is not None and prefix_wave_notch is not None:
-                        before = gate_positions[0]
-                        advance_gate_pos = True
-                        centre_frames, half_frames = (float(v) for v in prefix_wave_notch)
-                        centre = centre_frames * hop_samples
-                        half = half_frames * hop_samples
-                        if half > 0 and before < centre + half and before + expected_samples > centre - half:
-                            gain = _get_prefix_wave_notch_gain(
-                                batched_speech.device,
-                                batched_speech.dtype,
-                                before,
-                                expected_samples,
-                                centre,
-                                half,
-                            )
-                            if not batch_fresh:
-                                batched_speech = batched_speech.clone()
-                            n_tot = int(batched_speech.shape[-1])
-                            batched_speech[:, n_tot - expected_samples :].mul_(gain)
-                    batch_post_done = True
-
-        need_stage = not _already_staged and apply_postprocess and not batch_post_done
-        staged = [_copy_vocoder_cache(cache) for cache in caches] if need_stage else caches
-        outputs: list[torch.Tensor] = []
-        for idx, (cache, row_meta) in enumerate(zip(staged, meta, strict=True)):
-            _, _, _, _, _, new_source_end, new_emitted, _, was_first = row_meta
-            keep_mel = max(0, min(new_emitted - history, new_source_end - f0_left))
-            keep_source = max(0, new_emitted - history)
-            cache["mel"] = kept_mels[idx : idx + 1]
-            cache["source"] = kept_srcs[idx : idx + 1]
-            cache["phase"] = next_phases[idx : idx + 1]
-            cache["mel_offset"].fill_(keep_mel)
-            cache["source_offset"].fill_(keep_source)
-            cache["source_end"].fill_(new_source_end)
-            cache["speech_offset"].fill_(new_emitted * hop)
-            if finalize:
-                cache["finalized"].fill_(1)
-            if clear_first_flags:
-                cache["first_chunk"].zero_()
-            if advance_gate_pos:
-                cache["gate_pos"] += expected_samples
-
-            speech_row = batched_speech[idx : idx + 1]
-            if apply_postprocess and not batch_post_done:
-                speech_row = _apply_vocode_postprocess(
-                    speech_row,
-                    cache,
-                    last_chunk=finalize,
-                    was_first=was_first,
-                    source_cache_len=source_cache_len,
-                    hop_samples=hop_samples,
-                    prefix_wave_notch=prefix_wave_notch,
-                )
-            outputs.append(speech_row)
-        if need_stage:
-            for cache, update in zip(caches, staged, strict=True):
-                cache.update(update)
-        return outputs
-
-    # 1. Append fresh mel (when provided) and gather batched f0 inputs.
-    appended_mels: list[torch.Tensor] = []
-    f0_inputs: list[torch.Tensor] = []
-    for idx, (cache, row_meta) in enumerate(zip(caches, meta, strict=True)):
-        mel_offset, _, _, _, f0_start, _, _, _, _ = row_meta
-        if mels is not None:
-            full_mel = torch.cat((cache["mel"], mels[idx].float()), dim=2)
-        else:
-            full_mel = cache["mel"]
-        appended_mels.append(full_mel)
-        f0_inputs.append(full_mel[:, :, f0_start - mel_offset :])
-
-    with torch.amp.autocast(ref_dev.type, enabled=False):
+        f0_batch_in = full_mels[:, :, f0_rel:]
+    else:
+        f0_inputs: list[torch.Tensor] = []
+        for idx, (cache, row_meta) in enumerate(zip(caches, meta, strict=True)):
+            mel_offset, _, _, _, f0_start, _, _, _, _ = row_meta
+            full_mel = torch.cat((cache["mel"], mels[idx].float()), dim=2) if mels is not None else cache["mel"]
+            appended_mels.append(full_mel)
+            f0_inputs.append(full_mel[:, :, f0_start - mel_offset :])
         f0_batch_in = torch.cat(f0_inputs, dim=0)
+
+    # 2. Run F0 predictor, harmonic source synthesis, and CausalHiFT decode in one GPU pass.
+    full_srcs: torch.Tensor | None = None
+    full_sources: list[torch.Tensor] = []
+    with torch.amp.autocast(ref_dev.type, enabled=False):
         raw_f0 = getattr(model.f0_predictor, "_raw_fp32_f0_predictor", None) or getattr(
             model, "_raw_fp32_f0_predictor", None
         )
         if raw_f0 is not None:
-            f0_all = raw_f0(f0_batch_in.float(), finalize=finalize).to(f0_batch_in)
+            if not isinstance(raw_f0, _F0PredictorGraphWrapper) and not f0_batch_in.is_contiguous():
+                f0_batch_in = f0_batch_in.contiguous()
+            f0_all = raw_f0(
+                f0_batch_in if f0_batch_in.dtype == torch.float32 else f0_batch_in.float(),
+                finalize=finalize,
+            ).to(f0_batch_in)
         else:
+            if not f0_batch_in.is_contiguous():
+                f0_batch_in = f0_batch_in.contiguous()
             f0_all = model.f0_predictor(f0_batch_in.double(), finalize=finalize).to(f0_batch_in)
         f0_new = f0_all[:, f0_slice_ref:]
         if f0_new.shape != (batch_size, f0_delta_ref):
             raise RuntimeError(f"Unexpected batched causal f0 shape {tuple(f0_new.shape)}")
 
-        # 2. Vectorized batched causal harmonic source synthesis (FP64 phase accumulation).
         cycles, new_sources = _synthesize_batched_harmonic_source(
             model,
             f0_new,
@@ -1833,19 +1515,24 @@ def _batched_vocode_process_group(
         )
         next_phases = cycles[:, -1:].remainder(1).clone()
 
-        # 3. Gather batched decoder features & source, replay ONE batched CUDA Graph!
-        dec_features_list: list[torch.Tensor] = []
-        dec_sources_list: list[torch.Tensor] = []
-        full_sources: list[torch.Tensor] = []
-        for idx, (full_mel, cache, row_meta) in enumerate(zip(appended_mels, caches, meta, strict=True)):
-            mel_offset, source_offset, _, _, _, new_source_end, _, dec_start, _ = row_meta
-            full_src = torch.cat((cache["source"], new_sources[idx : idx + 1]), dim=2)
-            full_sources.append(full_src)
-            dec_features_list.append(full_mel[:, :, dec_start - mel_offset : new_source_end - mel_offset])
-            dec_sources_list.append(full_src[:, :, (dec_start - source_offset) * hop :])
+        if use_uniform:
+            assert full_mels is not None
+            src_hist_batch = _stack_or_view_dim0([cache["source"] for cache in caches])
+            full_srcs = torch.cat((src_hist_batch, new_sources), dim=2)
+            dec_features = full_mels[:, :, dec_mel_start:dec_mel_end]
+            dec_sources = full_srcs[:, :, dec_src_start:]
+        else:
+            dec_features_list: list[torch.Tensor] = []
+            dec_sources_list: list[torch.Tensor] = []
+            for idx, (full_mel, cache, row_meta) in enumerate(zip(appended_mels, caches, meta, strict=True)):
+                mel_offset, source_offset, _, _, _, new_source_end, _, dec_start, _ = row_meta
+                full_src = torch.cat((cache["source"], new_sources[idx : idx + 1]), dim=2)
+                full_sources.append(full_src)
+                dec_features_list.append(full_mel[:, :, dec_start - mel_offset : new_source_end - mel_offset])
+                dec_sources_list.append(full_src[:, :, (dec_start - source_offset) * hop :])
+            dec_features = torch.cat(dec_features_list, dim=0)
+            dec_sources = torch.cat(dec_sources_list, dim=0)
 
-        dec_features = torch.cat(dec_features_list, dim=0)
-        dec_sources = torch.cat(dec_sources_list, dim=0)
         if isinstance(model.decode, _CausalHiFTDecodeGraphWrapper):
             batched_speech = model.decode.decode_sliced(
                 dec_features,
@@ -1854,6 +1541,10 @@ def _batched_vocode_process_group(
                 emit_start=dec_emit_ref * hop,
             )
         else:
+            if not dec_features.is_contiguous():
+                dec_features = dec_features.contiguous()
+            if not dec_sources.is_contiguous():
+                dec_sources = dec_sources.contiguous()
             batched_speech = model.decode(dec_features, dec_sources, finalize=finalize)
             batched_speech = batched_speech[:, dec_emit_ref * hop :]
         expected_samples = speech_delta_ref * hop
@@ -1862,27 +1553,111 @@ def _batched_vocode_process_group(
                 f"HiFT returned {tuple(batched_speech.shape)}, expected {(batch_size, expected_samples)}"
             )
 
-    # 4. Update each row's bounded cache and optionally run onset/notch postprocessing.
-    staged = caches if _already_staged else [_copy_vocoder_cache(cache) for cache in caches]
+    # 3. Materialize kept cache slices, run _observe(), and batch uniform postprocessing.
+    kept_mels = full_mels[:, :, keep_mel_rel:].clone() if use_uniform and full_mels is not None else None
+    kept_srcs = full_srcs[:, :, keep_src_rel:].clone() if use_uniform and full_srcs is not None else None
+    observe = getattr(bounded_vocoder, "_observe", None)
+    if callable(observe):
+        if (
+            use_uniform
+            and full_mels is not None
+            and full_srcs is not None
+            and kept_mels is not None
+            and kept_srcs is not None
+        ):
+            mel_buf_f = int(full_mels.shape[-1]) if mels is not None else 0
+            src_buf_f = int(full_srcs.shape[-1]) // hop
+            mel_cache_f = int(kept_mels.shape[-1])
+            src_cache_f = int(kept_srcs.shape[-1]) // hop
+        else:
+            mel_buf_f = max(m.shape[-1] for m in appended_mels) if mels is not None else 0
+            src_buf_f = max(s.shape[-1] for s in full_sources) // hop
+            mel_cache_f = max(
+                int(m.shape[-1]) - (max(0, min(rm[6] - history, rm[5] - f0_left)) - rm[0])
+                for m, rm in zip(appended_mels, meta, strict=True)
+            )
+            src_cache_f = max(
+                (int(s.shape[-1]) - (max(0, rm[6] - history) - rm[1]) * hop) // hop
+                for s, rm in zip(full_sources, meta, strict=True)
+            )
+        observe(
+            mel_buffer_frames=mel_buf_f,
+            source_buffer_frames=src_buf_f,
+            f0_input_frames=f0_in_len,
+            cumsum_frames=f0_delta_ref,
+            decoder_input_frames=dec_in_len,
+            mel_cache_frames=mel_cache_f,
+            source_cache_frames=src_cache_f,
+        )
+
+    batch_post_done = False
+    clear_first_flags = False
+    advance_gate_pos = False
+    if apply_postprocess and expected_samples > 0:
+        first_flags = [row_meta[8] for row_meta in meta]
+        all_first = all(first_flags)
+        if all_first or not any(first_flags):
+            gate_positions: list[int] | None = None
+            if prefix_wave_notch is not None and all("gate_pos" in cache for cache in caches):
+                gate_positions = [int(cache["gate_pos"].item()) for cache in caches]
+            if gate_positions is None or len(set(gate_positions)) == 1:
+                batch_fresh = False
+                if all_first:
+                    clear_first_flags = True
+                    if not finalize:
+                        silence = batched_speech.new_zeros(batch_size, source_cache_len)
+                        batched_speech = torch.cat([silence, batched_speech], dim=1)
+                        batch_fresh = True
+                if gate_positions is not None and prefix_wave_notch is not None:
+                    before = gate_positions[0]
+                    advance_gate_pos = True
+                    centre_frames, half_frames = (float(v) for v in prefix_wave_notch)
+                    centre = centre_frames * hop_samples
+                    half = half_frames * hop_samples
+                    if half > 0 and before < centre + half and before + expected_samples > centre - half:
+                        gain = _get_prefix_wave_notch_gain(
+                            batched_speech.device,
+                            batched_speech.dtype,
+                            before,
+                            expected_samples,
+                            centre,
+                            half,
+                        )
+                        if not batch_fresh:
+                            batched_speech = batched_speech.clone()
+                        n_tot = int(batched_speech.shape[-1])
+                        batched_speech[:, n_tot - expected_samples :].mul_(gain)
+                batch_post_done = True
+
+    # 4. Update each row's bounded cache and run fallback per-row postprocessing if needed.
+    need_stage = not _already_staged and apply_postprocess and not batch_post_done
+    staged = [_copy_vocoder_cache(cache) for cache in caches] if need_stage else caches
     outputs: list[torch.Tensor] = []
-    for idx, (full_mel, full_src, cache, row_meta) in enumerate(
-        zip(appended_mels, full_sources, staged, meta, strict=True)
-    ):
+    for idx, (cache, row_meta) in enumerate(zip(staged, meta, strict=True)):
         mel_offset, source_offset, _, _, _, new_source_end, new_emitted, _, was_first = row_meta
         keep_mel = max(0, min(new_emitted - history, new_source_end - f0_left))
         keep_source = max(0, new_emitted - history)
-        cache["mel"] = full_mel[:, :, keep_mel - mel_offset :].clone()
-        cache["source"] = full_src[:, :, (keep_source - source_offset) * hop :].clone()
-        cache["phase"] = next_phases[idx : idx + 1].clone()
+        if kept_mels is not None and kept_srcs is not None:
+            cache["mel"] = kept_mels[idx : idx + 1]
+            cache["source"] = kept_srcs[idx : idx + 1]
+            cache["phase"] = next_phases[idx : idx + 1]
+        else:
+            cache["mel"] = appended_mels[idx][:, :, keep_mel - mel_offset :].clone()
+            cache["source"] = full_sources[idx][:, :, (keep_source - source_offset) * hop :].clone()
+            cache["phase"] = next_phases[idx : idx + 1].clone()
         cache["mel_offset"].fill_(keep_mel)
         cache["source_offset"].fill_(keep_source)
         cache["source_end"].fill_(new_source_end)
         cache["speech_offset"].fill_(new_emitted * hop)
         if finalize:
             cache["finalized"].fill_(1)
+        if clear_first_flags:
+            cache["first_chunk"].zero_()
+        if advance_gate_pos:
+            cache["gate_pos"] += expected_samples
 
         speech_row = batched_speech[idx : idx + 1]
-        if apply_postprocess:
+        if apply_postprocess and not batch_post_done:
             speech_row = _apply_vocode_postprocess(
                 speech_row,
                 cache,
@@ -1893,19 +1668,7 @@ def _batched_vocode_process_group(
                 prefix_wave_notch=prefix_wave_notch,
             )
         outputs.append(speech_row)
-    observe = getattr(bounded_vocoder, "_observe", None)
-    if callable(observe):
-        # BoundedVocoder checks per-row limits and records the largest window seen.
-        observe(
-            mel_buffer_frames=max(m.shape[-1] for m in appended_mels) if mels is not None else 0,
-            source_buffer_frames=max(s.shape[-1] for s in full_sources) // hop,
-            f0_input_frames=f0_in_len,
-            cumsum_frames=f0_delta_ref,
-            decoder_input_frames=dec_in_len,
-            mel_cache_frames=max(c["mel"].shape[-1] for c in staged),
-            source_cache_frames=max(c["source"].shape[-1] for c in staged) // hop,
-        )
-    if not _already_staged:
+    if need_stage:
         for cache, update in zip(caches, staged, strict=True):
             cache.update(update)
     return outputs
@@ -2495,130 +2258,18 @@ def _batched_vocode_final(
 
     # Custom stream implementations may update histories and phase in place.
     staged = [{key: value.clone() for key, value in cache.items()} for cache in caches]
-    model = getattr(bounded_vocoder, "model", None)
-    decode_wrapper = getattr(model, "decode", None)
-    lanes_info = (
-        decode_wrapper.get_terminal_lanes(mels[0].device)
-        if (
-            isinstance(decode_wrapper, _CausalHiFTDecodeGraphWrapper)
-            and same_cuda_device
-            and _can_copy_vocoder(bounded_vocoder)
+    outputs = [
+        _vocode_single(
+            bounded_vocoder,
+            mel,
+            cache,
+            last_chunk=True,
+            source_cache_len=source_cache_len,
+            hop_samples=hop_samples,
+            prefix_wave_notch=prefix_wave_notch,
         )
-        else None
-    )
-    if lanes_info is None:
-        outputs = [
-            _vocode_single(
-                bounded_vocoder,
-                mel,
-                cache,
-                last_chunk=True,
-                source_cache_len=source_cache_len,
-                hop_samples=hop_samples,
-                prefix_wave_notch=prefix_wave_notch,
-            )
-            for mel, cache in zip(mels, staged, strict=True)
-        ]
-        for cache, update in zip(caches, staged, strict=True):
-            cache.update(update)
-        return outputs
-
-    lanes, streams = lanes_info
-    n_lanes = len(lanes)
-    dev = mels[0].device
-    raw_decode = decode_wrapper._decode_fn
-    row_was_first = [bool(cache["first_chunk"].item()) for cache in staged]
-    row_parts: list[list[torch.Tensor]] = []
-    used_lanes: set[int] = set()
-    next_lane = 0
-
-    # A nested call must see the original decoder, process method and cache. Only
-    # the per-call objects override dispatch. Parameters and graph pools stay shared.
-    bv = copy(bounded_vocoder)
-    bv.model = copy(model)
-    orig_process = bv._process
-    with torch.accelerator.device_index(dev.index):
-        cur_s = torch.cuda.current_stream(dev)
-
-        def _dispatch_decode(x: torch.Tensor, s: torch.Tensor | None = None, finalize: bool = False) -> torch.Tensor:
-            nonlocal next_lane
-            if s is None:
-                s = x.new_zeros((x.shape[0], 1, 0))
-            key = (
-                tuple(x.shape),
-                tuple(s.shape),
-                x.dtype,
-                s.dtype,
-                bool(finalize),
-                x.device.index,
-                _cuda_precision_amp_key(),
-            )
-            li = next_lane
-            entry = lanes[li]._graphs.get(key) if x.device == dev and s.device == dev else None
-            if entry is None:
-                return raw_decode(x, s, finalize=finalize)
-            next_lane = (li + 1) % n_lanes
-            graph, static_x, static_s, static_out, _retained = entry
-            lane_stream = streams[li]
-            used_lanes.add(li)
-            lane_stream.wait_stream(cur_s)
-            x.record_stream(lane_stream)
-            s.record_stream(lane_stream)
-            with torch.cuda.stream(lane_stream):
-                static_x.copy_(x)
-                static_s.copy_(s)
-                graph.replay()
-                out = static_out.clone()
-                out.record_stream(cur_s)
-            return out
-
-        def _tracked_process(finalize: bool = False) -> torch.Tensor:
-            # _process only slices the decoded tensor and checks its shape. Defer
-            # stream()'s concatenation until the current stream has joined all lanes.
-            part = orig_process(finalize=finalize)
-            row_parts[-1].append(part)
-            return part[:, :0]
-
-        bv.model.decode = _dispatch_decode
-        bv._process = _tracked_process
-        decode_wrapper._terminal_active = True
-        try:
-            if getattr(getattr(bv, "_source", None), "__func__", None) is _fast_bv_source:
-                bv._source = _fast_bv_source.__get__(bv)
-            for mel, cache in zip(mels, staged, strict=True):
-                row_parts.append([])
-                bv.cache = cache
-                bv.stream(mel, finalize=True)
-        finally:
-            try:
-                for li in used_lanes:
-                    cur_s.wait_stream(streams[li])
-            finally:
-                decode_wrapper._terminal_active = False
-                del bv._process
-                vars(bv).pop("_source", None)
-
-        outputs: list[torch.Tensor] = []
-        for idx, cache in enumerate(staged):
-            pieces = row_parts[idx]
-            if not pieces:
-                speech = cache["mel"].new_zeros(1, 0)
-            elif len(pieces) == 1:
-                speech = pieces[0]
-            else:
-                speech = torch.cat(pieces, dim=1)
-            outputs.append(
-                _apply_vocode_postprocess(
-                    speech,
-                    cache,
-                    last_chunk=True,
-                    was_first=row_was_first[idx],
-                    source_cache_len=source_cache_len,
-                    hop_samples=hop_samples,
-                    prefix_wave_notch=prefix_wave_notch,
-                )
-            )
-
+        for mel, cache in zip(mels, staged, strict=True)
+    ]
     for cache, update in zip(caches, staged, strict=True):
         cache.update(update)
     return outputs
@@ -3182,7 +2833,7 @@ class CausalVocoder:
         flow_steps: int = 10,
         flow_fp16: bool = False,
         cache_setup: bool = False,
-        cuda_graphs: bool = False,
+        cuda_graphs: bool | None = None,
         hift_fp16: bool = False,
         warmup_variable_chunks: bool = False,
         stream_block_frames: int = CODES_PER_SECOND,
@@ -3224,7 +2875,7 @@ class CausalVocoder:
             raise ValueError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2")
         self.decoder.prefix_wave_notch = (6, 1.5) if silence_prefix else None
         self._size_solver_workspace()
-        if cuda_graphs:
+        if cuda_graphs is True:
             from .causal_graphs import enable_causal_graphs
 
             with set_default_torch_dtype(torch.float32):
@@ -3232,7 +2883,7 @@ class CausalVocoder:
                 reference = model_path.parent / "ref_audio_en.wav"
                 if reference.is_file():
                     self._warmup(str(reference), variable_chunks=warmup_variable_chunks)
-        elif _is_real_cuda_decoder(self.decoder):
+        elif cuda_graphs is None and _is_real_cuda_decoder(self.decoder):
             self._init_cuda_turbo(
                 cfm_float16=use_flow_fp16,
                 causal_hift_fp32_f0=causal_hift_fp32_f0,
@@ -3519,23 +3170,6 @@ class CausalVocoder:
         prefix_wave_notch = self.decoder.prefix_wave_notch
 
         # 1. Initialize per-row states (hitting prompt & setup_batch LRU caches in ~0.02 ms).
-        # Batch uncached cold multi-voice prompt extractions in one GPU pass when supported
-        # by the underlying Token2wav core (4.5 wrapper) and >=2 voices miss.
-        prompt_features_cache = getattr(flow_backend, "_prompt_features", None)
-        if (
-            isinstance(prompt_features_cache, dict)
-            and callable(getattr(flow_backend, "prepare_prompt_batch", None))
-            and getattr(getattr(flow_backend, "_token2wav", None), "_core", None) is not None
-        ):
-            missing_keys: list[tuple[str, str]] = []
-            seen_missing: set[tuple[str, str]] = set()
-            for item in items:
-                pk = (item.prompt_cache_id, item.prompt_wav)
-                if pk not in prompt_features_cache and pk not in seen_missing:
-                    seen_missing.add(pk)
-                    missing_keys.append(pk)
-            if len(missing_keys) >= 2:
-                flow_backend.prepare_prompt_batch(missing_keys, self._max_graph_batch)
         # Keep setup_batch(features, 1) so cold distinct voices reuse the startup-captured
         # ('whole_euler', 1, 300, 0) graph with zero live Whole-Euler captures.
         rows: list[_ActiveDecodeRow] = []
@@ -3992,21 +3626,10 @@ class CausalVocoder:
         with flow_backend._autocast(tokens.device):
             # Padding changes FP32 reduction shapes. Keep singleton requests on
             # the original exact graph/eager path, including non-final misses,
-            # except long-reference overflows whose history exceeds the default
-            # prompt's graph capacity.
             primary_term = getattr(flow_backend, "_minicpmo55_terminal_flow_graphs", None)
-            overflow_flow = getattr(flow_backend, "_minicpmo55_overflow_flow_graphs", None)
             if getattr(getattr(flow_backend, "flow", None), "training", False):
                 primary_term = None
-                overflow_flow = None
             term_graphs = primary_term if batch_size > 1 else None
-            primary_hist = primary_term.history if primary_term is not None else 402
-            use_overflow_flow = overflow_flow is not None and all(
-                isinstance(s.flow_cache.get("conformer_att_cache"), torch.Tensor)
-                and s.flow_cache["conformer_att_cache"].ndim >= 4
-                and int(s.flow_cache["conformer_att_cache"].shape[3]) > primary_hist
-                for s in states
-            )
             term_hidden = (
                 term_graphs.run_homogeneous(tokens, states) if last_chunk and term_graphs is not None else None
             )
@@ -4027,8 +3650,6 @@ class CausalVocoder:
                         hist0 == primary_term.history and (1, tok_w) in term_graph_map
                     ):
                         term_hidden = primary_term.run_homogeneous(tokens, states, min_count=1)
-            if term_hidden is None and last_chunk and use_overflow_flow and overflow_flow is not None:
-                term_hidden = overflow_flow.run_homogeneous(tokens, states, min_count=1)
             if term_hidden is not None:
                 hidden = term_hidden
                 conformer_cnn = conformer_att = None
@@ -4039,27 +3660,15 @@ class CausalVocoder:
                     if last_chunk
                     else flow_backend._graph_encode(tokens, states)
                 )
-                if graphed is None and not last_chunk and (term_graphs is not None or use_overflow_flow):
+                if graphed is None and not last_chunk and term_graphs is not None:
                     lookahead = int(getattr(getattr(flow_backend, "flow", None), "pre_lookahead_len", 3))
-                    nf_res = (
-                        term_graphs.run_nonfinal_ragged(
-                            tokens,
-                            states,
-                            list(range(batch_size)),
-                            lookahead=lookahead,
-                            device=tokens.device,
-                        )
-                        if term_graphs is not None
-                        else None
+                    nf_res = term_graphs.run_nonfinal_ragged(
+                        tokens,
+                        states,
+                        list(range(batch_size)),
+                        lookahead=lookahead,
+                        device=tokens.device,
                     )
-                    if nf_res is None and use_overflow_flow and overflow_flow is not None:
-                        nf_res = overflow_flow.run_nonfinal_ragged(
-                            tokens,
-                            states,
-                            list(range(batch_size)),
-                            lookahead=lookahead,
-                            device=tokens.device,
-                        )
                     if nf_res is not None:
                         graphed = (
                             torch.cat([row[0] for row in nf_res], dim=0),
@@ -4206,23 +3815,8 @@ class CausalVocoder:
         copy_outputs = len(groups_to_run) > 1
         with flow_backend._autocast(device):
             term_graphs = getattr(flow_backend, "_minicpmo55_terminal_flow_graphs", None)
-            overflow_flow = getattr(flow_backend, "_minicpmo55_overflow_flow_graphs", None)
             if getattr(getattr(flow_backend, "flow", None), "training", False):
                 term_graphs = None
-                overflow_flow = None
-            primary_hist = term_graphs.history if term_graphs is not None else 402
-
-            def _has_overflow_hist(row_idxs: list[int]) -> bool:
-                return (
-                    bool(row_idxs)
-                    and overflow_flow is not None
-                    and all(
-                        isinstance(states[i].flow_cache.get("conformer_att_cache"), torch.Tensor)
-                        and states[i].flow_cache["conformer_att_cache"].ndim >= 4
-                        and int(states[i].flow_cache["conformer_att_cache"].shape[3]) > primary_hist
-                        for i in row_idxs
-                    )
-                )
 
             if batched_terminal:
                 graphed_term = (
@@ -4230,8 +3824,6 @@ class CausalVocoder:
                     if term_graphs is not None
                     else None
                 )
-                if graphed_term is None and overflow_flow is not None and _has_overflow_hist(terminal_idxs):
-                    graphed_term = overflow_flow.run_ragged(sub_codes, states, terminal_idxs, device=device)
                 if graphed_term is not None:
                     for row_idx, h_row in zip(terminal_idxs, graphed_term, strict=True):
                         hidden_rows[row_idx] = h_row
@@ -4277,19 +3869,11 @@ class CausalVocoder:
 
             nonfinal_groups = [(k, v) for k, v in groups_to_run if not k[3]]
             nonfinal_idxs = [idx for _, idxs in nonfinal_groups for idx in idxs]
-            if len(nonfinal_groups) >= 2 and nonfinal_idxs and (term_graphs is not None or overflow_flow is not None):
+            if len(nonfinal_groups) >= 2 and nonfinal_idxs and term_graphs is not None:
                 lookahead = int(getattr(getattr(flow_backend, "flow", None), "pre_lookahead_len", 3))
-                graphed_nf = (
-                    term_graphs.run_nonfinal_ragged(
-                        sub_codes, states, nonfinal_idxs, lookahead=lookahead, device=device
-                    )
-                    if term_graphs is not None
-                    else None
+                graphed_nf = term_graphs.run_nonfinal_ragged(
+                    sub_codes, states, nonfinal_idxs, lookahead=lookahead, device=device
                 )
-                if graphed_nf is None and overflow_flow is not None and _has_overflow_hist(nonfinal_idxs):
-                    graphed_nf = overflow_flow.run_nonfinal_ragged(
-                        sub_codes, states, nonfinal_idxs, lookahead=lookahead, device=device
-                    )
                 if graphed_nf is not None:
                     for row_idx, (h_row, c_cnn, c_att) in zip(nonfinal_idxs, graphed_nf, strict=True):
                         hidden_rows[row_idx] = h_row
@@ -4302,31 +3886,17 @@ class CausalVocoder:
                 g_states = [states[i] for i in idxs]
                 g_tokens = _get_h2d_ring(flow_backend).copy_rows_to_device(g_codes, device)
                 graphed = None if is_last else flow_backend._graph_encode(g_tokens, g_states, copy_outputs)
-                if is_last and g_tokens.shape[1] >= 2 and (term_graphs is not None or overflow_flow is not None):
-                    term_h = (
-                        term_graphs.run_homogeneous(g_tokens, g_states, min_count=1)
-                        if term_graphs is not None
-                        else None
-                    )
-                    if term_h is None and overflow_flow is not None and _has_overflow_hist(idxs):
-                        term_h = overflow_flow.run_homogeneous(g_tokens, g_states, min_count=1)
+                if is_last and g_tokens.shape[1] >= 2 and term_graphs is not None:
+                    term_h = term_graphs.run_homogeneous(g_tokens, g_states, min_count=1)
                     if term_h is not None:
                         for gi, row_idx in enumerate(idxs):
                             hidden_rows[row_idx] = term_h[gi : gi + 1]
                         continue
-                if graphed is None and not is_last and (term_graphs is not None or overflow_flow is not None):
+                if graphed is None and not is_last and term_graphs is not None:
                     lookahead = int(getattr(getattr(flow_backend, "flow", None), "pre_lookahead_len", 3))
-                    graphed_nf = (
-                        term_graphs.run_nonfinal_ragged(
-                            g_tokens, g_states, list(range(len(idxs))), lookahead=lookahead, device=device
-                        )
-                        if term_graphs is not None
-                        else None
+                    graphed_nf = term_graphs.run_nonfinal_ragged(
+                        g_tokens, g_states, list(range(len(idxs))), lookahead=lookahead, device=device
                     )
-                    if graphed_nf is None and overflow_flow is not None and _has_overflow_hist(idxs):
-                        graphed_nf = overflow_flow.run_nonfinal_ragged(
-                            g_tokens, g_states, list(range(len(idxs))), lookahead=lookahead, device=device
-                        )
                     if graphed_nf is not None:
                         for row_idx, (h_row, c_cnn, c_att) in zip(idxs, graphed_nf, strict=True):
                             hidden_rows[row_idx] = h_row
@@ -4492,8 +4062,11 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
     _original_hift = True
     _batched_turn = False
     _supports_raw_ref_prompt_cache = True
-    _keep_codec_tokens_on_cpu = True
     supports_async_cuda_audio_output = True
+
+    @property
+    def _keep_codec_tokens_on_cpu(self) -> bool:
+        return not getattr(self, "_batched_turn", False) and isinstance(getattr(self, "backend", None), CausalVocoder)
 
     def _extra_config(self) -> dict[str, Any]:
         """Fill unset 5.5 options without masking the legacy TF32 alias or explicit zeros."""
@@ -4543,13 +4116,14 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             early_first_tokens = int(
                 add_cfg.get("tts_early_first_packet_tokens", extra.get("tts_early_first_packet_tokens", 0)) or 0
             )
+            raw_cuda_graphs = add_cfg.get("tts_causal_cuda_graphs")
             self.backend = CausalVocoder(
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
                 silence_prefix=bool(add_cfg.get("tts_silence_prefix", True)),
                 flow_steps=int(add_cfg.get("tts_flow_steps", 10)),
                 flow_fp16=bool(add_cfg.get("tts_flow_fp16", False)),
                 cache_setup=bool(add_cfg.get("tts_cache_setup", False)),
-                cuda_graphs=bool(add_cfg.get("tts_causal_cuda_graphs", False)),
+                cuda_graphs=None if raw_cuda_graphs is None else bool(raw_cuda_graphs),
                 hift_fp16=bool(add_cfg.get("tts_hift_fp16", False)),
                 warmup_variable_chunks=bool(add_cfg.get("tts_warmup_variable_chunks", False)),
                 stream_block_frames=int(
@@ -4587,10 +4161,7 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
         flow_backend = self.backend._flow_backend
         if getattr(flow_backend, "_minicpmo55_terminal_flow_graphs", None) is not None:
             flow_backend._minicpmo55_terminal_flow_graphs = None
-        if getattr(flow_backend, "_minicpmo55_overflow_flow_graphs", None) is not None:
-            flow_backend._minicpmo55_overflow_flow_graphs = None
         term_flow = None
-        overflow_flow = None
         if self._default_prompt_missing:
             return
         raw_wav = self._default_prompt_wav
@@ -4664,7 +4235,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                     flow_backend.precapture_whole_euler(features)
                     if rt_features is not None:
                         flow_backend.setup_batch(rt_features, 1)
-                    precapture_overflow = getattr(flow_backend, "precapture_overflow_step_graphs", None)
                     lookahead = int(getattr(self.backend.decoder.flow, "pre_lookahead_len", 3))
                     bv_block_frames = int(
                         getattr(
@@ -4674,32 +4244,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                         )
                     )
                     max_term_tokens = _terminal_single_pass_tokens(lookahead, bv_block_frames)
-                    max_term_mel = max_term_tokens * 2
-                    max_encoder_tokens = max(max_term_tokens, CODES_PER_SECOND + lookahead)
-                    overflow_query_cap = _terminal_overflow_query_cap(max_term_mel)
-                    try:
-                        overflow_batches = tuple(b for b in (2, 1) if b <= self.backend._max_graph_batch)
-                        if overflow_batches and callable(precapture_overflow):
-                            precapture_overflow(features, batch_sizes=overflow_batches)
-                            if (
-                                CODES_PER_SECOND * 2 < max_term_mel
-                                and overflow_query_cap < _OVERFLOW_FLOW_HISTORY
-                                and 1 in overflow_batches
-                            ):
-                                precapture_overflow(
-                                    features,
-                                    batch_sizes=(1,),
-                                    query_frames=max_term_mel,
-                                    cached_frames=_OVERFLOW_FLOW_HISTORY - overflow_query_cap,
-                                )
-                    except torch.OutOfMemoryError:
-                        logger.info("Skipping overflow split-KV step graph precapture after OOM")
-                    if callable(getattr(flow_backend, "_ensure_relpos_pe", None)):
-                        pe_dev = features.mels.device
-                        flow_backend._ensure_relpos_pe(
-                            torch.zeros((1, max_encoder_tokens), dtype=torch.long, device=pe_dev),
-                            torch.empty((1, 1, 1, _OVERFLOW_FLOW_HISTORY, 1), device=pe_dev),
-                        )
                     flow_backend.precapture_chunk_encoder(
                         features,
                         setup_batch_limit=1,
@@ -4915,14 +4459,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                         hift_graph.precapture_nonfinal(
                             bv, hift_dev, max_mel=max_mel, max_batch=cap_b, single_only=single_only
                         )
-                    # Multi-lane B=1 terminal pools are only needed when the vocoder cannot
-                    # run single-stream 2-step batched finalization (e.g., custom decoder).
-                    terminal_lanes = 1 if uses_two_step_final else min(8, max(1, self.backend._max_graph_batch))
-                    if terminal_lanes > 1:
-                        steady_b1_keys = [
-                            k for k in hift_graph._graphs if k[0][0] == 1 and k[1][0] == 1 and k[5] == hift_dev.index
-                        ]
-                        hift_graph.precapture_terminal_lanes(hift_dev, steady_b1_keys, num_lanes=terminal_lanes)
                     # Also cover single-chunk turns (previous=None, >=8 codes = 16 mel frames),
                     # both terminal (last_chunk=True) and non-final first-chunk onset widths
                     # (last_chunk=False) to avoid eager CausalHiFT stalls.
@@ -5042,34 +4578,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                             logger.info(
                                 "Insufficient memory for shared 5.5 FlowEncoder graphs %s / %s", specs, nonfinal_specs
                             )
-                        if term_flow is not None and _OVERFLOW_FLOW_HISTORY > term_hist:
-                            ov_rows = [r for r in (1, 2) if r <= cap_b]
-                            ov_specs = sorted({(r, w) for r in ov_rows for w in (mid_w, term_width)})
-                            ov_nf = [(r, nonfinal_width) for r in ov_rows] if nonfinal_specs else []
-                            if ov_specs:
-                                try:
-                                    with flow_backend._autocast(term_att.device):
-                                        overflow_flow = _SharedTerminalFlowGraphs(
-                                            flow_backend._forward_padded_flow_encoder,
-                                            cnn=term_cnn,
-                                            att=term_att,
-                                            split=len(flow_backend.flow.encoder.encoders),
-                                            specs=ov_specs,
-                                            history=_OVERFLOW_FLOW_HISTORY,
-                                            position_tables=flow_backend._encoder_position_tables,
-                                            nonfinal_specs=ov_nf,
-                                            lookahead=lookahead,
-                                        )
-                                except torch.OutOfMemoryError:
-                                    overflow_flow = None
-                                    logger.info(
-                                        "Insufficient memory for overflow 5.5 FlowEncoder graphs %s / %s",
-                                        ov_specs,
-                                        ov_nf,
-                                    )
-                we = getattr(flow_backend, "_whole_euler_graph_wrapper", None)
-                if we is not None and callable(getattr(we, "precapture_full_pool_fallbacks", None)):
-                    we.precapture_full_pool_fallbacks()
                 # Pre-warm Stage 2 FlowEncoder H2D rings and harmonic-source offset
                 # DeviceStager so live serving incurs zero cudaHostAlloc sync stalls.
                 prewarm_dev = next(hift_wrapper.parameters()).device if hift_wrapper is not None else None
@@ -5096,19 +4604,15 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 torch.accelerator.synchronize()
             if term_flow is not None:
                 flow_backend._minicpmo55_terminal_flow_graphs = term_flow
-            if overflow_flow is not None:
-                flow_backend._minicpmo55_overflow_flow_graphs = overflow_flow
             logger.info(
                 "MiniCPM-o 5.5 Stage 2 precaptured default prompt setup + "
                 "Flow & CausalHiFT graphs (batches=%s, hift_graphs=%d, f0_graphs=%d, source_graphs=%d, "
-                "terminal_lanes=%d, terminal_flow_graphs=%s, overflow_flow_graphs=%s)",
+                "terminal_flow_graphs=%s)",
                 warmup_batches,
                 len(hift_graph._graphs) if is_hift_graph else 0,
                 len(f0_graph._graphs) if is_f0_graph else 0,
                 len(source_graph._graphs) if is_source_graph else 0,
-                (1 + len(hift_graph._extra_lanes)) if is_hift_graph else 0,
                 sorted(term_flow.graphs) if term_flow is not None else [],
-                sorted(overflow_flow.graphs) if overflow_flow is not None else [],
             )
         except Exception as exc:
             if getattr(getattr(self.backend._flow_backend, "_chunk_encoder_graph", None), "_failed", False):

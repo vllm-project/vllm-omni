@@ -526,7 +526,6 @@ def _run_cuda_unrolled_step(
     from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import (
         pack_unrolled_stops,
         select_frame_and_embed,
-        select_frame_static,
     )
     from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_fused_decode import (
         _is_plain_unquantized_bf16_linear,
@@ -578,8 +577,7 @@ def _run_cuda_unrolled_step(
         sampling = owner._cuda_kstep_sampling
         generators = owner._cuda_kstep_generators
         batched_noise = bool(owner._cuda_kstep_rng_increment)
-        if not select_frame_static(narrow, 0):
-            narrow.select(0)
+        narrow.select(0)
         for frame in range(frames):
             if fused_plan is not None:
                 hidden = fused_plan.forward(narrow.positions, narrow.inputs_embeds)
@@ -1083,31 +1081,10 @@ def begin_cuda_narrow_step(
                     )
                 torch.add(original.seq_lens[:rows, None], seq_offsets, out=seq_lens)
                 item.block_table.copy_(original.block_table[:rows])
-        else:
-            refreshed = set()
-            for name, item in narrow.metadata.items():
-                if id(item) in refreshed:
-                    continue
-                refreshed.add(id(item))
-                original = metadata[name]
-                slots, seq_lens = narrow.layer_steps[name]
-                slots.copy_(original.slot_mapping[: rows * frames].reshape(rows, frames))
-                off_key = (seq_lens.dtype, seq_lens.device)
-                seq_offsets = seq_offsets_cache.get(off_key)
-                if seq_offsets is None:
-                    seq_offsets = seq_offsets_cache[off_key] = torch.arange(
-                        1 - frames, 1, dtype=seq_lens.dtype, device=seq_lens.device
-                    )
-                torch.add(original.seq_lens[:rows, None], seq_offsets, out=seq_lens)
-                item.block_table.copy_(original.block_table[:rows])
         narrow.inputs_embeds.copy_(inputs_embeds[::frames][:rows])
         narrow.select(0)
         forward_context.attn_metadata = narrow.metadata
-        forward_context.slot_mapping = (
-            narrow._slot_mapping_dict
-            if narrow._slot_mapping_dict is not None
-            else {name: item.slot_mapping for name, item in narrow.metadata.items()}
-        )
+        forward_context.slot_mapping = narrow._slot_mapping_dict
         forward_context.cudagraph_runtime_mode = CUDAGraphMode.NONE
     except BaseException:
         narrow.restore()

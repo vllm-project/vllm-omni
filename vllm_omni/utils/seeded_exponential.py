@@ -214,17 +214,23 @@ def fill_exponential_rows(out: torch.Tensor, generators: list, rows: list[int] |
     dev_idx = device.index if device.index is not None else torch.accelerator.current_device_index()
     threads, increment = torch_exponential_policy(numel, device)
     default = None
-    seeds, offsets, resolved_gens = [], [], []
+    seeds, offsets = [], []
+    next_offsets: dict[int, int] = {}
+    gen_by_id: dict[int, torch.Generator] = {}
     for generator in generators:
         if generator is None:
             if default is None:
                 default = torch.cuda.default_generators[dev_idx]
             generator = default
-        offset = generator.get_offset()
+        gid = id(generator)
+        offset = next_offsets.get(gid)
+        if offset is None:
+            offset = generator.get_offset()
+            gen_by_id[gid] = generator
+        next_offsets[gid] = offset + increment
         seed = generator.initial_seed()
         seeds.append(seed - (1 << 64) if seed >= 1 << 63 else seed)
         offsets.append(offset)
-        resolved_gens.append((generator, offset))
     table = [seeds, offsets] if rows is None else [seeds, offsets, list(rows)]
     state = _get_rng_pinned_ring(device).copy_rows_to(table, device)
     block = 1024
@@ -239,8 +245,8 @@ def fill_exponential_rows(out: torch.Tensor, generators: list, rows: list[int] |
             HAS_ROWS=rows is not None,
             BLOCK=block,
         )
-    for generator, offset in resolved_gens:
-        generator.set_offset(offset + increment)
+    for gid, final_offset in next_offsets.items():
+        gen_by_id[gid].set_offset(final_offset)
     return out
 
 

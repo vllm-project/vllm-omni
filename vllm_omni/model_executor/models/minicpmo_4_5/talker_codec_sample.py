@@ -533,16 +533,6 @@ def kstep_sampling_key(
     return tuple(keys)
 
 
-def is_homogeneous_fused_nucleus(sampling: tuple, *, fused_prelude: bool) -> bool:
-    """Whether all rows share one stochastic top-k/top-p profile handled by fused Philox nucleus."""
-    if not fused_prelude or not sampling:
-        return False
-    keys = kstep_sampling_key(sampling, fused_prelude=True)
-    first = keys[0]
-    stochastic, top_k, top_p, _stop_ids = first
-    return stochastic and 0 < top_k <= 32 and 0.0 < top_p < 1.0 and all(key == first for key in keys[1:])
-
-
 def is_homogeneous_fused_philox_draw(sampling: tuple, *, fused_prelude: bool) -> bool:
     """Whether all rows share one stochastic profile handled by on-the-fly Philox draw."""
     if not fused_prelude or not sampling:
@@ -552,9 +542,7 @@ def is_homogeneous_fused_philox_draw(sampling: tuple, *, fused_prelude: bool) ->
     if not all(key == first for key in keys[1:]):
         return False
     stochastic, top_k, top_p, _stop_ids = first
-    if not stochastic:
-        return False
-    return (0 < top_k <= 32 and 0.0 < top_p < 1.0) or (top_k == 0 and top_p == 1.0)
+    return stochastic and top_k == 0 and top_p == 1.0
 
 
 @dataclass
@@ -755,18 +743,6 @@ class TalkerCudaKStepState:
             and self.rng_state.is_contiguous()
         ):
             stochastic, top_k, top_p, _stop_ids = next(iter(groups))
-            if stochastic and 0 < top_k <= 32 and 0.0 < top_p < 1.0:
-                from .ops.codec_nucleus import fused_nucleus_philox_draw
-
-                sampled_ids = fused_nucleus_philox_draw(
-                    fused_scores,
-                    top_k,
-                    top_p,
-                    self.rng_state,
-                    cursor=getattr(self, "_replay_cursor", None),
-                    frame=frame,
-                )
-                return self.advance(sampled_ids, frame, eos_token_id)
             if stochastic and top_k == 0 and top_p == 1.0:
                 from .ops.codec_nucleus import fused_softmax_philox_draw
 

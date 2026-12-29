@@ -20,11 +20,7 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import (
-    _IFB_RING_POOL,
     _try_stack_contiguous_views,
-    enable_incremental_fbank,
-    process_incremental_fbank_cpu_batch,
-    warmup_gpu_fbank,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioGraphEncoder
@@ -325,64 +321,6 @@ def test_finish_requests_preserves_same_step_resumable_listen_slots_and_tears_do
     assert set(runner.model_state.removed) == {0, 1}
     assert {rid for rid, _ in runner.model_state.preempted} == {"r_same", "r_real_preempt"}
     assert runner._same_step_resumed_req_ids == set()
-
-
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_gpu_fbank_ring_prefault_and_contiguous_norm_0ulp() -> None:
-    from tests.model_executor.models.minicpmo_5_5.test_phase15b_shadow_lookahead_and_coalesce import _FakeMelProcessor
-
-    dev = torch.device("cuda", torch.accelerator.current_device_index())
-    rng = np.random.default_rng(2026)
-    shared_mf = _FakeMelProcessor().feature_extractor.mel_filters.copy()
-    n_sess = 4
-    n_steps = 8  # Crosses 5s dynamic_log_norm switch!
-    chunks = [
-        [rng.standard_normal(16560 if step == 0 else 16000).astype(np.float32) * 0.25 for _ in range(n_sess)]
-        for step in range(n_steps)
-    ]
-
-    cpu_procs = [_FakeMelProcessor() for _ in range(n_sess)]
-    gpu_procs = [_FakeMelProcessor() for _ in range(n_sess)]
-    for p in (*cpu_procs, *gpu_procs):
-        p.feature_extractor.mel_filters = shared_mf
-        assert enable_incremental_fbank(p)
-
-    n_samples = int(gpu_procs[0].feature_extractor.n_samples)
-    assert warmup_gpu_fbank(
-        dev,
-        mel_filters=shared_mf,
-        max_batch=n_sess,
-        n_samples=n_samples,
-        out_dtype=torch.bfloat16,
-    )
-    assert len(_IFB_RING_POOL.get(n_samples + 32768, ())) >= min(n_sess, 32)
-
-    streams = [torch.cuda.Stream(device=dev) for _ in range(2)]
-    gpu_batches = []
-    for step in range(n_steps):
-        # No host fence between chunks: prefix maxima must follow the session.
-        with torch.cuda.stream(streams[step % 2]):
-            gpu_batches.append(
-                process_incremental_fbank_cpu_batch(
-                    [(gpu_procs[i], chunks[step][i]) for i in range(n_sess)],
-                    device=dev,
-                    out_dtype=torch.bfloat16,
-                )
-            )
-    for stream in streams:
-        stream.synchronize()
-    for step, gpu_out in enumerate(gpu_batches):
-        cpu_out = process_incremental_fbank_cpu_batch(
-            [(cpu_procs[i], chunks[step][i]) for i in range(n_sess)],
-            device=None,
-        )
-        for i in range(n_sess):
-            c_t, c_info = cpu_out[i]
-            g_t, g_info = gpu_out[i]
-            assert g_t.is_cuda and g_t.dtype == torch.bfloat16
-            assert c_info["emitted_frames"] == g_info["emitted_frames"]
-            assert torch.equal(g_t.cpu().view(torch.uint16), c_t.to(dtype=torch.bfloat16).view(torch.uint16))
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)

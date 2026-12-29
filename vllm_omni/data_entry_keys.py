@@ -632,13 +632,6 @@ def _serialize_tensor_entry(t: torch.Tensor, entry_cls: Any) -> AdditionalInform
     )
 
 
-def _serialize_tensor(t: torch.Tensor) -> AdditionalInformationEntry:
-    entry_cls = _ENTRY_CLS
-    if entry_cls is None:
-        entry_cls, _ = _engine_payload_classes()
-    return _serialize_tensor_entry(t, entry_cls)
-
-
 def _deserialize_tensor(entry: AdditionalInformationEntry) -> torch.Tensor:
     dtype_name = entry.tensor_dtype or "float32"
     dtype = _NAME_TO_DTYPE.get(dtype_name)

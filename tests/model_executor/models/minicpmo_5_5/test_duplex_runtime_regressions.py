@@ -4,9 +4,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import socket
-
 import numpy as np
 import pytest
 import torch
@@ -16,12 +13,8 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_omni.clients.fast_ws import FastAsyncWebSocket, _close_writer
 from vllm_omni.core.sched.fast_allocate import install_decode_allocate_fast_path
-from vllm_omni.data_entry_keys import _flag_is_truthy
-from vllm_omni.entrypoints.duplex.session_attachment import JournalEntry
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import _same_float32_bytes
-from vllm_omni.utils.device_copy import PinnedHostBuffer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -107,120 +100,70 @@ def test_same_float32_bytes_native_memoryview_semantics() -> None:
     assert _same_float32_bytes(a[::2], b[::2]) is True
 
 
-def test_pinned_host_buffer_prefers_exact_dtype_and_grows_before_evict(monkeypatch) -> None:
-    class _DoneEvent:
-        def __init__(self, device=None) -> None:
-            self.device = device
+def test_stage0_ref_audio_cache_honors_explicit_false_and_bundled_only_default(monkeypatch) -> None:
+    """Verify duplex_cache_ref_audio=False disables all caching, and omitted default caches bundled refs only."""
+    import base64
+    from types import SimpleNamespace
 
-        def query(self) -> bool:
-            return True
+    import numpy as np
 
-        def record(self, _stream) -> None:
-            pass
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 
-        def synchronize(self) -> None:
-            pass
+    pcm = np.linspace(-0.2, 0.2, 320, dtype=np.float32)
+    b64 = base64.b64encode(pcm.tobytes()).decode("ascii")
 
-    class _FakeStream:
-        def __init__(self, device) -> None:
-            self.device = device
+    def _run_two_sessions(cfg_cache_ref: bool | None, *, bundled: bool) -> int:
+        rt = MiniCPMO55Stage0DuplexRuntime.__new__(MiniCPMO55Stage0DuplexRuntime)
+        rt.thinker = SimpleNamespace(
+            get_audio_embedding=lambda *a, **k: torch.ones((2, 4)),
+            parameters=lambda: iter([torch.zeros(1)]),
+        )
+        rt.stage_model = rt.thinker
+        rt.processor = SimpleNamespace(process_audio=lambda *a, **k: {})
+        rt.slot_ids = None
+        rt._cache_default_reference = cfg_cache_ref is not False
+        rt._cache_ref_audio = cfg_cache_ref is True
+        rt._last_ref = None
+        rt._last_ref_raw_key = None
+        rt._ref_raw_embed_cache = {}
+        rt._session_context_cache = {}
+        rt._context_embedding_signature = None
+        rt.unit_token_id = 1
+        rt.audio_start_token_id = 2
+        rt.audio_end_token_id = 3
 
-    monkeypatch.setattr(torch, "Event", _DoneEvent)
-    monkeypatch.setattr(torch.accelerator, "current_stream", lambda dev: _FakeStream(dev))
-    buf = PinnedHostBuffer(slots=4)
-    dev = torch.device("cpu")
-    with torch.inference_mode(), buf.stage((8,), torch.int32, dev) as t1:
-        assert torch.is_inference_mode_enabled()
-        assert not torch.is_inference(t1)
-        assert t1.dtype == torch.int32
-    with buf.stage((8,), torch.int64, dev) as t2:
-        assert t2.dtype == torch.int64
-    assert len(buf._ring) == 2
-    assert {slot[0].dtype for slot in buf._ring} == {torch.int32, torch.int64}
-    with buf.stage((8,), torch.int64, dev) as reused:
-        assert reused.data_ptr() == t2.data_ptr()
+        encode_calls = 0
 
+        def _fake_encode(ref_audio, *, state=None):
+            nonlocal encode_calls
+            encode_calls += 1
+            return torch.ones((2, 4))
 
-def test_journal_entry_avoids_duplicate_payload_when_encoded_text_present() -> None:
-    payload = {"type": "response.audio.delta", "delta": "AAAA", "big_int": 1 << 80}
-    text = '{"type": "response.audio.delta", "delta": "AAAA", "big_int": 1208925819614629174706176}'
-    entry = JournalEntry(sequence=1, created_monotonic=0.0, encoded_bytes=len(text), payload=payload, encoded_text=text)
-    assert entry._payload is None
-    assert entry.payload["big_int"] == 1 << 80
+        monkeypatch.setattr(rt, "_stage_runtime_ready", lambda: True)
+        monkeypatch.setattr(rt, "_require_special_token_ids", lambda: None)
+        monkeypatch.setattr(rt, "_token_embedding_signature", lambda: ("sig",))
+        monkeypatch.setattr(rt, "_reference_is_stateless", lambda: True)
+        monkeypatch.setattr(rt, "_encode_text_cached", lambda text: [10] if text else [])
+        monkeypatch.setattr(rt, "_embed_tokens_batch", lambda ids: [torch.zeros((1, 4)) for _ in ids])
+        monkeypatch.setattr(rt, "_stage_ref_audio_embeddings", _fake_encode)
+        monkeypatch.setattr(rt, "_vision_embedding_placeholder_token_id", lambda: 9)
+        monkeypatch.setattr(rt, "_required_token_id", lambda name: 1)
 
+        runtime_cfg = {
+            "ref_audio_data": b64,
+            "ref_audio_format": "pcm_f32le",
+            "duplex_default_reference": bundled,
+            OPTIONS_KEY: {"slot_protocol": False},
+        }
+        for sid in ("s1", "s2"):
+            state = _MiniCPMO45Stage0SessionState(session_id=sid)
+            rt._prepare_session_context(state, {}, runtime_config=runtime_cfg)
+        return encode_calls
 
-def test_flag_is_truthy_scalar_and_non_scalar() -> None:
-    assert _flag_is_truthy(torch.tensor(1)) is True
-    assert _flag_is_truthy(torch.tensor(0)) is False
-    assert _flag_is_truthy(torch.tensor([1, 1])) is False
-
-
-@pytest.mark.parametrize("prefix", [b"", b"\x01\x01x", b"\x02\x00\x8a\x00"])
-def test_fast_ws_cancel_only_reuses_message_boundaries(prefix: bytes) -> None:
-    async def run() -> None:
-        sock, peer = socket.socketpair()
-        with peer:
-            reader, writer = await asyncio.open_connection(sock=sock)
-            try:
-                ws = FastAsyncWebSocket(reader, writer, max_size=64)
-                reader.feed_data(prefix)
-                task = asyncio.create_task(ws.recv())
-                await asyncio.sleep(0)
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-                assert writer.is_closing() == bool(prefix)
-                if not prefix:
-                    reader.feed_data(b"\x81\x02ok")
-                    assert await ws.recv() == "ok"
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-    asyncio.run(run())
-
-
-def test_fast_ws_close_writer_aborts_on_timeout() -> None:
-    aborted = False
-
-    class _FakeTransport:
-        def abort(self) -> None:
-            nonlocal aborted
-            aborted = True
-
-    class _FakeWriter:
-        transport = _FakeTransport()
-
-        def close(self) -> None:
-            pass
-
-        async def wait_closed(self) -> None:
-            raise TimeoutError("FIN timeout")
-
-    asyncio.run(_close_writer(_FakeWriter()))  # type: ignore[arg-type]
-    assert aborted is True
-
-
-def test_fast_ws_write_lock_serializes_concurrent_drains() -> None:
-    active_drains = 0
-    max_concurrent = 0
-    written: list[bytes] = []
-
-    class _FakeWriter:
-        def write(self, data: bytes) -> None:
-            written.append(data)
-
-        async def drain(self) -> None:
-            nonlocal active_drains, max_concurrent
-            active_drains += 1
-            max_concurrent = max(max_concurrent, active_drains)
-            await asyncio.sleep(0.01)
-            active_drains -= 1
-
-    async def _run() -> None:
-        ws = FastAsyncWebSocket(asyncio.StreamReader(), _FakeWriter(), max_size=1024)  # type: ignore[arg-type]
-        await asyncio.gather(ws.send("hello"), ws.send("world"))
-
-    asyncio.run(_run())
-    assert max_concurrent == 1
-    assert len(written) == 2
+    assert _run_two_sessions(False, bundled=True) == 2
+    assert _run_two_sessions(False, bundled=False) == 2
+    assert _run_two_sessions(None, bundled=False) == 2
+    assert _run_two_sessions(None, bundled=True) == 1
+    assert _run_two_sessions(True, bundled=False) == 1

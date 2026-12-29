@@ -414,9 +414,7 @@ def _is_aborted(request: Any) -> bool:
 
 
 _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES = 16
-_REF_AUDIO_UNPACK_CACHE: OrderedDict[tuple[int, bytes], torch.Tensor] = OrderedDict()
-_REF_AUDIO_BYTES_ID_CACHE: OrderedDict[int, tuple[bytes, torch.Tensor]] = OrderedDict()
-_REF_AUDIO_BYTES_SAMPLE_CACHE: OrderedDict[tuple[int, bytes, bytes, bytes], tuple[bytes, torch.Tensor]] = OrderedDict()
+_REF_AUDIO_UNPACK_CACHE: OrderedDict[bytes, torch.Tensor] = OrderedDict()
 _REF_AUDIO_UNPACK_CACHE_LOCK = threading.Lock()
 _BOOL_TRUE = torch.tensor(True, dtype=torch.bool)
 _BOOL_FALSE = torch.tensor(False, dtype=torch.bool)
@@ -429,39 +427,10 @@ def _unpack_ref_audio_cached(value: object) -> object:
     """Cache deserialized packed ref-audio tensors across concurrent first chunks."""
     if not isinstance(value, bytes) or len(value) <= 1024:
         return unpack_handoff_tensor(value)
-    obj_id = id(value)
-    nbytes = len(value)
-    mid = nbytes >> 1
-    sample_key = (nbytes, value[:64], value[mid : mid + 64], value[-64:])
     with _REF_AUDIO_UNPACK_CACHE_LOCK:
-        id_hit = _REF_AUDIO_BYTES_ID_CACHE.get(obj_id)
-        if id_hit is not None and id_hit[0] is value:
-            _REF_AUDIO_BYTES_ID_CACHE.move_to_end(obj_id)
-            return id_hit[1]
-        sample_hit = _REF_AUDIO_BYTES_SAMPLE_CACHE.get(sample_key)
-    # Verify exact byte-for-byte equality outside the lock (~10 us memcmp vs ~350 us sha256).
-    if sample_hit is not None and sample_hit[0] == value:
-        with _REF_AUDIO_UNPACK_CACHE_LOCK:
-            if sample_key in _REF_AUDIO_BYTES_SAMPLE_CACHE:
-                _REF_AUDIO_BYTES_SAMPLE_CACHE.move_to_end(sample_key)
-            _REF_AUDIO_BYTES_ID_CACHE[obj_id] = (value, sample_hit[1])
-            _REF_AUDIO_BYTES_ID_CACHE.move_to_end(obj_id)
-            while len(_REF_AUDIO_BYTES_ID_CACHE) > _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES * 2:
-                _REF_AUDIO_BYTES_ID_CACHE.popitem(last=False)
-        return sample_hit[1]
-    cache_key = (nbytes, hashlib.sha256(value).digest())
-    with _REF_AUDIO_UNPACK_CACHE_LOCK:
-        cached = _REF_AUDIO_UNPACK_CACHE.get(cache_key)
+        cached = _REF_AUDIO_UNPACK_CACHE.get(value)
         if cached is not None:
-            _REF_AUDIO_UNPACK_CACHE.move_to_end(cache_key)
-            _REF_AUDIO_BYTES_SAMPLE_CACHE[sample_key] = (value, cached)
-            _REF_AUDIO_BYTES_SAMPLE_CACHE.move_to_end(sample_key)
-            while len(_REF_AUDIO_BYTES_SAMPLE_CACHE) > _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES:
-                _REF_AUDIO_BYTES_SAMPLE_CACHE.popitem(last=False)
-            _REF_AUDIO_BYTES_ID_CACHE[obj_id] = (value, cached)
-            _REF_AUDIO_BYTES_ID_CACHE.move_to_end(obj_id)
-            while len(_REF_AUDIO_BYTES_ID_CACHE) > _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES * 2:
-                _REF_AUDIO_BYTES_ID_CACHE.popitem(last=False)
+            _REF_AUDIO_UNPACK_CACHE.move_to_end(value)
             return cached
     with torch.inference_mode(False):
         unpacked = unpack_handoff_tensor(value)
@@ -469,18 +438,10 @@ def _unpack_ref_audio_cached(value: object) -> object:
         with torch.inference_mode(False):
             normalized = unpacked.reshape(-1).contiguous()
         with _REF_AUDIO_UNPACK_CACHE_LOCK:
-            _REF_AUDIO_UNPACK_CACHE[cache_key] = normalized
-            _REF_AUDIO_UNPACK_CACHE.move_to_end(cache_key)
+            _REF_AUDIO_UNPACK_CACHE[value] = normalized
+            _REF_AUDIO_UNPACK_CACHE.move_to_end(value)
             while len(_REF_AUDIO_UNPACK_CACHE) > _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES:
                 _REF_AUDIO_UNPACK_CACHE.popitem(last=False)
-            _REF_AUDIO_BYTES_SAMPLE_CACHE[sample_key] = (value, normalized)
-            _REF_AUDIO_BYTES_SAMPLE_CACHE.move_to_end(sample_key)
-            while len(_REF_AUDIO_BYTES_SAMPLE_CACHE) > _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES:
-                _REF_AUDIO_BYTES_SAMPLE_CACHE.popitem(last=False)
-            _REF_AUDIO_BYTES_ID_CACHE[obj_id] = (value, normalized)
-            _REF_AUDIO_BYTES_ID_CACHE.move_to_end(obj_id)
-            while len(_REF_AUDIO_BYTES_ID_CACHE) > _REF_AUDIO_UNPACK_CACHE_MAX_ENTRIES * 2:
-                _REF_AUDIO_BYTES_ID_CACHE.popitem(last=False)
         return normalized
     return unpacked
 
@@ -715,16 +676,12 @@ def tts2code2wav_async_chunk(
         output_codes = []
     state["codec_end"] = codec_end
     code_flat_numel = len(output_codes)
-    final_text_only = False
     if native_duplex and (code_flat_numel > 0 or (unit_aligned and last_chunk) or (text_without_audio and finished)):
         if pending_text_utf8:
             segment_text_utf8 = torch.frombuffer(bytearray(pending_text_utf8), dtype=torch.uint8)
             pending_text_utf8.clear()
         else:
             segment_text_utf8 = _EMPTY_U8_CPU
-        # A unit-aligned turn can end on units that carry text but no codes.
-        # Flag that text so Code2Wav keeps it instead of dropping a placeholder.
-        final_text_only = bool(unit_aligned and last_chunk and not code_flat_numel and segment_text_utf8.numel())
     elif native_duplex and unit_aligned:
         # Hold text from a unit without codes until codes or the turn end arrive.
         segment_text_utf8 = None
@@ -792,7 +749,7 @@ def tts2code2wav_async_chunk(
             llm_output_text_utf8=segment_text_utf8,
             tts_is_last_chunk=flush_pending,
             turn_end=(live_turn_end if live else turn_end) and last_chunk,
-            text_without_audio=text_without_audio or final_text_only,
+            text_without_audio=text_without_audio,
             replace_runtime_additional_information=True,
             ref_audio_sr=ref_audio_sr,
         ),

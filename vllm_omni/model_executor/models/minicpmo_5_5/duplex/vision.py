@@ -414,31 +414,6 @@ def resize_and_pack_chw_u8_batch_to_bf16_patches(
     )
 
 
-def prepare_frame_u8(frame: Image.Image) -> dict:
-    """Resize RGB frame with exact PIL bicubic and defer BF16 LUT+patch packing to GPU."""
-    rows, cols = frame_grid(*frame.size)
-    patch = 14
-    rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
-    image = rgb.resize((cols * patch, rows * patch), Image.Resampling.BICUBIC)
-    rgb_u8 = torch.from_numpy(np.array(image, dtype=np.uint8))
-    grid = torch.tensor([[rows, cols]], dtype=torch.long)
-    return {"rgb_u8": rgb_u8, "tgt_sizes": [grid]}
-
-
-def unpack_rgb_u8_batch_to_bf16_patches(
-    rgb_u8_batch: torch.Tensor, rows: int, cols: int, lut: torch.Tensor, patch: int = 14
-) -> torch.Tensor:
-    """Unpack ``[B, rows*patch, cols*patch, 3]`` bytes to ``[B, 3, patch, rows*cols*patch]`` in the LUT dtype."""
-    batch = int(rgb_u8_batch.shape[0])
-    return (
-        lut[rgb_u8_batch.int()]
-        .reshape(batch, rows, patch, cols, patch, 3)
-        .permute(0, 5, 2, 1, 3, 4)
-        .reshape(batch, 3, patch, -1)
-        .contiguous()
-    )
-
-
 def resize_rgb(pixels: torch.Tensor, height: int, width: int, filters: tuple[torch.Tensor, ...]) -> torch.Tensor:
     axes = iter(filters)
     for dim, target in ((1, width), (0, height)):

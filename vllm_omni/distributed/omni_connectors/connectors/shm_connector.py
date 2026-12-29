@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 import uuid
-import weakref
 from collections import OrderedDict
 from multiprocessing import shared_memory as shm_pkg
 from typing import Any
@@ -23,180 +22,6 @@ from ..utils.serialization import OmniSerde
 from .base import OmniConnectorBase, PermanentTransferError
 
 logger = get_connector_logger(__name__)
-
-_VERIFIED_F32_DIGEST_LOCK = threading.RLock()
-_VERIFIED_F32_DIGESTS: OrderedDict[int, tuple[weakref.ref[Any], int, int, int, bytes, bytes]] = OrderedDict()
-_VERIFIED_F32_DIGESTS_BY_ADDR: OrderedDict[tuple[int, int], tuple[weakref.ref[Any], int, int, int, bytes, bytes]] = (
-    OrderedDict()
-)
-_VERIFIED_F32_OWNER_KEYS: dict[int, set[tuple[int, int]]] = {}
-_VERIFIED_F32_OWNER_WREFS: dict[int, weakref.ref[Any]] = {}
-_VERIFIED_F32_DIGEST_MAX = 256
-_WEAKREF_ARRAY_CLS: Any = None
-
-
-def _get_weakref_array_cls() -> Any:
-    global _WEAKREF_ARRAY_CLS
-    if _WEAKREF_ARRAY_CLS is None:
-        import numpy as np
-
-        class _WeakRefArray(np.ndarray):
-            """Minimal ndarray subclass supporting weakref for ABA-free slab tracking."""
-
-        _WEAKREF_ARRAY_CLS = _WeakRefArray
-    return _WEAKREF_ARRAY_CLS
-
-
-def _evict_verified_f32_digest(obj_id: int, ref: weakref.ref[Any]) -> None:
-    with _VERIFIED_F32_DIGEST_LOCK:
-        entry = _VERIFIED_F32_DIGESTS.get(obj_id)
-        if entry is not None and entry[0] is ref:
-            _VERIFIED_F32_DIGESTS.pop(obj_id, None)
-
-
-def _evict_verified_f32_owner(owner_id: int, ref: weakref.ref[Any]) -> None:
-    with _VERIFIED_F32_DIGEST_LOCK:
-        if _VERIFIED_F32_OWNER_WREFS.get(owner_id) is not ref:
-            return
-        _VERIFIED_F32_OWNER_WREFS.pop(owner_id, None)
-        keys = _VERIFIED_F32_OWNER_KEYS.pop(owner_id, ())
-        for addr_key in keys:
-            entry = _VERIFIED_F32_DIGESTS_BY_ADDR.get(addr_key)
-            if entry is not None and entry[0] is ref:
-                _VERIFIED_F32_DIGESTS_BY_ADDR.pop(addr_key, None)
-
-
-def register_verified_f32_digest(
-    tensor: Any,
-    digest_bytes: bytes,
-    *,
-    _owner: Any = None,
-    _raw_bytes: bytes | None = None,
-) -> None:
-    """Associate a verified SHA-256 digest with a freshly materialized CPU float32 1D tensor."""
-    if len(digest_bytes) != 32:
-        return
-    try:
-        if (
-            tensor.device.type != "cpu"
-            or str(tensor.dtype) != "torch.float32"
-            or tensor.ndim != 1
-            or not tensor.is_contiguous()
-            or tensor.numel() == 0
-            or tensor.is_inference()
-        ):
-            return
-        obj_id = id(tensor)
-        ptr = int(tensor.data_ptr())
-        ver = int(tensor._version)
-        numel = int(tensor.numel())
-        expected_raw = (
-            _raw_bytes
-            if (_raw_bytes is not None and len(_raw_bytes) == numel * 4)
-            else bytes(memoryview(tensor.detach().numpy()).cast("B"))
-        )
-
-        def _on_tensor_gc(_ref: Any, oid: int = obj_id) -> None:
-            _evict_verified_f32_digest(oid, _ref)
-
-        wref = weakref.ref(tensor, _on_tensor_gc)
-        owner = tensor if _owner is None else _owner
-        owner_id = id(owner)
-    except Exception:
-        return
-    addr_key = (ptr, numel)
-    with _VERIFIED_F32_DIGEST_LOCK:
-        _VERIFIED_F32_DIGESTS[obj_id] = (wref, ptr, ver, numel, expected_raw, digest_bytes)
-        _VERIFIED_F32_DIGESTS.move_to_end(obj_id)
-        while len(_VERIFIED_F32_DIGESTS) > _VERIFIED_F32_DIGEST_MAX:
-            _VERIFIED_F32_DIGESTS.popitem(last=False)
-        owner_wref = _VERIFIED_F32_OWNER_WREFS.get(owner_id)
-        if owner_wref is None or owner_wref() is not owner:
-            try:
-
-                def _on_owner_gc(_ref: Any, oid: int = owner_id) -> None:
-                    _evict_verified_f32_owner(oid, _ref)
-
-                owner_wref = weakref.ref(owner, _on_owner_gc)
-            except TypeError:
-                owner_wref = None
-            if owner_wref is not None:
-                _VERIFIED_F32_OWNER_WREFS[owner_id] = owner_wref
-                _VERIFIED_F32_OWNER_KEYS[owner_id] = set()
-        if owner_wref is not None:
-            _VERIFIED_F32_DIGESTS_BY_ADDR[addr_key] = (owner_wref, ptr, ver, numel, expected_raw, digest_bytes)
-            _VERIFIED_F32_DIGESTS_BY_ADDR.move_to_end(addr_key)
-            _VERIFIED_F32_OWNER_KEYS.setdefault(owner_id, set()).add(addr_key)
-            while len(_VERIFIED_F32_DIGESTS_BY_ADDR) > _VERIFIED_F32_DIGEST_MAX:
-                ev_key, ev_entry = _VERIFIED_F32_DIGESTS_BY_ADDR.popitem(last=False)
-                ev_owner = ev_entry[0]()
-                if ev_owner is not None:
-                    ev_oid = id(ev_owner)
-                    ev_set = _VERIFIED_F32_OWNER_KEYS.get(ev_oid)
-                    if ev_set is not None:
-                        ev_set.discard(ev_key)
-                        if not ev_set:
-                            _VERIFIED_F32_OWNER_KEYS.pop(ev_oid, None)
-                            _VERIFIED_F32_OWNER_WREFS.pop(ev_oid, None)
-
-
-def lookup_verified_f32_digest(tensor: Any) -> bytes | None:
-    """Return the cached 32-byte SHA-256 digest if ``tensor`` is byte-identical since registration.
-
-    Survives ``tensor.detach()`` by matching the ABA-safe ``(data_ptr, numel)``
-    slab entry while its backing allocation owner remains alive and verifies full
-    byte-for-byte equality via CPython's C ``memcmp`` over ``memoryview``.
-    """
-    try:
-        if (
-            tensor.device.type != "cpu"
-            or str(tensor.dtype) != "torch.float32"
-            or tensor.ndim != 1
-            or not tensor.is_contiguous()
-            or tensor.numel() == 0
-            or tensor.is_inference()
-        ):
-            return None
-        obj_id = id(tensor)
-        ptr = int(tensor.data_ptr())
-        ver = int(tensor._version)
-        numel = int(tensor.numel())
-        addr_key = (ptr, numel)
-        by_addr = False
-        with _VERIFIED_F32_DIGEST_LOCK:
-            entry = _VERIFIED_F32_DIGESTS.get(obj_id)
-            if entry is not None:
-                wref, e_ptr, e_ver, e_numel, expected_raw, digest_bytes = entry
-                if wref() is not tensor or ptr != e_ptr or ver != e_ver or numel != e_numel:
-                    _VERIFIED_F32_DIGESTS.pop(obj_id, None)
-                    entry = None
-                else:
-                    _VERIFIED_F32_DIGESTS.move_to_end(obj_id)
-            if entry is None:
-                entry = _VERIFIED_F32_DIGESTS_BY_ADDR.get(addr_key)
-                if entry is None:
-                    return None
-                by_addr = True
-                wref, e_ptr, e_ver, e_numel, expected_raw, digest_bytes = entry
-                if wref() is None or ptr != e_ptr or ver != e_ver or numel != e_numel:
-                    _VERIFIED_F32_DIGESTS_BY_ADDR.pop(addr_key, None)
-                    return None
-                _VERIFIED_F32_DIGESTS_BY_ADDR.move_to_end(addr_key)
-        cur_mv = memoryview(tensor.detach().numpy()).cast("B")
-        if cur_mv != memoryview(expected_raw):
-            with _VERIFIED_F32_DIGEST_LOCK:
-                if by_addr:
-                    if _VERIFIED_F32_DIGESTS_BY_ADDR.get(addr_key) is entry:
-                        _VERIFIED_F32_DIGESTS_BY_ADDR.pop(addr_key, None)
-                elif _VERIFIED_F32_DIGESTS.get(obj_id) is entry:
-                    _VERIFIED_F32_DIGESTS.pop(obj_id, None)
-                addr_entry = _VERIFIED_F32_DIGESTS_BY_ADDR.get(addr_key)
-                if addr_entry is not None and addr_entry[1] == ptr and addr_entry[3] == numel:
-                    _VERIFIED_F32_DIGESTS_BY_ADDR.pop(addr_key, None)
-            return None
-        return digest_bytes
-    except Exception:
-        return None
 
 
 def _wakeup_enabled() -> bool:
@@ -712,32 +537,24 @@ class SharedMemoryConnector(OmniConnectorBase):
         new_data["codes"] = new_codes
         return new_data
 
-    def _alloc_ref_f32_from_slab_with_owner(self, raw: bytes, numel: int) -> tuple[Any, Any]:
-        """Copy an interned float32 ref blob into an owned, non-overlapping mutable tensor.
-
-        Allocates from a pre-faulted 16 MiB weakrefable bump slab so simultaneous
-        C=32 first-chunk bursts avoid per-request Linux ``mmap()`` + page-fault
-        storms while every returned tensor keeps its own disjoint, 64B-aligned
-        mutable slice and ABA-free digest lifetime tracking across ``.detach()``.
-        """
+    def _alloc_ref_f32_from_slab(self, raw: bytes, numel: int) -> Any:
+        """Copy an interned float32 ref blob into an owned, non-overlapping mutable tensor."""
         import numpy as np
         import torch
 
         if numel == 0:
             with torch.inference_mode(False):
-                empty = torch.empty(0, dtype=torch.float32)
-                return empty, empty
-        weak_cls = _get_weakref_array_cls()
+                return torch.empty(0, dtype=torch.float32)
         if numel > (self._REF_F32_SLAB_ELEMS // 2):
-            arr = np.frombuffer(raw, dtype=np.float32).copy().view(weak_cls)
+            arr = np.frombuffer(raw, dtype=np.float32).copy()
             with torch.inference_mode(False):
-                return torch.from_numpy(arr), arr
+                return torch.from_numpy(arr)
         align_mask = self._REF_F32_SLAB_ALIGN - 1
         with self._blob_lock:
             slab = self._ref_f32_slab
             off = self._ref_f32_slab_off
             if slab is None or off + numel > self._REF_F32_SLAB_ELEMS:
-                slab = np.empty(self._REF_F32_SLAB_ELEMS, dtype=np.float32).view(weak_cls)
+                slab = np.empty(self._REF_F32_SLAB_ELEMS, dtype=np.float32)
                 # Pre-fault every 4 KiB page once per 16 MiB slab.
                 slab.view(np.uint8)[::4096] = 0
                 self._ref_f32_slab = slab
@@ -746,11 +563,7 @@ class SharedMemoryConnector(OmniConnectorBase):
             self._ref_f32_slab_off = (off + numel + align_mask) & ~align_mask
         np.copyto(view, np.frombuffer(raw, dtype=np.float32))
         with torch.inference_mode(False):
-            return torch.from_numpy(view), slab
-
-    def _alloc_ref_f32_from_slab(self, raw: bytes, numel: int) -> Any:
-        tensor, _ = self._alloc_ref_f32_from_slab_with_owner(raw, numel)
-        return tensor
+            return torch.from_numpy(view)
 
     def _resolve_ref_blob(self, obj: Any) -> Any:
         """Restore an interned ``codes.ref`` blob handle to owned bytes/tensor."""
@@ -808,9 +621,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         if kind == "bytes":
             codes["ref"] = raw
         else:
-            ref_tensor, owner = self._alloc_ref_f32_from_slab_with_owner(raw, numel)
-            register_verified_f32_digest(ref_tensor, digest_bytes, _owner=owner, _raw_bytes=raw)
-            codes["ref"] = ref_tensor
+            codes["ref"] = self._alloc_ref_f32_from_slab(raw, numel)
         return obj
 
     def _publish_atomic(self, name: str, payload: memoryview) -> None:

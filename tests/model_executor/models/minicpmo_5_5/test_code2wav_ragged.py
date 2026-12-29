@@ -16,94 +16,112 @@ from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import CausalVocoder
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_decode_batch_ragged_flow_merges_mixed_cache_and_terminal_rows(monkeypatch):
-    cfm_calls: list[list[int]] = []
+class _DummyFlowBackend:
+    _flow_cache_suffix = 100
 
-    class DummyFlowBackend:
-        _flow_cache_suffix = 100
+    def __init__(self, *, cfm_calls: list[list[int]] | None = None, att_cache: object | None = None):
+        self._cfm_calls = cfm_calls
+        self._att_cache = att_cache
 
-        def _whole_euler_ragged_active(self) -> bool:
-            return True
+    def _whole_euler_ragged_active(self) -> bool:
+        return True
 
-        def _autocast(self, device):
-            return nullcontext()
+    def _autocast(self, device):
+        return nullcontext()
 
-        def prepare_prompt(self, cache_id, wav):
-            return SimpleNamespace(cache_key=(cache_id, wav), mels=torch.zeros(1, 300, 80))
+    def prepare_prompt(self, cache_id, wav):
+        return SimpleNamespace(cache_key=(cache_id, wav), mels=torch.zeros(1, 300, 80))
 
-        def setup_batch(self, features, n):
-            return [
-                SimpleNamespace(
-                    flow_cache={
-                        "conformer_cnn_cache": torch.zeros(1, 4, 2),
-                        "conformer_att_cache": torch.zeros(2, 1, 2, 10, 4),
-                        "estimator_cnn_cache": torch.zeros(1, 1, 2, 4),
-                        "estimator_att_cache": torch.zeros(1, 1, 2, 2, 1, 300, 4),
-                    }
-                )
-                for _ in range(n)
-            ]
+    def setup_batch(self, features, n):
+        return [
+            SimpleNamespace(
+                flow_cache={
+                    "conformer_cnn_cache": torch.zeros(1, 4, 2),
+                    "conformer_att_cache": torch.zeros(2, 1, 2, 10, 4),
+                    "estimator_cnn_cache": torch.zeros(1, 1, 2, 4),
+                    "estimator_att_cache": (
+                        self._att_cache if self._att_cache is not None else torch.zeros(1, 1, 2, 2, 1, 300, 4)
+                    ),
+                }
+            )
+            for _ in range(n)
+        ]
 
-        def _graph_encode(self, tokens, states, copy_outputs=False):
-            return None
+    def _graph_encode(self, tokens, states, copy_outputs=False):
+        return None
 
-        def _encode_chunk(self, tokens, *, last_chunk, cnn_cache, att_cache, precaptured_checked=False):
-            b, t = tokens.shape
-            mel_t = t * 2 if last_chunk else (t - 3) * 2
-            return torch.ones(b, mel_t, 80), cnn_cache.clone(), att_cache.clone()
+    def _encode_chunk(self, tokens, *, last_chunk, cnn_cache, att_cache, precaptured_checked=False):
+        b, t = tokens.shape
+        mel_t = t * 2 if last_chunk else (t - 3) * 2
+        return torch.ones(b, mel_t, 80), cnn_cache.clone(), att_cache.clone()
 
-        def _batch_conditioning(self, features, batch_size):
-            return [300] * batch_size, torch.zeros(batch_size, 80)
+    def _batch_conditioning(self, features, batch_size):
+        return [300] * batch_size, torch.zeros(batch_size, 80)
 
-        def _stack_flow_cache(self, states, *, include_conformer=True):
-            return {
-                "estimator_cnn_cache": torch.cat([s.flow_cache["estimator_cnn_cache"] for s in states], dim=2),
-            }
+    def _stack_flow_cache(self, states, *, include_conformer=True):
+        return {"estimator_cnn_cache": torch.cat([s.flow_cache["estimator_cnn_cache"] for s in states], dim=2)}
 
-        def _decode_cfm(self, hidden_t, spk, cond, *, cnn_cache, att_cache, valid_lengths=None, **kwargs):
-            cfm_calls.append(list(valid_lengths or []))
-            b = int(hidden_t.shape[0])
-            return hidden_t.clone(), torch.zeros(1, 1, 2 * b, 4), list(att_cache)
+    def _decode_cfm(self, hidden_t, spk, cond, *, cnn_cache, att_cache, valid_lengths=None, **kwargs):
+        if self._cfm_calls is not None:
+            self._cfm_calls.append(list(valid_lengths or []))
+        b = int(hidden_t.shape[0])
+        return hidden_t.clone(), torch.zeros(1, 1, 2 * b, 4), list(att_cache)
 
-        def _trim_conformer_cache(self, att, prompt_len):
-            return att
+    def _trim_conformer_cache(self, att, prompt_len):
+        return att
 
-    class DummyBoundedVocoder:
-        block_frames = 64
-        hop = 480
-        f0_left = 0
-        f0_right = 0
-        history = 0
-        decoder_right = 0
-        model = SimpleNamespace(conv_pre=SimpleNamespace(weight=torch.zeros(1), in_channels=80), nb_harmonics=8)
 
-        def stream(self, mel, finalize=False):
-            return torch.ones(1, int(mel.shape[-1]) * 480)
+class _DummyBoundedVocoder:
+    block_frames = 64
+    hop = 480
+    f0_left = 0
+    f0_right = 0
+    history = 0
+    decoder_right = 0
+    model = SimpleNamespace(conv_pre=SimpleNamespace(weight=torch.zeros(1), in_channels=80), nb_harmonics=8)
 
+    def stream(self, mel, finalize=False):
+        return torch.ones(1, int(mel.shape[-1]) * 480)
+
+
+def _make_ragged_backend(
+    monkeypatch,
+    *,
+    flow_backend: _DummyFlowBackend,
+    silence_prefix: bool = True,
+    patch_tensor: bool = True,
+) -> CausalVocoder:
     backend = CausalVocoder.__new__(CausalVocoder)
-    backend.silence_prefix = True
+    backend.silence_prefix = silence_prefix
     backend.early_first_packet = False
     backend._max_graph_batch = 16
-    backend._flow_backend = DummyFlowBackend()
+    backend._flow_backend = flow_backend
     fake_cuda_dev = torch.device("cuda", 0)
     backend.decoder = SimpleNamespace(
         flow=SimpleNamespace(pre_lookahead_len=3, parameters=lambda: iter([SimpleNamespace(device=fake_cuda_dev)])),
-        bounded_vocoder=DummyBoundedVocoder(),
+        bounded_vocoder=_DummyBoundedVocoder(),
         source_cache_len=0,
         hop_samples=480,
         prefix_wave_notch=None,
     )
+    if patch_tensor:
+        orig_tensor = torch.tensor
+
+        def fake_tensor(data, *args, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return orig_tensor(data, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "tensor", fake_tensor)
+        monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
+    return backend
+
+
+def test_decode_batch_ragged_flow_merges_mixed_cache_and_terminal_rows(monkeypatch):
+    cfm_calls: list[list[int]] = []
+    backend = _make_ragged_backend(monkeypatch, flow_backend=_DummyFlowBackend(cfm_calls=cfm_calls))
     monkeypatch.setattr(c2w, "_trim_streaming_cache", lambda att, p, s: att)
     monkeypatch.setattr(c2w, "_batched_vocode_nonfinal", lambda *a, **k: None)
     monkeypatch.setattr(c2w, "_batched_vocode_final", lambda *a, **k: None)
-    orig_tensor = torch.tensor
-
-    def fake_tensor(data, *args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return orig_tensor(data, *args, **kwargs)
-
-    monkeypatch.setattr(torch, "tensor", fake_tensor)
-    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
 
     prev_cache = {
         "conformer_cnn_cache": torch.zeros(1, 4, 2),
@@ -147,65 +165,8 @@ def test_decode_batch_ragged_flow_merges_mixed_cache_and_terminal_rows(monkeypat
 
 def test_decode_batch_homogeneous_terminal_rows_keep_exact_path(monkeypatch):
     exact_calls: list[bool] = []
-
-    class DummyFlowBackend:
-        _flow_cache_suffix = 100
-
-        def _whole_euler_ragged_active(self) -> bool:
-            return True
-
-        def _autocast(self, device):
-            return nullcontext()
-
-        def prepare_prompt(self, cache_id, wav):
-            return SimpleNamespace(cache_key=(cache_id, wav), mels=torch.zeros(1, 300, 80))
-
-        def setup_batch(self, features, n):
-            cache = {
-                "conformer_cnn_cache": torch.zeros(1, 4, 2),
-                "conformer_att_cache": torch.zeros(2, 1, 2, 10, 4),
-                "estimator_cnn_cache": torch.zeros(1, 1, 2, 4),
-                "estimator_att_cache": torch.zeros(1, 1, 2, 2, 1, 300, 4),
-            }
-            return [SimpleNamespace(flow_cache=cache) for _ in range(n)]
-
-        def _batch_conditioning(self, features, batch_size):
-            return [300] * batch_size, torch.zeros(batch_size, 80)
-
-    class DummyBoundedVocoder:
-        block_frames = 64
-        hop = 480
-        f0_left = 0
-        f0_right = 0
-        history = 0
-        decoder_right = 0
-        model = SimpleNamespace(conv_pre=SimpleNamespace(weight=torch.zeros(1), in_channels=80), nb_harmonics=8)
-
-        def stream(self, mel, finalize=False):
-            return torch.ones(1, int(mel.shape[-1]) * 480)
-
-    backend = CausalVocoder.__new__(CausalVocoder)
-    backend.silence_prefix = True
-    backend.early_first_packet = False
-    backend._max_graph_batch = 16
-    backend._flow_backend = DummyFlowBackend()
-    fake_cuda_dev = torch.device("cuda", 0)
-    backend.decoder = SimpleNamespace(
-        flow=SimpleNamespace(pre_lookahead_len=3, parameters=lambda: iter([SimpleNamespace(device=fake_cuda_dev)])),
-        bounded_vocoder=DummyBoundedVocoder(),
-        source_cache_len=0,
-        hop_samples=480,
-        prefix_wave_notch=None,
-    )
+    backend = _make_ragged_backend(monkeypatch, flow_backend=_DummyFlowBackend())
     monkeypatch.setattr(c2w, "_batched_vocode_final", lambda *a, **k: None)
-    orig_tensor = torch.tensor
-
-    def fake_tensor(data, *args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return orig_tensor(data, *args, **kwargs)
-
-    monkeypatch.setattr(torch, "tensor", fake_tensor)
-    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **k: self)
 
     def run_exact(flow_backend, tokens, features, states, *, last_chunk):
         exact_calls.append(last_chunk)
@@ -249,39 +210,11 @@ def test_decode_batch_ragged_flow_error_restores_resident_layout(monkeypatch):
     handle.slot = 0
     handle.layout = [1]
 
-    class DummyFlowBackend:
-        _flow_cache_suffix = 100
-
-        def _whole_euler_ragged_active(self) -> bool:
-            return True
-
-        def prepare_prompt(self, cache_id, wav):
-            return SimpleNamespace(cache_key=(cache_id, wav), mels=torch.zeros(1, 300, 80))
-
-        def setup_batch(self, features, n):
-            cache = {
-                "conformer_cnn_cache": torch.zeros(1, 4, 2),
-                "conformer_att_cache": torch.zeros(2, 1, 2, 10, 4),
-                "estimator_cnn_cache": torch.zeros(1, 1, 2, 4),
-                "estimator_att_cache": handle,
-            }
-            return [SimpleNamespace(flow_cache=cache) for _ in range(n)]
-
-    class DummyBoundedVocoder:
-        model = SimpleNamespace(conv_pre=SimpleNamespace(weight=torch.zeros(1), in_channels=80), nb_harmonics=8)
-
-    backend = CausalVocoder.__new__(CausalVocoder)
-    backend.silence_prefix = False
-    backend.early_first_packet = False
-    backend._max_graph_batch = 16
-    backend._flow_backend = DummyFlowBackend()
-    fake_cuda_dev = torch.device("cuda", 0)
-    backend.decoder = SimpleNamespace(
-        flow=SimpleNamespace(pre_lookahead_len=3, parameters=lambda: iter([SimpleNamespace(device=fake_cuda_dev)])),
-        bounded_vocoder=DummyBoundedVocoder(),
-        source_cache_len=0,
-        hop_samples=480,
-        prefix_wave_notch=None,
+    backend = _make_ragged_backend(
+        monkeypatch,
+        flow_backend=_DummyFlowBackend(att_cache=handle),
+        silence_prefix=False,
+        patch_tensor=False,
     )
 
     def fail_ragged(flow_backend, sub_codes, sub_rows, sub_last, *, device):

@@ -745,7 +745,7 @@ async def resolve_default_ref_audio(
     raw_revision = getattr(model_config, "revision", None)
     revision = raw_revision if isinstance(raw_revision, str) else None
     if _load_default_ref_audio is _ORIG_LOAD_DEFAULT_REF_AUDIO:
-        key = (model_ref, revision)
+        key = (model_ref, revision, prompt_names)
         with _DEFAULT_REF_CACHE_LOCK:
             cached = _DEFAULT_REF_CACHE.get(key)
             if cached is not None:

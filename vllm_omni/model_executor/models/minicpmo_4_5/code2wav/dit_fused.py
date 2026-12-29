@@ -365,7 +365,7 @@ def _attention(
         from .cfm_attention import run_cfm_sdpa_plan
 
         # prepare_cfm_sdpa_plan already built active_rows/sdpa_mask for this step.
-        out = run_cfm_sdpa_plan(q, keys, values, rows, sdpa_plan, refresh_mask=False, q_scattered=direct_qpool)
+        out = run_cfm_sdpa_plan(q, keys, values, rows, sdpa_plan)
     elif rows is not None or (
         kv.is_cuda
         and kv.dtype == q.dtype

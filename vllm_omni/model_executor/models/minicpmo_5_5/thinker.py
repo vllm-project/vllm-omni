@@ -189,44 +189,7 @@ class _DuplexVisionStaticGraphCache:
     def seal(self) -> None:
         self._sealed = True
 
-    def _replay_single(
-        self,
-        all_pixels: torch.Tensor,
-        *,
-        dev_idx: int,
-        h0: int,
-        w0: int,
-        mode: str,
-    ) -> torch.Tensor | None:
-        key = (
-            dev_idx,
-            all_pixels.dtype,
-            mode,
-            int(all_pixels.shape[0]),
-            int(h0),
-            int(w0),
-            int(all_pixels.shape[-1]),
-        )
-        caller_stream = torch.cuda.current_stream(all_pixels.device)
-        with self._lock:
-            entry = self._graphs.get(key)
-            if entry is None:
-                return None
-            graph, static_pixels, _static_mask, _static_tgt, static_out, done_event = entry
-            stream = self._streams[dev_idx]
-            stream.wait_stream(caller_stream)
-            stream.wait_event(done_event)
-            all_pixels.record_stream(stream)
-            with torch.cuda.stream(stream):
-                static_pixels.copy_(all_pixels)
-                graph.replay()
-                out = static_out.clone()
-                done_event.record(stream)
-            out.record_stream(caller_stream)
-            caller_stream.wait_event(done_event)
-        return out
-
-    def _replay_padded(
+    def _replay_bucket(
         self,
         all_pixels: torch.Tensor,
         *,
@@ -237,17 +200,9 @@ class _DuplexVisionStaticGraphCache:
         mode: str,
     ) -> torch.Tensor | None:
         batch_size = int(all_pixels.shape[0])
-        if batch_size <= 0 or batch_size >= bucket:
+        if batch_size <= 0 or batch_size > bucket:
             return None
-        key = (
-            dev_idx,
-            all_pixels.dtype,
-            mode,
-            int(bucket),
-            int(h0),
-            int(w0),
-            int(all_pixels.shape[-1]),
-        )
+        key = (dev_idx, all_pixels.dtype, mode, int(bucket), int(h0), int(w0), int(all_pixels.shape[-1]))
         caller_stream = torch.cuda.current_stream(all_pixels.device)
         with self._lock:
             entry = self._graphs.get(key)
@@ -259,14 +214,33 @@ class _DuplexVisionStaticGraphCache:
             stream.wait_event(done_event)
             all_pixels.record_stream(stream)
             with torch.cuda.stream(stream):
-                static_pixels[:batch_size].copy_(all_pixels)
-                static_pixels[batch_size:].zero_()
-                graph.replay()
-                out = static_out[:batch_size].clone()
+                if batch_size == bucket:
+                    static_pixels.copy_(all_pixels)
+                    graph.replay()
+                    out = static_out.clone()
+                else:
+                    static_pixels[:batch_size].copy_(all_pixels)
+                    static_pixels[batch_size:].zero_()
+                    graph.replay()
+                    out = static_out[:batch_size].clone()
                 done_event.record(stream)
             out.record_stream(caller_stream)
             caller_stream.wait_event(done_event)
         return out
+
+    def _replay_single(
+        self, all_pixels: torch.Tensor, *, dev_idx: int, h0: int, w0: int, mode: str
+    ) -> torch.Tensor | None:
+        return self._replay_bucket(
+            all_pixels, bucket=int(all_pixels.shape[0]), dev_idx=dev_idx, h0=h0, w0=w0, mode=mode
+        )
+
+    def _replay_padded(
+        self, all_pixels: torch.Tensor, *, bucket: int, dev_idx: int, h0: int, w0: int, mode: str
+    ) -> torch.Tensor | None:
+        if int(all_pixels.shape[0]) >= bucket:
+            return None
+        return self._replay_bucket(all_pixels, bucket=bucket, dev_idx=dev_idx, h0=h0, w0=w0, mode=mode)
 
     @torch.no_grad()
     def try_replay(
@@ -1688,45 +1662,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         hidden = hidden_states.text_hidden_states if isinstance(hidden_states, OmniOutput) else hidden_states
         if not isinstance(hidden, torch.Tensor) or hidden.ndim != 2:
             return None
-        logits_indices = getattr(input_batch, "logits_indices", None)
-        if (
-            not isinstance(logits_indices, torch.Tensor)
-            or logits_indices.shape != (len(rows),)
-            or logits_indices.dtype not in (torch.int32, torch.int64)
-            or logits_indices.device != hidden.device
-        ):
-            return None
         if any(getattr(row, "action_capture", None) is not None for row in rows):
-            return None
-        lm_head = getattr(self, "lm_head", None)
-        weight = getattr(lm_head, "weight", None)
-        if (
-            not isinstance(weight, torch.Tensor)
-            or weight.ndim != 2
-            or weight.shape[1] != hidden.shape[1]
-            or weight.device != hidden.device
-            or weight.dtype != hidden.dtype
-            or getattr(getattr(self, "vllm_config", None), "lora_config", None) is not None
-            or getattr(lm_head, "tp_size", 1) != 1
-            or getattr(lm_head, "bias", None) is not None
-            or getattr(lm_head, "quant_config", None) is not None
-        ):
-            return None
-        lang_model = getattr(self.thinker, "language_model", None)
-        lp = getattr(lang_model, "logits_processor", None)
-        if (
-            lp is None
-            or getattr(lp, "soft_cap", None) is not None
-            or getattr(lp, "logits_as_input", False)
-            or getattr(lp, "head_dtype", None) not in (None, hidden.dtype)
-        ):
             return None
 
         sampler = self.unit_sampler
-        vocab_size = min(weight.shape[0], getattr(lp, "org_vocab_size", weight.shape[0]))
-        if min(sampler.listen, sampler.speak) < 0 or max(sampler.listen, sampler.speak) >= vocab_size:
-            return None
-
         self._commit_minicpmo45_duplex_pending_samples()
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
         sessions = getattr(helper, "sessions", None)

@@ -21,7 +21,7 @@ from ..graphs import UnitGraphs
 from .config import OPTIONS_KEY, DuplexOptions
 from .geometry import frame_grid, vision_embedding_count
 from .tools import CONTEXT
-from .vision import decode_jpeg_chw_u8, normalize_pixels, prepare_frame, prepare_frame_u8, resize_filters, resize_rgb
+from .vision import decode_jpeg_chw_u8, normalize_pixels, prepare_frame, resize_filters, resize_rgb
 
 
 @dataclass(frozen=True)
@@ -87,7 +87,10 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         # out of the box unless explicitly disabled in hf_overrides.
         if getattr(config, "duplex_incremental_fbank", None) is None:
             self._incremental_fbank = True
-        if getattr(config, "duplex_cache_default_reference", None) is None:
+        cfg_cache_ref = getattr(config, "duplex_cache_ref_audio", None)
+        if cfg_cache_ref is False:
+            self._cache_default_reference = False
+        elif getattr(config, "duplex_cache_default_reference", None) is None:
             self._cache_default_reference = True
         if self.processor is None:
             raise ValueError("MiniCPM-o 5.5 requires a streaming processor")
@@ -395,10 +398,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         return super()._prepare_vision_payload(frames)
 
     def _preprocess_frames(self, frames: list[Image.Image]) -> list[dict]:
-        if not self._scaled_jpeg and self._is_cuda_bf16_vision():
-            # Defer BF16 LUT + 5D patch transpose to GPU when the vision tower runs on CUDA BF16,
-            # eliminating CPU NumPy work and halving H2D traffic with bit-identical BF16.
-            return [prepare_frame_u8(frame) for frame in frames]
         device = torch.device(self.device) if getattr(self, "device", None) is not None else None
         ctx = (
             torch.get_device_module(device.type).device(device)
@@ -449,10 +448,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         if self._pinned_camera_bytes:
             processed = [
                 self._upload_camera_frame(frame)
-                if isinstance(frame, dict)
-                and "pixel_values" in frame
-                and "raw_chw_u8" not in frame
-                and "rgb_u8" not in frame
+                if isinstance(frame, dict) and "pixel_values" in frame and "raw_chw_u8" not in frame
                 else frame
                 for frame in processed
             ]

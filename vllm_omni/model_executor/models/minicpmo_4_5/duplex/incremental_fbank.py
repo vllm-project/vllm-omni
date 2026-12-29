@@ -258,18 +258,6 @@ def _raw_log_mel(power: np.ndarray, mel_filters: torch.Tensor) -> torch.Tensor:
     return torch.clamp(mel_filters.T @ magnitudes, min=1e-10).log10_()
 
 
-def _log_mel(power: torch.Tensor, mel_filters: torch.Tensor, feature_extractor: Any) -> torch.Tensor:
-    """``_torch_extract_fbank_features`` from the ``|STFT|^2`` rows, op for op and layout for layout."""
-    magnitudes = power.unsqueeze(0).transpose(1, 2)  # [1, n_freq, T], strides of stft(...)[..., :-1]
-    log_spec = torch.clamp(mel_filters.T @ magnitudes, min=1e-10).log10()
-    if feature_extractor.dynamic_log_norm:
-        max_val_bt = log_spec.max(dim=2, keepdim=True)[0].max(dim=1, keepdim=True)[0]
-        log_spec = torch.maximum(log_spec, max_val_bt - feature_extractor.dynamic_range_db)
-    else:
-        log_spec = torch.maximum(log_spec, torch.tensor(feature_extractor.log_floor_db, dtype=log_spec.dtype))
-    return (log_spec + 4.0) / 4.0
-
-
 class _IncrementalFbankMixin:
     """Overrides of the remote ``StreamingMelProcessorExact``, mixed in by ``enable_incremental_fbank``."""
 
@@ -1148,84 +1136,6 @@ def _get_gpu_fbank_weights_locked(
     return win_gpu, mf_gpu_t
 
 
-def _fill_and_raw_log_mel_cuda_async(
-    jobs: Sequence[tuple[int, bool, np.ndarray, int, int]],
-    seg_len: int,
-    n_fft: int,
-    hop: int,
-    win: torch.Tensor,
-    mf: torch.Tensor,
-    device: torch.device,
-    *,
-    mf_immutable: bool = False,
-) -> torch.Tensor:
-    """Fill segments directly into a contiguous pinned ring slot and run one strict-FP32 GPU STFT+mel."""
-    n_jobs = len(jobs)
-    need_elems = n_jobs * seg_len
-    dev_idx = device.index if device.index is not None else torch.accelerator.current_device_index()
-    device = torch.device(device.type, dev_idx)
-
-    with _GPU_FBANK_LOCK, torch.accelerator.device_index(dev_idx):
-        win_gpu, mf_gpu_t = _get_gpu_fbank_weights_locked(n_fft, win, mf, device, mf_immutable=mf_immutable)
-        ring_state = _GPU_PIN_RINGS.get(dev_idx)
-        if ring_state is None:
-            ring: list[tuple[torch.Tensor | None, torch.cuda.Event | None]] = [(None, None)] * _GPU_PIN_SLOTS
-            slot = 0
-        else:
-            ring, slot = ring_state
-        for offset in range(_GPU_PIN_SLOTS):
-            idx = (slot + offset) % _GPU_PIN_SLOTS
-            _, cand_ev = ring[idx]
-            if cand_ev is None or cand_ev.query():
-                slot = idx
-                break
-        else:
-            # All slots are in flight. Fence the original round-robin slot before writing.
-            ev = ring[slot][1]
-            assert ev is not None
-            ev.synchronize()
-        next_slot = (slot + 1) % _GPU_PIN_SLOTS
-        pin, _ = ring[slot]
-        if pin is None or pin.numel() < need_elems:
-            with torch.inference_mode(False):
-                pin = torch.empty(max(need_elems, 32 * 24000), dtype=torch.float32, device="cpu", pin_memory=True)
-        host_view = pin[:need_elems].view(n_jobs, seg_len)
-        host_np = host_view.numpy()
-        for row_i, (_, _, buf, s_start, s_stop) in enumerate(jobs):
-            _fill_stft_segment(host_np[row_i], buf, s_start, s_stop, n_fft, hop)
-
-        prev_tf32 = torch.backends.cuda.matmul.allow_tf32
-        if prev_tf32:
-            torch.backends.cuda.matmul.allow_tf32 = False
-        try:
-            h2d_ev = torch.cuda.Event()
-            # If submission or recording fails, synchronize before dropping pin so DMA never reads freed memory.
-            ring[slot] = (None, None)
-            try:
-                x_gpu = host_view.to(device=device, non_blocking=True)
-                h2d_ev.record(torch.cuda.current_stream(device))
-            except BaseException:
-                torch.cuda.current_stream(device).synchronize()
-                raise
-            ring[slot] = (pin, h2d_ev)
-            _GPU_PIN_RINGS[dev_idx] = (ring, next_slot)
-            spec = torch.stft(
-                x_gpu,
-                n_fft=n_fft,
-                hop_length=hop,
-                window=win_gpu,
-                center=False,
-                return_complex=True,
-            )
-            power = spec[..., :-1].abs().square_()
-            with torch.autocast(device.type, enabled=False):
-                mel = torch.matmul(mf_gpu_t, power)
-            return torch.clamp(mel, min=1e-10).log10_()
-        finally:
-            if prev_tf32:
-                torch.backends.cuda.matmul.allow_tf32 = True
-
-
 def _select_rfft_frame_bucket(total_frames: int) -> int:
     for b in _GPU_RFFT_FRAME_BUCKETS:
         if b >= total_frames:
@@ -1429,19 +1339,6 @@ def warmup_gpu_fbank(
                     power_2d = torch.zeros((total_2d, n_fft // 2 + 1), dtype=torch.float32, device=dev).T
                     _ = torch.matmul(mf_gpu_t, power_2d)
                     warmed_2d_cols.add(total_2d)
-                seg_len = n_frames * hop + n_fft
-                x_gpu = torch.zeros((batch, seg_len), dtype=torch.float32, device=dev)
-                spec = torch.stft(x_gpu, n_fft=n_fft, hop_length=hop, window=win_gpu, center=False, return_complex=True)
-                power = spec[..., :-1].abs().square_()
-                mel = torch.matmul(mf_gpu_t, power)
-                raw = torch.clamp(mel, min=1e-10).log10_()
-                mid = max(1, (n_frames // _ALIGN_FRAMES - 1) * _ALIGN_FRAMES)
-                s_max = raw[:, :, :mid].amax(dim=(1, 2))
-                t_max = raw[:, :, mid:].amax(dim=(1, 2)) if mid < n_frames else s_max
-                fl = (torch.maximum(s_max, t_max) - 8.0).view(-1, 1, 1)
-                normed = torch.maximum(raw[:, :, :chunk_frames].contiguous(), fl).add_(4.0).div_(4.0)
-                if out_dtype is not None and out_dtype != torch.float32:
-                    _ = normed.to(out_dtype)
             torch.cuda.current_stream(dev).synchronize()
             _GPU_PIN_RINGS[dev_idx] = (ring, slot)
         finally:
@@ -1636,50 +1533,6 @@ def precompute_incremental_fbank_shadow_batch(
                 tmax_f,
             )
     return out
-
-
-def _batch_log_maxima(
-    log_buf: torch.Tensor,
-    raw: torch.Tensor,
-    start: int,
-    frames: int,
-    new_end: int,
-    prefix: torch.Tensor | None,
-    cached_max: tuple[int, torch.Tensor, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Return the full and stable-prefix maxima after writing the raw tail into the FP32 buffer."""
-    mid = new_end - start
-    if (
-        ((start == 0 and prefix is None) or (start > 0 and prefix is not None))
-        and 0 < mid < frames - start
-        and raw.dtype == log_buf.dtype
-        and raw.shape == (log_buf.shape[1], frames - start)
-        and raw.numel()
-    ):
-        if cached_max is not None and cached_max[0] == mid:
-            stable = cached_max[1]
-            tail_max = cached_max[2]
-        else:
-            stable = raw[:, :mid].max()
-            tail_max = raw[:, mid:].max()
-        if prefix is not None:
-            stable = torch.maximum(prefix, stable)
-        full = torch.maximum(stable, tail_max)
-        # Tied signed zeros and NaN payloads can depend on reduction order.
-        if abs(stable.item()) > 0 and abs(full.item()) > 0:
-            return full, stable
-
-    if start > 0 and prefix is not None:
-        full = torch.maximum(prefix, log_buf[:, :, start:frames].max())
-    else:
-        full = log_buf[:, :, :frames].max()
-    if new_end <= 0:
-        return full, None
-    if prefix is None or new_end < start:
-        return full, log_buf[:, :, :new_end].max()
-    if new_end > start:
-        prefix = torch.maximum(prefix, log_buf[:, :, start:new_end].max())
-    return full, prefix
 
 
 def _slice_lazy_segs(
@@ -2080,21 +1933,9 @@ def process_incremental_fbank_cpu_batch(
             else:
                 entry_s[3].append((seg_len, jobs))
         for (n_fft, hop, _mf_key, _win_id), (win, mf, mf_imm, seg_groups) in cuda_super.items():
-            can_coalesce = (
-                win.dtype == torch.float32
-                and win.ndim == 1
-                and int(win.shape[0]) == n_fft
-                and all(seg_len > n_fft and (seg_len - n_fft) // hop > 0 for seg_len, _ in seg_groups)
+            raw_list = _fill_and_raw_log_mel_cuda_coalesced(
+                seg_groups, n_fft, hop, win, mf, device, mf_immutable=mf_imm
             )
-            if can_coalesce:
-                raw_list = _fill_and_raw_log_mel_cuda_coalesced(
-                    seg_groups, n_fft, hop, win, mf, device, mf_immutable=mf_imm
-                )
-            else:
-                raw_list = [
-                    _fill_and_raw_log_mel_cuda_async(jobs, seg_len, n_fft, hop, win, mf, device, mf_immutable=mf_imm)
-                    for seg_len, jobs in seg_groups
-                ]
             for (seg_len, jobs), raw_lm in zip(seg_groups, raw_list, strict=True):
                 frames_in_job = (seg_len - n_fft) // hop
                 mid = (frames_in_job // _ALIGN_FRAMES - 1) * _ALIGN_FRAMES
@@ -2397,10 +2238,19 @@ def process_incremental_fbank_cpu_batch(
             if floor_f is None:
                 log_buf = proc._ifb_materialize_log_spec(n_mels, max_frames)
                 prefix = proc._ifb_prefix_max if proc._ifb_prefix_max_end == start else None
-                sh_t = (shadow_max[0], shadow_max[1], shadow_max[2]) if shadow_max is not None else None
-                max_val, proc._ifb_prefix_max = _batch_log_maxima(
-                    log_buf, mr_cpu, start, frames, new_end, prefix, cached_max=sh_t
+                max_val = (
+                    torch.maximum(prefix, log_buf[:, :, start:frames].max())
+                    if start > 0 and prefix is not None
+                    else log_buf[:, :, :frames].max()
                 )
+                if new_end <= 0:
+                    proc._ifb_prefix_max = None
+                elif prefix is None or new_end < start:
+                    proc._ifb_prefix_max = log_buf[:, :, :new_end].max()
+                elif new_end > start:
+                    proc._ifb_prefix_max = torch.maximum(prefix, log_buf[:, :, start:new_end].max())
+                else:
+                    proc._ifb_prefix_max = prefix
                 proc._ifb_prefix_max_f = (
                     float(proc._ifb_prefix_max_buf.item()) if proc._ifb_prefix_max_buf is not None else None
                 )

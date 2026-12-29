@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import gc
 import os
 import tempfile
 from collections import OrderedDict
@@ -15,12 +14,10 @@ import numpy as np
 import pytest
 import torch
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import (
-    _VERIFIED_F32_DIGEST_LOCK,
     PermanentTransferError,
     SharedMemoryConnector,
-    lookup_verified_f32_digest,
-    register_verified_f32_digest,
 )
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import _u8_bytes_equal
@@ -43,26 +40,6 @@ def test_minicpmo55_tts2code2wav_exports_update_streaming_prompt_for_condition()
         proc55.tts2code2wav.update_streaming_prompt_for_condition
         is proc55.tts2code2wav_async_chunk.update_streaming_prompt_for_condition
     )
-
-
-@pytest.mark.cpu
-def test_shm_verified_f32_digest_detects_mid_tensor_mutation_and_rlock_evicts() -> None:
-    """Full byte-for-byte memcmp must catch stealth mid-tensor writes even without _version bump."""
-    t = torch.arange(4096, dtype=torch.float32)
-    digest = b"\xaa" * 32
-    register_verified_f32_digest(t, digest)
-    assert lookup_verified_f32_digest(t) == digest
-
-    # Mutate via NumPy view at index 1000 (between prefix and midpoint, without bumping _version).
-    t.numpy()[1000] = -999.5
-    assert lookup_verified_f32_digest(t) is None
-
-    # Re-registering and dropping reference under RLock must not deadlock on GC.
-    temp = torch.ones(128, dtype=torch.float32)
-    register_verified_f32_digest(temp, b"\xbb" * 32)
-    with _VERIFIED_F32_DIGEST_LOCK:
-        del temp
-        gc.collect()
 
 
 @pytest.mark.cpu
@@ -201,3 +178,99 @@ def test_graph_wrapper_disable_syncs_streams_and_resets_graphs() -> None:
         g.reset.assert_called_once()
         assert len(wrapper._graphs) == 0
         assert len(wrapper._streams) == 0
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_fill_exponential_rows_shared_generator_parity() -> None:
+    """Shared or default CUDA generators must match sequential Torch draws and final state."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from vllm_omni.utils.seeded_exponential import fill_exponential_rows
+
+    dev_idx = torch.accelerator.current_device_index()
+    default_gen = torch.cuda.default_generators[dev_idx]
+    device = default_gen.device
+    vocab = 1024
+    # 1. Default global CUDA generator ([None, None])
+    saved_state = default_gen.get_state()
+    try:
+        default_gen.manual_seed(12345)
+        ref0 = torch.empty((1, vocab), device=device, dtype=torch.float32).exponential_(1.0)
+        ref1 = torch.empty((1, vocab), device=device, dtype=torch.float32).exponential_(1.0)
+        ref_state = default_gen.get_state()
+
+        default_gen.manual_seed(12345)
+        out = torch.empty((2, vocab), device=device, dtype=torch.float32)
+        assert fill_exponential_rows(out, [None, None]) is out
+        assert torch.equal(out[0], ref0[0])
+        assert torch.equal(out[1], ref1[0])
+        assert torch.equal(default_gen.get_state(), ref_state)
+
+        # 2. Repeated explicit generator ([g, g])
+        g_ref = torch.Generator(device=device).manual_seed(67890)
+        g_ref0 = torch.empty((1, vocab), device=device, dtype=torch.float32).exponential_(1.0, generator=g_ref)
+        g_ref1 = torch.empty((1, vocab), device=device, dtype=torch.float32).exponential_(1.0, generator=g_ref)
+        g_ref_state = g_ref.get_state()
+
+        g_test = torch.Generator(device=device).manual_seed(67890)
+        out2 = torch.empty((2, vocab), device=device, dtype=torch.float32)
+        assert fill_exponential_rows(out2, [g_test, g_test]) is out2
+        assert torch.equal(out2[0], g_ref0[0])
+        assert torch.equal(out2[1], g_ref1[0])
+        assert torch.equal(g_test.get_state(), g_ref_state)
+    finally:
+        default_gen.set_state(saved_state)
+
+
+@pytest.mark.cpu
+def test_minicpmo55_code2wav_turn_mode_keeps_device_codec_transfer() -> None:
+    """Turn mode (BatchedToken2Wav) must keep CUDA codec transfer; only Duplex CausalVocoder stays on CPU."""
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import CausalVocoder, MiniCPMO55Code2Wav
+
+    model = MiniCPMO55Code2Wav.__new__(MiniCPMO55Code2Wav)
+    model._batched_turn = False
+    model.backend = CausalVocoder.__new__(CausalVocoder)
+    assert model._keep_codec_tokens_on_cpu is True
+
+    model._batched_turn = True
+    assert model._keep_codec_tokens_on_cpu is False
+
+    model._batched_turn = False
+    model.backend = object()
+    assert model._keep_codec_tokens_on_cpu is False
+
+
+@pytest.mark.cpu
+def test_causal_vocoder_cuda_graphs_false_skips_turbo_and_causal_graphs(monkeypatch, tmp_path) -> None:
+    """Explicit cuda_graphs=False (tts_causal_cuda_graphs: false) must disable all graph capture."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_5_5 import causal_graphs, code2wav
+
+    fake_stepaudio = ModuleType("stepaudio2")
+
+    class _DummyDecoder:
+        def __init__(self, *_a, **_k):
+            self.prefix_wave_notch = None
+            self.flow = SimpleNamespace(pre_lookahead_len=3)
+            self.bounded_vocoder = SimpleNamespace(block_frames=64)
+
+    fake_stepaudio.Token2wav = _DummyDecoder  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "stepaudio2", fake_stepaudio)
+    monkeypatch.setattr(code2wav, "_is_real_cuda_decoder", lambda _d: True)
+    monkeypatch.setattr(code2wav.CausalVocoder, "_size_solver_workspace", lambda self: None)
+
+    calls: list[str] = []
+    monkeypatch.setattr(causal_graphs, "enable_causal_graphs", lambda *_a, **_k: calls.append("causal"))
+    monkeypatch.setattr(code2wav.CausalVocoder, "_init_cuda_turbo", lambda self, **_k: calls.append("turbo"))
+
+    code2wav.CausalVocoder(tmp_path / "m", cuda_graphs=False)
+    assert calls == []
+
+    code2wav.CausalVocoder(tmp_path / "m", cuda_graphs=None)
+    assert calls == ["turbo"]
+
+    calls.clear()
+    code2wav.CausalVocoder(tmp_path / "m", cuda_graphs=True)
+    assert calls == ["causal"]

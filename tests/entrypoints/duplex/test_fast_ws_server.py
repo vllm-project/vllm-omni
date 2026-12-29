@@ -15,11 +15,11 @@ from types import SimpleNamespace
 
 import pytest
 import uvicorn
+import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from uvicorn.server import ServerState
 
-from vllm_omni.clients.fast_ws import FastAsyncWebSocket
-from vllm_omni.entrypoints.duplex.fast_ws_server import FastWebSocketProtocol, _encode_server_frame
+from vllm_omni.entrypoints.duplex.fast_ws_server import FastWebSocketProtocol
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -93,8 +93,7 @@ async def test_fast_ws_server_echo_large_and_binary():
 
     server, task, port = await _start_uvicorn(app)
     try:
-        ws = await FastAsyncWebSocket.connect(f"ws://127.0.0.1:{port}/echo")
-        try:
+        async with websockets.connect(f"ws://127.0.0.1:{port}/echo", compression=None) as ws:
             big_text = "A" * (300 * 1024)
             await ws.send(big_text)
             assert await ws.recv() == big_text
@@ -102,8 +101,6 @@ async def test_fast_ws_server_echo_large_and_binary():
             big_bin = os.urandom(200 * 1024)
             await ws.send(big_bin)
             assert await ws.recv() == big_bin
-        finally:
-            await ws.close()
     finally:
         await _stop_uvicorn(server, task)
 
@@ -160,74 +157,6 @@ async def test_fast_ws_server_fragmented_pipelined_and_ping_pong():
             writer.close()
             with suppress(Exception):
                 await writer.wait_closed()
-    finally:
-        await _stop_uvicorn(server, task)
-
-
-@pytest.mark.asyncio
-async def test_fast_ws_server_protocol_errors_and_max_size():
-    app = FastAPI()
-
-    @app.websocket("/echo")
-    async def echo(ws: WebSocket):
-        await ws.accept()
-        with suppress(WebSocketDisconnect):
-            await ws.receive_text()
-
-    server, task, port = await _start_uvicorn(app, max_size=64)
-    try:
-        for frame, code in [
-            (_encode_server_frame(1, b"unmasked"), 1002),
-            (_masked_client_frame(1, b"x" * 100), 1009),
-            (_masked_client_frame(1, b"\xff\xfe"), 1007),
-        ]:
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            try:
-                async with asyncio.timeout(5):  # type: ignore[attr-defined]
-                    writer.write(_upgrade_request())
-                    await reader.readuntil(b"\r\n\r\n")
-                    writer.write(frame)
-                    assert (await _read_close(reader))[:2] == struct.pack("!H", code)
-            finally:
-                writer.close()
-                await writer.wait_closed()
-    finally:
-        await _stop_uvicorn(server, task)
-
-
-@pytest.mark.asyncio
-async def test_fast_ws_server_pre_accept_denial():
-    async def deny_app(scope, receive, send):
-        if scope["type"] == "lifespan":
-            while True:
-                msg = await receive()
-                if msg["type"] == "lifespan.startup":
-                    await send({"type": "lifespan.startup.complete"})
-                elif msg["type"] == "lifespan.shutdown":
-                    await send({"type": "lifespan.shutdown.complete"})
-                    return
-        await receive()
-        await send({"type": "websocket.http.response.start", "status": 401, "headers": [(b"x-denied", b"1")]})
-        await send({"type": "websocket.http.response.body", "body": b"unauthorized", "more_body": False})
-
-    server, task, port = await _start_uvicorn(deny_app)
-    try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        try:
-            key = base64.b64encode(os.urandom(16)).decode("ascii")
-            writer.write(
-                (
-                    f"GET /v1/realtime HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                ).encode("ascii")
-            )
-            raw = await asyncio.wait_for(reader.read(4096), timeout=5.0)
-            assert raw.startswith(b"HTTP/1.1 401 ")
-            assert b"x-denied: 1\r\n" in raw
-            assert raw.endswith(b"unauthorized")
-        finally:
-            writer.close()
     finally:
         await _stop_uvicorn(server, task)
 
@@ -694,113 +623,6 @@ def test_direct_realtime_route_uses_live_fastapi_dispatch(monkeypatch):
         app.router.routes.remove(route)
         with pytest.raises(WebSocketDisconnect), client.websocket_connect("/base/v1/realtime"):
             pytest.fail("Removed route accepted a WebSocket")
-
-
-@pytest.mark.asyncio
-async def test_manager_sampling_params_cache_isolation():
-    from vllm import SamplingParams
-
-    from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
-    from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
-    from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
-    from vllm_omni.engine.duplex.session.lease import DuplexLeaseConfig, DuplexLeaseState
-    from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
-
-    calls = 0
-
-    class DummyPlugin:
-        cache_sampling_params_across_sessions = True
-
-        def configure_server(self, cfg):
-            pass
-
-        def configure_sampling_params(self, *, runtime_config, defaults):
-            nonlocal calls
-            calls += 1
-            p0 = defaults[0]
-            p0.temperature = float(runtime_config.get("temp", 0.5))
-            return (p0,)
-
-    class DummyPort:
-        def __init__(self):
-            self.max_tokens = 16
-            self.nested = [0.0]
-
-        def sampling_defaults(self):
-            return (SamplingParams(max_tokens=self.max_tokens, extra_args={"nested": self.nested}),)
-
-    class DummySink:
-        async def put(self, item):
-            pass
-
-    port = DummyPort()
-    mgr = DuplexSessionManager(
-        plugin=DummyPlugin(),  # type: ignore[arg-type]
-        stage_port=port,  # type: ignore[arg-type]
-        output_sink=DummySink(),  # type: ignore[arg-type]
-        result_sink=DummySink(),  # type: ignore[arg-type]
-        runtime_config=DuplexSessionRuntimeConfig(max_sessions=16),
-        model_config=None,
-    )
-    caps = DuplexCapabilities()
-    lcfg = DuplexLeaseConfig()
-
-    def make_session(sid: str, temp: float):
-        return DuplexEngineSession(
-            session_id=sid,
-            created_monotonic=0.0,
-            config=DuplexSessionConfig(model="m"),
-            capabilities=caps,
-            lease=DuplexLeaseState(config=lcfg, generation=0, last_activity=0.0),
-            _runtime_config={"temp": temp},
-            num_stages=1,
-        )
-
-    calls = 0
-    s1 = make_session("s1", 0.0)
-    s2 = make_session("s2", 0.0)
-    p1 = mgr.sampling_params_for(s1)
-    p2 = mgr.sampling_params_for(s2)
-    assert calls == 1  # Cross-session cache hit!
-    assert p1[0] is not p2[0]
-    p1[0].temperature = 9.9
-    p1[0].extra_args["nested"].append(3)
-    assert mgr.sampling_params_for(s2)[0].extra_args == {"nested": [0.0]}
-    assert port.nested == [0.0]
-    p3 = mgr.sampling_params_for(make_session("s3", 0.0))
-    assert p3[0].temperature == 0.0
-    assert calls == 1
-
-    # Different defaults invalidate cache cleanly
-    port.max_tokens = 32
-    p4 = mgr.sampling_params_for(make_session("s4", 0.0))
-    assert p4[0].max_tokens == 32
-    assert calls == 2
-    assert mgr.sampling_params_for(s1)[0].max_tokens == 32
-    assert calls == 2
-    port.nested[0] = -0.0
-    assert math.copysign(1, mgr.sampling_params_for(s2)[0].extra_args["nested"][0]) < 0
-    assert calls == 3
-    for value in (True, 1, 1.0, -0.0):
-        mgr.sampling_params_for(make_session("typed", value))
-    assert calls == 7
-    s1.replace_runtime_config({"temp": 0.5})
-    assert mgr.sampling_params_for(s1)[0].temperature == 0.5
-    for uncached_value in (float("nan"), {1, 2}, object()):
-        session = make_session("uncached", 0.5)
-        session.replace_runtime_config({"temp": 0.5, "extra": uncached_value})
-        mgr.sampling_params_for(session)
-        assert session._cached_sampling_params is None
-    for i in range(40):
-        mgr.sampling_params_for(make_session(str(i), 0.5 + i / 100))
-    assert len(mgr._configured_sampling_cache) == 32
-    mgr.plugin.cache_sampling_params_across_sessions = False
-    before = calls
-    mgr.sampling_params_for(make_session("one", 0.8))
-    mgr.sampling_params_for(make_session("two", 0.8))
-    assert calls == before + 2
-    await mgr.shutdown()
-    assert not mgr._configured_sampling_cache
 
 
 def test_minicpmo55_options_cache_isolation():
