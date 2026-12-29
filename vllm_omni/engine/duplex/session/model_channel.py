@@ -1636,7 +1636,10 @@ class ModelChannel:
             if self._ctx.run.closing:
                 return close_reason, emitted_response
         if response_id is not None and session.active_response_id == response_id:
-            if not auto_response and self.response_continuations_remaining(response_id):
+            can_continue = (
+                session.active_request_id is not None or not session.capabilities.supports_core_resumable_request
+            )
+            if not auto_response and can_continue and self.response_continuations_remaining(response_id):
                 self._ctx.services.spawn(
                     self.maybe_continue_response(expected_epoch=expected_epoch), name="duplex-continue"
                 )
