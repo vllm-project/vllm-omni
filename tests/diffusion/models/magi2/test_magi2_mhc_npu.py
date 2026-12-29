@@ -183,7 +183,8 @@ def test_mhc_layout_and_fallback(monkeypatch):
         (49152, True),
         (49153, True),
         (65535, True),
-        (65536, False),
+        (65536, True),
+        (131072, True),
     ],
 )
 @torch.inference_mode()
@@ -199,6 +200,19 @@ def test_mhc_token_limits(monkeypatch, rows, supported):
     monkeypatch.setenv("MAGI2_MHC_FUSION", "1")
     with patch.object(torch_npu, "get_npu_format", return_value=2):
         assert model._use_npu_mhc_kernels(s) is supported
+
+
+@torch.inference_mode()
+def test_mhc_pre_mix_above_65535_matches_eager():
+    from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
+
+    rows = 65540
+    torch.manual_seed(42)
+    s = torch.randn(rows, 4, 6144, dtype=torch.bfloat16, device="npu")
+    gates = torch.randn(rows, 4, dtype=torch.bfloat16, device="npu")
+    expected = torch.einsum("tn,tnc->tc", gates.float(), s.float()).to(torch.bfloat16)
+    actual = mhc_kernels.mhc_pre_mix(s, gates)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize(
