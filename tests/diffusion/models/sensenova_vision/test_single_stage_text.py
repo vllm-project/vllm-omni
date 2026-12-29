@@ -650,3 +650,79 @@ def test_merge_leaves_payload_unchanged_without_text() -> None:
     assert merged is output
     assert "text" not in merged.output["payload"]
     assert merged.output["metadata"] == {}
+
+
+def test_caption_bridge_isolates_shared_defaults():
+    shared = {"cfg_text_scale": 3.5}
+    first, second = (OmniDiffusionSamplingParams(extra_args=shared) for _ in range(2))
+    prompt = {"mode": "caption_generate"}
+    outputs = _source_outputs("first")
+    outputs[0].outputs[0].finish_reason = "stop"
+    bridge_think_text_to_image(outputs, prompt=prompt, sampling_params=first)
+    bridge_think_text_to_image(_source_outputs("second"), prompt=prompt, sampling_params=second)
+    assert shared == {"cfg_text_scale": 3.5}
+    assert first.extra_args["text_output"] == "first"
+    assert first.extra_args["sensenova_ar_stop"]["output_length"] == 3
+    assert second.extra_args == {"cfg_text_scale": 3.5, "text_output": "second"}
+
+
+@pytest.mark.parametrize("modality", ["think-text2img", "think-img2img", "think-text2text"])
+def test_single_stage_think_context_order(modality):
+    from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import (
+        GEN_THINK_SYSTEM_PROMPT,
+        VLM_THINK_SYSTEM_PROMPT,
+        build_prompt,
+    )
+
+    pipeline = _pipeline()
+    pipeline.bagel = SimpleNamespace(
+        config=SimpleNamespace(llm_config=SimpleNamespace(num_hidden_layers=1)),
+        max_latent_size=64,
+        latent_downsample=16,
+    )
+
+    def text(context, value):
+        if value:
+            context["kv_lens"].append(value)
+
+    def image(context, view, **kwargs):
+        context["kv_lens"].append("image")
+        return (512, 512)
+
+    pipeline._update_single_stage_text_context = text
+    pipeline._prefill_single_stage_image = image
+    edit = modality == "think-img2img"
+    prompt = build_prompt(modality, "question", [Image.new("RGB", (64, 64))] if edit else [])
+    gen, cfg_text, cfg_img, _ = pipeline._prepare_single_stage_contexts(prompt, OmniDiffusionSamplingParams())
+    system = VLM_THINK_SYSTEM_PROMPT if modality == "think-text2text" else GEN_THINK_SYSTEM_PROMPT
+    prefix = [0, system, "image"] if edit else [0, system]
+    assert gen["kv_lens"] == [*prefix, "question"]
+    assert cfg_text["kv_lens"] == prefix
+    assert cfg_img["kv_lens"] == [0, system, "question"]
+
+
+def test_single_stage_camera_uses_reference_resize_for_each_view():
+    from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
+
+    pipeline = _pipeline()
+    pipeline.device = torch.device("cpu")
+    pipeline.od_config = SimpleNamespace(dtype=torch.bfloat16)
+    pipeline.new_token_ids = {}
+    sizes = []
+
+    def prepare(curr_kvlens, curr_rope, images, transforms, new_token_ids):
+        sizes.append((images[0].size, tuple(transforms(images[0]).shape)))
+        return {}, curr_kvlens, curr_rope
+
+    pipeline.bagel = SimpleNamespace(
+        config=SimpleNamespace(llm_config=SimpleNamespace(num_hidden_layers=1)),
+        max_latent_size=64,
+        latent_downsample=16,
+        prepare_vit_images=prepare,
+        forward_cache_update_vit=lambda cache, **kwargs: cache,
+    )
+    pipeline._update_single_stage_text_context = lambda *args: None
+    images = [Image.new("RGB", size) for size in ((640, 480), (480, 640))]
+    prompt = build_prompt("multi-img2text", "pose", images)
+    pipeline._prepare_single_stage_contexts(prompt, OmniDiffusionSamplingParams())
+    assert sizes == [((688, 512), (3, 420, 560)), ((512, 688), (3, 560, 420))]

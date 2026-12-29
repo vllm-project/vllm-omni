@@ -39,6 +39,8 @@ from dataclasses import dataclass
 
 from PIL import Image
 
+SENSENOVA_CAMERA_VIT_SIZE = (560, 378, 14)
+
 ImageTransformFn = Callable[[Image.Image], Image.Image]
 
 # Stride-aligned square target side (in pixels) per SenseNovaVision pipeline

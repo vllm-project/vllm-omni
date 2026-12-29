@@ -45,6 +45,27 @@ from pathlib import Path
 
 import requests
 
+CAMERA_POSE_PROMPT = (
+    "With the first frame as the reference frame, output the relative pose of"
+    " all subsequent frames (excluding the first frame) with respect to the"
+    " first frame, following the input order and adhering to the strict format"
+    " below:Rotation: Represented by a quaternion in the format"
+    " <quat>[x,y,z,w], enclosed in <quat> tags;Translation: Represented by a"
+    " unit vector (direction) in the format <offset>[x,y,z], enclosed in"
+    " <offset> tags (the vector has no absolute physical meaning, only"
+    " directional information);Scale: Represented by a numerical value in the"
+    " format <scale>value</scale> tags, where the value denotes the magnitude"
+    " of translation (corresponding to the length of the translation unit"
+    " vector);Enclose the result of each frame in <frame> tags, with no extra"
+    " characters, spaces, or line breaks outside the tags."
+)
+
+OCR_PROMPT = (
+    "Perform word-level text detection and recognition on the entire image. "
+    "Output a structured text list containing every detected word, its bounding "
+    "box coordinates with <bbox> format, and the recognized text content."
+)
+
 # Keep the HTTP client standalone; contract tests compare these modes with the model.
 _MODES = {
     "text2img": "generate",
@@ -73,10 +94,9 @@ def _encode_image(image_url: str) -> str:
 def _format_prompt(modality: str, prompt: str) -> str:
     """Apply the SenseNova-Vision scaffold required for image generation.
 
-    Text-output requests deliberately remain ordinary chat content: the OpenAI
-    serving layer renders their user/assistant and image-pad tokens.  Image
-    requests bypass that rendering so their control tokens must be supplied by
-    the client, matching the offline ``end2end.py`` format.
+    The server renders text requests. Visual questions select the plain
+    SenseNova template via chat_template_kwargs. Image generation bypasses
+    chat rendering and needs its control tokens in the request.
     """
     im_start = "<|im_start|>"
     im_end = "<|im_end|>"
@@ -137,6 +157,13 @@ def generate(
         payload["max_tokens"] = 1
     elif "max_completion_tokens" not in payload and extras.get("max_think_tokens") is not None:
         payload.setdefault("max_tokens", extras["max_think_tokens"])
+
+    if modality in {"img2text", "multi-img2text", "dense_detection", "dense_OCR"}:
+        payload["chat_template_kwargs"] = {**(payload.get("chat_template_kwargs") or {}), "sensenova_plain": True}
+        if modality == "multi-img2text":
+            payload["mm_processor_kwargs"] = {**(payload.get("mm_processor_kwargs") or {}), "camera_pose": True}
+        if modality == "dense_OCR" and "max_completion_tokens" not in payload:
+            payload.setdefault("max_tokens", 20000)
 
     payload["extra_args"] = {**extras, "sensenova_vision_mode": _MODES[modality]}
 
@@ -227,8 +254,8 @@ def main():
             "segmentation": "Could you return the binary segmentation masks for the specified categories: <p>person furthest to the right</p>?",
         },
         "dense_detection": "Please detect all instances of <p>bird</p>, <p>boat</p>, <p>person</p>, <p>cell phone</p>, <p>backpack</p>, <p>handbag</p> in the image. Output the results as a structured text list with each detection including category and bounding box coordinates in <bbox> format.",
-        "dense_OCR": "Please recognize all the text in the image. Output the results as a structured text list with each detection including the recognized text and its bounding box coordinates in <bbox> format.",
-        "multi-img2text": "With the first frame as the reference frame, output the relative pose of all subsequent frames (excluding the first frame) with respect to the first frame.",
+        "dense_OCR": OCR_PROMPT,
+        "multi-img2text": CAMERA_POSE_PROMPT,
         "mixed": (
             "Please briefly describe the contents of the image. Please respond "
             "with interleaved segmentation masks for the corresponding parts of the answer."

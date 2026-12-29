@@ -211,6 +211,27 @@ class VLLMSenseNovaVisionTokenizer(PythonBackend):
             **kwargs,
         )
 
+    def apply_chat_template(self, conversation, *args, sensenova_plain=False, **kwargs):
+        """Opt in to the reference single-question format for visual understanding."""
+        if sensenova_plain:
+            from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_plain_prompt
+
+            if len(conversation) != 1 or conversation[0]["role"] != "user" or kwargs.get("tools"):
+                raise ValueError("SenseNova plain prompts require one user message without tools")
+            content = conversation[0]["content"]
+            if isinstance(content, str):
+                marker = "<|image_pad|>"
+                count = content.count(marker)
+                text = content.replace(marker, "")
+            else:
+                count = sum(part["type"] == "image" for part in content)
+                text = "\n".join(part["text"] for part in content if part["type"] == "text")
+            if not count:
+                raise ValueError("SenseNova visual understanding requires an image")
+            conversation = [{"role": "user", "content": build_plain_prompt(text, count)}]
+            kwargs["chat_template"] = "{{ messages[0].content }}"
+        return super().apply_chat_template(conversation, *args, **kwargs)
+
     # ------------------------------------------------------------------ vocab ---
     @property
     def vocab_size(self) -> int:

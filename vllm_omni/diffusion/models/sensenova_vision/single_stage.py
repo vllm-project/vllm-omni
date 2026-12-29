@@ -13,7 +13,10 @@ import torch
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
-from vllm_omni.diffusion.models.sensenova_vision.transforms_sensenova_vision import max_long_edge_resize
+from vllm_omni.diffusion.models.sensenova_vision.transforms_sensenova_vision import (
+    SENSENOVA_CAMERA_VIT_SIZE,
+    max_long_edge_resize,
+)
 from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import IMG2IMG_PLACEHOLDER
 
 
@@ -66,13 +69,18 @@ class SenseNovaVisionSingleStageMixin:
             "past_key_values": NaiveCache(self.bagel.config.llm_config.num_hidden_layers),
         }
 
-    def _resize_context_image(self, image: PIL.Image.Image, *, num_images: int) -> PIL.Image.Image:
-        if num_images > 1:
+    def _resize_context_image(
+        self, image: PIL.Image.Image, *, num_images: int, camera_pose: bool = False
+    ) -> PIL.Image.Image:
+        if num_images > 1 and not camera_pose:
             return max_long_edge_resize(512, 256, 16)(image)
         return max_long_edge_resize(1024, 512, 16)(image)
 
-    def _context_vit_transform(self, image: PIL.Image.Image, *, num_images: int) -> torch.Tensor:
-        transform = max_long_edge_resize(448, 224, 14) if num_images > 1 else max_long_edge_resize(980, 224, 14)
+    def _context_vit_transform(
+        self, image: PIL.Image.Image, *, num_images: int, camera_pose: bool = False
+    ) -> torch.Tensor:
+        size = (448, 224, 14) if num_images > 1 else (980, 224, 14)
+        transform = max_long_edge_resize(*(SENSENOVA_CAMERA_VIT_SIZE if camera_pose else size))
         image = transform(image)
         return torch.from_numpy(np.array(image.convert("RGB"))).float().permute(2, 0, 1) / 127.5 - 1.0
 
@@ -124,8 +132,9 @@ class SenseNovaVisionSingleStageMixin:
         *,
         num_images: int,
         understanding: bool,
+        camera_pose: bool = False,
     ) -> tuple[int, int]:
-        image = self._resize_context_image(image, num_images=num_images)
+        image = self._resize_context_image(image, num_images=num_images, camera_pose=camera_pose)
         if not understanding:
             vae_input, context["kv_lens"], context["ropes"] = self.bagel.prepare_vae_images(
                 curr_kvlens=context["kv_lens"],
@@ -144,7 +153,7 @@ class SenseNovaVisionSingleStageMixin:
             curr_kvlens=context["kv_lens"],
             curr_rope=context["ropes"],
             images=[image],
-            transforms=lambda item: self._context_vit_transform(item, num_images=num_images),
+            transforms=lambda item: self._context_vit_transform(item, num_images=num_images, camera_pose=camera_pose),
             new_token_ids=self.new_token_ids,
         )
         if not understanding:
@@ -168,10 +177,23 @@ class SenseNovaVisionSingleStageMixin:
     ]:
         """Build upstream-style positive, text-CFG, and image-CFG contexts."""
         terms, images, understanding = self._single_stage_terms(first_prompt)
+        mm_kwargs = first_prompt.get("mm_processor_kwargs") if isinstance(first_prompt, dict) else None
+        camera_pose = understanding and bool((mm_kwargs or {}).get("camera_pose"))
         gen_context = self._new_single_stage_context()
         cfg_text_context = _clone_single_stage_context(gen_context)
         cfg_img_context = _clone_single_stage_context(gen_context)
         image_shape = (int(self.bagel.max_latent_size * self.bagel.latent_downsample),) * 2
+
+        if (
+            not images
+            and isinstance(first_prompt, dict)
+            and first_prompt.get("mode") in {"think_generate", "think_understanding"}
+        ):
+            system, boundary, question = terms[0].partition("<|im_end|><|im_start|>")
+            if boundary:
+                self._update_single_stage_text_context(gen_context, system)
+                self._update_single_stage_text_context(cfg_img_context, system)
+                terms = [question]
 
         for index, text in enumerate(terms):
             if text:
@@ -179,7 +201,11 @@ class SenseNovaVisionSingleStageMixin:
                 self._update_single_stage_text_context(gen_context, text)
             if index < len(images):
                 image_shape = self._prefill_single_stage_image(
-                    gen_context, images[index], num_images=len(images), understanding=understanding
+                    gen_context,
+                    images[index],
+                    num_images=len(images),
+                    understanding=understanding,
+                    camera_pose=camera_pose,
                 )
                 cfg_text_context = _clone_single_stage_context(gen_context)
 

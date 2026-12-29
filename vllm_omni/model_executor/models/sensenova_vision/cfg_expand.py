@@ -1,29 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""SenseNova-Vision CFG prompt expansion (multi-view-safe).
-
-The shared BAGEL expanders (``vllm_omni.model_executor.stage_input_processors.bagel``)
-assume img2img prompts carry exactly ONE ``<|fim_middle|>`` marker.  SenseNova-Vision's
-recon3d / (think) img2img formatters feed N conditioning images under
-``multi_modal_data['img2img']`` and prefix the prompt with N markers.  vLLM's
-prompt-update matcher then requires every companion (cfg_text / cfg_img) to carry the
-same number of markers as img2img items, or it raises
-
-    Failed to apply prompt replacement for mm_items['img2img'][k]
-
-This wrapper emits N markers whenever ``multi_modal_data['img2img']`` holds
-N items, and defers to the BAGEL behavior otherwise.
-"""
+"""Build SenseNova guidance contexts with the same terms as local prefill."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from vllm_omni.model_executor.stage_input_processors.bagel import (
+    BOS,
     CFG_IMG_SUFFIX,
     CFG_TEXT_SUFFIX,
+    EOS,
     IMG2IMG_PLACEHOLDER,
     ExpandedPrompt,
+    _frame_text,
     _get_negative_prompt,
     expand_cfg_prompts_think,
 )
@@ -31,75 +21,52 @@ from vllm_omni.model_executor.stage_input_processors.bagel import (
 __all__ = ["expand_sensenova_cfg_prompts_think"]
 
 
-def _img2img_item_count(prompt: dict[str, Any]) -> int:
-    """Return the number of img2img conditioning items, or 0 when absent."""
-    mm_data = prompt.get("multi_modal_data")
-    if not isinstance(mm_data, dict):
-        return 0
-    items = mm_data.get("img2img")
-    if isinstance(items, (list, tuple)):
-        return len(items)
-    return 1 if items is not None else 0
-
-
-def _build_companion(
-    prompt: dict[str, Any],
-    *,
-    fim_count: int,
-    text: str,
-) -> dict[str, Any]:
-    """Companion prompt dict: N markers + ``text``, carrying every img2img item.
-
-    The marker block must match ``multi_modal_data['img2img']`` item-for-item so
-    vLLM's prompt-update matcher binds each placeholder range.
-    """
-    companion: dict[str, Any] = {
-        "prompt": IMG2IMG_PLACEHOLDER * fim_count + text,
-        "modalities": ["img2img"],
-    }
-    mm_data = prompt.get("multi_modal_data")
-    if mm_data:
-        companion["multi_modal_data"] = mm_data
-    return companion
-
-
-def _collapsed_text(prompt: dict[str, Any]) -> str:
-    """Original user text with the marker block stripped (markers live on the companion)."""
-    text = prompt.get("prompt", "")
-    while text.startswith(IMG2IMG_PLACEHOLDER):
-        text = text[len(IMG2IMG_PLACEHOLDER) :]
-    return text
-
-
 def expand_sensenova_cfg_prompts_think(
     prompt: dict[str, Any] | str,
     sampling_params: Any,
 ) -> list[ExpandedPrompt]:
-    """Preserve one marker per conditioning image in both CFG companions."""
-    if not isinstance(prompt, dict) or "img2img" not in prompt.get("modalities", []):
+    """Keep only the conditioning views in cfg_text and only text in cfg_img."""
+    if not isinstance(prompt, dict):
+        return []
+    modalities = prompt.get("modalities", [])
+    image_edit = "img2img" in modalities
+    if not image_edit and not ("image" in modalities and prompt.get("mode") == "think_generate"):
         return expand_cfg_prompts_think(prompt, sampling_params)
 
-    fim_count = _img2img_item_count(prompt)
-    if fim_count <= 1:
-        return expand_cfg_prompts_think(prompt, sampling_params)
+    text = prompt.get("prompt", "")
+    negative = _frame_text(_get_negative_prompt(prompt, sampling_params))
+    if image_edit:
+        items = (prompt.get("multi_modal_data") or {}).get("img2img")
+        views = len(items) if isinstance(items, (list, tuple)) else 1
+        prefix, marker, question = text.partition(IMG2IMG_PLACEHOLDER)
+        if not marker:
+            prefix, question = "", text
+        cfg_text = {
+            "prompt": prefix + IMG2IMG_PLACEHOLDER * views + negative,
+            "modalities": ["img2img"],
+        }
+        if prompt.get("multi_modal_data"):
+            cfg_text["multi_modal_data"] = prompt["multi_modal_data"]
+    else:
+        system, _, _ = text.partition(EOS)
+        cfg_text = {"prompt": system + EOS + negative, "modalities": ["image"]}
 
-    neg_prompt = _get_negative_prompt(prompt, sampling_params)
-    override = {"max_tokens": 1}
-
-    cfg_text = _build_companion(prompt, fim_count=fim_count, text=neg_prompt)
-    cfg_img = _build_companion(prompt, fim_count=fim_count, text=_collapsed_text(prompt))
-
-    return [
+    companions = [
         ExpandedPrompt(
             prompt=cfg_text,
             role="cfg_text",
             request_id_suffix=CFG_TEXT_SUFFIX,
-            sampling_params_override=override,
-        ),
-        ExpandedPrompt(
-            prompt=cfg_img,
-            role="cfg_img",
-            request_id_suffix=CFG_IMG_SUFFIX,
-            sampling_params_override=override,
-        ),
+            sampling_params_override={"max_tokens": 1},
+        )
     ]
+    if image_edit:
+        user = question.replace(IMG2IMG_PLACEHOLDER, "").removesuffix(BOS)
+        companions.append(
+            ExpandedPrompt(
+                prompt={"prompt": prefix + _frame_text(user), "modalities": ["img2img"]},
+                role="cfg_img",
+                request_id_suffix=CFG_IMG_SUFFIX,
+                sampling_params_override={"max_tokens": 1},
+            )
+        )
+    return companions

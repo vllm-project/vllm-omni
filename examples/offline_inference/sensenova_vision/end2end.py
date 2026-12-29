@@ -124,9 +124,9 @@ DETECTION_PROMPT = (
     "including category and bounding box coordinates in <bbox> format."
 )
 OCR_PROMPT = (
-    "Please recognize all the text in the image. Output the results as "
-    "a structured text list with each detection including the recognized text "
-    "and its bounding box coordinates in <bbox> format."
+    "Perform word-level text detection and recognition on the entire image. "
+    "Output a structured text list containing every detected word, its bounding "
+    "box coordinates with <bbox> format, and the recognized text content."
 )
 CAPTION_GENERATE_PROMPT = (
     "Please briefly describe the contents of the image. Please respond "
@@ -443,6 +443,9 @@ def main():
             params_list[0].max_tokens = 1
         elif extra.get("max_think_tokens") is not None:
             params_list[0].max_tokens = extra["max_think_tokens"]
+        elif task.mode == "dense_OCR":
+            # Full-page word boxes can exceed the usual stage-0 budget.
+            params_list[0].max_tokens = task.defaults.max_think_token_n
 
     outputs = list(omni.generate(prompts=formatted, sampling_params_list=params_list))
     prefix = _MODALITY_PREFIX[args.modality]

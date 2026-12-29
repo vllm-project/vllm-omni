@@ -36,6 +36,7 @@ from vllm.transformers_utils.repo_utils import file_or_path_exists
 from vllm_omni.diffusion.models.bagel.bagel_transformer import patchify
 from vllm_omni.diffusion.models.bagel.image_transforms import to_tensor
 from vllm_omni.diffusion.models.sensenova_vision.transforms_sensenova_vision import (
+    SENSENOVA_CAMERA_VIT_SIZE,
     max_long_edge_resize,
     resized_dimensions,
 )
@@ -77,7 +78,6 @@ SENSENOVA_RECON3D_VIT_MAX_SIZE = 448
 SENSENOVA_VISION_VIT_MAX_SIZE = 980
 SENSENOVA_VISION_VIT_MIN_SIZE = 224
 SENSENOVA_VISION_VIT_STRIDE = 14
-SENSENOVA_CAMERA_VIT_SIZE = (560, 378, SENSENOVA_VISION_VIT_STRIDE)
 
 # Per-task image target side for recon3d generation output grid.
 RECON3D_VAE_SIDE = 512

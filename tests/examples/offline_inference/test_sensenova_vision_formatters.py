@@ -296,7 +296,7 @@ def test_recon3d_one_fim_per_view():
         ("mixed", "caption_generate", 1, "image", 37),
     ],
 )
-def test_client_task_contract(mocker, modality, mode, count, output, budget):
+def test_client_task_contract(mocker, tokenizer, modality, mode, count, output, budget):
     from examples.online_serving.sensenova_vision import openai_chat_client as client
 
     images = [object() for _ in range(count)]
@@ -310,7 +310,20 @@ def test_client_task_contract(mocker, modality, mode, count, output, budget):
     assert payload["max_tokens"] == budget
     content = payload["messages"][0]["content"]
     assert len(content) == count + 1
-    if modality in {"img2text", "dense_detection", "multi-img2text"}:
+    if modality in {"img2text", "dense_detection", "dense_OCR", "multi-img2text"}:
+        from vllm.renderers.hf import safe_apply_chat_template
+
+        message = {"role": "user", "content": "test" + ("\n" + _IMAGE_PAD) * count}
+        rendered = safe_apply_chat_template(
+            SimpleNamespace(),
+            tokenizer,
+            [message],
+            chat_template="{{ messages[0].content }}",
+            tokenize=False,
+            **payload["chat_template_kwargs"],
+        )
+        assert rendered == offline["prompt"]
+        assert payload.get("mm_processor_kwargs") == offline.get("mm_processor_kwargs")
         assert content[0]["text"] == "test"
         assert offline["prompt"] == "<|image_pad|>" * count + "<|im_start|>test<|im_end|><|im_start|>"
     elif output == "text":
@@ -341,30 +354,47 @@ def test_think_companions(modality, count):
     assert {c.role for c in companions} == {"cfg_text", "cfg_img"}
     for companion in companions:
         assert companion.sampling_params_override == {"max_tokens": 1}
-        # BAGEL removes the image marker from the single-view cfg_img prompt.
-        expected = 0 if count == 1 and companion.role == "cfg_img" else count
+        expected = 0 if companion.role == "cfg_img" else count
+        if not expected:
+            assert "multi_modal_data" not in companion.prompt
+            assert companion.prompt["prompt"] == f"{_IM_START}test{_IM_END}"
         assert companion.prompt["prompt"].count(_FIM_MIDDLE) == expected
 
 
 @pytest.mark.parametrize(
-    "modality", ["text2img", "img2img", "img2dense", "recon3d", "mixed", "think-text2img", "img2text"]
+    "modality,limit,expected",
+    [
+        ("text2img", 37, 1),
+        ("img2img", 37, 1),
+        ("img2dense", 37, 1),
+        ("recon3d", 37, 1),
+        ("mixed", 37, 37),
+        ("think-text2img", 37, 37),
+        ("img2text", 37, 37),
+        ("dense_OCR", 37, 37),
+        ("dense_OCR", None, 20000),
+        ("img2text", None, 4096),
+    ],
 )
-def test_offline_text_budget(modality, mocker, tmp_path):
+def test_offline_text_budget(modality, limit, expected, mocker, tmp_path):
     from types import SimpleNamespace
 
     from examples.offline_inference.sensenova_vision import end2end
 
-    mocker.patch("sys.argv", ["example", "--modality", modality, "--output", str(tmp_path), "--max-text-tokens", "37"])
+    argv = ["example", "--modality", modality, "--output", str(tmp_path)]
+    if limit is not None:
+        argv.extend(["--max-text-tokens", str(limit)])
+    mocker.patch("sys.argv", argv)
     mocker.patch.object(end2end, "_load_images", return_value=[Image.new("RGB", (32, 32))] * 2)
     engine = mocker.patch.object(end2end, "Omni")
-    defaults = [SimpleNamespace(max_tokens=8192), SimpleNamespace(extra_args={})]
+    defaults = [SimpleNamespace(max_tokens=4096), SimpleNamespace(extra_args={})]
     engine.return_value.default_sampling_params_list = defaults
     engine.return_value.generate.return_value = []
     end2end.main()
     assert engine.call_args.kwargs["deploy_config"].endswith("/sensenova_vision.yaml")
     params = engine.return_value.generate.call_args.kwargs["sampling_params_list"]
-    assert params[0].max_tokens == (37 if modality in {"mixed", "think-text2img", "img2text"} else 1)
-    assert defaults[0].max_tokens == 8192
+    assert params[0].max_tokens == expected
+    assert defaults[0].max_tokens == 4096
 
 
 def test_mixed_prompt_carries_official_caption_text():
@@ -414,9 +444,7 @@ def test_think_text2text_wraps_with_vlm_system_prompt():
     assert p["mode"] == "think_understanding"
     assert VLM_THINK_SYSTEM_PROMPT in p["prompt"]
     assert GEN_THINK_SYSTEM_PROMPT not in p["prompt"]
-    # system turn + user turn + opened assistant continuation.
-    assert f"{_IM_START}system\n" in p["prompt"]
-    assert p["prompt"].endswith(f"{_IM_START}user\nwhat is here?{_IM_END}\n{_IM_START}assistant\n")
+    assert p["prompt"] == f"{_IM_START}{VLM_THINK_SYSTEM_PROMPT}{_IM_END}{_IM_START}what is here?{_IM_END}{_IM_START}"
 
 
 def test_think_text2img_wraps_with_gen_system_prompt():
@@ -426,9 +454,9 @@ def test_think_text2img_wraps_with_gen_system_prompt():
     assert p["mode"] == "think_generate"
     assert GEN_THINK_SYSTEM_PROMPT in p["prompt"]
     assert VLM_THINK_SYSTEM_PROMPT not in p["prompt"]
-    assert p["prompt"].count(_IM_START) == 2
-    assert p["prompt"].count(_IM_END) == 1
-    assert p["prompt"].startswith(f"{_IM_START}system\n")
+    assert (
+        p["prompt"] == f"{_IM_START}{GEN_THINK_SYSTEM_PROMPT}{_IM_END}{_IM_START}a corgi astronaut{_IM_END}{_IM_START}"
+    )
 
 
 def test_think_img2img_keeps_conditioning_marker():
@@ -437,7 +465,10 @@ def test_think_img2img_keeps_conditioning_marker():
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 1)
     assert p["mode"] == "think_edit"
-    assert p["prompt"].startswith(_FIM_MIDDLE)
+    assert (
+        p["prompt"]
+        == f"{_IM_START}{GEN_THINK_SYSTEM_PROMPT}{_IM_END}{_FIM_MIDDLE}{_IM_START}make it cartoon{_IM_END}{_IM_START}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -474,3 +505,39 @@ def test_processor_binds_multi_view_recon3d(tokenizer, info_ctx):
     imgs = [Image.new("RGB", (512, 512)) for _ in range(4)]
     p = build_prompt("recon3d", "reconstruct the scene", imgs)
     _placeholders_bind_all_items(p, tokenizer, info_ctx)
+
+
+@pytest.mark.parametrize("modality", ["think-text2img", "think-img2img"])
+def test_thinking_guidance_keeps_system_prompt(modality):
+    from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import expand_sensenova_cfg_prompts_think
+
+    edit = modality == "think-img2img"
+    p = build_prompt(modality, "draw", [object()] if edit else [])
+    p["negative_prompt"] = "blur"
+    companions = {c.role: c.prompt for c in expand_sensenova_cfg_prompts_think(p, None)}
+    system = f"{_IM_START}{GEN_THINK_SYSTEM_PROMPT}{_IM_END}"
+    marker = _FIM_MIDDLE if edit else ""
+    assert companions["cfg_text"]["prompt"] == f"{system}{marker}{_IM_START}blur{_IM_END}"
+    if edit:
+        assert companions["cfg_img"]["prompt"] == f"{system}{_IM_START}draw{_IM_END}"
+        assert "multi_modal_data" not in companions["cfg_img"]
+
+
+def test_camera_and_ocr_client_defaults(mocker):
+    from examples.offline_inference.sensenova_vision import end2end
+    from examples.online_serving.sensenova_vision import openai_chat_client as client
+
+    assert client.CAMERA_POSE_PROMPT == end2end.CAMERA_POSE_PROMPT
+    assert client.OCR_PROMPT == end2end.OCR_PROMPT
+    post = mocker.patch.object(client.requests, "post")
+    post.return_value.json.return_value = {"choices": []}
+    client.generate("read", modality="dense_OCR", image_url="https://example.org/image")
+    assert post.call_args.kwargs["json"]["max_tokens"] == 20000
+
+
+def test_plain_visual_template_is_opt_in(tokenizer):
+    messages = [{"role": "user", "content": "<|image_pad|>read"}]
+    template = "user: {{ messages[0].content }}"
+    assert tokenizer.apply_chat_template(messages, chat_template=template, tokenize=False) == "user: <|image_pad|>read"
+    with pytest.raises(ValueError, match="one user message"):
+        tokenizer.apply_chat_template(messages * 2, sensenova_plain=True, tokenize=False)
