@@ -707,8 +707,23 @@ notes:
 guide: |
   ## Recommended setup
 
-  Choose **Hardware** and **GPU count** above to generate the launch command.
-  **For one GPU, plan for 1.5 TiB of host RAM** even with FP8 or NVFP4.
+  Choose **Hardware** and **GPU count** above, then select the recommended variant.
+
+  - **Eight GPUs, no layer offload.** Use BF16 on B300 with native MoE or
+    B200 with FlashInfer. Start with Dense attention for mixed references.
+  - **Two or four GPUs, no layer offload.** Use NVFP4 on two B300s or
+    four B200s. All 40 layers stay on the GPUs after loading. You still
+    need host RAM for the initial BF16 weights.
+  - **Four GPUs with offload.** Use FP8 on H100 or H200, or NVFP4 on
+    RTX PRO 6000. For a four-second text request, four RTX PRO 6000s
+    took 165 seconds compared with 267 seconds on two.
+  - **One GPU.** Plan for 1.5 TiB of host RAM even with FP8 or NVFP4.
+    Check the job or container limit before downloading the weights.
+
+  **For 1, 2 or 4 GPUs**, install Sol-Attn 0.5.0 and use a vLLM-Omni
+  build that supports multiple pairs of MoE heads per FlashInfer worker.
+  Check this before choosing a smaller node. Builds limited to Ulysses 8
+  require eight GPUs for FlashInfer.
 
   Each cell shows **expert precision · resident layers per GPU** (out of 40).
   GPU names link to the eight-GPU guides.
@@ -725,16 +740,10 @@ guide: |
   BF16. With fewer than 40 resident layers, the server loads the remaining
   layers from host memory at each denoising step.
 
-  **For 1, 2 or 4 GPUs**, use a build that supports multiple pairs of MoE
-  heads per GPU with FlashInfer. We tested these settings on MAGI-2-Dev
-  with Sol-Attn for four-second 720p text requests. Builds that require
-  Ulysses 8 support only the eight-GPU FlashInfer configurations.
-
   ## Prerequisites
 
   Use `vllm/vllm-omni:magi-2` for NVIDIA GPUs or follow the
   [source installation guide](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-CUDA.md#install-from-source).
-  For 1, 2 or 4 GPUs, confirm that your build supports the selected Ulysses degree.
 
   **FlashInfer MoE** requires CuTe DSL and `--enforce-eager` in MAGI-2.
   Skip this check for native BF16. For all FlashInfer variants, including BF16,
@@ -819,6 +828,30 @@ guide: |
   | [Edit](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-requests.md#edit) (experimental) | `clip.mp4`, [`quadrant.json` and `keep.json`](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-requests.md#local-editing-requirements) | `edit_video.job.json` |
 
   ## How long does a four-second video take?
+
+  ### Two and four GPUs
+
+  We timed the first **Text** request after the server was ready, from
+  submission through MP4 download. Each MAGI-2-Dev run used Sol-Attn,
+  1280×720, 25 fps, 16 steps and seed 42.
+
+  | GPUs | Expert precision | Layers offloaded | Host RAM allocated | First request |
+  | --- | --- | ---: | ---: | ---: |
+  | 2 × B300 | NVFP4 | 0 | 1,200 GiB | 109.26 s |
+  | 4 × B300 | NVFP4 | 0 | 1,200 GiB | 71.75 s |
+  | 2 × B200 | NVFP4 | 20 | 1,220 GiB | 120.03 s |
+  | 4 × B200 | NVFP4 | 0 | 1,440 GiB | 83.04 s |
+  | 2 × H100 | FP8 | 37 | 1,220 GiB | 161.98 s |
+  | 4 × H100 | FP8 | 32 | 1,440 GiB | 104.01 s |
+  | 2 × H200 | FP8 | 30 | 1,220 GiB | 160.09 s |
+  | 4 × H200 | FP8 | 16 | 1,220 GiB | 96.08 s |
+  | 2 × RTX PRO 6000 | NVFP4 | 32 | 1,440 GiB | 266.76 s |
+  | 4 × RTX PRO 6000 | NVFP4 | 20 | 1,440 GiB | 164.57 s |
+
+  Host RAM is the job allocation for the whole node. We did not measure
+  the minimum required for each configuration.
+
+  ### Eight GPUs after warmup
 
   Each pair in the table shows **Dense → Sol-Attn** in seconds.
   We tested only Dense on B300.
