@@ -215,18 +215,19 @@ def test_mhc_pre_mix_above_65535_matches_eager():
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize("modalities", [1, 3])
 @torch.inference_mode()
-def test_mhc_full_path_above_65535_matches_eager(monkeypatch):
+def test_mhc_full_path_above_65535_matches_eager(monkeypatch, modalities):
     from vllm_omni.diffusion.models.magi2 import modeling as model
     from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
 
     rows = 65536
-    layer = model.Magi2HyperConnection(model.Magi2Config(), 1).npu()
+    layer = model.Magi2HyperConnection(model.Magi2Config(), modalities).npu()
     layer.proj.weight.normal_(0, 0.006)
     layer.bias.normal_()
     s = torch.randn(rows, 4, 6144, dtype=torch.bfloat16, device="npu")
     out = torch.randn(rows, 6144, dtype=torch.bfloat16, device="npu")
-    ctx = model.ForwardContext(torch.zeros(rows, dtype=torch.long), rows, [rows])
+    ctx = model.ForwardContext(torch.arange(rows) % modalities, rows, [rows])
     assert not model._use_npu_mhc_kernels(s)
     ref = layer.pre(s, ctx)
     expected = layer.post(s, out, ref[0], ref[1])
@@ -248,7 +249,10 @@ def test_mhc_full_path_above_65535_matches_eager(monkeypatch):
     assert model._use_npu_mhc_kernels(s)
     actual = layer.pre(s, ctx)
     result = layer.post(s, out, actual[0], actual[1])
-    assert hits == ["mhc_pre", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"]
+    if modalities == 1:
+        assert hits == ["mhc_pre", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"]
+    else:
+        assert hits == ["mhc_sinkhorn", "mhc_post_mix"]
     for value, target in zip((*actual, result), (*ref, expected), strict=True):
         assert value.dtype == target.dtype == torch.bfloat16 and value.shape == target.shape
         assert torch.isfinite(value).all()
