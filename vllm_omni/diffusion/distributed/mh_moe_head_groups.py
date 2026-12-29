@@ -717,6 +717,7 @@ def prepare_cross_card_context(od_config: Any, num_moe_heads: int, experts_per_h
     tp_size = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
     dp_size = int(getattr(parallel, "data_parallel_size", 1) or 1)
     sp_size = int(getattr(parallel, "sequence_parallel_size", 1) or 1)
+    cfg_size = int(getattr(parallel, "cfg_parallel_size", 1) or 1)
     if tp_size > 1:
         raise ValueError("cross-card experts require tensor_parallel_size=1; the head grid shares the SP axis")
     if dp_size > 1:
@@ -725,6 +726,13 @@ def prepare_cross_card_context(od_config: Any, num_moe_heads: int, experts_per_h
         raise ValueError("cross-card experts and HSDP are alternative transformer memory modes")
     if sp_size <= 1:
         raise ValueError("cross-card experts require sequence_parallel_size > 1")
+    if cfg_size > 1:
+        raise ValueError("cross-card experts require cfg_parallel_size=1: one sequence-parallel group per grid")
+    if current_omni_platform.is_cuda() or current_omni_platform.is_musa():
+        raise ValueError(
+            "cross-card experts are supported on NPU only: the CUDA and MUSA MoE layers pack expert weights "
+            "at startup, which does not fit per-card expert shards"
+        )
 
     layout = resolve_layout(num_moe_heads, experts_per_head, sp_size, num_groups)
 

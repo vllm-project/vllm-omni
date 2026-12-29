@@ -163,13 +163,16 @@ def test_resolve_layout_with_platform_filters() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _mock_od_config(num_groups: int, sp_size: int = 8, tp_size: int = 1, dp_size: int = 1) -> SimpleNamespace:
+def _mock_od_config(
+    num_groups: int, sp_size: int = 8, tp_size: int = 1, dp_size: int = 1, cfg_size: int = 1
+) -> SimpleNamespace:
     return SimpleNamespace(
         mh_moe_num_head_groups=num_groups,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp_size,
             data_parallel_size=dp_size,
             sequence_parallel_size=sp_size,
+            cfg_parallel_size=cfg_size,
             use_hsdp=False,
         ),
     )
@@ -213,6 +216,25 @@ def test_prepare_rejects_hsdp() -> None:
 def test_prepare_rejects_sp_of_one() -> None:
     with pytest.raises(ValueError, match="sequence_parallel_size"):
         mhg.prepare_cross_card_context(_mock_od_config(4, sp_size=1), 12, 256)
+
+
+def test_prepare_rejects_cfg_greater_than_one() -> None:
+    with pytest.raises(ValueError, match="cfg_parallel_size=1"):
+        mhg.prepare_cross_card_context(_mock_od_config(4, cfg_size=2), 12, 256)
+
+
+@pytest.mark.parametrize("platform_flag", ["is_cuda", "is_musa"])
+def test_prepare_rejects_cuda_and_musa_before_creating_groups(
+    monkeypatch: pytest.MonkeyPatch, platform_flag: str
+) -> None:
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("process groups must not be created on an unsupported platform")
+
+    monkeypatch.setattr(mhg.current_omni_platform, "is_cuda", lambda: platform_flag == "is_cuda")
+    monkeypatch.setattr(mhg.current_omni_platform, "is_musa", lambda: platform_flag == "is_musa")
+    monkeypatch.setattr(mhg, "create_head_group_processes", unexpected)
+    with pytest.raises(ValueError, match="supported on NPU only"):
+        mhg.prepare_cross_card_context(_mock_od_config(4), 12, 256)
 
 
 def test_prepare_rejects_uninitialized_sp_group(monkeypatch: pytest.MonkeyPatch) -> None:
