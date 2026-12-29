@@ -268,3 +268,47 @@ def test_host_window_waits_for_previous_copy_before_reusing_slot():
     with pytest.raises(TimeoutError, match="copy still in flight"):
         stager.prefetch(2, [(0, key, key)], None)
     assert pinned.item() == 0
+
+
+def test_failed_writer_does_not_affect_next_projection():
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import checkpoint
+
+    class Projection(torch.nn.Module):
+        def forward(self, x):
+            if x.item() < 0:
+                raise RuntimeError("projection failed")
+            return x * 2
+
+    projection = Projection()
+    projection.sparkstreamer_lora_writer = torch.nn.Identity()
+    checkpoint._install_writer_hooks(projection)
+    x = torch.tensor([3.0])
+    with checkpoint.writing(True):
+        with pytest.raises(RuntimeError, match="projection failed"):
+            projection(-x)
+        assert "_sparkar_writer_input" not in vars(projection)
+    torch.testing.assert_close(projection(x), Projection()(x))
+    with checkpoint.writing(True):
+        torch.testing.assert_close(projection(x), Projection()(x) + x)
+
+
+def test_visible_window_matches_uncached_across_writer_switch(monkeypatch):
+    from vllm_omni.diffusion.models.sparkstreamer_h3.checkpoint import writing
+
+    windows = {}
+    for writer in (False, True, False):
+        prefix = torch.full((1, 2, 1, 1), 2.0 if writer else 1.0)
+        parts = dict(
+            prefix_key=prefix,
+            history_keys=[prefix + 1],
+            current_key=prefix + 2,
+            prefix_value=prefix + 3,
+            history_values=[prefix + 4],
+            current_value=prefix + 5,
+        )
+        with writing(writer):
+            monkeypatch.setattr(attention, "_VISIBLE_ENABLED", False)
+            expected = attention.visible_window(0, 1, windows=windows, **parts)
+            monkeypatch.setattr(attention, "_VISIBLE_ENABLED", True)
+            actual = attention.visible_window(0, 1, windows=windows, **parts)
+            torch.testing.assert_close(actual, expected)

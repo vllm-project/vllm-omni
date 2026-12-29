@@ -116,13 +116,13 @@ def segment_cache_bytes() -> int:
 
 
 _VISIBLE_ENABLED: bool = False
-_VISIBLE: dict[int, dict[str, Any]] = {}
 
 
 def visible_window(
     layer: int,
     chunk_index: int,
     *,
+    windows: dict[int, dict[str, Any]],
     prefix_key,
     history_keys,
     current_key,
@@ -137,11 +137,12 @@ def visible_window(
         )
     total = prefix_key.shape[1] + sum(part.shape[1] for part in history_keys) + current_key.shape[1]
     head = total - current_key.shape[1]
-    entry = _VISIBLE.get(layer)
+    entry = windows.get(layer)
     if (
         entry is None
         or entry["total"] != total
         or entry["key"].shape != (prefix_key.shape[0], total, prefix_key.shape[2], prefix_key.shape[3])
+        or entry["key"].device != prefix_key.device
         or entry["key"].dtype != prefix_key.dtype
     ):
         entry = {
@@ -156,10 +157,11 @@ def visible_window(
                 dtype=prefix_value.dtype,
             ),
             "total": total,
-            "chunk": -1,
+            "chunk": None,
         }
-        _VISIBLE[layer] = entry
-    if entry["chunk"] != chunk_index:
+        windows[layer] = entry
+    identity = (chunk_index, is_writing())
+    if entry["chunk"] != identity:
         for buf, first, parts in (
             (entry["key"], prefix_key, history_keys),
             (entry["value"], prefix_value, history_values),
@@ -169,21 +171,10 @@ def visible_window(
                 width = piece.shape[1]
                 buf[:, offset : offset + width] = piece
                 offset += width
-        entry["chunk"] = chunk_index
+        entry["chunk"] = identity
     entry["key"][:, head:] = current_key
     entry["value"][:, head:] = current_value
     return entry["key"], entry["value"]
-
-
-def reset_visible_window() -> None:
-    _VISIBLE.clear()
-
-
-def visible_window_bytes() -> int:
-    return sum(
-        e["key"].numel() * e["key"].element_size() + e["value"].numel() * e["value"].element_size()
-        for e in _VISIBLE.values()
-    )
 
 
 def prope_matrices(*args, **kwargs):
@@ -272,6 +263,7 @@ class SparkARAttentionContext:
     rola: SparkARServingRoLa | None = None
     rola_head_offset: int = 0
     av_plan: Any = None
+    visible_windows: dict[int, dict[str, Any]] = field(default_factory=dict)
     av_window: tuple | None = None
     av_audio_rotary: Rotary | None = None
 
@@ -542,7 +534,7 @@ def _av_window_kv(
             "k_lr": None,
             "kv_lr_frozen": None,
             "width": total_rows,
-            "chunk": -1,
+            "chunk": None,
             "cond_role": None,
             "k_lr_key": None,
         }
@@ -1104,6 +1096,7 @@ def sparkar_rollout_attention(
     visible_key, visible_value = visible_window(
         layer,
         index,
+        windows=control.visible_windows,
         prefix_key=key[:, :prefix],
         history_keys=history_keys,
         current_key=current_key,
@@ -1382,7 +1375,7 @@ def window_kv(fast: FastState, tables: SimpleNamespace, layer: int, cache) -> tu
             "k": torch.empty(shape, device=raw_k.device, dtype=raw_k.dtype),
             "v": torch.empty(shape, device=raw_k.device, dtype=raw_k.dtype),
             "width": tables.width,
-            "chunk": -1,
+            "chunk": None,
         }
         fast.windows[key] = entry
         pieces.append((0, raw_k, raw_v))
