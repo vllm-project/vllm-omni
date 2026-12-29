@@ -492,6 +492,7 @@ class Magi2VideoPipeline(
     _vae_modules: ClassVar[list[str]] = ["image_vae", "video_decoder", "audio_vae"]
     _moe_precision: str | None = None
     _flashinfer_packed: bool = False
+    _npu_mx_packed: bool = False
     _offload_plan: OffloadPlan = OffloadPlan(
         on_demand_component_paths=frozenset({"text_encoder", "image_vae", "video_decoder", "audio_vae"}),
         block_attrs={"transformer": ("block",)},
@@ -619,6 +620,10 @@ class Magi2VideoPipeline(
             from .layers.npu.mh_moe import enable_mhmoe_if_available
 
             enable_mhmoe_if_available(self.transformer)
+            if self.transformer.config.moe.npu_mx:
+                # The mmap path bypasses the model loader and cannot create MX weights and scales.
+                backing = {**self._offload_plan.component_backing, "transformer": BackingKind.PINNED}
+                self._offload_plan = replace(self._offload_plan, component_backing=backing)
         self.transformer.eval().requires_grad_(False)
         if approximate is not None:
             logger.warning("MAGI-2 approximate DiT self-attention enabled (%s)", approximate.__name__)
@@ -739,6 +744,8 @@ class Magi2VideoPipeline(
             raise RuntimeError("Disable DLO before changing retained or cached MAGI-2 weights")
         if self._flashinfer_packed:
             raise RuntimeError("Restart the worker before changing FlashInfer MAGI-2 weights")
+        if self._npu_mx_packed:
+            raise RuntimeError("Restart the worker before changing NPU MX MAGI-2 weights")
         prefix = "transformer."
 
         def stripped_weights():
@@ -757,6 +764,13 @@ class Magi2VideoPipeline(
 
             self._flashinfer_packed = True
             prepare_flashinfer_moe(self.transformer, self._moe_precision, device=torch.device(self.device_str))
+        elif self.transformer.config.moe.npu_mx:
+            from .layers.npu.linear_quant import finalize_mx_projections
+            from .layers.npu.mh_moe_quant import finalize_mhmoe_weights
+
+            finalize_mhmoe_weights(self.transformer)
+            finalize_mx_projections(self.transformer)
+            self._npu_mx_packed = True
         logger.info(
             "MAGI-2 rank %d loaded %d transformer tensors in %.1f s",
             self._parallel_group.rank,
