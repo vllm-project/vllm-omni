@@ -559,6 +559,100 @@ def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
     )
 
 
+# --- Orchestrator payload keyword compatibility (0.35 aliases + 0.36 names) ---
+
+
+def _weight_transfer_omni(*, active: bool = False):
+    """A bare AsyncOmni with one weight-transfer stage and a fake stage RPC."""
+    omni = _omni_with_stages([SimpleNamespace(weight_transfer_config={"backend": "ipc"})])
+    omni.collective_rpc = AsyncMock(return_value=[True])
+    if active:
+        asyncio.run(omni.start_weight_update())
+        omni.collective_rpc.reset_mock()
+    return omni
+
+
+_PAYLOAD_KEYWORDS = [
+    # method, 0.36 positional-or-keyword name, 0.35 keyword-only alias
+    ("init_weight_transfer_engine", "init_request", "init_info"),
+    ("update_weights", "request", "update_info"),
+]
+
+
+@pytest.mark.parametrize(("method", "primary", "alias"), _PAYLOAD_KEYWORDS)
+def test_orchestrator_payload_accepts_both_keywords_and_positional(method, primary, alias):
+    """Both keyword spellings and a positional dict forward the same raw payload."""
+    payload = {"packed": False}
+    active = method == "update_weights"
+    for call_args, call_kwargs, expected in (
+        (({},), {}, {}),  # positional empty dict stays a valid payload
+        ((), {primary: {}}, {}),  # ... and so does an empty dict under either keyword
+        ((), {alias: {}}, {}),
+        ((payload,), {}, payload),
+        ((), {primary: payload}, payload),
+        ((), {alias: payload}, payload),
+    ):
+        omni = _weight_transfer_omni(active=active)
+        assert asyncio.run(getattr(omni, method)(*call_args, **call_kwargs)) is None
+        omni.collective_rpc.assert_awaited_once_with(method=method, args=(expected,), timeout=300.0, stage_ids=[0])
+
+
+@pytest.mark.parametrize(("method", "primary", "alias"), _PAYLOAD_KEYWORDS)
+def test_orchestrator_unwraps_typed_request_under_either_keyword(method, primary, alias):
+    """A typed upstream request is unwrapped to its raw payload before the RPC."""
+    from vllm.distributed.weight_transfer.base import (
+        WeightTransferInitRequest,
+        WeightTransferUpdateRequest,
+    )
+
+    payload: dict[str, list[str]] = {"names": []}
+    active = method == "update_weights"
+    # The 0.35 aliases take the raw mapping only, so a typed request is passed
+    # positionally or under the 0.36 keyword.
+    typed_request = (
+        WeightTransferInitRequest(init_info=payload)
+        if method == "init_weight_transfer_engine"
+        else WeightTransferUpdateRequest(update_info=payload)
+    )
+    for call_args, call_kwargs in (
+        ((typed_request,), {}),
+        ((), {primary: typed_request}),
+    ):
+        omni = _weight_transfer_omni(active=active)
+        asyncio.run(getattr(omni, method)(*call_args, **call_kwargs))
+        omni.collective_rpc.assert_awaited_once_with(method=method, args=(payload,), timeout=300.0, stage_ids=[0])
+
+
+@pytest.mark.parametrize(("method", "primary", "alias"), _PAYLOAD_KEYWORDS)
+def test_orchestrator_rejects_missing_or_ambiguous_payload_before_rpc(method, primary, alias):
+    """Missing and doubled payload arguments raise TypeError without any RPC."""
+    omni = _weight_transfer_omni(active=(method == "update_weights"))
+
+    with pytest.raises(TypeError, match=f"missing required argument {primary}="):
+        asyncio.run(getattr(omni, method)())
+
+    with pytest.raises(TypeError, match="exactly once"):
+        asyncio.run(getattr(omni, method)({}, **{alias: {}}))
+
+    with pytest.raises(TypeError, match="exactly once"):
+        asyncio.run(getattr(omni, method)(**{primary: {}, alias: {}}))
+
+    omni.collective_rpc.assert_not_awaited()
+
+
+def test_orchestrator_rejects_per_rank_list_weight_update():
+    """Typed per-rank list payloads are rejected explicitly instead of crashing on .get()."""
+    from vllm.distributed.weight_transfer.base import WeightTransferUpdateRequest
+
+    omni = _weight_transfer_omni(active=True)
+    req = WeightTransferUpdateRequest(update_info=[{"names": ["w0"]}, {"names": ["w1"]}])
+
+    with pytest.raises(ValueError, match="per-rank list"):
+        asyncio.run(omni.update_weights(request=req))
+
+    omni.collective_rpc.assert_not_awaited()
+
+
 def _omni_with_rpc(rpc):
     """A bare AsyncOmni with one stage enabled whose RPC is driven by ``rpc``."""
     enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})

@@ -421,20 +421,19 @@ def _patch_scaled_mm_fp8_contiguous_activation():
     routes through the CUTLASS NVFP4 path and is unaffected.
     """
     try:
-        from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-            ScaledMMLinearKernel,
-        )
+        from vllm.model_executor.kernels.linear.fp8.base import Fp8LinearKernel
     except ImportError:
         return
 
-    _original_apply_weights = ScaledMMLinearKernel.apply_weights
+    _original_apply_weights = Fp8LinearKernel.apply_weights
 
     def _patched_apply_weights(self, layer, x, bias=None):
-        if not x.is_contiguous():
+        # A pre-quantized ``QuantizedActivation`` is passed through untouched.
+        if isinstance(x, torch.Tensor) and not x.is_contiguous():
             x = x.contiguous()
         return _original_apply_weights(self, layer, x, bias)
 
-    ScaledMMLinearKernel.apply_weights = _patched_apply_weights
+    Fp8LinearKernel.apply_weights = _patched_apply_weights
 
 
 _patch_scaled_mm_fp8_contiguous_activation()
@@ -443,7 +442,7 @@ _patch_scaled_mm_fp8_contiguous_activation()
 def _patch_flashinfer_fp8_scaled_mm_output_shape():
     """Restore the N-D output shape for the FlashInfer FP8 ScaledMM kernel.
 
-    ``FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm`` returns the raw 2-D
+    ``FlashInferFp8LinearKernel.apply_scaled_mm`` returns the raw 2-D
     GEMM result and ignores ``output_shape``, unlike the CUTLASS / PyTorch
     ScaledMM kernels which reshape to it. A 3-D activation ``(B, S, D)`` thus
     collapses to ``(B*S, D)``, breaking diffusion DiTs that reshape the linear
@@ -455,13 +454,11 @@ def _patch_flashinfer_fp8_scaled_mm_output_shape():
     becomes a harmless no-op once vLLM honors ``output_shape`` itself.
     """
     try:
-        from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-            FlashInferFP8ScaledMMLinearKernel,
-        )
+        from vllm.model_executor.kernels.linear.fp8.flashinfer import FlashInferFp8LinearKernel
     except ImportError:
         return
 
-    _original_apply_scaled_mm = FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm
+    _original_apply_scaled_mm = FlashInferFp8LinearKernel.apply_scaled_mm
     if getattr(_original_apply_scaled_mm, "_omni_output_shape_patched", False):
         return
 
@@ -474,7 +471,7 @@ def _patch_flashinfer_fp8_scaled_mm_output_shape():
         return out
 
     setattr(_patched_apply_scaled_mm, "_omni_output_shape_patched", True)
-    FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm = _patched_apply_scaled_mm
+    FlashInferFp8LinearKernel.apply_scaled_mm = _patched_apply_scaled_mm
 
 
 _patch_flashinfer_fp8_scaled_mm_output_shape()

@@ -415,6 +415,7 @@ class MiniCPMO45Token2wav:
         n_timesteps: int = 10,
         device: str | torch.device | None = None,
         drop_upstream_chunk_att_buffers: bool = False,
+        original_hift: bool = False,
     ):
         from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import StepAudio2Token2WavCore
 
@@ -427,6 +428,7 @@ class MiniCPMO45Token2wav:
             device=self.device,
             n_timesteps=n_timesteps,
             drop_upstream_chunk_att_buffers=drop_upstream_chunk_att_buffers,
+            original_hift=original_hift,
         )
         # Eager-load so construction failures surface at init time (same as
         # the external Token2wav package), not on the first request.

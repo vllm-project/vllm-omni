@@ -75,7 +75,7 @@ def test_verification_logits_apply_constraints_and_ras_before_native_rejection(m
     sampler = SimpleNamespace(
         logits_processors=[StopMask(), Penalties()],
         sampling_states=SimpleNamespace(
-            get_top_k_top_p=lambda *_: (None, None, False),
+            get_top_k_top_p=lambda *_: (None, None),
             temperature=SimpleNamespace(gpu=torch.ones(1)),
         ),
         req_states=SimpleNamespace(
@@ -196,7 +196,7 @@ def test_ras_rejects_foreign_generated_history_but_excludes_reference_prompt(mon
     sampler = SimpleNamespace(
         logits_processors=[],
         sampling_states=SimpleNamespace(
-            get_top_k_top_p=lambda *_: (None, None, False), temperature=SimpleNamespace(gpu=torch.ones(1))
+            get_top_k_top_p=lambda *_: (None, None), temperature=SimpleNamespace(gpu=torch.ones(1))
         ),
         req_states=SimpleNamespace(
             all_token_ids=SimpleNamespace(gpu=table), prompt_len=SimpleNamespace(gpu=torch.tensor([2]))
@@ -259,7 +259,7 @@ def test_ras_dynamic_dynamo_tracing_matches_eager_across_shapes():
         torch.testing.assert_close(compiled(*args), dspark.ras_probabilities(*args))
 
 
-@pytest.mark.parametrize("gap", [20.0, 35.0, 80.0])
+@pytest.mark.parametrize("gap", [20.0, 35.0, 80.0, 100.0, 103.0, 120.0, 1000.0])
 def test_ras_redraw_retains_mass_when_initial_float_probability_rounds_to_one(gap):
     logits = torch.tensor([[gap, 0.0, -1.0]])
     result = dspark.ras_probabilities(

@@ -236,6 +236,7 @@ class OpenAIFullDuplexConnection:
 
         self._connected = True
         self._response_task: asyncio.Task | None = None
+        self._active_resolved_response: _ResolvedResponse | None = None
         # A closing turn's events must finish before a replacement response
         # starts (see _cancel_active_response); a send stuck on a client
         # that stopped reading bounds how long the dispatcher waits for
@@ -1319,6 +1320,7 @@ class OpenAIFullDuplexConnection:
         )
 
         s.active_response = ActiveResponse(response_id=response_id, request_id=f"rt-{response_id}")
+        self._active_resolved_response = response
 
         self._response_cancel_event.clear()
         self._response_task = asyncio.create_task(self._run_response(response_id, response, engine_input))
@@ -1383,6 +1385,7 @@ class OpenAIFullDuplexConnection:
                 if not completed:
                     await self._fail_response(s, response_id, response, active.item_id)
                 s.active_response = None
+                self._active_resolved_response = None
             finally:
                 if self._session_trace is not None:
                     self._session_trace.finish_turn(response_id, outcome)
@@ -2122,6 +2125,19 @@ class OpenAIFullDuplexConnection:
                 await self._response_task
             except asyncio.CancelledError:
                 pass
+        # #12987: a cancel that lands before the response task first runs
+        # cancels it before _run_response enters its try block, so no
+        # response.done is emitted there. Emit the terminal event here,
+        # and clear the active fields even if sending it fails.
+        resolved = self._active_resolved_response
+        if not active.terminal_event_sent and resolved is not None:
+            try:
+                await self._finish_cancelled_response(self.session, active.response_id, resolved, active)
+            finally:
+                if self.session.active_response is active:
+                    self.session.active_response = None
+                if self._active_resolved_response is resolved:
+                    self._active_resolved_response = None
         return True
 
     async def _cancel_active_transcription(self) -> None:
