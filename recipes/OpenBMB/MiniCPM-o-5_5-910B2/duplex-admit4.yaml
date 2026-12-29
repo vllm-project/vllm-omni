@@ -1,0 +1,8 @@
+base_config: duplex.yaml
+
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_vision_graphs: true
+      minicpmo_duplex_split_prefill_decode: true
+      minicpmo_duplex_max_prefill_admissions: 4

@@ -39,6 +39,34 @@ index e071319a2..0aae08066 100644
 +
  def test_split_prefill_decode_handles_pending_and_failed_grammar():
      s = _rotation_scheduler()
+diff --git a/tests/engine/test_scheduler_ngram_adapter.py b/tests/engine/test_scheduler_ngram_adapter.py
+index d0d775cb3..680f33119 100644
+--- a/tests/engine/test_scheduler_ngram_adapter.py
++++ b/tests/engine/test_scheduler_ngram_adapter.py
+@@ -75,4 +75,23 @@ def test_ngram_duplex_guard_is_thinker_only_on_both_platforms(thinker_config, de
+
+
++@pytest.mark.parametrize(
++    "device,mode,stage,enabled",
++    [
++        ("npu", "turn", "llm", True),
++        ("npu", "duplex", "llm", False),
++        ("npu", "turn", "tts", False),
++        ("cuda", "turn", "llm", False),
++    ],
++)
++def test_o55_scheduler_ngram(thinker_config, device, mode, stage, enabled):
++    thinker_config.device_config.device_type = device
++    model = thinker_config.model_config
++    model.architecture = "MiniCPMO55OmniForConditionalGeneration"
++    model.session_mode = mode
++    model.model_stage = stage
++    assert is_thinker_ngram(thinker_config) is enabled
++    assert use_scheduler_ngram(thinker_config) is enabled
++
++
+ def _ngram_graph_manager(monkeypatch, thinker_config, missing_size=None):
+     import torch
 diff --git a/tests/model_executor/models/minicpmo_5_5/test_graphs.py b/tests/model_executor/models/minicpmo_5_5/test_graphs.py
 index 343c0aedf..479118d7b 100644
 --- a/tests/model_executor/models/minicpmo_5_5/test_graphs.py
@@ -183,10 +211,10 @@ index 13486a7c5..eb5441387 100644
                  self._graphs[key] = (graph, self._forward(*views, key[1]))
              if self.isolated_pool and pool is None:
 diff --git a/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py b/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py
-index cce225207..4d7cc0f5c 100644
+index cce225207..c4be28b6b 100644
 --- a/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py
 +++ b/vllm_omni/model_executor/models/minicpmo_5_5/causal_graphs.py
-@@ -30,9 +30,14 @@ def _istft(magnitude: torch.Tensor, phase: torch.Tensor, window: torch.Tensor, h
+@@ -30,9 +30,13 @@ def _istft(magnitude: torch.Tensor, phase: torch.Tensor, window: torch.Tensor, h
 
  class _Flow:
 -    def __init__(self, flow):
@@ -196,21 +224,20 @@ index cce225207..4d7cc0f5c 100644
 +        self.graphs = UnitGraphs("causal Flow", limit)
 
      def inference_chunk(self, token, spk, cache, last_chunk, n_timesteps):
-+        # The variable tail can exhaust the graph budget on long references.
 +        if last_chunk and token.device.type == "npu":
 +            return self.flow.inference_chunk(
 +                token=token, spk=spk, cache=cache, last_chunk=True, n_timesteps=n_timesteps
 +            )
          names = tuple(cache)
 
-@@ -86,5 +91,5 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
+@@ -86,5 +90,5 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
      model._istft = lambda magnitude, phase: _istft(magnitude.float(), phase.float(), model.stft_window, hop)
      decode = model.decode
 -    graphs = UnitGraphs("causal HiFT", 64)
 +    graphs = UnitGraphs("causal HiFT", 24 if decoder.device.type == "npu" else 64)
 
      def decode_chunk(x, s, finalize=True):
-@@ -108,4 +113,4 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
+@@ -108,4 +112,4 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
      embedder.timestep_embedding = timestep_embedding
      flow = copy(decoder.flow)
 -    flow.inference_chunk = _Flow(decoder.flow).inference_chunk
@@ -271,3 +298,36 @@ index 564bdfadf..1e6e640de 100644
 +            and pixels[0].device.type in ("cuda", "npu")
              and data["tgt_sizes"].device.type == "cpu"
              and downsample_mode in (None, "16x")
+diff --git a/vllm_omni/worker/ngram_adapter.py b/vllm_omni/worker/ngram_adapter.py
+index f36ae870a..6a90bced0 100644
+--- a/vllm_omni/worker/ngram_adapter.py
++++ b/vllm_omni/worker/ngram_adapter.py
+@@ -8,8 +8,10 @@ from collections.abc import Callable
+ from dataclasses import replace
+ from functools import wraps
+ from typing import TYPE_CHECKING, Any
+
++from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO45_ARCH, MINICPMO55_ARCH
++
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+     from vllm.v1.core.sched.output import NewRequestData
+     from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+@@ -21,9 +23,16 @@ def is_thinker_ngram(config: VllmConfig) -> bool:
+     return (
+         spec is not None
+         and spec.method in ("ngram", "ngram_gpu")
+         and getattr(model, "model_stage", None) == "llm"
+-        and model.architecture == "MiniCPMO45OmniForConditionalGeneration"
++        and (
++            model.architecture == MINICPMO45_ARCH
++            or (
++                model.architecture == MINICPMO55_ARCH
++                and getattr(model, "session_mode", "turn") == "turn"
++                and config.device_config.device_type == "npu"
++            )
++        )
+     )
+
+
+ def use_scheduler_ngram(config: VllmConfig) -> bool:

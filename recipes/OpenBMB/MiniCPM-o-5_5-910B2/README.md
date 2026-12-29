@@ -1,6 +1,6 @@
-# MiniCPM-o 5.5 on six Ascend 910B2 cards
+# MiniCPM-o 5.5 on Ascend 910B2
 
-This recipe records two opt-in deployments for the **pinned** [#13183 integration](https://github.com/vllm-project/vllm-omni/commit/ecc3fd7fcfbda1537a4d70f7067c10e4a5294e31).
+This recipe records opt-in deployments for the **pinned** [#13183 integration](https://github.com/vllm-project/vllm-omni/commit/ecc3fd7fcfbda1537a4d70f7067c10e4a5294e31).
 That revision provides the Turn pipeline and duplex graph APIs used here.
 The standalone duplex profiles on main have different interfaces. Keep the
 experiment in a separate worktree. Applying these patches to main or a moving
@@ -11,7 +11,15 @@ PR head is unsupported.
 | [Turn](turn.yaml) | 0–1, 2–3 | 0, 2, 4, 5 | 1, 3, 4, 5 | 5 |
 | [Duplex](duplex.yaml) | 0–1, 2–3, 4–5 | 0, 2, 4 | 1, 3, 5 | 4 |
 
-Use one profile at a time. Both use BF16 Thinker weights and FP16 Flow.
+The following overlays inherit the base profiles. Keep the YAML files together.
+
+| Overlay | Cards | Changes |
+| --- | --- | --- |
+| [Turn Ngram](turn-ngram.yaml) | 6 | Seven Thinker draft tokens, asynchronous single-frame Talker, four Flow steps |
+| [Turn Ngram with three TP2 groups](turn-ngram-7.yaml) | 7 | Thinker on 0–5, Talker on 0, 2, 4, 6 and Code2Wav on 1, 3, 5, 6 |
+| [Duplex with four admissions](duplex-admit4.yaml) | 6 | Admit up to four prefills at a time |
+
+Use one profile at a time. All use BF16 Thinker weights and FP16 Flow.
 The reduced step counts and Turn's 50-frame Flow reference limit can affect
 quality. The tested configuration used 64 GiB per card.
 
@@ -64,20 +72,22 @@ export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=4
 
 ## Validate and serve
 
-Expose the six reserved devices as logical IDs 0–5. Use a vllm-omni CLI
+Expose the reserved cards as consecutive logical IDs starting at 0. Use a vllm-omni CLI
 installed for this integration. Set `MODEL_PATH` to the local checkpoint and
-choose `mode=turn` or `mode=duplex` before launching.
+select a YAML filename without its extension as `profile`. The session
+mode comes from the first part of the filename.
 
 ```bash
 python -m pytest -o addopts= -q --run-level core_model -m 'not cuda' \
+  tests/engine/test_scheduler_ngram_adapter.py \
   tests/core/sched/test_pd_phase_rotation.py \
   tests/model_executor/models/minicpmo_4_5/test_streaming_audio_batch.py \
   tests/model_executor/models/minicpmo_5_5
 
-mode=duplex
-export VLLM_OMNI_MINICPMO_5_5_SESSION_MODE="$mode"
+profile=turn-ngram
+export VLLM_OMNI_MINICPMO_5_5_SESSION_MODE="${profile%%-*}"
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
-  --host 127.0.0.1 --port 24385 --deploy-config "$recipe/$mode.yaml" \
+  --host 127.0.0.1 --port 24385 --deploy-config "$recipe/$profile.yaml" \
   --parallel-stage-init --stage-init-timeout 1600 --init-timeout 1850
 ```
 
@@ -88,6 +98,11 @@ the NPU runtime settings context to restore the internal format option.
 Duplex keeps each session in one replica group and permits twelve consecutive
 decode steps during contention. The scheduler regression also covers normal
 single-step rotation on 4.5 and on CUDA.
+
+The Turn overlays reuse the existing Ascend scheduler Ngram proposer.
+The patch enables it for MiniCPM-o 5.5 on the NPU Turn Thinker only.
+Keep that stage synchronous. The Talker uses asynchronous scheduling
+with no speculative configuration. Its sampling temperature is 0.55.
 
 ## Workload and measurement boundaries
 
@@ -107,3 +122,37 @@ single-step rotation on 4.5 and on CUDA.
   from that experiment. The packaged patch scopes the scheduling change
   to NPU 5.5, uses the shared runtime settings helper and uses the PR's
   model-state hook. The original full runs predate those packaging changes.
+
+### Overlay experiments
+
+With the `duplex-admit4` server running, use a second shell in the
+integration environment. Set `MODEL_PATH` as above and `EVAL_JSONL` to a
+local manifest of the 120 IDs in the same order with accessible media.
+After warm-up, run the following measurement. The shared instruction can
+affect both correction accuracy and response length.
+
+```bash
+duplex_args=(
+  --extra-body '{"unit_receipts":true,"temperature":0.0,"ls_speak_threshold":0.3}'
+  --duplex-eval-instructions "Streaming Omni Conversation. Look closely at the video and listen to the speaker. Check their description against the visible details. If anything is incorrect, politely correct it with the specific visual evidence. Respond in one short, natural sentence."
+)
+out=$(mktemp -d)
+vllm-omni bench serve --omni --backend openai-realtime-duplex \
+  --model "$MODEL_PATH" --trust-remote-code --host 127.0.0.1 --port 24385 \
+  --endpoint /v1/realtime --dataset-name omni-duplex-eval --dataset-path "$EVAL_JSONL" \
+  --max-concurrency 16 --num-prompts 120 --num-warmups 0 --disable-shuffle \
+  --ready-check-timeout-sec 0 --duplex-eval-ref-audio "$MODEL_PATH/assets/ref_audio_en.wav" \
+  --duplex-eval-fps 1 --duplex-eval-split PR_correction --duplex-eval-mix question \
+  --duplex-eval-response-root "$out/responses" "${duplex_args[@]}" \
+  --duplex-metric-aggregation response --omni-request-timeout-s 900 \
+  --percentile-metrics ttft,audio_ttfp,audio_rtf,e2el,audio_duration \
+  --metric-percentiles 50,95,99 --save-result --save-detailed \
+  --result-dir "$out" --result-filename results.json
+```
+
+The overlays describe experiments on the pinned integration. Compare complete
+runs with identical request settings, and report the number of cards. Measure
+inter-chunk latency across consecutive audio packets within each response.
+Include the final packet and exclude gaps between requests. Check this
+alongside first text and first audio latency, word error rate and speaker
+similarity. For duplex, measure correction accuracy and input receipts as well.
