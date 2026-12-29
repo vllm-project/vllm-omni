@@ -566,7 +566,7 @@ class _NoEagerMoveComponent(_Magi2StagedComponent):
 
 
 def _offload_pipeline(monkeypatch):
-    stagers = [Mock() for _ in range(4)]
+    stagers = [Mock(loaded=False) for _ in range(4)]
     stager_factory = Mock(side_effect=stagers)
     monkeypatch.setattr(
         "vllm_omni.platforms.current_omni_platform.Stream",
@@ -671,6 +671,40 @@ def test_text_conditioning_placement_and_release_order(monkeypatch, available, f
     assert positive.tolist() == [[1.0, 1.0]]
     assert negative.tolist() == [[0.0]]
     assert events == expected.split()
+
+
+@pytest.mark.parametrize("failure", ["release", "restore"])
+def test_conditioning_recovers_without_restoring_dit_before_encoder_release(monkeypatch, failure):
+    pipe, _, stager = _conditioning_pipeline(monkeypatch)
+    monkeypatch.setattr(pipe, "_conditioning_free_bytes", Mock(return_value=0))
+    moves = []
+
+    def move(device):
+        moves.append(device)
+        if device == pipe.device_str:
+            assert not stager.loaded
+            if failure == "restore":
+                raise RuntimeError("restore")
+
+    def release():
+        if failure == "release":
+            stager.loaded = True
+            raise RuntimeError("release")
+        stager.loaded = False
+
+    monkeypatch.setattr(pipe.transformer, "to", move)
+    stager.offload.side_effect = release
+    with pytest.raises(RuntimeError, match=failure):
+        with ExitStack() as stage:
+            pipe._stage_text_encoder(stage, workspace_bytes=0)
+    assert pipe._dit_needs_restore
+
+    failure = None
+    moves.clear()
+    with ExitStack() as stage:
+        pipe._stage_text_encoder(stage, workspace_bytes=0)
+    assert moves == ["cpu", pipe.device_str]
+    assert not pipe._dit_needs_restore
 
 
 @pytest.mark.parametrize("error", [NotImplementedError, AttributeError, RuntimeError, ValueError])

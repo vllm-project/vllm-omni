@@ -539,6 +539,10 @@ class _Magi2StagedComponent(nn.Module):
             pin_memory=pin_memory,
         )
 
+    @property
+    def loaded(self) -> bool:
+        return self._stager.loaded
+
     def load_to_device(self) -> None:
         self._stager.load()
 
@@ -858,7 +862,7 @@ class Magi2Pipeline(
                 component.offload_to_cpu()
 
     def _restore_dit(self) -> None:
-        if self._dit_needs_restore:
+        if self._dit_needs_restore and not self.text_encoder.loaded:
             self.transformer.to(self.device_str)
             self._dit_needs_restore = False
 
@@ -883,7 +887,6 @@ class Magi2Pipeline(
             stage.enter_context(self._component_on_device(self.text_encoder))
             return
 
-        self._restore_dit()
         device = torch.device(self.device_str)
         required = self._text_encoder_weight_bytes + workspace_bytes
         free = self._conditioning_free_bytes(device)
@@ -892,7 +895,7 @@ class Magi2Pipeline(
             free = self._conditioning_free_bytes(device)
 
         needs_room = self._text_encoder_tp == 1 if free is None else free < required
-        if not needs_room:
+        if not self._dit_needs_restore and not needs_room:
             try:
                 stage.enter_context(self._component_on_device(self.text_encoder))
                 return

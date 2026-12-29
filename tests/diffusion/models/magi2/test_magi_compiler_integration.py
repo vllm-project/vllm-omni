@@ -37,7 +37,11 @@ from vllm_omni.diffusion.models.magi2.magi_compile_integration import (
     resolve_magi2_compiler_settings,
 )
 from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreviewTransformer
-from vllm_omni.diffusion.models.magi2.pipeline_magi2 import Magi2Pipeline, _validate_native_topology
+from vllm_omni.diffusion.models.magi2.pipeline_magi2 import (
+    Magi2Pipeline,
+    _Magi2StagedComponent,
+    _validate_native_topology,
+)
 from vllm_omni.diffusion.models.magi2.preview_data_proxy import Magi2DataProxy, Magi2PreviewDataProxyConfig
 from vllm_omni.diffusion.models.magi2.sampler_magi2 import CFGConfig, Magi2PreviewSampler
 from vllm_omni.platforms import current_omni_platform
@@ -1017,6 +1021,7 @@ def test_cuda_recaptures_after_conditioning(tmp_path: Path, monkeypatch: pytest.
     nn.Module.__init__(pipe)
     pipe.device_str = str(device)
     pipe._dit_needs_restore = False
+    pipe.text_encoder = _Magi2StagedComponent(nn.Linear(2, 2), device, pin_memory=False)
     pipe.transformer = _tiny_magi_model(seed=131, params_dtype=torch.bfloat16).to(device)
     sampler = _tiny_magi_sampler(pipe.transformer)
     step = sampler.prepare_model_input(
