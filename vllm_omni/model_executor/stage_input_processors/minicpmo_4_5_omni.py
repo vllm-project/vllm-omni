@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MiniCPM-o 4.5 Thinker-to-Talker and Talker-to-Code2Wav bridges."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
+from tokenizers import Tokenizer
+from tokenizers.decoders import DecodeStream
 from vllm.inputs import TextPrompt
 from vllm.logger import init_logger
 
@@ -193,12 +195,14 @@ def _to_transport_list(value):
     return value
 
 
-def _codec_config(transfer_manager: Any) -> tuple[int, int]:
+def _codec_config(transfer_manager: Any, *, first_chunk: bool = False) -> tuple[int, int]:
     connector = getattr(transfer_manager, "connector", None)
     raw_config = getattr(connector, "config", {}) or {}
     config = raw_config.get("extra", raw_config) if isinstance(raw_config, dict) else {}
     config = config if isinstance(config, dict) else {}
     chunk_frames = int(config.get("codec_chunk_frames", 25))
+    if first_chunk:
+        chunk_frames = int(config.get("codec_first_chunk_frames", chunk_frames))
     left_context_frames = int(config.get("codec_left_context_frames", 3))
     if chunk_frames <= 0 or left_context_frames < 0:
         raise ValueError(
@@ -302,6 +306,8 @@ def tts2code2wav_async_chunk(
     multimodal_output: Any,
     request: Any,
     is_finished: bool = False,
+    *,
+    unit_aligned: bool = False,
 ) -> OmniPayloadStruct | None:
     """Stream request-owned MiniCPM-o codec windows to Code2Wav."""
     external_id = getattr(request, "external_req_id", None)
@@ -438,12 +444,25 @@ def tts2code2wav_async_chunk(
         finished = finished or any(token in stop_ids for token in getattr(request, "sampled_token_ids", ()))
     if finished and condition_key is not None:
         record["last_closed_condition"] = condition_key
-    chunk_frames, left_context_frames = _codec_config(transfer_manager)
+    chunk_frames, left_context_frames = _codec_config(
+        transfer_manager, first_chunk=unit_aligned and not state["codec_end"]
+    )
     flush_pending = finished
     if live:
         last_chunk = bool(flush_pending and live_turn_end)
     else:
         last_chunk = bool(flush_pending and (not native_duplex or turn_end or speech_flush))
+    if unit_aligned:
+        left_context_frames = 0
+        if not flush_pending:
+            if not native_duplex or live or not 13 <= chunk_frames < MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK - 1:
+                return None
+            if state.get("sent_partial"):
+                return None
+            if len(pending) >= chunk_frames:
+                state["sent_partial"] = True
+        else:
+            state.pop("sent_partial", None)
     if not flush_pending and len(pending) < chunk_frames:
         return None
 
@@ -452,7 +471,11 @@ def tts2code2wav_async_chunk(
     # next unit, so holding that tail would strand it until more codes arrive
     # (or lose it on abort).
     hold_short_unit = (
-        native_duplex and flush_pending and not last_chunk and 0 < len(pending) < _MINICPMO45_MIN_STREAM_BODY_FRAMES
+        not unit_aligned
+        and native_duplex
+        and flush_pending
+        and not last_chunk
+        and 0 < len(pending) < _MINICPMO45_MIN_STREAM_BODY_FRAMES
     )
     new_token_count = 0 if hold_short_unit else (len(pending) if flush_pending else chunk_frames)
     new_codes = pending[:new_token_count]
@@ -476,9 +499,11 @@ def tts2code2wav_async_chunk(
         output_codes = []
     state["codec_end"] = codec_end
     code_flat_numel = len(output_codes)
-    if native_duplex and (code_flat_numel > 0 or (text_without_audio and finished)):
+    if native_duplex and (code_flat_numel > 0 or (unit_aligned and last_chunk) or (text_without_audio and finished)):
         segment_text_utf8 = torch.tensor(pending_text_utf8, dtype=torch.uint8)
         pending_text_utf8.clear()
+    elif native_duplex and unit_aligned:
+        segment_text_utf8 = None
     if native_duplex and finished:
         state["segment_text_recorded"] = False
     if flush_pending and code_flat_numel == 0 and (not last_chunk or (native_duplex and not request_terminal)):
@@ -723,11 +748,22 @@ def _decode_native_duplex_token_ids(
     *,
     request_id: str,
     special_token_ids: Mapping[str, int] | None = None,
+    incremental: bool = False,
 ) -> str | None:
     decode_token_ids = getattr(streaming_context, "source_token_decoder", None)
     if not callable(decode_token_ids):
         return None
     decode_ids = [int(token_id) for token_id in token_ids]
+    if incremental:
+        owner = getattr(decode_token_ids, "__self__", None)
+        backend = getattr(owner, "backend_tokenizer", owner)
+        states = getattr(streaming_context, "bridge_states", None)
+        state = states.get("minicpmo45_tts_handoff") if isinstance(states, dict) else None
+        if isinstance(backend, Tokenizer) and isinstance(state, dict):
+            decoder = state.get("spoken_decoder")
+            if decoder is None:
+                state["spoken_decoder"] = decoder = DecodeStream(skip_special_tokens=True)
+            return "".join(decoder.step(backend, token_id) or "" for token_id in decode_ids)
 
     def decode(ids: list[int]) -> str:
         try:
@@ -754,6 +790,7 @@ def _native_duplex_segment_output_ids(
     *,
     request_id: str,
     special_token_ids: Mapping[str, int] | None = None,
+    spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
 ) -> tuple[list[int], str, bool]:
     """Slice the cumulative thinker output down to the current segment.
 
@@ -763,6 +800,9 @@ def _native_duplex_segment_output_ids(
     """
     bridge_states = getattr(streaming_context, "bridge_states", None)
     if not isinstance(bridge_states, dict):
+        if spoken_tokens is not None:
+            spoken = spoken_tokens(output_ids, special_token_ids or {})
+            return spoken, output_text if spoken == output_ids else "", True
         return output_ids, output_text, True
     state = bridge_states.setdefault("minicpmo45_tts_handoff", {})
     duplex_state = bridge_states.get("duplex")
@@ -790,6 +830,11 @@ def _native_duplex_segment_output_ids(
             sent_len = 0
     turn_start = sent_len == 0 or previous_turn_id != turn_id
     segment_ids = output_ids[sent_len:]
+    if spoken_tokens is not None:
+        spoken = spoken_tokens(segment_ids, special_token_ids or {})
+        if spoken != segment_ids:
+            output_text = ""
+        segment_ids = spoken
     decoded_segment_text = _decode_native_duplex_token_ids(
         segment_ids,
         streaming_context,
@@ -813,6 +858,7 @@ def _native_duplex_segment_output_ids(
     state["sent_output_ids"] = list(output_ids)
     state["turn_id"] = turn_id
     if turn_start:
+        state.pop("spoken_decoder", None)
         # The text handed to the Talker in this turn starts over (see
         # _native_duplex_append_turn_text).
         state["turn_text_tail"] = ""
@@ -1145,6 +1191,11 @@ def llm2tts(
     prompt: OmniTokensPrompt | TextPrompt = None,
     requires_multimodal_data: bool = False,
     _streaming_context=None,
+    *,
+    unit_aligned: bool = False,
+    spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
+    turn_tts_bos_id: int = 151703,
+    turn_tts_end_ids: tuple[int, ...] = (151704, 151645),
 ):
     """Build Talker conditioning for ordinary and full-duplex streaming."""
     if not source_outputs:
@@ -1225,6 +1276,7 @@ def llm2tts(
                 _streaming_context,
                 request_id=str(llm_output.request_id),
                 special_token_ids=special_token_ids,
+                spoken_tokens=spoken_tokens,
             )
         else:
             cumulative_text = getattr(output, "cumulative_text", None)
@@ -1253,20 +1305,15 @@ def llm2tts(
         if is_native_duplex_handoff:
             _require_native_tts_boundary_metadata(special_token_ids)
         tts_end_ids = _native_tts_boundary_token_ids(special_token_ids)
+        if is_native_duplex_handoff and unit_aligned:
+            tts_end_ids.discard(special_token_ids.get("tts_pad_token_id"))
 
-        # Plain-chat (use_tts_template) fallback: non-duplex requests do not
-        # surface special_token_ids, so use MiniCPM-o 4.5's fixed boundaries.
         if tts_bos_id is None and not is_native_duplex_handoff:
-            tts_bos_id = 151703
-            tts_end_ids = set(tts_end_ids) | {151704, 151645}
+            tts_bos_id = turn_tts_bos_id
+            tts_end_ids.update(turn_tts_end_ids)
 
         tts_bos_idx = None
-        # For native duplex the resumable prompt folds every earlier unit, so
-        # a <|tts_bos|> from an already-spoken reply can sit mid-prompt; only
-        # a boundary folded as the FINAL prompt token (this unit's decision)
-        # or one inside the current segment may start the slice, or stale
-        # text would be re-handed to the talker on text-less continuations.
-        search_start = max(0, prompt_token_ids_len - 1) if is_native_duplex_handoff else 0
+        search_start = max(0, prompt_token_ids_len - 1)
         for idx_t in range(search_start, len(full_token_ids)):
             if full_token_ids[idx_t] == tts_bos_id:
                 tts_bos_idx = idx_t + 1
@@ -1422,6 +1469,7 @@ def llm2tts(
                 _streaming_context,
                 request_id=str(llm_output.request_id),
                 special_token_ids=special_token_ids,
+                incremental=unit_aligned,
             )
             if handoff_text is not None:
                 # Match the released streaming_generate contract: transcript
@@ -1489,6 +1537,8 @@ def llm2tts(
                 # only a condition ending in EOS closes the turn.
                 meta["turn_eos_token_id"] = int(turn_eos_id)
             meta["turn_start"] = native_turn_start or speech_restart
+            if unit_aligned:
+                meta["unit_aligned"] = True
             meta[SPEECH_FLUSH_KEY] = speech_flush
             # Delegation text must reach the parser even when a mixed speech
             # unit samples codec EOS before producing its first audio frame.
@@ -1534,6 +1584,8 @@ def llm2tts(
             if speech_flush:
                 # Venus drains existing speech using only <audio_bos>.
                 condition_suffix_length = 1
+            elif unit_aligned and is_native_duplex_handoff:
+                condition_suffix_length = 2 if native_turn_end_handoff else 1
             elif is_native_duplex_handoff and handoff_ids:
                 condition_suffix_length = 2 if turn_text_ends_sentence else 1
             else:
@@ -1549,7 +1601,7 @@ def llm2tts(
             if is_native_duplex_handoff:
                 handoff_meta["next_stage_generation_tokens"] = (
                     MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS
-                    if native_turn_end_handoff and not speech_flush
+                    if native_turn_end_handoff and not speech_flush and not unit_aligned
                     else MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK
                 )
                 bridge_states = getattr(_streaming_context, "bridge_states", None)
