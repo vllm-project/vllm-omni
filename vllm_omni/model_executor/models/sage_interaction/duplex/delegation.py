@@ -85,7 +85,7 @@ def extract_delegate_query(raw_text: str) -> str | None:
         if end != -1:
             try:
                 parsed = json.loads(candidate[: end + 1])
-            except json.JSONDecodeError:
+            except ValueError:
                 parsed = None
             if isinstance(parsed, Mapping):
                 query = parsed.get("query")
@@ -97,7 +97,7 @@ def extract_delegate_query(raw_text: str) -> str | None:
         if match is not None:
             try:
                 decoded = json.loads(f'"{match.group(1)}"')
-            except json.JSONDecodeError:
+            except ValueError:
                 decoded = match.group(1)
             if isinstance(decoded, str) and decoded.strip():
                 return decoded.strip()
@@ -143,7 +143,7 @@ def format_delegate_result_payload(item: Mapping[str, object]) -> dict[str, obje
             parsed_args = json.loads(raw_arguments)
             if isinstance(parsed_args, Mapping) and isinstance(parsed_args.get("query"), str):
                 query = parsed_args["query"]
-        except json.JSONDecodeError:
+        except ValueError:
             query = raw_arguments
     elif isinstance(raw_arguments, Mapping) and isinstance(raw_arguments.get("query"), str):
         query = str(raw_arguments["query"])

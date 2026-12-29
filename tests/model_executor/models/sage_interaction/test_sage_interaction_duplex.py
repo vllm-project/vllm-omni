@@ -130,6 +130,22 @@ def test_extract_delegate_query_variants() -> None:
     assert extract_delegate_query("<|chunk_eos|></unit>") is None
 
 
+def test_extract_delegate_query_recovers_text_beside_an_oversized_integer() -> None:
+    assert extract_delegate_query('{"query":"check weather","id":' + "1" * 5000 + "}") == "check weather"
+
+
+def test_delegate_result_keeps_raw_arguments_starting_with_an_oversized_integer() -> None:
+    arguments = "1" * 5000 + " degrees"
+    payload = format_delegate_result_payload({"call_id": "call_1", "arguments": arguments, "output": "x"})
+    assert payload["query"] == arguments
+
+
+@pytest.mark.parametrize(("output", "content"), [(0, "0"), (False, "false"), (None, ""), ({"temp": 0}, '{"temp":0}')])
+def test_delegate_result_serializes_non_string_output(output: object, content: str) -> None:
+    payload = format_delegate_result_payload({"call_id": "call_1", "output": output})
+    assert payload["content"] == content
+
+
 def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     tok = _FakeSageTokenizer()
     payload = format_delegate_result_payload(
@@ -157,6 +173,7 @@ def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     [
         ('{"content":0,"unit":"C"}', '{"content":0,"unit":"C"}'),
         ('{"content":"rows","query":"SELECT 1","task_id":"job-7"}', None),
+        ('{"content":"Timed out","status":"error"}', None),
         ('{"event":"concert","seats":0}', None),
         ('{"type":"reading","content":0}', None),
         pytest.param('{"value":' + "1" * 5000 + "}", None, id="integer-beyond-the-python-digit-limit"),
