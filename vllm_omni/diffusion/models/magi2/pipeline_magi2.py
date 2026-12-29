@@ -379,6 +379,19 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             "Use layer offload instead: diffusion_offload_config={'mode': 'layer', "
             "'components': ['dit']}, or the legacy --enable-layerwise-offload."
         )
+    cross_card_layout = (
+        int(getattr(od_config, "mh_moe_num_head_groups", 0) or 0) > 0
+        and current_omni_platform.is_npu()
+        and tp_size == 1
+        and dp_size == 1
+        and cfg_size == 1
+        and sp_size > 1
+    )
+    if layerwise_offload and configured_world_size != 1 and not cross_card_layout:
+        raise ValueError(
+            "MAGI-2 ordinary layerwise offload is a single-worker path unless cross-card experts are "
+            f"enabled on their supported NPU layout; got world_size={configured_world_size}."
+        )
     if layerwise_offload and getattr(parallel, "use_hsdp", False):
         raise ValueError("MAGI-2 ordinary layerwise offload cannot be combined with HSDP")
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() != configured_world_size:
