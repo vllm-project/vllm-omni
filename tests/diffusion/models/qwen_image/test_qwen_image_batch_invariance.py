@@ -132,15 +132,17 @@ def test_text_padding_moves_to_the_front_with_its_rope_rows():
 def test_transformer_moves_and_labels_the_text_padding_when_enabled(tiny_transformer, monkeypatch, enabled):
     """The attention backend packs a request's own tokens only when they are contiguous."""
     monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
-    monkeypatch.setattr(qwen, "_packed_qk_norm_rope_table", lambda *_args: torch.zeros(2 * 19, 16))
+    table = torch.arange(19.0).repeat(2)[:, None].expand(-1, 16)
+    monkeypatch.setattr(qwen, "_packed_qk_norm_rope_table", lambda *_args: table)
     monkeypatch.setattr(qwen, "_fused_cuda_supported", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(
-        qwen,
-        "fused_joint_qkv_norm_rope",
-        lambda *args: tuple(torch.cat((args[i], args[i + 3]), dim=1) for i in range(3)),
-    )
     model, config = tiny_transformer
-    seen = []
+    seen, positions = [], []
+
+    def fused(*args):
+        positions.append(args[10][19:, 0].tolist())
+        return tuple(torch.cat((args[i], args[i + 3]), dim=1) for i in range(3))
+
+    monkeypatch.setattr(qwen, "fused_joint_qkv_norm_rope", fused)
 
     def forward(self, query, key, value, attn_metadata=None):
         seen.append((attn_metadata.attn_mask.tolist(), attn_metadata.extra))
@@ -160,6 +162,7 @@ def test_transformer_moves_and_labels_the_text_padding_when_enabled(tiny_transfo
     short_prompt = [False, False, True] if enabled else [True, False, False]
     mask = [[True] * 19, short_prompt + [True] * 16]
     assert seen == [(mask, {"attention_mask_mode": "left_padding"} if enabled else {})] * 2
+    assert positions == [([1, 2, 0] if enabled else [0, 1, 2]) + list(range(3, 19))] * 2
 
 
 @pytest.mark.parametrize("enabled", [False, True])

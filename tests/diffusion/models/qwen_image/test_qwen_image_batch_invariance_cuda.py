@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""A compiled Qwen-Image denoise loop must give a request the same bits alone and in a batch."""
+"""A Qwen-Image denoise loop must give a request the same bits alone and in a batch."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -62,7 +62,7 @@ def _denoise(pipeline, prompts, latents, rows):
     )
 
 
-def _worker(_rank, path):
+def _worker(_rank, path, eager):
     current_omni_platform.set_device(torch.device("cuda", 0))
     od_config = OmniDiffusionConfig.from_kwargs(
         model_class_name="QwenImagePipeline",
@@ -70,6 +70,7 @@ def _worker(_rank, path):
         dtype=torch.bfloat16,
         diffusion_attention_config={"default": "TORCH_SDPA"},
         linear_backend="TORCH",
+        enforce_eager=eager,
     )
     init_batch_invariance(od_config)
     vllm_config = create_diffusion_vllm_config(torch.device("cuda"), od_config)
@@ -83,7 +84,9 @@ def _worker(_rank, path):
                 parameter.normal_(mean=0.0, std=0.02, generator=generator)
         prompts = torch.randn(4, 16, 3584, generator=generator, device="cuda").bfloat16()
         latents = torch.randn(4, 256, 64, generator=generator, device="cuda").bfloat16()
-        pipeline = _Pipeline(regionally_compile(model, dynamic=True, options=model.inductor_compile_options))
+        if not eager:
+            model = regionally_compile(model, dynamic=True, options=model.inductor_compile_options)
+        pipeline = _Pipeline(model)
         with torch.inference_mode(), set_forward_context(vllm_config=vllm_config, omni_diffusion_config=od_config):
             batch = _denoise(pipeline, prompts, latents, [0, 1, 2, 3])
             assert torch.isfinite(batch).all()
@@ -94,7 +97,8 @@ def _worker(_rank, path):
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
-def test_compiled_request_is_bit_identical_alone_and_in_a_batch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("eager", [False, True], ids=["compiled", "eager"])
+def test_request_is_bit_identical_alone_and_in_a_batch(tmp_path, monkeypatch, eager):
     """A new process, because vLLM's batch-invariant operators replace PyTorch's for good."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    mp.start_processes(_worker, args=(str(tmp_path / "distributed"),), nprocs=1, start_method="spawn")
+    mp.start_processes(_worker, args=(str(tmp_path / "distributed"), eager), nprocs=1, start_method="spawn")

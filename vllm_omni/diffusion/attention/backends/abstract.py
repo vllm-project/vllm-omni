@@ -410,7 +410,7 @@ class AttentionMetadata:
     #   "cached_prefix_kv": bool — K/V is a cached prefix followed by the
     #     query's own tokens (seq_kv > seq_q), attended in full: self-attention,
     #     not cross-attention. SAGE_ATTN_3 on XPU runs its kernel on such calls.
-    #   "attention_mask_mode": "none" | "padding" | "left_padding" | "arbitrary" — producer
+    #   "attention_mask_mode": "none" | "padding" | "arbitrary" — producer
     #     assertion used by capability planning. "none" means a present mask
     #     is semantically a no-op; absent means its contents are runtime-dependent.
     #   "npu_attn_varlen": bool — model opt-in for the NPU packed varlen path
