@@ -222,7 +222,7 @@ Canonical layout (prefer these paths for new changes):
 
     **Simple · CPU Coverage Test** is in `test-nightly.yml` and runs when `NIGHTLY=1`.
 
-    **`--e2e`:** when uploading ready/merge on a release line (`main` or `release/vX.Y.Z`) with **`WEEKLY=1`**, bootstrap passes `--e2e` so only the **E2E Test** group is kept (same flag `run_cov_split.sh` uses to enable per-model coverage).
+    On a release line (`main` or `release/vX.Y.Z`), `WEEKLY=1` makes the CUDA Ready and Merge uploaders pass `--e2e` to select the **E2E Test** group. For this weekly upload, Ready drops `cancel_on_build_failing` so its E2E jobs can finish even if another job fails. Failures still count toward the build result. Other Ready uploads and all Merge uploads keep their configured cancellation policy. The weekly run also enables per-model coverage in `run_cov_split.sh`.
 
     **Upload:** `upload_pipeline.py --upload` expands uploader-only keys before Buildkite upload.
 
