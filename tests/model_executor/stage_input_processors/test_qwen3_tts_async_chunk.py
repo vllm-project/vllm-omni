@@ -23,6 +23,7 @@ from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import (
 )
 from vllm_omni.model_executor.stage_input_processors.qwen3_tts import (
     _NUM_QUANTIZERS_DEFAULT,
+    _TALKER_CODEC_EOS_TOKEN_IDS,
     _filter_audio_codes_qwen3_tts,
     talker2code2wav_async_chunk,
     talker2code2wav_full_payload,
@@ -1772,3 +1773,75 @@ def test_full_payload_accumulated_validity_preserves_qwen3_audio(last_valid):
     assert full["meta.codec_frame_valid"].tolist() == [False, True, True, last_valid]
     payload = talker2code2wav_full_payload(None, full, request)
     assert payload["codes"]["audio"].tolist() == [1, 3, 2, 4]
+
+
+def test_codec_eos_token_ids_match_pipeline_stop_tokens():
+    """The processor's EOS set must track the pipeline's declared stop tokens."""
+    from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_PIPELINE
+
+    assert _TALKER_CODEC_EOS_TOKEN_IDS == frozenset(QWEN3_TTS_PIPELINE.stages[0].sampling_constraints["stop_token_ids"])
+
+
+def _length_cut_codes(frames: int):
+    """Distinct, filter-safe codec rows so the surviving frames are identifiable."""
+    return torch.tensor([[10 + i, 20 + i, 30 + i, 40 + i] for i in range(frames)], dtype=torch.long)
+
+
+def test_full_payload_length_cut_keeps_every_frame():
+    """#13200: a request stopped by max_new_tokens has no EOS row, so the crop
+    must not remove a frame -- previously the unconditional `- 1` dropped the
+    first frame instead of a trailing EOS row."""
+    frames = 6
+    pooling_output = {"codes.audio": _length_cut_codes(frames)}
+    request = SimpleNamespace(request_id="r", output_token_ids=list(range(frames)))
+
+    payload = talker2code2wav_full_payload(transfer_manager=None, pooling_output=pooling_output, request=request)
+
+    flat = payload["codes"]["audio"].tolist()
+    # Codebook-major: the first quantizer's band holds one entry per frame.
+    assert flat[:frames] == [10 + i for i in range(frames)]
+
+
+def test_full_payload_eos_stop_keeps_every_real_frame():
+    """Control: the codec EOS token ends the stream but has no row of its own
+    in codes.audio (the model does not emit one), so all real frames survive.
+    The EOS still counts in output_token_ids, which is what the conditional
+    `- 1` compensates for."""
+    frames = 6
+    pooling_output = {"codes.audio": _length_cut_codes(frames)}
+    request = SimpleNamespace(request_id="r", output_token_ids=[*range(frames), 2150])
+
+    payload = talker2code2wav_full_payload(transfer_manager=None, pooling_output=pooling_output, request=request)
+
+    flat = payload["codes"]["audio"].tolist()
+    assert flat[:frames] == [10 + i for i in range(frames)]
+
+
+def test_token_only_length_cut_sizes_every_frame():
+    """#13200: the placeholder prompt must account every frame when the
+    request stopped by max_new_tokens (no EOS row to drop)."""
+    frames = 5
+    output = SimpleNamespace(
+        multimodal_output={"codes": {"audio": _length_cut_codes(frames)}},
+        cumulative_token_ids=list(range(frames)),
+    )
+    stage = SimpleNamespace(engine_outputs=[SimpleNamespace(outputs=[output], finished=True)])
+
+    prompts = talker2code2wav_token_only(stage.engine_outputs)
+
+    assert prompts[0]["prompt_token_ids"] == [0] * (_Q * frames)
+
+
+def test_token_only_eos_stop_sizes_every_real_frame():
+    """Control: the EOS-final token stream counts one more token than there
+    are codec rows; the placeholder still sizes to every real frame."""
+    frames = 5
+    output = SimpleNamespace(
+        multimodal_output={"codes": {"audio": _length_cut_codes(frames)}},
+        cumulative_token_ids=[*range(frames), 2150],
+    )
+    stage = SimpleNamespace(engine_outputs=[SimpleNamespace(outputs=[output], finished=True)])
+
+    prompts = talker2code2wav_token_only(stage.engine_outputs)
+
+    assert prompts[0]["prompt_token_ids"] == [0] * (_Q * frames)

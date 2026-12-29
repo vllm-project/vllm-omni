@@ -611,6 +611,12 @@ _FULL_PAYLOAD_REPLACE_KEYS: frozenset[str] = frozenset()
 
 _CODEBOOK_SIZE = 2048
 _NUM_QUANTIZERS_DEFAULT = 16
+# The talker's codec EOS token, declared as the pipeline's stop token
+# (``sampling_constraints`` in
+# ``vllm_omni.model_executor.models.qwen3_tts.pipeline``). Only requests that
+# end on this token carry a non-frame row at the tail of ``codes.audio``; a
+# request stopped by ``max_new_tokens`` has none (#13200).
+_TALKER_CODEC_EOS_TOKEN_IDS = frozenset({2150})
 
 
 def _filter_audio_codes_qwen3_tts(audio_codes: torch.Tensor) -> torch.Tensor:
@@ -680,7 +686,12 @@ def talker2code2wav_token_only(
         mm = mm if isinstance(mm, dict) else {}
         mm_codes = mm.get("codes", {}) if isinstance(mm, dict) else {}
         token_ids = getattr(output, "cumulative_token_ids", []) or []
-        seq_len = max(len(token_ids) - 1, 0)
+        # Crop the trailing EOS row only when the stream actually ended on
+        # the codec EOS token: a request stopped by max_new_tokens has no
+        # such row, and an unconditional crop would drop the first frame
+        # instead (#13200).
+        ended_on_eos = bool(token_ids) and token_ids[-1] in _TALKER_CODEC_EOS_TOKEN_IDS
+        seq_len = max(len(token_ids) - (1 if ended_on_eos else 0), 0)
 
         audio = mm_codes.get("audio") if isinstance(mm_codes, dict) else None
         if isinstance(audio, torch.Tensor) and audio.numel() > 0:
@@ -769,7 +780,11 @@ def talker2code2wav_full_payload(
         return _qwen3_tts_degenerate_finished_payload()
 
     output_token_ids = list(getattr(request, "output_token_ids", None) or [])
-    seq_len = max(len(output_token_ids) - 1, 0)
+    # Crop the trailing EOS row only when the stream actually ended on the
+    # codec EOS token: a request stopped by max_new_tokens has no such row,
+    # and an unconditional crop would drop the first frame instead (#13200).
+    ended_on_eos = bool(output_token_ids) and output_token_ids[-1] in _TALKER_CODEC_EOS_TOKEN_IDS
+    seq_len = max(len(output_token_ids) - (1 if ended_on_eos else 0), 0)
     if seq_len > 0 and audio.ndim == 2 and int(audio.shape[0]) > seq_len:
         audio = audio[-seq_len:]
 
