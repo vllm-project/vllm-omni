@@ -92,12 +92,12 @@ def test_rank_local_pack_and_reuse(monkeypatch, precision):
     with pytest.raises(RuntimeError, match="already packed"):
         weight_loading.prepare_flashinfer_moe(bank)
     bank.to("meta")
-    assert all(t.is_meta for t in bank.flashinfer.packed.experts)
-    assert bank.flashinfer.packed.router3.is_meta
-    assert bank.flashinfer.packed.quantization == precision
+    assert all(t.is_meta for t in bank.flashinfer.pairs[0].packed.experts)
+    assert bank.flashinfer.pairs[0].packed.router3.is_meta
+    assert bank.flashinfer.pairs[0].packed.quantization == precision
 
 
-def test_flashinfer_requires_immutable_u8(monkeypatch):
+def test_flashinfer_requires_immutable_weights(monkeypatch):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             ulysses_degree=8, sequence_parallel_size=8, tensor_parallel_size=1, use_hsdp=False
@@ -131,8 +131,12 @@ def test_flashinfer_requires_immutable_u8(monkeypatch):
     config.weight_transfer_config = {}
     with pytest.raises(ValueError, match="immutable"):
         weight_loading.validate_flashinfer_moe(config)
+    config.weight_transfer_config = None
+    for size in (1, 2, 4, 8):
+        config.parallel_config.ulysses_degree = config.parallel_config.sequence_parallel_size = size
+        weight_loading.validate_flashinfer_moe(config)
     config.parallel_config.ulysses_degree = 4
-    with pytest.raises(ValueError, match="Ulysses 8"):
+    with pytest.raises(ValueError, match="Ulysses"):
         weight_loading.validate_flashinfer_moe(config)
 
 
@@ -159,3 +163,46 @@ def test_diffusion_fp8_keeps_native_weights():
     config = SimpleNamespace(quantization_config=build_quant_config({"method": "fp8"}))
     assert weight_loading.flashinfer_precision(config) is None
     assert weight_loading._online_experts(config.quantization_config) == "fp8"
+
+
+@pytest.mark.parametrize("size", [1, 2, 4])
+def test_nvfp4_head_pairs_after_offload(monkeypatch, size):
+    from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadHook
+
+    config = model.Magi2MoEConfig(num_experts=4, top_k=2, expert_intermediate_size=16)
+    group = Magi2ParallelGroup(None, size, size - 1)
+    bank = model.Magi2MultiHeadMoE(64, config, ep_group=group).eval().requires_grad_(False)
+    for tensor in (bank.W_gate_up, bank.W_down, bank.router.expert_bias, bank.router.weight):
+        tensor.copy_(torch.arange(tensor.numel()).reshape_as(tensor))
+    local = bank.local_heads
+    start = bank.head_start * 4
+    prepared: list[int] = []
+
+    @dataclass(frozen=True)
+    class Packed:
+        router3: torch.Tensor
+        experts: tuple[torch.Tensor, ...]
+
+    def prepare(gate, up, down, router, *, quantization):
+        i = len(prepared) * 8
+        assert torch.equal(gate.mT, bank.W_gate_up[i : i + 8, :16])
+        assert torch.equal(up.mT, bank.W_gate_up[i : i + 8, 16:])
+        assert torch.equal(down.mT, bank.W_down[i : i + 8])
+        assert torch.equal(router.flatten(0, 1), bank.router.weight[start + i : start + i + 8])
+        prepared.append(i)
+        return Packed(router.bfloat16(), (torch.ones(1),))
+
+    def run(x, packed, bias, **kwargs):
+        assert packed.experts[0].data_ptr() % 16 == 0
+        return x + bias[:, :1]
+
+    monkeypatch.setattr(flashinfer_moe, "require_flashinfer", lambda: (prepare, run))
+    weight_loading.prepare_flashinfer_moe(bank, "nvfp4")
+    assert len(prepared) == local // 2
+    buffers = dict(bank.flashinfer.named_buffers())
+    shards, meta = DistributedLayerwiseOffloadHook._shard_and_pin({}, buffers, 1, 0, False)
+    for dtype, entries in meta.items():
+        for entry in entries:
+            buffers[entry["name"]].data = shards[dtype].as_strided(entry["shape"], entry["stride"], entry["offset"])
+    x = torch.randn(3, local, 4)
+    assert torch.equal(bank.flashinfer(x), x + bank.router.expert_bias[start::4, None])
