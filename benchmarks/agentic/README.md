@@ -1,48 +1,198 @@
 # Agentic Image Benchmark
 
-An agent calls an image tool several times to build one thing — a book, a deck, a set of pages —
-and nobody looks at the images before they are used. So this scores the **whole task**, not each
-image: a task counts as delivered only if **every** one of its images passes.
+Measures what an image model on vLLM-Omni delivers for an **agent** workload, and what it costs.
 
-One run tells you what share of tasks arrive usable, how fast, and what an acceptable image
-costs.
+- An agent builds one deliverable (a coloring book, a deck, an edited product photo) from several
+  image calls, and does not look at the images. So the unit is the **task**: a task is delivered
+  only if **every** one of its images passes.
+- One run reports task delivery rate, image acceptance, which check failed, throughput, latency
+  and **cost per acceptable image**, directly comparable with a hosted API's per-image price.
 
-## Run it
+## Architecture
 
-```bash
-vllm-omni serve <model> --port 8000
+```mermaid
+flowchart LR
+    subgraph Input
+        B["Built-in samples<br/>steps.py + sources.py"]
+        J["Your JSONL<br/>(BYOW)"]
+    end
+    D["dataset.py<br/>load, validate,<br/>group into tasks"]
+    R["bench.py runner<br/>tasks in parallel,<br/>steps in order"]
+    S[("vLLM-Omni endpoint<br/>/v1/images/generations<br/>/v1/images/edits")]
+    C["scorers/<br/>coloring.py<br/>photo_edit.py"]
+    O["results.json<br/>one row per image"]
+    M["summarize<br/>delivery, acceptance, blame,<br/>breakdowns, throughput, cost"]
+    P["summary.json +<br/>terminal report"]
+    B --> D
+    J --> D
+    D --> R
+    R -- request --> S
+    S -- image --> R
+    R -- "output feeds the<br/>next step of the task" --> R
+    R --> C --> O --> M --> P
 ```
 
-**Step 1 — check your data.** Free, and talks to nothing:
+| File | Role |
+| --- | --- |
+| `run_agentic_bench.py` | CLI entry point |
+| `dataset.py` | Loads a built-in sample or a JSONL file, skips unusable lines with a reason, groups steps into tasks, samples to a budget |
+| `steps.py` | Built-in samples: `coloring_page` (coloring books) and `photo_edit` (three edit rounds per product) |
+| `sources.py` | Draws the edit sources and their masks at load time, so no image files ship |
+| `bench.py` | Runs tasks (each step's output can feed the next), scores, summarizes and prints the report |
+| `scorers/` | One module per category: `score(image, step)` returns pass/fail plus the measured values |
+
+The runner talks to any OpenAI-compatible images endpoint, so the same run works against a
+hosted API for comparison.
+
+## Tutorial: evaluate a model
+
+Run from the repository root. The benchmark needs `numpy`, `pillow`, `scipy` and `requests`.
+
+### 1. Serve the model
+
+```bash
+# Generation and editing; the configuration measured below (2 GPUs)
+vllm serve MiniMaxAI/MiniMax-H3-Image --omni --port 8000 \
+  --num-gpus 2 --tensor-parallel-size 2 --usp 1 --text-encoder-tp-size 2
+
+# Editing only; CFG-parallel x Ulysses on 4 GPUs runs it ~2.7x faster than on 1
+vllm serve Qwen/Qwen-Image-Edit --omni --port 8001 \
+  --num-gpus 4 --cfg-parallel-size 2 --ulysses-degree 2
+```
+
+### 2. Check the data (no requests sent)
+
+```bash
+python benchmarks/agentic/run_agentic_bench.py \
+  --base-url unused --model unused --check-dataset
+```
+
+```text
+[agentic] 27 trajectories, 101 steps from built-in sample 'coloring_page', categories: coloring_page
+[agentic] 34 trajectories, 102 steps from built-in sample 'photo_edit', categories: photo_edit
+[agentic] your own fields, and whether the report can split by them:
+             complexity           yes: 3 values across 27 trajectories
+             edit                 images only: ... so delivery cannot be split by it
+             format               yes: 3 values across 27 trajectories
+             product              yes: 6 values across 34 trajectories
+             subject              yes: 7 values across 27 trajectories
+[agentic] ready: 61 trajectories, 203 steps would run
+```
+
+Without `--dataset`, both built-in samples load (synthetic, deterministic, no prompt repeated):
+
+- `coloring_page`: 27 coloring books of 3–4 pages, 101 generations.
+- `photo_edit`: 34 drawn product photos, each edited three times in a row (replace the
+  background, add an object, change the time of day), 102 edits.
+
+A model that only generates takes `--dataset coloring_page`; one that only edits,
+`--dataset photo_edit`.
+
+### 3. Run it
+
+Use the model's published settings (see [Per-model settings](#per-model-settings)):
+
+```bash
+python benchmarks/agentic/run_agentic_bench.py \
+  --base-url http://localhost:8000/v1 --model MiniMaxAI/MiniMax-H3-Image \
+  --dataset coloring_page --num-inference-steps 6 \
+  --gpu-hour-price 2.0 --num-gpus 2
+```
+
+On H100 this takes about 3 minutes. Everything lands in
+`outputs/agentic_bench/<model>_<timestamp>/`.
+
+### 4. Read the report
+
+Real output of the command above (abridged):
+
+```text
+  AGENT TASKS    92.6% delivered   [77%–98%]   27 trajectories
+                median 4 images each, longest 4
+
+  trajectories delivered by subject
+      animals               100%   of 4
+      ...
+      patterns               50%   of 4
+
+  images         97.0% accepted
+  latency       p50 5.76s   p90 10.26s   p99 11.84s   (incl. queueing, concurrency 4)
+  throughput    33.46 images/min
+  cost          $0.00205 per accepted image
+  coverage      101/101 of the dataset (100%)
+
+  what failed   (coloring_page)
+      check              images it rejected   trajectories it cost
+      enough_regions                 3%                2
+
+  tasks broke first at
+      step 1: 1   step 2: 1
+```
+
+Read it top down:
+
+1. **`AGENT TASKS … delivered`** is the headline: 25 of 27 books came out with every page usable.
+   The bracket is the 95% interval; 27 tasks is not many.
+2. **`delivered by …`** says which kind of task to worry about: here, intricate patterns.
+3. **`what failed`** names the check to look at, and how many tasks it cost.
+4. **`throughput`** and **`cost`** are what a deployment pays. Latency includes queueing behind
+   the other requests in flight, so compare models on throughput.
+5. Then open `images/` and look at the failures: a check is evidence, not a verdict.
+
+| Line | Meaning |
+| --- | --- |
+| `AGENT TASKS … delivered` | tasks where every image passed, with 95% interval |
+| `only partly scorable` | tasks containing a category with no scorer; excluded |
+| `images … accepted` | per-image rate; always ≥ delivery rate |
+| `what failed` | per check: share of images rejected, and number of tasks it caused to fail. Checks that rejected nothing are omitted |
+| `preserved` | edits only: how closely the `keep_box` / `keep_mask` region matches the source (1 = identical). Measured, not gated; low when a model moves or re-renders the subject |
+| `latency` | per request as the client sees it, including queueing |
+| `throughput` | images the server finished per minute |
+| `cost` | GPU price × GPUs × wall time ÷ accepted images; failed images cost GPU time too |
+| `coverage` | share of the dataset reached. Below 100% the run is marked partial |
+
+The checks are programmatic: they say an image is a valid artefact of its kind, not that it is
+the image the prompt asked for. Treat acceptance as an **upper bound** until a VLM judge is
+added.
+
+### 5. Compare two models
+
+Compare only runs over the **same tasks**: same dataset and `--seed`, and no `--budget` cut
+(a slow model reaches fewer tasks in the same time, and the report marks such a run partial).
+The same 34 edit tasks on H100:
+
+| | MiniMax-H3-Image (2 GPUs) | Qwen-Image-Edit (4 GPUs) |
+| --- | --- | --- |
+| Tasks delivered | 100% | 100% |
+| `preserved`, median | 0.98: edits in place | 0.78: keeps the product, re-composes the scene |
+| Throughput | 26.0 images/min | 4.6 images/min |
+| Cost per accepted image | $0.0026 | $0.029 |
+
+Both pass every check here; the difference shows in `preserved`, in throughput, and in the
+images themselves.
+
+### 6. Run your own workload
+
+Export your agent's image requests as JSONL (see [Your data](#your-data)), check them, then run:
 
 ```bash
 python benchmarks/agentic/run_agentic_bench.py \
   --base-url unused --model unused --dataset ./my.jsonl --check-dataset
-```
 
-**Step 2 — run it:**
-
-```bash
 python benchmarks/agentic/run_agentic_bench.py \
   --base-url http://localhost:8000/v1 --model <model> \
   --dataset ./my.jsonl --budget 20m --gpu-hour-price 2.0
 ```
 
-Without `--dataset` it uses a built-in sample, so you can try it with nothing of your own.
+The file is read where it is and nothing is uploaded anywhere but the endpoint you name.
 
-Everything lands in `outputs/agentic_bench/<model>_<timestamp>/`. The terminal prints a summary;
-the files hold the rest:
+---
 
-| File | What is in it |
-|---|---|
-| `images/` | every image produced, named by `id` |
-| `results.json` | one row per image: latency, every check, and the **measured value behind it** — `closed_regions: 8` where 12 was the floor — plus your own labels |
-| `summary.json` | every rate in the report, and some it does not print |
-| `steps.json` | the requests as the benchmark resolved them |
+## Reference
 
-## Your data
+### Your data
 
-One JSON object per line. **`prompt` and `category` are the only required keys.**
+One JSON object per line. Only `prompt` and `category` are required.
 
 ```json
 {"id": "book7-1", "category": "coloring_page", "task": "book7", "step": 1, "task_steps": 2,
@@ -51,164 +201,89 @@ One JSON object per line. **`prompt` and `category` are the only required keys.*
  "prompt": "A colouring book page of the same fox asleep...", "tier": "eco"}
 ```
 
-| Key | What it does |
-|---|---|
+| Key | Meaning |
+| --- | --- |
 | `prompt` | sent to the model |
-| `category` | picks the scorer — `coloring_page` or `photo_edit` |
+| `category` | selects the scorer: `coloring_page` or `photo_edit` |
 | `id` | unique; names the output image |
-| `size` / `aspect_ratio` | `1024x1024`, or `3:4` for the nearest size the server can make |
-| `task` | **the lines sharing a `task` are one deliverable** |
-| `step` `task_steps` | its position, and how many steps the task has in all |
-| `source_image` | a path — this step edits that file |
-| `source_from_step` | this step edits what step N of the same task produced |
+| `size` / `aspect_ratio` | `1024x1024`, or `3:4` for the nearest supported size |
+| `task` | lines sharing a `task` form one deliverable |
+| `step` / `task_steps` | position in the task / total steps |
+| `source_image` | path of the image this step edits |
+| `source_from_step` | this step edits the output of step N of the same task |
+| `keep_box` | `[left, top, right, bottom]` in 0–1: region the edit must preserve |
+| `keep_mask` | path to a mask (white = keep), narrowing `keep_box` to the subject's own pixels |
 
-Anything else you put on a line is your own label. See below.
+Any other key (e.g. `"tier": "eco"`) is a label, and the report splits by it automatically when
+it has at least two distinct values in the steps that ran. Each run, and `--check-dataset`, says
+which labels it used and why it dropped the rest. Lines with a category that has no scorer are
+skipped and counted, and the rest still runs.
 
-## Your own labels
+### Output files
 
-Add a field like `"tier": "eco"` to every line, and the report compares by it — no code change.
+| File | Contents |
+| --- | --- |
+| `images/` | every image, named by `id` |
+| `results.json` | one row per image: latency, each check with its measured value (e.g. `closed_regions: 8`, floor 12), your labels |
+| `summary.json` | all rates, including ones the terminal does not print |
+| `steps.json` | the requests as resolved |
 
-**It only works if the label has at least two different values in the data that actually ran.**
-A whole class from one school cannot be split by school.
+### Flags
 
-Every run tells you which labels it used and why it dropped the rest:
-
-```
-[agentic] splitting the report by: tier
-[agentic]   not call_kind: every step left is 'coloring_page', so there is nothing to compare
-[agentic]   not task: names the trajectory rather than grouping it
-```
-
-`--check-dataset` says the same thing before you spend anything.
-
-## Reading the report
-
-```
-  AGENT TASKS    66.7% delivered   [49%–81%]   30 trajectories
-                median 6 images each, longest 8
-                6 more only partly scorable, left out
-
-  trajectories delivered by tier
-      eco                    70%   of 27
-      auto                   33%   of 3
-
-  images         85.8% accepted
-  latency       p50 9.69s   p90 9.78s   p99 9.84s
-  cost          $0.00205 per accepted image
-  coverage      169/169 of the dataset (100%)
-
-  what failed   (coloring_page)
-      check              images it rejected   trajectories it cost
-      enough_regions                12%                9
-      no_solid_fill                  2%                4
-
-  images by tier
-      auto                 65% accepted
-      eco                  89% accepted
-```
-
-| Line | Means |
-|---|---|
-| `AGENT TASKS … delivered` | **the headline**: tasks where every image passed. `[49%–81%]` is the 95% interval — 30 tasks is not many |
-| `only partly scorable` | tasks that mixed in a category with no scorer. Neither passed nor failed, so left out |
-| `images … accepted` | single images. Always higher than delivery, because one bad image sinks its whole task |
-| `what failed` | which check to go and fix. The second column is the bridge to the headline: of the 10 tasks that did not arrive, 9 lost an image to `enough_regions`. A check can reject few images and still cost many tasks, if it rejects one in each. Checks that never rejected anything are not listed |
-| `cost` | per **acceptable** image — failed images burn GPU too, so they are in the numerator of the price |
-| `coverage` | how much of your dataset was reached before the budget ran out |
-
-The checks are programmatic: they say an image is a usable artefact of its kind, not that it is
-the image the prompt described. So the acceptance rate is an **upper bound**. A VLM judge that
-closes the gap is a follow-up.
-
-## Flags
-
-| Flag | Default | What it does |
-|---|---|---|
-| `--base-url` `--model` | *required* | the model under test |
-| `--dataset` | a built-in sample | your `.jsonl`. Repeatable |
-| `--check-dataset` | — | load, report, stop. Talks to nothing |
-| `--budget` | none | `90s`, `20m`, `1h`. Stops at the deadline, ends early if the data runs out |
-| `--num-steps` | 100 | how many images to run. Tasks are taken whole, so it may overshoot |
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--base-url` `--model` | *required* | model under test |
+| `--dataset` | both built-in samples | one or more `.jsonl` files or built-in names, space-separated |
+| `--check-dataset` | — | load, report, exit; sends no requests |
+| `--budget` | none | `90s`, `20m`, `1h`; samples the dataset down to fit, then stops at the deadline |
+| `--num-steps` | 100 | images to run per category; whole tasks are taken, so may overshoot |
 | `--concurrency` | 4 | tasks in flight |
 | `--num-inference-steps` | 20 | denoising steps |
-| `--gen-param K=V` | — | any other generation field, repeatable |
-| `--image-seed` `--seed` | 42, 0 | reruns repeat; keep `--seed` at 0 to compare models on the same tasks |
-| `--gpu-hour-price` `--num-gpus` | — | turns the run into cost per acceptable image |
+| `--gen-param K=V` | — | extra generation field; repeatable |
+| `--image-seed` `--seed` | 42, 0 | reproducibility; keep `--seed 0` to compare models on the same tasks |
+| `--gpu-hour-price` `--num-gpus` | —, 1 | enables cost per acceptable image |
 | `--smoke` | — | 10 images per category, for CI |
 
-## Each model at its own settings
+### Per-model settings
 
-Holding every model to one set of flags measures the flags.
+Run each model at its published settings; the report records what was sent, because a score
+belongs to its settings.
 
 ```bash
-# MiniMax-H3-Image fixes its step count and rejects anything else
+# MiniMax-H3-Image: fixed step count
 --num-inference-steps 6
 
-# Qwen-Image-Edit's own script: 50 steps, true CFG, a whitespace negative prompt
+# Qwen-Image-Edit: 50 steps, true CFG, whitespace negative prompt
 --num-inference-steps 50 --gen-param true_cfg_scale=4.0 --gen-param 'negative_prompt= '
 ```
 
-The report records what was sent, because a score belongs to its settings: dropping just that
-whitespace `negative_prompt` moved one model from 71.9% to 51.7% on the same data.
+### Categories
 
-## Categories
-
-`category` on each line picks the checks. Two exist:
-
-| Category | Mode | What it checks |
-|---|---|---|
-| `coloring_page` | generate | no colour, no shading, ink amount, no solid fill, enough closed regions, aspect |
-| `photo_edit` | edit | the edit changed something, aspect, and — where the data names a region to keep — that it survived |
-
-**If neither fits your workload**, name it anyway and run `--check-dataset`: those lines are
-counted and named, and the rest of your dataset still runs. You will see
-
-```
-[agentic] 36 trajectories, 169 steps ...; skipped 26 no scorer for category 'poster_ad'
-```
-
-which tells you how much of your workload this measures and how much it does not. Scoring the
-rest means either a scorer for that category, or the VLM judge in the follow-up — which asks
-whether the image matches the prompt and so needs no category-specific checks.
-
----
+| Category | Mode | Checks |
+| --- | --- | --- |
+| `coloring_page` | generate | no colour, no shading, ink amount, no solid fill, enough closed regions, aspect; line width and region size limits follow `complexity` |
+| `photo_edit` | edit | image changed, aspect. Preservation of the `keep_box` / `keep_mask` region is measured and reported, not gated |
 
 ## Extending it
 
-*The rest of this page is for changing the benchmark, not for running it.*
-
 ### Adding a category
 
-1. a file under `scorers/` with a function `score(image, step)`
-2. it returns an object with `.passed` (true or false) and `.to_dict()` (the numbers behind it)
-3. one line in `SCORERS` in `bench.py`
+1. Add `scorers/<name>.py` with `score(image, step)`.
+2. Return an object with `.passed` and `.to_dict()` (the measured values).
+3. Register it in `SCORERS` in `bench.py`.
 
-Nothing else in the runner mentions a category by name, and the report finds its dimensions
-from `meta`.
+The runner and report need no other change.
 
-### Only check what is true for every image of that kind
+### Scorer rules
 
-Our own export has a `product_photo` category, and most product photos are shot on white — so a
-white-background check sounds right. But one of them asks for
-
-> a woven clothing label sewn onto **cream** heavyweight cotton fabric
-
-Cream is the correct answer there. The check would fail a good image, say nothing about why, and
-show up as the model being worse than it is. A check you leave out costs you a little
-information; a check that is wrong costs you the result.
-
-### Why `photo_edit` only checks part of the frame
-
-Say the request is "put the sofa in a park, leave the sofa alone". You want to check the sofa
-survived. Compare the **whole** image and you get the answer backwards:
-
-| the model | whole-frame comparison | the truth |
-|---|---|---|
-| repaints the background properly | the image changed a lot → low score | did the job |
-| hands your input straight back | nothing changed at all → perfect score | did nothing |
-
-So the check only looks at the region the dataset names with `keep_box`, and says nothing about
-the rest. No region named, no preservation check — a missing check is safer than a backwards one.
-
-This was real: before the fix it scored a model that redraws at 6.8% and one that often returns
-its input at 41.7%, exactly reversing the published ranking.
+- Only check what holds for **every** image of the category. A check that is usually true
+  (e.g. white background for product photos) fails correct images and understates the model.
+- Prefer no check over a wrong one.
+- `photo_edit` measures preservation only inside `keep_box`. Whole-frame comparison rewards a
+  model that returns its input unchanged and penalises one that edits properly.
+- A box also holds background; when the background may change, give `keep_mask` too, or an
+  untouched subject on a darker background scores as not preserved.
+- Preservation is reported, not gated, as EdiVal and Emu Edit report content consistency. A
+  pixel comparison needs the subject to stay in place; a model that keeps the product but
+  re-composes the scene (Qwen-Image-Edit) would fail on every round one.
+- No `keep_box` or `keep_mask`, no preservation score.

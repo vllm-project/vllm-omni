@@ -52,7 +52,10 @@ RESERVED = {
     "task_steps",
     "source_image",
     "source_from_step",
+    "keep_mask",
 }
+# String fields in meta that are file paths, never labels to group a report by.
+PATHS = {"source_image", "keep_mask"}
 
 
 def group(steps: list[Step]) -> list[Trajectory]:
@@ -121,7 +124,10 @@ def sample(trajectories: list[Trajectory], n: int, seed: int = 0) -> list[Trajec
         strata: dict[tuple, list[Trajectory]] = {}
         for traj in trajectories:
             head = traj.steps[0]
-            key = (head.subtype, *(v for k, v in sorted(head.meta.items()) if isinstance(v, str) and k != "task"))
+            key = (
+                head.subtype,
+                *(v for k, v in sorted(head.meta.items()) if isinstance(v, str) and k != "task" and k not in PATHS),
+            )
             strata.setdefault(key, []).append(traj)
         rng = random.Random(seed)
         for members in strata.values():
@@ -289,6 +295,9 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                 # An agent refining its own output: the source does not exist
                 # until the earlier step has run, so the runner resolves it.
                 meta["source_from_step"] = int(rec["source_from_step"])
+            if rec.get("keep_mask"):
+                mask = Path(rec["keep_mask"])
+                meta["keep_mask"] = str(mask if mask.is_absolute() else (path.parent / mask))
             steps.append(
                 Step(
                     id=rid,

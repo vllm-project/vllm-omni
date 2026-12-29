@@ -34,7 +34,15 @@ from benchmarks.agentic.bench import (  # noqa: E402
 from benchmarks.agentic.scorers import coloring  # noqa: E402
 from benchmarks.agentic.scorers.coloring import score_coloring_page  # noqa: E402
 from benchmarks.agentic.scorers.photo_edit import score_photo_edit  # noqa: E402
-from benchmarks.agentic.steps import PAGE_FORMATS, Step, Trajectory, coloring_page_steps  # noqa: E402
+from benchmarks.agentic.sources import draw_product, product_mask  # noqa: E402
+from benchmarks.agentic.steps import (  # noqa: E402
+    PAGE_FORMATS,
+    PAGES_PER_BOOK,
+    Step,
+    Trajectory,
+    coloring_page_steps,
+    photo_edit_steps,
+)
 
 W, H = 896, 1152
 ASPECT = PAGE_FORMATS["us_letter_portrait"]["aspect"]
@@ -104,6 +112,31 @@ def test_tiny_solid_detail_passes():
     assert s.checks["no_solid_fill"], s.fill_fraction
 
 
+def test_thick_outlines_are_lines_when_the_prompt_asks_for_them():
+    """Toddler pages ask for very thick outlines; the fill check read them as fill."""
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+    for i in range(2):
+        for j in range(3):
+            x0, y0 = 80 + i * 380, 80 + j * 330
+            d.ellipse([x0, y0, x0 + 320, y0 + 280], outline="black", width=22)
+    assert score_coloring_page(img, target_aspect=ASPECT, complexity="simple").passed
+    assert not score_coloring_page(img, target_aspect=ASPECT, complexity="medium").checks["no_solid_fill"]
+
+
+def test_small_regions_count_when_the_prompt_asks_for_detail():
+    """Detailed pages ask for many small areas; the default area floor dropped them all."""
+    img = Image.new("RGB", (W, H), "white")
+    d = ImageDraw.Draw(img)
+    for i in range(24):
+        for j in range(32):
+            x0, y0 = 40 + i * 34, 40 + j * 34
+            d.rectangle([x0, y0, x0 + 20, y0 + 20], outline="black", width=3)
+    detailed = score_coloring_page(img, target_aspect=ASPECT, complexity="detailed")
+    assert detailed.passed, detailed.to_dict()
+    assert score_coloring_page(img, target_aspect=ASPECT, complexity="medium").closed_regions == 0
+
+
 def test_open_strokes_have_no_regions():
     img = Image.new("RGB", (W, H), "white")
     d = ImageDraw.Draw(img)
@@ -138,7 +171,10 @@ def test_instances_are_deterministic_and_agent_shaped():
     a = coloring_page_steps(n=100, seed=0)
     b = coloring_page_steps(n=100, seed=0)
     assert [i.to_dict() for i in a] == [i.to_dict() for i in b]
-    assert len({i.id for i in a}) == 100
+    assert len(a) >= 100
+    assert len({i.id for i in a}) == len(a)
+    # Same prompt and seed give the same image, so a repeat would count one result twice.
+    assert len({i.prompt for i in a}) == len(a)
     # Agent prompts are long and explicit; production median is ~450 characters.
     lengths = sorted(len(i.prompt) for i in a)
     assert 350 <= lengths[len(lengths) // 2] <= 700
@@ -146,11 +182,19 @@ def test_instances_are_deterministic_and_agent_shaped():
         assert step.width % 64 == 0 and step.height % 64 == 0
         # Served size must pass the scorer's own aspect check for the requested format.
         assert abs(step.width / step.height - step.target_aspect) / step.target_aspect <= 0.03
-    assert {i.meta["audience"] for i in a} == {"toddler", "kids", "adult"}
     assert {i.meta["format"] for i in a} == set(PAGE_FORMATS)
     # Category-specific knobs live in meta, so Step stays general.
     assert {i.meta["complexity"] for i in a} == {"simple", "medium", "detailed"}
     assert not hasattr(a[0], "complexity")
+    # Books, not loose pages: every task has several pages, numbered in order,
+    # and one theme, format and complexity across them.
+    books = dataset.group(a)
+    assert len(books) < len(a)
+    for book in books:
+        assert [s.meta["step"] for s in book] == list(range(1, len(book) + 1))
+        assert {s.meta["task_steps"] for s in book} == {len(book)}
+        for key in ("subject", "format", "complexity"):
+            assert len({s.meta[key] for s in book}) == 1
 
 
 def test_registry_scorer_reads_everything_from_the_instance():
@@ -250,7 +294,8 @@ def write_jsonl(tmp_path, records):
 
 def test_load_takes_a_builtin_name_or_a_path(tmp_path):
     built_in = dataset.load("coloring_page", n=5, seed=0)
-    assert len(built_in.steps) == 5
+    # Whole books, so it may overshoot.
+    assert 5 <= len(built_in.steps) < 5 + PAGES_PER_BOOK
     assert "built-in" in built_in.source
 
     p = write_jsonl(tmp_path, [{"id": "a", "category": "coloring_page", "prompt": "a fox"}])
@@ -416,8 +461,8 @@ def test_a_redrawing_model_is_not_punished_for_redrawing():
     reversing both the published ranking and this harness's own judge, which
     put Qwen 17 points ahead on following the instruction.
 
-    So with no region named, nothing is checked for preservation. Name one and
-    it is checked, on that region only.
+    So with no region named, nothing is scored for preservation. Name one and
+    it is scored on that region only -- and recorded, never gated on.
     """
     rng = np.random.default_rng(1)
     src = Image.fromarray(rng.integers(0, 255, (512, 512, 3), dtype=np.uint8))
@@ -425,22 +470,21 @@ def test_a_redrawing_model_is_not_punished_for_redrawing():
     redrawn = Image.fromarray(rng.integers(0, 255, (512, 512, 3), dtype=np.uint8))
 
     s = score_photo_edit(redrawn, src, target_aspect=1.0)
-    assert "subject_preserved" not in s.checks, s.to_dict()
     assert s.keep_similarity is None
     # It still has to have changed something, and that check does fire.
     assert s.checks["edit_applied"]
 
-    # The same output, where the dataset does say what had to survive, is held
-    # to it -- the check is not gone, it is scoped.
+    # The same output, where the dataset does say what had to survive, gets a
+    # low score for that region, but does not fail on it.
     scoped = score_photo_edit(redrawn, src, target_aspect=1.0, keep_box=(0.0, 0.0, 0.5, 0.5))
-    assert scoped.checks["subject_preserved"] is False
-    assert scoped.keep_similarity is not None
+    assert scoped.keep_similarity is not None and scoped.keep_similarity < 0.2
+    assert set(scoped.checks) == {"edit_applied", "aspect_ratio"}
 
-    # And an edit that leaves that region alone passes it.
+    # And an edit that leaves that region alone scores high on it.
     kept = src.copy()
     ImageDraw.Draw(kept).rectangle([300, 300, 500, 500], fill=(10, 200, 10))
     ok = score_photo_edit(kept, src, target_aspect=1.0, keep_box=(0.0, 0.0, 0.5, 0.5))
-    assert ok.checks["subject_preserved"], ok.to_dict()
+    assert ok.keep_similarity > 0.95, ok.to_dict()
 
 
 def test_an_untouched_image_is_still_not_applied():
@@ -745,11 +789,7 @@ def test_check_dataset_predicts_dimensions_by_the_rules_the_report_uses(tmp_path
     assert verdict["task"].startswith("no: names the trajectory")
 
     # And the promise holds: the report splits by exactly what was promised.
-    scored = [
-        {"id": s.id, "ok": True, "passed": True, "meta": s.meta}
-        for t in runs
-        for s in t.steps
-    ]
+    scored = [{"id": s.id, "ok": True, "passed": True, "meta": s.meta} for t in runs for s in t.steps]
     assert set(tasks(scored)["success_by"]) == {"tier"}
 
 
@@ -791,3 +831,172 @@ def test_a_check_that_rejects_few_images_can_still_cost_many_trajectories():
     assert cost["spread"]["images"] == cost["clumped"]["images"]
     # Ordered by what it costs, not by how often it fires.
     assert list(cost) == ["spread", "clumped"]
+
+
+def test_without_task_links_the_report_claims_no_trajectory_cost():
+    """Loose images have no trajectories; a column of zeros read as "cost nothing"."""
+
+    class Args:
+        model, judge_model, seed, num_inference_steps = "m", None, 0, 6
+        guidance_scale, image_seed, gen_param, concurrency = None, 1, {}, 1
+        gpu_hour_price, num_gpus, dataset_size, budget = None, 1, 2, None
+
+    results = [
+        {
+            "id": f"i{i}",
+            "subtype": "coloring_page",
+            "ok": True,
+            "passed": i == 0,
+            "latency_s": 1.0,
+            "digest": f"d{i}",
+            "score": {"checks": {"enough_regions": i == 0}},
+            "meta": {},
+        }
+        for i in range(2)
+    ]
+
+    assert blame(results)["enough_regions"]["trajectories_lost"] is None
+    report = format_report(summarize(results, 10.0, Args), Path("/tmp/x"))
+    assert "enough_regions" in report
+    assert "trajectories it cost" not in report
+
+
+def test_the_report_prints_every_dimension_it_announced():
+    """It announced four dimensions and printed the first two."""
+
+    class Args:
+        model, judge_model, seed, num_inference_steps = "m", None, 0, 6
+        guidance_scale, image_seed, gen_param, concurrency = None, 1, {}, 1
+        gpu_hour_price, num_gpus, dataset_size, budget = None, 1, 4, None
+
+    dims = ("alpha", "beta", "gamma", "delta")
+    results = [
+        {
+            "id": f"i{i}",
+            "subtype": "coloring_page",
+            "ok": True,
+            "passed": i % 2 == 0,
+            "latency_s": 1.0,
+            "digest": f"d{i}",
+            "score": {"checks": {"enough_regions": i % 2 == 0}},
+            "meta": {d: f"{d}{i % 2}" for d in dims},
+        }
+        for i in range(4)
+    ]
+
+    report = format_report(summarize(results, 10.0, Args), Path("/tmp/x"))
+    for d in dims:
+        assert f"images by {d}" in report
+
+
+def test_edit_sample_is_three_rounds_on_one_drawn_product():
+    steps = photo_edit_steps(n=100, seed=0)
+    assert [s.to_dict() for s in steps] == [s.to_dict() for s in photo_edit_steps(n=100, seed=0)]
+    assert len({s.prompt for s in steps}) == len(steps)
+    for traj in dataset.group(steps):
+        assert [s.meta["edit"] for s in traj] == ["background", "add_object", "relight"]
+        first, *rest = traj.steps
+        # Round one edits the drawing; every later round edits the round before.
+        assert Path(first.meta["source_image"]).exists()
+        assert [s.meta["source_from_step"] for s in rest] == [1, 2]
+        assert len({s.meta["product"] for s in traj}) == 1
+        assert Path(first.meta["keep_mask"]).exists()
+
+
+def test_preservation_ignores_a_changed_background_but_not_a_changed_product():
+    """The box around a product also holds background.
+
+    Compared over the whole box, an untouched product scored 0 once the
+    background turned darker than it, which every scene in the sample does.
+    """
+    src, box = draw_product("mug", "red")
+    mask = product_mask("mug", "red")
+    dark = draw_product("mug", "red", background=((40, 40, 40), (70, 60, 50)))[0]
+    swapped = draw_product("vase", "blue", background=((40, 40, 40), (70, 60, 50)))[0]
+
+    def score(img, **kw):
+        return score_photo_edit(img, src, target_aspect=1.0, keep_box=box, **kw)
+
+    assert score(dark).keep_similarity < 0.55  # the box alone gets it backwards
+    assert score(dark, keep_mask=mask).keep_similarity > 0.9
+    assert score(swapped, keep_mask=mask).keep_similarity < 0.3
+    assert not score(src, keep_mask=mask).checks["edit_applied"]
+
+
+def test_a_teams_keep_mask_is_read_relative_to_its_file(tmp_path):
+    p = write_jsonl(
+        tmp_path,
+        [{"id": "a", "category": "photo_edit", "prompt": "x", "source_image": "in.png", "keep_mask": "m.png"}],
+    )
+    step = dataset.load(str(p)).steps[0]
+    assert step.meta["keep_mask"] == str(tmp_path / "m.png")
+
+
+def test_file_paths_in_meta_are_never_report_dimensions():
+    """A five-trajectory run printed a breakdown by mask file path."""
+    rows = [
+        {"meta": {"keep_mask": f"/tmp/m{i % 2}.png", "source_image": f"/tmp/s{i % 2}.png", "kind": f"k{i % 2}"},
+         "passed": i % 2 == 0}
+        for i in range(6)
+    ]  # fmt: skip
+    assert set(breakdowns(rows)) == {"kind"}
+
+
+def test_preservation_is_reported_but_never_decides_a_pass():
+    class Args:
+        model, judge_model, seed, num_inference_steps = "m", None, 0, 6
+        guidance_scale, image_seed, gen_param, concurrency = None, 1, {}, 1
+        gpu_hour_price, num_gpus, dataset_size, budget = None, 1, 2, None
+
+    results = [
+        {
+            "id": f"e{i}",
+            "subtype": "photo_edit",
+            "ok": True,
+            "passed": True,
+            "checks_passed": True,
+            "latency_s": 1.0,
+            "digest": f"d{i}",
+            "score": {"keep_similarity": keep, "checks": {"edit_applied": True, "aspect_ratio": True}},
+            "meta": {},
+        }
+        for i, keep in enumerate((0.1, 0.9))
+    ]
+    summary = summarize(results, 10.0, Args)
+    assert summary["pass_rate"] == 1.0  # a low preservation score fails nothing
+    assert summary["subtypes"]["photo_edit"]["keep_similarity"]["n"] == 2
+    assert "measured, not gated" in format_report(summary, Path("/tmp/x"))
+
+
+def test_the_report_separates_queueing_from_throughput_and_flags_partial_runs():
+    """A model 15x slower read as 130 s per image when the server took 35 s.
+
+    Latency is what a client waits, queueing included; throughput is what the
+    server does. And a budget-cut run covers fewer tasks than a fast model's,
+    so it says it is not comparable.
+    """
+
+    class Args:
+        model, judge_model, seed, num_inference_steps = "m", None, 0, 6
+        guidance_scale, image_seed, gen_param, concurrency = None, 1, {}, 4
+        gpu_hour_price, num_gpus, dataset_size, budget = None, 1, 4, None
+
+    results = [
+        {
+            "id": f"i{i}",
+            "subtype": "coloring_page",
+            "ok": True,
+            "passed": True,
+            "checks_passed": True,
+            "latency_s": 8.0,
+            "digest": f"d{i}",
+            "score": {"checks": {"aspect_ratio": True}},
+            "meta": {},
+        }
+        for i in range(2)
+    ]
+    summary = summarize(results, 4.0, Args)
+    assert summary["images_per_minute"] == 30.0
+    report = format_report(summary, Path("/tmp/x"))
+    assert "incl. queueing, concurrency 4" in report and "30.0 images/min" in report
+    assert "partial run" in report  # 2 of 4 steps

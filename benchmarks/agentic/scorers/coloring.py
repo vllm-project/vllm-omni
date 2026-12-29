@@ -25,6 +25,16 @@ REGION_SPLIT = 128
 # Minimum closed regions by the complexity the prompt asked for.
 MIN_REGIONS = {"simple": 5, "medium": 12, "detailed": 25}
 
+# Widest outline, in units of 1/512 of the short side, that is still a line
+# rather than a fill. "simple" prompts ask for very thick outlines; at 9 units
+# those read as solid fill.
+MAX_STROKE = {"simple": 14, "medium": 9, "detailed": 9}
+
+# Smallest closed region counted, as a fraction of the image; smaller pieces
+# are line noise. "detailed" prompts ask for many small areas, which the
+# default would discard.
+MIN_REGION_AREA = {"simple": 0.0005, "medium": 0.0005, "detailed": 0.0001}
+
 
 @dataclass
 class ColoringThresholds:
@@ -38,7 +48,6 @@ class ColoringThresholds:
     # outputs; see README.
     max_fill_fraction: float = 0.02
     max_aspect_error: float = 0.03
-    min_region_area: float = 0.0005  # of the image; smaller pieces are line noise
 
 
 @dataclass
@@ -104,6 +113,8 @@ def score_coloring_page(
     image in a unit test; ``score()`` below adapts it for the runner.
     """
     t = thresholds or ColoringThresholds()
+    if complexity not in MIN_REGIONS:
+        complexity = "medium"
     rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
     h, w = rgb.shape[:2]
     lum = _luminance(rgb)
@@ -114,8 +125,8 @@ def score_coloring_page(
     colored = float(((rgb.max(axis=2) - rgb.min(axis=2)) > 40).mean())
     shading = _shading_fraction(lum, ink, radius=2 * unit)
     ink_frac = float(ink.mean())
-    fill = _fill_fraction(ink, stroke=9 * unit)
-    regions = _closed_regions(lum, t.min_region_area)
+    fill = _fill_fraction(ink, stroke=MAX_STROKE[complexity] * unit)
+    regions = _closed_regions(lum, MIN_REGION_AREA[complexity])
     aspect_error = abs((w / h) - target_aspect) / target_aspect
 
     checks = {
@@ -123,7 +134,7 @@ def score_coloring_page(
         "no_shading": shading <= t.max_shading_fraction,
         "ink_amount": t.min_ink_fraction <= ink_frac <= t.max_ink_fraction,
         "no_solid_fill": fill <= t.max_fill_fraction,
-        "enough_regions": regions >= MIN_REGIONS.get(complexity, MIN_REGIONS["medium"]),
+        "enough_regions": regions >= MIN_REGIONS[complexity],
         "aspect_ratio": aspect_error <= t.max_aspect_error,
     }
     return ColoringScore(

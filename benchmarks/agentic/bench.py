@@ -39,7 +39,6 @@ from benchmarks.agentic.steps import SUBTYPES, Step, Trajectory
 SCORERS = {"coloring_page": coloring.score, "photo_edit": photo_edit.score}
 
 
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--base-url", required=True, help="vllm-omni serve URL, e.g. http://localhost:8000")
@@ -301,6 +300,9 @@ def blame(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     guess which check was responsible for the gap -- which is the only
     question a rate like that leads to. A check can reject few images and
     still sink most trajectories, if it rejects one image in each.
+
+    ``trajectories_lost`` is None when the results carry no task links: every
+    image then stands alone, and a count of 0 would read as "cost nothing".
     """
     ok = [r for r in results if r.get("ok")]
     if not ok:
@@ -321,9 +323,9 @@ def blame(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         cost = {t for t in lost if any((c["score"].get("checks") or {}).get(name) is False for c in by_task[t])}
         out[name] = {
             "images": round(len(rejected) / len(ok), 4),
-            "trajectories_lost": len(cost),
+            "trajectories_lost": len(cost) if by_task else None,
         }
-    return dict(sorted(out.items(), key=lambda kv: (-kv[1]["trajectories_lost"], -kv[1]["images"])))
+    return dict(sorted(out.items(), key=lambda kv: (-(kv[1]["trajectories_lost"] or 0), -kv[1]["images"])))
 
 
 def dimension_preview(runs: list[Trajectory], max_values: int = 8) -> dict[str, str]:
@@ -336,7 +338,7 @@ def dimension_preview(runs: list[Trajectory], max_values: int = 8) -> dict[str, 
     """
     steps = [s for t in runs for s in t.steps]
     verdict: dict[str, str] = {}
-    keys = {k for s in steps for k, v in s.meta.items() if isinstance(v, str)}
+    keys = {k for s in steps for k, v in s.meta.items() if isinstance(v, str)} - dataset.PATHS
     for key in sorted(keys):
         if key == "task":
             verdict[key] = "no: names the trajectory rather than grouping it"
@@ -412,12 +414,27 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
         if len(summary["subtypes"]) > 1:
             w(f"      {sub[:20]:<20} {s['pass_rate']:>5.0%}   {s['steps']} steps")
     lat = summary["latency_s"]
-    w(f"  latency       p50 {lat['p50']}s   p90 {lat['p90']}s   p99 {lat['p99']}s")
+    # Latency is per request as a client sees it, so it includes queueing
+    # behind the other requests in flight; throughput is what the server does.
+    w(
+        f"  latency       p50 {lat['p50']}s   p90 {lat['p90']}s   p99 {lat['p99']}s"
+        f"   (incl. queueing, concurrency {summary['concurrency']})"
+    )
+    if summary.get("images_per_minute"):
+        w(f"  throughput    {summary['images_per_minute']} images/min")
+    for sub, s in summary["subtypes"].items():
+        if s.get("keep_similarity"):
+            k = s["keep_similarity"]
+            w(f"  preserved     median {k['median']}  p10 {k['p10']}  ({sub}, measured, not gated)")
     if summary.get("cost_per_acceptable_image_usd") is not None:
         w(f"  cost          ${summary['cost_per_acceptable_image_usd']} per accepted image")
     cov = summary.get("dataset_coverage")
     if cov:
         w(f"  coverage      {cov['scored']}/{cov['available']} of the dataset ({cov['fraction']:.0%})")
+        if cov["fraction"] < 1:
+            # A slow model reaches fewer tasks inside the same budget, so two
+            # runs with different coverage were measured on different tasks.
+            w("  !! partial run: compare it only with runs over the same tasks (same --num-steps, no --budget cut)")
 
     for sub, s in summary["subtypes"].items():
         # Failure rates, not pass rates. The heading said "what failed" over a
@@ -428,11 +445,12 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
         if blamed:
             w("")
             w(f"  what failed   ({sub})")
-            w("      check              images it rejected   trajectories it cost")
+            linked = any(cell["trajectories_lost"] is not None for cell in blamed.values())
+            w("      check              images it rejected" + ("   trajectories it cost" if linked else ""))
             for name, cell in list(blamed.items())[:4]:
                 took = cell["trajectories_lost"]
-                w(f"      {name:<18} {cell['images']:>14.0%}   {took:>14}")
-        for dim, vals in list(s.get("pass_rate_by", {}).items())[:2]:
+                w(f"      {name:<18} {cell['images']:>14.0%}" + (f"   {took:>14}" if linked else ""))
+        for dim, vals in s.get("pass_rate_by", {}).items():
             if dim == "task":
                 continue
             w("")
@@ -533,7 +551,7 @@ def delivery_by(grouped: dict[str, list[dict[str, Any]]], max_values: int = 8) -
     """
     out: dict[str, dict[str, Any]] = {}
     keys = {k for calls in grouped.values() for r in calls for k, v in r["meta"].items() if isinstance(v, str)}
-    for key in sorted(keys - {"task"}):
+    for key in sorted(keys - {"task"} - dataset.PATHS):
         uniform: dict[str, str] = {}
         for task, calls in grouped.items():
             values = {r["meta"].get(key) for r in calls}
@@ -572,7 +590,7 @@ def breakdowns(ok: list[dict[str, Any]], max_values: int = 8) -> dict[str, dict[
     report.
     """
     out: dict[str, dict[str, float]] = {}
-    keys = {k for r in ok for k, v in r["meta"].items() if isinstance(v, str)}
+    keys = {k for r in ok for k, v in r["meta"].items() if isinstance(v, str)} - dataset.PATHS
     for key in sorted(keys):
         rows = [r for r in ok if isinstance(r["meta"].get(key), str)]
         values = sorted({r["meta"][key] for r in rows})
@@ -605,6 +623,10 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
             "blame": blame(rs),
             "pass_rate_by": breakdowns(ok),
         }
+        # Content consistency: measured beside the verdict, never part of it.
+        keep = [r["score"]["keep_similarity"] for r in ok if r["score"].get("keep_similarity") is not None]
+        if keep:
+            by_sub[sub]["keep_similarity"] = {"median": pctl(keep, 0.5), "p10": pctl(keep, 0.1), "n": len(keep)}
     lat = [r["latency_s"] for r in results if r["ok"]]
     passed = sum(r["passed"] for r in results)
     hours = wall_s / 3600
@@ -632,6 +654,7 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
         },
         "wall_s": round(wall_s, 1),
         "goodput_images_per_hour": round(passed / hours, 1) if hours else None,
+        "images_per_minute": round(len([r for r in results if r["ok"]]) / (wall_s / 60), 2) if wall_s else None,
     }
     if getattr(args, "dataset_size", None):
         # How much of the dataset this run actually covered, so a budgeted run
@@ -685,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
     client = VllmOmniImageClient(args.base_url, api_key=args.api_key, timeout=args.timeout)
 
     results: list[dict[str, Any]] = []
-    asked = args.dataset_size = len(steps)
+    args.dataset_size = len(steps)
     t0 = time.perf_counter()
     deadline = t0 + budget_s if budget_s else None
 
