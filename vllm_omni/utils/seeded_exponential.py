@@ -11,9 +11,97 @@ and the per-call Philox offset increment), so a batch draws in one launch while
 every value and every generator state afterwards matches the per-request loop.
 """
 
+from collections.abc import Sequence
+from threading import Lock
+
 import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.platform_utils import is_pin_memory_available
+
+_PINNED_RING_SLOTS = 8
+_PIN_MEMORY = is_pin_memory_available()
+
+
+class _PinnedInt64Ring:
+    """Per-device ring of pinned CPU staging tensors to avoid per-step cudaHostAlloc."""
+
+    def __init__(self, slots: int = _PINNED_RING_SLOTS) -> None:
+        self._lock = Lock()
+        self._slots = slots
+        self._cursor = 0
+        self._host: list[torch.Tensor | None] = [None] * slots
+        self._done: list[torch.cuda.Event | None] = [None] * slots
+
+    def copy_rows_to(
+        self,
+        rows_data: Sequence[Sequence[int]],
+        device: torch.device,
+        dst: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        n_rows = len(rows_data)
+        n_cols = len(rows_data[0]) if n_rows else 0
+        if any(len(values) != n_cols for values in rows_data[1:]):
+            raise ValueError("all pinned RNG staging rows must have the same length")
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError(f"pinned RNG staging requires a CUDA device, got {device}")
+        if dst is not None and (
+            dst.shape != (n_rows, n_cols) or dst.dtype != torch.int64 or dst.device != device or not dst.is_contiguous()
+        ):
+            raise ValueError(f"dst must be contiguous CUDA int64 with shape {(n_rows, n_cols)} on {device}")
+        with torch.cuda.device(device):
+            stream = torch.cuda.current_stream()
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Pinned RNG state staging must run outside CUDA graph capture")
+        with self._lock:
+            slot = self._cursor
+            self._cursor = (slot + 1) % self._slots
+            event = self._done[slot]
+            if event is not None:
+                event.synchronize()
+            else:
+                with torch.cuda.device(device):
+                    event = torch.cuda.Event()
+                self._done[slot] = event
+            buf = self._host[slot]
+            needed = n_rows * n_cols
+            if buf is None or buf.numel() < needed:
+                alloc = max(needed, 3 * 64)
+                with torch.inference_mode(False):
+                    buf = torch.empty(alloc, dtype=torch.int64, device="cpu", pin_memory=_PIN_MEMORY)
+                self._host[slot] = buf
+            with torch.inference_mode(False):
+                view = buf[:needed].view(n_rows, n_cols)
+                for row_idx, values in enumerate(rows_data):
+                    row_view = view[row_idx]
+                    for col_idx, val in enumerate(values):
+                        row_view[col_idx] = val
+            target = torch.empty((n_rows, n_cols), dtype=torch.int64, device=device) if dst is None else dst
+            target.copy_(view, non_blocking=_PIN_MEMORY)
+            try:
+                event.record(stream)
+            except BaseException:
+                self._host[slot] = None
+                self._done[slot] = None
+                raise
+            return target
+
+
+_RNG_PINNED_RINGS: dict[int, _PinnedInt64Ring] = {}
+_RNG_PINNED_RINGS_LOCK = Lock()
+
+
+def _get_rng_pinned_ring(device: torch.device) -> _PinnedInt64Ring:
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError(f"pinned RNG staging requires a CUDA device, got {device}")
+    idx = device.index if device.index is not None else torch.accelerator.current_device_index()
+    with _RNG_PINNED_RINGS_LOCK:
+        ring = _RNG_PINNED_RINGS.get(idx)
+        if ring is None:
+            ring = _RNG_PINNED_RINGS[idx] = _PinnedInt64Ring()
+        return ring
 
 
 def categorical_sample(
@@ -87,10 +175,12 @@ _POLICY_CACHE: dict[tuple[int, int], tuple[int, int]] = {}
 
 def torch_exponential_policy(numel: int, device: torch.device) -> tuple[int, int]:
     """(grid threads, Philox offset increment) of torch's CUDA ``exponential_``."""
-    key = (numel, device.index or 0)
+    device = torch.device(device)
+    device_index = device.index if device.index is not None else torch.accelerator.current_device_index()
+    key = (numel, device_index)
     policy = _POLICY_CACHE.get(key)
     if policy is None:
-        props = torch.cuda.get_device_properties(device)
+        props = torch.cuda.get_device_properties(device_index)
         blocks = min(props.multi_processor_count * (props.max_threads_per_multi_processor // 256), -(-numel // 256))
         threads = blocks * 256
         policy = _POLICY_CACHE[key] = (threads, ((numel - 1) // (threads * 4) + 1) * 4)
@@ -106,63 +196,117 @@ def fill_exponential_rows(out: torch.Tensor, generators: list, rows: list[int] |
     order. NVIDIA uses the batched CUDA kernel; other platforms retain
     ordered Torch draws, including direct Higgs Audio callers.
     """
-    if not current_platform.is_cuda():
+    if not generators:
+        if out.numel() == 0:
+            return out
+        raise ValueError("at least one generator is required for a non-empty exponential draw")
+
+    if not out.is_cuda or torch.version.hip is not None or not current_platform.is_cuda():
         targets = out.reshape(len(generators), -1) if rows is None else [out[row] for row in rows]
         for target, generator in zip(targets, generators):
             target.exponential_(generator=generator)
         return out
 
     numel = int(out.shape[-1]) if rows is not None else int(out.numel()) // len(generators)
+    if numel <= 0:
+        return out
     device = out.device
+    dev_idx = device.index if device.index is not None else torch.accelerator.current_device_index()
     threads, increment = torch_exponential_policy(numel, device)
     default = None
-    seeds, offsets = [], []
+    seeds, offsets, resolved_gens = [], [], []
     for generator in generators:
         if generator is None:
             if default is None:
-                default = torch.cuda.default_generators[device.index or 0]
+                default = torch.cuda.default_generators[dev_idx]
             generator = default
         offset = generator.get_offset()
-        generator.set_offset(offset + increment)
         seed = generator.initial_seed()
         seeds.append(seed - (1 << 64) if seed >= 1 << 63 else seed)
         offsets.append(offset)
+        resolved_gens.append((generator, offset))
     table = [seeds, offsets] if rows is None else [seeds, offsets, list(rows)]
-    state = torch.tensor(table, dtype=torch.int64, pin_memory=True).to(device, non_blocking=True)
+    state = _get_rng_pinned_ring(device).copy_rows_to(table, device)
     block = 1024
-    _generator_exponential_kernel[(len(generators), triton.cdiv(numel, block))](
-        out,
-        state[2] if rows is not None else state[0],
-        state[0],
-        state[1],
-        numel,
-        threads,
-        HAS_ROWS=rows is not None,
-        BLOCK=block,
-    )
+    with torch.cuda.device(dev_idx):
+        _generator_exponential_kernel[(len(generators), triton.cdiv(numel, block))](
+            out,
+            state[2] if rows is not None else state[0],
+            state[0],
+            state[1],
+            numel,
+            threads,
+            HAS_ROWS=rows is not None,
+            BLOCK=block,
+        )
+    for generator, offset in resolved_gens:
+        generator.set_offset(offset + increment)
     return out
+
+
+def stage_exponential_seeds_offsets(
+    dst: torch.Tensor,
+    generators: tuple[torch.Generator, ...],
+    vocab: int,
+) -> int:
+    """Stage [2, rows] (seeds, offsets) into fixed GPU storage without advancing RNG."""
+    if torch.version.hip is not None or not current_platform.is_cuda():
+        raise RuntimeError("stage_exponential_seeds_offsets requires NVIDIA CUDA")
+    rows = len(generators)
+    if vocab <= 0:
+        raise ValueError(f"vocab must be positive, got {vocab}")
+    if dst.shape != (2, rows) or dst.dtype != torch.int64 or not dst.is_cuda or not dst.is_contiguous():
+        raise ValueError(f"Expected contiguous CUDA int64 tensor of shape (2, {rows}), got {tuple(dst.shape)}")
+    _, increment = torch_exponential_policy(vocab, dst.device)
+    seeds = [generator.initial_seed() for generator in generators]
+    seeds = [seed - (1 << 64) if seed >= 1 << 63 else seed for seed in seeds]
+    offsets = [generator.get_offset() for generator in generators]
+    _get_rng_pinned_ring(dst.device).copy_rows_to((seeds, offsets), dst.device, dst=dst)
+    return increment
 
 
 def fill_exponential_steps(out: torch.Tensor, generators: tuple[torch.Generator, ...]) -> int:
     """Fill [steps, requests, vocab] with per-request draws without advancing RNG."""
+    if out.ndim != 3:
+        raise ValueError(f"out must be a 3D tensor, got {tuple(out.shape)}")
     steps, rows, vocab = out.shape
+    if len(generators) != rows:
+        raise ValueError(f"generator count {len(generators)} does not match out rows {rows}")
+    if vocab <= 0:
+        return 0
+    if not out.is_cuda or torch.version.hip is not None or not current_platform.is_cuda():
+        if steps == 0 or rows == 0:
+            return 0
+        saved_states = [g.get_state() for g in generators]
+        try:
+            for step in range(steps):
+                for row, g in enumerate(generators):
+                    out[step, row].exponential_(generator=g)
+        finally:
+            for g, st in zip(generators, saved_states, strict=True):
+                g.set_state(st)
+        return 0
     threads, increment = torch_exponential_policy(vocab, out.device)
+    if steps == 0 or rows == 0:
+        return increment
     seeds = [generator.initial_seed() for generator in generators]
     seeds = [seed - (1 << 64) if seed >= 1 << 63 else seed for seed in seeds]
     offsets = [generator.get_offset() for generator in generators]
-    state = torch.tensor([seeds, offsets], dtype=torch.int64, pin_memory=True).to(out.device, non_blocking=True)
+    state = _get_rng_pinned_ring(out.device).copy_rows_to((seeds, offsets), out.device)
     block = 1024
-    _generator_exponential_kernel[(rows, triton.cdiv(vocab, block), steps)](
-        out,
-        state[0],
-        state[0],
-        state[1],
-        vocab,
-        threads,
-        HAS_ROWS=False,
-        BLOCK=block,
-        STEP_INCREMENT=increment,
-    )
+    dev_idx = out.device.index if out.device.index is not None else torch.accelerator.current_device_index()
+    with torch.cuda.device(dev_idx):
+        _generator_exponential_kernel[(rows, triton.cdiv(vocab, block), steps)](
+            out,
+            state[0],
+            state[0],
+            state[1],
+            vocab,
+            threads,
+            HAS_ROWS=False,
+            BLOCK=block,
+            STEP_INCREMENT=increment,
+        )
     return increment
 
 
