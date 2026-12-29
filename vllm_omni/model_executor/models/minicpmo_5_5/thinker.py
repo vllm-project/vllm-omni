@@ -5,7 +5,7 @@
 import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import astuple, dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -53,6 +53,11 @@ from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings, encode_uniform_frames
 from .graphs import UnitGraphs
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+    from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
 logger = init_logger(__name__)
 
@@ -593,6 +598,18 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     _mrope_stage_full_context = True
     _skip_mid_unit_force_listen_pin = True
     uses_canvas_positions_for_duplex = True
+
+    def create_omni_model_state(
+        self, vllm_config: VllmConfig, encoder_cache: "EncoderCache | None", device: torch.device
+    ) -> "OmniMambaHybridModelState":
+        if device.type == "npu":
+            from vllm_omni.platforms.npu.models.minicpmo_5_5_model_state import NPUMiniCPMO55ModelState
+
+            return NPUMiniCPMO55ModelState(vllm_config, self, encoder_cache, device)
+
+        from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+
+        return OmniMambaHybridModelState(vllm_config, self, encoder_cache, device)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)

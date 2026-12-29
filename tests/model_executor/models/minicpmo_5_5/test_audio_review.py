@@ -98,15 +98,29 @@ def test_batched_vocoder_starts_after_empty_chunk_and_preserves_split(monkeypatc
     assert first.numel() + second.numel() == code2wav.SAMPLE_RATE
 
 
-def test_backend_without_additional_config(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("options", "is_npu", "fp16"),
+    [
+        (None, True, False),
+        ({"tts_flow_fp16": True, "tts_causal_cuda_graphs": True}, True, True),
+        ({"tts_flow_fp16": True, "tts_causal_cuda_graphs": True}, False, True),
+    ],
+)
+def test_backend_flow_precision(tmp_path, monkeypatch, options, is_npu, fp16):
     model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
     model.backend = model._model_revision = model._prompt_wav_override = None
     model.model_path = str(tmp_path)
-    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"), additional_config=None)
+    model.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config=options,
+    )
     factory = Mock()
     monkeypatch.setattr(code2wav, "CausalVocoder", factory)
+    monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
     model._build_backend()
     assert factory.call_args.kwargs["silence_prefix"] is True
+    assert factory.call_args.kwargs["flow_fp16"] is fp16
+    assert factory.call_args.kwargs["cuda_graphs"] is (not is_npu)
     assert factory.call_args.kwargs["stream_block_frames"] == 25
     model.backend = None
     model.vllm_config.model_config.stage_connector_config = {"extra": {"codec_first_chunk_frames": 16}}

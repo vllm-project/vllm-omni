@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CUDA replay for the native Step-Audio2 causal Flow and HiFT."""
+"""Causal Flow graph adapters and CUDA HiFT replay for Step-Audio2."""
 
 from copy import copy, deepcopy
 
@@ -33,16 +33,30 @@ class _Flow:
         self.flow = flow
         self.graphs = UnitGraphs("causal Flow", 192)
 
-    def inference_chunk(self, token, spk, cache, last_chunk, n_timesteps):
+    def install(self, decoder) -> None:
+        """Prepare Step-Audio2 once and wrap only its streaming inference call."""
+        _undecorate_dynamo(self.flow.encoder, "forward_chunk")
+        embedder = self.flow.decoder.estimator.t_embedder
+        freqs = _timestep_frequencies(embedder.frequency_embedding_size).to(decoder.device)
+
+        def timestep_embedding(t, dim):
+            phase = t[:, None] * freqs.to(t)[None]
+            return torch.cat((phase.cos(), phase.sin()), -1)
+
+        embedder.timestep_embedding = timestep_embedding
+        decoder.flow = copy(self.flow)
+        decoder.flow.inference_chunk = self.inference_chunk
+
+    def _can_replay(self, inputs, last_chunk):
+        return all(isinstance(x, torch.Tensor) and x.is_cuda for x in inputs)
+
+    def _run(self, key, forward, inputs):
+        return self.graphs.run(key, forward, *inputs)
+
+    def inference_chunk(self, token, spk, cache, last_chunk=False, n_timesteps=10):
         names = tuple(cache)
-        values = tuple(cache.values())
-        if not (
-            isinstance(token, torch.Tensor)
-            and token.is_cuda
-            and isinstance(spk, torch.Tensor)
-            and spk.is_cuda
-            and all(isinstance(v, torch.Tensor) and v.is_cuda for v in values)
-        ):
+        inputs = (token, spk, *cache.values())
+        if not self._can_replay(inputs, last_chunk):
             return self.flow.inference_chunk(
                 token=token, spk=spk, cache=cache, last_chunk=last_chunk, n_timesteps=n_timesteps
             )
@@ -57,7 +71,7 @@ class _Flow:
             )
             return mel, *(updated[name] for name in names)
 
-        mel, *history = self.graphs.run((names, last_chunk, n_timesteps), forward, token, spk, *values)
+        mel, *history = self._run((names, last_chunk, n_timesteps), forward, inputs)
         return mel, dict(zip(names, history, strict=True))
 
 
@@ -68,10 +82,11 @@ def _prepare_hift(hift, *, hift_fp16: bool):
             layer, "weight"
         ):
             parametrize.remove_parametrizations(layer, "weight", leave_parametrized=True)
+    model = deepcopy(hift) if hift_fp16 else copy(hift)
+    model.stft_window = model.stft_window.to(model.conv_pre.weight.device)
     if not hift_fp16:
-        return copy(hift)
+        return model
 
-    model = deepcopy(hift)
     for block in (
         model.conv_pre,
         model.ups,
@@ -88,12 +103,10 @@ def _prepare_hift(hift, *, hift_fp16: bool):
 
 def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
     """Keep setup, history trimming, pitch/phase, silence gating and final flush in the native implementation."""
-    _undecorate_dynamo(decoder.flow.encoder, "forward_chunk")
     model = _prepare_hift(decoder.hift, hift_fp16=hift_fp16)
     hop = model.istft_params["hop_len"]
     if (model.istft_params["n_fft"], hop) != (16, 4):
         raise ValueError("Expected MiniCPM-o 5.5 causal HiFT's 16-point transform and 4-sample hop")
-    model.stft_window = model.stft_window.to(decoder.device)
     model._istft = lambda magnitude, phase: _istft(magnitude.float(), phase.float(), model.stft_window, hop)
     decode = model.decode
     graphs = UnitGraphs("causal HiFT", 64)
@@ -109,14 +122,4 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
     model.decode = decode_chunk
     decoder.bounded_vocoder.model = model
     decoder.bounded_vocoder.block_frames = 50
-    embedder = decoder.flow.decoder.estimator.t_embedder
-    freqs = _timestep_frequencies(embedder.frequency_embedding_size).to(decoder.device)
-
-    def timestep_embedding(t, dim):
-        phase = t[:, None] * freqs.to(t)[None]
-        return torch.cat((phase.cos(), phase.sin()), -1)
-
-    embedder.timestep_embedding = timestep_embedding
-    flow = copy(decoder.flow)
-    flow.inference_chunk = _Flow(decoder.flow).inference_chunk
-    decoder.flow = flow
+    _Flow(decoder.flow).install(decoder)

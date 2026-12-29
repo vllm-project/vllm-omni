@@ -236,6 +236,7 @@ class OpenAIFullDuplexConnection:
 
         self._connected = True
         self._response_task: asyncio.Task | None = None
+        self._active_resolved_response: _ResolvedResponse | None = None
         # #11074: transcription-mode sessions replace responses with
         # per-turn ASR; the committed audio is the only model input.
         self._transcription_mode = False
@@ -1294,6 +1295,7 @@ class OpenAIFullDuplexConnection:
         )
 
         s.active_response = ActiveResponse(response_id=response_id, request_id=f"rt-{response_id}")
+        self._active_resolved_response = response
 
         self._response_cancel_event.clear()
         self._response_task = asyncio.create_task(self._run_response(response_id, response, engine_input))
@@ -1358,6 +1360,7 @@ class OpenAIFullDuplexConnection:
                 if not completed:
                     await self._fail_response(s, response_id, response, active.item_id)
                 s.active_response = None
+                self._active_resolved_response = None
             finally:
                 if self._session_trace is not None:
                     self._session_trace.finish_turn(response_id, outcome)
@@ -1451,7 +1454,6 @@ class OpenAIFullDuplexConnection:
         )
 
     async def _run_response_inner(self, response_id, response, s, active, engine_input: EngineInput):
-        previous_item_id = s.items[-1].id if s.items else None
         modalities = response.modalities
         is_audio = "audio" in modalities
         tools, tool_choice = response.tools, response.tool_choice
@@ -1487,15 +1489,8 @@ class OpenAIFullDuplexConnection:
             content=[],
         )
 
-        try:
-            s.insert_item(item_obj, previous_item_id=previous_item_id or "root")
-        except ValueError:
-            logger.warning(
-                "[realtime] previous item '%s' vanished while starting response %s; appending instead",
-                previous_item_id,
-                response_id,
-            )
-            s.insert_item(item_obj)
+        previous_item_id = s.items[-1].id if s.items else None
+        s.insert_item(item_obj)
         s.item_in_progress[item_id] = True
 
         await self._send_event(
@@ -1877,8 +1872,9 @@ class OpenAIFullDuplexConnection:
             and bool(pending_tool_calls)
         )
 
-        chain_after = previous_item_id
-        if s.find_item_index(item_id) is not None:
+        item_idx = s.find_item_index(item_id)
+        if item_idx is not None:
+            chain_after = s.items[item_idx - 1].id if item_idx > 0 else None
             # Captured before remove_item below, whose own cleanup pops
             # pending_truncations_ms as part of deleting the item -- reading
             # it only after (as the item_in_progress.pop block used to)
@@ -1906,7 +1902,7 @@ class OpenAIFullDuplexConnection:
                     # than splice raw tool markup into it.
                     if not pending_tool_calls:
                         s.item_token_ids[item_obj.id] = full_token_ids
-                await self._send_conversation_item_added_and_done(history_item, previous_item_id)
+                await self._send_conversation_item_added_and_done(history_item, chain_after)
                 chain_after = history_item.id
 
             # Only now -- after item_duration_ms/item_token_ids are finally
@@ -1919,11 +1915,9 @@ class OpenAIFullDuplexConnection:
             s.item_in_progress.pop(item_id, None)
             if not drop_message_item and pending_event is not None:
                 await self._do_item_truncate(pending_event)
+        else:
+            chain_after = previous_item_id
 
-        # Function calls aren't subject to the truncate-race protection the
-        # message item needed above -- per spec only assistant message items
-        # can ever be truncated, so there's no client action that could race
-        # ahead and remove one of these before we get here.
         function_call_items: list[types.RealtimeConversationItemFunctionCall] = []
         for entry in pending_tool_calls.values():
             await self._send_event(
@@ -1955,7 +1949,7 @@ class OpenAIFullDuplexConnection:
                     item=fc_item,  # type: ignore[arg-type]
                 )
             )
-            s.insert_item(fc_item, previous_item_id=chain_after or "root")
+            chain_after = s.insert_function_call(fc_item, chain_after)
             await self._send_conversation_item_added_and_done(fc_item, chain_after)
             chain_after = fc_item.id
             function_call_items.append(fc_item)
@@ -2045,6 +2039,19 @@ class OpenAIFullDuplexConnection:
                 await self._response_task
             except asyncio.CancelledError:
                 pass
+        # #12987: a cancel that lands before the response task first runs
+        # cancels it before _run_response enters its try block, so no
+        # response.done is emitted there. Emit the terminal event here,
+        # and clear the active fields even if sending it fails.
+        resolved = self._active_resolved_response
+        if not active.terminal_event_sent and resolved is not None:
+            try:
+                await self._finish_cancelled_response(self.session, active.response_id, resolved, active)
+            finally:
+                if self.session.active_response is active:
+                    self.session.active_response = None
+                if self._active_resolved_response is resolved:
+                    self._active_resolved_response = None
 
     async def _cancel_active_transcription(self) -> None:
         """Abort the in-flight ASR request and stop the transcription worker.

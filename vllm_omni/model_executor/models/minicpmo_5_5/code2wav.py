@@ -54,6 +54,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
 )
 from vllm_omni.model_executor.models.minicpmo_5_5.causal_hift_conv import patch_causal_hift_convs
 from vllm_omni.model_executor.models.minicpmo_5_5.causal_hift_snake import patch_causal_hift_snakes
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.platforms.interface import pause_gc_during_capture
 from vllm_omni.utils.cuda_stream import create_cuda_stream
 from vllm_omni.utils.device_copy import DeviceStager, PinnedHostBuffer, index_to_device
@@ -3799,6 +3800,14 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             self._default_prompt_missing = not Path(self._default_prompt_wav).is_file()
             extra = self._extra_config()
             add_cfg = getattr(self.vllm_config, "additional_config", None) or {}
+            is_npu = current_omni_platform.is_npu()
+            max_graphs = 0
+            if is_npu and read_bool_flag(add_cfg, "code2wav_enable_npu_graph", False):
+                max_graphs = int(add_cfg.get("code2wav_max_npu_graphs", 8))
+            if max_graphs > 0:
+                from vllm_omni.platforms.npu.models.minicpmo_4_5_code2wav import prepare_code2wav_graph_runtime
+
+                prepare_code2wav_graph_runtime()
             max_seqs = int(getattr(getattr(self.vllm_config, "scheduler_config", None), "max_num_seqs", 16) or 16)
             max_graph_batch = int(extra.get("cfm_max_graph_batch", min(_MAX_AUX_GRAPH_BATCH, max(1, max_seqs))))
             att_slots = int(extra.get("cfm_att_slots", max(max_seqs + 8, max_graph_batch + 2)))
@@ -3810,9 +3819,9 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                 Path(self.model_path) / "assets" / "token2wav_causal_vocoder",
                 silence_prefix=bool(add_cfg.get("tts_silence_prefix", True)),
                 flow_steps=int(add_cfg.get("tts_flow_steps", 10)),
-                flow_fp16=bool(add_cfg.get("tts_flow_fp16", False)),
+                flow_fp16=read_bool_flag(add_cfg, "tts_flow_fp16", False),
                 cache_setup=bool(add_cfg.get("tts_cache_setup", False)),
-                cuda_graphs=None if raw_cuda_graphs is None else bool(raw_cuda_graphs),
+                cuda_graphs=False if is_npu else (None if raw_cuda_graphs is None else bool(raw_cuda_graphs)),
                 hift_fp16=bool(add_cfg.get("tts_hift_fp16", False)),
                 warmup_variable_chunks=bool(add_cfg.get("tts_warmup_variable_chunks", False)),
                 stream_block_frames=int(
@@ -3833,9 +3842,13 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                     "tts_early_first_packet_tokens": early_first_tokens,
                 },
             )
+            if max_graphs > 0:
+                from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
+
+                enable_causal_flow_graphs(self.backend.decoder, max_graphs)
             flow_backend = getattr(self.backend, "_flow_backend", None)
             self._ref_prefetch_enabled = (
-                bool(getattr(self, "_ref_prefetch_enabled", False)) and flow_backend is not None
+                not is_npu and bool(getattr(self, "_ref_prefetch_enabled", False)) and flow_backend is not None
             )
             if not callable(getattr(getattr(flow_backend, "_token2wav", None), "_prepare_prompt_cpu", None)):
                 self._ref_cpu_prefetch_workers = 0

@@ -121,6 +121,7 @@ def _duplex_numa_node() -> int | None:
 class DuplexOmniEngine(AsyncOmniEngine):
     """Engine for full-duplex models; sessions run inside ``DuplexOrchestrator``."""
 
+    _stage0_sender_in_orchestrator = True
     plugin: DuplexModelPlugin | None = None
     _collect_stats: bool = False
     #: Set by ``_validate_deployment`` from the deploy config before any stage starts.

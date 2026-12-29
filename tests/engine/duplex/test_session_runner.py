@@ -92,6 +92,7 @@ class RecordingStagePort(DuplexStagePort):
         self._stage_count = stage_count
         self.ensured: list[DuplexStageRequestContext] = []
         self.submissions: list[DuplexStageSubmission] = []
+        self.first_submission = asyncio.Event()
         self.cleanups: list[tuple[list[str], bool]] = []
         self.aborts: list[list[str]] = []
         self.abort_started = asyncio.Event()
@@ -119,6 +120,7 @@ class RecordingStagePort(DuplexStagePort):
             self.submit_started.set()
             await self.submit_gate.wait()
         self.submissions.append(submission)
+        self.first_submission.set()
         return DuplexStageSubmissionResult(
             request_id=submission.context.request_id,
             stage_id=submission.context.stage_id,
