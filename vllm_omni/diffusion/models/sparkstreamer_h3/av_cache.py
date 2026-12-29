@@ -57,15 +57,20 @@ class SparkARServingKVCache:
             raise ValueError("Invalid or duplicate SparkStreamer KV stage")
         pending[layer] = (chunk_index, key.detach().clone(), value.detach().clone())
 
+    def _video_history(self) -> dict[int, list[tuple[int, torch.Tensor, torch.Tensor]]]:
+        return {
+            layer: [*self.layers.get(layer, []), entry][-self.history_chunks :] for layer, entry in self.pending.items()
+        }
+
     def commit_chunk(self, chunk_index: int) -> None:
         layers = set(range(self.num_layers))
         if chunk_index != self.chunk_index or set(self.pending) != layers:
             raise RuntimeError("SparkStreamer KV commit requires every layer of the current chunk")
         if (self.audio_pending or self.audio_layers) and set(self.audio_pending) != layers:
             raise RuntimeError("SparkStreamer audio KV commit requires every layer of the current chunk")
-        for pending, history in ((self.pending, self.layers), (self.audio_pending, self.audio_layers)):
-            for layer, entry in pending.items():
-                history[layer] = [*history.get(layer, []), entry][-self.history_chunks :]
+        self.layers.update(self._video_history())
+        for layer, entry in self.audio_pending.items():
+            self.audio_layers[layer] = [*self.audio_layers.get(layer, []), entry][-self.history_chunks :]
         self.pending.clear()
         self.audio_pending.clear()
         self.chunk_index += 1
