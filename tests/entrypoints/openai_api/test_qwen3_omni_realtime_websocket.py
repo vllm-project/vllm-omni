@@ -622,6 +622,41 @@ class TestQwen3OmniRealtimeWebSocket:
     @pytest.mark.omni
     @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
     @pytest.mark.parametrize("omni_server", realtime_async_chunk_server_params, indirect=True)
+    def test_response_create_calls_named_function(self, omni_server) -> None:
+        """A per-turn named choice must reach the client as a completed function call."""
+
+        async def _run():
+            ws, _ = await _conformance_open_session(omni_server.host, omni_server.port, omni_server.model)
+            async with ws:
+                response = {
+                    "output_modalities": ["text"],
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": WEATHER_TOOL_PROMPT}],
+                        }
+                    ],
+                    "tools": [WEATHER_TOOL_SPEC],
+                    "tool_choice": {"type": "function", "name": "get_weather"},
+                }
+                await ws.send(json.dumps({"type": "response.create", "response": response}))
+                events = await _conformance_recv_until(
+                    ws, lambda evts: any(e["type"] in ("response.done", "error") for e in evts)
+                )
+                assert not _conformance_events_of_type(events, "error"), events
+                done = events[-1]["response"]
+                assert done["status"] == "completed", done
+                (call,) = [item for item in done["output"] if item["type"] == "function_call"]
+                assert call["name"] == "get_weather"
+                assert call["status"] == "completed"
+
+        asyncio.run(_run())
+
+    @pytest.mark.advanced_model
+    @pytest.mark.omni
+    @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
+    @pytest.mark.parametrize("omni_server", realtime_async_chunk_server_params, indirect=True)
     def test_audio_response_parses_tool_call(self, omni_server) -> None:
         """Audio turns must surface function calls, hide their markup, and speak the tool result."""
         result = asyncio.run(_run_realtime_audio_tool_call(omni_server.host, omni_server.port, omni_server.model))
