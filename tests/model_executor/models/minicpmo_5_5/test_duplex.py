@@ -684,6 +684,56 @@ def test_reference_cache_is_content_keyed_and_does_not_alias():
     assert len(calls) == 4
 
 
+@pytest.mark.parametrize("checkpoint_format", [True, False])
+@torch.no_grad()
+def test_weight_reload_invalidates_duplex_caches(checkpoint_format):
+    import numpy as np
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+    from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
+    from vllm.model_executor.models.utils import AutoWeightsLoader
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.silent_prefix import SilentPrefix
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
+
+    class Encoder(torch.nn.Linear):
+        def get_audio_embedding(self, batch):
+            return self.weight.clone()
+
+        def load_weights(self, weights):
+            return AutoWeightsLoader(self).load_weights(weights)
+
+    cls = _import_thinker().MiniCPMO55OmniForConditionalGeneration
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.thinker = Encoder(3, 2, bias=False)
+    model.thinker.weight.fill_(1)
+    model.vllm_config = SimpleNamespace(
+        lora_config=None,
+        load_config=SimpleNamespace(device="cpu"),
+        model_config=SimpleNamespace(quantization=None, session_mode="duplex"),
+    )
+    worker = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+    model._minicpmo45_duplex_data_plane_helper = worker
+    worker.stage_model, worker.thinker = model, model.thinker
+    worker.processor = SimpleNamespace(process_audio=lambda batch: batch)
+    worker._cache_ref_audio = True
+    worker._marker_embeddings = {3: torch.ones(3)}
+    worker._silent_prefix = SilentPrefix()
+    worker._silent_prefix.units.append(object())
+    ref = np.zeros(16000, dtype=np.float32)
+    assert worker._stage_ref_audio_embeddings(ref).sum() == 6
+
+    record_metadata_for_reloading(model)
+    name = "weight" if checkpoint_format else "thinker.weight"
+    updated = torch.full_like(model.thinker.weight, 2)
+    reload_weights(model.vllm_config, model, [(name, updated)], None, checkpoint_format)
+
+    torch.testing.assert_close(model.thinker.weight, updated)
+    torch.testing.assert_close(worker._stage_ref_audio_embeddings(ref.copy()), updated)
+    assert not worker._marker_embeddings
+    assert not worker._silent_prefix.units
+
+
 def test_boundary_embeddings_only_cache_reserved_markers(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
     from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
@@ -757,28 +807,13 @@ def test_duplex_sampler_uses_session_policy_in_batch_order():
     assert fallback == [(0.6, 50.0, 0.9), (0.6, 50.0, 0.9)]
 
 
-def test_no_override_keeps_eager_tp2_thinker(monkeypatch, checkpoint_factory):
-    monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
-    path = get_deploy_config_path("minicpmo_5_5.yaml")
-    deploy = load_deploy_config(path)
-    for override in (None, path):
-        pipeline = checkpoint_factory.get_pipeline_config("checkpoint", True, override)
-        assert deploy.pipeline == pipeline.model_type == "minicpmo_5_5_thinker_only"
-        (stage,) = merge_pipeline_deploy(pipeline, deploy)
-        args = stage.yaml_engine_args
-        assert stage.yaml_runtime["devices"] == "0,1"
-        assert args["tensor_parallel_size"] == 2 and args["enforce_eager"]
-        assert args["max_num_seqs"] == deploy.duplex_session.max_sessions == 8
-        assert not deploy.duplex_session.collect_stats and not deploy.async_chunk
-        assert not (args.get("hf_overrides") or {}).get("duplex_scaled_jpeg")
-        assert not (args.get("additional_config") or {}).get("minicpmo_duplex_split_prefill_decode")
-
-
 def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkpoint_factory):
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
 
-    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "duplex")
-    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5.yaml"))
+    monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
+    path = get_deploy_config_path("minicpmo_5_5.yaml")
+    deploy = load_deploy_config(path)
+    assert deploy.pipeline == checkpoint_factory.get_pipeline_config("checkpoint", True, path).model_type
     structured = checkpoint_factory.create_from_model(
         "checkpoint", trust_remote_code=True, cli_overrides={}, deploy_config_path=None
     )
@@ -786,6 +821,7 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkp
     assert deploy.session_mode == "duplex"
     assert [stage["supports_local_pd_rotation"] for stage in actual] == [True, False, False]
     capacity = deploy.duplex_session.max_sessions
+    assert capacity == 32 and deploy.duplex_session.collect_stats
     assert all(s["max_num_seqs"] == s["duplex_max_sessions"] == capacity for s in actual)
     assert max(actual[0]["compilation_config"].cudagraph_capture_sizes) == capacity
     assert actual[1]["gpu_memory_utilization"] + actual[2]["gpu_memory_utilization"] < 1

@@ -93,6 +93,12 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
 
             self._silent_prefix = SilentPrefix()
 
+    def clear_weight_caches(self) -> None:
+        self._marker_embeddings.clear()
+        self._last_ref = None
+        if self._silent_prefix is not None:
+            self._silent_prefix.units.clear()
+
     def _stage_audio_embeddings_batch(self, requests, *, streams=None):
         encode = super()._stage_audio_embeddings_batch
         prefix = self._silent_prefix

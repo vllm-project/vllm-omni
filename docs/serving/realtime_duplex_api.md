@@ -548,33 +548,18 @@ confirmed fix for recognition errors or post-commit drain timeouts.
 Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
 Set `MODEL_PATH` to a checkpoint with
 `text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
-runs the BF16 Thinker across two GPUs (TP2) in eager mode. It accepts
-up to eight realtime sessions and returns text. To select this profile
-explicitly, set `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`.
+starts three-stage realtime speech with CUDA graphs and pipelined
+synthesis. This is the `duplex` profile. It needs two BF16-capable GPUs
+and more than 80 GB of memory on GPU 0. On two 80 GB H100s, use one
+of the TP2 profiles below.
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
     --stage-init-timeout 1800 --init-timeout 1800
 ```
 
-For TP2 speech, add `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`.
-The Talker shares GPU 0 with the Thinker and the vocoder shares GPU 1.
-The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
-both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
-their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
-for new text-only configurations.
-
-To opt into the experimental three-stage speech profile with CUDA graphs
-and pipelined synthesis, run
-
-```bash
-VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=duplex \
-    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
-    --stage-init-timeout 1800 --init-timeout 1800
-```
-
 This profile runs the full BF16 Thinker on GPU 0 with a memory fraction
-of 0.91 and a 98,304-token context. Allow more than 80 GB for GPU 0.
+of 0.91 and a 98,304-token context.
 The Talker and causal vocoder share GPU 1 with fractions of 0.25 and 0.58.
 The 32-session admission limit does not guarantee 32 full contexts.
 The Thinker selects `attention_config.flash_attn_version: 3` for Hopper
@@ -582,7 +567,7 @@ The Thinker selects `attention_config.flash_attn_version: 3` for Hopper
 overlay if needed. Scaled JPEG decoding can change image pixels. Set
 `duplex_scaled_jpeg: false` in the Thinker's `hf_overrides` to disable it.
 
-The opt-in profile also enables `duplex_cache_ref_audio`. Each Thinker
+The default profile also enables `duplex_cache_ref_audio`. Each Thinker
 worker can reuse the last reference embedding across sessions with
 identical decoded PCM, shape and dtype, even if their `cache_salt` values
 differ. To prevent this reuse, set `duplex_cache_ref_audio: false` in
@@ -595,6 +580,16 @@ the `duplex` profile selected. Set `tts_flow_fp16: true` to use FP16 Flow.
 FP16 HiFT requires both `tts_causal_cuda_graphs: true` and `tts_hift_fp16: true`.
 Causal graphs and variable-length warmup are off by default because their
 buffers can exhaust GPU 1. Reduced precision can change the waveform.
+
+For the previous eight-session, text-only TP2 deployment, set
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`. This runs the BF16 Thinker
+across both GPUs in eager mode. For TP2 speech, use
+`--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`. The Talker
+shares GPU 0 with the Thinker and the vocoder shares GPU 1.
+The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
+both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
+their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
+for new text-only configurations.
 
 In the [client example](#open-a-session), pass the served model name to
 `DuplexClient` and request `("text", "audio")` for speech or `("text",)`
@@ -715,7 +710,7 @@ unit in a turn. The Talker can stop early on the first or last unit.
 It carries the attention cache across units and applies the codec
 repetition penalty only within the current unit.
 
-The vocoder keeps three codes of lookahead per turn. In the opt-in `duplex` profile it can start
+The vocoder keeps three codes of lookahead per turn. In the default `duplex` profile it can start
 synthesis after the first 13 codes while the Talker generates the rest
 of the opening unit. The connector then submits whole units at every
 concurrency level. Set `codec_first_chunk_frames` on the connector to

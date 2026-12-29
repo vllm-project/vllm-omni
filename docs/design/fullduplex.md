@@ -2875,9 +2875,10 @@ cancels its tasks and releases its recordings.
 The [default CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
 uses `minicpmo_5_5.yaml` for both session modes. Checkpoint discovery reads
 the selected pipeline from the same file as an explicit launch.
-With `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `thinker`,
-the eager TP2 Thinker serves up to eight text-only duplex sessions.
-Set it to `duplex` for the experimental three-stage speech profile or
+With `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`,
+the three-stage speech pipeline runs the full BF16 Thinker on GPU 0
+and shares GPU 1 between the Talker and vocoder. Set it to `thinker`
+for the eager TP2 Thinker with up to eight text-only sessions or
 `turn` for turn-based speech with FP16 Flow and HiFT.
 The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
@@ -2951,7 +2952,7 @@ Thinker's image positions and delta. Duplex preprocessing stores the
 scheduled positions in each request's buffer. The native runner consumes
 those slices in batch order using `seq_token_counts` and updates the static
 position tensor before graph replay. The eager forward also accepts
-unconsumed slices. The opt-in `duplex` profile enables decode-only CUDA graphs
+unconsumed slices. The default `duplex` profile enables decode-only CUDA graphs
 in vLLM and alternates prefill and decode in the local Thinker scheduler.
 The optional `minicpmo_duplex_vision_graphs` path replays the native vision
 tower for unpadded frames of one grid size. Patch embedding uses the
@@ -2988,7 +2989,7 @@ Sliding-window eviction would require replaying the Canvas and recurrent
 state. A forced interruption starts a new epoch and discards the old
 request's KV cache. The Talker uses 1D rotary positions.
 
-Both opt-in profiles load the Thinker and its routed experts in BF16. Allow
+The `duplex` and `turn` profiles load the Thinker and its routed experts in BF16. Allow
 enough memory on device 0 for the full weights, KV cache and CUDA graphs.
 The Thinker enables FlashInfer autotuning on supported GPUs. The first
 startup can take longer while FlashInfer builds and tunes its kernels.
@@ -3046,7 +3047,9 @@ and dtype. A hit returns a clone. This cache is independent of Thinker
 KV prefix caching, which is disabled in the supplied profiles.
 Changing `cache_salt` does not partition the reference embedding cache.
 Set `duplex_cache_ref_audio: false` in the Thinker's `hf_overrides` to
-disable this cross-session reuse.
+disable this cross-session reuse. When vLLM finishes reloading weights
+in checkpoint or kernel format, the worker clears the reference embedding,
+cached marker embeddings and silent-prefix units.
 
 The profile also enables `duplex_cache_silent_prefix` for a single
 streaming audio input per encoder call. For up to 29 initial units
@@ -3098,7 +3101,7 @@ Changing block boundaries can change the waveform and the measured
 interval between packets. Compare playback deadlines and audio duration
 alongside packet latency.
 
-The opt-in `duplex` profile uses the same speech and sampling settings for all
+The default `duplex` profile uses the same speech and sampling settings for all
 sessions. All three stages share the 32-session limit. The
 Thinker captures decode graphs for batches of one through eight and
 for larger batches up to 32. For repeated sampling policies it replays
@@ -3344,7 +3347,7 @@ warning once and leaves the duplex hook unbound.
 ## Local P/D phase rotation
 
 The Stage 0 option `minicpmo_duplex_split_prefill_decode` defaults to
-`false`. The opt-in MiniCPM-o 5.5 `duplex` profile enables it.
+`false`. The default MiniCPM-o 5.5 `duplex` profile enables it.
 It applies only to MiniCPM-o 4.5 and 5.5 native-duplex Thinkers. Enabling
 it in turn mode, on the Talker or on other models logs a warning once
 and keeps normal scheduling. When
