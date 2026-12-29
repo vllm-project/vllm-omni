@@ -1772,3 +1772,78 @@ def test_full_payload_accumulated_validity_preserves_qwen3_audio(last_valid):
     assert full["meta.codec_frame_valid"].tolist() == [False, True, True, last_valid]
     payload = talker2code2wav_full_payload(None, full, request)
     assert payload["codes"]["audio"].tolist() == [1, 3, 2, 4]
+
+
+def test_async_chunk_appends_all_valid_speculative_frames_and_skips_invalid_rows():
+    tm = _tm(initial_chunk_frames=1, chunk_frames=2)
+    req = _req("r-spec", finished=False)
+
+    prefill_out = {
+        "codes": {"audio": torch.tensor([[0, 0, 0, 0], [0, 0, 0, 0], [10, 11, 12, 13]])},
+        "meta": {"codec_frame_valid": torch.tensor([0, 0, 1], dtype=torch.int8)},
+    }
+    first_chunk = talker2code2wav_async_chunk(tm, prefill_out, req, is_finished=False)
+    assert first_chunk is not None
+    assert len(tm.code_prompt_token_ids["r-spec"]) == 1
+    assert tm.code_prompt_token_ids["r-spec"][0].tolist() == [10, 11, 12, 13]
+    tm.put_req_chunk["r-spec"] += 1
+
+    accepted_spec_out = {
+        "codes": {"audio": torch.tensor([[20, 21, 22, 23], [30, 31, 32, 33]])},
+        "meta": {"codec_frame_valid": torch.tensor([1, 1], dtype=torch.int8)},
+    }
+    second_chunk = talker2code2wav_async_chunk(tm, accepted_spec_out, req, is_finished=False)
+    assert second_chunk is not None
+    assert len(tm.code_prompt_token_ids["r-spec"]) == 3
+    assert tm.code_prompt_token_ids["r-spec"][1].tolist() == [20, 21, 22, 23]
+    assert tm.code_prompt_token_ids["r-spec"][2].tolist() == [30, 31, 32, 33]
+    tm.put_req_chunk["r-spec"] += 1
+
+    eos_bonus_out = {
+        "codes": {"audio": torch.tensor([[40, 41, 42, 43], [0, 0, 0, 0]])},
+        "meta": {"codec_frame_valid": torch.tensor([1, 0], dtype=torch.int8)},
+    }
+    terminal_req = _req("r-spec", finished=True)
+    final_chunk = talker2code2wav_async_chunk(tm, eos_bonus_out, terminal_req, is_finished=True)
+    assert final_chunk is not None
+    assert len(tm.code_prompt_token_ids["r-spec"]) == 4
+    assert tm.code_prompt_token_ids["r-spec"][3].tolist() == [40, 41, 42, 43]
+
+
+@pytest.mark.parametrize("initial_chunk_frames", [1, 4])
+def test_async_chunk_batch_speculative_two_frame_and_boundary_straddles(initial_chunk_frames: int) -> None:
+    batch_builder = qwen3_tts_processors.talker2code2wav_async_chunk_batch
+    tm = _tm(initial_chunk_frames=initial_chunk_frames, chunk_frames=25, max_num_seqs=4)
+    rid = f"r-straddle-ic{initial_chunk_frames}"
+
+    total_frames = 55
+    step_sizes = [1] + [2] * ((total_frames - 1) // 2)
+    assert sum(step_sizes) == total_frames
+
+    cursor = 0
+    emitted_frames: list[list[int]] = []
+    chunk_lengths: list[int] = []
+    for step_idx, count in enumerate(step_sizes):
+        is_last = step_idx == len(step_sizes) - 1
+        rows = [[cursor + offset + 1] * _Q for offset in range(count)]
+        valid = [1] * count
+        if is_last:
+            rows.append([0] * _Q)
+            valid.append(0)
+        cursor += count
+        req = _req(rid, finished=is_last)
+        out = {
+            "codes": {"audio": torch.tensor(rows, dtype=torch.long)},
+            "meta": {"codec_frame_valid": torch.tensor(valid, dtype=torch.int8)},
+        }
+        res = batch_builder(tm, [out], [req], [is_last])[0]
+        if res is not None and res.codes.audio.numel() > 0:
+            frames = res.codes.audio.reshape(_Q, -1).T.tolist()
+            chunk_lengths.append(len(frames))
+            emitted_frames.extend(frames)
+            tm.put_req_chunk[rid] += 1
+
+    expected = [[idx + 1] * _Q for idx in range(total_frames)]
+    assert emitted_frames == expected
+    assert chunk_lengths[0] == initial_chunk_frames
+    assert all(size == 25 for size in chunk_lengths[1:-1])

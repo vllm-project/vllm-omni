@@ -48,8 +48,13 @@ def _snapshot_runtime(value: Any) -> Any:
 class FrameBatch:
     """One row mapping shared by eager MTP and the streaming codec for a step."""
 
-    def __init__(self, entries: list[tuple[int, int, str, bool]]) -> None:
+    def __init__(
+        self,
+        entries: list[tuple[int, int, str, bool]],
+        last_tokens: list[int] | None = None,
+    ) -> None:
         self.entries = entries
+        self.last_tokens = last_tokens
         rows, slots, ids, prefill = zip(*entries) if entries else ((), (), (), ())
         self.slots = list(slots)
         self.req_ids = list(ids)
@@ -82,6 +87,8 @@ class SuspendedAudio:
     generator: torch.Generator | None
     runtime: dict[str, Any]
     frame_embed: torch.Tensor
+    had_first_audio: bool = False
+    first_audio_valid: bool = False
 
 
 class MTPState:
@@ -234,7 +241,30 @@ class MTPState:
         decoder = getattr(self.owner.model, "stream_decoder", None)
         position = self.stream_position(req_id, req_idx)
         self.release_stream_slot(req_id, req_idx)
+        speculator = getattr(self.owner, "audio_speculator", None)
+        if speculator is not None:
+            speculator.release_request(req_id)
+        had_fa = req_id in self.first_audio_requests
+        fa_valid = (
+            bool(self._first_audio_valid[req_idx].item()) if had_fa and self._first_audio_valid is not None else False
+        )
         if decoder is None or position is None:
+            if decoder is None and speculator is not None and req_id in self._talker_inputs:
+                restored_state = self._restore_audio.pop(req_id, [])
+                history = self._talker_inputs[req_id]
+                history.embeds = history.embeds[: history.length].to("cpu", copy=True)
+                history.address = history.embeds.data_ptr()
+                runtime = self.owner.intermediate_buffer.buffers[req_idx]
+                assert self.embeds is not None
+                self._suspended_audio[req_id] = SuspendedAudio(
+                    0,
+                    restored_state,
+                    self._mtp_generators.get(req_id),
+                    _snapshot_runtime(runtime),
+                    self.embeds[req_idx].to("cpu", copy=True),
+                    had_first_audio=had_fa,
+                    first_audio_valid=fa_valid,
+                )
             return
         # Slot reuse is rare and must wait for the last side-stream write.
         saved = self._restore_audio.pop(req_id, None)
@@ -252,6 +282,8 @@ class MTPState:
             self._mtp_generators.get(req_id),
             _snapshot_runtime(runtime),
             self.embeds[req_idx].to("cpu", copy=True),
+            had_first_audio=had_fa,
+            first_audio_valid=fa_valid,
         )
 
     def resume_audio(self, req_id: str, req_idx: int) -> None:
@@ -266,6 +298,15 @@ class MTPState:
             assert self.embeds is not None
             self.embeds[req_idx].copy_(saved.frame_embed)
             self.ready[req_idx] = req_id
+            if saved.had_first_audio:
+                self.first_audio_requests.add(req_id)
+                if self._first_audio_valid is None:
+                    self._first_audio_valid = torch.zeros(
+                        self.embeds.shape[0], dtype=torch.bool, device=self.embeds.device
+                    )
+                self._first_audio_valid[req_idx] = saved.first_audio_valid
+            elif self._first_audio_valid is not None:
+                self._first_audio_valid[req_idx] = False
 
     def finish_audio(self, req_ids: set[str]) -> None:
         for req_id in req_ids:
@@ -303,23 +344,44 @@ class MTPState:
             self.owner.intermediate_buffer.update(req_idx, updates, self.owner.model.gpu_resident_buffer_keys)
         return True
 
-    def record_inputs(self, input_batch: InputBatch, embeds: torch.Tensor) -> None:
-        if getattr(self.owner.model, "stream_decoder", None) is None:
+    def record_inputs(
+        self,
+        input_batch: InputBatch,
+        embeds: torch.Tensor,
+        spec_handled_rows: set[int] | None = None,
+    ) -> None:
+        if (
+            getattr(self.owner.model, "stream_decoder", None) is None
+            and getattr(self.owner, "audio_speculator", None) is None
+        ):
             return
         history_slices: list[torch.Tensor] = []
         input_slices: list[torch.Tensor] = []
         histories = self._talker_inputs
+        drafts_per_req = (
+            input_batch.num_draft_tokens_per_req
+            if getattr(input_batch, "num_draft_tokens", 0) > 0
+            and getattr(input_batch, "num_draft_tokens_per_req", None) is not None
+            else None
+        )
+        is_prefilling_np = getattr(input_batch, "is_prefilling_np", None)
         # Packing a pointer table pays off for larger batches; small batches
         # keep foreach to avoid staging more metadata than they copy.
         scatter = input_batch.num_reqs >= 32 and embeds.is_cuda and embeds.is_contiguous()
         meta = np.empty((4, input_batch.num_reqs), dtype=np.int64) if scatter else None
         for i, req_id in enumerate(input_batch.req_ids):
-            start, end = input_batch.query_start_loc_np[i : i + 2]
+            start, end = int(input_batch.query_start_loc_np[i]), int(input_batch.query_start_loc_np[i + 1])
+            if (
+                drafts_per_req is not None
+                and (spec_handled_rows is None or i not in spec_handled_rows)
+                and not (is_prefilling_np is not None and bool(is_prefilling_np[i]))
+            ):
+                end = max(start, end - int(drafts_per_req[i]))
             offset = int(input_batch.num_computed_tokens_np[i])
             length = offset + int(end - start)
             history = histories.get(req_id)
             # A suspended request's inputs wait on the host; bring them back.
-            if history is None or history.embeds.device != embeds.device:
+            if history is None or history.embeds.device != embeds.device or history.embeds.shape[0] < length:
                 storage = torch.empty(
                     self.owner.vllm_config.model_config.max_model_len,
                     embeds.shape[-1],
@@ -477,7 +539,11 @@ class MTPState:
             raise RuntimeError("Talker stream decode requires the fused eager-MTP path")
         batch_rows = index_to_device([i for i, _req_idx, _req_id, _prefill in entries], device)
         req_indices = [req_idx for _i, req_idx, _req_id, _prefill in entries]
-        last_tokens = input_batch.query_start_loc.index_select(0, batch_rows + 1).long() - 1
+        last_tokens = (
+            index_to_device(batch.last_tokens, device)
+            if batch.last_tokens is not None
+            else input_batch.query_start_loc.index_select(0, batch_rows + 1).long() - 1
+        )
         layer0 = sampled_token_ids.reshape(input_batch.num_reqs, -1)[:, 0].index_select(0, batch_rows)
 
         batch_ids = self._mtp_input_ids[:bsz]
@@ -621,9 +687,10 @@ class MTPState:
         batch_emb = self._mtp_input_embeds[:bsz]
         batch_hidden = self._mtp_hidden[:bsz]
         batch_step = self._mtp_text_step[:bsz]
+        last_override = index_to_device(batch.last_tokens, device) if batch.last_tokens is not None else None
         last_tokens, layer0 = eager_pre(
             meta, bsz, input_batch.query_start_loc, sampled, text_hidden, self._embedding_weight(),
-            batch_ids, batch_emb, batch_hidden, batch_step,
+            batch_ids, batch_emb, batch_hidden, batch_step, last_override=last_override,
         )  # fmt: skip
         req_indices = rows_req_idx
         frame_embeds, codes = self._mtp_forward(

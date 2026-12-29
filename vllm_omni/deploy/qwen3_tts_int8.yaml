@@ -1,0 +1,11 @@
+base_config: qwen3_tts.yaml
+
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.45
+    enable_prefix_caching: false
+    async_scheduling: true
+    attention_backend: FLASH_ATTN
+    speculative_config:
+      method: qwen3_tts_int8
+      num_speculative_tokens: 1

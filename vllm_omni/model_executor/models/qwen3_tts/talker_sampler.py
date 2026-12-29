@@ -24,12 +24,15 @@ import torch
 from vllm.logger import init_logger
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
+from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.worker.gpu.states import RequestState
 
-from vllm_omni.worker.omni_sampler import OmniSampler
+from vllm_omni.worker.omni_sampler import OmniSampler, OmniSamplingOutput, StandardSample
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import Qwen3TTSTalkerForConditionalGeneration
@@ -70,8 +73,10 @@ def _talker_sample_kernel(
     prompt_mask_stride,
     out_counts_ptr,
     out_counts_stride,
+    extra_token_ptr,
     BLOCK: tl.constexpr,
     TOPK_BLOCK: tl.constexpr,
+    HAS_EXTRA_TOKEN: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     req = tl.load(idx_mapping_ptr + row).to(tl.int64)
@@ -96,6 +101,9 @@ def _talker_sample_kernel(
     pres = tl.load(pres_ptr + req)
     if rep != 1.0 or freq != 0.0 or pres != 0.0:
         counts = tl.load(out_counts_ptr + req * out_counts_stride + cols, mask=in_vocab, other=0)
+        if HAS_EXTRA_TOKEN:
+            extra_hit = (cols == tl.load(extra_token_ptr + row)) & in_vocab
+            counts = counts + extra_hit.to(counts.dtype)
         seen = counts > 0
         if rep != 1.0:
             packed = tl.load(prompt_mask_ptr + req * prompt_mask_stride + cols // 32, mask=in_vocab, other=0)
@@ -151,6 +159,7 @@ class Qwen3TTSTalkerSampler(OmniSampler):
         self._fast = np.zeros(base_sampler.req_states.max_num_reqs, dtype=bool)
         # The Talker's codec mask buffer, read on the first call (once the model is on its device).
         self._talker = talker
+        talker._talker_sampler = self
         self._disallowed: torch.Tensor | None = None
         self._enabled = self._supported(base_sampler)
         self._warmed = False
@@ -223,7 +232,13 @@ class Qwen3TTSTalkerSampler(OmniSampler):
             logits = logits.masked_fill(self._talker._codec_disallowed_mask, float("-inf"))
         return self.base_sampler(logits, input_batch)
 
-    def _sample(self, logits: torch.Tensor, input_batch: InputBatch, n: int) -> SamplerOutput:
+    def _sample(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+        n: int,
+        extra_penalty_tokens: torch.Tensor | None = None,
+    ) -> SamplerOutput:
         base = self.base_sampler
         states = base.sampling_states
         bias = base.logits_processors[0]
@@ -231,6 +246,7 @@ class Qwen3TTSTalkerSampler(OmniSampler):
         sampled = torch.empty((n, 1), dtype=torch.int64, device=logits.device)
         counts = torch.empty((2, n), dtype=torch.int32, device=logits.device)
         disallowed = self._disallowed_on(logits.device)
+        extra_ptr = extra_penalty_tokens.contiguous() if extra_penalty_tokens is not None else sampled
         _talker_sample_kernel[(n,)](
             logits,
             logits.stride(0),
@@ -258,8 +274,10 @@ class Qwen3TTSTalkerSampler(OmniSampler):
             penalties.prompt_bin_mask.stride(0),
             penalties.output_bin_counts,
             penalties.output_bin_counts.stride(0),
+            extra_ptr,
             BLOCK=triton.next_power_of_2(logits.shape[1]),
             TOPK_BLOCK=MAX_TOP_K,
+            HAS_EXTRA_TOKEN=extra_penalty_tokens is not None,
             num_warps=8,
         )
         return SamplerOutput(
@@ -269,3 +287,72 @@ class Qwen3TTSTalkerSampler(OmniSampler):
             num_sampled=counts[0],
             num_rejected=counts[1],
         )
+
+    def sample_step(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        grammar_output: GrammarOutput | None,
+        standard_sample: StandardSample,
+    ) -> OmniSamplingOutput:
+        speculator = getattr(self._talker, "_audio_speculator", None)
+        if (
+            speculator is not None
+            and input_batch.num_draft_tokens > 0
+            and not all(is_warmup_request(r) for r in input_batch.req_ids[: input_batch.num_reqs])
+        ):
+            state = getattr(speculator, "_bound_state", None)
+            if state is not None:
+                return speculator.sample_step(
+                    self,
+                    state,
+                    hidden_states,
+                    input_batch,
+                    req_states,
+                    grammar_output,
+                    standard_sample,
+                )
+        return super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample)
+
+    def sample_subset_cb0_output(
+        self,
+        logits: torch.Tensor,
+        sub_batch: InputBatch,
+        *,
+        extra_penalty_tokens: torch.Tensor | None = None,
+    ) -> SamplerOutput:
+        n = sub_batch.num_reqs
+        if self._enabled and logits.shape[0] == n and self._fast[sub_batch.idx_mapping_np[:n]].all():
+            return self._sample(logits, sub_batch, n, extra_penalty_tokens=extra_penalty_tokens)
+        if self.enabled:
+            logits = logits.masked_fill(self._talker._codec_disallowed_mask, float("-inf"))
+        if extra_penalty_tokens is None:
+            return self.base_sampler(logits, sub_batch)
+        penalties = getattr(self.base_sampler, "penalties_state", None)
+        bin_counts = getattr(penalties, "output_bin_counts", None)
+        if not isinstance(bin_counts, torch.Tensor):
+            return self.base_sampler(logits, sub_batch)
+        slots = sub_batch.idx_mapping[:n].long()
+        toks = extra_penalty_tokens.reshape(n).long()
+        valid = (toks >= 0) & (toks < bin_counts.shape[1])
+        safe_toks = toks.clamp(0, bin_counts.shape[1] - 1)
+        delta = valid.to(dtype=bin_counts.dtype)
+        bin_counts.index_put_((slots, safe_toks), delta, accumulate=True)
+        try:
+            return self.base_sampler(logits, sub_batch)
+        finally:
+            bin_counts.index_put_((slots, safe_toks), -delta, accumulate=True)
+
+    def sample_subset_cb0(
+        self,
+        logits: torch.Tensor,
+        sub_batch: InputBatch,
+        *,
+        extra_penalty_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.sample_subset_cb0_output(
+            logits,
+            sub_batch,
+            extra_penalty_tokens=extra_penalty_tokens,
+        ).sampled_token_ids

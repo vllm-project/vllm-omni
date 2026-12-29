@@ -2,19 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Higgs delay-pattern sampling and owned audio output on Model Runner V2."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
+from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import HiggsAudioSamplingParams
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker.omni_sampler import OmniSampler, OmniSamplingOutput
+from vllm_omni.worker.omni_sampler import first_logit_batch as _first_logit_batch
 from vllm_omni.worker.output_snapshot import RequestOutputSnapshot
 from vllm_omni.worker.warmup import is_warmup_request
 
@@ -426,26 +427,6 @@ class HiggsModelState(OmniModelState):
             payload = dict(payload)
             payload["_higgs_invalid_rows"] = tuple(i for i, n in enumerate(num_sampled) if n == 0)
         return self.model.finalize_multimodal_outputs_from_cpu_snapshot(payload)
-
-
-def _first_logit_batch(input_batch: InputBatch) -> InputBatch:
-    """The batch as seen by a sampler given only each request's first logit row.
-
-    A request that joins while others verify drafts falls back to the text
-    sampler, whose per-row parameters must match the logits it receives.
-    """
-    first = input_batch.cu_num_logits[:-1]
-    num_reqs = input_batch.num_reqs
-    return replace(
-        input_batch,
-        expanded_idx_mapping=input_batch.idx_mapping[:num_reqs],
-        expanded_local_pos=torch.zeros_like(input_batch.expanded_local_pos[:num_reqs]),
-        logits_indices=input_batch.logits_indices[first.long()],
-        cu_num_logits=torch.arange(num_reqs + 1, dtype=first.dtype, device=first.device),
-        cu_num_logits_np=np.arange(num_reqs + 1, dtype=input_batch.cu_num_logits_np.dtype),
-        num_draft_tokens=0,
-        num_draft_tokens_per_req=None,
-    )
 
 
 class HiggsSampler(OmniSampler):

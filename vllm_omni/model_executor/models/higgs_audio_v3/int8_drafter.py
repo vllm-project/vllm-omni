@@ -2,45 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import torch
-from vllm import _custom_ops as ops
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.linear import LinearBase
-from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    apply_gptq_marlin_linear,
-    marlin_make_empty,
-    marlin_make_workspace_new,
-    marlin_pad_qweight,
-    marlin_pad_scales,
-    marlin_padded_nk,
-    marlin_permute_scales,
-)
-from vllm.scalar_type import scalar_types
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 
+from vllm_omni.model_executor.layers.int8_draft_linear import Int8DraftLinear
 from vllm_omni.platforms import current_omni_platform
-
-
-class Int8DraftLinear:
-    def __init__(self, weight: torch.Tensor):
-        self.n, self.k = weight.shape
-        group_size = 128
-        groups = weight.detach().float().view(self.n, -1, group_size)
-        scale = (groups.abs().amax(-1) / 127).clamp_min(1e-12).to(torch.bfloat16)
-        codes = (groups / scale.float().unsqueeze(-1)).round().clamp_(-127, 127)
-        words = (codes.view(self.n, self.k).T.contiguous().to(torch.int32) + 128).view(-1, 4, self.n)
-        packed = words[:, 0] | (words[:, 1] << 8) | (words[:, 2] << 16) | (words[:, 3] << 24)
-        n, k = marlin_padded_nk(self.n, self.k, group_size)
-        packed = marlin_pad_qweight(packed, self.n, self.k, n, k)
-        self.weight = ops.gptq_marlin_repack(packed, size_k=k, size_n=n, num_bits=8)
-        scale = marlin_pad_scales(scale.T.contiguous(), self.n, self.k, n, k, group_size)
-        self.scale = marlin_permute_scales(scale, size_k=k, size_n=n, group_size=group_size)
-        self.zero = marlin_make_empty(weight.device)
-        self.workspace = marlin_make_workspace_new(weight.device, max_blocks_per_sm=4)
-
-    def apply(self, layer, inputs: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-        return apply_gptq_marlin_linear(
-            inputs, self.weight, self.scale, self.zero, self.workspace, scalar_types.uint8b128, self.n, self.k, bias
-        )
 
 
 class HiggsInt8Drafter:

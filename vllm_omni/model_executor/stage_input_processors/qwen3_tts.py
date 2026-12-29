@@ -154,6 +154,30 @@ def _should_append_async_frame(
     return bool(frame.any().item())
 
 
+def _iter_valid_async_frames(multimodal_output: OmniPayload | dict[str, Any]) -> list[torch.Tensor]:
+    audio_codes = multimodal_output.get("codes", {}).get("audio")
+    if not isinstance(audio_codes, torch.Tensor) or audio_codes.numel() == 0:
+        return []
+    meta = multimodal_output.get("meta", {})
+    frame_valid = meta.get("codec_frame_valid") if isinstance(meta, Mapping) else None
+    if (
+        audio_codes.ndim == 2
+        and isinstance(frame_valid, torch.Tensor)
+        and frame_valid.numel() == int(audio_codes.shape[0])
+    ):
+        valid_rows = torch.nonzero(frame_valid.reshape(-1) != 0, as_tuple=False).reshape(-1).tolist()
+        out: list[torch.Tensor] = []
+        for idx in valid_rows:
+            row = audio_codes[idx]
+            if row.numel() > 0:
+                out.append(row.to(torch.long).reshape(-1))
+        return out
+    frame = _extract_last_frame(multimodal_output)
+    if frame is not None and _should_append_async_frame(multimodal_output, frame):
+        return [frame]
+    return []
+
+
 def _append_tensor_frame(transfer_manager: Any, request_id: str, frame: torch.Tensor) -> None:
     transfer_manager.code_prompt_token_ids[request_id].append(frame.detach().to(torch.long).reshape(-1).contiguous())
 
@@ -186,6 +210,8 @@ def talker2code2wav_async_chunk(
     multimodal_output: OmniPayload | dict[str, Any] | None,
     request: Any,
     is_finished: bool = False,
+    *,
+    appended_frames: int = 0,
 ) -> OmniPayloadStruct | None:
     request_id = request.external_req_id
     segment_finished = bool(getattr(request, "is_segment_finished", False))
@@ -195,10 +221,11 @@ def talker2code2wav_async_chunk(
         request_payload = {}
         transfer_manager.request_payload = request_payload
 
+    newly_appended = int(appended_frames)
     if isinstance(multimodal_output, Mapping):
-        frame = _extract_last_frame(multimodal_output)
-        if frame is not None and _should_append_async_frame(multimodal_output, frame):
+        for frame in _iter_valid_async_frames(multimodal_output):
             _append_tensor_frame(transfer_manager, request_id, frame)
+            newly_appended += 1
         ref_code = multimodal_output.get("codes", {}).get("ref")
         if isinstance(ref_code, torch.Tensor) and ref_code.numel() > 0 and request_payload.get(request_id) is None:
             request_payload[request_id] = ref_code.detach().to(torch.long).contiguous()
@@ -319,6 +346,10 @@ def talker2code2wav_async_chunk(
             return _finish_empty()
         return None
 
+    prev_buffered = length - newly_appended
+    emit_end = length
+    slice_start: int | None = None
+
     if full_utterance_decode is True:
         first_chunk = request_id not in emitted_frames
         context_length = length
@@ -335,10 +366,12 @@ def talker2code2wav_async_chunk(
         if ctrl is None or chunk_index == 0:
             use_first_chunk = initial_chunk_size > 0 and initial_chunk_size < chunk_size
 
-            if use_first_chunk and length <= initial_chunk_size:
+            if use_first_chunk and (length <= initial_chunk_size or prev_buffered < initial_chunk_size):
                 if not finished and length < initial_chunk_size:
                     return None
-                context_length = length if finished and length < initial_chunk_size else initial_chunk_size
+                context_length = length if finished else initial_chunk_size
+                slice_start = 0
+                emit_end = context_length
             else:
                 initial_coverage = initial_chunk_size if use_first_chunk else 0
                 adjusted = length - initial_coverage
@@ -391,10 +424,20 @@ def talker2code2wav_async_chunk(
         first_chunk = request_id not in emitted_frames
         use_first_chunk = initial_chunk_size > 0 and initial_chunk_size < chunk_size
 
-        if use_first_chunk and length <= initial_chunk_size:
+        if not first_chunk:
+            prev_emitted = emitted_frames[request_id]
+            pending_frames = length - prev_emitted
+            if not finished and pending_frames < chunk_size:
+                return None
+            context_length = pending_frames if finished else chunk_size
+            slice_start = prev_emitted
+            emit_end = prev_emitted + context_length
+        elif use_first_chunk and (length <= initial_chunk_size or prev_buffered < initial_chunk_size):
             if not finished and length < initial_chunk_size:
                 return None
-            context_length = length if finished and length < initial_chunk_size else initial_chunk_size
+            context_length = length if finished else initial_chunk_size
+            slice_start = 0
+            emit_end = context_length
         else:
             initial_coverage = initial_chunk_size if use_first_chunk else 0
             adjusted = length - initial_coverage
@@ -405,19 +448,22 @@ def talker2code2wav_async_chunk(
 
     if finished and first_chunk:
         context_length = length
-    if request_id in emitted_frames:
+        slice_start = 0
+        emit_end = length
+    elif slice_start is None and request_id in emitted_frames:
         context_length = min(context_length, length - emitted_frames[request_id])
 
     if adaptive_enabled:
         ctrl = transfer_manager._adaptive_states.get(request_id)
         if ctrl is not None:
-            ctrl.record_emit(time.monotonic(), context_length, length, target_size)
+            ctrl.record_emit(time.monotonic(), context_length, emit_end, target_size)
             if finished:
                 ctrl.log_summary(request_id)
 
     # Code2Wav keeps the quantizer/conv/Transformer context per request. Ship
     # only the newly completed codec frames after the first chunk.
-    window_frames = transfer_manager.code_prompt_token_ids[request_id][-context_length:]
+    all_frames = transfer_manager.code_prompt_token_ids[request_id]
+    window_frames = all_frames[slice_start:emit_end] if slice_start is not None else all_frames[-context_length:]
     left_context_size = 0
 
     # ICL reference codes are part of the first decoder initialization only.
@@ -490,7 +536,7 @@ def talker2code2wav_async_chunk(
     if segment_finished:
         emitted_frames.pop(request_id, None)
     else:
-        emitted_frames[request_id] = length
+        emitted_frames[request_id] = emit_end
     return OmniPayloadStruct(
         codes=CodesStruct(audio=code_predictor_codes),
         meta=meta,
@@ -548,31 +594,32 @@ def talker2code2wav_async_chunk_batch(
         transfer_manager.request_payload = request_payload
 
     selected: list[torch.Tensor] = []
-    destinations: list[tuple[str, str, tuple[int, ...]]] = []
-    for pooling_output, request in zip(pooling_outputs, requests):
+    destinations: list[tuple[str, int, str, tuple[int, ...]]] = []
+    appended_counts = [0] * len(requests)
+    for req_pos, (pooling_output, request) in enumerate(zip(pooling_outputs, requests)):
         if not isinstance(pooling_output, Mapping):
             continue
         request_id = request.external_req_id
-        frame = _extract_last_frame(pooling_output)
-        if frame is not None and _should_append_async_frame(pooling_output, frame):
+        for frame in _iter_valid_async_frames(pooling_output):
             selected.append(frame)
-            destinations.append(("frame", request_id, tuple(frame.shape)))
+            destinations.append(("frame", req_pos, request_id, tuple(frame.shape)))
 
         ref_code = pooling_output.get("codes", {}).get("ref")
         if isinstance(ref_code, torch.Tensor) and ref_code.numel() > 0 and request_payload.get(request_id) is None:
             selected.append(ref_code)
-            destinations.append(("ref", request_id, tuple(ref_code.shape)))
+            destinations.append(("ref", req_pos, request_id, tuple(ref_code.shape)))
 
     copied = _copy_async_chunk_tensors_to_cpu(selected)
-    for value, (kind, request_id, shape) in zip(copied, destinations):
+    for value, (kind, req_pos, request_id, shape) in zip(copied, destinations):
         value = value.reshape(shape)
         if kind == "frame":
             _append_tensor_frame(transfer_manager, request_id, value)
+            appended_counts[req_pos] += 1
         else:
             request_payload[request_id] = value.contiguous()
 
     payloads: list[OmniPayloadStruct | OmniClientError | None] = []
-    for request, finished, pooling_output in zip(requests, is_finished, pooling_outputs):
+    for req_pos, (request, finished, pooling_output) in enumerate(zip(requests, is_finished, pooling_outputs)):
         try:
             payloads.append(
                 talker2code2wav_async_chunk(
@@ -582,6 +629,7 @@ def talker2code2wav_async_chunk_batch(
                     else {},
                     request=request,
                     is_finished=finished,
+                    appended_frames=appended_counts[req_pos],
                 )
             )
         except OmniClientError as exc:

@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+import numpy as np
 import torch
 from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -73,6 +74,22 @@ class OmniSampler:
     ) -> OmniSamplingOutput:
         # standard_sample calls this adapter's __call__ through the runner.
         return OmniSamplingOutput(*standard_sample(hidden_states, input_batch, grammar_output))
+
+
+def first_logit_batch(input_batch: InputBatch) -> InputBatch:
+    """View of ``input_batch`` selecting only each request's first logit row."""
+    first = input_batch.cu_num_logits[:-1]
+    num_reqs = input_batch.num_reqs
+    return replace(
+        input_batch,
+        expanded_idx_mapping=input_batch.idx_mapping[:num_reqs],
+        expanded_local_pos=torch.zeros_like(input_batch.expanded_local_pos[:num_reqs]),
+        logits_indices=input_batch.logits_indices[first.long()],
+        cu_num_logits=torch.arange(num_reqs + 1, dtype=first.dtype, device=first.device),
+        cu_num_logits_np=np.arange(num_reqs + 1, dtype=input_batch.cu_num_logits_np.dtype),
+        num_draft_tokens=0,
+        num_draft_tokens_per_req=None,
+    )
 
 
 def sample_with_output(

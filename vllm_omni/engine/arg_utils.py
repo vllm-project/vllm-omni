@@ -201,8 +201,13 @@ def register_omni_models_to_vllm():
         HIGGS_AUDIO_SPEC_METHOD,
         HiggsAudioSpeculatorConfig,
     )
+    from vllm_omni.model_executor.models.qwen3_tts.spec_config import (
+        QWEN3_TTS_SPEC_METHOD,
+        Qwen3TTSSpeculatorConfig,
+    )
 
     register_speculative_method(HIGGS_AUDIO_SPEC_METHOD, HiggsAudioSpeculatorConfig)
+    register_speculative_method(QWEN3_TTS_SPEC_METHOD, Qwen3TTSSpeculatorConfig)
 
     # Register omni-specific reasoning parsers (e.g., step_audio).
     import vllm_omni.reasoning  # noqa: F401
