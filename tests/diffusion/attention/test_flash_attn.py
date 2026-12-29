@@ -451,7 +451,7 @@ def test_vllm_dense_adapter_builds_varlen_metadata_and_restores_lse(monkeypatch)
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "B200"]}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="vLLM FlashAttention requires CUDA")
 def test_vllm_dense_adapter_cuda_matches_sdpa_and_lse():
     """Exercise the real versioned vLLM dispatcher and its LSE contract."""

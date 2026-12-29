@@ -170,9 +170,6 @@ _OMNI_MODELS = {
         "qwen3_tts_talker",
         "Qwen3TTSTalkerForConditionalGeneration",
     ),
-    "KimiAudioForConditionalGeneration": ("kimi_audio", "kimi_audio", "KimiAudioForConditionalGeneration"),
-    "KimiAudioARStage": ("kimi_audio", "kimi_audio_ar_stage", "KimiAudioARStage"),
-    "KimiAudioDecoder": ("kimi_audio", "kimi_audio_decoder", "KimiAudioDecoder"),
     "Qwen3TTSTalkerForConditionalGeneration": (
         "qwen3_tts",
         "qwen3_tts_talker",
@@ -555,6 +552,12 @@ _OMNI_MODELS = {
         "ming_flash_omni",
         "MingFlashOmniForConditionalGeneration",
     ),
+    "MiniCPMO55Code2Wav": ("minicpmo_5_5", "code2wav", "MiniCPMO55Code2Wav"),
+    "MiniCPMO55OmniForConditionalGeneration": (
+        "minicpmo_5_5",
+        "thinker",
+        "MiniCPMO55OmniForConditionalGeneration",
+    ),
     # MiniCPM-o 4.5 Omni models
     "MiniCPMO45OmniForConditionalGeneration": (
         "minicpmo_4_5",
@@ -601,6 +604,11 @@ _OMNI_MODELS = {
         "minimax_h3",
         "encoder",
         "MiniMaxH3Encoder",
+    ),
+    "MiniMaxH3StandaloneEncoder": (
+        "minimax_h3",
+        "encoder",
+        "MiniMaxH3StandaloneEncoder",
     ),
     ## MiniMax-Music3 (text-to-music; AR talker -> flow-matching acoustic decoder)
     "MiniMaxMusic3TalkerForConditionalGeneration": (

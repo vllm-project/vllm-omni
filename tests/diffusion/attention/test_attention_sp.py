@@ -1565,10 +1565,10 @@ def _auto_pad_hook():
     return SequenceParallelSplitHook(metadata, SequenceParallelConfig(ulysses_degree=2))
 
 
-def _patch_sp_env(monkeypatch, *, od_config, world_size=2, rank=0):
+def _patch_sp_env(monkeypatch, *, od_config, world_size=2, rank=0, ring_world_size=1):
     monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: world_size)
     monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: rank)
-    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: ring_world_size)
     ctx = forward_context.ForwardContext(omni_diffusion_config=od_config)
     monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(forward_context, "get_forward_context", lambda: ctx)
@@ -1592,3 +1592,27 @@ def test_auto_pad_accepts_mask_free_schedule_profile(monkeypatch):
 
     assert shard.shape == (1, 3, 4)
     assert ctx.sp_padding_size == 1
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("backend_supports_mask", [False, True], ids=["mask-free-backend", "mask-backend"])
+def test_auto_pad_ring_without_padded_ring_kernel_raises_ring_error(monkeypatch, backend_supports_mask):
+    # Without a platform padded-ring kernel, a non-divisible sequence under ring attention raises the
+    # ring error before the backend's attention_mask check, whatever the backend supports.
+    from vllm_omni.diffusion.attention import selector
+
+    class _Backend:
+        @staticmethod
+        def get_name():
+            return "FAKE_ATTN"
+
+        @staticmethod
+        def supports_attention_mask(attention_spec=None):
+            return backend_supports_mask
+
+    monkeypatch.setattr(selector, "get_attn_backend_for_capability", lambda **kwargs: _Backend)
+    monkeypatch.setattr(type(current_omni_platform), "supports_padded_ring_attention", classmethod(lambda cls: False))
+    _patch_sp_env(monkeypatch, od_config=OmniDiffusionConfig(), ring_world_size=2)
+
+    with pytest.raises(ValueError, match="Cannot use Ring attention which does not support attention_mask"):
+        _auto_pad_hook()._shard_with_auto_pad(torch.zeros((1, 5, 4)), 1, None)

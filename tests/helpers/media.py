@@ -370,12 +370,14 @@ def generate_synthetic_video(
     embed_audio: bool = False,
     force_regenerate: bool = False,
     cache_dir: Path | str | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """
     Generate synthetic MP4 (optional AAC audio). Caches final bytes by
     ``width`` / ``height`` / ``num_frames`` / ``embed_audio`` unless
     ``force_regenerate`` is true. Cache root: ``cache_dir`` if given, else the
-    default temp subdirectory.
+    default temp subdirectory. A seed selects a reproducible scene with its
+    own cache entry, without changing the caller's random state.
 
     ``embed_audio=True`` requires successful TTS generation and FFmpeg muxing.
     Cached MP4s with corrupt/incomplete media or without the requested audio
@@ -383,7 +385,8 @@ def generate_synthetic_video(
     """
     root = _resolve_synthetic_media_cache_dir(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
-    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}.mp4"
+    suffix = "" if seed is None else f"_seed{seed}"
+    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}{suffix}.mp4"
 
     if not force_regenerate and cache_path.is_file():
         video_bytes = cache_path.read_bytes()
@@ -431,19 +434,24 @@ def generate_synthetic_video(
         radius: int
         color_bgr: tuple[int, int, int]
 
-    num_balls = random.randint(3, 8)
+    if seed is None:
+        randint, uniform = random.randint, random.uniform
+    else:
+        rng = random.Random(seed)
+        randint, uniform = rng.randint, rng.uniform
+    num_balls = randint(3, 8)
     balls: list[_BouncingBall] = []
     for _ in range(num_balls):
         radius = min(width, height) // 8
         if radius < 1:
             raise ValueError(f"Video dimensions ({width}x{height}) too small")
-        x = random.randint(radius, width - radius)
-        y = random.randint(radius, height - radius)
-        speed = random.uniform(3.0, 8.0)
-        angle = random.uniform(0, 2 * math.pi)
+        x = randint(radius, width - radius)
+        y = randint(radius, height - radius)
+        speed = uniform(3.0, 8.0)
+        angle = uniform(0, 2 * math.pi)
         vx = speed * math.cos(angle)
         vy = speed * math.sin(angle)
-        color_bgr = (random.randint(50, 255), random.randint(50, 255), random.randint(50, 255))
+        color_bgr = (randint(50, 255), randint(50, 255), randint(50, 255))
         balls.append(
             {
                 "x": float(x),
@@ -719,13 +727,19 @@ class _AudioBuffer:
 
 
 def _merge_base64_audio_to_segment(base64_list: list[str]) -> _AudioBuffer:
+    raw_chunks = [base64.b64decode(b64.split(",", 1)[-1]) for b64 in base64_list]
+    if raw_chunks and raw_chunks[0].startswith(b"RIFF"):
+        # Chat WAV streams have one header, followed by raw PCM chunks.
+        # Decode the complete stream to preserve its native rate and channels.
+        waveform, sr = sf.read(io.BytesIO(b"".join(raw_chunks)), dtype="float32")
+        return _AudioBuffer(waveform, int(sr))
+
     from vllm.multimodal.media.audio import AudioMediaIO
 
     io_ = AudioMediaIO()
     chunks: list[np.ndarray] = []
     sample_rate: int | None = None
-    for b64 in base64_list:
-        raw = base64.b64decode(b64.split(",", 1)[-1])
+    for raw in raw_chunks:
         waveform, sr = io_.load_bytes(raw)
         if sample_rate is None:
             sample_rate = int(sr)

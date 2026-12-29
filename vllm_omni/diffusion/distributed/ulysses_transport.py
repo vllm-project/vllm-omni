@@ -39,7 +39,7 @@ def _is_nvidia_cuda() -> bool:
 def _symmetric_memory_available() -> bool:
     try:
         import torch.distributed._symmetric_memory  # noqa: F401
-    except ImportError:
+    except (ImportError, OSError, RuntimeError):
         return False
     return True
 

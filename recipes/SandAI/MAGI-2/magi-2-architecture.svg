@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="chart-magi" viewBox="0 0 1560 1490" width="1560" height="1490" role="img" aria-labelledby="title desc" font-family="Arial, Helvetica, sans-serif">
+<title id="title">MAGI-2 architecture and weight sizes</title>
+<desc id="desc">A 40-layer transformer jointly denoises video and audio. One video token activates 26.716 billion of 482.259 billion transformer parameters per forward pass.</desc>
+<rect x="0" y="0" width="1560" height="1490" rx="0" fill="#f5f7fc" stroke="none" stroke-width="2"/>
+<text x="38" y="59" font-size="44" fill="#182943" font-weight="750" text-anchor="start">MAGI-2</text>
+<text x="234" y="56" font-size="22" fill="#536582" font-weight="550" text-anchor="start">Single-stage video and audio generation</text>
+<text x="1524" y="55" font-size="19" fill="#536582" font-weight="600" text-anchor="end">sand-ai/MAGI-2    ·    10-second example</text>
+<rect x="32" y="83" width="1496" height="289" rx="14" fill="#ffffff" stroke="#dae0eb" stroke-width="2"/>
+<rect x="56" y="101" width="201" height="36" rx="18" fill="#eff2f8" stroke="none" stroke-width="2"/>
+<text x="72" y="126" font-size="19" fill="#465875" font-weight="700" text-anchor="start">01   Conditioning</text>
+<text x="1500" y="126" font-size="18" fill="#536582" font-weight="500" text-anchor="end">Parameters, weight size and precision</text>
+<rect x="63" y="151" width="434" height="57" rx="9" fill="#f1edff" stroke="#7257e8" stroke-width="2"/>
+<circle cx="98" cy="179" r="19" fill="#7257e8"/>
+<path d="M89 173h18m-18 6h14m-14 6h10" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="129" y="187" font-size="21" fill="#362679" font-weight="650" text-anchor="start">Text prompt</text>
+<rect x="540" y="151" width="485" height="57" rx="9" fill="#fff0e8" stroke="#eb814b" stroke-width="2"/>
+<circle cx="575" cy="179" r="19" fill="#eb814b"/>
+<rect x="565" y="170" width="20" height="18" rx="3" fill="none" stroke="white" stroke-width="2.4"/>
+<path d="M566 184l6 -6 5 5 3 -3 4 4" fill="none" stroke="white" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="580" cy="175" r="2.4" fill="white"/>
+<text x="606" y="187" font-size="21" fill="#793918" font-weight="650" text-anchor="start">First frame, images or video</text>
+<rect x="1071" y="151" width="428" height="57" rx="9" fill="#e2f7f6" stroke="#169c9e" stroke-width="2"/>
+<circle cx="1106" cy="179" r="19" fill="#169c9e"/>
+<path d="M1095 180h4l4 -10 5 18 4 -13 3 5h2" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1137" y="187" font-size="21" fill="#115859" font-weight="650" text-anchor="start">Audio references and soundtracks</text>
+<path d="M278 209V227H278V238" fill="none" stroke="#536582" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M271 235h14l-7 11z" fill="#536582"/>
+<path d="M782 209V227H782V238" fill="none" stroke="#536582" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M775 235h14l-7 11z" fill="#536582"/>
+<path d="M1284 209V227H1284V238" fill="none" stroke="#536582" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1277 235h14l-7 11z" fill="#536582"/>
+<path d="M782 209V226H441V238" fill="none" stroke="#536582" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M434 235h14l-7 11z" fill="#536582"/>
+<rect x="493" y="211" width="213" height="26" rx="4" fill="#ffffff" stroke="none" stroke-width="2"/>
+<text x="599" y="230" font-size="16" fill="#536582" font-weight="550" text-anchor="middle">Visual refs to Qwen</text>
+<rect x="61" y="246" width="438" height="108" rx="9" fill="#f1edff" stroke="#7257e8" stroke-width="1.7"/>
+<rect x="61" y="246" width="8" height="108" rx="4" fill="#7257e8" stroke="none" stroke-width="2"/>
+<text x="85" y="276" font-size="22" fill="#362679" font-weight="700" text-anchor="start">Qwen3.5-27B · Vision and text</text>
+<text x="85" y="306" font-size="16" fill="#362679" font-weight="500" text-anchor="start">Prompt suffix · 5,120 features per token</text>
+<text x="85" y="335" font-size="19" fill="#362679" font-weight="650" text-anchor="start">25.330B  ·  47.18 GiB   BF16</text>
+<rect x="527" y="246" width="506" height="108" rx="9" fill="#fff0e8" stroke="#eb814b" stroke-width="1.7"/>
+<rect x="527" y="246" width="8" height="108" rx="4" fill="#eb814b" stroke="none" stroke-width="2"/>
+<text x="551" y="276" font-size="22" fill="#793918" font-weight="700" text-anchor="start">Wan2.2 VAE · Encoder</text>
+<text x="551" y="306" font-size="18" fill="#793918" font-weight="500" text-anchor="start">48-channel latents · Encoder and conv1</text>
+<text x="551" y="335" font-size="19" fill="#793918" font-weight="650" text-anchor="start">149.64M  ·  570.82 MiB   FP32</text>
+<rect x="1061" y="246" width="438" height="108" rx="9" fill="#e2f7f6" stroke="#169c9e" stroke-width="1.7"/>
+<rect x="1061" y="246" width="8" height="108" rx="4" fill="#169c9e" stroke="none" stroke-width="2"/>
+<text x="1085" y="276" font-size="22" fill="#115859" font-weight="700" text-anchor="start">EAR VAE · Encoder</text>
+<text x="1085" y="306" font-size="18" fill="#115859" font-weight="500" text-anchor="start">44.1 kHz stereo → 64-channel latents</text>
+<text x="1085" y="335" font-size="19" fill="#115859" font-weight="650" text-anchor="start">73.78M  ·  281.46 MiB   FP32</text>
+<rect x="32" y="405" width="1496" height="176" rx="14" fill="#ffffff" stroke="#dae0eb" stroke-width="2"/>
+<rect x="56" y="423" width="201" height="36" rx="18" fill="#eff2f8" stroke="none" stroke-width="2"/>
+<text x="72" y="448" font-size="19" fill="#465875" font-weight="700" text-anchor="start">02   Sequence</text>
+<rect x="59" y="463" width="911" height="96" rx="9" fill="#f7f5ff" stroke="#e2dcfc" stroke-width="2"/>
+<rect x="990" y="463" width="510" height="96" rx="9" fill="#fff8f3" stroke="#f7dfd2" stroke-width="2"/>
+<text x="77" y="487" font-size="17" fill="#6253bc" font-weight="650" text-anchor="start">CONTEXT</text>
+<text x="1007" y="487" font-size="17" fill="#ad532c" font-weight="650" text-anchor="start">GENERATION TARGETS</text>
+<rect x="74" y="495" width="261" height="52" rx="6" fill="#7057df" stroke="none" stroke-width="2"/>
+<text x="204.5" y="528" font-size="19" fill="white" font-weight="650" text-anchor="middle">Text suffix</text>
+<rect x="339" y="495" width="352" height="52" rx="6" fill="#db6d36" stroke="none" stroke-width="2"/>
+<text x="515.0" y="528" font-size="19" fill="white" font-weight="650" text-anchor="middle">Image and video latents</text>
+<rect x="695" y="495" width="262" height="52" rx="6" fill="#118c90" stroke="none" stroke-width="2"/>
+<text x="826.0" y="528" font-size="19" fill="white" font-weight="650" text-anchor="middle">Audio latents</text>
+<rect x="1004" y="495" width="241" height="52" rx="6" fill="#db6d36" stroke="none" stroke-width="2"/>
+<text x="1124.5" y="528" font-size="19" fill="white" font-weight="650" text-anchor="middle">Video · 226,800 rows</text>
+<rect x="1249" y="495" width="238" height="52" rx="6" fill="#118c90" stroke="none" stroke-width="2"/>
+<text x="1368.0" y="528" font-size="19" fill="white" font-weight="650" text-anchor="middle">Audio · 431 rows</text>
+<path d="M280 355V469H223V487" fill="none" stroke="#7257e8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M216 484h14l-7 11z" fill="#7257e8"/>
+<path d="M782 355V384H516V487" fill="none" stroke="#eb814b" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M509 484h14l-7 11z" fill="#eb814b"/>
+<path d="M1280 355V386H829V487" fill="none" stroke="#169c9e" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M822 484h14l-7 11z" fill="#169c9e"/>
+<text x="1245" y="445" font-size="17" fill="#536582" font-weight="500" text-anchor="middle">Update both targets at each step</text>
+<path d="M780 561V587H780V606" fill="none" stroke="#182943" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M773 603h14l-7 11z" fill="#182943"/>
+<rect x="32" y="613" width="1496" height="520" rx="14" fill="#172943" stroke="none" stroke-width="2"/>
+<text x="62" y="649" font-size="19" fill="#b9cbe5" font-weight="700" text-anchor="start">03   JOINT DENOISING</text>
+<text x="1496" y="649" font-size="19" fill="#cbdaed" font-weight="550" text-anchor="end">16 Euler steps   ·   No CFG   ·   Video shift 7   ·   Audio shift 3</text>
+<text x="62" y="697" font-size="32" fill="white" font-weight="700" text-anchor="start">MAGI-2 DiT</text>
+<text x="275" y="696" font-size="26" fill="#bfcfff" font-weight="650" text-anchor="start">482.259B  ·  898.81 GiB</text>
+<text x="1496" y="695" font-size="19" fill="#e7efff" font-weight="500" text-anchor="end">40 layers   ·   Width 6,144   ·   4 mHC streams   ·   GQA 64Q / 8KV</text>
+<rect x="60" y="720" width="274" height="111" rx="8" fill="#293f62" stroke="#4a6183" stroke-width="1.6"/>
+<text x="80" y="751" font-size="20" fill="#e8f1ff" font-weight="650" text-anchor="start">Input projections</text>
+<text x="80" y="785" font-size="21" fill="#ffffff" font-weight="700" text-anchor="start">128.66M · 490.78 MiB</text>
+<text x="80" y="813" font-size="17" fill="#cfdef5" font-weight="500" text-anchor="start">3 modalities → 24,576</text>
+<rect x="359" y="720" width="311" height="111" rx="8" fill="#293f62" stroke="#4a6183" stroke-width="1.6"/>
+<text x="379" y="751" font-size="20" fill="#e8f1ff" font-weight="650" text-anchor="start">4 dense layers</text>
+<text x="379" y="785" font-size="21" fill="#ffffff" font-weight="700" text-anchor="start">5.002B · 9.35 GiB</text>
+<text x="379" y="813" font-size="17" fill="#cfdef5" font-weight="500" text-anchor="start">Layers 0, 1, 38 and 39</text>
+<rect x="695" y="720" width="499" height="111" rx="8" fill="#2c466b" stroke="#4a6183" stroke-width="1.6"/>
+<text x="715" y="751" font-size="20" fill="#e8f1ff" font-weight="650" text-anchor="start">36 MoE layers</text>
+<text x="715" y="785" font-size="21" fill="#ffd29f" font-weight="700" text-anchor="start">477.126B · 888.96 GiB</text>
+<text x="715" y="813" font-size="17" fill="#cfdef5" font-weight="500" text-anchor="start">16 heads × 256 experts   ·   Top 8 per head</text>
+<rect x="1219" y="720" width="281" height="111" rx="8" fill="#293f62" stroke="#4a6183" stroke-width="1.6"/>
+<text x="1239" y="751" font-size="20" fill="#e8f1ff" font-weight="650" text-anchor="start">Output projections</text>
+<text x="1239" y="785" font-size="21" fill="#ffffff" font-weight="700" text-anchor="start">2.75M · 10.50 MiB</text>
+<text x="1239" y="813" font-size="16" fill="#cfdef5" font-weight="500" text-anchor="start">48 video / 64 audio channels</text>
+<text x="346" y="781" font-size="22" fill="#b9cbe5" font-weight="500" text-anchor="middle">+</text>
+<text x="682" y="781" font-size="22" fill="#b9cbe5" font-weight="500" text-anchor="middle">+</text>
+<text x="1206" y="781" font-size="22" fill="#b9cbe5" font-weight="500" text-anchor="middle">+</text>
+<text x="62" y="863" font-size="16" fill="#b9cbe5" font-weight="600" text-anchor="start">MoE breakdown</text>
+<path d="M214 857H1496" fill="none" stroke="#455c7a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="65" y="894" font-size="17" fill="#b9cbe5" font-weight="550" text-anchor="start">Routed experts</text>
+<text x="65" y="924" font-size="21" fill="white" font-weight="650" text-anchor="start">463.856B · 864.00 GiB</text>
+<text x="460" y="894" font-size="17" fill="#b9cbe5" font-weight="550" text-anchor="start">Other FFNs and routers</text>
+<text x="460" y="924" font-size="21" fill="white" font-weight="650" text-anchor="start">9.136B · 17.16 GiB</text>
+<text x="835" y="894" font-size="17" fill="#b9cbe5" font-weight="550" text-anchor="start">Attention</text>
+<text x="835" y="924" font-size="21" fill="white" font-weight="650" text-anchor="start">4.091B · 7.65 GiB</text>
+<text x="1190" y="894" font-size="17" fill="#b9cbe5" font-weight="550" text-anchor="start">mHC</text>
+<text x="1190" y="924" font-size="21" fill="white" font-weight="650" text-anchor="start">42.47M · 162.01 MiB</text>
+<g aria-label="Per-token expert routing">
+<rect x="60" y="949" width="1440" height="158" rx="10" fill="#203958" stroke="#497289" stroke-width="1.4"/>
+<text x="82" y="982" font-size="20" fill="#7fe0d4" font-weight="700">Active parameters per video token in one DiT pass</text>
+<text x="850" y="982" font-size="18" fill="#d3e2f1" font-weight="500">Per layer, 128 routed + 1 shared + 1 modality expert = 130</text>
+<text x="82" y="1018" font-size="18" fill="#c4d6ed" font-weight="600">Routed experts per MoE layer</text>
+<text x="82" y="1056" font-size="30" fill="#ffdaab" font-weight="700">128 / 4,096</text>
+<text x="82" y="1086" font-size="17" fill="#e1ecfa" font-weight="500">16 heads × top 8   ·   3.125% selected</text>
+<path d="M418 1004v85" stroke="#47617e" stroke-width="1.4"/>
+<text x="438" y="1018" font-size="18" fill="#c4d6ed" font-weight="600">Across 36 MoE layers</text>
+<text x="438" y="1056" font-size="30" fill="#ffdaab" font-weight="700">4,608 / 147,456</text>
+<text x="438" y="1086" font-size="17" fill="#e1ecfa" font-weight="500">3.146M per expert · 0.403B per layer</text>
+<path d="M795 1004v85" stroke="#47617e" stroke-width="1.4"/>
+<text x="815" y="1018" font-size="18" fill="#c4d6ed" font-weight="600">Active routed parameters</text>
+<text x="815" y="1056" font-size="30" fill="#87eddd" font-weight="700">14.496B</text>
+<text x="815" y="1086" font-size="17" fill="#e1ecfa" font-weight="500">54.26% of the active path</text>
+<path d="M1150 1004v85" stroke="#47617e" stroke-width="1.4"/>
+<text x="1170" y="1018" font-size="18" fill="#c4d6ed" font-weight="600">Full active path</text>
+<text x="1170" y="1056" font-size="30" fill="#87eddd" font-weight="700">26.716B</text>
+<text x="1170" y="1086" font-size="17" fill="#e1ecfa" font-weight="500">5.54% of total DiT parameters</text>
+</g>
+<g transform="translate(0 180)">
+<rect x="32" y="994" width="1496" height="249" rx="14" fill="#ffffff" stroke="#dae0eb" stroke-width="2"/>
+<rect x="56" y="1012" width="201" height="36" rx="18" fill="#eff2f8" stroke="none" stroke-width="2"/>
+<text x="72" y="1037" font-size="19" fill="#465875" font-weight="700" text-anchor="start">04   Decoding</text>
+<path d="M530 954V975H381V1055" fill="none" stroke="#eb814b" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M374 1052h14l-7 11z" fill="#eb814b"/>
+<path d="M1196 954V1008H1196V1055" fill="none" stroke="#169c9e" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1189 1052h14l-7 11z" fill="#169c9e"/>
+<rect x="84" y="1063" width="602" height="108" rx="9" fill="#fff0e8" stroke="#eb814b" stroke-width="1.7"/>
+<rect x="84" y="1063" width="8" height="108" rx="4" fill="#eb814b" stroke="none" stroke-width="2"/>
+<text x="108" y="1093" font-size="22" fill="#793918" font-weight="700" text-anchor="start">Turbo-VAED · Default video decoder</text>
+<text x="108" y="1123" font-size="18" fill="#793918" font-weight="500" text-anchor="start">48 channels → RGB · Initial window and stride of 7</text>
+<text x="108" y="1152" font-size="19" fill="#793918" font-weight="650" text-anchor="start">107.12M  ·  204.32 MiB   BF16</text>
+<rect x="874" y="1063" width="602" height="108" rx="9" fill="#e2f7f6" stroke="#169c9e" stroke-width="1.7"/>
+<rect x="874" y="1063" width="8" height="108" rx="4" fill="#169c9e" stroke="none" stroke-width="2"/>
+<text x="898" y="1093" font-size="22" fill="#115859" font-weight="700" text-anchor="start">EAR VAE · Audio decoder</text>
+<text x="898" y="1123" font-size="18" fill="#115859" font-weight="500" text-anchor="start">2 temporal Transformer layers and a waveform decoder</text>
+<text x="898" y="1152" font-size="19" fill="#115859" font-weight="650" text-anchor="start">74.05M  ·  282.47 MiB   FP32</text>
+<path d="M382 1172V1207H470" fill="none" stroke="#eb814b" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1197 1172V1207H1090" fill="none" stroke="#169c9e" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="438" y="1183" width="684" height="47" rx="24" fill="#182943" stroke="none" stroke-width="2"/>
+<text x="780" y="1214" font-size="21" fill="white" font-weight="650" text-anchor="middle">1,280 × 720   ·   25 fps   +   44.1 kHz stereo</text>
+<text x="40" y="1271" font-size="17" fill="#536582" font-weight="500" text-anchor="start">Sequence order    Video → audio → text → reference audio → images → videos → padding. A locked first frame occupies video target rows.</text>
+<text x="40" y="1296" font-size="17" fill="#536582" font-weight="500" text-anchor="start">Expert choices may vary by token. The Wan decoder (555.05M / 2.07 GiB) can replace Turbo. Weight sizes exclude activations. Values are rounded.</text>
+</g>
+</svg>

@@ -275,8 +275,8 @@ class JoyAIDataPlane(DuplexDataPlane):
                     continue
                 if action.action is Action.SILENCE or (finished and (not action.text or observation.is_repeat(action))):
                     observation.text_sent = True
-                    # Match JoyVLPolicy: genuine silence resets deduplication;
-                    # suppressing a repeat keeps the last spoken response.
+                    # Genuine silence resets deduplication; suppressing a repeat
+                    # keeps the last spoken response.
                     if observation.state is not None and not observation.is_repeat(action):
                         observation.state.last_response_text = ""
                     # Keep the model's silent decision next to its accepted
