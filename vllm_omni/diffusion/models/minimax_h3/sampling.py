@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
     from .denoise_loop import MiniMaxH3DenoiseBranch
 
+X0Pin = tuple[torch.Tensor, torch.Tensor]
+X0Pins = tuple[X0Pin | None, X0Pin | None]
+
 logger = init_logger(__name__)
 
 
@@ -67,7 +70,8 @@ class MiniMaxH3Model:
 
     With ``grid_sigma_x0``, :meth:`to_denoised` computes ``x_t + sigma * v``, the velocity upcast to fp32, at each
     evaluation's grid sigma instead of converting through the timestep ``1 - sigma``; it cannot be combined with
-    latent ``edits`` (``ValueError``).
+    latent ``edits`` (``ValueError``). ``pins`` gives each stream ``None`` or ``(rows, held)``: the target rows
+    ``rows`` of every grid-sigma x0 are replaced by ``held``. Pins need ``grid_sigma_x0`` (``ValueError``).
     """
 
     def __init__(
@@ -82,10 +86,14 @@ class MiniMaxH3Model:
         attention_sigma_schedule=(),
         attention_schedule_trace: AttentionScheduleTrace | None = None,
         grid_sigma_x0: bool = False,
+        pins: X0Pins | None = None,
     ):
         self.grid_sigma_x0 = bool(grid_sigma_x0)
         if self.grid_sigma_x0 and any(edit is not None for edit in edits):
             raise ValueError("grid-sigma x0 does not support latent edits")
+        if pins is not None and not self.grid_sigma_x0:
+            raise ValueError("x0 pins require grid-sigma x0 (the re-noising sampler)")
+        self.pins = pins
         self.transformer, self.branch, self.rows = transformer, branch, rows
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
@@ -148,13 +156,25 @@ class MiniMaxH3Model:
         """Return each stream's x0 for the target rows of ``prepared`` from the transformer's raw ``velocities``.
 
         Uses the grid sigma under ``grid_sigma_x0``, else the timestep conversion or the stream's latent edit.
+        Under ``grid_sigma_x0`` each stream's pinned rows take their held values; held rows that do not match the
+        pin's row count and the stream's row width raise ``ValueError``.
         """
         rows, model_rows, times = prepared.rows, prepared.model_rows, prepared.times
         if self.grid_sigma_x0:
-            return tuple(
+            x0 = tuple(
                 row.index_select(0, index) + sigma * v.float().index_select(0, index)
                 for row, index, sigma, v in zip(rows, self.indices, prepared.sigmas, velocities, strict=True)
             )
+            for x, pin in zip(x0, self.pins or (None, None), strict=True):
+                if pin is not None:
+                    target, held = pin
+                    if held.shape != (target.numel(), *x.shape[1:]):
+                        raise ValueError(
+                            f"x0 pin of shape {tuple(held.shape)} does not fit {target.numel()} rows "
+                            f"of {tuple(x.shape)}"
+                        )
+                    x.index_copy_(0, target.to(x.device), held.to(device=x.device, dtype=x.dtype))
+            return x0
         return tuple(
             minimax_h3_rf_v_to_x0(
                 row.index_select(0, index),
