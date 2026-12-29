@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.pre_commit import check_buildkite, check_marks, check_tts_adapter, git_baseline
+from tools.pre_commit import check_buildkite, check_marks, check_source_provenance, check_tts_adapter, git_baseline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -408,3 +408,247 @@ def test_forbidden_api_cuda_allowlist(tmp_path, monkeypatch, filename, expected)
 
     assert result.returncode == expected, result.stderr
     assert ("Use the tensor device" in result.stdout) == bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("filename", "step", "expected"),
+    [
+        ("test-ready.yml", "mirror_hardwares: b200_1", "targets B200"),
+        ("test-merge.yml", "command: pytest -m 'B200 and cards_1'", "targets B200"),
+        ("test-merge.yml", "command: pytest -m 'L4 and not B200 and cards_1'", None),
+        ("test-ready.yml", "mirror_hardwares: l4_4, command: pytest -m 'B200 and cards_1'", None),
+        ("test-nightly.yml", "mirror_hardwares: b200_1", None),
+        ("test-ready.yml", "source_file_dependencies: tts_qwen3_tts_function", None),
+        ("test-ready.yml", "source_file_dependencies: vllm_omni/models/", "registered source_file_dependencies"),
+        (
+            "test-ready.yml",
+            "source_file_dependencies: [tts_qwen3_tts_function, missing_key]",
+            "registered source_file_dependencies",
+        ),
+    ],
+)
+def test_buildkite_pipeline_policy(filename, step, expected):
+    source = ("steps: [{key: job, " + step + "}]\n").encode()
+    findings = list(check_buildkite._pipeline_policy_findings(f".buildkite/cuda/{filename}", source))
+
+    assert len(findings) == int(expected is not None)
+    if expected:
+        assert expected in findings[0][2]
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        ("config/config_factory.py", "get_config(model, trust_remote_code=True)", "trust_remote_code"),
+        ("config/config_factory.py", "get_config(model, trust_remote_code=trust_remote_code)", None),
+        ("config/config_factory.py", "get_config(model, trust_remote_code=False)", None),
+        ("config/config_factory.py", "other_api(trust_remote_code=True)", None),
+        ("distributed/omni_connectors/kv_transfer_manager.py", "Shm.SharedMemoryConnector(cfg)", "ConnectorSpec"),
+        ("distributed/omni_connectors/kv_transfer_manager.py", "OmniConnectorFactory.create_connector(spec)", None),
+        ("diffusion/attention/layer.py", "from .backends.sdpa import SDPABackend", "get_attn_backend_for_role"),
+        ("diffusion/attention/layer.py", "from .backends.abstract import AttentionBackend", None),
+    ],
+)
+def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, expected):
+    relative = Path("vllm_omni") / path
+    fixture = tmp_path / relative
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(source + "\n", encoding="utf-8")
+    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1")
+    checker = REPO_ROOT / "tools/pre_commit/check_forbidden_api.py"
+
+    result = subprocess.run(
+        [sys.executable, str(checker), relative.as_posix()], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == int(expected is not None), result.stderr
+    if expected:
+        assert expected in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("filename", "group", "command", "expected"),
+    [
+        ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen3_omni.py::test_run[param]", []),
+        ("test-merge.yml", "E2E Test", "timeout 2m pytest tests/e2e/minimax_h3/test_generate.py", []),
+        ("test-merge.yml", "E2E Test", "pytest tests/e2e/test_qwen_image_21.py tests/e2e/test_lingbot_world.py", []),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "pytest tests/e2e/test_qwen3_omni.py && pytest tests/e2e/test_lingbot_video.py",
+            ["tests/e2e/test_lingbot_video.py"],
+        ),
+        ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen_image.py", ["tests/e2e/test_qwen_image.py"]),
+        ("test-ready.yml", "E2E Test", "X=1 pytest tests/e2e/test_chat.py", ["tests/e2e/test_chat.py"]),
+        ("test-merge.yml", "E2E Test", "env X=1 pytest tests/e2e/test_chat.py", ["tests/e2e/test_chat.py"]),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "if true; then pytest tests/e2e/test_chat.py; else pytest tests/e2e/test_qwen3_omni.py; fi",
+            ["tests/e2e/test_chat.py"],
+        ),
+        (
+            "test-merge.yml",
+            "E2E Test",
+            "X='two words' Y=1 timeout 2m python -m pytest tests/e2e/test_qwen3_omni.py",
+            [],
+        ),
+        ("test-ready.yml", "E2E Test", "echo env X=1 pytest tests/e2e/test_chat.py", []),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "timeout 25m bash -c \"pytest -sv tests/e2e/test_chatterbox.py -m 'core_model and cuda'\"",
+            ["tests/e2e/test_chatterbox.py"],
+        ),
+        (
+            "test-merge.yml",
+            "E2E Test",
+            "bash -c 'setup && pytest tests/e2e/test_chat.py'",
+            ["tests/e2e/test_chat.py"],
+        ),
+        ("test-ready.yml", "E2E Test", "timeout 25m bash -c 'pytest tests/e2e/test_qwen3_omni.py'", []),
+        ("test-merge.yml", "E2E Test", "bash -c 'echo pytest tests/e2e/test_chat.py'", []),
+        ("test-ready.yml", "E2E Test", "pytest tests/", ["tests/"]),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "pytest tests/e2e/test_qwen3_omni.py ${TEST_FILE}",
+            ["${TEST_FILE}"],
+        ),
+        ("test-ready.yml", "E2E Test", "pytest tests/e2e/test_qwen3_omni.py --junitxml ${REPORT}", []),
+        (
+            "test-ready.yml",
+            "E2E Test",
+            "timeout ${DURATION} pytest tests/e2e/test_qwen3_omni.py -m ${MARKS} -k ${SELECTOR} --run-level ${LEVEL}",
+            [],
+        ),
+        ("test-ready.yml", "E2E Test", "pytest -m core_model", ["<no explicit test target>"]),
+        ("test-nightly.yml", "E2E Test", "pytest tests/e2e/test_lingbot_video.py", []),
+        ("test-merge.yml", "Diffusion Test", "pytest tests/e2e/test_lingbot_video.py", []),
+        (
+            "test-merge.yml",
+            "E2E Test",
+            "./.buildkite/common/scripts/run_cov_split.sh --offline tests/e2e/test_qwen3_tts_base.py "
+            "--online tests/e2e/test_qwen3_tts_customvoice.py",
+            [],
+        ),
+        (
+            "test-merge.yml",
+            "E2E Test",
+            "pytest --deselect tests/e2e/test_lingbot_video.py tests/e2e/test_hunyuan_image.py",
+            [],
+        ),
+    ],
+)
+def test_ready_merge_e2e_model_targets(filename, group, command, expected):
+    doc = {"steps": [{"group": f":card_index_dividers: {group}", "steps": [{"key": "e2e", "command": command}]}]}
+    source = check_buildkite.yaml.safe_dump(doc).encode()
+    findings = list(check_buildkite._pipeline_policy_findings(f".buildkite/cuda/{filename}", source))
+
+    assert [message.split(" selects ", 1)[1].split(". Use ", 1)[0] for _, _, message in findings] == [
+        repr(target) for target in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    ("group", "target", "rejected"),
+    [
+        ("E2E Test", "test_minimax_h3_image.py", False),
+        ("E2E Test", "test_chatterbox.py", True),
+        ("Simple Test", "test_chatterbox.py", False),
+    ],
+)
+def test_npu_ready_e2e_model_targets(group, target, rejected):
+    step = {"key": "npu", "commands": [f"pytest -sv tests/e2e/online_serving/{target} -m npu"]}
+    doc = {"steps": [{"group": f":card_index_dividers: {group}", "steps": [step]}]}
+    path = ".buildkite/npu/test-npu-ready.yml"
+    findings = list(check_buildkite._pipeline_policy_findings(path, check_buildkite.yaml.safe_dump(doc).encode()))
+
+    assert [key for _, key, _ in findings] == ([f"{path}:npu:tests/e2e/online_serving/{target}"] if rejected else [])
+
+
+@pytest.mark.parametrize(
+    ("source", "conflict"),
+    [
+        ('@hardware_test(res={"cuda": ["L4", "H100"]})\ndef test_case(): pass', True),
+        (
+            "pytestmark = [pytest.mark.core_model]\n"
+            'pytestmark += hardware_marks(res={"cuda": "H100"})\n'
+            '@hardware_test(res={"cuda": "L4"})\ndef test_case(): pass',
+            True,
+        ),
+        (
+            'pytestmark = hardware_marks(res={"cuda": "H100"})\n'
+            '@hardware_test(res={"cuda": "L4"})\ndef test_case(): pass',
+            True,
+        ),
+        (
+            '@hardware_test(res={"cuda": "H100"})\n'
+            "class TestCases:\n"
+            '    @pytest.mark.parametrize("case", [pytest.param(1, marks=hardware_marks(res={"cuda": "L4"}))])\n'
+            "    def test_case(self, case): pass",
+            True,
+        ),
+        (
+            '@pytest.mark.parametrize("case", [pytest.param(1, marks=hardware_marks(res={"cuda": ["L4", "H100"]}))])\n'
+            "def test_case(case): pass",
+            True,
+        ),
+        ('@hardware_test(res={"cuda": "L4"})\ndef test_case(): pass', False),
+        ('@hardware_test(res={"cuda": "H100"})\ndef test_case(): pass', False),
+        (
+            '@pytest.mark.parametrize("case", ['
+            'pytest.param(1, marks=hardware_marks(res={"cuda": "L4"})), '
+            'pytest.param(2, marks=hardware_marks(res={"cuda": "H100"}))])\n'
+            "def test_case(case): pass",
+            False,
+        ),
+    ],
+)
+def test_l4_h100_are_mutually_exclusive_per_item(source, conflict):
+    expected = [check_marks.CONFLICTING_CUDA_SKU_MARKERS] if conflict else []
+    assert check_marks.hardware_contract_errors(source) == expected
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ('hf_config.architectures = ["Example"]', 1),
+        ('setattr(hf_config, "architectures", ["Example"])', 1),
+        ("del hf_config.architectures", 1),
+        ("return hf_config.architectures", 0),
+        ('cloned = copy(hf_config)\n    cloned.architectures = ["Example"]', 0),
+    ],
+)
+def test_shared_config_is_read_only(tmp_path, monkeypatch, statement, expected):
+    path = Path("vllm_omni/config/pipeline_registry.py")
+    fixture = tmp_path / path
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(f"def resolve_pipeline_config(key, hf_config):\n    {statement}\n", encoding="utf-8")
+    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1")
+    result = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "tools/pre_commit/check_forbidden_api.py"), path.as_posix()],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == expected, result.stderr
+    assert ("Modify a local copy" in result.stdout) == bool(expected)
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        ("vllm_omni/model/example_vendored.py", 'print("example")\n', True),
+        ("vllm_omni/model/vendor/impl.py", "# Vendored from owner/repo/src/impl.py @ v1.2\npass\n", False),
+        ("vllm_omni/model/vendored/impl.py", '"""Vendored from owner/repo/src/impl.py @ abc123"""\npass\n', False),
+        ("vllm_omni/model/speech_vendored/impl.py", "# Vendored from owner/repo/src/impl.py\npass\n", True),
+        ("vllm_omni/model/vendor/impl.py", "pass\n# Vendored from owner/repo/src/impl.py @ v1.2\n", True),
+        ("vllm_omni/model/vendor/__init__.py", "", False),
+        ("vllm_omni/model/impl.py", "pass\n", False),
+    ],
+)
+def test_vendored_source_provenance(path, source, expected):
+    assert bool(list(check_source_provenance._findings(path, source.encode()))) is expected

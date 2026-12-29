@@ -33,6 +33,11 @@ class MUSAOmniPlatform(OmniPlatform, MUSAPlatformBase):
         return "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker"
 
     @classmethod
+    def is_graph_capturing(cls) -> bool:
+        is_capturing = getattr(getattr(torch, "musa", None), "is_current_stream_capturing", None)
+        return callable(is_capturing) and bool(is_capturing())
+
+    @classmethod
     def has_flash_attn_package(cls) -> bool:
         from vllm_omni.diffusion.attention.backends.utils.fa import is_flash_attn_installed
 
@@ -161,16 +166,6 @@ class MUSAOmniPlatform(OmniPlatform, MUSAPlatformBase):
     def synchronize(cls) -> None:
         """Synchronize all MUSA operations."""
         torch.musa.synchronize()
-
-    @classmethod
-    def record_device_event(cls) -> torch.Event | None:
-        try:
-            event = torch.musa.Event()
-            event.record()
-            return event
-        except Exception:
-            logger.warning("Failed to record MUSA device event for cross-stream sync")
-            return None
 
     @classmethod
     def get_free_memory(cls, device: torch.device | None = None) -> int:

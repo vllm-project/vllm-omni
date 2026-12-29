@@ -720,11 +720,14 @@ def test_draft_verification_at_forced_rows_with_the_rejection_kernels():
         logits[1:, _EOS] = float("-inf")
         return logits
 
+    # Greedy target: a draft is accepted only if it is the row's argmax.
+    # SamplingStates keeps draft_temperature as the same buffer as temperature at scale 1.0.
+    temperature = SimpleNamespace(gpu=torch.zeros(8, device=dev))
     sampler = SimpleNamespace(
         req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=prefill_len), device=dev, max_num_reqs=8),
         sampling_states=SimpleNamespace(
-            # Greedy target: a draft is accepted only if it is the row's argmax.
-            temperature=SimpleNamespace(gpu=torch.zeros(8, device=dev)),
+            temperature=temperature,
+            draft_temperature=temperature,
             seeds=SimpleNamespace(gpu=torch.zeros(8, dtype=torch.int64, device=dev)),
             max_num_logprobs=lambda idx: NO_LOGPROBS,
         ),
@@ -799,7 +802,7 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
         assert talker.mrv2_custom_sampler(sampler) == ("talker-sampler", None)
 
 
-def test_drafter_loading_finds_the_codec_table_and_no_head(mocker):
+def test_drafter_loading_finds_the_codec_table_and_no_head():
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     talker = object.__new__(MiniCPMO45OmniTTSForConditionalGeneration)
@@ -812,8 +815,7 @@ def test_drafter_loading_finds_the_codec_table_and_no_head(mocker):
     assert not hasattr(view, "lm_head")
     # The MRv2 EAGLE / DFlash / DSpark loaders look both up with these helpers.
     assert eagle_utils.get_target_lm_head(talker, view) is None
-    # The pinned helper consults in_single_pp_stage() (was get_pp_group()).
-    mocker.patch.object(eagle_utils, "in_single_pp_stage", return_value=True)
+    # The pinned helper shares the target embedding without consulting the PP group.
     draft = torch.nn.Module()
     draft.model = torch.nn.Module()
     draft.model.embed_tokens = torch.nn.Embedding(10, 4)

@@ -98,6 +98,62 @@ def _leaves(steps: list) -> list[dict]:
     return leaves
 
 
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("models/cosmos3/test_cosmos3_strategy_parallel_compile.py", [(2, "l4_2"), (4, "l4_4")]),
+        ("models/minimax_h3/test_adaln_cache_device.py", [(1, "l4_1"), (2, "l4_2")]),
+        ("models/sana_wm/test_reverse_delta_scan.py", [(1, "l4_1")]),
+        ("attention/test_sparse_ulysses.py", [(2, "l4_2")]),
+        ("models/cosmos3/test_cosmos3_sparse_ulysses.py", [(1, "h100_1"), (2, "h100_2")]),
+        ("models/minimax_h3/test_minimax_h3_strategy_ulysses.py", [(2, "l4_2")]),
+        ("models/minimax_h3/test_minimax_h3_sparse_ulysses.py", [(1, "h100_1")]),
+        ("models/minimax_h3/test_minimax_h3_vae_encoder_fusion_cuda.py", [(1, "h100_1"), (2, "h100_2")]),
+        ("attention/test_flashinfer_sparse_adapter.py", [(1, "h100_1"), (1, "l4_1")]),
+        ("attention/test_vsa2_cuda.py", [(1, "l4_1")]),
+    ],
+)
+def test_ready_diffusion_cases_run_once_on_matching_gpus(path: str, expected: list[tuple[int, str]]) -> None:
+    target = Path("tests/diffusion") / path
+    assert target.is_file()
+    ready = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    filtered = filter_pipeline_by_source_dependencies(ready, [target.as_posix()], pipeline_path=READY)
+    matches = []
+    for step in _leaves(filtered["steps"]):
+        for command in step["commands"]:
+            if "pytest " not in command or "tests/diffusion/" not in command:
+                continue
+            argv = shlex.split(command)
+            if not any(arg.startswith("tests/") and target.is_relative_to(arg) for arg in argv):
+                continue
+            selector = argv[argv.index("-m") + 1]
+            for count in (1, 2, 4):
+                if _file_matches_marker(target, f"({selector}) and cards_{count}"):
+                    matches.append((count, step["mirror_hardwares"]))
+    assert sorted(matches) == expected
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        ("vllm_omni/diffusion/models/cosmos3/transformer_cosmos3.py", True),
+        ("vllm_omni/diffusion/models/minimax_h3/ops/vae/dispatch.py", True),
+        ("vllm_omni/diffusion/attention/block_sparse.py", True),
+        ("vllm_omni/diffusion/distributed/parallel_state.py", True),
+        ("vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py", False),
+        ("vllm_omni/diffusion/models/sana_wm/sana_wm_transformer.py", False),
+        ("tests/diffusion/attention/test_sparse_ulysses.py", False),
+    ],
+)
+def test_dual_h100_model_dependencies(changed: str, expected: bool) -> None:
+    ready = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    filtered = filter_pipeline_by_source_dependencies(ready, [changed], pipeline_path=READY)
+    assert (
+        any(step.get("label") == "Diffusion · Model Test with 2*H100" for step in _leaves(filtered["steps"]))
+        is expected
+    )
+
+
 def test_source_filter_does_not_plan_cuda_shards() -> None:
     """AMD nightly filtering imports this uploader and must not plan shards."""
     document = {
