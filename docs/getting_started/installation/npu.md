@@ -32,7 +32,7 @@ vLLM-Omni supports NPU through the vLLM Ascend Plugin (vllm-ascend). This is a c
 
     --8<-- "docs/getting_started/installation/npu/npu.inc.md:installation-main"
 
-### Optional Qwen-Image-2.1 BF16 MegaKernel
+### Optional Qwen-Image-2.1 BF16 MonoKernel
 
 A normal install, including `python -m pip install -e .`, skips CATLASS.
 You can run the regular model immediately. To develop the optional kernel,
@@ -41,12 +41,13 @@ at commit `41bf90da655bba3c66d0acd7e00abe33960ecfd6`, including FlashAttention
 example 23. From the root of your editable vLLM-Omni checkout, run
 
 ```bash
+source /usr/local/Ascend/cann/set_env.sh
 export CATLASS_ROOT=/path/to/catlass
-python tools/build_megakernel.py qwen_image_21:bf16
+python tools/build_monokernel.py qwen_image_21:bf16
 ```
 
 Repeat the same command after editing native code. CMake reuses
-`build/megakernel/qwen21_block/` and prefers Ninja when available.
+`build/monokernel/qwen21_block/` and prefers Ninja when available.
 The block compiles as a single translation unit. Changing an included
 header such as `gemm.hpp` rebuilds the block. Edits to Python or unrelated
 headers skip native compilation. The tool puts `libqwen21_block.so` next
@@ -58,31 +59,36 @@ To package the kernel in a platform wheel instead, use the same
 
 ```bash
 VLLM_OMNI_TARGET_DEVICE=npu \
-VLLM_OMNI_BUILD_MEGAKERNELS=qwen_image_21:bf16 \
+VLLM_OMNI_BUILD_MONOKERNELS=qwen_image_21:bf16 \
 python -m pip wheel . --no-deps
 ```
 
 The same variables work with `pip install .` and `pip install -e .`.
 The build selector accepts comma-separated targets. The only registered
 target is currently `qwen_image_21:bf16`. Unknown targets and missing
-build prerequisites fail the requested build. The block includes its GEMM
-and attention code, supports variable image sizes and skips the standalone
-linear library. Installing an existing wheel never invokes the compiler.
+build prerequisites fail the requested build. One library handles all
+supported image sizes. Installing a prebuilt wheel never runs the compiler.
 
-Configure every worker before constructing the transformer. Keep the
-default attention configuration.
+Enable the split plan for Qwen-Image-2.1-Turbo with the default attention
+configuration. Set `MODEL` to the checkpoint directory.
 
-```python
-od_config.enforce_eager = True
-od_config.extras["qwen_image_21_megakernel"] = True
+```bash
+vllm serve "$MODEL" --omni --enforce-eager --monokernel
 ```
 
-Omit the runtime setting to keep the regular model path even with the
-library installed. When explicitly enabled on NPU, a missing or incompatible
-library fails model initialization with the build command. All sequence-parallel
-ranks must have the library. Inference never triggers compilation.
+The default plan is `catlass_split`. To select it explicitly, append
+`--additional-config '{"monokernel_plan":"catlass_split"}'`.
+In Python, set `od_config.enforce_eager = True` and
+`od_config.monokernel = True` before constructing the model.
 
-This experimental path requires Ascend 910B with at least 20 Cube and 40
-Vector cores, batch size 1, TP1 and static BF16 weights. Packing 32 layers
-needs about 13 GiB of additional memory per rank, plus workspace. Prefill,
-LoRA, offload, quantization and unsupported hardware use the regular path.
+Omit both the switch and plan name to run ordinary inference. An explicit
+request with an unknown plan, incompatible static configuration, or missing
+library on any worker fails during model initialization. Inference never
+invokes a compiler. All sequence-parallel ranks need the same library.
+
+Use Ascend 910B with at least 20 Cube and 40 Vector cores, batch size 1,
+TP1 and static BF16 weights. Packing 32 layers costs about 13 GiB per
+rank plus workspace. Disable LoRA, offload, quantization and cache
+acceleration. Step 0 computes prefix KV on the regular path. Eligible
+decode layers run pre-attention, CATLASS FlashAttention and post-attention
+on one stream. Single-device masked decode uses the regular path.

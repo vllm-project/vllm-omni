@@ -195,17 +195,15 @@ tracing. Errors from the operator propagate.
 ## Qwen-Image-2.1 decode on Ascend
 
 The [optional CATLASS build](../../../getting_started/installation/npu.md)
-provides a BF16 block library. Workers also opt in through
-`extras["qwen_image_21_megakernel"]`. Prefill populates the same per-layer
-prefix KV cache as regular execution. Only eligible eager decode bypasses
-the block loop. The regular path passes the entire layer cache list to each
-block so a Cache-DiT wrapper can drive the stack. The model drops packed
-projection weights on reload, sleep or detection of dynamic LoRA wrappers.
-Request geometry owns RoPE, metadata and workspace.
-When explicitly enabled on NPU, workers validate the shared library during
-model construction. If any sequence-parallel rank cannot load the required
-entry points, all ranks fail with instructions to build the library.
-The hardware check at decode still lets ranks fall back together.
+provides the BF16 `catlass_split` plan. Use `--monokernel --enforce-eager`
+to enable it. The model selects its executor once, checks the library on
+every worker, and asks the executor for a callable on each decode pass.
+Prefill creates the original prefix KV cache. If the executor returns
+`None`, the regular block loop runs. This preserves the layer cache list
+used by Cache-DiT. Single-device split decode submits pre-attention,
+FlashAttention and post-attention in order on one stream. Request geometry
+owns RoPE, metadata and workspace. The model drops packed weights on
+reload, sleep or detection of dynamic LoRA wrappers.
 
 ## Weight reloading
 

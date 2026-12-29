@@ -1163,6 +1163,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     diffusion_kv_cache_skip_step_indices: set[int] | None = None
     diffusion_kv_cache_skip_layer_indices: set[int] | None = None
     moe_backend: str = "auto"
+    monokernel: bool = False
     linear_backend: str = "auto"
     force_cutlass_fp8: bool = False
     diffusion_flashinfer_autotune: bool | None = None

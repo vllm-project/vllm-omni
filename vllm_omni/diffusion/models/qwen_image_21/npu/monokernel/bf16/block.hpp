@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+#pragma once
+
+#include "monokernel/primitives/attention.hpp"
+#include "monokernel/primitives/norm.hpp"
+#include "monokernel/fused/qkv_norm_rope.hpp"
+#include "monokernel/fused/gate_up_swiglu.hpp"
+#include "monokernel/fused/proj_residual_norm.hpp"
+
+namespace q21 {
+using namespace omni::npu;
+constexpr uint32_t Heads = 32;
+constexpr uint32_t H = Heads * 128;
+constexpr uint32_t Expansion = 3;
+struct Meta {
+    uint32_t indices[H + 64];
+    AttentionMeta attention;
+};
+
+template <uint32_t H>
+CATLASS_DEVICE void write_heads(AscendC::LocalTensor<BF> src, GM_ADDR dst, GM_ADDR send, uint32_t token,
+                                uint32_t side, uint32_t m, uint32_t peers, uint32_t chunks) {
+    if (!peers) {
+        AscendC::DataCopy(gm(dst)[token * H], src, H);
+    } else {
+        uint32_t width = H / (peers * chunks);
+        for (uint32_t rank = 0; rank < peers; ++rank)
+            for (uint32_t c = 0; c < chunks; ++c) {
+                uint32_t row = ((c * peers + rank) * 3 + side) * m + token;
+                AscendC::DataCopy(gm(send)[row * width], src[(rank * chunks + c) * width], width);
+            }
+    }
+    fence();
+}
+
+struct QkvOutput {
+    GlobalPtr q, k, v, prefixK, prefixV;
+    uint32_t p, m, peers, chunks;
+
+    CATLASS_DEVICE void store(AscendC::LocalTensor<BF> src, uint32_t token, uint32_t side) const {
+        GM_ADDR dest = side == 0 ? q : (side == 1 ? k : v);
+        write_heads<H>(src, dest, q, token + (side == 0 ? 0 : p), side, m, peers, chunks);
+    }
+
+    CATLASS_DEVICE void copy_prefix() const {
+        RowOps<H> r;
+        for (uint32_t i = AscendC::GetBlockIdx(); i < p; i += stride()) {
+            AscendC::DataCopy(r.staging, gm(prefixK)[i * H], H);
+            fence();
+            AscendC::DataCopy(gm(k)[i * H], r.staging, H);
+            fence();
+            AscendC::DataCopy(r.staging, gm(prefixV)[i * H], H);
+            fence();
+            AscendC::DataCopy(gm(v)[i * H], r.staging, H);
+            fence();
+        }
+    }
+};
+
+CATLASS_DEVICE void pre_attention(uint32_t m, uint32_t p, GM_ADDR x, GM_ADDR wQkv, GM_ADDR normQ,
+                                  GM_ADDR normK, GM_ADDR scale1, GM_ADDR rope, GM_ADDR prefixK,
+                                  GM_ADDR prefixV, GM_ADDR meta, GM_ADDR h, GM_ADDR q, GM_ADDR k, GM_ADDR v,
+                                  bool normalized, uint32_t peers, uint32_t chunks) {
+    GM_ADDR qkv = h + 2ULL * m * H;
+    if (!normalized) {
+        if constexpr (g_coreType == AscendC::AIV) {
+            norm_scale<H>(x, scale1, h, m);
+        }
+        from_vector();
+    }
+    QkvOutput output{q, k, v, prefixK, prefixV, p, m, peers, chunks};
+    if constexpr (g_coreType == AscendC::AIV) {
+        if (p)
+            output.copy_prefix();
+    }
+    QkvNormRope<Heads, QkvOutput>{qkv, normQ, normK, rope, meta, output}.run(h, wQkv, m);
+}
+
+CATLASS_DEVICE void post_attention(uint32_t m, GM_ADDR x, GM_ADDR attn, GM_ADDR wOut, GM_ADDR wGate,
+                                   GM_ADDR wUp, GM_ADDR wDown, GM_ADDR gate1, GM_ADDR scale2, GM_ADDR gate2,
+                                   GM_ADDR h, GM_ADDR y, GM_ADDR nextScale) {
+    const uint64_t slab = 2ULL * m * H;
+    GM_ADDR proj = h + slab;
+    GM_ADDR gate = h + slab;
+    GM_ADDR up = gate + Expansion * slab;
+    ProjectionResidual<H>{proj, x, gate1, y, scale2, h}.run(attn, wOut, m, H);
+    GateUpSwiGLU<H, Expansion * H, H>{gate, up}.run(h, wGate, wUp, m);
+    ProjectionResidual<H>{h, y, gate2, y, nextScale, h}.run(gate, wDown, m, Expansion * H);
+}
+} // namespace q21

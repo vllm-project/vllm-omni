@@ -1238,6 +1238,7 @@ class OmniDiffusionConfig:
 
     # Reuse upstream kernel selection; "auto" preserves platform defaults.
     moe_backend: str = "auto"
+    monokernel: bool = False
     linear_backend: str = "auto"
 
     # Compilation

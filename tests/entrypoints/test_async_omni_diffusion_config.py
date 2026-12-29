@@ -392,6 +392,22 @@ def test_default_stage_config_whitelist_none_fallback():
     assert terminal.enforce_eager is False
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_serve_cli_monokernel_config(enabled):
+    parser = TrackingArgumentParser()
+    OmniServeCommand().subparser_init(parser.add_subparsers(dest="command"))
+    argv = ["serve", "Qwen/Qwen-Image-2.1-Turbo", "--omni", "--enforce-eager"]
+    if enabled:
+        argv.extend(["--monokernel", "--additional-config", '{"monokernel_plan":"catlass_split"}'])
+    args = parser.parse_args(argv)
+    stage = StageConfigFactory.create_default_diffusion(args.get_explicit_kwargs_dict())[0]
+    terminal = _terminal_config(stage)
+    assert terminal.monokernel is enabled
+    assert terminal.enforce_eager is True
+    if enabled:
+        assert terminal.additional_config["monokernel_plan"] == "catlass_split"
+
+
 def test_serve_cli_accepts_ulysses_mode():
     """Ensure diffusion serve CLI exposes ulysses_mode and wires it to parallel_config."""
     parser = TrackingArgumentParser()

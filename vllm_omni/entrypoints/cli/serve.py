@@ -406,6 +406,15 @@ class OmniServeCommand(CLISubcommand):
             title="OmniConfig", description="Configuration for vLLM-Omni multi-stage and diffusion models."
         )
 
+        # Keep the upstream option when available. Older vLLM parsers
+        # do not define it, but the diffusion executor can still use it.
+        if "--monokernel" not in serve_parser._option_string_actions:
+            omni_config_group.add_argument(
+                "--monokernel",
+                action="store_true",
+                default=False,
+                help="Enable the model's specialized MonoKernel decode path.",
+            )
         omni_config_group.add_argument(
             "--omni",
             action="store_true",
