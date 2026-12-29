@@ -3054,7 +3054,6 @@ def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monk
     reqs.num_computed_prefill_tokens = np.array([3, 3, 0])
     reqs.num_computed_tokens.gpu = torch.tensor([10, 5, 0], dtype=torch.int32)
 
-    # Substitute only the device kernels and unrelated engine services.
     def post_update(slots, computed, _last, _counts, _tokens, _sampled, rejected, starts, *_args):
         computed[slots] += starts.diff() - rejected
 
@@ -3101,7 +3100,6 @@ def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monk
         batch.is_prefilling_np = batch_state.is_prefilling_np
         batch.input_ids.copy_(torch.arange(batch.num_tokens) + 10 * len(reads))
         if schedule.scheduled_spec_decode_tokens:
-            # vLLM compacts [4,4,3] to [3,3,3] on CPU, then reallocates on device.
             batch.num_draft_tokens = 4
             batch.query_start_loc.copy_(torch.tensor([0, 2, 6, 9]))
             batch.logits_indices = torch.tensor([0, 1, 2, 3, 4, 5, 8])
@@ -3124,7 +3122,6 @@ def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monk
     first = runner.sample_tokens(None)
     assert writes == [[0, 5, 8]]
 
-    # Reuse the prefill slot for a new request before the first output is materialized.
     state.intermediate_buffer.remove_request(2)
     state.intermediate_buffer.buffers[2] = {"req_id": "c"}
     reqs.req_id_to_index["c"] = reqs.req_id_to_index.pop("prefill")

@@ -188,25 +188,12 @@ def _code_consumes_request_token_spans(code: types.CodeType) -> bool:
 
 
 def _hook_consumes_request_token_spans(hook: Any) -> bool:
-    func = hook.__func__ if isinstance(hook, types.MethodType) else hook
-    if isinstance(func, types.FunctionType) and not hasattr(func, "__wrapped__"):
-        return _code_consumes_request_token_spans(func.__code__)
-    if not callable(hook):
-        return False
-    if isinstance(hook, functools.partial):
-        if hook.keywords and "request_token_spans" in hook.keywords:
-            return False
-        return _hook_consumes_request_token_spans(hook.func)
-    target = inspect.unwrap(hook)
-    if not (inspect.isfunction(target) or inspect.ismethod(target)):
-        call = getattr(target, "__call__", None)
-        if call is None:
-            return True
-        target = inspect.unwrap(call)
-    code = getattr(target, "__code__", None)
-    if not isinstance(code, types.CodeType):
-        return True
-    return _code_consumes_request_token_spans(code)
+    while isinstance(hook, functools.partial):
+        hook = hook.func
+    if not isinstance(hook, (types.FunctionType, types.MethodType)):
+        hook = getattr(type(hook), "__call__", None)
+    code = getattr(hook, "__code__", None)
+    return not isinstance(code, types.CodeType) or _code_consumes_request_token_spans(code)
 
 
 class OmniModelState(DefaultModelState):
@@ -1343,12 +1330,9 @@ class OmniModelState(DefaultModelState):
         rejected = None
         if isinstance(device_offsets, torch.Tensor) and len(device_offsets) > n:
             if num_rejected is not None:
-                # Scalar hooks already need one host read. Include the actual
-                # query boundaries in it, since CPU widths may be upper bounds.
                 snapshot = torch.cat((device_offsets[: n + 1], num_rejected[:n])).cpu().numpy()
                 offsets, rejected = snapshot[: n + 1], snapshot[n + 1 :]
             elif getattr(input_batch, "num_draft_tokens", 0) and len(offsets) > n and offsets[n] < scheduled.sum():
-                # A compacted batch can redistribute the draft budget on device.
                 offsets = device_offsets[: n + 1].cpu().numpy()
         if num_rejected is not None and rejected is None:
             rejected = num_rejected[:n].cpu().numpy()

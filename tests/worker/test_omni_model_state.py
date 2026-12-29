@@ -6,6 +6,7 @@ graph/eager paths with per-request seed independence, async snapshot ownership."
 from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial, wraps
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -2177,7 +2178,6 @@ def test_run_postprocess_excludes_rejected_draft_rows(batched: bool, use_gpu_qsl
     batch.num_scheduled_tokens = [5, 4, 4]
     batch.query_start_loc_np = np.array([0, 5, 9, 13], dtype=np.int32)
     if use_gpu_qsl:
-        # Adaptive verification distributes the budget differently on device.
         batch.num_scheduled_tokens = [5, 5, 5]
         batch.query_start_loc_np = np.array([0, 5, 8, 13], dtype=np.int32)
         batch.query_start_loc = torch.tensor([0, 5, 9, 13], dtype=torch.long)
@@ -2259,11 +2259,12 @@ def test_compacted_speculative_decode_skips_span_read_when_hook_ignores_spans(mo
         observed_spans.append(spans)
         return OmniOutput(text_hidden_states=h, multimodal_outputs={})
 
+    @wraps(cosy.make_omni_output)
     def _delegating_consumer(h: torch.Tensor, **kwargs: object) -> OmniOutput:
         return _consume_dict(h, kwargs)
 
     state.model = SimpleNamespace(
-        make_omni_output=_delegating_consumer,
+        make_omni_output=partial(_delegating_consumer, request_token_spans=None),
         requires_request_sample_eligibility=False,
         postprocess_requires_multimodal_outputs=False,
     )

@@ -1338,8 +1338,6 @@ def _filter_aligned_pooler_lists(
     return filtered
 
 
-# Only these request-list fields carry token deltas. Other local axes may
-# coincide with the query width, including complete codec histories.
 _REQUEST_TOKEN_ROW_KEYS = frozenset(
     {"codes.mel", "hidden_states.latent", "hidden_states.output", "latent", "latent_input_ids", "latent_positions"}
 )
@@ -1373,8 +1371,6 @@ def _iter_pooler_payloads(
         expected,
         sparse=sparse_index is not None,
     )
-    # A per-frame validity ledger distinguishes token-aligned audio deltas
-    # from cumulative codes.audio snapshots consumed by tail offset.
     meta = fields.get("meta")
     validity = meta.get("codec_frame_valid") if isinstance(meta, dict) else fields.get("meta.codec_frame_valid")
     owned_tensors = _OwnedTensorTracker() if owned_snapshot and num_reqs > 1 else None
@@ -1681,8 +1677,6 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             n = self._num_reqs = input_batch.num_reqs
             starts = getattr(input_batch, "query_start_loc", None)
             if num_rejected_tokens is not None and isinstance(starts, torch.Tensor) and len(starts) > n:
-                # The next step overwrites query_start_loc. Pack on the producer
-                # stream before the copy stream waits, keeping one async D2H.
                 verification = torch.cat((starts[: n + 1], num_rejected_tokens[:n]))
             else:
                 self._query_start_loc_np = input_batch.query_start_loc_np.copy()
@@ -1914,7 +1908,6 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         #   * multimodal_outputs -> wire multimodal_output, which the async_chunk
         #     stage-input processor (e.g. talker2code2wav_async_chunk) reads for codes.
         if self._num_rejected_np is not None and self._query_start_loc_np is not None:
-            # Read the device snapshot only after copy_event.synchronize().
             n = self._num_reqs
             if len(self._query_start_loc_np) > n:
                 self._num_scheduled_tokens = np.diff(self._query_start_loc_np[: n + 1])
