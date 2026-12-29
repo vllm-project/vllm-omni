@@ -6963,17 +6963,6 @@ def test_verl_generate_ready_renders_blocking() -> None:
     assert rendered["env"]["VLLM_ROCM_USE_AITER"] == "0"
 
 
-def test_qwen3_omni_async_perf_renders_after_the_no_async_perf() -> None:
-    """The async perf job waits for the no-async job and still runs when it fails."""
-    no_async = _rendered_ready_step("Qwen3-Omni No-Async-Chunk Perf", AMD_NIGHTLY_PIPELINE)
-    async_chunk = _rendered_ready_step("Qwen3-Omni Async-Chunk Perf", AMD_NIGHTLY_PIPELINE)
-    assert no_async["depends_on"] == "amd-build"
-    assert "allow_dependency_failure" not in no_async
-    assert async_chunk["depends_on"] == no_async["key"]
-    assert async_chunk["allow_dependency_failure"] is True
-    assert no_async["soft_fail"] is async_chunk["soft_fail"] is True
-
-
 @pytest.mark.parametrize(
     ("label", "size"),
     [

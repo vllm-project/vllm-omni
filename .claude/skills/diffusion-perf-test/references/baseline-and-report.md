@@ -56,8 +56,7 @@ baseline check logs a warning and skips comparison.
 
 Check the job command and hardware bucket before calling a row gated.
 The Qwen3-Omni A3 nightly jobs for Seed-TTS and Omni-DuplexEval pass
-`--assert-baseline`. The AMD Qwen3-Omni random jobs use `--require-baseline`,
-which also requires a matching hardware bucket.
+`--assert-baseline`. The AMD Qwen3-Omni dataset jobs also use this flag.
 
 CUDA/NPU ready performance jobs and the MiniCPM-o 4.5 A3 two-card nightly
 job currently have no configured baseline, so the flag only enables the check
