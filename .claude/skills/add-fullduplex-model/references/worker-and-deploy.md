@@ -1,6 +1,6 @@
-# Model Runner V2 (`worker_v2/`), Streaming Isolation & Deploy YAML
+# Model Runner V2 (`worker/`), Streaming Isolation & Deploy YAML
 
-This reference covers worker-side Stage 0/1/2 hooks on Model Runner V2 (`vllm_omni/worker_v2/`), resumable request handling, multi-session state isolation, deploy YAML configuration, replica placement, and process mode.
+This reference covers worker-side Stage 0/1/2 hooks on Model Runner V2 (`vllm_omni/worker/`), resumable request handling, multi-session state isolation, deploy YAML configuration, replica placement, and process mode.
 
 ## 1. Resumable vs Ephemeral Scheduler Lifecycles
 
@@ -23,9 +23,9 @@ FINISHED                    (KV released; on_requests_finished() fired on all st
 **Preemption rule (`recompute_preemption="fail"`)**:
 - Whenever Stage 0 maintains worker-local streaming encoder, audio latent, or recurrent state that cannot be reconstructed by recomputing placeholder `prompt_token_ids`, declare `recompute_preemption="fail"` on `StagePipelineConfig` (`vllm_omni/config/stage_config.py`).
 
-## 2. Stage 0 MRv2 Hooks (`vllm_omni/worker_v2/`)
+## 2. Stage 0 MRv2 Hooks (`vllm_omni/worker/`)
 
-V2 is the only LLM runner on vLLM 0.34. While `vllm_omni/worker/` still holds shared helpers (`base.py`, `sparse_audio.py`, etc.), all AR/Generation stage execution runs through `vllm_omni/worker_v2/omni_model_runner.py`, `omni_ar_model_runner.py`, and `model_states/omni_model_state.py`.
+The stage workers, shared helpers and Model Runner V2 implementations live in `vllm_omni/worker/`. See `omni_model_runner.py`, `omni_ar_model_runner.py`, `omni_generation_model_runner.py` and `model_states/omni_model_state.py` for execution hooks.
 
 ### Real MRv2 Per-Step Execution Order
 

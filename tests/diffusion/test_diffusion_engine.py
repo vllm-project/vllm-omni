@@ -1546,3 +1546,121 @@ class TestPreTokenizedPromptCustomPipelines:
         )
 
         assert len(engine.scheduler._waiting_queue) == 1
+
+
+@pytest.mark.cpu
+def test_denoise_graph_warmup_profiles_submit_text_only_requests(monkeypatch):
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(
+        diffusion_use_graph=True,
+        enforce_eager=False,
+        diffusion_graph_release_after_denoise=False,
+    )
+    requests = []
+    monkeypatch.setattr(diffusion_engine_module, "pipeline_supports", lambda *_: True)
+
+    def submit(request):
+        requests.append(request)
+        return SimpleNamespace(error=None)
+
+    engine.add_req_and_wait_for_response = submit
+    engine.collective_rpc = lambda **_: [True]
+
+    engine._warmup_denoise_graph_profiles(
+        [{"height": 512, "width": 512, "prompt": "a fox"}, {"height": 768, "width": 768}]
+    )
+
+    assert [(r.sampling_params.height, r.sampling_params.width) for r in requests] == [(512, 512), (768, 768)]
+    assert [r.prompt["prompt"] for r in requests] == ["a fox", "a photo"]
+    assert all(r.sampling_params.num_inference_steps == 2 and r.is_dummy_run() for r in requests)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "profiles",
+    [[], [{"height": 0, "width": 512}], [{"height": 512, "width": True}], [{}] * 3],
+)
+def test_denoise_graph_warmup_rejects_invalid_profiles(monkeypatch, profiles):
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(
+        diffusion_use_graph=True,
+        enforce_eager=False,
+        diffusion_graph_release_after_denoise=False,
+    )
+    monkeypatch.setattr(diffusion_engine_module, "pipeline_supports", lambda *_: True)
+    with pytest.raises(ValueError):
+        engine._warmup_denoise_graph_profiles(profiles)
+
+
+@pytest.mark.cpu
+def test_denoise_graph_warmup_profiles_are_rejected_before_workers_start(monkeypatch):
+    od_config = SimpleNamespace(
+        diffusion_use_graph=False,
+        enforce_eager=False,
+        diffusion_graph_release_after_denoise=False,
+        additional_config={"diffusion_graph_warmup_profiles": [{"height": 512, "width": 512}]},
+    )
+    monkeypatch.setattr(diffusion_engine_module, "pipeline_supports", lambda *_: True)
+
+    def start_workers(*_args, **_kwargs):
+        raise AssertionError("workers started before the graph warmup profiles were validated")
+
+    monkeypatch.setattr(DiffusionEngine, "_init_executor", start_workers)
+    with pytest.raises(ValueError, match="requires diffusion_use_graph"):
+        DiffusionEngine(od_config)
+
+
+@pytest.mark.cpu
+def test_denoise_graph_warmup_rejects_capture_fallback(monkeypatch):
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(
+        diffusion_use_graph=True, enforce_eager=False, diffusion_graph_release_after_denoise=False
+    )
+    monkeypatch.setattr(diffusion_engine_module, "pipeline_supports", lambda *_: True)
+    engine.add_req_and_wait_for_response = lambda _: SimpleNamespace(error=None)
+    engine.collective_rpc = lambda **_: [False]
+    with pytest.raises(RuntimeError, match="did not leave a graph"):
+        engine._warmup_denoise_graph_profiles([{"height": 512, "width": 512}])
+
+
+@pytest.mark.parametrize(
+    ("enable_mixfusion", "streaming_output", "expected"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["enable_mixfusion", "streaming_output", "request_execution"],
+)
+def test_step_execution_is_final_before_executor_init(
+    monkeypatch: pytest.MonkeyPatch, enable_mixfusion: bool, streaming_output: bool, expected: bool
+) -> None:
+    """Workers mount MixFusion from ``od_config.step_execution`` at model load, so the
+    engine must apply both step-execution upgrades before it creates the executor."""
+    od_config = SimpleNamespace(
+        model_class_name="QwenImagePipeline",
+        custom_pipeline_args=None,
+        enable_mixfusion=enable_mixfusion,
+        streaming_output=streaming_output,
+        step_execution=False,
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        max_num_seqs=1,
+    )
+    seen: list[bool] = []
+
+    class _StopError(Exception):
+        pass
+
+    def _record(self, config) -> None:
+        seen.append(config.step_execution)
+        raise _StopError
+
+    for name in ("get_diffusion_post_process_func", "get_diffusion_pre_process_func"):
+        monkeypatch.setattr(diffusion_engine_module, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(diffusion_engine_module, "supports_pre_tokenized_prompt_ids", lambda config: False)
+    monkeypatch.setattr(diffusion_engine_module, "supports_mixfusion", lambda config: True)
+    monkeypatch.setattr(diffusion_engine_module, "resolve_pipeline_cls", lambda config: object)
+    monkeypatch.setattr(diffusion_engine_module, "supports_step_execution", lambda cls: True)
+    monkeypatch.setattr(diffusion_engine_module, "supports_request_batch", lambda config: False)
+    monkeypatch.setattr(DiffusionEngine, "_init_executor", _record)
+
+    with pytest.raises(_StopError):
+        DiffusionEngine(od_config)
+
+    assert seen == [expected]

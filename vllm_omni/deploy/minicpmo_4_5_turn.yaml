@@ -16,7 +16,6 @@ platforms:
       - stage_id: 0
         enable_prefix_caching: true
         hf_overrides_defaults: {}
-        additional_config_defaults: {}
         # Keep the turn engine's upstream kernel and compilation defaults.
         kernel_config: {}
         compilation_config: {}
@@ -27,6 +26,16 @@ platforms:
           prompt_lookup_max: 4
       - stage_id: 1
         hf_overrides_defaults: {}
+        additional_config:
+          ar_prefill_admission_min_batch: 4
+          ar_prefill_admission_max_wait_ms: 100
+          ar_prefill_admission_high_load:
+            min_running: 32
+            min_batch: 12
+            max_wait_ms: 150
+      - stage_id: 2
+        env:
+          CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: "50"
   rocm:
     stages:
       - stage_id: 0

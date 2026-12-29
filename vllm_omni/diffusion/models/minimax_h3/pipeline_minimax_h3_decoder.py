@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import ClassVar
 
 import torch
 from torch import nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -28,8 +29,10 @@ from .pipeline_minimax_h3 import (
     _prepare_minimax_h3_video_output,
     get_minimax_h3_post_process_func,
 )
-from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
+from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, resolve_minimax_h3_vae_build_fp32
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
+
+logger = init_logger(__name__)
 
 
 def resolve_minimax_h3_decoder_model_path(
@@ -76,7 +79,10 @@ class MiniMaxH3DecoderPipeline(
     decode_to_mp4 = MiniMaxH3Pipeline.decode_to_mp4
     _decode_video_to_mp4 = MiniMaxH3Pipeline._decode_video_to_mp4
     _component_on_device = MiniMaxH3Pipeline._component_on_device
-    _uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload
+
+    def _uses_manual_component_offload(self, component: nn.Module) -> bool:
+        return self.component_offload or MiniMaxH3Pipeline._uses_manual_component_offload(self, component)
+
     _offload_model_cpu_stage_output = MiniMaxH3Pipeline._offload_model_cpu_stage_output
     _release_stage_cache = MiniMaxH3Pipeline._release_stage_cache
     _is_output_owner_rank = staticmethod(MiniMaxH3Pipeline._is_output_owner_rank)
@@ -84,6 +90,11 @@ class MiniMaxH3DecoderPipeline(
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
         super().__init__()
+        additional_config = od_config.additional_config or {}
+        offline_cfg = additional_config.get("offline_quantization")
+        components = offline_cfg.get("components") if isinstance(offline_cfg, Mapping) else None
+        if isinstance(components, Mapping) and ({"video_vae", "audio_vae"} & components.keys()):
+            raise ValueError("offline H3 VAE overrides require the complete MiniMaxH3Pipeline")
         self.od_config = od_config
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
@@ -91,7 +102,8 @@ class MiniMaxH3DecoderPipeline(
             resolve_minimax_h3_decoder_model_path(str(od_config.model), od_config.revision, od_config.task_type)
         )
         quantization_config = od_config.quantization_config
-        load_device = self.device
+        self.component_offload = "vae" in (od_config.additional_config or {}).get("_h3_staged_components", ())
+        load_device = torch.device("cpu") if self.component_offload else self.device
         if (
             quantization_config is not None
             and od_config.diffusion_offload_config is None
@@ -100,22 +112,30 @@ class MiniMaxH3DecoderPipeline(
         ):
             load_device = torch.device("cpu")
             self._offload_plan = OffloadPlan(on_demand_component_paths=frozenset({"video_vae"}))
+        vae_build_fp32 = resolve_minimax_h3_vae_build_fp32(od_config.additional_config)
+        if vae_build_fp32:
+            logger.info("MiniMax H3 VAE numerics: build_fp32=True")
         self.video_vae = MiniMaxH3VideoVAE(
             str(model_path / "video_vae"),
             device=self.device,
             load_device=load_device,
+            pin_memory=od_config.pin_cpu_memory,
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
-            lightvae_decoder_path=resolve_h3_lightvae_decoder_path(od_config.additional_config),
+            lightvae_decoder_path=resolve_h3_lightvae_decoder_path(additional_config),
             stack_decode_tiles=od_config.vae_stack_tiles,
             quantization_config=quantization_config,
+            build_fp32=vae_build_fp32,
         )
         self.audio_vae = MiniMaxH3AudioVAE(
             str(model_path / "audio_vae"),
             device=self.device,
+            load_device=torch.device("cpu") if self.component_offload else self.device,
+            pin_memory=od_config.pin_cpu_memory,
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
             additional_config=od_config.additional_config,
+            build_fp32=vae_build_fp32,
         )
         self.vae = self.video_vae
         self.weights_sources = []

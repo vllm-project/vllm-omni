@@ -59,6 +59,7 @@ def memory_worker(weight_sharing, monkeypatch, mocker):
         set_current_vllm_config=lambda cfg: nullcontext(),
         init_distributed_environment=mocker.Mock(),
         initialize_model_parallel=mocker.Mock(),
+        warmup_device_communicators=mocker.Mock(),
         _setup_diffusion_worker_proc_title_and_log_prefix=mocker.Mock(),
         init_workspace_manager=mocker.Mock(),
         MemorySnapshot=mocker.Mock(return_value=snapshot),
@@ -163,6 +164,8 @@ def test_shared_stage_memory_envelope_preserves_fixed_kv(weight_sharing, role, k
 
 @pytest.mark.parametrize("manager_mode", ["none", "default", "close_error"])
 def test_loader_handles_are_reused_and_detached_before_release(weight_sharing, monkeypatch, mocker, manager_mode):
+    from vllm_omni.diffusion.weight_management.startup import is_unified
+
     runtime = importlib.import_module(f"{weight_sharing.__name__}.runtime")
     worker = importlib.import_module(f"{weight_sharing.__name__}.worker_session")
     api = importlib.import_module(f"{weight_sharing.__name__}.contracts")
@@ -239,6 +242,7 @@ def test_loader_handles_are_reused_and_detached_before_release(weight_sharing, m
             current_omni_platform=mocker.Mock(current_device=lambda: 0),
             gc=mocker.Mock(),
             get_process_gpu_memory=lambda device: None,
+            is_unified=is_unified,
             _flashinfer_autotune_wanted=mocker.Mock(return_value=False),
             DiffusionLoRAManager=RetainingManager,
             LoRABackend=SimpleNamespace(PEFT="peft"),

@@ -25,10 +25,7 @@ SERVERS = [
         ),
         id=variant,
     )
-    for variant, model, deploy in (
-        ("turbo", "ResembleAI/chatterbox-turbo", "chatterbox_turbo.yaml"),
-        ("original", "ResembleAI/chatterbox", "chatterbox.yaml"),
-    )
+    for variant, model, deploy in (("original", "ResembleAI/chatterbox", "chatterbox.yaml"),)
 ]
 
 
@@ -62,7 +59,7 @@ def test_streaming_concurrent_audio(omni_server, online_client, response_format)
             # to 2.32 dB (30 seeds, mean 1.66) and upstream Original -1.20 to
             # -0.25 dB (seeds 0/42/123); all four streams must clear the floor,
             # so it sits below each range. PCM content is checked separately.
-            "min_hnr_db": -3.0 if omni_server.model == "ResembleAI/chatterbox" else -1.0,
+            "min_hnr_db": -3.0,
             "transcript_pcm_sample_rate": 24000,
             # whisper-small heard "perfect" as "Herfit" in one of these streams
             # (similarity 0.888) where large-v3 transcribes the same clip

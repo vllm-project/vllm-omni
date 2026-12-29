@@ -76,6 +76,7 @@ from vllm_omni.diffusion.mixfusion.packed_attention import (
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionImpl
     from vllm_omni.diffusion.data import AttentionScheduleConfig, OmniDiffusionConfig
 
 logger = init_logger(__name__)
@@ -94,6 +95,12 @@ def _canonical_json(value: object) -> str | object:
         return json.dumps(value, sort_keys=True)
     except TypeError:
         return object()
+
+
+def _schedule_spec(spec: AttentionSpec | BlockSparseAttentionSpec | None) -> AttentionSpec | None:
+    if isinstance(spec, BlockSparseAttentionSpec):
+        raise ValueError("diffusion_attention_schedule does not support block_sparse")
+    return spec
 
 
 def _attention_identity(
@@ -115,7 +122,7 @@ def _attention_identity(
 
 def _promote_marked_paged_default(
     backend_cls: type[AttentionBackend],
-    spec: "AttentionSpec | None",
+    spec: AttentionSpec | BlockSparseAttentionSpec | None,
     *,
     scheduler_paged_kv: bool,
     paged_kv_cache_role: str | None,
@@ -436,6 +443,32 @@ class DiffusionFullAttentionSpec(NativeAttentionSpec):
     non_causal: bool = False
 
 
+def _mask_fallback_for(
+    mask_fallback: AttentionImpl | None,
+    attn_metadata: AttentionMetadata | None,
+    mask_fallback_backend: type[AttentionBackend] | None = None,
+    attention_spec: object | None = None,
+):
+    """The layer's declared mask fallback when this call carries an attn_mask or full_attn_spans, else None."""
+    if mask_fallback is None or attn_metadata is None:
+        return None
+    if attn_metadata.attn_mask is None and attn_metadata.full_attn_spans is None:
+        return None
+    dense_mask = attn_metadata.attn_mask
+    if (
+        dense_mask is not None
+        and dense_mask.ndim == 4
+        and attn_metadata.full_attn_spans is None
+        and mask_fallback_backend is not None
+    ):
+        capability = getattr(mask_fallback_backend, "supports_dense_4d_mask", None)
+        if callable(capability):
+            capability = capability(attention_spec)
+        if capability is False:
+            return None
+    return mask_fallback
+
+
 @dataclass(frozen=True)
 class ScheduleCandidate:
     """A pre-constructed per-profile attention candidate.
@@ -624,6 +657,8 @@ class Attention(nn.Module):
         self.attn_backend: type[AttentionBackend] | None
         self.attention: AttentionImpl | nn.Module
         self.sdpa_fallback: SDPAImpl | None
+        self.mask_fallback: AttentionImpl | None
+        self.mask_fallback_backend: type[AttentionBackend] | None
         if custom_attention is None:
             selected_backend_cls, spec = get_attn_backend_for_role(
                 role=role,
@@ -662,6 +697,15 @@ class Attention(nn.Module):
                 logger.debug("Attention(role=%s) → platform default (%s)", role, self.backend_pref)
 
             if _attention_spec is not None:
+                if getattr(parallel_config, "ring_degree", 1) > 1 and not (
+                    skip_sequence_parallel or self._explicit_cross_contract
+                ):
+                    if (
+                        not isinstance(spec, AttentionSpec)
+                        or spec.backend.upper() not in {"TORCH_SDPA", "FLASH_ATTN"}
+                        or spec != AttentionSpec(backend=spec.backend)
+                    ):
+                        raise ValueError("Ring attention strategies require a plain TORCH_SDPA or FLASH_ATTN preset")
                 validate_strategy_attention(
                     spec,
                     attn_backend_cls,
@@ -745,6 +789,33 @@ class Attention(nn.Module):
                     skip_sequence_parallel=skip_sequence_parallel,
                     allgather_degree=allgather_degree,
                 )
+            # A mask-free backend may name the backend that serves its masked / piecewise calls
+            # (AttentionBackend.get_mask_fallback_backend); _run_local_attention sends them there.
+            self.mask_fallback = None
+            self.mask_fallback_backend = None
+            get_mask_fallback = getattr(attn_backend_cls, "get_mask_fallback_backend", None)
+            mask_fallback_name = get_mask_fallback(spec) if get_mask_fallback is not None else None
+            if mask_fallback_name is not None:
+                from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+
+                mask_backend_cls = DiffusionAttentionBackendEnum[mask_fallback_name].get_class()
+                self.mask_fallback_backend = mask_backend_cls
+                self.mask_fallback = mask_backend_cls.get_impl_cls()(
+                    num_heads=num_heads,
+                    head_size=head_size,
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    num_kv_heads=num_kv_heads,
+                    qkv_layout=qkv_layout,
+                    prefix=prefix,
+                    role=role,
+                    computation=self.computation,
+                )
+                logger.info_once(
+                    "Attention backend %s serves masked and piecewise calls through %s.",
+                    attn_backend_cls.get_name(),
+                    mask_backend_cls.get_name(),
+                )
         else:
             if paged_kv_cache_role is not None:
                 raise ValueError("custom_attention does not support Scheduler-managed paged KV")
@@ -755,6 +826,8 @@ class Attention(nn.Module):
             self.attn_impl_cls = type(custom_attention)
             self.attention = custom_attention
             self.sdpa_fallback = None
+            self.mask_fallback = None
+            self.mask_fallback_backend = None
             logger.debug("Attention(role=%s) → custom kernel=%s", role, type(custom_attention).__name__)
 
         # Backend and head geometry are fixed for the layer. Resolve these
@@ -862,11 +935,12 @@ class Attention(nn.Module):
         # second one. Calibration stamping writes the fallback dict onto the baseline, so only a
         # candidate that carries no calibration of its own (and is stamped from that same fallback)
         # can share it.
+        baseline_spec = _schedule_spec(self.attn_spec)
         baseline_key = (
             cast(type[AttentionBackend], self.attn_backend).get_name(),
             self.backend_explicit,
             self.attn_impl_cls,
-            _canonical_json(self.attn_spec.backend_kwargs() if self.attn_spec is not None else None),
+            _canonical_json(baseline_spec.backend_kwargs() if baseline_spec is not None else None),
             "",
         )
         prepared: dict[tuple, ScheduleCandidate] = {}
@@ -879,6 +953,7 @@ class Attention(nn.Module):
                 role_category=role_category,
                 allow_trtllm_default=allow_trtllm_default,
             )
+            spec = _schedule_spec(spec)
             backend_cls = _promote_marked_paged_default(
                 backend_cls,
                 spec,
@@ -1285,6 +1360,7 @@ class Attention(nn.Module):
             reason = self._cross_backend_limitation(attn_metadata)
             if reason is not None:
                 blocked = self._cross_fallback_blocker(attn_metadata)
+                assert self.sdpa_fallback is not None and self.attn_backend is not None
                 result = self.sdpa_fallback.resolve_execution_path(resolved_context, query, key, value, attn_metadata)
                 return replace(
                     result,
@@ -1292,10 +1368,19 @@ class Attention(nn.Module):
                     path="cross_unsupported" if blocked else "cross_sdpa_fallback",
                     support=CapabilityResult.unsupported(blocked) if blocked else CapabilityResult.unmigrated(reason),
                 )
-        resolver = getattr(self.attention, "resolve_execution_path", None)
+        target = (
+            _mask_fallback_for(
+                getattr(self, "mask_fallback", None),
+                attn_metadata,
+                getattr(self, "mask_fallback_backend", None),
+                getattr(self, "attn_spec", None),
+            )
+            or self.attention
+        )
+        resolver = getattr(target, "resolve_execution_path", None)
         if not callable(resolver):
             return ExecutionPathResult.unmigrated(
-                type(self.attention).__name__,
+                type(target).__name__,
                 resolved_context,
             )
         if parallel_strategy is ParallelStrategy.ULYSSES and isinstance(self.attn_spec, BlockSparseAttentionSpec):
@@ -1368,17 +1453,44 @@ class Attention(nn.Module):
             return 0
         if get_ulysses_mode(default="strict") != "strict":
             return 0
-        if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
+        if query.dim() != 4 or key.shape != query.shape or value.shape != query.shape:
             return 0
-        if query.shape[2] % (sp_group.ulysses_world_size * chunks):
+        groups = sp_group.ulysses_world_size * chunks
+        partitions = attn_metadata.extra.get("qkv_head_partitions", 1) if attn_metadata is not None else 1
+        chunk_sizes = getattr(strategy, "ce_overlap_chunk_sizes", None)
+        if query.shape[0] != partitions:
+            return 0
+        if partitions > 1:
+            if chunk_sizes is not None:
+                return 0
+            if query.device.type != "npu" or partitions != groups or partitions != strategy.qkv_head_partitions:
+                return 0
+            if not all(x.is_contiguous() for x in (query, key, value)):
+                return 0
+        total_heads = query.shape[2] * partitions
+        world = sp_group.ulysses_world_size
+        if chunk_sizes is not None:
+            if query.device.type != "npu" or len(chunk_sizes) != chunks:
+                return 0
+            expected = sum(chunk_sizes)
+            if expected * world != total_heads:
+                logger.warning_once(
+                    "Ulysses chunk sizes %s require %d heads per rank, but this layer has %g "
+                    "(%d heads across %d ranks). Falling back to the standard exchange.",
+                    chunk_sizes,
+                    expected,
+                    total_heads / world,
+                    total_heads,
+                    world,
+                )
+                return 0
+        elif total_heads % groups:
             return 0
         if query.device.type == "npu":
-            # Each extra chunk adds one collective per tensor, and HCCL charges ~0.2 ms of fixed cost
-            # per collective here. Splitting only pays when every chunk's per-peer slice is big enough
-            # to dominate that cost; below the crossover the overlap hides less than it adds.
-            per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
-            if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
-                return 0
+            if chunk_sizes is None:
+                per_peer = query.shape[1] * (total_heads // groups) * query.shape[3]
+                if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
+                    return 0
         elif query.is_cuda and _is_nvidia_cuda():
             pass
         else:
@@ -1426,6 +1538,7 @@ class Attention(nn.Module):
             tuple(query.shape),
             query.dtype,
             chunks,
+            getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         exact = VERDICTS.get(verdict_key)
         if exact is not None:
@@ -1472,6 +1585,7 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
+            chunk_sizes=getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()
@@ -1525,6 +1639,8 @@ class Attention(nn.Module):
                 raise ValueError("Block-sparse attention does not support paged KV or this sequence parallel mode")
             if self._sparse_ulysses_degree > 1 and not sparse_ulysses:
                 raise ValueError("Block-sparse Ulysses requires an active sharded region and initialized Ulysses group")
+        if use_paged_attention and current_omni_platform.is_rocm() and self._effective_kv_cache_dtype() == "fp8":
+            raise NotImplementedError("ROCm FP8 attention is not supported with paged KV")
         if use_paged_attention and not getattr(self.attn_backend, "supports_paged_kv", False):
             backend_name = (
                 self.attn_backend.get_name() if self.attn_backend is not None else type(self.attention).__name__
@@ -1566,6 +1682,10 @@ class Attention(nn.Module):
             output = try_distributed_sparse_attention(self, query, key, value, attn_metadata)
             if output is not None:
                 return output
+        if attn_metadata is not None:
+            reference_kv = attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel")
+            if reference_kv is not None and getattr(reference_kv[0], "packet_io", False):
+                raise ValueError("kv_packet_io requires the MindIE distributed sparse attention path")
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
@@ -1598,7 +1718,8 @@ class Attention(nn.Module):
         post_parallel_ref = (
             attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel") if attn_metadata is not None else None
         )
-        if post_parallel_ref is not None:
+        ref_output_order = None
+        if attn_metadata is not None and post_parallel_ref is not None:
             if not isinstance(post_parallel_ref, tuple) or len(post_parallel_ref) != 3:
                 raise TypeError("minimax_h3_reference_kv_post_parallel must be a (state, layer_index, compact) tuple")
             if self.use_ring:
@@ -1614,30 +1735,47 @@ class Attention(nn.Module):
                 compact=bool(compact),
                 parallel_strategy=strategy.name,
             )
+            layout = attn_metadata.video_layout
+            if layout is not None and layout.pre_rearranged:
+                q_order, kv_order, ref_output_order = state.attention_row_orders(
+                    layout.rf_permutation, bool(compact), query.shape[1] - layout.used_len
+                )
+                query = query.index_select(1, q_order)
+                key = key.index_select(1, kv_order)
+                value = value.index_select(1, kv_order)
+                attn_metadata = replace(
+                    attn_metadata, video_layout=replace(layout, pre_rearranged=False, rf_permutation=())
+                )
 
-        # Scheduler rows describe the logical sequence, while strict Ulysses
-        # may append synthetic tokens solely to make the image shard divisible.
-        # Remove those tokens after the all-to-all and put zero placeholders
-        # back before the reverse all-to-all.
-        paged_sp_padding = 0
-        paged_sp_padding_offset = query.shape[1]
-        if use_paged_attention and strategy is not self._no_parallel_strategy and strategy.name == "ulysses":
+        # Strip synthetic sequence rows after the all-to-all. Restore them
+        # before the reverse all-to-all so every rank has the same shard size.
+        sp_padding = attn_metadata.ulysses_suffix_padding if attn_metadata is not None else 0
+        padding_end = query.shape[1]
+        if sp_padding:
+            # Cosmos3 prepends text keys/values without corresponding queries.
+            # The padding is the same suffix length on each tensor.
+            if strategy.name != "ulysses" or self.use_ring or not 0 < sp_padding < min(query.size(1), key.size(1)):
+                raise ValueError(f"Invalid Ulysses suffix padding {sp_padding} for Q={query.shape}, K={key.shape}")
+            query = query[:, :-sp_padding].contiguous()
+            key = key[:, :-sp_padding].contiguous()
+            value = value[:, :-sp_padding].contiguous()
+        elif use_paged_attention and strategy is not self._no_parallel_strategy and strategy.name == "ulysses":
             forward_ctx = get_forward_context() if is_forward_context_available() else None
-            paged_sp_padding = int(getattr(forward_ctx, "sp_padding_size", 0))
-            if paged_sp_padding:
+            sp_padding = int(getattr(forward_ctx, "sp_padding_size", 0))
+            if sp_padding:
                 joint_len = int(getattr(ctx, "joint_len", 0))
                 joint_strategy = str(getattr(ctx, "joint_strategy", "front"))
-                paged_sp_padding_offset = query.shape[1] - (joint_len if joint_strategy == "rear" else 0)
-                padding_start = paged_sp_padding_offset - paged_sp_padding
+                padding_end = query.shape[1] - (joint_len if joint_strategy == "rear" else 0)
+                padding_start = padding_end - sp_padding
                 if padding_start < 0:
                     raise ValueError(
                         "Paged Ulysses padding exceeds the post-all-to-all sequence: "
-                        f"padding={paged_sp_padding}, sequence={query.shape[1]}"
+                        f"padding={sp_padding}, sequence={query.shape[1]}"
                     )
 
                 def _remove_paged_sp_padding(tensor: torch.Tensor) -> torch.Tensor:
                     return torch.cat(
-                        (tensor[:, :padding_start], tensor[:, paged_sp_padding_offset:]),
+                        (tensor[:, :padding_start], tensor[:, padding_end:]),
                         dim=1,
                     ).contiguous()
 
@@ -1667,7 +1805,7 @@ class Attention(nn.Module):
                     out = self._run_local_attention(query, key, value, attn_metadata)
                 else:
                     state, compact = isolation
-                    assert isolated_dense is not None
+                    assert isolated_dense is not None and self.attn_backend is not None
                     logger.info_once(
                         "MiniMax-H3 isolation attention active: reference=dense_rr, dynamic=%s",
                         self.attn_backend.get_name(),
@@ -1684,9 +1822,12 @@ class Attention(nn.Module):
                         ),
                     )
 
-        if paged_sp_padding:
-            padding_start = paged_sp_padding_offset - paged_sp_padding
-            output_padding = out.new_zeros((out.shape[0], paged_sp_padding, *out.shape[2:]))
+        if ref_output_order is not None:
+            out = out.index_select(1, ref_output_order)
+
+        if sp_padding:
+            padding_start = padding_end - sp_padding
+            output_padding = out.new_zeros((out.shape[0], sp_padding, *out.shape[2:]))
             out = torch.cat((out[:, :padding_start], output_padding, out[:, padding_start:]), dim=1)
 
         if ulysses_sp_padding:
@@ -1811,6 +1952,7 @@ class Attention(nn.Module):
         explicit = self.backend_explicit if backend is None else spec is not None
         if explicit:
             selected = self.attn_backend if backend is None else backend
+            assert selected is not None
             return (
                 f"Explicit backend {selected.get_name()} does not support "
                 f"{self._cross_backend_limitation(attn_metadata, backend=backend, spec=spec)}"
@@ -1838,11 +1980,13 @@ class Attention(nn.Module):
     def _reference_isolation_dense_impl(self) -> AttentionImpl:
         if self.qkv_layout != "BSND":
             raise ValueError("H3 reference isolation requires BSND Q/K/V")
+        if self.attn_backend is None:
+            raise ValueError("H3 reference isolation requires a shared attention backend")
         backend = self.attn_backend.get_name()
         if backend in {"FLASH_ATTN", "SDPA"}:
             return self.attention
         if backend == "RAINFUSION_ATTN":
-            return self.attention.dense_fallback
+            return cast("RainFusionAttentionImpl", self.attention).dense_fallback
         raise ValueError(f"H3 reference isolation does not support backend {backend!r}")
 
     def _run_local_attention(self, query, key, value, attn_metadata):
@@ -1861,7 +2005,19 @@ class Attention(nn.Module):
                 blocked = self._cross_fallback_blocker(attn_metadata, backend=cross_backend, spec=cross_spec)
                 if blocked is not None:
                     raise NotImplementedError(blocked)
+                assert self.sdpa_fallback is not None
                 return self.sdpa_fallback.forward(query, key, value, attn_metadata)
+        if effective_impl is self.attention:
+            # The baseline backend may name a backend for its masked / piecewise calls
+            # (AttentionBackend.get_mask_fallback_backend); schedule candidates do not inherit it.
+            mask_fallback = _mask_fallback_for(
+                getattr(self, "mask_fallback", None),
+                attn_metadata,
+                getattr(self, "mask_fallback_backend", None),
+                getattr(self, "attn_spec", None),
+            )
+            if mask_fallback is not None:
+                return mask_fallback.forward(query, key, value, attn_metadata)
         dense_mask = attn_metadata.attn_mask if attn_metadata is not None else None
         # Piecewise backends honor full_attn_spans ahead of attn_mask and never read the
         # dense mask (e.g. HunyuanImage3, which sends both), so there is nothing to divert.
@@ -1892,6 +2048,8 @@ class Attention(nn.Module):
                     self.backend_explicit if effective_impl is self.attention else effective_spec is not None
                 )
                 paged_kv = self.is_paged_kv_active()
+                if current_omni_platform.is_rocm() and attn_metadata.extra.get("kv_cache_dtype") == "fp8":
+                    raise NotImplementedError("ROCm FP8 attention does not support a dense 4D attn_mask")
                 if backend_explicit or self.sdpa_fallback is None or paged_kv:
                     raise NotImplementedError(
                         f"Attention backend '{backend_name}' does not support a dense 4D attn_mask "
@@ -2043,7 +2201,13 @@ class Attention(nn.Module):
         # Delegate to RingParallelAttention strategy if available
         if self.ring_runner is not None:
             return self.ring_runner.run_attention(
-                query, key, value, attn_metadata, softmax_scale=self.softmax_scale, causal=self.causal
+                query,
+                key,
+                value,
+                attn_metadata,
+                softmax_scale=self.softmax_scale,
+                causal=self.causal,
+                layer_idx=self.layer_idx,
             )
 
         raise RuntimeError("Ring attention is enabled but strategy is not RingParallelAttention")
@@ -2166,7 +2330,9 @@ def validate_attention_schedule_candidates(model: nn.Module, od_config: "OmniDif
         # Construction prepares a candidate for every configured profile, and only from a backend:
         # custom-attention layers never take part in a schedule.
         baseline_backend = cast(type[AttentionBackend], module.attn_backend).get_name()
-        baseline_identity = _attention_identity(module.attn_backend, module.backend_explicit, module.attn_spec)
+        baseline_identity = _attention_identity(
+            module.attn_backend, module.backend_explicit, _schedule_spec(module.attn_spec)
+        )
         for name in profiles:
             record = module._schedule_candidates[name]
             backend_name = record.backend_cls.get_name()

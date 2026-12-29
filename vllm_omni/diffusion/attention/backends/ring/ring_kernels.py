@@ -45,15 +45,30 @@ if HAS_FLASHINFER:
     _LOG2_E = math.log2(math.e)
 
 
+# Device of the flash probe below; a module constant so CPU tests can run the probe.
+_FLASH_PROBE_DEVICE = "xpu"
+
+
 @functools.cache
-def _xpu_has_aten_flash() -> bool:
-    """Whether this torch build has the XPU aten flash SDPA op (it needs SYCL-TLA; some builds lack it)."""
-    q = torch.zeros(1, 1, 16, 64, device="xpu", dtype=torch.bfloat16)
+def _probe_xpu_aten_flash() -> bool:
+    q = torch.zeros(1, 1, 16, 64, device=_FLASH_PROBE_DEVICE, dtype=torch.bfloat16)
     try:
         _scaled_dot_product_flash_attention(q, q, q)
     except RuntimeError:
         return False
     return True
+
+
+@torch.compiler.assume_constant_result
+def _xpu_has_aten_flash() -> bool:
+    """Whether this torch build has the XPU aten flash SDPA op (it needs SYCL-TLA; some builds lack it).
+
+    The ring loop calls this inside the DiT's regional torch.compile. Traced, the probe runs on fake
+    tensors that never raise, so a torch build without the flash op compiled it in and failed at
+    run time. Dynamo evaluates this function eagerly as a constant instead; the marker must sit on a
+    plain function, because Dynamo ignores it on a ``functools.cache`` wrapper and traces through.
+    """
+    return _probe_xpu_aten_flash()
 
 
 def _xpu_sdpa_op_type(
@@ -242,24 +257,24 @@ def flash_attn_forward(
 def fa3_forward(q, k, v, dropout_p, softmax_scale, causal, window_size, softcap, alibi_slopes, return_softmax):
     """FA3 forward pass for inference.
 
-    This optional source-built FA3 fallback supports Hopper GPUs. Dropout is
-    ignored since FA3 is inference-only. Its low-level API
+    This optional source-built FA3 path supports Hopper and SAIL PPU.
+    Dropout is ignored since FA3 is inference-only. Its low-level API
     (``_flash_attn_forward``) always returns the softmax LSE required for Ring
     Attention's correct accumulation.
     """
     assert HAS_FA3, "FA3 is not available"
     assert fa3_fwd_func is not None, "FA3 low-level API (fa3_fwd_func) not available"
 
-    # Low-level API always returns (out, softmax_lse, S_dmask, rng_state)
+    window_left, window_right = window_size or (-1, -1)
     out, softmax_lse, *_ = fa3_fwd_func(
         q,
         k,
         v,
         softmax_scale=softmax_scale,
         causal=causal,
-        window_size_left=window_size[0] if window_size else -1,
-        window_size_right=window_size[1] if window_size else -1,
-        softcap=softcap if softcap else 0.0,
+        window_size_left=window_left,
+        window_size_right=window_right,
+        softcap=softcap or 0.0,
     )
 
     # FA3 softmax_lse is (B, H, S).
