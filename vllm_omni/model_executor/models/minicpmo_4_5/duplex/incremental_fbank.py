@@ -106,7 +106,8 @@ class _IncrementalFbankMixin:
             fe.set_spac_log_norm(dynamic_range_db=8)
         if _has_zero_fbank_layout(self.sample_rate, fe) and not np.any(buffer):
             self._ifb_valid = 0
-            return torch.full((1, 80, len(buffer) // 160), -1.5, dtype=torch.float32, device="cpu")
+            shape = (1, fe.mel_filters.shape[1], len(buffer) // fe.hop_length)
+            return torch.from_numpy(np.full(shape, -1.5, dtype=np.float32))
         return _log_mel(self._ifb_update_power(buffer, fe), self._ifb_mel_filters, fe)
 
     def _ifb_update_power(self, buffer: np.ndarray, fe: Any) -> torch.Tensor:

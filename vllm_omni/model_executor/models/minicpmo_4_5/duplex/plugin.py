@@ -137,6 +137,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "duplex_vision_tile_pixels",
         "duplex_first_append_context_tokens",
         "ref_audio_data",
+        "duplex_default_reference",
         "ref_audio_format",
         "ref_audio_sample_rate_hz",
         "initial_user_text",
@@ -1264,9 +1265,15 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
                 wav_np, sr = await resolve_ref_audio(ref_audio, model_config=model_config)
             else:
                 wav_np, sr = default_ref_audio
+            # torchaudio resampling is CPU work: keep it off the orchestrator loop.
             wav_np = await asyncio.to_thread(normalize_ref_audio, wav_np, int(sr), target_sr=16000)
+            # Preserve the reference waveform used by the checkpoint's prepare().
+            # Its final samples still condition the encoder even when pooling does
+            # not produce another token. Budget the actual encoder output below.
             ref_audio_bytes = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
             runtime_config["ref_audio_data"] = base64.b64encode(ref_audio_bytes).decode("ascii")
+            if default_ref_audio is not None:
+                runtime_config["duplex_default_reference"] = True
             runtime_config["ref_audio_format"] = "pcm_f32le"
             runtime_config["ref_audio_sample_rate_hz"] = 16000
             ref_sample_count = len(wav_np)

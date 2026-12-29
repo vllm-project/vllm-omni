@@ -127,6 +127,7 @@ async def test_audio_session_uses_the_model_bundled_reference_audio(monkeypatch,
 
     assert calls == [("openbmb/MiniCPM-o-4_5", "main")]
     assert read_calls == [str(ref_path)]
+    assert runtime["duplex_default_reference"] is True
     assert runtime["ref_audio_sample_rate_hz"] == 16_000
     audio = np.frombuffer(base64.b64decode(runtime["ref_audio_data"]), dtype=np.float32)
     assert audio.tolist() == [2.0] * 1600
@@ -196,6 +197,7 @@ async def test_explicit_reference_audio_uses_media_connector_and_skips_model_def
     )
     runtime = await _plugin().prepare_runtime_config(config, model_config=model_config)
 
+    assert "duplex_default_reference" not in runtime
     assert runtime["ref_audio_sample_rate_hz"] == 16_000
     audio = np.frombuffer(base64.b64decode(runtime["ref_audio_data"]), dtype=np.float32)
     assert audio.shape == (sample_count,)

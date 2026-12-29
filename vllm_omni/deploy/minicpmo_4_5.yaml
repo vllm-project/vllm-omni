@@ -172,6 +172,18 @@ stages:
 
 platforms:
   cuda:
+    duplex_memory_defaults:
+      pipeline: minicpmo_4_5
+      min_free_gib: 80
+      # Request GPU-local launch only for an unrestricted CPU set.
+      prefer_gpu_local_cpus: true
+      # Reuse the fixed profile's capacity, encoder settings and KV budget.
+      deploy_config: minicpmo_4_5_duplex_c64.yaml
+      stage_overrides:
+        "0":
+          attention_backend: FLASH_ATTN
+          additional_config:
+            ar_decode_burst: 2
     connectors:
       connector_of_shared_memory:
         extra:
@@ -225,7 +237,7 @@ platforms:
           generation_always_wait_target_batch: true
         compilation_config:
           cudagraph_mode: FULL
-        # Match the CUDA Thinker backend used for Transformers accuracy validation.
+        # Small-capacity default used for Transformers accuracy validation.
         # Keep this scoped to stage 0; Talker retains its own backend selection.
         attention_backend: TRITON_ATTN
       - stage_id: 1

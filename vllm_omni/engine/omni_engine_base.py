@@ -297,8 +297,7 @@ class OmniEngineBase:
                     exc_info=True,
                 )
 
-        # Subclasses check deployment invariants here, before any stage
-        # process is launched (a failure is cheap at this point).
+        self._apply_deployment_defaults(kwargs)
         self._validate_deployment()
 
         # Tri-state: None means "not specified" — the deploy yaml's per-stage
@@ -611,6 +610,9 @@ class OmniEngineBase:
                 if self.tracer_provider is not None:
                     self.tracer_provider.shutdown()
 
+    def _apply_deployment_defaults(self, kwargs: dict[str, Any]) -> None:
+        """Select a deployment before plugin validation and stage resolution."""
+
     def _validate_deployment(self) -> None:
         """Seam: check ``pipeline_config`` / ``deploy_config`` before stages start (default: nothing)."""
 
@@ -751,8 +753,12 @@ class OmniEngineBase:
         # in docs/design/fullduplex.md keeps duplex vocabulary out of the base.
         self.duplex_session_config = DuplexSessionRuntimeConfig()
         if config_path is not None:
-            if self.deploy_config is not None and self._deploy_config_source == str(config_path):
-                # Already parsed in __init__; the same yaml twice is pure cost.
+            if (
+                self.deploy_config is not None
+                and self._deploy_config_source is not None
+                and Path(self._deploy_config_source).resolve() == Path(config_path).resolve()
+            ):
+                # Resolution can normalize the path. Preserve runtime overrides on the parsed deployment.
                 self.duplex_session_config = self.deploy_config.duplex_session
             else:
                 self.duplex_session_config = load_deploy_config(config_path).duplex_session
