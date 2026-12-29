@@ -77,7 +77,9 @@ def test_default_pipeline(monkeypatch, checkpoint_factory, mode):
     assert stages[2].yaml_engine_args["model_arch"] == "MiniCPMO55Code2Wav"
     graphs = stages[0].yaml_engine_args["compilation_config"]
     if mode == "turn":
-        assert deploy.stages[2].devices == "1,1"
+        assert [stage.yaml_runtime["devices"] for stage in stages] == ["0", "1", "1,1"]
+        assert stages[0].yaml_engine_args["gpu_memory_utilization"] == 0.93
+        assert talker["gpu_memory_utilization"] + 2 * stages[2].yaml_engine_args["gpu_memory_utilization"] < 1
         assert stages[0].yaml_engine_args["speculative_config"]["num_speculative_tokens"] == 15
         assert graphs["cudagraph_mode"] == "FULL_AND_PIECEWISE"
         assert max(graphs["decode_cudagraph_capture_request_sizes"]) == 64
