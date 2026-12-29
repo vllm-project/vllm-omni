@@ -755,16 +755,17 @@ def _unpad_qkv_input(
     *,
     is_cross_attn: bool = False,
 ):
-    """Unpad masked K/V, retaining all queries for cross-attention or unequal Q/K lengths."""
+    """Apply the key mask to queries only for equal-length self-attention.
+
+    Compare lengths after excluding unused static-cache slots. AllGather's
+    rank-local queries need not be a suffix of the gathered keys.
+    """
     batch_size, q_len = query.shape[:2]
+    if key.size(1) > (mask_len := attention_mask.shape[-1]):
+        key, value = key[:, :mask_len], value[:, :mask_len]
     if not is_cross_attn and q_len == key.size(1):
         return _upad_input(query, key, value, attention_mask, q_len, _unpad_input)
 
-    # AllGather's local queries need not be a suffix of the global keys.
-    # The mask covers keys only; keep every query row.
-    # Static caches can contain unused slots beyond the key mask.
-    if key.size(1) > (mask_len := attention_mask.shape[-1]):
-        key, value = key[:, :mask_len], value[:, :mask_len]
     k, indices_k, cu_k, max_k, _ = _unpad_input(key, attention_mask)
     v = _index_first_axis(value, indices_k)
     q = query.flatten(0, 1)

@@ -105,6 +105,8 @@ class FlashAttentionHubBackend(AttentionBackend):
 
 
 class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
+    _hub_repo_id = "kernels-community/flash-attn2"
+
     def __init__(
         self,
         num_heads: int,
@@ -122,13 +124,14 @@ class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
         self.softmax_scale = softmax_scale
         self.qkv_layout = qkv_layout
         if backend_kwargs:
-            logger.warning("FlashAttentionHubImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
+            logger.warning("%s ignoring backend_kwargs: %s", type(self).__name__, list(backend_kwargs.keys()))
 
-        hub_module = _get_hub_module("kernels-community/flash-attn2")
+        hub_module = _get_hub_module(self._hub_repo_id)
         self.flash_attn_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_func", None)
         self.flash_attn_varlen_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_varlen_func", None)
         if self.flash_attn_func is None and self.flash_attn_varlen_func is None:
-            raise RuntimeError("Failed to load flash-attn2 kernel from HuggingFace Hub: no functions found")
+            kernel = self._hub_repo_id.rsplit("/", 1)[-1]
+            raise RuntimeError(f"Failed to load {kernel} kernel from HuggingFace Hub: no functions found")
 
     @staticmethod
     def _unwrap_flash_output(out: torch.Tensor | tuple[torch.Tensor, ...]) -> torch.Tensor:
@@ -273,27 +276,4 @@ class FlashAttention3HubBackend(AttentionBackend):
 class FlashAttention3HubImpl(FlashAttentionHubImpl):
     """Load FA3 kernels while reusing the common Hub execution paths."""
 
-    def __init__(
-        self,
-        num_heads: int,
-        head_size: int,
-        softmax_scale: float,
-        causal: bool = False,
-        num_kv_heads: int | None = None,
-        prefix: str = "",
-        qkv_layout: str | None = None,
-        backend_kwargs: dict | None = None,
-        **extra_impl_args,
-    ) -> None:
-        self.num_heads = num_heads
-        self.causal = causal
-        self.softmax_scale = softmax_scale
-        self.qkv_layout = qkv_layout
-        if backend_kwargs:
-            logger.warning("FlashAttention3HubImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
-
-        hub_module = _get_hub_module("kernels-community/flash-attn3")
-        self.flash_attn_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_func", None)
-        self.flash_attn_varlen_func: Callable[..., Any] | None = getattr(hub_module, "flash_attn_varlen_func", None)
-        if self.flash_attn_func is None and self.flash_attn_varlen_func is None:
-            raise RuntimeError("Failed to load flash-attn3 kernel from HuggingFace Hub: no functions found")
+    _hub_repo_id = "kernels-community/flash-attn3"

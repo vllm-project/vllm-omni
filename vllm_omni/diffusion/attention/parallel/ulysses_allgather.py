@@ -143,9 +143,6 @@ class UlyssesAllGatherKVParallelAttention(AllGatherKVParallelAttention):
         self._assert_equal_region_lengths(key.shape[1], key.device)
         query, key, value, attn_metadata, _ = super().pre_attention(query, key, value, attn_metadata)
 
-        # 3. The reverse transform is entirely Ulysses': it splits the joint
-        #    part back out, undoes the image all-to-all, and head-gathers the
-        #    joint output over the Ulysses group.
         return query, key, value, attn_metadata, ctx
 
     def post_attention(

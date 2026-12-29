@@ -45,7 +45,15 @@ import torch.distributed
 
 from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion import forward_context
-from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, QueryRange
+from vllm_omni.diffusion.attention.backends.abstract import (
+    AttentionImpl,
+    AttentionMetadata,
+    PackedPaddingMetadata,
+    QueryRange,
+)
+from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
+from vllm_omni.diffusion.attention.backends.flash_attn_hub import FlashAttention3HubImpl, FlashAttentionHubImpl
+from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.allgather_kv import (
     AllGatherKVParallelAttention,
@@ -209,14 +217,12 @@ class _MockAllGatherSPGroup:
         return torch.cat(chunks, dim=dim)
 
 
-def _joint_mask_hub_worker(rank: int, backend: str, init_method: str):
-    from vllm_omni.diffusion.attention.backends import flash_attn_hub
-
+def _joint_mask_worker(rank: int, impl_cls: type[AttentionImpl], init_method: str):
     init_distributed_environment(world_size=2, rank=rank, distributed_init_method=init_method)
     try:
         initialize_model_parallel(sequence_parallel_size=2, allgather_degree=2)
         strategy = AllGatherKVParallelAttention(parallel_state.get_sp_group())
-        impl = getattr(flash_attn_hub, backend)(num_heads=1, head_size=64, softmax_scale=0.125)
+        impl = impl_cls(num_heads=1, head_size=64, softmax_scale=0.125)
         query = torch.zeros(2, 2, 1, 64, device=current_omni_platform.get_torch_device(rank), dtype=torch.bfloat16)
         device = query.device
         joint = torch.zeros(2, 4, 1, 64, device=device, dtype=query.dtype)
@@ -230,33 +236,38 @@ def _joint_mask_hub_worker(rank: int, backend: str, init_method: str):
                 joint_strategy=joint_strategy,
             )
             q, k, v, metadata, _ = strategy.pre_attention(query, query, torch.ones_like(query), metadata)
-            output = impl.forward_cuda(q, k, v, metadata)
-            # Every valid value is one and every padding value zero.
+            output = impl.forward(q, k, v, metadata)
             torch.testing.assert_close(output, torch.ones_like(output))
-            # Equal Q/K lengths retain the existing query-padding behavior.
-            torch.testing.assert_close(impl.forward_cuda(k, k, v, metadata), v, atol=0, rtol=1e-2)
+            expected_equal_qk = torch.ones_like(v) if impl_cls is SDPAImpl else v
+            torch.testing.assert_close(impl.forward(k, k, v, metadata), expected_equal_qk, atol=0, rtol=1e-2)
     finally:
         destroy_distributed_env()
 
 
 @pytest.mark.parametrize(
-    "backend",
+    "impl_cls",
     [
         pytest.param(
-            "FlashAttentionHubImpl",
+            FlashAttentionImpl, marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=2)
+        ),
+        pytest.param(SDPAImpl, marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=2)),
+        pytest.param(
+            FlashAttentionHubImpl,
             marks=hardware_marks(res={"cuda": ["L4", "RTX5090"]}, num_cards=2),
         ),
-        pytest.param("FlashAttention3HubImpl", marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
+        pytest.param(FlashAttention3HubImpl, marks=hardware_marks(res={"cuda": "H100"}, num_cards=2)),
     ],
 )
-def test_allgather_joint_key_mask_reaches_flash_hub(backend, tmp_path):
+def test_allgather_joint_key_mask_reaches_backend(impl_cls, tmp_path):
     from vllm_omni.diffusion.attention.backends.utils.fa import _is_hopper
 
-    if not current_omni_platform.is_cuda():
-        pytest.skip("Requires CUDA GPUs")
-    if backend == "FlashAttention3HubImpl" and not _is_hopper():
+    if current_omni_platform.get_device_count() < 2:
+        pytest.skip("AllGather-KV requires two devices")
+    if issubclass(impl_cls, FlashAttentionHubImpl) and not current_omni_platform.is_cuda():
+        pytest.skip("FlashAttention Hub requires CUDA GPUs")
+    if impl_cls is FlashAttention3HubImpl and not _is_hopper():
         pytest.skip("FA3 Hub requires Hopper GPUs")
-    torch.multiprocessing.spawn(_joint_mask_hub_worker, args=(backend, f"file://{tmp_path}/store"), nprocs=2)
+    torch.multiprocessing.spawn(_joint_mask_worker, args=(impl_cls, f"file://{tmp_path}/store"), nprocs=2)
 
 
 @pytest.mark.cpu
@@ -818,20 +829,21 @@ def _composed_mask_mocks(
 @pytest.mark.cpu
 @pytest.mark.parametrize("strategy_cls", [AllGatherKVParallelAttention, UlyssesAllGatherKVParallelAttention])
 @pytest.mark.parametrize(
-    ("joint_strategy", "joint_len", "image_mask", "expected"),
+    ("joint_strategy", "joint_len", "joint_mask", "image_mask", "expected"),
     [
-        ("front", 0, None, None),
-        ("front", 1, None, [[False, True, True, True, True]]),
-        ("rear", 1, None, [[True, True, True, True, False]]),
-        ("front", 1, [[True, False, True, True]], [[False, True, False, True, True]]),
-        ("rear", 1, [[True, False, True, True]], [[True, False, True, True, False]]),
+        ("front", 0, [[]], None, None),
+        ("front", 1, [[False]], None, [[False, True, True, True, True]]),
+        ("rear", 1, [[False]], None, [[True, True, True, True, False]]),
+        ("front", 1, None, [[True, False, True, True]], [[True, True, False, True, True]]),
+        ("front", 1, [[False]], [[True, False, True, True]], [[False, True, False, True, True]]),
+        ("rear", 1, [[False]], [[True, False, True, True]], [[True, False, True, True, False]]),
     ],
 )
-def test_allgather_merges_joint_masks(strategy_cls, joint_strategy, joint_len, image_mask, expected):
+def test_allgather_merges_joint_masks(strategy_cls, joint_strategy, joint_len, joint_mask, image_mask, expected):
     """Both strategies merge against final keys, preserving empty and padded masks."""
     metadata = AttentionMetadata(
         attn_mask=None if image_mask is None else torch.tensor(image_mask),
-        joint_attn_mask=torch.zeros(1, joint_len, dtype=torch.bool),
+        joint_attn_mask=None if joint_mask is None else torch.tensor(joint_mask, dtype=torch.bool),
         joint_key=torch.zeros(1, joint_len, 1, 1),
         joint_strategy=joint_strategy,
     )
@@ -883,7 +895,7 @@ def test_allgather_rejects_inconsistent_2d_masks(strategy_cls, image_shape, join
         joint_attn_mask=torch.ones(joint_shape, dtype=torch.bool),
         joint_key=torch.zeros(1, 1, 1, 1),
     )
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises(ValueError, match=rf"^{strategy_cls.__name__} .*{error}"):
         strategy_cls._merge_joint_attn_mask(metadata, torch.zeros(1, 9, 1, 1))
 
 

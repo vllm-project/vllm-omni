@@ -835,13 +835,12 @@ def test_cross_attn_key_padding_vs_sdpa(k_len):
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize(("query_length", "cache_length"), [(2, 4), (4, 4), (2, 6)])
+@pytest.mark.parametrize(("query_length", "cache_length"), [(2, 4), (4, 4), (2, 6), (4, 6), (6, 6)])
 def test_varlen_masked_routing_by_role(monkeypatch, query_length, cache_length):
-    """Only equal-length self-attention applies the key mask to query rows."""
+    """Only self-attention with equal Q/K lengths after cache slicing masks query rows."""
     calls: list[tuple[int, torch.Tensor, torch.Tensor]] = []
 
     def fake_varlen_func(q, k, v, **kwargs):
-        # Static-cache slots beyond the mask must not shift later batches.
         torch.testing.assert_close(k, key[:, :seq_len][metadata.attn_mask])
         torch.testing.assert_close(v, key[:, :seq_len][metadata.attn_mask])
         calls.append((q.shape[0], kwargs["cu_seqlens_q"], kwargs["cu_seqlens_k"]))
@@ -861,7 +860,7 @@ def test_varlen_masked_routing_by_role(monkeypatch, query_length, cache_length):
         num_heads=num_heads, head_size=head_dim, softmax_scale=0.5, causal=False, role="cross"
     )
     output = cross_impl.forward_cuda(query, key, key, metadata)
-    assert output.shape == query.shape
+    torch.testing.assert_close(output, query)
     num_q_rows, cu_seqlens_q, cu_seqlens_k = calls[-1]
     assert num_q_rows == batch_size * query_length
     assert cu_seqlens_q.tolist() == [0, query_length, 2 * query_length]
@@ -869,10 +868,12 @@ def test_varlen_masked_routing_by_role(monkeypatch, query_length, cache_length):
 
     self_impl = FlashAttentionImpl(num_heads=num_heads, head_size=head_dim, softmax_scale=0.5, causal=False)
     output = self_impl.forward_cuda(query, key, key, metadata)
-    assert output.shape == query.shape
+    mask_queries = query_length == seq_len
+    expected = query.masked_fill(~metadata.attn_mask[:, :, None, None], 0) if mask_queries else query
+    torch.testing.assert_close(output, expected)
     num_q_rows, cu_seqlens_q, cu_seqlens_k = calls[-1]
-    assert num_q_rows == (5 if query_length == cache_length else batch_size * query_length)
-    assert cu_seqlens_q.tolist() == ([0, 2, 5] if query_length == cache_length else [0, query_length, 2 * query_length])
+    assert num_q_rows == (5 if mask_queries else batch_size * query_length)
+    assert cu_seqlens_q.tolist() == ([0, 2, 5] if mask_queries else [0, query_length, 2 * query_length])
     assert cu_seqlens_k.tolist() == [0, 2, 5]
 
 
