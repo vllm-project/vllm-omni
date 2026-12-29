@@ -1175,14 +1175,20 @@ def test_duplex_eval_result_rejects_missing_measurements(field, metric):
         assert_result(result, {"dataset_name": "omni-duplex-eval"}, 1)
 
 
-def test_minicpmo_duplex_eval_skips_per_session_client_latency():
+@pytest.fixture(params=["4_5", "5_5"])
+def minicpmo_duplex_config(request):
+    path = Path(__file__).with_name(f"test_minicpmo_{request.param}_omni_duplex_eval.json")
+    config = json.loads(path.read_text())[0]
+    assert config["server_params"]["model"] == f"openbmb/MiniCPM-o-{request.param}"
+    return config
+
+
+def test_minicpmo_duplex_eval_skips_per_session_client_latency(minicpmo_duplex_config):
     from tests.dfx.perf.scripts.run_benchmark import assert_result
 
     result, _, count, _ = _qwen3_joint_result("omni_duplex_eval")
-    params = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0][
-        "benchmark_params"
-    ][1]
-    result["test_name"] = "test_minicpmo_4_5_omni_duplex_eval"
+    params = minicpmo_duplex_config["benchmark_params"][1]
+    result["test_name"] = minicpmo_duplex_config["test_name"]
     for session in result["duplex_session_metrics"]:
         session["client_ttfp_ms"] = {"count": 0, "mean": 0.0}
     assert_result(result, params, count)
@@ -1221,14 +1227,12 @@ def test_dataset_judging_uses_launched_judge(monkeypatch, prefix, judge_url, pyt
         assert args[args.index(f"--{prefix.replace('_', '-')}-judge-base-url") + 1] == judge_url
 
 
-def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch, pytestconfig):
-    from pathlib import Path
-
+def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch, pytestconfig, minicpmo_duplex_config):
     from tests.dfx.perf.scripts import run_benchmark
     from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
     from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
-    config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
+    config = minicpmo_duplex_config
     qwen3 = json.loads((Path(__file__).parent / "test_qwen3_omni_duplex_omni_duplex_eval.json").read_text())[0]
     params = next(p for p in config["benchmark_params"] if p["max_concurrency"] == [8])
     qwen3_c8 = _qwen3_c8_params(qwen3)
@@ -1241,14 +1245,20 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert config["judge_server_params"]["model"] == params["duplex_eval_judge_model"]
     assert params["duplex_eval_evaluate"]
     assert "duplex_eval_score_floor_hardware" not in params
-    assert config["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
-    assert config["server_params"]["update"] == {
-        "duplex_session.max_sessions": 8,
-        "duplex_session.collect_stats": True,
-        "platforms.npu.stages.2.num_replicas": 2,
-        "platforms.npu.stages.2.devices": "0,0",
-        "platforms.npu.stages.2.gpu_memory_utilization": 0.11,
-    }
+    if config["server_params"]["model"] == "openbmb/MiniCPM-o-5_5":
+        assert config["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_5_5_audio.yaml"
+        assert config["server_params"]["update"] == {"duplex_session.collect_stats": True}
+        assert config["mark"][0]["hardware_marks"] == {"res": {"cuda": ["H100", "B200"]}, "num_cards": 3}
+        assert config["judge_server_params"]["device_index"] == "2"
+    else:
+        assert config["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_4_5.yaml"
+        assert config["server_params"]["update"] == {
+            "duplex_session.max_sessions": 8,
+            "duplex_session.collect_stats": True,
+            "platforms.npu.stages.2.num_replicas": 2,
+            "platforms.npu.stages.2.devices": "0,0",
+            "platforms.npu.stages.2.gpu_memory_utilization": 0.11,
+        }
     assert params["percentile-metrics"] == "ttft,audio_ttfp,audio_rtf,e2el,audio_duration"
     assert params["metric-percentiles"] == "50,95"
     assert params["duplex_metric_aggregation"] == "response"
@@ -1272,7 +1282,7 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
         run_benchmark, "assert_result", lambda *args, check_baseline=False, require_baseline=False: None
     )
     run_benchmark.test_performance_benchmark(
-        ServerEndpoint(model="openbmb/MiniCPM-o-4_5", judge_base_url="http://localhost:8001"),
+        ServerEndpoint(model=config["server_params"]["model"], judge_base_url="http://localhost:8001"),
         {"test_name": config["test_name"], "params": params},
         pytestconfig=pytestconfig,
     )
@@ -1301,13 +1311,15 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert call["accuracy_baseline"] is None
 
 
-def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, pytestconfig, tmp_path):
+def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(
+    monkeypatch, pytestconfig, tmp_path, minicpmo_duplex_config
+):
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts import run_benchmark
     from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
     from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
-    config = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0]
+    config = minicpmo_duplex_config
     params, c8_params = config["benchmark_params"]
     c1, c8 = create_paired_omni_benchmark_pytest_params([config], tmp_path)
     assert c1.id.endswith("-c1_perf")
@@ -1357,13 +1369,11 @@ def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, py
     assert call["accuracy_baseline"] is None
 
 
-def test_minicpmo_pr_correction_accepts_zero_success_without_floor():
+def test_minicpmo_pr_correction_accepts_zero_success_without_floor(minicpmo_duplex_config):
     from tests.dfx.perf.scripts.run_benchmark import assert_result
 
     result, _, count, accuracy = _qwen3_joint_result("omni_duplex_eval")
-    params = json.loads((Path(__file__).parent / "test_minicpmo_4_5_omni_duplex_eval.json").read_text())[0][
-        "benchmark_params"
-    ][1]
+    params = minicpmo_duplex_config["benchmark_params"][1]
     accuracy["pr"]["mean_all_success"] = 0.0
     assert_result(result, params, count)
 
@@ -3186,13 +3196,15 @@ def test_minicpmo_omniinteract_records_ia_qtf1_without_floor():
     assert_result(result, params, count)
 
 
-@pytest.mark.parametrize("dataset", ["omniinteract", "omni_duplex_eval"])
 @pytest.mark.parametrize("equals_syntax", [False, True])
 @pytest.mark.parametrize(
-    "config_prefix, pipeline_name",
+    "dataset, config_prefix, pipeline_name",
     [
-        ("test_qwen3_omni_duplex", "qwen3"),
-        ("test_minicpmo_4_5", "minicpm"),
+        ("omniinteract", "test_qwen3_omni_duplex", "qwen3"),
+        ("omni_duplex_eval", "test_qwen3_omni_duplex", "qwen3"),
+        ("omniinteract", "test_minicpmo_4_5", "minicpm"),
+        ("omni_duplex_eval", "test_minicpmo_4_5", "minicpm"),
+        ("omni_duplex_eval", "test_minicpmo_5_5", "minicpm55"),
     ],
 )
 def test_duplex_inline_deploy_updates_reach_runtime(monkeypatch, dataset, equals_syntax, config_prefix, pipeline_name):
@@ -3202,6 +3214,8 @@ def test_duplex_inline_deploy_updates_reach_runtime(monkeypatch, dataset, equals
 
     if pipeline_name == "qwen3":
         from vllm_omni.model_executor.models.qwen3_omni.pipeline import QWEN3_OMNI_PIPELINE as PIPELINE
+    elif pipeline_name == "minicpm55":
+        from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO_5_5_AUDIO_PIPELINE as PIPELINE
     else:
         from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE as PIPELINE
 
@@ -3234,6 +3248,9 @@ def test_duplex_inline_deploy_updates_reach_runtime(monkeypatch, dataset, equals
         assert all(stage.yaml_engine_args["duplex_max_sessions"] == 8 for stage in stages)
         assert deploy.duplex_session.collect_stats is True
         assert deploy.duplex_session.max_sessions == 8
+        if pipeline_name == "minicpm55":
+            assert deploy.stages[0].tensor_parallel_size == 2
+            assert [stage.devices for stage in deploy.stages] == ["0,1", "0", "1"]
         if pipeline_name == "qwen3":
             assert [stage.yaml_engine_args["enable_prefix_caching"] for stage in stages] == [True, False, False]
             assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)

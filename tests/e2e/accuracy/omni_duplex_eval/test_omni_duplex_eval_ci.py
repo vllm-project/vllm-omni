@@ -20,7 +20,8 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_metrics import PROTOCOL_PIN
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 _CONFIG_PATH = Path(__file__).with_name("omni_duplex_eval_ci_config.json")
 _TEST_ROOT = Path(__file__).resolve().parents[3]
-_MINICPMO_DFX = _TEST_ROOT / "dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json"
+_MINICPMO_45_DFX = _TEST_ROOT / "dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json"
+_MINICPMO_55_DFX = _TEST_ROOT / "dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json"
 _QWEN3_DFX = _TEST_ROOT / "dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json"
 
 
@@ -41,7 +42,7 @@ def _soundtrack_accuracy_guard_params() -> dict:
 
 
 def _minicpmo_accuracy_guard_dfx_config() -> dict:
-    dfx = json.loads(_MINICPMO_DFX.read_text())[0]
+    dfx = json.loads(_MINICPMO_45_DFX.read_text())[0]
     _, workload = dfx["benchmark_params"]
     workload.update(_soundtrack_accuracy_guard_params())
     dfx["benchmark_params"] = [workload]
@@ -318,8 +319,9 @@ def test_soundtrack_accuracy_config_accepts_matching_guard_params():
     assert load_accuracy_config(str(_CONFIG_PATH), params)["mix"] == "soundtrack"
 
 
-def test_minicpmo_nightly_records_pr_correction_without_accuracy_config():
-    minicpm_cases = json.loads(_MINICPMO_DFX.read_text())[0]["benchmark_params"]
+@pytest.mark.parametrize("dfx_path", [_MINICPMO_45_DFX, _MINICPMO_55_DFX])
+def test_minicpmo_nightly_records_pr_correction_without_accuracy_config(dfx_path):
+    minicpm_cases = json.loads(dfx_path.read_text())[0]["benchmark_params"]
     minicpm = next(p for p in minicpm_cases if p["max_concurrency"] == [8])
     qwen3_cases = json.loads(_QWEN3_DFX.read_text())[0]["benchmark_params"]
     qwen3 = next(p for p in qwen3_cases if p["name"] == "c8_accuracy_response_stats")

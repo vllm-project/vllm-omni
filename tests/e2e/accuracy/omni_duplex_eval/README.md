@@ -1,6 +1,7 @@
 # Omni-DuplexEval CI Guard
 
-The MiniCPM-o nightly runs **120 `PR_correction` samples at concurrency 8**,
+The MiniCPM-o nightly runs **15 performance samples at concurrency 1**
+without judging, then replays **120 `PR_correction` samples at concurrency 8**,
 generates responses once, then evaluates those same responses. Performance
 timing ends before judging. MiniCPM requires complete generation and judging
 and a finite correction success rate. MiniCPM-o skips the per-session
@@ -16,25 +17,37 @@ soundtrack IDs** (30 RTD + 36 PR) and their calibrated floors. Callers that set
 
 | File | Responsibility |
 | --- | --- |
-| `tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json` | Model, judge, benchmark parameters and hardware marks |
+| `tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json` | CUDA nightly for 5.5 on three GPUs |
+| `tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json` | NPU and AMD nightlies for 4.5 on two devices |
 | `omni_duplex_eval_ci_config.json` | Optional 66-ID soundtrack dataset, protocol pin, sample IDs and quality thresholds |
 | `validation.py` | Coverage, protocol, score-file and RTD/PR quality checks |
 | `test_omni_duplex_eval_ci.py` | CPU regressions for the accuracy contract |
 | `tests/dfx/conftest.py` | Common result metadata and artifact publication |
 
-Run from the repository root:
+For CUDA, use the [5.5 speech prerequisites](../../../../recipes/OpenBMB/MiniCPM-o-5_5-H100.md#checkpoint-and-software)
+and ensure the worker can access `openbmb/MiniCPM-o-5_5`. Run from the repository root
+with three visible GPUs. The TP2 speech profile uses the first two GPUs and
+the judge uses the third.
 
 ```bash
 export BENCHMARK_DIR=tests/dfx/perf/results
 export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/omni_duplex_eval/results
 pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
-  --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json \
-  -m "full_model and cuda and (H100 or B200) and cards_2" \
+  --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json \
+  -m "full_model and H100 and B200 and cuda and omni and cards_3" \
   --run-level full_model
 ```
 
-For A3, use `-m "full_model and npu and A3 and cards_2"`.
-The existing CUDA and NPU nightly jobs use this same JSON configuration.
+On the pinned CUDA CI image, prefix `pytest` with
+`bash .buildkite/cuda/scripts/with_minicpmo_5_5.sh` to supply the upstream
+MiniCPM model classes and causal StepAudio2 for that invocation.
+
+The 5.5 job checks response completion, required performance metrics and
+judging coverage. It records the correction rate and performance measurements
+until hardware-specific 5.5 baselines are available.
+
+For A3, select the 4.5 configuration and `-m "full_model and npu and A3 and cards_2"`.
+On A3 and AMD the model uses the first device and the judge uses the second.
 Setting `duplex_eval_evaluate: true` writes a separate accuracy artifact from
 the same responses and judge scores. The MiniCPM nightly records its
 120 correction scores on CUDA, NPU and AMD. The Qwen3-Omni nightly also
@@ -48,7 +61,6 @@ hardware. The AMD queue reports MI300X (`MI300` in results) and uses the
 See [AMD qualification](../../../../.buildkite/amd/nightly-qualification.md)
 for the provisional MI300 floors used by the optional accuracy-config path.
 
-The model uses the first allocated device and the judge uses the second.
 DFX maps the judge's `device_index` through the platform's visible-device
 environment. The judge is `Qwen/Qwen2.5-VL-7B-Instruct`, with a 65,536-token
 context, video input at 2 FPS, and four evaluation workers. Its allowed
@@ -57,9 +69,9 @@ The judge shuts down without waiting for all visible devices to become empty,
 because the primary model is still running. The primary server performs that
 memory wait after both servers have exited.
 
-Input replay uses the real-time clock and 1 FPS. Warmups and request-based
-readiness probes are disabled; the server fixture waits for startup.
-MiniCPM uses its bundled `assets/HT_ref_audio.wav`. The MiniCPM nightly
+Input replay uses the real-time clock and 1 FPS. Each workload requests two
+warmups. The server fixture waits for startup with request-based readiness
+probes disabled. MiniCPM-o uses its bundled reference audio. The MiniCPM nightly
 selects the same 120 `PR_correction` IDs as Qwen3-Omni and uses
 `duplex_eval_mix=question`. The optional accuracy-config guard still requires
 its 66 soundtrack IDs (30 RTD and 36 PR) when a caller sets
@@ -72,12 +84,12 @@ without a mix counts as `question`.
 The MiniCPM-o `PR_correction` nightly writes the performance JSON under
 `BENCHMARK_DIR` with embedded judge scores and publishes a separate accuracy JSON
 under `ACC_BENCH_RESULT_DIR`. The optional 66-ID soundtrack path uses the
-same artifact directories. The defaults are:
+same artifact directories. The CUDA 5.5 outputs follow this layout.
 
 ```text
 tests/dfx/perf/results/
 ├── result_<test>_<hardware>_<dataset>_...json
-└── omni_duplex_eval_minicpmo_4_5/run-*/
+└── omni_duplex_eval_minicpmo_5_5/{c1,c8}/run-*/
     └── ... detailed audio, transcript, event and judge artifacts
 
 tests/e2e/accuracy/omni_duplex_eval/results/
@@ -85,14 +97,14 @@ tests/e2e/accuracy/omni_duplex_eval/results/
 ```
 
 Accuracy filenames follow the shared Daily-Omni / Seed-TTS convention, for
-example `result_acc_MiniCPM-o-4_5_omni_duplex_eval_20261020_064320.json`.
+example `result_acc_MiniCPM-o-5_5_omni_duplex_eval_<date>_<time>.json`.
 Hardware and concurrency are recorded in the JSON. `model_id` and `date`
 retain the benchmark metadata, `dataset` identifies the evaluation suite, and
 `dataset_path` records its Hub repository or local data path.
 `name` records the optional benchmark configuration label (`null` when unnamed),
 and `num_prompts` records the requested sample count.
 
-The accuracy artifact uses this envelope:
+The optional 66-ID soundtrack run on 4.5 uses this accuracy envelope.
 
 ```json
 {
@@ -162,7 +174,7 @@ approximately 0.2778, so one fewer success than the reference fails. The
 same thresholds with the same one-sample PR margin, so they are unchanged.
 Later runs compare against these checked-in
 values; changing the thresholds requires an explicit configuration update.
-The CUDA and NPU jobs share these thresholds. H100/B200 and NPU validation,
+These thresholds apply only to the 66-ID configuration. H100/B200 and NPU validation,
 repeated-run stability checks, and hardware-specific performance baseline
 calibration remain pending.
 

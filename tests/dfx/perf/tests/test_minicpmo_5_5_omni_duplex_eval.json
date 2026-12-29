@@ -1,0 +1,103 @@
+[
+  {
+    "test_name": "test_minicpmo_5_5_omni_duplex_eval",
+    "description": "CUDA duplex on GPUs 0 and 1 with the VL judge on GPU 2. C1 measures performance on 15 samples. C8 replays and judges the 120 PR_correction samples. Record 5.5 metrics until hardware baselines have been measured.",
+    "mark": [
+      {
+        "hardware_marks": {"res": {"cuda": ["H100", "B200"]}, "num_cards": 3}
+      },
+      "full_model",
+      "omni"
+    ],
+    "server_params": {
+      "model": "openbmb/MiniCPM-o-5_5",
+      "extra_cli_args": [
+        "--deploy-config",
+        "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
+        "--trust-remote-code",
+        "--stage-init-timeout",
+        "1800",
+        "--init-timeout",
+        "1800"
+      ],
+      "update": {"duplex_session.collect_stats": true}
+    },
+    "judge_server_params": {
+      "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+      "use_omni": false,
+      "device_index": "2",
+      "extra_cli_args": [
+        "--dtype",
+        "bfloat16",
+        "--gpu-memory-utilization",
+        "0.85",
+        "--allowed-local-media-path",
+        "tests/dfx/perf/results"
+      ]
+    },
+    "benchmark_params": [
+      {
+        "name": "c1_perf",
+        "dataset_name": "omni-duplex-eval",
+        "dataset_path": "Hothan/Omni-DuplexEval@de63329f76daa5e0c604363ef6a2c383dfba45f6",
+        "backend": "openai-realtime-duplex",
+        "endpoint": "/v1/realtime",
+        "num_prompts": [15],
+        "max_concurrency": [1],
+        "num_warmups": 2,
+        "save_detailed": true,
+        "ready_check_timeout_sec": 0,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "duplex_eval_split": "PR_correction",
+        "duplex_eval_mix": "question",
+        "duplex_eval_evaluate": false,
+        "duplex_eval_ids": ["3", "25", "42", "55", "72", "78", "81", "82", "96", "97", "100", "104", "119", "121", "128"],
+        "duplex_eval_response_root": "tests/dfx/perf/results/omni_duplex_eval_minicpmo_5_5/c1",
+        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
+        "metric-percentiles": "50,95",
+        "extra_body": {"unit_receipts": true},
+        "duplex_metric_aggregation": "response",
+        "required_duplex_metrics": ["duplex_client_rtf", "duplex_client_ttfp_ms", "duplex_busy_rtf", "duplex_stall_ratio"],
+        "baseline": {}
+      },
+      {
+        "dataset_name": "omni-duplex-eval",
+        "dataset_path": "Hothan/Omni-DuplexEval@de63329f76daa5e0c604363ef6a2c383dfba45f6",
+        "backend": "openai-realtime-duplex",
+        "endpoint": "/v1/realtime",
+        "num_prompts": [120],
+        "max_concurrency": [8],
+        "num_warmups": 2,
+        "save_detailed": true,
+        "ready_check_timeout_sec": 0,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "duplex_eval_split": "PR_correction",
+        "duplex_eval_mix": "question",
+        "duplex_eval_evaluate": true,
+        "duplex_eval_judge_model": "Qwen/Qwen2.5-VL-7B-Instruct",
+        "duplex_eval_judge_video_mode": "video_url",
+        "duplex_eval_judge_fps": 2,
+        "duplex_eval_eval_workers": 4,
+        "duplex_eval_ids": [
+          "0", "2", "3", "4", "5", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+          "17", "18", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "31", "32", "33",
+          "34", "35", "36", "38", "39", "40", "41", "42", "43", "44", "45", "46", "48", "49", "50",
+          "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65",
+          "66", "67", "68", "69", "70", "72", "74", "75", "76", "77", "78", "79", "80", "81", "82",
+          "84", "85", "86", "87", "90", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101",
+          "102", "103", "104", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117",
+          "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "128", "129", "130", "131", "132"
+        ],
+        "duplex_eval_response_root": "tests/dfx/perf/results/omni_duplex_eval_minicpmo_5_5/c8",
+        "percentile-metrics": "ttft,audio_ttfp,audio_rtf,e2el,audio_duration",
+        "metric-percentiles": "50,95",
+        "extra_body": {"unit_receipts": true},
+        "duplex_metric_aggregation": "response",
+        "required_duplex_metrics": ["duplex_client_rtf", "duplex_client_ttfp_ms", "duplex_busy_rtf", "duplex_stall_ratio"],
+        "baseline": {}
+      }
+    ]
+  }
+]
