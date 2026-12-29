@@ -130,6 +130,11 @@ class OmniPlatform(Platform):
         return self._omni_enum == OmniPlatformEnum.OOT
 
     @classmethod
+    def get_platform_name(cls) -> str:
+        """Return the stable lowercase identifier for this Omni platform."""
+        return cls._omni_enum.value
+
+    @classmethod
     def prepare_model_quant_config(cls, quant_config, *, model_config=None):
         """Adapt the stage quantization configuration before constructing its layers."""
         return quant_config
@@ -161,6 +166,11 @@ class OmniPlatform(Platform):
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
         return SharedMemoryConnector
+
+    @classmethod
+    def validate_diffusion_moe_local_weights(cls, *, activation: str) -> None:
+        """Check support for pre-routed local experts without constructing a runner."""
+        raise ValueError("The selected diffusion MoE backend does not support pre-routed local weights")
 
     @classmethod
     def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:
@@ -590,6 +600,13 @@ class OmniPlatform(Platform):
         """Whether small device tensors may be pickled inline across the diffusion
         IPC queue with their device intact. Platforms that return False have them
         moved to CPU before pickling."""
+        return True
+
+    @classmethod
+    def supports_signal_window_ops(cls) -> bool:
+        """Whether the device implements the window/sinc kernels (torch.kaiser_window,
+        torch.sinc) used to build audio resampling filters. Platforms that return
+        False build those modules/filters on CPU and move them to the device."""
         return True
 
     @classmethod

@@ -18,7 +18,7 @@ from vllm_omni.core.sched.hybrid_checkpoint import (
     HybridCheckpointError,
     truncate_hybrid_kv_blocks,
 )
-from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import (
+from vllm_omni.worker.model_states.omni_mamba_hybrid import (
     HybridCheckpointPool,
     apply_hybrid_checkpoint_ops,
 )
@@ -456,7 +456,7 @@ def test_two_tick_pause_and_park_deferred_restore_and_mm_features_truncation():
 
 
 def test_omni_mamba_hybrid_auto_binds_live_gdn_tensors_without_prefix_caching():
-    from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+    from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
     class _FakeMambaSpec:
         pass
@@ -499,7 +499,7 @@ def test_omni_mamba_hybrid_auto_binds_live_gdn_tensors_without_prefix_caching():
 
 def test_omni_mamba_hybrid_auto_binds_kv_cache_specs_dict():
     """Verify real vLLM KVCacheGroup.kv_cache_specs dict (upstream #61452) binds all GDN tensors."""
-    from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+    from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
     class _MambaSpec:
         pass

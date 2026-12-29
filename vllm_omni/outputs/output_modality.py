@@ -155,6 +155,7 @@ _KEY_ACCUMULATION_OVERRIDES: dict[str, TensorAccumulationStrategy] = {
         # as tensors; they must never concatenate with generated content.
         "meta.decode_span",
         "meta.consumed_input_span",
+        "meta.has_seed_row",
         "meta.committed_token_count",
         # IndexTTS emits this request-wide policy every decode step. Transport
         # materializes booleans as 0-d tensors, so keep only the latest value

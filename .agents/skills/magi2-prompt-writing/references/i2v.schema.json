@@ -1,0 +1,218 @@
+{
+ "type": "object",
+ "properties": {
+  "global_caption": {
+   "type": "object",
+   "properties": {
+    "core_caption": {
+     "type": "string"
+    },
+    "format_and_structure": {
+     "type": "string"
+    },
+    "narrative_and_emotional_design": {
+     "type": "string"
+    },
+    "visual_design": {
+     "type": "string"
+    },
+    "audio_design": {
+     "type": "string"
+    },
+    "continuity_requirements": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "core_caption",
+    "format_and_structure",
+    "narrative_and_emotional_design",
+    "visual_design",
+    "audio_design",
+    "continuity_requirements"
+   ],
+   "additionalProperties": false
+  },
+  "reference_bank": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "reference_identifier": {
+      "type": "string"
+     },
+     "reference_type": {
+      "type": "string"
+     },
+     "label": {
+      "type": "string"
+     },
+     "role": {
+      "type": "string"
+     },
+     "description": {
+      "type": "string"
+     },
+     "appearance_or_design": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "reference_identifier",
+     "reference_type",
+     "label",
+     "role",
+     "description",
+     "appearance_or_design"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "shot_timeline": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "shot_identifier": {
+      "type": "string"
+     },
+     "time_range_seconds": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      }
+     },
+     "scene_reference_identifier": {
+      "type": "string"
+     },
+     "shot_caption": {
+      "type": "string"
+     },
+     "camera_lighting_and_composition": {
+      "type": "string"
+     },
+     "motion_and_physical_logic": {
+      "type": "string"
+     },
+     "reference_identifiers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "audio_event_identifiers": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    },
+    "required": [
+     "shot_identifier",
+     "time_range_seconds",
+     "scene_reference_identifier",
+     "shot_caption",
+     "camera_lighting_and_composition",
+     "motion_and_physical_logic",
+     "reference_identifiers",
+     "audio_event_identifiers"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "audio_event_timeline": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "audio_event_identifier": {
+      "type": "string"
+     },
+     "event_type": {
+      "type": "string"
+     },
+     "time_range_seconds": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      }
+     },
+     "source_reference_identifier": {
+      "type": "string"
+     },
+     "audio_caption": {
+      "type": "string"
+     },
+     "spoken_text": {
+      "type": "string"
+     },
+     "synchronization_note": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "audio_event_identifier",
+     "event_type",
+     "time_range_seconds",
+     "source_reference_identifier",
+     "audio_caption",
+     "spoken_text",
+     "synchronization_note"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "visible_text": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "visible_text_identifier": {
+      "type": "string"
+     },
+     "text": {
+      "type": "string"
+     },
+     "time_range_seconds": {
+      "type": "array",
+      "items": {
+       "type": "number"
+      }
+     },
+     "position_and_role": {
+      "type": "string"
+     },
+     "source_reference_identifier": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "visible_text_identifier",
+     "text",
+     "time_range_seconds",
+     "position_and_role",
+     "source_reference_identifier"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "generation_requirements": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  }
+ },
+ "required": [
+  "global_caption",
+  "reference_bank",
+  "shot_timeline",
+  "audio_event_timeline",
+  "visible_text",
+  "generation_requirements"
+ ],
+ "additionalProperties": false
+}
