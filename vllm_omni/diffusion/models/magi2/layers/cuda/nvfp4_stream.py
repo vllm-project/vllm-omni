@@ -46,6 +46,7 @@ class StreamConfig:
     ram_gib: float = 0
     chunk_rows: int = 8192
     preload: bool = False
+    w4a16: bool = False
 
     def __post_init__(self) -> None:
         for name in ("vram_gib", "ram_gib"):
@@ -56,8 +57,28 @@ class StreamConfig:
             raise ValueError("magi2_nvfp4_chunk_rows must be a positive integer")
         if type(self.preload) is not bool:
             raise ValueError("magi2_nvfp4_preload must be a boolean")
+        if type(self.w4a16) is not bool:
+            raise ValueError("magi2_nvfp4_w4a16 must be a boolean")
         if not (self.root / "dense" / "model.safetensors.index.json").is_file():
             raise ValueError(f"Missing MAGI-2 NVFP4 dense index in {self.root}")
+
+
+def _dequantize_matrix(packed: torch.Tensor, scales: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tensor:
+    """Undo FlashInfer's 128-row scale permutation before vLLM's fused CUDA decode."""
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
+
+    linear = scales.permute(0, 3, 2, 1, 4).reshape(packed.shape[0], -1)
+    return dequantize_to_dtype(packed, linear, weight_scale, torch.bfloat16, block_size=16, swizzle=False)
+
+
+def _dequantize_pair(tensors: _Bank, weight_scale: torch.Tensor) -> _Bank:
+    # Both Blackwell layouts already interleave the gate/up rows. The fifth
+    # packed tensor bounds online activation quantization, unused for BF16.
+    gate_up, gate_up_scales, down, down_scales, _ = tensors
+    return (
+        _dequantize_matrix(gate_up, gate_up_scales, weight_scale).view(512, 4096, 512),
+        _dequantize_matrix(down, down_scales, weight_scale).view(512, 512, 2048),
+    )
 
 
 def _allocate(device: torch.device) -> _Bank:
@@ -171,6 +192,8 @@ class NVFP4Stream:
     def __init__(self, config: StreamConfig, layers: tuple[int, ...], device: torch.device):
         self.config = config
         self.device = device
+        # FlashInfer's NVFP4 packer multiplies both expert projections by 1024.
+        self.weight_scale = torch.full((), 1 / 1024, device=device, dtype=torch.float32) if config.w4a16 else None
         self.paths = [config.root / "experts" / f"layer-{i:02}.safetensors" for i in layers]
         self.offsets = [positions for path in self.paths for positions in _offsets(path)]
         self.gpu_limit = int(config.vram_gib * (1 << 30)) // _PAIR_BYTES
@@ -312,19 +335,23 @@ class NVFP4Stream:
                 heads = slice(pair * 2, pair * 2 + 2)
                 router = bank.router.weight.view(16, 256, 512)[heads]
                 bias = bank.router.expert_bias.view(16, 256)[heads]
-                weights = api.MultiHeadLatentMoEWeights(
-                    api._resolve_backend("auto", 512, 2048, 256, x.device),
-                    api._route_cute.split_router_weight(router),
-                    tensors,
-                    2048,
-                    quantization="nvfp4",
-                )
                 try:
+                    if self.weight_scale is not None:
+                        tensors = _dequantize_pair(tensors, self.weight_scale)
+                    weights = api.MultiHeadLatentMoEWeights(
+                        api._resolve_backend("auto", 512, 2048, 256, x.device),
+                        api._route_cute.split_router_weight(router),
+                        tensors,
+                        2048,
+                        quantization="bf16" if self.config.w4a16 else "nvfp4",
+                    )
                     for begin in range(0, len(x), self.config.chunk_rows):
                         rows = slice(begin, begin + self.config.chunk_rows)
                         outputs[rows, heads] = self.run(
                             x[rows, heads].contiguous(), weights, bias, top_k=bank.top_k, route_scale=bank.route_scale
                         )
+                    # Release this 3 GiB BF16 pair before expanding the next one.
+                    del weights, tensors
                 finally:
                     self.consumed[index % 2] = compute.record_event()
             self.next_index = start + _PAIRS

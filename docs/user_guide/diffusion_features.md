@@ -339,7 +339,8 @@ The following tables show which models support each feature:
 > MAGI-2 can stream prepacked FlashInfer NVFP4 routed experts on one Blackwell GPU
 > with TP1, SP1 and eager execution. The
 > [single-GPU guide](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-single-GPU.md)
-> covers offline packing, cache sizing and the two-step validation scope.
+> covers offline packing, cache sizing, W4A4 and optional BF16 expert
+> activations (W4A16), and the two-step validation scope.
 
 > On MUSA, MAGI-2 loads BF16, W8A8-FP8 (Block-128) and W4A16 (INT4, group size 128) checkpoints.
 > For W4A16, use the BF16 command with DiT TP1, rank-local offload and `magi2_dlo_cache_gib=0`.

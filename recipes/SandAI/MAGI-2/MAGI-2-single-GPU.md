@@ -38,7 +38,26 @@ bound. Repack if the FlashInfer layout changes.
 
 The packer only needs the original BF16 transformer checkpoint. Run it
 once for both cards. No external quantized weights are required.
-FlashInfer quantizes expert activations during inference.
+By default FlashInfer also quantizes expert activations during inference
+(W4A4).
+
+## Keep BF16 expert activations
+
+To use W4A16, add `"magi2_nvfp4_w4a16":true` inside the existing
+`--custom-pipeline-args` JSON object. Both modes read the same packed
+files. The GPU expands one pair of NVFP4 expert weights to BF16 for
+all token chunks, then releases the pair. The weights remain quantized
+on disk and in the caches. W4A16 still has weight quantization error.
+
+Allow 3 GiB of extra device memory for the pair plus scale conversion
+and allocator overhead. Reduce the expert VRAM budget before enabling
+W4A16 on a memory-constrained GPU. For example, changing the RTX 5090
+budget from 5.25 to 1.75 GiB frees four cached pairs. With 54 GiB of
+host cache this increases the steady-state SSD reads from 219 to 223
+pairs per step. This is a sizing example. The RTX 5090 recipe was
+tested with W4A4.
+
+## Runtime files
 
 At runtime the server uses `text_encoder/`, `ear_vae/`, `turbo_vae/`
 and `vae/` under the model root. The original BF16 `base/` shards are only

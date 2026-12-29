@@ -71,8 +71,26 @@ def test_direct_io_falls_back_only_for_unsupported_filesystems(tmp_path, monkeyp
             assert dst[0].sum().item() == 4096 and dst[1].item() == 0
 
 
+@pytest.mark.parametrize("width", [512, 2048])
+def test_w4a16_scale_tiles_and_nibble_order(width):
+    rows = 256
+    packed = torch.arange(rows * width // 2, dtype=torch.int32).to(torch.uint8).view(rows, -1)
+    scales = torch.linspace(0.015625, 448, rows * width // 16).to(torch.float8_e4m3fn)
+    scales = scales.view(rows // 128, width // 64, 32, 4, 4)
+    # Index the hardware scale layout by logical row and K block, independent of the unpacker's permutation.
+    row = torch.arange(rows)[:, None]
+    group = torch.arange(width // 16)[None, :]
+    linear = scales.float()[row // 128, group // 4, row % 32, (row // 32) % 4, group % 4]
+    lut = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+    codes = torch.stack((packed % 16, packed // 16), dim=-1).long().flatten(1)
+    expected = (lut[codes] * linear.repeat_interleave(16, dim=1) / 1024).bfloat16()
+    actual = stream._dequantize_matrix(packed, scales, torch.tensor(1 / 1024))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("w4a16", [False, True])
 @pytest.mark.parametrize("preload,host_pairs", [(False, 3), (True, 3), (True, 14)])
-def test_striped_cache_and_restart(tmp_path, monkeypatch, preload, host_pairs):
+def test_striped_cache_and_restart(tmp_path, monkeypatch, preload, host_pairs, w4a16):
     _checkpoint(tmp_path, monkeypatch)
     waits = []
     event = SimpleNamespace(synchronize=lambda: waits.append("host"))
@@ -88,10 +106,23 @@ def test_striped_cache_and_restart(tmp_path, monkeypatch, preload, host_pairs):
         "_allocate",
         lambda device: tuple(torch.empty(shape, dtype=dtype) for shape, dtype, _ in stream.PAIR_LAYOUT),
     )
+    decoded = []
+
+    def decode(tensors, scale):
+        assert len(tensors) == 5 and scale.item() == 1 / 1024
+        decoded.append(tensors[0].item())
+        return tensors[0].bfloat16(), tensors[2].bfloat16()
+
+    def weights(backend, router, tensors, inter, *, quantization):
+        assert quantization == ("bf16" if w4a16 else "nvfp4")
+        assert len(tensors) == (2 if w4a16 else 5)
+        return router, tensors
+
+    monkeypatch.setattr(stream, "_dequantize_pair", decode)
     api = SimpleNamespace(
         _resolve_backend=lambda *args: "sm120",
         _route_cute=SimpleNamespace(split_router_weight=lambda x: x),
-        MultiHeadLatentMoEWeights=lambda backend, router, tensors, inter, **kw: (router, tensors),
+        MultiHeadLatentMoEWeights=weights,
     )
     monkeypatch.setitem(sys.modules, "flashinfer.fused_moe.multi_head_latent_moe", SimpleNamespace(api=api))
 
@@ -102,7 +133,7 @@ def test_striped_cache_and_restart(tmp_path, monkeypatch, preload, host_pairs):
         return x + tensors[0].item()
 
     monkeypatch.setattr(stream, "require_flashinfer", lambda: (None, run))
-    config = stream.StreamConfig(tmp_path, vram_gib=2, ram_gib=host_pairs, chunk_rows=2, preload=preload)
+    config = stream.StreamConfig(tmp_path, vram_gib=2, ram_gib=host_pairs, chunk_rows=2, preload=preload, w4a16=w4a16)
     cache = stream.NVFP4Stream(config, (2, 3), torch.device("cpu"))
     bias = torch.arange(4096, dtype=torch.float32)
     bank = SimpleNamespace(
@@ -120,6 +151,8 @@ def test_striped_cache_and_restart(tmp_path, monkeypatch, preload, host_pairs):
             for layer in range(2):
                 y = cache.forward(layer, bank, x)
                 assert torch.equal(y, (expected + 8 * layer)[None, :, None].expand_as(y))
+        # Each pair serves three token chunks but is expanded just once per pass.
+        assert decoded == (list(range(16)) * 2 if w4a16 else [])
         assert set(cache.gpu) == {7, 15}
         assert set(cache.ram) == ({5, 6, 14} if host_pairs == 3 else set(range(16)) - {7, 15})
         assert cache.stats()["disk_pairs"] == 16 + (14 - host_pairs)
@@ -152,6 +185,10 @@ def test_stream_mode_is_explicit_and_single_rank(tmp_path, monkeypatch):
         custom_pipeline_args={}, quantization_config=None, parallel_config=SimpleNamespace(sequence_parallel_size=2)
     )
     assert weight_loading.nvfp4_stream_config(config) is None
+    config.custom_pipeline_args["magi2_nvfp4_w4a16"] = True
+    with pytest.raises(ValueError, match="magi2_nvfp4_path"):
+        weight_loading.nvfp4_stream_config(config)
+    config.custom_pipeline_args.clear()
     config.custom_pipeline_args["magi2_nvfp4_chunk_rows"] = 8192
     with pytest.raises(ValueError, match="magi2_nvfp4_path"):
         weight_loading.nvfp4_stream_config(config)
@@ -178,6 +215,12 @@ def test_stream_mode_is_explicit_and_single_rank(tmp_path, monkeypatch):
         weight_loading.nvfp4_stream_config(config)
     config.custom_pipeline_args["magi2_nvfp4_preload"] = True
     assert weight_loading.nvfp4_stream_config(config).preload
+    assert not weight_loading.nvfp4_stream_config(config).w4a16
+    config.custom_pipeline_args["magi2_nvfp4_w4a16"] = "false"
+    with pytest.raises(ValueError, match="w4a16"):
+        weight_loading.nvfp4_stream_config(config)
+    config.custom_pipeline_args["magi2_nvfp4_w4a16"] = True
+    assert weight_loading.nvfp4_stream_config(config).w4a16
 
 
 def test_streamed_bank_only_registers_router():

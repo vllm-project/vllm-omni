@@ -42,7 +42,13 @@ def pipeline_arg(od_config: OmniDiffusionConfig, key: str, default: Any = None) 
 def nvfp4_stream_config(od_config: OmniDiffusionConfig) -> StreamConfig | None:
     path = pipeline_arg(od_config, "magi2_nvfp4_path")
     if path is None:
-        options = ("magi2_nvfp4_vram_gib", "magi2_nvfp4_ram_gib", "magi2_nvfp4_chunk_rows", "magi2_nvfp4_preload")
+        options = (
+            "magi2_nvfp4_vram_gib",
+            "magi2_nvfp4_ram_gib",
+            "magi2_nvfp4_chunk_rows",
+            "magi2_nvfp4_preload",
+            "magi2_nvfp4_w4a16",
+        )
         if any(pipeline_arg(od_config, name) is not None for name in options):
             raise ValueError("Set magi2_nvfp4_path when configuring streamed experts")
         return None
@@ -59,11 +65,12 @@ def nvfp4_stream_config(od_config: OmniDiffusionConfig) -> StreamConfig | None:
     from .layers.cuda.nvfp4_stream import StreamConfig
 
     return StreamConfig(
-        Path(path).expanduser().resolve(),
-        pipeline_arg(od_config, "magi2_nvfp4_vram_gib", 0),
-        pipeline_arg(od_config, "magi2_nvfp4_ram_gib", 0),
-        pipeline_arg(od_config, "magi2_nvfp4_chunk_rows", 8192),
-        pipeline_arg(od_config, "magi2_nvfp4_preload", False),
+        root=Path(path).expanduser().resolve(),
+        vram_gib=pipeline_arg(od_config, "magi2_nvfp4_vram_gib", 0),
+        ram_gib=pipeline_arg(od_config, "magi2_nvfp4_ram_gib", 0),
+        chunk_rows=pipeline_arg(od_config, "magi2_nvfp4_chunk_rows", 8192),
+        preload=pipeline_arg(od_config, "magi2_nvfp4_preload", False),
+        w4a16=pipeline_arg(od_config, "magi2_nvfp4_w4a16", False),
     )
 
 
