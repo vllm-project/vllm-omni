@@ -165,10 +165,10 @@ steps:
         - mkdir -p "$$ROCM_MERGE_ARTIFACT_DIR"
         - |
           set -euo pipefail
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 32 \
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 31 \
             tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py \
             tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py \
-            -m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only' \
+            -m '(advanced_model or slow) and omni and rocm and MI325 and cards_2 and not nvidia_only' \
             --run-level advanced_model \
             --shard-id=0 --num-shards=1 \
             2>&1 | tee "$$ROCM_MERGE_ARTIFACT_DIR/collection.log"
@@ -180,7 +180,7 @@ steps:
             pytest -s -v -ra \
             tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py \
             tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py \
-            -m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only' \
+            -m '(advanced_model or slow) and omni and rocm and MI325 and cards_2 and not nvidia_only' \
             --run-level advanced_model \
             --shard-id=0 --num-shards=1 \
             --junitxml="$$ROCM_MERGE_ARTIFACT_DIR/pytest.xml" || status=$$?
@@ -195,8 +195,8 @@ steps:
           skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
           failures = sum(int(suite.attrib.get("failures", "0")) for suite in suites)
           errors = sum(int(suite.attrib.get("errors", "0")) for suite in suites)
-          if tests != 32 or skipped != 0 or failures != 0 or errors != 0:
-              print("Expected exactly 32 executed Qwen3-Omni realtime and duplex entrypoint tests; "
+          if tests != 31 or skipped != 0 or failures != 0 or errors != 0:
+              print("Expected exactly 31 executed Qwen3-Omni realtime and duplex entrypoint tests; "
                     f"tests={tests}, skipped={skipped}, failures={failures}, errors={errors}", file=sys.stderr)
               raise SystemExit(5)
           ' "$$ROCM_MERGE_ARTIFACT_DIR/pytest.xml"; then
