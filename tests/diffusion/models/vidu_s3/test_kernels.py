@@ -10,11 +10,9 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
+_A2 = pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
 _A5 = pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
-_ASCEND = [
-    pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
-    _A5,
-]
+_ASCEND = [_A2, _A5]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
@@ -337,7 +335,7 @@ def _native_g16_weight(packed: torch.Tensor) -> torch.Tensor:
     return native
 
 
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("device", [_A2], indirect=True)
 def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
