@@ -29,9 +29,12 @@ The [watermelon replay](http://127.0.0.1:7865/fruit_slice/?replay=1) and
 [target-switching replay](http://127.0.0.1:7865/fruit_slice/?replay=voice)
 reconstruct two earlier MiniCPM-o 5.5 sessions from recorded trajectories,
 target changes and tool events at 1280×720. They contain no microphone
-recordings or model audio. Replays never connect to the model or write high
-scores. Live play does not use replay decisions. See [artwork provenance
-and generation prompts](ART.md) for the generated Fruit Slice illustrations.
+recordings or model audio. The watermelon round was played with coordinates.
+The older target-switching round used numbered fruit. Both replays redraw
+the scene with the current grid and play back recorded outcomes. They never
+connect to the model or write high scores. Live play does not use replay
+decisions. See [artwork provenance and generation prompts](ART.md) for
+the generated Fruit Slice illustrations.
 
 ## Connect a model
 
@@ -86,7 +89,8 @@ enabled microphone input.
 Select **AI 挑战**, choose a fruit, skin color or **自定义组合** (custom
 combination), then select **连接并开始**. Change targets from the top of
 the playfield without losing time or points. **AI 视野** shows the last
-numbered image sent to the model.
+image sent to the model. A fixed 5×5 grid helps it aim without numbering
+the fruit. The main playfield stays clear.
 
 Enable **用麦克风实时指挥** to speak a target. If you start without a target,
 the clock waits for one. Speak after the playfield appears. With the speech deployment, **听 MiniCPM-o 语音回应**
@@ -101,12 +105,22 @@ before the clock starts.
 | 红色不要草莓 | Apples only |
 | 再加上绿色 | Add watermelons to the current selection |
 
-The model calls `slice_fruit(id)` using numbers unique within the round.
-The game checks visibility and the current target again when the call arrives.
-A late or incorrect selection cannot score. With voice enabled, `set_target`
-requires recent speech and a detected pause. It carries a transcript and a
-target. When the transcript parses as a supported rule, the client rejects
-conflicting targets. Check the target display if a command is misheard.
+The model calls `slice_fruit(x, y)` with the center of a fruit. Both axes
+use whole percentages from 0 to 100 across the image, with the origin at the
+top left. The browser checks the topmost fruit or bomb under the point in
+that observation. It cuts the same fruit at its current position only if
+it is still visible and matches the current target. Pausing or changing
+the target invalidates outstanding shots.
+
+The browser keeps hit circles locally for each pending image. Calls apply
+to the oldest unfinished image. Each one-second input ends with an ordered
+`input_audio_buffer.processed` or, with voice, `input_audio_buffer.unit_done`
+receipt that retires its image.
+
+With voice enabled, `set_target` requires recent speech and a detected
+pause. It carries a transcript and a target. When the transcript parses
+as a supported rule, the client rejects conflicting targets. Check the
+target display if a command is misheard.
 The model can miss fruit.
 
 ### 2048

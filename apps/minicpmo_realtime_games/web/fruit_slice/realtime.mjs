@@ -10,10 +10,13 @@ const silence = new Int16Array(16000)
 
 const tool = {
   type: 'function', name: 'slice_fruit',
-  description: '按最新目标核对水果种类或果皮颜色，读取匹配水果中央的编号。没有目标时不调用。',
+  description: '切中当前画面里符合目标的水果。给出果实中心在整张图中的归一化坐标，左上角为(0,0)，右下角为(100,100)。',
   parameters: {
-    type: 'object', properties: { id: { type: 'integer', description: '水果中央显示的数字编号' } },
-    required: ['id'],
+    type: 'object', properties: {
+      x: {type:'integer', minimum:0, maximum:100, description:'从左到右的横坐标，0 到 100'},
+      y: {type:'integer', minimum:0, maximum:100, description:'从上到下的纵坐标，0 到 100'},
+    },
+    required: ['x','y'],
   },
 }
 
@@ -35,9 +38,13 @@ export function sessionConfig(model, task, mic = false, speak = false) {
   const realtime = mic || speak
   return {
     model, modalities: speak ? ['text','audio'] : ['text'], temperature: 0,
-    instructions: '你正在实时玩切水果。当前任务：' + (task || '等待指定水果或颜色') + '。'
-      + (mic ? '用户的语音优先。画面提示“听口令”时只听不操作。出现“确认口令”时，调用 set_target，先逐字转写最新口令，再提取用户说的颜色和种类。不要把颜色换成水果名。' : '')
-      + '每帧以画面顶部最新的“只切”指令为准。颜色只看完整果实的外皮，忽略叶片。匹配任一指定目标且未被排除时，立刻读取它中心的数字，调用 slice_fruit 出刀。'
+    instructions: '你正在实时玩切水果。'
+      + (mic ? '用户的语音优先。画面提示“听口令”时只听不操作。出现“确认口令”时，忽略画面和之前的目标，调用 set_target，'
+        + '先逐字转写最新口令，再提取用户说的颜色和种类。不要把颜色换成水果名。每张图只瞄准一颗最清晰的完整目标，先确认它位于哪一行哪一列，再出刀一次。'
+        : '当前任务：' + (task || '等待指定水果或颜色') + '。')
+      + '每帧以画面顶部最新的“只切”指令为准。颜色只看完整果实的外皮，忽略叶片。匹配任一指定目标且未被排除时，立刻调用 slice_fruit 瞄准它的中心出刀。'
+      + '以整张图的左上角为原点，宽和高都归一化到100，x向右、y向下。画面固定分为5行5列，每格宽高各20。'
+      + '正中是(50,50)，左上格中心是(10,10)，右下格中心是(90,90)。按当前画面的网格估算果实中心，不要预测移动，也不要重复旧坐标。'
       + '切完立刻看下一帧，连续出刀，不用等待确认。其他水果和炸弹都跳过，没有目标就等待。'
       + (speak ? '全程静默操作。仅当用户开口换目标时，简短回答“好，只切某某”。听到新指令要优先执行。禁止解说游戏。' : '只调用工具，不要说话。'),
     input_audio_format: 'pcm16', sample_rate_hz: 16000, turn_detection: null,
@@ -56,8 +63,8 @@ export function parseCall(item) {
   if (item.name !== tool.name) return null
   try {
     const args = JSON.parse(item.arguments)
-    if (!args || Object.keys(args).length !== 1 || !Number.isSafeInteger(args.id)) return null
-    return args.id >= 1 && args.id <= 99 ? args.id : null
+    if (!args || Object.keys(args).length !== 2) return null
+    return [args.x, args.y].every(n => Number.isInteger(n) && n >= 0 && n <= 100) ? args : null
   } catch { return null }
 }
 
@@ -115,6 +122,8 @@ export class RealtimePlayer {
     this.seen = new Set()
     this.audio = []
     this.seq = 0
+    this.completed = 0
+    this.boards = new Map()
     this.voiceUntil = 0
     this.closed = false
   }
@@ -152,7 +161,7 @@ export class RealtimePlayer {
     this.task = task
     this.voiceUntil = 0
     this.audio = []
-    this.awaitingFrame = true
+    this.boards.clear()
   }
 
   send(data) {
@@ -160,13 +169,14 @@ export class RealtimePlayer {
   }
 
   observe() {
-    if (this.closed || this.paused || this.framePending) return
+    if (this.closed || this.paused || (this.inputClock && this.completed < this.seq)) return
     if (this.socket.bufferedAmount > 1e6) { this.fail('模型连接拥堵，请检查网络后重试。'); return }
     const pcm = this.audio.length ? new Int16Array(16000) : silence
     const count = Math.min(10, this.audio.length)
     for (let i = 0; i < count; i++) pcm.set(this.audio.shift(), (10 - count + i) * 1600)
     if (count && hasVoice(pcm)) {
       if (!this.voiceUntil) this.onListening?.(true)
+      this.boards.clear()
       this.voiceUntil = performance.now() + 4000
     } else if (this.voiceUntil && performance.now() >= this.voiceUntil) {
       this.voiceUntil = 0
@@ -178,9 +188,10 @@ export class RealtimePlayer {
       this.send({type:'session.update',session:{extra_body:{force_listen_count:this.seq + ROUND}}})
     }
     const goal = this.voiceUntil ? (this.speaking ? '听口令' : '确认口令') : this.task
-    this.awaitingFrame = false
-    this.framePending = this.inputClock
-    this.send(observation(++this.seq, this.snapshot(goal), count ? pcm : null))
+    const {image, board} = this.snapshot(goal)
+    this.seq++
+    if (this.task && !this.voiceUntil && !this.warming) this.boards.set(this.seq, board)
+    this.send(observation(this.seq, image, count ? pcm : null))
   }
 
   receive(e) {
@@ -201,8 +212,8 @@ export class RealtimePlayer {
       this.onReady()
       this.timer = setInterval(() => this.observe(), this.inputClock ? 1000 / VISION_FPS : 1000)
     }
-    if (e.type === 'input_audio_buffer.processed' && e.input_index === this.seq)
-      this.framePending = false
+    if (this.inputClock && e.type === 'input_audio_buffer.processed') this.finishFrames(e.input_index)
+    if (!this.inputClock && e.type === 'input_audio_buffer.unit_done') this.finishFrames(e.audio_end_us / 1e6)
     if (!this.paused && e.type === 'response.output_audio.delta' && e.delta) {
       this.replyId = e.response_id
       this.playback?.push(e, ack => this.send(ack))
@@ -215,10 +226,13 @@ export class RealtimePlayer {
     if (this.warming) result = {ok:false, error:'warming_up'}
     else if (this.paused) result = {ok:false, error:'paused'}
     else if (item.name === targetTool.name) result = this.setVoiceTarget(item)
-    else if (this.task === '' || this.awaitingFrame || this.voiceUntil) result = {ok:false, error:'awaiting_target', task:this.task}
+    else if (!this.task || this.voiceUntil) result = {ok:false, error:'awaiting_target', task:this.task}
     else {
-      const id = parseCall(item)
-      result = id === null ? {ok:false, error:'invalid_call'} : this.onCall(id)
+      const point = parseCall(item)
+      const board = this.boards.get(this.completed + 1)
+      if (!point) result = {ok:false, error:'invalid_call'}
+      else if (!board) result = {ok:false, error:'stale_frame'}
+      else result = this.onCall(point, board)
     }
     this.send(toolResult(item, result))
     if (result.ok && item.name === targetTool.name && this.playback) {
@@ -226,6 +240,11 @@ export class RealtimePlayer {
       this.replyUntil = this.seq + 3
       this.send({type:'session.update',session:{extra_body:{force_listen_count:0}}})
     }
+  }
+
+  finishFrames(index) {
+    if (!Number.isInteger(index) || index > this.seq) return
+    while (this.completed < index) this.boards.delete(++this.completed)
   }
 
   setVoiceTarget(item) {
@@ -248,6 +267,7 @@ export class RealtimePlayer {
 
   pause(value) {
     this.paused = value
+    this.boards.clear()
     this.voiceUntil = 0
     if (value) this.playback?.clear()
     this.audio = []

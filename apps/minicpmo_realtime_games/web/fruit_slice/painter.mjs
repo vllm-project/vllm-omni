@@ -134,14 +134,18 @@ export class Painter {
     const {width, height} = this.camera
     g.drawImage(this.canvas, 0, 0, width, height)
     g.save()
-    g.scale(width / this.w, height / this.h)
-    for (const f of this.round.fruits) {
-      if (!f.visible || f.kind === BOMB) continue
-      g.save()
-      g.translate(f.x,f.y)
-      drawNumber(g, f)
-      g.restore()
+    g.strokeStyle = 'rgba(8,42,78,.52)'
+    g.lineWidth = 2
+    g.setLineDash([7,6])
+    g.beginPath()
+    for (let i = 1; i < 5; i++) {
+      const x = width*i/5, y = height*i/5
+      g.moveTo(0,y)
+      g.lineTo(width,y)
+      g.moveTo(x,0)
+      g.lineTo(x,height)
     }
+    g.stroke()
     g.restore()
     if (task) {
       const size = Math.floor(Math.min(width / (task.length + 1), width * .078, height * .068))
@@ -157,7 +161,10 @@ export class Painter {
 
   snapshot(task) {
     this.drawCamera(task)
-    return this.camera.toDataURL('image/jpeg', .9).split(',')[1]
+    return {
+      image: this.camera.toDataURL('image/jpeg', .9).split(',')[1],
+      board: this.round.captureBoard(this.w, this.h),
+    }
   }
 
   streak(a,b,now) {

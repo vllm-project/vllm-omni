@@ -310,11 +310,11 @@ function start(which, recording = replay) {
       $('log').textContent = active ? '正在听新的目标…'
         : !round.rule ? '请再说一次水果或颜色' : '继续只切' + round.rule.label
     },
-    onCall: id => {
-      const result = round.cut(id)
+    onCall: (point, board) => {
+      const result = round.cutAt(point, board)
       if (result.error === 'wrong_target') $('log').textContent = '已跳过' + result.fruit + '，只切' + result.target
-      if (result.error === 'not_visible') $('log').textContent = '水果已离场，等待下一刀'
-      return result.ok ? {ok:true, id, fruit:result.fruit} : result
+      if (result.error === 'miss' || result.error === 'not_visible') $('log').textContent = '未命中，等待下一刀'
+      return result.ok ? {ok:true, fruit:result.fruit} : {ok:false, error:result.error}
     },
     onError: err => showAI(err),
   })
