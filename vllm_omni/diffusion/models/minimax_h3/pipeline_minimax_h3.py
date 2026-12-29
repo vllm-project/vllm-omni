@@ -93,7 +93,12 @@ from vllm_omni.model_executor.model_loader.weight_utils import (
     download_weights_from_hf_specific,
 )
 from vllm_omni.model_executor.models.minimax_h3.checkpoint import (
+    EVERWORLD_OMNI_TURBO_BASE_SCHEDULE,
+    EVERWORLD_OMNI_TURBO_MODEL_ID,
+    is_fasth3_modular,
     is_minimax_h3_modular,
+    modular_component_source,
+    read_minimax_h3_modular_index,
     resolve_minimax_h3_partition,
 )
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
@@ -364,14 +369,36 @@ def _resolve_minimax_h3_model_root(
             return path.parent
         return path
     if is_minimax_h3_modular(model, revision):
-        from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
+        if is_fasth3_modular(model, revision):
+            from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
 
-        component = minimax_h3_transformer_subfolder(model=model, revision=revision)
-        allow_patterns = ["modular_model_index.json", "fastvideo_inference.json", "provenance.json", f"{component}/**"]
-        if component == "transformer_ref":
-            allow_patterns += ["vae_decoder_nvfp4/**", "vae_decoder_nvfp4_fast/**"]
-        if load_text_encoder:
-            allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
+            component = minimax_h3_transformer_subfolder(model=model, revision=revision)
+            allow_patterns = [
+                "modular_model_index.json",
+                "fastvideo_inference.json",
+                "provenance.json",
+                f"{component}/**",
+            ]
+            if component == "transformer_ref":
+                allow_patterns += ["vae_decoder_nvfp4/**", "vae_decoder_nvfp4_fast/**"]
+            if load_text_encoder:
+                allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
+        else:
+            index = read_minimax_h3_modular_index(model, revision)
+            transformer_source = modular_component_source(index, "transformer")
+            component = transformer_source[1] if transformer_source and transformer_source[1] else "transformer"
+            allow_patterns = [
+                "model_index.json",
+                "modular_model_index.json",
+                "scheduler/**",
+                "audio_scheduler/**",
+                f"{component}/**",
+            ]
+            te_source = modular_component_source(index, "text_encoder")
+            if load_text_encoder and (
+                te_source is None or te_source[0].rstrip("/").lower() == model.rstrip("/").lower()
+            ):
+                allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
     elif load_text_encoder:
         allow_patterns = (
             MINIMAX_H3_DOWNLOAD_PATTERNS if partition == "combined" else MINIMAX_H3_TASK_DOWNLOAD_PATTERNS[partition]
@@ -438,6 +465,115 @@ _STEP_TRANSFORMER = "minimax_h3_transformer"
 _STEP_VIDEO_EDIT = "minimax_h3_video_edit"
 _STEP_AUDIO_EDIT = "minimax_h3_audio_edit"
 _STEP_PINS = "minimax_h3_pins"
+
+
+def _read_json_dict(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _is_diffusers_transformer_config(transformer_path: Path) -> bool:
+    """Return True when ``transformer_path/config.json`` uses Diffusers H3 key naming."""
+    return _read_json_dict(transformer_path / "config.json").get("_class_name") == "MiniMaxH3Transformer3DModel"
+
+
+def _scheduler_shift(config: Mapping[str, object], default: float) -> float:
+    raw = config.get("shift")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    return default
+
+
+def _resolve_modular_checkpoint_release(
+    model_root: Path,
+    *,
+    requested_partition: str,
+    load_text_encoder: bool,
+) -> tuple[dict[str, object], Path, str]:
+    """Build release metadata and resolve shared base components for a Diffusers modular H3 checkpoint."""
+    index = read_minimax_h3_modular_index(str(model_root))
+    explicit = index.get("_minimax_h3")
+    release: dict[str, object] = dict(explicit) if isinstance(explicit, Mapping) else {}
+
+    transformer_source = modular_component_source(index, "transformer")
+    transformer_ref_source = modular_component_source(index, "transformer_ref")
+    unified_single_dit = (
+        transformer_source is not None
+        and transformer_ref_source is not None
+        and (transformer_source[0].rstrip("/").lower(), transformer_source[1])
+        == (transformer_ref_source[0].rstrip("/").lower(), transformer_ref_source[1])
+    )
+
+    explicit_partition = str(release.get("partition", "")).lower()
+    if explicit_partition:
+        if explicit_partition not in {"fl2va", "ref2va"}:
+            raise ValueError(f"invalid MiniMax-H3 partition {explicit_partition!r} at {model_root}")
+        resolved_partition = explicit_partition
+    elif requested_partition == "ref2va":
+        resolved_partition = "ref2va"
+    else:
+        resolved_partition = "fl2va"
+    release["partition"] = resolved_partition
+
+    if not release.get("tasks"):
+        if unified_single_dit:
+            release["tasks"] = ["t2va", "fl2va", "ref2va"]
+        else:
+            release["tasks"] = ["ref2va"] if resolved_partition == "ref2va" else ["t2va", "fl2va"]
+
+    video_sched = _read_json_dict(model_root / "scheduler" / "scheduler_config.json")
+    audio_sched = _read_json_dict(model_root / "audio_scheduler" / "scheduler_config.json")
+
+    raw_shifts = release.get("sigma_shift_scales")
+    shifts = dict(raw_shifts) if isinstance(raw_shifts, Mapping) else {}
+    shifts.setdefault("video", _scheduler_shift(video_sched, 12.0))
+    shifts.setdefault("audio", _scheduler_shift(audio_sched, 3.0))
+    release["sigma_shift_scales"] = shifts
+
+    if "stochastic_sampling" not in release:
+        release["stochastic_sampling"] = bool(video_sched.get("stochastic_sampling", False))
+    stochastic_sampling = bool(release["stochastic_sampling"])
+
+    if "base_schedule" not in release:
+        if "base_schedule" in video_sched:
+            release["base_schedule"] = video_sched["base_schedule"]
+        elif video_sched.get("shift_provided_sigmas"):
+            if (
+                stochastic_sampling
+                and transformer_source is not None
+                and transformer_source[0].rstrip("/").lower() == EVERWORLD_OMNI_TURBO_MODEL_ID.lower()
+            ):
+                release["base_schedule"] = list(EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+            else:
+                raise ValueError(
+                    f"modular MiniMax-H3 checkpoint at {model_root} sets shift_provided_sigmas=True "
+                    "without declaring a base_schedule in model_index.json (_minimax_h3) or scheduler_config.json"
+                )
+
+    if (model_root / "video_vae").is_dir() and (model_root / "audio_vae").is_dir():
+        vae_model_path = model_root
+    else:
+        base_source = modular_component_source(index, "vae") or modular_component_source(index, "audio_vae")
+        if base_source is None:
+            raise ValueError(
+                f"modular MiniMax-H3 checkpoint at {model_root} has neither local video_vae/audio_vae "
+                "nor a shared base repository in model_index.json"
+            )
+        patterns = ["FL2VA/video_vae/**", "FL2VA/audio_vae/**"]
+        if load_text_encoder and not (model_root / "text_encoder" / "config.json").is_file():
+            patterns += ["FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"]
+        snapshot = download_weights_from_hf_specific(
+            model_name_or_path=base_source[0],
+            cache_dir=None,
+            allow_patterns=patterns,
+            revision=base_source[2],
+            require_all=True,
+        )
+        vae_model_path = Path(snapshot) / "FL2VA"
+
+    return release, vae_model_path, resolved_partition
 
 
 def _read_base_schedule(release: Mapping[str, Any]) -> DMD2SigmaSchedule | None:
@@ -1023,6 +1159,7 @@ class MiniMaxH3Pipeline(
     # Only distilled releases pin a schedule, so the default keeps the legacy
     # uniform path available to partially constructed pipelines.
     _base_schedule_by_partition: ClassVar[Mapping[str, DMD2SigmaSchedule | None]] = {}
+    _stochastic_sampling_by_partition: ClassVar[Mapping[str, bool]] = {}
     # Set from --lora-path during construction; absent means no FastH3 adapter.
     _fasth3: FastH3WeightFusion | None = None
     # Set from --lora-path when it names a VDN-H3 checkpoint directory.
@@ -1764,31 +1901,41 @@ class MiniMaxH3Pipeline(
         )
         if modular:
             model_path = model_root
-            self._fasth3_checkpoint = FastH3CheckpointSpec.from_metadata(
-                json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8"))
-            )
-            if str(od_config.task_type or "auto").lower() == "auto":
-                self.partition = self._fasth3_checkpoint.partition
-            if control_path and self.partition != self._fasth3_checkpoint.partition:
-                # The branch hints the DiT this release ships; another partition has none to bind.
-                raise ValueError(
-                    f"H3 control on {self._fasth3_checkpoint.name} requires "
-                    f"--task-type {self._fasth3_checkpoint.partition}"
+            if (model_root / "fastvideo_inference.json").is_file():
+                self._fasth3_checkpoint = FastH3CheckpointSpec.from_metadata(
+                    json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8"))
                 )
-            if (
-                control_path
-                and (model_root / self._fasth3_checkpoint.transformer_component / "nvfp4_weights.safetensors").is_file()
-            ):
-                # The packed NVFP4 DiT (FastH3 Omni QAD) is quantized without od_config.quantization_config.
-                raise ValueError("H3 control requires dense weights; this FastH3 checkpoint ships an NVFP4 DiT")
-            self._fasth3_checkpoint.check_serving_contract(partition=self.partition, od_config=od_config)
-            release = self._fasth3_checkpoint.release_metadata()
-            if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec):
-                vae_model_path = self._fasth3_checkpoint.resolve_base_components(
-                    load_text_encoder=self.load_text_encoder and not (model_root / "text_encoder/config.json").is_file()
-                )
+                if str(od_config.task_type or "auto").lower() == "auto":
+                    self.partition = self._fasth3_checkpoint.partition
+                if control_path and self.partition != self._fasth3_checkpoint.partition:
+                    # The branch hints the DiT this release ships; another partition has none to bind.
+                    raise ValueError(
+                        f"H3 control on {self._fasth3_checkpoint.name} requires "
+                        f"--task-type {self._fasth3_checkpoint.partition}"
+                    )
+                if (
+                    control_path
+                    and (
+                        model_root / self._fasth3_checkpoint.transformer_component / "nvfp4_weights.safetensors"
+                    ).is_file()
+                ):
+                    # The packed NVFP4 DiT (FastH3 Omni QAD) is quantized without od_config.quantization_config.
+                    raise ValueError("H3 control requires dense weights; this FastH3 checkpoint ships an NVFP4 DiT")
+                self._fasth3_checkpoint.check_serving_contract(partition=self.partition, od_config=od_config)
+                release = self._fasth3_checkpoint.release_metadata()
+                if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec):
+                    vae_model_path = self._fasth3_checkpoint.resolve_base_components(
+                        load_text_encoder=self.load_text_encoder
+                        and not (model_root / "text_encoder/config.json").is_file()
+                    )
+                else:
+                    vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
             else:
-                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
+                release, vae_model_path, self.partition = _resolve_modular_checkpoint_release(
+                    model_root,
+                    requested_partition=self.partition,
+                    load_text_encoder=self.load_text_encoder,
+                )
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
@@ -1844,17 +1991,22 @@ class MiniMaxH3Pipeline(
         # such a checkpoint was trained on. Each partition carries its own
         # contract, so a distilled FL2VA must not drag Ref2VA onto its schedule.
         self._base_schedule_by_partition = {expected_partition: _read_base_schedule(release)}
+        self._stochastic_sampling_by_partition = {
+            expected_partition: bool(release.get("stochastic_sampling", False)),
+        }
         if ref2va_model_path is not None:
             self._base_schedule_by_partition["ref2va"] = _read_base_schedule(ref2va_release)
+            self._stochastic_sampling_by_partition["ref2va"] = bool(ref2va_release.get("stochastic_sampling", False))
         self._pika_spec = self._resolve_startup_pika(od_config, modular=modular, model_root=model_root)
 
         encoder_model_path = (
             vae_model_path
-            if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec)
-            and not (model_path / "text_encoder/config.json").is_file()
+            if vae_model_path != model_path and not (model_path / "text_encoder/config.json").is_file()
             else model_path
         )
-        transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
+        transformer_component = (
+            self._fasth3_checkpoint.transformer_component if self._fasth3_checkpoint is not None else "transformer"
+        )
         transformer_path = (
             self._transformer_checkpoint.path
             if self._transformer_checkpoint is not None
@@ -1896,10 +2048,16 @@ class MiniMaxH3Pipeline(
         quantization_disabled = (
             isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
         )
+        transformer_diffusers = modular or _is_diffusers_transformer_config(transformer_path)
+        ref_diffusers = (
+            modular or _is_diffusers_transformer_config(ref2va_model_path / "transformer")
+            if ref2va_model_path is not None
+            else False
+        )
         transformer_quant_config = resolve_h3_transformer_quant_config(
             requested_quant_config,
             read_transformer_quant_metadata(transformer_path),
-            diffusers_weights=modular,
+            diffusers_weights=transformer_diffusers,
             runtime_lora=bool(od_config.lora_path),
             require_dense=bool(control_path),
         )
@@ -1908,7 +2066,7 @@ class MiniMaxH3Pipeline(
             ref_quant_config = resolve_h3_transformer_quant_config(
                 requested_quant_config,
                 read_transformer_quant_metadata(ref2va_model_path / "transformer"),
-                diffusers_weights=modular,
+                diffusers_weights=ref_diffusers,
                 runtime_lora=bool(od_config.lora_path),
                 require_dense=bool(control_path),
             )
@@ -1981,7 +2139,9 @@ class MiniMaxH3Pipeline(
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
-                diffusers_weights=offline_transformer.diffusers_weights if offline_transformer is not None else modular,
+                diffusers_weights=(
+                    offline_transformer.diffusers_weights if offline_transformer is not None else transformer_diffusers
+                ),
             )
         self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
         if offline_transformer is not None:
@@ -2009,7 +2169,7 @@ class MiniMaxH3Pipeline(
             self.transformers_ref = MiniMaxH3DiTModel(
                 od_config,
                 quant_config=ref_quant_config,
-                diffusers_weights=modular,
+                diffusers_weights=ref_diffusers,
                 attention_component="transformers_ref",
             )
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
@@ -2069,7 +2229,7 @@ class MiniMaxH3Pipeline(
             self._fasth3.source if self._fasth3 is not None else None,
             eligible=transformer_quant_config is None
             and offline_transformer is None
-            and not modular
+            and not transformer_diffusers
             and self._vdn is None
             and self._regenerate is None,
         )
@@ -2079,7 +2239,7 @@ class MiniMaxH3Pipeline(
                 "minimax_h3_ref_adaln_cache_path",
                 "ref2va",
                 None,
-                eligible=ref_quant_config is None and not modular,
+                eligible=ref_quant_config is None and not ref_diffusers,
             )
 
         if self.load_text_encoder:
@@ -2131,7 +2291,7 @@ class MiniMaxH3Pipeline(
                     DiffusersPipelineLoader.ComponentSource(
                         model_or_path=str(encoder_model_path),
                         subfolder="text_encoder",
-                        revision=od_config.revision,
+                        revision=None if encoder_model_path != model_path else od_config.revision,
                         prefix="text_encoder.",
                         fall_back_to_pt=False,
                     )
@@ -2630,7 +2790,20 @@ class MiniMaxH3Pipeline(
     def _base_schedule_for_task(self, task: str) -> DMD2SigmaSchedule | None:
         """Return the distilled schedule of the partition that serves ``task``."""
         partition = "ref2va" if task == "ref2va" else "fl2va"
-        return self._base_schedule_by_partition.get(partition)
+        if partition in self._base_schedule_by_partition:
+            return self._base_schedule_by_partition[partition]
+        if not hasattr(self, "transformers_ref"):
+            return self._base_schedule_by_partition.get(getattr(self, "partition", "fl2va"))
+        return None
+
+    def _stochastic_sampling_for_task(self, task: str) -> bool:
+        """Return True when the partition serving ``task`` requires stochastic re-noising."""
+        partition = "ref2va" if task == "ref2va" else "fl2va"
+        if partition in self._stochastic_sampling_by_partition:
+            return self._stochastic_sampling_by_partition[partition]
+        if not hasattr(self, "transformers_ref"):
+            return bool(self._stochastic_sampling_by_partition.get(getattr(self, "partition", "fl2va"), False))
+        return False
 
     def _resolve_task(
         self,
@@ -3170,13 +3343,28 @@ class MiniMaxH3Pipeline(
         instead of ``video_edit`` and ``audio_edit``; ``pins`` is ``None`` otherwise.
         """
         pika = self._pika_spec
+        use_stochastic_renoise = pika is not None or self._stochastic_sampling_for_task(task)
         noise_source: PikaNoise | None = None
         refinement_anchor = None
         refinement_noise = None
-        if pika is not None:
+        if use_stochastic_renoise:
             sampler = RENOISE_SAMPLER
-            video_sigmas = pika.video_sigmas
-            audio_sigmas = pika.audio_sigmas
+            if pika is not None:
+                video_sigmas = pika.video_sigmas
+                audio_sigmas = pika.audio_sigmas
+                source_label = pika.name
+            else:
+                video_sigmas = minimax_h3_time_shift_sigmas(
+                    num_steps=num_steps,
+                    shift_scale=video_shift,
+                    base_schedule=base_schedule,
+                )
+                audio_sigmas = minimax_h3_time_shift_sigmas(
+                    num_steps=num_steps,
+                    shift_scale=audio_shift,
+                    base_schedule=base_schedule,
+                )
+                source_label = "MiniMax H3 stochastic re-noise"
             fingerprint: torch.Tensor | None = None
             noise_error: Exception | None = None
             try:
@@ -3193,10 +3381,10 @@ class MiniMaxH3Pipeline(
             except Exception as exc:
                 noise_error = exc
             _publish_any_rank_exception(noise_error)
-            _check_replicated_across_dit_ranks(fingerprint, what=f"{pika.name} initial noise")
+            _check_replicated_across_dit_ranks(fingerprint, what=f"{source_label} initial noise")
             logger.debug(
                 "%s request: seed=%d noise=%s (initial %d, re-noise %d, augmentation %d), video rows %s, audio rows %s",
-                pika.name,
+                source_label,
                 seed,
                 PIKA_NOISE_VERSION,
                 noise_source.seed,
@@ -3332,9 +3520,8 @@ class MiniMaxH3Pipeline(
             if not condition_shapes:
                 raise ValueError("visual condition shape is missing")
             if noise_source is not None:
-                visual_anchor = noise_source.visual_anchor(
-                    visual_anchor, condition_shapes, dtype=pika.conditioning_dtype
-                )
+                cond_dtype = pika.conditioning_dtype if pika is not None else torch.float32
+                visual_anchor = noise_source.visual_anchor(visual_anchor, condition_shapes, dtype=cond_dtype)
             else:
                 visual_anchor = minimax_h3_imgvid_cond_noise_aug_rows(
                     visual_anchor,
@@ -4661,6 +4848,7 @@ class MiniMaxH3Pipeline(
                     request_context is not None
                     and task == "ref2va"
                     and self._pika_spec is None
+                    and not self._stochastic_sampling_for_task(task)
                     and not refine_source_video
                     and continuation is None
                     and resolve_continuation_request(sampling.extra_args or {}) is None
@@ -5120,12 +5308,22 @@ class MiniMaxH3Pipeline(
 
         self._prepare_adaln_adapter(sampling)
         base_schedule, num_steps = self._resolve_sigma_positions(task, sampling)
-        sampler = RENOISE_SAMPLER if pika is not None else resolve_sampler_name(extra.get("sampler"))
-        if pika is None and sampler != "euler" and base_schedule is not None:
-            raise ValueError(
-                f"MiniMax H3 {sampler} sampling with a fixed distilled sigma schedule has not been validated; "
-                "use sampler='euler' for this schedule."
-            )
+        use_stochastic_renoise = pika is not None or self._stochastic_sampling_for_task(task)
+        if use_stochastic_renoise:
+            requested_sampler = extra.get("sampler")
+            if pika is None and requested_sampler not in (None, RENOISE_SAMPLER):
+                raise OmniClientError(
+                    f"this MiniMax H3 checkpoint uses stochastic re-noising; sampler must be "
+                    f"{RENOISE_SAMPLER!r} or omitted, got {requested_sampler!r}"
+                )
+            sampler = RENOISE_SAMPLER
+        else:
+            sampler = resolve_sampler_name(extra.get("sampler"))
+            if sampler != "euler" and base_schedule is not None:
+                raise ValueError(
+                    f"MiniMax H3 {sampler} sampling with a fixed distilled sigma schedule has not been validated; "
+                    "use sampler='euler' for this schedule."
+                )
         # CodeVideoModel-style early-only video conditioning: the video
         # reference conditions only the first ``keep_steps`` denoise steps;
         # the request then continues from an image-only presentation.

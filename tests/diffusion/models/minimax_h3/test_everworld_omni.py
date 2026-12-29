@@ -1,0 +1,678 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""CPU unit tests for EverWorld-Omni 1.0 (Base and 6-step Turbo) MiniMax-H3 support."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import torch.nn as nn
+
+from vllm_omni.diffusion.cache.cachedit import RequestScopedCacheDiTRuntime
+from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3_pipe_mod
+from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
+from vllm_omni.diffusion.models.minimax_h3.pika import PikaNoise
+from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+    MiniMaxH3Pipeline,
+    _is_diffusers_transformer_config,
+    _resolve_minimax_h3_model_root,
+    _resolve_modular_checkpoint_release,
+)
+from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
+from vllm_omni.diffusion.sampler import RENOISE_SAMPLER
+from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
+from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_executor.models.minimax_h3 import checkpoint as h3_ckpt
+from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def _everworld_model_index(repo_id: str, *, extra_minimax_h3: dict[str, object] | None = None) -> dict[str, object]:
+    index: dict[str, object] = {
+        "_class_name": "MiniMaxH3ModularPipeline",
+        "_blocks_class_name": "MiniMaxH3Blocks",
+        "text_encoder": [
+            "transformers",
+            "Qwen3VLForConditionalGeneration",
+            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "text_encoder"},
+        ],
+        "tokenizer": [
+            "transformers",
+            "Qwen2TokenizerFast",
+            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "tokenizer"},
+        ],
+        "processor": [
+            "transformers",
+            "Qwen3VLProcessor",
+            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "processor"},
+        ],
+        "vae": [
+            "diffusers",
+            "AutoencoderKL",
+            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "vae"},
+        ],
+        "audio_vae": [
+            "diffusers",
+            "AutoencoderKL",
+            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "audio_vae"},
+        ],
+        "transformer": [
+            "diffusers",
+            "MiniMaxH3Transformer3DModel",
+            {"pretrained_model_name_or_path": repo_id, "subfolder": "transformer"},
+        ],
+        "transformer_ref": [
+            "diffusers",
+            "MiniMaxH3Transformer3DModel",
+            {"pretrained_model_name_or_path": repo_id, "subfolder": "transformer"},
+        ],
+    }
+    if extra_minimax_h3 is not None:
+        index["_minimax_h3"] = extra_minimax_h3
+    return index
+
+
+def _write_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _write_everworld_snapshot(
+    root: Path,
+    *,
+    repo_id: str,
+    turbo: bool,
+    extra_minimax_h3: dict[str, object] | None = None,
+    with_local_vaes: bool = False,
+) -> Path:
+    index = _everworld_model_index(repo_id, extra_minimax_h3=extra_minimax_h3)
+    _write_json(root / "model_index.json", index)
+    _write_json(root / "modular_model_index.json", index)
+    _write_json(root / "transformer" / "config.json", {"_class_name": "MiniMaxH3Transformer3DModel"})
+    video_sched: dict[str, object] = {"shift": 12.0}
+    audio_sched: dict[str, object] = {"shift": 3.0}
+    if turbo:
+        video_sched.update({"stochastic_sampling": True, "shift_provided_sigmas": True})
+        audio_sched.update({"stochastic_sampling": True, "shift_provided_sigmas": True})
+    _write_json(root / "scheduler" / "scheduler_config.json", video_sched)
+    _write_json(root / "audio_scheduler" / "scheduler_config.json", audio_sched)
+    if with_local_vaes:
+        (root / "video_vae").mkdir(parents=True, exist_ok=True)
+        (root / "audio_vae").mkdir(parents=True, exist_ok=True)
+    return root
+
+
+class _ZeroVelocityDiT(nn.Module):
+    """Minimal CPU stand-in for MiniMaxH3DiTModel returning zero velocity on packed rows."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[tuple[int, int]] = []
+
+    def forward(self, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        img_info = kwargs["img_pos_for_infer_output_info"]
+        audio_info = kwargs["audio_pos_info"]
+        img_pos = img_info["position_ids"] if isinstance(img_info, dict) else img_info.position_ids
+        audio_pos = audio_info["position_ids"] if isinstance(audio_info, dict) else audio_info.position_ids
+        n_video = int(img_pos.numel())
+        n_audio = int(audio_pos.numel())
+        device = kwargs["x"].device
+        self.calls.append((n_video, n_audio))
+        return (
+            torch.zeros(n_video, 96, dtype=torch.float32, device=device),
+            torch.zeros(n_audio, 32, dtype=torch.float32, device=device),
+        )
+
+
+def _make_stub_pipeline(
+    *,
+    partition: str = "fl2va",
+    supported_tasks: frozenset[str] = frozenset({"t2va", "fl2va", "ref2va"}),
+    base_schedule: DMD2SigmaSchedule | None = None,
+    stochastic_sampling: bool = False,
+    with_ref_transformer: bool = False,
+) -> MiniMaxH3Pipeline:
+    pipe = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.od_config = OmniDiffusionConfig(model=h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID)
+    pipe.partition = partition
+    pipe.supported_tasks = supported_tasks
+    pipe.default_video_shift = 12.0
+    pipe.default_audio_shift = 3.0
+    pipe._pika_spec = None
+    pipe._fasth3 = None
+    pipe._fasth3_checkpoint = None
+    pipe._vdn = None
+    pipe._regenerate = None
+    pipe._turbo_lora_specs = {}
+    pipe._native_lora_specs = {}
+    pipe._base_schedule_by_partition = {partition: base_schedule}
+    pipe._stochastic_sampling_by_partition = {partition: stochastic_sampling}
+    pipe._fixed_startup_lora = None
+    pipe._lora_manager_ref = None
+    pipe._dit_rank = 0
+    pipe.controlnet = None
+    pipe.latent_upscaler = None
+    pipe.load_text_encoder = True
+    pipe._quality_policy = MiniMaxH3QualityPolicy(pipe.od_config)
+    pipe._cache_dit_runtime = RequestScopedCacheDiTRuntime(pipe)
+    pipe.transformer = _ZeroVelocityDiT()  # type: ignore[assignment]
+    if with_ref_transformer:
+        pipe.transformers_ref = _ZeroVelocityDiT()  # type: ignore[assignment]
+    return pipe
+
+
+@pytest.mark.parametrize(
+    "repo_id",
+    [
+        "EverWorld/EverWorld-Omni-1.0",
+        h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID,
+    ],
+)
+def test_everworld_hub_models_recognized_as_modular_not_fasth3(
+    monkeypatch: pytest.MonkeyPatch,
+    repo_id: str,
+) -> None:
+    monkeypatch.setattr(
+        h3_ckpt,
+        "get_diffusion_model_index",
+        lambda model, revision=None: _everworld_model_index(model),
+    )
+
+    assert h3_ckpt.is_minimax_h3_modular(repo_id) is True
+    assert h3_ckpt.is_fasth3_modular(repo_id) is False
+
+
+def test_native_hub_and_mirror_remain_non_modular(monkeypatch: pytest.MonkeyPatch) -> None:
+    mirror_index = _everworld_model_index(h3_ckpt.FASTH3_BASE_MODEL)
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: mirror_index)
+
+    assert h3_ckpt.is_minimax_h3_modular(h3_ckpt.FASTH3_BASE_MODEL) is False
+    assert h3_ckpt.is_minimax_h3_modular("some-org/MiniMax-H3-mirror") is False
+
+
+@pytest.mark.parametrize("path_str", ["/unused/FL2VA", "./missing/model", "a/b/c"])
+def test_nonexistent_local_paths_do_not_query_hub(monkeypatch: pytest.MonkeyPatch, path_str: str) -> None:
+    def fail_hub(_model: str, revision: str | None = None) -> dict[str, object]:
+        raise AssertionError(f"unexpected Hub lookup for local path {path_str!r}")
+
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", fail_hub)
+
+    assert h3_ckpt.is_minimax_h3_modular(path_str) is False
+    assert h3_ckpt.read_minimax_h3_modular_index(path_str) == {}
+
+
+def test_local_everworld_vs_partitioned_classification(tmp_path: Path) -> None:
+    modular_dir = _write_everworld_snapshot(
+        tmp_path / "everworld-modular",
+        repo_id=h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID,
+        turbo=True,
+    )
+    assert h3_ckpt.is_minimax_h3_modular(str(modular_dir)) is True
+    assert h3_ckpt.is_fasth3_modular(str(modular_dir)) is False
+
+    (modular_dir / "modular_model_index.json").unlink()
+    assert h3_ckpt.is_minimax_h3_modular(str(modular_dir)) is True
+
+    partitioned = tmp_path / "everworld-partitioned"
+    _write_json(
+        partitioned / "FL2VA" / "model_index.json",
+        {"_class_name": "MiniMaxH3Pipeline", "_minimax_h3": {"partition": "fl2va"}},
+    )
+    _write_json(partitioned / "modular_model_index.json", _everworld_model_index(h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID))
+    assert h3_ckpt.is_minimax_h3_modular(str(partitioned)) is False
+
+
+def test_everworld_hub_diffusion_download_patterns_omit_external_text_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID
+    monkeypatch.setattr(
+        h3_ckpt,
+        "get_diffusion_model_index",
+        lambda model, revision=None: _everworld_model_index(model),
+    )
+    downloads: list[tuple[str, list[str]]] = []
+
+    def fake_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(tmp_path)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_download)
+
+    resolved = _resolve_minimax_h3_model_root(repo_id, None, "combined", load_text_encoder=True)
+
+    assert resolved == tmp_path
+    assert len(downloads) == 1
+    model_name, patterns = downloads[0]
+    assert model_name == repo_id
+    assert patterns == [
+        "model_index.json",
+        "modular_model_index.json",
+        "scheduler/**",
+        "audio_scheduler/**",
+        "transformer/**",
+    ]
+    assert "text_encoder/**" not in patterns
+
+
+def test_modular_download_patterns_include_local_text_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/SelfHosted-TE-Omni"
+    index = _everworld_model_index(repo_id)
+    index["text_encoder"] = [
+        "transformers",
+        "Qwen3VLForConditionalGeneration",
+        {"pretrained_model_name_or_path": repo_id, "subfolder": "text_encoder"},
+    ]
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
+    downloads: list[list[str]] = []
+
+    def fake_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del model_name_or_path, cache_dir, revision, require_all
+        downloads.append(list(allow_patterns))
+        return str(tmp_path)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_download)
+
+    _resolve_minimax_h3_model_root(repo_id, None, "combined", load_text_encoder=True)
+
+    assert len(downloads) == 1
+    assert {"text_encoder/**", "tokenizer/**", "processor/**"}.issubset(downloads[0])
+
+
+def test_everworld_encoder_root_resolves_from_shared_base_repo(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID
+    monkeypatch.setattr(
+        h3_ckpt,
+        "get_diffusion_model_index",
+        lambda model, revision=None: _everworld_model_index(model),
+    )
+    base_snapshot = tmp_path / "minimax-h3-base"
+    downloads: list[tuple[str, list[str]]] = []
+
+    def fake_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(base_snapshot)
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fake_download)
+
+    encoder_root = h3_ckpt.resolve_minimax_h3_encoder_model_root(repo_id, None, "auto")
+
+    assert encoder_root == str(base_snapshot / "FL2VA" / "text_encoder")
+    assert downloads == [(h3_ckpt.FASTH3_BASE_MODEL, h3_ckpt.MINIMAX_H3_ENCODER_DOWNLOAD_PATTERNS["fl2va"])]
+
+
+def test_is_diffusers_transformer_config_detection(tmp_path: Path) -> None:
+    diffusers_dir = tmp_path / "diffusers"
+    _write_json(diffusers_dir / "config.json", {"_class_name": "MiniMaxH3Transformer3DModel"})
+    assert _is_diffusers_transformer_config(diffusers_dir) is True
+
+    native_dir = tmp_path / "native"
+    _write_json(native_dir / "config.json", {"hidden_size": 5376})
+    assert _is_diffusers_transformer_config(native_dir) is False
+
+    assert _is_diffusers_transformer_config(tmp_path / "missing") is False
+
+
+def test_resolve_modular_release_everworld_turbo_downloads_shared_base(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    snapshot = _write_everworld_snapshot(
+        tmp_path / "everworld-turbo",
+        repo_id=h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID,
+        turbo=True,
+    )
+    base_snapshot = tmp_path / "base-snapshot"
+    downloads: list[tuple[str, list[str]]] = []
+
+    def fake_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(base_snapshot)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_download)
+
+    release, vae_path, partition = _resolve_modular_checkpoint_release(
+        snapshot,
+        requested_partition="combined",
+        load_text_encoder=True,
+    )
+
+    assert partition == "fl2va"
+    assert release["partition"] == "fl2va"
+    assert release["tasks"] == ["t2va", "fl2va", "ref2va"]
+    assert release["sigma_shift_scales"] == {"video": 12.0, "audio": 3.0}
+    assert release["stochastic_sampling"] is True
+    assert release["base_schedule"] == list(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    assert vae_path == base_snapshot / "FL2VA"
+    assert downloads == [
+        (
+            h3_ckpt.FASTH3_BASE_MODEL,
+            [
+                "FL2VA/video_vae/**",
+                "FL2VA/audio_vae/**",
+                "FL2VA/text_encoder/**",
+                "FL2VA/tokenizer/**",
+                "FL2VA/processor/**",
+            ],
+        )
+    ]
+
+
+def test_resolve_modular_release_everworld_base_keeps_uniform_euler(tmp_path: Path) -> None:
+    snapshot = _write_everworld_snapshot(
+        tmp_path / "everworld-base",
+        repo_id="EverWorld/EverWorld-Omni-1.0",
+        turbo=False,
+        with_local_vaes=True,
+    )
+
+    release, vae_path, partition = _resolve_modular_checkpoint_release(
+        snapshot,
+        requested_partition="combined",
+        load_text_encoder=False,
+    )
+
+    assert partition == "fl2va"
+    assert release["tasks"] == ["t2va", "fl2va", "ref2va"]
+    assert release["sigma_shift_scales"] == {"video": 12.0, "audio": 3.0}
+    assert release["stochastic_sampling"] is False
+    assert "base_schedule" not in release
+    assert vae_path == snapshot
+
+
+def test_resolve_modular_release_honors_explicit_minimax_h3_override(tmp_path: Path) -> None:
+    custom_schedule = [1.0, 0.6, 0.2, 0.0]
+    snapshot = _write_everworld_snapshot(
+        tmp_path / "everworld-custom",
+        repo_id=h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID,
+        turbo=True,
+        extra_minimax_h3={
+            "partition": "fl2va",
+            "tasks": ["t2va", "fl2va", "ref2va"],
+            "sigma_shift_scales": {"video": 10.0, "audio": 2.5},
+            "base_schedule": custom_schedule,
+            "stochastic_sampling": False,
+        },
+        with_local_vaes=True,
+    )
+
+    release, _, _ = _resolve_modular_checkpoint_release(
+        snapshot,
+        requested_partition="combined",
+        load_text_encoder=False,
+    )
+
+    assert release["base_schedule"] == custom_schedule
+    assert release["stochastic_sampling"] is False
+    assert release["sigma_shift_scales"] == {"video": 10.0, "audio": 2.5}
+
+
+def test_resolve_modular_release_rejects_unknown_shift_provided_sigmas_without_schedule(tmp_path: Path) -> None:
+    snapshot = _write_everworld_snapshot(
+        tmp_path / "unknown-turbo",
+        repo_id="SomeOrg/Unknown-H3-Turbo",
+        turbo=True,
+        with_local_vaes=True,
+    )
+
+    with pytest.raises(ValueError, match="shift_provided_sigmas=True without declaring a base_schedule"):
+        _resolve_modular_checkpoint_release(
+            snapshot,
+            requested_partition="combined",
+            load_text_encoder=False,
+        )
+
+
+def test_single_dit_routes_all_five_modes_and_inherits_schedule() -> None:
+    schedule = DMD2SigmaSchedule.from_positions(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    pipe = _make_stub_pipeline(base_schedule=schedule, stochastic_sampling=True)
+
+    assert pipe._resolve_task(None, {}) == "t2va"
+    assert pipe._resolve_task(None, {"image": object()}) == "fl2va"
+    assert pipe._resolve_task(None, {"video": object()}) == "ref2va"
+    assert pipe._resolve_task(None, {"audio": object()}) == "ref2va"
+    assert pipe._resolve_task("ref2va", {"image": object()}) == "ref2va"
+
+    assert pipe._transformer_for_task("t2va") is pipe.transformer
+    assert pipe._transformer_for_task("fl2va") is pipe.transformer
+    assert pipe._transformer_for_task("ref2va") is pipe.transformer
+    assert pipe._base_schedule_for_task("ref2va") == schedule
+    assert pipe._stochastic_sampling_for_task("ref2va") is True
+
+
+def test_two_dit_combined_does_not_leak_fl2va_schedule_to_ref2va() -> None:
+    schedule = DMD2SigmaSchedule.from_positions(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    pipe = _make_stub_pipeline(
+        base_schedule=schedule,
+        stochastic_sampling=True,
+        with_ref_transformer=True,
+    )
+
+    assert pipe._transformer_for_task("ref2va") is pipe.transformers_ref
+    assert pipe._base_schedule_for_task("fl2va") == schedule
+    assert pipe._stochastic_sampling_for_task("fl2va") is True
+    assert pipe._base_schedule_for_task("ref2va") is None
+    assert pipe._stochastic_sampling_for_task("ref2va") is False
+
+
+def test_partially_constructed_pipeline_defaults_disable_stochastic_sampling() -> None:
+    pipe = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    assert pipe._base_schedule_for_task("t2va") is None
+    assert pipe._stochastic_sampling_for_task("t2va") is False
+    assert pipe._stochastic_sampling_for_task("ref2va") is False
+
+
+def test_turbo_sigma_positions_validation() -> None:
+    schedule = DMD2SigmaSchedule.from_positions(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    pipe = _make_stub_pipeline(base_schedule=schedule, stochastic_sampling=True)
+
+    positions, num_steps = pipe._resolve_sigma_positions("ref2va", OmniDiffusionSamplingParams())
+    assert positions == h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE
+    assert num_steps == 6
+
+    positions_explicit, num_steps_explicit = pipe._resolve_sigma_positions(
+        "t2va",
+        OmniDiffusionSamplingParams(num_inference_steps=6),
+    )
+    assert positions_explicit == h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE
+    assert num_steps_explicit == 6
+
+    with pytest.raises(OmniClientError, match="num_inference_steps must be 6 or omitted"):
+        pipe._resolve_sigma_positions("t2va", OmniDiffusionSamplingParams(num_inference_steps=50))
+
+
+def test_turbo_build_denoise_inputs_uses_renoise_and_shifted_sigmas() -> None:
+    schedule = DMD2SigmaSchedule.from_positions(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    pipe = _make_stub_pipeline(base_schedule=schedule, stochastic_sampling=True)
+
+    kwargs: dict[str, Any] = {
+        "task": "t2va",
+        "text_embeddings": torch.zeros(4, 3584, dtype=torch.bfloat16),
+        "text_tags": torch.zeros(4, dtype=torch.long),
+        "seed": 123,
+        "latent_t": 1,
+        "latent_h": 2,
+        "latent_w": 2,
+        "audio_t": 2,
+        "num_frames": 4,
+        "num_steps": 6,
+        "video_shift": 12.0,
+        "audio_shift": 3.0,
+        "base_schedule": schedule.base_schedule,
+        "visual_condition": None,
+        "visual_condition_shape": None,
+        "audio_condition": None,
+        "ref_audio_t": None,
+    }
+    inputs_a = pipe._build_denoise_inputs(**kwargs)
+    inputs_b = pipe._build_denoise_inputs(**kwargs)
+    inputs_c = pipe._build_denoise_inputs(**{**kwargs, "seed": 456})
+
+    assert inputs_a["sampler"] == RENOISE_SAMPLER
+    assert isinstance(inputs_a["noise_source"], PikaNoise)
+    assert inputs_a["sigmas_video"] == pytest.approx(schedule.shifted_sigmas(12.0))
+    assert inputs_a["sigmas_audio"] == pytest.approx(schedule.shifted_sigmas(3.0))
+    assert len(inputs_a["sigmas_video"]) == 7
+    assert torch.equal(inputs_a["video_rows"], inputs_b["video_rows"])
+    assert torch.equal(inputs_a["audio_rows"], inputs_b["audio_rows"])
+    assert not torch.equal(inputs_a["video_rows"], inputs_c["video_rows"])
+
+
+def test_turbo_sampler_validation_accepts_renoise_and_rejects_euler(monkeypatch: pytest.MonkeyPatch) -> None:
+    schedule = DMD2SigmaSchedule.from_positions(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    pipe = _make_stub_pipeline(base_schedule=schedule, stochastic_sampling=True)
+    monkeypatch.setattr(pipe, "_prepare_adaln_adapter", lambda _sampling: None)
+    conditioning = MiniMaxH3EncoderConditioning(
+        hidden_states=torch.zeros(4, 5120, dtype=torch.bfloat16),
+        token_tags=torch.zeros(4, dtype=torch.long),
+        task="t2va",
+        height=32,
+        width=32,
+        num_frames=4,
+        latent_t=2,
+        audio_t=7,
+    )
+
+    default_ctx = pipe._prepare_encoder_conditioning_inputs(conditioning, OmniDiffusionSamplingParams())
+    assert default_ctx["sampler"] == RENOISE_SAMPLER
+    assert default_ctx["num_steps"] == 6
+    assert default_ctx["base_schedule"] == h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE
+
+    explicit_ctx = pipe._prepare_encoder_conditioning_inputs(
+        conditioning,
+        OmniDiffusionSamplingParams(extra_args={"sampler": RENOISE_SAMPLER}),
+    )
+    assert explicit_ctx["sampler"] == RENOISE_SAMPLER
+
+    with pytest.raises(OmniClientError, match="uses stochastic re-noising"):
+        pipe._prepare_encoder_conditioning_inputs(
+            conditioning,
+            OmniDiffusionSamplingParams(extra_args={"sampler": "euler"}),
+        )
+
+
+def test_stochastic_sampling_skips_base_ref2va_noise_precomputation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+
+    schedule = DMD2SigmaSchedule.from_positions(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    pipe = _make_stub_pipeline(base_schedule=schedule, stochastic_sampling=True)
+    pipe.audio_vae = None
+
+    def fail_noise_worker(**_kwargs: Any) -> Any:
+        raise RuntimeError("base noise worker should not run for stochastic re-noising")
+
+    def stop_at_media_encode(_media: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("reached media encoding")
+
+    monkeypatch.setattr(h3_pipe_mod, "ThreadPoolExecutor", fail_noise_worker)
+    monkeypatch.setattr(
+        pipe,
+        "encode_prompt",
+        lambda _prepared: (torch.zeros(2, 5120, dtype=torch.bfloat16), torch.ones(2, dtype=torch.long)),
+    )
+    monkeypatch.setattr(pipe, "_encode_local_media", stop_at_media_encode)
+
+    prompt = {"prompt": "reference", "multi_modal_data": {"image": Image.new("RGB", (256, 256))}}
+    sampling = OmniDiffusionSamplingParams(height=256, width=256, seed=42, extra_args={"task": "ref2va"})
+    with pytest.raises(RuntimeError, match="reached media encoding"):
+        pipe._prepare_local_conditioning(prompt, sampling, request_context={})
+
+
+def test_turbo_compose2va_guide_blocks_and_six_step_cpu_denoise_loop() -> None:
+    schedule = DMD2SigmaSchedule.from_positions(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    pipe = _make_stub_pipeline(base_schedule=schedule, stochastic_sampling=True)
+
+    visual_condition = torch.randn(2, 96, dtype=torch.float32)
+    inputs = pipe._build_denoise_inputs(
+        task="ref2va",
+        text_embeddings=torch.zeros(4, 3584, dtype=torch.bfloat16),
+        text_tags=torch.zeros(4, dtype=torch.long),
+        seed=7,
+        latent_t=1,
+        latent_h=2,
+        latent_w=2,
+        audio_t=2,
+        num_frames=4,
+        num_steps=6,
+        video_shift=12.0,
+        audio_shift=3.0,
+        base_schedule=schedule.base_schedule,
+        visual_condition=visual_condition,
+        visual_condition_shape=None,
+        audio_condition=None,
+        ref_audio_t=None,
+        visual_condition_shapes=[(1, 2, 2), (1, 2, 2)],
+        guide_blocks=[{"kind": "image", "latent_h": 2, "latent_w": 2, "frame_index": 0}],
+        ref_blocks=[{"kind": "image", "latent_h": 2, "latent_w": 2}],
+    )
+
+    assert inputs["sampler"] == RENOISE_SAMPLER
+    assert isinstance(inputs["noise_source"], PikaNoise)
+    assert inputs["cond_anchor"] is not None
+    assert inputs["cond_anchor"].dtype == torch.float32
+    assert tuple(inputs["cond_anchor"].shape) == (2, 96)
+
+    video_out, audio_out = minimax_h3_denoise_loop(
+        model=pipe.transformer,
+        positive=inputs["branch"],
+        initial_video_rows=inputs["video_rows"],
+        initial_audio_rows=inputs["audio_rows"],
+        sigmas_video=inputs["sigmas_video"],
+        sigmas_audio=inputs["sigmas_audio"],
+        keyframe_cond_rows=inputs["cond_anchor"],
+        audio_ref_rows=inputs["audio_anchor"],
+        device=torch.device("cpu"),
+        sampler=inputs["sampler"],
+        noise_source=inputs["noise_source"],
+    )
+
+    assert len(pipe.transformer.calls) == 6
+    assert torch.isfinite(video_out).all()
+    assert torch.isfinite(audio_out).all()
