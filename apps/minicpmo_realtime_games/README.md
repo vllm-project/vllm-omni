@@ -148,8 +148,11 @@ The server listens on 127.0.0.1. Both games use a same-origin WebSocket at
 second of mono 16 kHz PCM16. The microphone is opt-in. The games never
 request desktop or camera access. With the microphone off, observations use
 encoded silence and wait for `input_audio_buffer.processed` before sampling
-again. Fruit Slice samples up to three times per second in this mode and
-uses one-second intervals with voice. The client deduplicates calls by
+again. In silent mode Fruit Slice samples up to three times per second.
+After 64 acknowledged frames it reconnects to leave room for tool calls in
+the model context. The timer, score and current target carry over. With
+voice enabled it uses one session at one frame per second.
+The client deduplicates calls by
 `call_id` and returns each tool result in `conversation.item.create`.
 
 ## Tests

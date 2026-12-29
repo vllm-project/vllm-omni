@@ -212,7 +212,7 @@ test('tools are fixed at creation, validate arguments and settle only once', () 
   assert.equal(config.tools[0].name,'slice_fruit')
   assert.equal(config.tools.length,1)
   assert.equal(config.extra_body.slot_protocol,true)
-  assert.equal(config.extra_body.force_listen_count, 3 * ROUND)
+  assert.equal(config.extra_body.force_listen_count, 64)
   assert.equal(config.extra_body.clock, 'input')
   assert(!('unit_receipts' in config.extra_body))
   assert(config.instructions.includes('只切苹果'))
@@ -392,6 +392,61 @@ test('silent play waits for the matching receipt and samples the latest board', 
     assert.equal(options.unit_receipts, true)
     assert(!('clock' in options))
   }
+})
+
+test('silent sessions rotate after acknowledged frames without restarting the round', async t => {
+  const sockets = [], hits = []
+  const original = globalThis.WebSocket
+  globalThis.location = {href:'http://localhost/fruit_slice/'}
+  globalThis.WebSocket = class {
+    static OPEN = 1
+    readyState = 1
+    frames = 0
+    constructor() { sockets.push(this) }
+    send(data) {
+      const event = JSON.parse(data)
+      if (event.session) this.instructions = event.session.instructions
+      if (event.type === 'input_audio_buffer.append') assert.equal(event.audio_end_ms, ++this.frames * 1000)
+    }
+    close() { this.closed = true }
+  }
+  let starts = 0
+  const player = new RealtimePlayer({endpoint:'/v1/realtime',model:'model',task:'只切苹果',
+    onReady:()=>starts++, snapshot:task=>({image:'jpeg', board:task}),
+    onCall:(_,board)=>{hits.push(board); return {ok:true}}})
+  t.after(() => {
+    player.close()
+    globalThis.WebSocket = original
+    delete globalThis.location
+  })
+  await player.connect(false)
+  for (const frames of [64,64,52]) {
+    const socket = player.socket
+    socket.onopen()
+    assert(socket.instructions.includes(player.task))
+    socket.onmessage({data:'{"type":"session.updated"}'})
+    for (let i = 1; i <= frames; i++) {
+      player.observe()
+      player.observe()
+      assert.equal(socket.frames,i)
+      assert(!socket.closed)
+      player.receive({type:'response.function_call_arguments.done',name:'slice_fruit',
+        call_id:String(i),arguments:'{"x":50,"y":30}'})
+      player.receive({type:'input_audio_buffer.processed',input_index:i})
+    }
+    if (frames === 64) {
+      player.changeTask('只切西瓜')
+      const late = socket.onmessage
+      player.observe()
+      assert(socket.closed && !socket.onmessage)
+      late({data:'{"type":"error"}'})
+      assert(!player.closed)
+    }
+  }
+  assert.equal(starts,1)
+  assert.deepEqual(sockets.map(s=>s.frames),[64,64,52])
+  assert.equal(hits.length,180)
+  assert.equal(hits[64],'只切西瓜')
 })
 
 test('spoken games wait for the empty board receipt before starting the round', () => {

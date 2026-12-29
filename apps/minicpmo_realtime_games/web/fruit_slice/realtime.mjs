@@ -6,6 +6,7 @@ import {ROUND} from './engine.mjs'
 import {fruitNames, colorNames, taskFor, targetFor} from './targets.mjs'
 
 const VISION_FPS = 3
+const SILENT_SESSION_FRAMES = 64
 const silence = new Int16Array(16000)
 
 const tool = {
@@ -51,7 +52,7 @@ export function sessionConfig(model, task, mic = false, speak = false) {
     overlap_policy: 'listen_only', playback_commit_policy: 'ack_only',
     audio: {input: {sample_rate_hz: 16000}},
     tools: mic ? [tool, targetTool] : [tool], extra_body: {
-      auto_response: true, force_listen_count: ROUND * (realtime ? 1 : VISION_FPS) + Number(speak),
+      auto_response: true, force_listen_count: realtime ? ROUND + Number(speak) : SILENT_SESSION_FRAMES,
       ...(realtime ? {unit_receipts: true} : {clock: 'input'}),
       ls_speak_threshold: speak ? .3 : 1,
       slot_protocol: true, sliding_window_mode: 'off', listening_budget: 64, speaking_budget: 48,
@@ -146,6 +147,7 @@ export class RealtimePlayer {
       this.inputClock = session.extra_body.clock === 'input'
       socket.onopen = () => this.send({type: 'session.update', session})
       socket.onmessage = e => {
+        if (socket !== this.socket) return
         try { this.receive(JSON.parse(e.data)) }
         catch (error) { this.fail('处理模型消息失败：' + error.message) }
       }
@@ -170,6 +172,13 @@ export class RealtimePlayer {
 
   observe() {
     if (this.closed || this.paused || (this.inputClock && this.completed < this.seq)) return
+    if (this.inputClock && this.completed >= SILENT_SESSION_FRAMES) {
+      this.disconnect()
+      this.ready = false
+      this.seq = this.completed = 0
+      this.seen.clear()
+      return this.connect(false)
+    }
     if (this.socket.bufferedAmount > 1e6) { this.fail('模型连接拥堵，请检查网络后重试。'); return }
     const pcm = this.audio.length ? new Int16Array(16000) : silence
     const count = Math.min(10, this.audio.length)
@@ -209,7 +218,8 @@ export class RealtimePlayer {
       clearTimeout(this.timeout)
       this.warming = false
       this.ready = true
-      this.onReady()
+      this.onReady?.()
+      this.onReady = null
       this.timer = setInterval(() => this.observe(), this.inputClock ? 1000 / VISION_FPS : 1000)
     }
     if (this.inputClock && e.type === 'input_audio_buffer.processed') this.finishFrames(e.input_index)
