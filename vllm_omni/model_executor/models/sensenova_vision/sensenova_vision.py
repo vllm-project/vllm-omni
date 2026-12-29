@@ -3,9 +3,9 @@
 """SenseNova-Vision-7B-MoT omni model.
 
 SenseNova-Vision is a fork of Bagel with identical parameter-bearing modules.
-This class reuses the MoT/ViT/VAE embedding logic from the BAGEL integration
-and only overrides the SenseNovaVision checkpoint defaults plus the official
-VAE/ViT resize chain (``ImageTransform(1024, 512, 16)`` then
+The AR encoder uses the single-stage ViT patch projection and attention
+with BAGEL's existing weights. It follows the official VAE/ViT resize
+chain (``ImageTransform(1024, 512, 16)`` then
 ``ImageTransform(980, 224, 14)``).  A request conditioning on more than one
 img2img image (multi-view recon3d) switches to the upstream per-task recon3d
 transforms: ``recon3d_vae_transform`` (``ImageTransform(512, 256, 16)``) for
@@ -20,6 +20,8 @@ from dataclasses import replace
 from typing import Any
 
 import torch
+import torch.nn.functional as F
+from torch import nn
 from transformers import BatchFeature, SiglipImageProcessor
 from transformers.image_transforms import to_pil_image
 from vllm.config import VllmConfig
@@ -31,6 +33,7 @@ from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 from vllm.transformers_utils.processors.bagel import BagelProcessorKwargs
 from vllm.transformers_utils.repo_utils import file_or_path_exists
 
+from vllm_omni.diffusion.models.bagel.bagel_transformer import patchify
 from vllm_omni.diffusion.models.bagel.image_transforms import to_tensor
 from vllm_omni.diffusion.models.sensenova_vision.transforms_sensenova_vision import (
     max_long_edge_resize,
@@ -311,6 +314,40 @@ class OmniSenseNovaVisionMultiModalProcessor(OmniBagelMultiModalProcessor):
         return replacements
 
 
+class _LinearPatchEmbedding(nn.Module):
+    """Match SiglipNaViTWrapper while keeping BAGEL's convolution-shaped checkpoint weights."""
+
+    def __init__(self, projection: nn.Module):
+        super().__init__()
+        self.weight = projection.weight
+        self.bias = projection.bias
+
+    def forward(self, pixels: torch.Tensor) -> torch.Tensor:
+        batch, _, height, width = pixels.shape
+        size = self.weight.shape[-1]
+        patches = patchify(pixels, size)
+        features = F.linear(patches, self.weight.flatten(1), self.bias)
+        return features.transpose(1, 2).reshape(batch, -1, height // size, width // size)
+
+
+class _VisionSDPA(nn.Module):
+    """Single-image SigLIP attention between vLLM's parallel QKV and output projections."""
+
+    def __init__(self, num_heads: int):
+        super().__init__()
+        self.num_heads = num_heads
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        batch, tokens, channels = q.shape
+        q, k, v = (x.reshape(batch, tokens, self.num_heads, -1).transpose(1, 2) for x in (q, k, v))
+        # The single-stage packed encoder supplies an additive mask. Omitting it
+        # can select a different SDPA kernel and change close BF16 caption logits.
+        # Each AR image is encoded independently, so every query shares one zero row.
+        mask = q.new_zeros((1, 1, 1, tokens))
+        output = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        return output.transpose(1, 2).reshape(batch, tokens, channels)
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     OmniSenseNovaVisionMultiModalProcessor,
     info=OmniSenseNovaVisionProcessingInfo,
@@ -328,6 +365,14 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
         config = vllm_config.model_config.hf_config
         self._apply_sensenova_vision_config_defaults(config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+        vision = getattr(self.vit_model, "vision_model", None)
+        if vision is not None:
+            embeddings = vision.embeddings
+            embeddings.patch_embedding = _LinearPatchEmbedding(embeddings.patch_embedding)
+            for layer in vision.encoder.layers:
+                attention = layer.self_attn
+                attention.attn = _VisionSDPA(attention.num_heads_per_partition)
 
     @staticmethod
     def _apply_sensenova_vision_config_defaults(config) -> None:
