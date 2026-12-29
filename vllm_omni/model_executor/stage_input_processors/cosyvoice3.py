@@ -104,6 +104,9 @@ def talker2code2wav_async_chunk(
     Every chunk carries the cached reference conditioning because MRv2
     releases Code2Wav's request slot between chunks.
     """
+    if getattr(request, "aborted", False) is True:
+        return None
+
     with nullcontext():
         request_id = request.external_req_id
         finished = bool(is_finished or request.is_finished())
