@@ -10,7 +10,7 @@ from tests.helpers.block_sparse import (
     make_attention_inputs,
     selected_attention_reference,
 )
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
 from vllm_omni.diffusion.attention.backends.flashinfer_attn import FlashInferSparseAdapter
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
@@ -102,8 +102,13 @@ def test_runtime_failure_propagates_and_opaque_id_is_forwarded(monkeypatch):
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
-@pytest.mark.parametrize("implementation", ["fa2", "fa3"])
+@pytest.mark.parametrize(
+    "implementation",
+    [
+        pytest.param("fa2", marks=hardware_marks(res={"cuda": "L4"})),
+        pytest.param("fa3", marks=hardware_marks(res={"cuda": "H100"})),
+    ],
+)
 @torch.inference_mode()
 def test_padding_tails_and_preparation_through_shared_dispatch(implementation):
     if not torch.cuda.is_available():
@@ -149,8 +154,14 @@ def test_padding_tails_and_preparation_through_shared_dispatch(implementation):
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
-@pytest.mark.parametrize("implementation", ["auto", "fa2", "fa3"])
+@pytest.mark.parametrize(
+    "implementation",
+    [
+        pytest.param("auto", marks=hardware_marks(res={"cuda": "H100"})),
+        pytest.param("fa2", marks=hardware_marks(res={"cuda": "L4"})),
+        pytest.param("fa3", marks=hardware_marks(res={"cuda": "H100"})),
+    ],
+)
 @torch.inference_mode()
 def test_dynamic_fullgraph_patterns_and_owners(implementation):
     if not torch.cuda.is_available():

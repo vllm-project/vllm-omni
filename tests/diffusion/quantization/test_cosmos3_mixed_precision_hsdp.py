@@ -202,7 +202,7 @@ def _hardware_marks(backend: str | None, num_cards: int) -> list:
     if backend == "flashinfer_cutedsl":
         return hardware_marks(res={"cuda": "B200"}, num_cards=num_cards)
     if num_cards == 1:
-        return hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=num_cards)
+        return hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=num_cards)
     return hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=num_cards)
 
 

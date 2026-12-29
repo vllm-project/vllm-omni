@@ -15,7 +15,7 @@ from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.models import minicpmo_runner, minicpmo_talker_fused_batch, minicpmo_talker_fused_decode
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
@@ -45,6 +45,7 @@ def _run(ns, input_batch, model_inputs, run_model=None):
     return func(ns, model_inputs, input_batch, run_model)
 
 
+@pytest.mark.parametrize("a5", [False, True])
 @pytest.mark.parametrize(
     ("rows", "static_graph", "has_triton", "fused_batch_decode", "expected"),
     [
@@ -59,8 +60,11 @@ def _run(ns, input_batch, model_inputs, run_model=None):
     ],
 )
 def test_full_graph_dispatches_fused_batch_when_enabled(
-    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, expected
+    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, expected, a5
 ):
+    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
+    if a5:
+        expected = "per-frame"
     descriptor = BatchDescriptor(num_tokens=rows * 16, num_reqs=rows)
     graph = Mock(spec=UpdatableGraph, tasks=[] if static_graph else [object()], provider_sizes={})
     spans = [(i * 16, (i + 1) * 16) for i in range(rows)]
@@ -87,12 +91,143 @@ def test_full_graph_dispatches_fused_batch_when_enabled(
     assert runner._run_kstep_frames.call_count == int(expected == "per-frame")
 
 
+@pytest.mark.parametrize("a5", [False, True])
+def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
+    from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
+    from vllm_omni.worker import talker_multiframe
+
+    runner, batch, inputs = _make_runner([(0, 16), (16, 32)], [{}, {}])
+    prepare = Mock()
+    run = Mock()
+    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
+    monkeypatch.setattr(minicpmo_talker_batched_decode, "prepare", prepare)
+    monkeypatch.setattr(talker_multiframe, "run", run)
+
+    replay = Mock()
+    _run(runner, batch, inputs, run_model=replay)
+    assert prepare.call_count == int(not a5)
+    assert run.call_args.kwargs["frame_forward"] is (None if a5 else prepare.return_value)
+    assert run.call_args.kwargs["run_model"] is replay
+
+
+@pytest.mark.parametrize("capacity", [None, 256, 512])
+def test_static_shape_decode_uses_only_the_selected_bucket(monkeypatch, capacity):
+    import torch
+
+    from vllm_omni.platforms.npu.attention import static_shape_backend as backend
+
+    impl = object.__new__(backend.OmniStaticShapeAttentionBackendImpl)
+    impl._omni_capacity = 512
+    impl._omni_buckets = (512,)
+    impl._omni_q_lens = (1,)
+    impl._omni_max_rows = 1
+    impl.sinks = impl.sliding_window = None
+    impl.enable_c8_quant = impl.enable_hamming_sparse = False
+    meta = types.SimpleNamespace(
+        static_shape_decode_step=True,
+        causal=True,
+        fia_inputs_persistent=True,
+        seq_lens_device=torch.ones(1, dtype=torch.int32),
+        actual_seq_lengths_q=[1],
+    )
+    table = torch.zeros((1, 4), dtype=torch.int32)
+    monkeypatch.setattr(backend, "_EXTRA_CTX", types.SimpleNamespace(is_draft_model=False))
+    selected = Mock(return_value=capacity)
+    monkeypatch.setattr(backend.static_shape_decode, "current_capacity", selected)
+    monkeypatch.setattr(impl, "_get_fia_params", Mock(return_value=(None, None, 128, table, None)))
+    fallback, fixed = Mock(), Mock()
+    monkeypatch.setattr(backend.AscendAttentionBackendImpl, "full_graph_fia", fallback)
+    monkeypatch.setattr(impl, "_static_shape_graph_fia", fixed)
+
+    result = impl.full_graph_fia(None, None, None, meta, None)
+
+    selected.assert_called_once_with()
+    if capacity == 512:
+        assert result is fixed.return_value
+        fixed.assert_called_once_with(None, None, None, meta, None, table, 128, 1, capacity)
+        fallback.assert_not_called()
+    else:
+        assert result is fallback.return_value
+        fixed.assert_not_called()
+
+
+def test_static_shape_backend_blocks_talker_fused_frame_without_tnd_pse_shift():
+    import torch
+
+    from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+    from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
+
+    impl = object.__new__(OmniStaticShapeAttentionBackendImpl)
+    impl._omni_capacity = 4096
+    impl.use_bnsd_kv_cache = False
+    assert impl.supports_tnd_pse_shift is True
+
+    impl.use_bnsd_kv_cache = True
+    assert impl.supports_tnd_pse_shift is False
+
+    impl.use_bnsd_kv_cache = False
+    impl._omni_capacity = 0
+    assert impl.supports_tnd_pse_shift is False
+
+    metadata = types.SimpleNamespace(talker_fused_frame=(None, None, 512))
+    with pytest.raises(RuntimeError, match=r"TND\+pse_shift"):
+        impl.forward_impl(None, None, None, None, metadata, None)
+
+    first = types.SimpleNamespace(
+        slot_mapping=torch.zeros(16, dtype=torch.long),
+        seq_lens_device=torch.ones(2, dtype=torch.int32),
+        block_tables=torch.zeros((2, 4), dtype=torch.int32),
+    )
+    runner = types.SimpleNamespace(
+        vllm_config=types.SimpleNamespace(
+            cache_config=types.SimpleNamespace(block_size=128),
+            compilation_config=types.SimpleNamespace(
+                static_forward_context={"layer": types.SimpleNamespace(impl=impl)}
+            ),
+        )
+    )
+    talker = types.SimpleNamespace(_tts_config=types.SimpleNamespace(num_attention_heads=4), _codec_eos_id=1)
+    embeds = torch.zeros(32, 8, dtype=torch.bfloat16)
+    positions = torch.zeros(32, dtype=torch.long)
+    with pytest.raises(ValueError, match="static paged TND"):
+        minicpmo_talker_batched_decode.CompactGraph(
+            runner, talker, first, {"layer": first}, embeds, positions, 2, 512, 32
+        )
+    live = types.SimpleNamespace(
+        embeds=embeds[:16],
+        positions=positions[:16],
+        slots=first.slot_mapping[:16],
+        lengths=first.seq_lens_device[:1],
+        blocks=first.block_tables[:1],
+        metadata={"layer": first},
+    )
+    with pytest.raises(ValueError, match="static FIA"):
+        minicpmo_talker_fused_decode.TalkerFusedGraph(runner, talker, live, capacity=512)
+
+
 def test_decode_width_outside_k_window_declines():
     # Uniform 8x1024 batch (warmup/sizing booked at prompt length): benign.
     spans = [(i * 1024, (i + 1) * 1024) for i in range(8)]
     infos = [{"req_id": str(i)} for i in range(8)]
     ns, input_batch, model_inputs = _make_runner(spans, infos)
     assert _run(ns, input_batch, model_inputs) is None
+
+
+def test_mixed_spec_warmup_declines_kstep():
+    req_ids = ["_warmup_0_", "_warmup_1_"]
+    ns, batch, inputs = _make_runner([(0, 8), (8, 9)], [{"req_id": rid} for rid in req_ids])
+    batch.req_ids = req_ids
+    ns._kstep_ran_last = True
+    assert _run(ns, batch, inputs) is None
+    assert ns._kstep_ran_last is False
+
+
+def test_mixed_spec_decode_with_live_request_raises():
+    req_ids = ["_warmup_0_", "live"]
+    ns, batch, inputs = _make_runner([(0, 8), (8, 9)], [{"req_id": rid} for rid in req_ids])
+    batch.req_ids = req_ids
+    with pytest.raises(RuntimeError, match="multi-token decode step"):
+        _run(ns, batch, inputs)
 
 
 def test_non_uniform_decode_spans_raise():

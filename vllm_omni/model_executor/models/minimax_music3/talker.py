@@ -135,12 +135,10 @@ class MiniMaxMusic3TalkerForConditionalGeneration(nn.Module):
     """Qwen3 backbone plus the audio embedding table and RVQ depth decoder."""
 
     # Sampling, feedback and window emission are all model-owned.
-    prefer_model_sampler: bool = True
     have_multimodal_outputs: bool = True
     # make_omni_output builds the codec payload outside forward.
     mrv2_forward_returns_tensor: bool = True
     has_postprocess: bool = True
-    skips_model_sampler_output_token_history: bool = True
     postprocess_uses_hidden_states: bool = False
     postprocess_uses_multimodal_outputs: bool = False
     postprocess_uses_req_infos: bool = True
