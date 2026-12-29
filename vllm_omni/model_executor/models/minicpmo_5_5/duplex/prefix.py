@@ -84,12 +84,8 @@ def static_context(buffer: object, prompt_len: int) -> StaticContext | None:
     return StaticContext(env["session_id"], env["epoch"], before, after, n, audio_id)
 
 
-def prepare_lookup(scheduler, req: Request) -> None:
+def _prepare_static_prefix(scheduler, req: Request, bound: int | None) -> None:
     """Key the initial static prefix only. Do not change IDs presented to sampling or model code."""
-    bound = req.prefix_cache_hit_limit
-    req._local_duplex_layout = None
-    req._local_duplex_hit = None
-    req.prefix_cache_hit_limit = 0
     if (
         not getattr(scheduler.vllm_config.model_config, "use_v2_model_runner", True)
         or scheduler.connector is not None
@@ -153,11 +149,18 @@ class _PendingChunk:
     checkpoints: tuple[tuple[int, bytes], ...]
 
 
-class PendingPrefills:
-    """vLLM indexes prefix blocks at allocation. Only reuse completed writes."""
+class MiniCPMO55SchedulerPrefixPolicy:
+    """Admit verified slot context and keep unconfirmed prefill writes private."""
 
     def __init__(self) -> None:
         self._writes: dict[str, deque[_PendingChunk]] = defaultdict(deque)
+
+    def prepare_lookup(self, scheduler, request: Request) -> None:
+        bound = request.prefix_cache_hit_limit
+        request._local_duplex_layout = None
+        request._local_duplex_hit = None
+        request.prefix_cache_hit_limit = 0
+        _prepare_static_prefix(scheduler, request, bound)
 
     def book(self, scheduler, step) -> None:
         """Record static writes in scheduler order, including detached recurrent states."""
@@ -179,16 +182,42 @@ class PendingPrefills:
                         checkpoints.append((block_id, key))
             self._writes[req_id].append(_PendingChunk(start, req.block_hashes[index], tuple(checkpoints)))
 
-    def lookup_limit(self, scheduler, req: Request, bound: int | None) -> int:
-        limit = req.get_max_cache_hit_length(bound)
+    def lookup_limit(self, scheduler, request: Request, bound: int | None) -> int:
+        request._local_duplex_hit = None
+        if request.num_preemptions or not getattr(request, "_local_duplex_layout", None):
+            return 0
+        limit = request.get_max_cache_hit_length(bound)
         for chunks in self._writes.values():
             first = chunks[0]
             if first.start >= limit:
                 continue
             index = first.start // scheduler.hash_block_size
-            if index < len(req.block_hashes) and req.block_hashes[index] == first.first_hash:
+            if index < len(request.block_hashes) and request.block_hashes[index] == first.first_hash:
                 limit = first.start
         return limit
+
+    def validate_lookup(self, scheduler, request: Request, result) -> int:
+        """Return the accepted length or a smaller bound for a fresh joint lookup."""
+        blocks, n, _, divergent = result
+        if divergent or not request._local_duplex_layout:
+            return 0
+        kv, b, session, epoch, signature = request._local_duplex_layout
+        ids = blocks.get_block_ids()
+        count = n // b
+        if len(ids) != 2 or not count or n % b or n > request.prefix_cache_hit_limit or min(map(len, ids)) < count:
+            return 0
+        full = tuple(ids[kv][:count])
+        last = ids[1 - kv][count - 1]
+        if last <= 0 or any(block <= 0 for block in full):
+            return 0
+        pool = scheduler.kv_cache_manager.block_pool
+        for index in range(count):
+            if pool.is_block_unmaterialized(blocks.blocks[kv][index]):
+                return index * b
+        request._local_duplex_hit = DuplexPrefixHit(
+            request.request_id, session, epoch, n, request.num_prompt_tokens, b, kv, full, last, signature
+        )
+        return n
 
     def confirm(self, req_id: str) -> None:
         chunks = self._writes.get(req_id)
@@ -211,27 +240,3 @@ class PendingPrefills:
                 if pool.blocks[block_id].block_hash == key:
                     invalid.add(block_id)
         scheduler.kv_cache_manager.evict_blocks(invalid)
-
-
-def validate_lookup(scheduler, request: Request, result) -> int:
-    """Return the accepted length or a smaller bound for a fresh joint lookup."""
-    blocks, n, _, divergent = result
-    if divergent or not request._local_duplex_layout:
-        return 0
-    kv, b, session, epoch, signature = request._local_duplex_layout
-    ids = blocks.get_block_ids()
-    count = n // b
-    if len(ids) != 2 or not count or n % b or n > request.prefix_cache_hit_limit or min(map(len, ids)) < count:
-        return 0
-    full = tuple(ids[kv][:count])
-    last = ids[1 - kv][count - 1]
-    if last <= 0 or any(block <= 0 for block in full):
-        return 0
-    pool = scheduler.kv_cache_manager.block_pool
-    for index in range(count):
-        if pool.is_block_unmaterialized(blocks.blocks[kv][index]):
-            return index * b
-    request._local_duplex_hit = DuplexPrefixHit(
-        request.request_id, session, epoch, n, request.num_prompt_tokens, b, kv, full, last, signature
-    )
-    return n

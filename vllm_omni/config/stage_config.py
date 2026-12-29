@@ -55,6 +55,7 @@ _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset(
     {
         "requires_full_payload_input",
         "scheduling_metadata_adapter",
+        "scheduler_prefix_policy",
         "scheduler_window_policy",
         "supports_local_pd_rotation",
     }
@@ -568,6 +569,7 @@ class StagePipelineConfig:
     # Optional model-owned adapter for runner payload metadata that affects
     # scheduling. The scheduler only receives its typed effects.
     scheduling_metadata_adapter: str | None = None
+    scheduler_prefix_policy: str | None = None
     # Optional scheduler-side streaming window policy, owned by this stage.
     scheduler_window_policy: str | None = None
     worker_cls_by_platform: dict[str, str] = field(default_factory=dict)
@@ -1983,6 +1985,10 @@ def _build_engine_args(
         engine_args["recompute_preemption"] = ps.recompute_preemption
     engine_args["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(ps)
     engine_args["scheduling_metadata_adapter"] = ps.scheduling_metadata_adapter
+    if ps.scheduler_prefix_policy is not None:
+        engine_args["scheduler_prefix_policy"] = ps.scheduler_prefix_policy
+    else:
+        engine_args.pop("scheduler_prefix_policy", None)
     if ps.scheduler_window_policy is not None:
         engine_args["scheduler_window_policy"] = ps.scheduler_window_policy
     return engine_args

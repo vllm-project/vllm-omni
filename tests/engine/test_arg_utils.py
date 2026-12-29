@@ -163,7 +163,7 @@ def test_hunyuan_ascend_moe_quantization(monkeypatch, tmp_path, is_npu, arch, de
     assert args.quantization_config is recipe
 
 
-def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
+def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch, tmp_path):
     """Keep pipeline-owned model fields intact through the engine adapter."""
     captured: dict[str, object] = {}
     baseline_config = Mock()
@@ -193,11 +193,13 @@ def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
     )
 
     OmniEngineArgs(
+        model=str(tmp_path),
         stage_id=1,
         requires_full_payload_input=True,
         supports_resumable_speech=True,
         supports_local_pd_rotation=True,
         scheduling_metadata_adapter="pipeline.Adapter",
+        scheduler_prefix_policy="pipeline.PrefixPolicy",
         worker_cls="test_connector_worker.ConnectorWorker",
     ).create_model_config()
 
@@ -205,6 +207,7 @@ def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
     assert captured["supports_resumable_speech"] is True
     assert captured["supports_local_pd_rotation"] is True
     assert captured["scheduling_metadata_adapter"] == "pipeline.Adapter"
+    assert captured["scheduler_prefix_policy"] == "pipeline.PrefixPolicy"
 
 
 def test_stage_without_connector_configuration_accepts_plain_runner(monkeypatch):
@@ -350,11 +353,19 @@ def test_compute_hash_is_stable_across_launches(stage_id):
     assert first_hash == second_hash
 
 
-def test_scheduler_window_policy_preserves_the_model_compile_key():
-    config = OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config()
+def test_scheduler_policies_preserve_the_model_compile_key(tmp_path):
+    from transformers import LlamaConfig
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    config = OmniEngineArgs(
+        model=str(tmp_path), worker_cls=AR_WORKER_CLS, skip_tokenizer_init=True
+    ).create_engine_config()
+    assert "scheduler_prefix_policy" not in config.model_config.compile_factors()
     assert "scheduler_window_policy" not in config.model_config.compile_factors()
     assert "supports_local_pd_rotation" not in config.model_config.compile_factors()
     original = hash_config(config)
+    config.model_config.scheduler_prefix_policy = "pipeline.PrefixPolicy"
+    assert hash_config(config) == original
     config.model_config.scheduler_window_policy = (
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
     )

@@ -716,6 +716,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     tokenizer_subdir: str | None = None
     requires_full_payload_input: bool = False
     scheduling_metadata_adapter: str | None = None
+    scheduler_prefix_policy: str | None = None
     scheduler_window_policy: str | None = None
     supports_local_pd_rotation: bool = False
     # Upstream ModelConfig inputs that users pass as global CLI flags.
@@ -1733,6 +1734,7 @@ _DIFFUSION_ENGINE_ADAPTER_METADATA_FIELDS = frozenset(
         "requires_full_payload_input",
         "sampling_extra_args_keys",
         "scheduling_metadata_adapter",
+        "scheduler_prefix_policy",
         "scheduler_window_policy",
         "supports_local_pd_rotation",
         "session_mode",
@@ -2430,6 +2432,7 @@ def _build_model_config(
     kwargs["requires_full_payload_input"] = topology.requires_full_payload_input
     kwargs["model"] = _first_defined(kwargs.get("model"), model)
     kwargs["scheduling_metadata_adapter"] = topology.scheduling_metadata_adapter
+    kwargs["scheduler_prefix_policy"] = topology.scheduler_prefix_policy
     kwargs["scheduler_window_policy"] = topology.scheduler_window_policy
     kwargs["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(topology)
     if "model_arch" not in kwargs:

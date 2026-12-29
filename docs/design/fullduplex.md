@@ -3230,8 +3230,11 @@ with ten Flow steps (`token2wav_n_timesteps: 10`) and a classifier-free guidance
 
 ### Local prefix reuse for tool sessions
 
-Both profiles leave prefix caching disabled. When enabled for Stage 0, a
-fresh MRv2 tool session can reuse full blocks of the initial static context.
+Both duplex profiles register `scheduler_prefix_policy` on Stage 0 and leave
+prefix caching disabled by default. The policy follows the stage across
+architecture aliases. Turn mode and downstream stages keep ordinary cache
+lookup. When caching is enabled, a fresh MRv2 tool session can reuse full
+blocks of the initial static context.
 The scheduler hashes the rendered token IDs and reference PCM under the
 request's cache salt. It keeps the original placeholder IDs for execution
 and excludes live observations from the reusable range. Sessions that

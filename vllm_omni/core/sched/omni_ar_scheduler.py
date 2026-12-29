@@ -38,6 +38,7 @@ from vllm_omni.core.sched.omni_scheduler_mixin import (
 from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, OmniNewRequestData
 from vllm_omni.core.sched.pd_rotation import LocalPDRotator
 from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
+from vllm_omni.core.sched.prefix_policy import SchedulerPrefixPolicy
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
 from vllm_omni.core.sched.streaming_session import (
     extend_streaming_session_upstream,
@@ -269,21 +270,21 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._preemption_reserve.on_reset(self.running)
         return super().reset_prefix_cache(reset_running_requests, reset_connector)
 
+    _prefix_policy: SchedulerPrefixPolicy | None = None
     _window_policy: SchedulerWindowPolicy | None = None
     _preemption_reserve: PreemptionReserve | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._parked_duplex_req_ids: set[str] = set()
-        self._duplex_apc = None
+        prefix_path = getattr(self.vllm_config.model_config, "scheduler_prefix_policy", None)
         if (
-            getattr(self.vllm_config.model_config, "model_arch", None) == "MiniCPMO55OmniForConditionalGeneration"
-            and self._is_duplex_stage0()
+            isinstance(prefix_path, str)
+            and prefix_path
             and self.cache_config.enable_prefix_caching
+            and self._is_duplex_stage0()
         ):
-            from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefix import PendingPrefills
-
-            self._duplex_apc = PendingPrefills()
+            self._prefix_policy = resolve_obj_by_qualname(prefix_path)()
         policy_path = getattr(self.vllm_config.model_config, "scheduler_window_policy", None)
         if isinstance(policy_path, str) and policy_path:
             self._window_policy = resolve_obj_by_qualname(policy_path)()
@@ -371,28 +372,21 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._init_generation_coalescing(extra)
 
     def _get_local_prefix_cache_hit(self, request: Request, max_cache_hit_length: int | None = None):
-        duplex_apc = getattr(self, "_duplex_apc", None)
-        if duplex_apc is None:
+        policy = self._prefix_policy
+        if policy is None:
             return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
-        request._local_duplex_hit = None
-        if request.num_preemptions or not getattr(request, "_local_duplex_layout", None):
-            return super()._get_local_prefix_cache_hit(request, 0)
-        from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefix import validate_lookup
-
-        bound = duplex_apc.lookup_limit(self, request, max_cache_hit_length)
+        bound = policy.lookup_limit(self, request, max_cache_hit_length)
         result = super()._get_local_prefix_cache_hit(request, bound)
         while result[1]:
-            limit = validate_lookup(self, request, result)
+            limit = policy.validate_lookup(self, request, result)
             if limit == result[1]:
                 break
             result = super()._get_local_prefix_cache_hit(request, limit)
         return result
 
     def add_request(self, request: Request) -> None:
-        if getattr(self, "_duplex_apc", None) and request.request_id not in self.requests:
-            from vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefix import prepare_lookup
-
-            prepare_lookup(self, request)
+        if self._prefix_policy is not None and request.request_id not in self.requests:
+            self._prefix_policy.prepare_lookup(self, request)
         if request.request_id in getattr(self, "_overflowed_streaming_requests", ()):
             logger.debug("[Omni] Dropping append for overflowed request %s pending ordered abort", request.request_id)
             return
@@ -537,8 +531,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _free_request_blocks(self, request: Request) -> None:
         """Keep native Mooncake pages coalescible without changing vLLM APIs."""
-        if duplex_apc := getattr(self, "_duplex_apc", None):
-            duplex_apc.discard(self, request.request_id)
+        if self._prefix_policy is not None:
+            self._prefix_policy.discard(self, request.request_id)
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
         if ckpt_coord is not None:
             ckpt_coord.on_request_preempted_or_finished(request)
@@ -1179,8 +1173,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if self._window_policy is not None:
             self._window_policy.before_book(self.requests, scheduler_output)
         super()._update_after_schedule(scheduler_output)
-        if duplex_apc := getattr(self, "_duplex_apc", None):
-            duplex_apc.book(self, scheduler_output)
+        if self._prefix_policy is not None:
+            self._prefix_policy.book(self, scheduler_output)
 
     def _find_text_input_waits(self) -> set[str]:
         """Expire text waits before isolating queues, then return the blocked IDs."""
@@ -1807,7 +1801,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             or pooler_outputs
         )
         new_prompt_len_snapshot = self._new_prompt_len_snapshot
-        duplex_apc = getattr(self, "_duplex_apc", None)
+        prefix_policy = self._prefix_policy
         # Unit-test stubs (SimpleNamespace, MagicMock, __new__) carry no real
         # map and never take the MiniCPM-o terminal-row path.
         terminal_rows = getattr(self, "_minicpmo45_terminal_rows", None)
@@ -1930,8 +1924,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 request.resumable = False
                 generated_token_ids = []
                 sampling_validation_failed = True
-            elif duplex_apc is not None and not output_is_stale:
-                duplex_apc.confirm(req_id)
+            elif prefix_policy is not None and not output_is_stale:
+                prefix_policy.confirm(req_id)
             mm_output = mm_outputs[req_index] if mm_outputs else None
             pre_updated = None
             if (

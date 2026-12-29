@@ -29,6 +29,9 @@ MINICPMO_5_5_THINKER_ONLY_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             recompute_preemption="fail",
+            scheduler_prefix_policy=(
+                "vllm_omni.model_executor.models.minicpmo_5_5.duplex.prefix.MiniCPMO55SchedulerPrefixPolicy"
+            ),
             model_stage="llm",
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
@@ -75,6 +78,7 @@ MINICPMO_5_5_TURN_PIPELINE = replace(
     stages=(
         replace(
             MINICPMO_5_5_AUDIO_PIPELINE.stages[0],
+            scheduler_prefix_policy=None,
             sampling_constraints={"detokenize": True, "stop_token_ids": list(TURN_TTS_STOP_IDS)},
         ),
         replace(

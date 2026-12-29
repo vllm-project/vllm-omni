@@ -221,6 +221,7 @@ class OmniModelConfig(ModelConfig):
     sampling_extra_args_keys: tuple[str, ...] = ()
     requires_full_payload_input: bool = False
     scheduling_metadata_adapter: str | None = None
+    scheduler_prefix_policy: str | None = None
     #: Dotted class path for this stage's optional scheduler window policy.
     scheduler_window_policy: str | None = None
     supports_local_pd_rotation: bool | None = None
@@ -248,6 +249,7 @@ class OmniModelConfig(ModelConfig):
             hashed.omni_kv_config["connector_config"] = connector_hash_factors(self.omni_kv_config["connector_config"])
 
         factors = super(OmniModelConfig, hashed).compile_factors()
+        factors.pop("scheduler_prefix_policy", None)
         # Window policies run in the scheduler and do not change the model graph.
         factors.pop("scheduler_window_policy", None)
         factors.pop("supports_local_pd_rotation", None)

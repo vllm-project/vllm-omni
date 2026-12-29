@@ -22,6 +22,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler, OmniARScheduler
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import CONTEXT
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO55_ARCH, MINICPMO_5_5_THINKER_ONLY_PIPELINE
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.request import OmniRequest
 
@@ -32,7 +33,14 @@ STATIC = 4 * BLOCK
 PROMPT = STATIC + BLOCK
 
 
-def _scheduler(*, async_mode=False, enabled=True, checkpoints=False):
+def _scheduler(
+    *,
+    async_mode=False,
+    enabled=True,
+    checkpoints=False,
+    model_arch=MINICPMO55_ARCH,
+    prefix_policy=MINICPMO_5_5_THINKER_ONLY_PIPELINE.stages[0].scheduler_prefix_policy,
+):
     block = BLOCK
     init_none_hash(sha256)
     cfg = VllmConfig()
@@ -46,7 +54,8 @@ def _scheduler(*, async_mode=False, enabled=True, checkpoints=False):
         supports_multimodal_inputs=False,
         return_sampling_mask=False,
         recompute_preemption="fail",
-        model_arch="MiniCPMO55OmniForConditionalGeneration",
+        model_arch=model_arch,
+        scheduler_prefix_policy=prefix_policy,
         model_stage="llm",
         session_mode="duplex",
         use_v2_model_runner=True,
@@ -188,6 +197,35 @@ def test_only_jointly_cached_rows_are_admitted(async_mode, evicted, expected):
         assert hit.recurrent_block == cached[expected // BLOCK - 1][1].block_id
     else:
         assert hit is None
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_prefix_policy_follows_stage_across_architecture_aliases(async_mode):
+    scheduler = _scheduler(async_mode=async_mode, model_arch="AlternateThinker")
+    _prime_every_block(scheduler)
+    for req in (_request("changed", tool=4), _request("other", ref=1), _request("same")):
+        scheduler.add_request(req)
+    batch = {item.req_id: item for item in scheduler.schedule().scheduled_new_reqs}
+    assert {key: item.num_computed_tokens for key, item in batch.items()} == {
+        "changed": 2 * BLOCK,
+        "other": 0,
+        "same": STATIC,
+    }
+    assert batch["changed"].local_duplex_hit.matches(batch["changed"])
+    assert batch["same"].local_duplex_hit.matches(batch["same"])
+    assert batch["other"].local_duplex_hit is None
+
+
+@pytest.mark.parametrize("model_arch", ["UnrelatedModel", MINICPMO55_ARCH])
+def test_stage_without_policy_keeps_ordinary_token_lookup(model_arch):
+    scheduler = _scheduler(model_arch=model_arch, prefix_policy=None)
+    _prime_every_block(scheduler)
+    req = _request("ordinary")
+    req.model_intermediate_buffer = None
+    scheduler.add_request(req)
+    (item,) = scheduler.schedule().scheduled_new_reqs
+    assert item.num_computed_tokens == STATIC
+    assert item.local_duplex_hit is None
 
 
 @pytest.mark.parametrize("case", ["apc_off", "no_context", "invalid_audio", "no_read", "later_append", "window"])
