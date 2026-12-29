@@ -16,7 +16,7 @@ meta:
     - openbmb/VoxCPM2
   default_hardware: h100
   hardware:
-    h100: supported
+    h100: verified
 
 model:
   model_id: "openbmb/MiniCPM-o-5_5"
@@ -58,14 +58,13 @@ opt_in_features: []
 
 variants:
   default:
-    label: "BF16 Speech (2x H100 TP2)"
+    label: "BF16 Speech (TP2)"
     precision: bf16
     vram_minimum_gb: 160
     description: >-
-      Three-stage realtime duplex speech on 2x 80 GB H100: BF16 Thinker (TP=2)
-      on GPUs 0-1, Talker on GPU 0, and causal vocoder on GPU 1 (up to 8
-      sessions, 98K context).
-    supported_hardware: [h100]
+      Three-stage realtime duplex speech on 2x >=80 GB GPUs: BF16 Thinker
+      (TP=2) on GPUs 0-1, Talker on GPU 0, and causal vocoder on GPU 1 (up to 8
+      sessions, 98K context). Verified on 2x 80 GB H100.
     base_args:
       - "--trust-remote-code"
       - "--stage-init-timeout"
@@ -74,15 +73,22 @@ variants:
       - "1800"
       - "--deploy-config"
       - "vllm_omni/deploy/minicpmo_5_5_audio.yaml"
+  duplex:
+    label: "BF16 Speech (CUDA graphs)"
+    precision: bf16
+    vram_minimum_gb: 240
+    description: >-
+      Default three-stage duplex profile in minicpmo_5_5.yaml with CUDA graphs
+      and pipelined speech: unsharded BF16 Thinker on GPU 0 (>80 GB required),
+      Talker and causal vocoder on GPU 1 (up to 32 admitted sessions).
   thinker:
-    label: "BF16 Thinker-only (2x H100 TP2)"
+    label: "BF16 Thinker-only (TP2)"
     precision: bf16
     vram_minimum_gb: 160
     description: >-
-      Single-stage Thinker on 2x 80 GB H100 (BF16, TP=2, eager mode, up to 8
+      Single-stage Thinker on 2x >=80 GB GPUs (BF16, TP=2, eager mode, up to 8
       sessions, 98K context) for Listen/Speak decisions and text output without
-      speech synthesis.
-    supported_hardware: [h100]
+      speech synthesis. Verified on 2x 80 GB H100.
     extra_env:
       VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: "thinker"
 
@@ -91,25 +97,39 @@ hardware_overrides: {}
 strategy_overrides: {}
 
 notes:
-  - title: Local checkpoint and cold-start notes on 2x H100
+  - title: Local checkpoint and cold-start notes
     when:
-      hardware: [h100]
+      variants: [default, duplex, thinker]
     body: |
       - If `openbmb/MiniCPM-o-5_5` is staged locally rather than pulled from
         Hugging Face, replace the model argument with your local checkpoint
         path. The checkpoint must specify `text_model_type: qwen3_5_moe_text`,
         16x vision downsampling, and (for speech)
         `assets/token2wav_causal_vocoder`.
-      - Run from the `vllm-omni` repository root so
-        `vllm_omni/deploy/minicpmo_5_5_audio.yaml` resolves.
+      - Run from the `vllm-omni` repository root so relative `--deploy-config`
+        paths resolve.
       - Allow up to 30 minutes for cold initialization. Set
         `FLASHINFER_WORKSPACE_BASE` to a persistent writable directory to reuse
         compiled FlashInfer kernels across launches on the same CUDA and GPU
         configuration.
-      - Do not omit `--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`
-        (or `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`) on 80 GB H100s: the
-        default `duplex` profile places the unsharded BF16 Thinker on GPU 0 and
-        needs more than 80 GB on a single GPU.
+  - title: 80 GB GPU memory layout
+    when:
+      hardware: [h100]
+    body: |
+      - On 2x 80 GB H100s, use the **BF16 Speech (TP2)** or
+        **BF16 Thinker-only (TP2)** profile. The **BF16 Speech (CUDA graphs)**
+        profile places the unsharded BF16 Thinker on GPU 0 and requires more
+        than 80 GB on a single GPU.
+  - title: CUDA-graph duplex profile requirements
+    when:
+      variants: [duplex]
+    body: |
+      - Runs the unsharded BF16 Thinker on GPU 0 (`0.91` utilization, >80 GB
+        required) and shares GPU 1 between Talker (`0.25`) and Code2Wav
+        (`0.58`).
+      - `minicpmo_5_5.yaml` sets `attention_config.flash_attn_version: 3` for
+        Hopper (SM90); override it in a deployment overlay on other CUDA
+        architectures if needed.
 
 troubleshooting:
   - title: "ModuleNotFoundError: No module named 'vllm.model_executor.models.minicpmo5_5'"
@@ -124,7 +144,7 @@ troubleshooting:
       ```
   - title: "Speech profile fails to import stepaudio2 or decode reference WAV"
     when:
-      variants: [default]
+      variants: [default, duplex]
     body: |
       Install `minicpmo-utils[tts]>=2.0.2`, verify that
       `assets/token2wav_causal_vocoder` exists under the checkpoint, and check
@@ -150,9 +170,9 @@ omni:
   port: 8099
   variant_label: "Profile"
   variant_hint: >-
-    Both profiles target 2x 80 GB H100 with TP=2 and up to 8 concurrent
-    sessions. Start with Thinker-only to verify audio/video input processing,
-    or use Speech for three-stage streaming audio output.
+    Use BF16 Speech (TP2) or Thinker-only (TP2) on 2x 80 GB GPUs (verified on
+    2x H100, up to 8 sessions), or BF16 Speech (CUDA graphs) on 2x >80 GB GPUs
+    (up to 32 admitted sessions).
   tasks:
     - id: t2a
       key: duplex_speech
@@ -233,17 +253,15 @@ guide: |
 
   ## Deployment profiles
 
-  | Profile | H100 placement | Settings |
+  | Profile | Placement | Settings |
   | --- | --- | --- |
-  | **BF16 Speech (2x H100 TP2)** (`minicpmo_5_5_audio.yaml`) | Thinker on GPUs 0 and 1 (`0.67` each), Talker on GPU 0 (`0.15`), vocoder on GPU 1 (`0.18`) | BF16, TP=2, eager mode, 98,304-token Thinker context, up to 8 sessions |
-  | **BF16 Thinker-only (2x H100 TP2)** (`minicpmo_5_5.yaml` with `thinker` mode) | Thinker on GPUs 0 and 1 (`0.90` each) | BF16, TP=2, eager mode, 98,304-token Thinker context, up to 8 sessions |
+  | **BF16 Speech (TP2)** (`minicpmo_5_5_audio.yaml`) | Thinker on GPUs 0 and 1 (`0.67` each), Talker on GPU 0 (`0.15`), vocoder on GPU 1 (`0.18`) | BF16, TP=2, eager mode, 98,304-token Thinker context, up to 8 sessions (verified on 2x 80 GB H100) |
+  | **BF16 Speech (CUDA graphs)** (`minicpmo_5_5.yaml`, default `duplex` mode) | Unsharded Thinker on GPU 0 (`0.91`, >80 GB required), Talker (`0.25`) and vocoder (`0.58`) on GPU 1 | BF16, CUDA graphs, pipelined speech, 98,304-token Thinker context, up to 32 admitted sessions |
+  | **BF16 Thinker-only (TP2)** (`minicpmo_5_5.yaml` with `thinker` mode) | Thinker on GPUs 0 and 1 (`0.90` each) | BF16, TP=2, eager mode, 98,304-token Thinker context, up to 8 sessions (verified on 2x 80 GB H100) |
 
-  On two GPUs with more than 80 GB per device (such as 140 GB-class cards),
-  vLLM-Omni's default `duplex` profile in `minicpmo_5_5.yaml` runs the
-  unsharded BF16 Thinker on GPU 0 with CUDA graphs and pipelined speech
-  synthesis on GPU 1 (up to 32 admitted sessions); see the
+  See the
   [realtime duplex API guide](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#minicpm-o-55)
-  for that layout and for `turn` mode.
+  for `turn` mode and advanced duplex overrides.
 
   ## Qualification and limitations
 
