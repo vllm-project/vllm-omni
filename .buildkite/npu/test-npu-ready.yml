@@ -202,6 +202,24 @@ steps:
         commands:
           - pytest -s -v tests/e2e/offline_inference/test_minicpmo_4_5.py tests/e2e/online_serving/test_minicpmo_4_5.py -m 'core_model and npu and A3 and omni' --run-level 'core_model'
 
+      - label: "Omni · MiniCPM-o 4.5 Online Test (A5)"
+        key: ready-minicpmo-4-5-a5
+        cancel_on_build_failing: true
+        source_file_dependencies: [omni_minicpmo_4_5_npu_function, ci_npu, omni_npu_workers]
+        depends_on: image-build-a5
+        mirror_hardwares: a5_npu_2
+        timeout_in_minutes: 60
+        env:
+          ASCEND_RT_VISIBLE_DEVICES: "0"
+          VLLM_WORKER_MULTIPROC_METHOD: spawn
+          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+        commands:
+          - >-
+            bash -c 'source /usr/local/Ascend/ascend-toolkit/set_env.sh &&
+            exec pytest -s -v tests/e2e/online_serving/test_minicpmo_4_5.py
+            -m "core_model and npu and A5 and cards_1 and omni"
+            --run-level core_model'
+
       - label: "Omni · MiniCPM-o 4.5 Duplex Test"
         cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_4_5_duplex_npu_function, ci_npu, omni_npu_workers]

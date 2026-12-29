@@ -83,6 +83,7 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-minicpmo-4-5-a5", "ready-minicpmo-4-5-a5", "image-build-a5"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-npu-ipc-weight-sharing", "ready-npu-ipc-weight-sharing", "image-build-a2"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test-310p", "ready-platforms-test-310p", "image-build-310p"),
         (
@@ -793,6 +794,7 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     jobs = {
         "ready": {
             "Omni · MiniCPM-o 4.5 Test",
+            "Omni · MiniCPM-o 4.5 Online Test (A5)",
             "Omni · MiniCPM-o 4.5 Duplex Test",
             "Omni · MiniCPM-o 4.5 Perf Test",
         },
