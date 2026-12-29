@@ -21,8 +21,8 @@ Select **Hardware**, keep the recommended **Variant** and choose **Text**.
 ## Prepare the checkpoint
 
 Install the Hugging Face CLI on the host and download all five components.
-Allow about **955 GiB** for the full checkpoint. All expert formats use
-the same BF16 weights.
+Allow about **955 GiB** for the full checkpoint. Online quantization uses the
+original BF16 weights. CUDA also supports [serialized per-row FP8](../../../docs/user_guide/quantization/fp8.md#serialized-per-row-fp8-on-cuda).
 
 ```console
 pip install huggingface_hub

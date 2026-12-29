@@ -37,8 +37,13 @@ class Magi2MoEConfig:
     # Maximum rows per NPU expert call after head exchange. Zero disables chunking.
     chunk_rows: int = 250_000
     offline_fp8_block128: bool = False
+    offline_fp8_rowwise: bool = False
 
     def __post_init__(self) -> None:
+        if self.offline_fp8_rowwise and (
+            self.online_fp8 or self.online_mxfp8 or self.offline_fp8_block128 or self.stage_experts_on_cpu
+        ):
+            raise ValueError("MAGI-2 serialized row-wise FP8 requires a single expert format")
         if type(self.chunk_rows) is not int or self.chunk_rows < 0:
             raise ValueError("magi2_moe_chunk_rows must be a non-negative integer")
         if self.num_heads <= 0 or self.num_experts <= 0:

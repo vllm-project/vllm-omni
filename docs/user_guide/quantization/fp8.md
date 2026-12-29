@@ -19,9 +19,9 @@ in deep DiT blocks.
 On the original BF16 release, `--diffusion-quantization-config
 '{"transformer":{"method":"fp8"}}'` enables weight-only FP8. The loader
 slices the local experts first and converts `W_gate_up` and `W_down` to
-E4M3 with one FP32 scale per output row. The CUDA kernels multiply the
-FP32 accumulators by those scales before SwiGLU and routing. Activations
-stay BF16. Routers, dense projections, the text encoder and codecs retain
+E4M3 with one FP32 scale per output row. The native CUDA path applies
+those scales to the selected expert weights before BF16 matrix multiplication.
+Activations stay BF16. Routers, dense projections, the text encoder and codecs retain
 their original precision. The 36 expert layers occupy 432 GiB of E4M3
 weights plus 2.53 GiB of scales globally, down from 864 GiB of BF16
 weights. These figures exclude dense layers and working memory.
@@ -37,6 +37,65 @@ checkpoint; attention QKV/output projections and routed experts run the
 W8A8-FP8 (Block-128) path, while dense MLP and other 2D MoE projections use
 reference block-128 dequantization. See the
 [MUSA recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md#w8a8-fp8-block-128).
+
+#### Serialized per-row FP8 on CUDA
+
+For MAGI-2 Base, convert the routed experts once to skip reading and
+quantizing their BF16 weights at each startup. Keep both `W_gate_up` and
+`W_down` in global head-major order. Each E4M3FN bank has a matching
+`W_gate_up_scale` or `W_down_scale` tensor of shape `bank.shape[:-1]` with
+one positive, finite FP32 multiplier per output row.
+
+Run this conversion from the directory containing `MAGI-2/`. It writes
+one shard at a time to a new `base/`, preserving all other indexed tensors.
+For a bitwise comparison, match the device used for online conversion.
+Use `"cuda"` for GPU conversion or `"cpu"` for CPU staging. The two devices
+can round row scales differently. Loading preserves the saved bytes.
+
+```python
+import json
+import shutil
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file, save_file
+from vllm_omni.diffusion.models.magi2.weight_loading import load_fp8_bank
+
+device = "cpu"
+src, dst = Path("MAGI-2/base"), Path("MAGI-2-FP8/base")
+dst.mkdir(parents=True)
+index = "model.safetensors.index.json"
+data = json.loads((src / index).read_text())
+weights = data["weight_map"]
+total = 0
+for shard in sorted(set(weights.values())):
+    tensors = load_file(src / shard)
+    for name in list(tensors):
+        if name.endswith((".moe_mlp.W_gate_up", ".moe_mlp.W_down")):
+            bank = torch.empty_like(tensors[name], dtype=torch.float8_e4m3fn)
+            scale = torch.empty(bank.shape[:-1], dtype=torch.float32)
+            for start in range(0, len(bank), 2):
+                rows = slice(start, start + 2)
+                q = torch.empty_like(bank[rows], device=device)
+                s = torch.empty_like(scale[rows], device=device)
+                load_fp8_bank(q, s, tensors[name][rows])
+                bank[rows].copy_(q)
+                scale[rows].copy_(s)
+            tensors[name] = bank
+            tensors[name + "_scale"] = scale
+            weights[name + "_scale"] = shard
+    save_file(tensors, dst / shard)
+    total += sum(t.nbytes for t in tensors.values())
+data.setdefault("metadata", {})["total_size"] = total
+(dst / index).write_text(json.dumps(data, indent=2))
+shutil.copy2(src / "audio_latent_stats.safetensors", dst)
+```
+
+Copy or link the unchanged `text_encoder/`, `turbo_vae/`, `vae/` and
+`ear_vae/` directories into `MAGI-2-FP8/`. Serve that directory with
+`--diffusion-quantization-config '{"method":"fp8","is_checkpoint_fp8_serialized":true}'`.
+Use native CUDA W8A16 without a block size. FlashInfer W8A8 and MUSA
+Block-128 use different formats.
 
 ## Hardware Support
 

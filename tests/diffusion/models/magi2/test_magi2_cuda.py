@@ -5,12 +5,15 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 import vllm_omni.diffusion.models.magi2.modeling as modeling_module
-from tests.diffusion.models.magi2.test_magi2_model import _initialize, _inputs, _tiny_config
+from tests.diffusion.models.magi2.test_magi2_model import _initialize, _inputs, _oracle, _tiny_config, _write_checkpoint
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.diffusion.models.magi2.configuration import Magi2MoEConfig
 from vllm_omni.diffusion.models.magi2.layers.cuda import mhc_kernels, row_kernels
 from vllm_omni.diffusion.models.magi2.layers.cuda import moe_kernels as kernels
@@ -23,7 +26,8 @@ from vllm_omni.diffusion.models.magi2.modeling import (
     swiglu7,
 )
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
-from vllm_omni.diffusion.models.magi2.weight_loading import load_fp8_bank
+from vllm_omni.diffusion.models.magi2.weight_loading import build_base_transformer, load_fp8_bank
+from vllm_omni.quantization import build_quant_config
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -119,6 +123,30 @@ def test_native_fp8_experts_use_dequantized_weights(monkeypatch):
         assert not quantized._use_routed_kernels(x)
         actual = quantized._experts(x, probs, ids)
         assert _relative_error(actual, _exact(moe, x, probs, ids)) < 0.01
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@torch.no_grad()
+def test_serialized_fp8_round_trip_on_cuda(tmp_path):
+    def build(serialized):
+        quant = build_quant_config({"method": "fp8", "is_checkpoint_fp8_serialized": serialized})
+        config = SimpleNamespace(
+            quantization_config=quant, parallel_config=DiffusionParallelConfig(data_parallel_size=1)
+        )
+        return build_base_transformer(_tiny_config(), config).to("cuda").eval()
+
+    online = build(False)
+    online.load_weights(_oracle().state_dict().items())
+    banks = {}
+    for name in online.expert_weight_names():
+        banks[name] = online.get_parameter(name).cpu()
+        banks[f"{name}_scale"] = online.get_buffer(f"{name}_scale").cpu()
+    _write_checkpoint(banks, str(tmp_path))
+
+    direct = build(True)
+    assert direct.load_expert_weights(str(tmp_path)) == set(banks)
+    for name, tensor in banks.items():
+        assert torch.equal(direct.state_dict()[name].cpu().view(torch.uint8), tensor.view(torch.uint8)), name
 
 
 @hardware_test(res=_CUDA, num_cards=1)

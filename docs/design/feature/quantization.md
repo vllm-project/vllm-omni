@@ -160,6 +160,12 @@ This prevents a model from interpreting serialized weights with an online
 loader or silently applying the wrong method to one transformer in a
 multi-transformer pipeline.
 
+On CUDA, MAGI-2 Base handles serialized per-row FP8 in its routed-expert
+loader. With `is_checkpoint_fp8_serialized=true` and no block size, each rank
+reads the same head slice of each E4M3FN bank and its FP32 row scales.
+This skips BF16-to-FP8 conversion at startup and reuses the execution path for
+[online FP8](../../user_guide/quantization/fp8.md#magi-2-routed-experts).
+
 For MiniMax-H3 `startup-merge`, LoRA fusion consumes original floating
 checkpoint matrices before TP slicing and before any online quantization.
 On NPU, the final fused floating tensor remains on its layer's load device and
