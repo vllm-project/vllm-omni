@@ -1,0 +1,1011 @@
+{
+ "meta": {
+  "hardware": "1x NVIDIA RTX 5090 32G (sm_120), driver 580.82",
+  "software": "vLLM 0.35.0, torch 2.14.0+cu130, TRITON_ATTN attention backend",
+  "model": "nineninesix/gepard-1.0, bfloat16, deploy config with enforce_eager: false",
+  "workload": "bench_tts.py default_voice, seed-tts smoke dataset (en), 10 prompts + 2 warmups per run, one serve per concurrency",
+  "method": "read-only monkey-patch via PYTHONPATH sitecustomize (GEPARD_PROF=1); talker preprocess/forward/postprocess/compute_logits/make_omni_output, NanoCodec load/decode_stream, runner execute_model/capture_model, graph-manager run_fullgraph timed; background dumper every 10 s",
+  "runs": "c1/c2/c3/c4/c5/c16 (batch-size distribution + padding waste) + replay_c1/replay_c4/replay_c16 (run_fullgraph timing) + gpu_c1 (torch.profiler chrome trace, sync breakdown)",
+  "window": "records filtered to the serving window [server-ready, bench-end]; shutdown-interleaved tail records >10 s excluded and counted separately",
+  "gpu_event_note": "CUDA-event elapsed pairs came back empty at dump time (unresolved instrumentation quirk); GPU-side numbers are taken from the chrome trace instead. Same instrumentation on both arms, so comparisons are unaffected."
+ },
+ "runs": {
+  "c1": {
+   "runner::execute_model": {
+    "n": 1143,
+    "mean": 7.433,
+    "p50": 4.144100000000001,
+    "p95": 7.2796,
+    "p99": 123.7693
+   },
+   "preprocess": {
+    "n": 1132,
+    "mean": 0.098,
+    "p50": 0.026699999999999998,
+    "p95": 0.0528,
+    "p99": 0.8438
+   },
+   "forward": {
+    "n": 12,
+    "mean": 17.923,
+    "p50": 15.6565,
+    "p95": 19.7482,
+    "p99": 35.99
+   },
+   "postprocess": {
+    "n": 1131,
+    "mean": 5.669,
+    "p50": 2.6505,
+    "p95": 4.522399999999999,
+    "p99": 119.4902
+   },
+   "compute_logits": {
+    "n": 1132,
+    "mean": 0.322,
+    "p50": 0.1968,
+    "p95": 1.9047,
+    "p99": 2.0252
+   },
+   "make_omni_output": {
+    "n": 1132,
+    "mean": 0.034,
+    "p50": 0.030199999999999998,
+    "p95": 0.0525,
+    "p99": 0.0721
+   },
+   "codec::decode_stream": {
+    "n": 27,
+    "mean": 154.202,
+    "p50": 114.88380000000001,
+    "p95": 156.7871,
+    "p99": 1101.0238
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1104,
+    "mean": 2.855,
+    "p50": 2.6359,
+    "p95": 4.075699999999999,
+    "p99": 4.952
+   },
+   "postprocess_emit_ms": {
+    "n": 28,
+    "mean": 5925.874,
+    "p50": 118.91239999999999,
+    "p95": 162.9062,
+    "p99": 162664.8984
+   },
+   "emit_step_frac": 0.0247,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 1131,
+    "mean": 1.001,
+    "p50": 1.0,
+    "p95": 1.0,
+    "p99": 1.0,
+    "max": 2.0
+   },
+   "padding_waste_frac_mean": 0.0,
+   "padded_steps_frac": 0.0,
+   "capture_calls": [
+    {
+     "ts": 1798534894.1450427,
+     "wall_s": 1.61,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 1153,
+    "tolist": 5,
+    "cuda_sync": 85
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 2
+   },
+   "memory_torch_max_allocated_MiB": 2032.2,
+   "memory_torch_reserved_MiB": 2084.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 11065, 32607",
+    "1, 15557, 32607",
+    "2, 14063, 32607",
+    "3, 25687, 32607",
+    "4, 15573, 32607"
+   ],
+   "teardown_artifacts_excluded": {
+    "runner::execute_model": 1,
+    "postprocess": 1,
+    "codec::load": 1
+   }
+  },
+  "c2": {
+   "runner::execute_model": {
+    "n": 610,
+    "mean": 25.81,
+    "p50": 6.7744,
+    "p95": 25.2967,
+    "p99": 142.0495
+   },
+   "preprocess": {
+    "n": 1140,
+    "mean": 0.076,
+    "p50": 0.0245,
+    "p95": 0.0441,
+    "p99": 0.6554
+   },
+   "forward": {
+    "n": 11,
+    "mean": 17.03,
+    "p50": 14.912700000000001,
+    "p95": 40.2404,
+    "p99": 40.2404
+   },
+   "postprocess": {
+    "n": 1140,
+    "mean": 12.666,
+    "p50": 2.5271999999999997,
+    "p95": 4.6179,
+    "p99": 123.0992
+   },
+   "compute_logits": {
+    "n": 608,
+    "mean": 0.413,
+    "p50": 0.31910000000000005,
+    "p95": 1.824,
+    "p99": 3.9236999999999997
+   },
+   "make_omni_output": {
+    "n": 608,
+    "mean": 0.034,
+    "p50": 0.0303,
+    "p95": 0.056,
+    "p99": 0.07659999999999999
+   },
+   "codec::decode_stream": {
+    "n": 29,
+    "mean": 137.255,
+    "p50": 116.72439999999999,
+    "p95": 160.17010000000002,
+    "p99": 714.9883000000001
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1109,
+    "mean": 2.719,
+    "p50": 2.5194,
+    "p95": 4.0797,
+    "p99": 4.908600000000001
+   },
+   "postprocess_emit_ms": {
+    "n": 31,
+    "mean": 368.523,
+    "p50": 117.2061,
+    "p95": 139.08089999999999,
+    "p99": 7955.3289
+   },
+   "emit_step_frac": 0.0272,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 607,
+    "mean": 1.878,
+    "p50": 2.0,
+    "p95": 2.0,
+    "p99": 2.0,
+    "max": 4.0
+   },
+   "padding_waste_frac_mean": 0.0,
+   "padded_steps_frac": 0.0,
+   "capture_calls": [
+    {
+     "ts": 1798535291.6137514,
+     "wall_s": 1.434,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 629,
+    "tolist": 5,
+    "cuda_sync": 67
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 1
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 11065, 32607",
+    "1, 15557, 32607",
+    "2, 14063, 32607",
+    "3, 25675, 32607",
+    "4, 15573, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  },
+  "c3": {
+   "runner::execute_model": {
+    "n": 436,
+    "mean": 38.218,
+    "p50": 10.350700000000002,
+    "p95": 113.4724,
+    "p99": 148.11010000000002
+   },
+   "preprocess": {
+    "n": 1128,
+    "mean": 0.065,
+    "p50": 0.025,
+    "p95": 0.0593,
+    "p99": 0.5632999999999999
+   },
+   "forward": {
+    "n": 11,
+    "mean": 22.982,
+    "p50": 16.802799999999998,
+    "p95": 73.2427,
+    "p99": 73.2427
+   },
+   "postprocess": {
+    "n": 1128,
+    "mean": 13.628,
+    "p50": 2.9821999999999997,
+    "p95": 7.069,
+    "p99": 120.3156
+   },
+   "compute_logits": {
+    "n": 434,
+    "mean": 0.39,
+    "p50": 0.1812,
+    "p95": 1.0360999999999998,
+    "p99": 4.7068
+   },
+   "make_omni_output": {
+    "n": 434,
+    "mean": 0.042,
+    "p50": 0.0334,
+    "p95": 0.0834,
+    "p99": 0.11370000000000001
+   },
+   "codec::decode_stream": {
+    "n": 28,
+    "mean": 140.452,
+    "p50": 113.8094,
+    "p95": 147.771,
+    "p99": 830.8624
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1098,
+    "mean": 3.416,
+    "p50": 2.8973,
+    "p95": 5.9625,
+    "p99": 8.0562
+   },
+   "postprocess_emit_ms": {
+    "n": 30,
+    "mean": 387.407,
+    "p50": 115.49080000000001,
+    "p95": 153.4315,
+    "p99": 8330.578599999999
+   },
+   "emit_step_frac": 0.0266,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 433,
+    "mean": 2.605,
+    "p50": 3.0,
+    "p95": 3.0,
+    "p99": 3.0,
+    "max": 3.0
+   },
+   "padding_waste_frac_mean": 0.1617,
+   "padded_steps_frac": 0.6467,
+   "capture_calls": [
+    {
+     "ts": 1798535597.6737049,
+     "wall_s": 1.515,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 455,
+    "tolist": 5,
+    "cuda_sync": 67
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 2
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 29665, 32607",
+    "1, 15559, 32607",
+    "2, 14063, 32607",
+    "3, 25675, 32607",
+    "4, 15573, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  },
+  "c4": {
+   "runner::execute_model": {
+    "n": 383,
+    "mean": 45.227,
+    "p50": 11.7564,
+    "p95": 132.72570000000002,
+    "p99": 205.5457
+   },
+   "preprocess": {
+    "n": 1166,
+    "mean": 0.071,
+    "p50": 0.023399999999999997,
+    "p95": 0.0484,
+    "p99": 0.0994
+   },
+   "forward": {
+    "n": 10,
+    "mean": 17.737,
+    "p50": 13.5786,
+    "p95": 46.9572,
+    "p99": 46.9572
+   },
+   "postprocess": {
+    "n": 1166,
+    "mean": 13.827,
+    "p50": 2.5373,
+    "p95": 7.0865,
+    "p99": 130.1026
+   },
+   "compute_logits": {
+    "n": 381,
+    "mean": 1.127,
+    "p50": 0.3593,
+    "p95": 7.793100000000001,
+    "p99": 8.7524
+   },
+   "make_omni_output": {
+    "n": 381,
+    "mean": 0.04,
+    "p50": 0.0341,
+    "p95": 0.0782,
+    "p99": 0.1113
+   },
+   "codec::decode_stream": {
+    "n": 30,
+    "mean": 154.697,
+    "p50": 121.7732,
+    "p95": 219.2136,
+    "p99": 851.2328
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1134,
+    "mean": 3.244,
+    "p50": 2.5116,
+    "p95": 6.122199999999999,
+    "p99": 7.682300000000001
+   },
+   "postprocess_emit_ms": {
+    "n": 32,
+    "mean": 388.844,
+    "p50": 124.2924,
+    "p95": 196.20589999999999,
+    "p99": 8441.241800000002
+   },
+   "emit_step_frac": 0.0274,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 380,
+    "mean": 3.068,
+    "p50": 3.0,
+    "p95": 4.0,
+    "p99": 4.0,
+    "max": 4.0
+   },
+   "padding_waste_frac_mean": 0.0303,
+   "padded_steps_frac": 0.1211,
+   "capture_calls": [
+    {
+     "ts": 1798535884.7759633,
+     "wall_s": 1.556,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 402,
+    "tolist": 5,
+    "cuda_sync": 68
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 1
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 29665, 32607",
+    "1, 15559, 32607",
+    "2, 14063, 32607",
+    "3, 25687, 32607",
+    "4, 15573, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  },
+  "c5": {
+   "runner::execute_model": {
+    "n": 380,
+    "mean": 38.865,
+    "p50": 11.0559,
+    "p95": 122.54610000000001,
+    "p99": 149.2837
+   },
+   "preprocess": {
+    "n": 1153,
+    "mean": 0.055,
+    "p50": 0.0208,
+    "p95": 0.0423,
+    "p99": 0.1138
+   },
+   "forward": {
+    "n": 10,
+    "mean": 17.655,
+    "p50": 14.3525,
+    "p95": 40.8471,
+    "p99": 40.8471
+   },
+   "postprocess": {
+    "n": 1153,
+    "mean": 11.99,
+    "p50": 2.5389,
+    "p95": 4.513,
+    "p99": 118.7954
+   },
+   "compute_logits": {
+    "n": 378,
+    "mean": 0.63,
+    "p50": 0.3414,
+    "p95": 2.2397,
+    "p99": 5.6339
+   },
+   "make_omni_output": {
+    "n": 378,
+    "mean": 0.034,
+    "p50": 0.029,
+    "p95": 0.0589,
+    "p99": 0.07390000000000001
+   },
+   "codec::decode_stream": {
+    "n": 30,
+    "mean": 134.687,
+    "p50": 111.01660000000001,
+    "p95": 145.1652,
+    "p99": 709.7041999999999
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1122,
+    "mean": 2.685,
+    "p50": 2.5294,
+    "p95": 3.8784,
+    "p99": 4.788399999999999
+   },
+   "postprocess_emit_ms": {
+    "n": 31,
+    "mean": 348.758,
+    "p50": 113.4622,
+    "p95": 142.52470000000002,
+    "p99": 7325.7564
+   },
+   "emit_step_frac": 0.0269,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 377,
+    "mean": 3.058,
+    "p50": 3.0,
+    "p95": 4.0,
+    "p99": 4.0,
+    "max": 4.0
+   },
+   "padding_waste_frac_mean": 0.0252,
+   "padded_steps_frac": 0.1008,
+   "capture_calls": [
+    {
+     "ts": 1798536150.3283477,
+     "wall_s": 1.471,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 399,
+    "tolist": 5,
+    "cuda_sync": 67
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 2
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 29665, 32607",
+    "1, 15559, 32607",
+    "2, 14063, 32607",
+    "3, 25675, 32607",
+    "4, 15573, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  },
+  "c16": {
+   "runner::execute_model": {
+    "n": 381,
+    "mean": 40.303,
+    "p50": 11.6358,
+    "p95": 116.3388,
+    "p99": 200.1124
+   },
+   "preprocess": {
+    "n": 1167,
+    "mean": 0.059,
+    "p50": 0.021,
+    "p95": 0.04,
+    "p99": 0.0716
+   },
+   "forward": {
+    "n": 9,
+    "mean": 19.666,
+    "p50": 15.5036,
+    "p95": 50.1426,
+    "p99": 50.1426
+   },
+   "postprocess": {
+    "n": 1167,
+    "mean": 12.326,
+    "p50": 2.5944000000000003,
+    "p95": 4.1736,
+    "p99": 112.0324
+   },
+   "compute_logits": {
+    "n": 379,
+    "mean": 0.483,
+    "p50": 0.3321,
+    "p95": 1.6976,
+    "p99": 2.7209
+   },
+   "make_omni_output": {
+    "n": 379,
+    "mean": 0.034,
+    "p50": 0.0317,
+    "p95": 0.0519,
+    "p99": 0.0703
+   },
+   "codec::decode_stream": {
+    "n": 29,
+    "mean": 133.994,
+    "p50": 108.9341,
+    "p95": 142.96679999999998,
+    "p99": 776.1581
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1137,
+    "mean": 2.714,
+    "p50": 2.5881999999999996,
+    "p95": 3.451,
+    "p99": 4.954
+   },
+   "postprocess_emit_ms": {
+    "n": 30,
+    "mean": 376.614,
+    "p50": 111.22510000000001,
+    "p95": 146.0951,
+    "p99": 8034.5767000000005
+   },
+   "emit_step_frac": 0.0257,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 378,
+    "mean": 3.087,
+    "p50": 4.0,
+    "p95": 4.0,
+    "p99": 4.0,
+    "max": 4.0
+   },
+   "padding_waste_frac_mean": 0.0073,
+   "padded_steps_frac": 0.0291,
+   "capture_calls": [
+    {
+     "ts": 1798536465.2305815,
+     "wall_s": 1.57,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 400,
+    "tolist": 5,
+    "cuda_sync": 66
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 1
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 29665, 32607",
+    "1, 15561, 32607",
+    "2, 14063, 32607",
+    "3, 25675, 32607",
+    "4, 15573, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  },
+  "replay_c1": {
+   "runner::execute_model": {
+    "n": 1144,
+    "mean": 14.348,
+    "p50": 4.0587,
+    "p95": 7.1257,
+    "p99": 119.0233
+   },
+   "preprocess": {
+    "n": 1132,
+    "mean": 0.072,
+    "p50": 0.0256,
+    "p95": 0.0516,
+    "p99": 0.7102999999999999
+   },
+   "forward": {
+    "n": 12,
+    "mean": 17.479,
+    "p50": 15.200299999999999,
+    "p95": 19.545,
+    "p99": 39.221
+   },
+   "postprocess": {
+    "n": 1132,
+    "mean": 12.625,
+    "p50": 2.4959000000000002,
+    "p95": 4.3915,
+    "p99": 116.8818
+   },
+   "compute_logits": {
+    "n": 1132,
+    "mean": 0.348,
+    "p50": 0.19690000000000002,
+    "p95": 1.9256,
+    "p99": 2.0591
+   },
+   "make_omni_output": {
+    "n": 1132,
+    "mean": 0.034,
+    "p50": 0.0299,
+    "p95": 0.052,
+    "p99": 0.0725
+   },
+   "codec::decode_stream": {
+    "n": 27,
+    "mean": 135.499,
+    "p50": 112.034,
+    "p95": 147.088,
+    "p99": 744.8709
+   },
+   "replay::run_fullgraph": {
+    "n": 1120,
+    "mean": 0.101,
+    "p50": 0.0935,
+    "p95": 0.1406,
+    "p99": 0.19690000000000002
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1104,
+    "mean": 2.726,
+    "p50": 2.489,
+    "p95": 4.0552,
+    "p99": 4.8233999999999995
+   },
+   "postprocess_emit_ms": {
+    "n": 28,
+    "mean": 402.937,
+    "p50": 114.3083,
+    "p95": 151.0231,
+    "p99": 8201.5198
+   },
+   "emit_step_frac": 0.0247,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 1131,
+    "mean": 1.001,
+    "p50": 1.0,
+    "p95": 1.0,
+    "p99": 1.0,
+    "max": 2.0
+   },
+   "padding_waste_frac_mean": 0.0,
+   "padded_steps_frac": 0.0,
+   "capture_calls": [
+    {
+     "ts": 1798536942.7362964,
+     "wall_s": 1.574,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 1153,
+    "tolist": 5,
+    "cuda_sync": 66
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 1
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 29665, 32607",
+    "1, 15561, 32607",
+    "2, 14063, 32607",
+    "3, 25675, 32607",
+    "4, 15573, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  },
+  "replay_c4": {
+   "runner::execute_model": {
+    "n": 385,
+    "mean": 42.64,
+    "p50": 11.7319,
+    "p95": 121.3953,
+    "p99": 207.2218
+   },
+   "preprocess": {
+    "n": 1180,
+    "mean": 0.077,
+    "p50": 0.021,
+    "p95": 0.040600000000000004,
+    "p99": 0.0917
+   },
+   "forward": {
+    "n": 9,
+    "mean": 20.532,
+    "p50": 14.7501,
+    "p95": 49.0433,
+    "p99": 49.0433
+   },
+   "postprocess": {
+    "n": 1180,
+    "mean": 13.014,
+    "p50": 2.6394,
+    "p95": 4.6812,
+    "p99": 113.6533
+   },
+   "compute_logits": {
+    "n": 383,
+    "mean": 0.609,
+    "p50": 0.3443,
+    "p95": 2.2773000000000003,
+    "p99": 5.0975
+   },
+   "make_omni_output": {
+    "n": 383,
+    "mean": 0.036,
+    "p50": 0.0317,
+    "p95": 0.0544,
+    "p99": 0.0742
+   },
+   "codec::decode_stream": {
+    "n": 29,
+    "mean": 134.68,
+    "p50": 110.088,
+    "p95": 141.5832,
+    "p99": 722.834
+   },
+   "replay::run_fullgraph": {
+    "n": 374,
+    "mean": 0.116,
+    "p50": 0.1029,
+    "p95": 0.1703,
+    "p99": 0.2285
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1149,
+    "mean": 2.819,
+    "p50": 2.6288,
+    "p95": 4.4996,
+    "p99": 4.8384
+   },
+   "postprocess_emit_ms": {
+    "n": 31,
+    "mean": 390.876,
+    "p50": 112.2243,
+    "p95": 141.5784,
+    "p99": 8737.5422
+   },
+   "emit_step_frac": 0.0263,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 382,
+    "mean": 3.089,
+    "p50": 4.0,
+    "p95": 4.0,
+    "p99": 4.0,
+    "max": 4.0
+   },
+   "padding_waste_frac_mean": 0.0209,
+   "padded_steps_frac": 0.0838,
+   "capture_calls": [
+    {
+     "ts": 1798537205.7501888,
+     "wall_s": 1.55,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 404,
+    "tolist": 5,
+    "cuda_sync": 67
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 2
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 29665, 32607",
+    "1, 29557, 32607",
+    "2, 14063, 32607",
+    "3, 25675, 32607",
+    "4, 15575, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  },
+  "replay_c16": {
+   "runner::execute_model": {
+    "n": 385,
+    "mean": 38.202,
+    "p50": 10.671299999999999,
+    "p95": 106.80860000000001,
+    "p99": 212.4856
+   },
+   "preprocess": {
+    "n": 1179,
+    "mean": 0.063,
+    "p50": 0.019100000000000002,
+    "p95": 0.038299999999999994,
+    "p99": 0.1499
+   },
+   "forward": {
+    "n": 9,
+    "mean": 18.624,
+    "p50": 13.4032,
+    "p95": 50.2169,
+    "p99": 50.2169
+   },
+   "postprocess": {
+    "n": 1179,
+    "mean": 11.652,
+    "p50": 2.3835,
+    "p95": 4.0193,
+    "p99": 114.5547
+   },
+   "compute_logits": {
+    "n": 383,
+    "mean": 0.834,
+    "p50": 0.3654,
+    "p95": 2.7731999999999997,
+    "p99": 8.8232
+   },
+   "make_omni_output": {
+    "n": 383,
+    "mean": 0.034,
+    "p50": 0.0297,
+    "p95": 0.053200000000000004,
+    "p99": 0.0717
+   },
+   "codec::decode_stream": {
+    "n": 29,
+    "mean": 133.805,
+    "p50": 110.75880000000001,
+    "p95": 144.82420000000002,
+    "p99": 768.3023000000001
+   },
+   "replay::run_fullgraph": {
+    "n": 374,
+    "mean": 0.106,
+    "p50": 0.0968,
+    "p95": 0.1559,
+    "p99": 0.1975
+   },
+   "postprocess_non_emit_ms": {
+    "n": 1149,
+    "mean": 2.527,
+    "p50": 2.3743000000000003,
+    "p95": 3.6071,
+    "p99": 4.299300000000001
+   },
+   "postprocess_emit_ms": {
+    "n": 30,
+    "mean": 361.147,
+    "p50": 112.94030000000001,
+    "p95": 149.56289999999998,
+    "p99": 7571.0468
+   },
+   "emit_step_frac": 0.0254,
+   "full_bucket_sizes_num_tokens": [
+    1,
+    2,
+    4
+   ],
+   "step_batch_size_dist": {
+    "n": 382,
+    "mean": 3.086,
+    "p50": 4.0,
+    "p95": 4.0,
+    "p99": 4.0,
+    "max": 4.0
+   },
+   "padding_waste_frac_mean": 0.019,
+   "padded_steps_frac": 0.0759,
+   "capture_calls": [
+    {
+     "ts": 1798537396.5540583,
+     "wall_s": 1.438,
+     "profile_only": false
+    }
+   ],
+   "sync_counters": {
+    "item": 404,
+    "tolist": 5,
+    "cuda_sync": 67
+   },
+   "sync_in_postprocess": {
+    "item": 8,
+    "tolist": 0,
+    "cuda_sync": 1
+   },
+   "memory_torch_max_allocated_MiB": 2031.8,
+   "memory_torch_reserved_MiB": 2072.0,
+   "nvidia_smi_all_gpus_MiB_used_total": [
+    "0, 29665, 32607",
+    "1, 17305, 32607",
+    "2, 14063, 32607",
+    "3, 25675, 32607",
+    "4, 15575, 32607"
+   ],
+   "teardown_artifacts_excluded": {}
+  }
+ }
+}
