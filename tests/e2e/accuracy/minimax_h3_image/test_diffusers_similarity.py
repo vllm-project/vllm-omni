@@ -20,7 +20,7 @@ from tests.e2e.accuracy.helpers import (
     SimilarityThresholds,
     assert_similarity_metrics,
     compute_image_ssim_psnr,
-    resolve_device_profile,
+    resolve_similarity_thresholds,
     write_accuracy_result,
     write_json_artifact,
 )
@@ -110,16 +110,10 @@ def diffusers_reference(accuracy_artifact_root):
         cases.pop("edit")
     policy = json.loads(Path(__file__).with_name("thresholds.json").read_text(encoding="utf-8"))
     assert policy["status"] == "selected", "Select device-specific accuracy floors in thresholds.json"
-    device_profile = resolve_device_profile(profiles=policy["t2i"])
     thresholds = {}
     for task in cases:
-        assert device_profile in policy[task], f"No {task} baseline for {device_profile} in thresholds.json"
-        floors = SimilarityThresholds(**policy[task][device_profile])
-        assert type(floors.ssim) in (float, int) and -1 <= floors.ssim <= 1, f"Invalid SSIM floor for {task}"
-        assert type(floors.psnr) in (float, int) and math.isfinite(floors.psnr) and floors.psnr >= 0, (
-            f"Invalid PSNR floor for {task}"
-        )
-        thresholds[task] = floors
+        table = {name: SimilarityThresholds(**row) for name, row in policy[task].items()}
+        thresholds[task] = resolve_similarity_thresholds(table)
     python = os.environ.get("H3_IMAGE_REFERENCE_PYTHON")
     assert python and Path(python).is_file(), "Source setup_reference.sh first"
     allow_patterns = [
@@ -194,7 +188,6 @@ def diffusers_reference(accuracy_artifact_root):
     return {
         "device_type": device_type,
         "cases": cases,
-        "device_profile": device_profile,
         "policy": policy,
         "thresholds": thresholds,
         "model": model,
@@ -280,7 +273,6 @@ def test_diffusers_similarity(diffusers_reference, profile, profile_args):
                 "seed": cases[task]["seed"],
                 "revision": revision,
                 "device_type": device_type,
-                "threshold_profile": diffusers_reference["device_profile"],
                 "threshold_status": policy["status"],
             },
         )

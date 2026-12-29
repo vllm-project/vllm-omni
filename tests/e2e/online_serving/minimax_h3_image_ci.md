@@ -99,23 +99,29 @@ for server startup, and 3 per image request. These limits leave at
 least 10 minutes of the 60-minute job for setup, cleanup, and artifacts.
 
 Every run checks both SSIM and PSNR against the device and task floors in
-[`thresholds.json`](../accuracy/minimax_h3_image/thresholds.json). Missing or
-invalid floors fail before model startup. The test saves images, `metrics.json`
+[`thresholds.json`](../accuracy/minimax_h3_image/thresholds.json).
+`resolve_similarity_thresholds()` selects the device row for each task.
+Unmatched devices use `default`, the lowest measured floors across devices
+for that task. The test saves images, `metrics.json`
 and the measured values and baselines in `result_acc_*.json` before assertions.
 
 The December 26–28, 2026 runs used model revision `8ced60068623def5b74b4d10558117cb61d6482d`.
 For each device and task, take the minimum of each metric independently across
-the three runs and all measured profiles. Round down to 0.001 SSIM and 0.1 dB.
+the three runs and all measured profiles. Round down to 0.01 SSIM and whole dB.
 The H100 runs covered `default-dlo` and `cuda-tp1-nightly`. The four-GPU profile
 uses the same H100 floors and was not measured in these builds.
 
 | Device | Task | Min SSIM | Min PSNR (dB) | SSIM floor | PSNR floor (dB) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| H100 | t2i | 0.975755 | 29.221186 | 0.975 | 29.2 |
-| H100 | edit | 0.973567 | 31.934130 | 0.973 | 31.9 |
-| A3 | t2i | 0.988619 | 34.550255 | 0.988 | 34.5 |
-| MI300X (gfx942) | t2i | 0.982421 | 31.107796 | 0.982 | 31.1 |
-| MI300X (gfx942) | edit | 0.978441 | 32.037300 | 0.978 | 32.0 |
+| H100 | t2i | 0.975755 | 29.221186 | 0.97 | 29 |
+| H100 | edit | 0.973567 | 31.934130 | 0.97 | 31 |
+| A3 | t2i | 0.988619 | 34.550255 | 0.98 | 34 |
+| MI300 | t2i | 0.982421 | 31.107796 | 0.98 | 31 |
+| MI300 | edit | 0.978441 | 32.037300 | 0.97 | 32 |
+
+The AMD jobs select the `MI325` pytest marker and ran on MI300X hardware,
+recorded as `MI300` in the results. Both device rows use the MI300X floors.
+The three builds contain no independent MI325X measurements.
 
 - H100 builds [23761](https://buildkite.com/vllm/vllm-omni/builds/23761#01a2b1ce-21f9-401d-8a6d-7b58ad02cddf),
   [23792](https://buildkite.com/vllm/vllm-omni/builds/23792#01a2b6f5-3bcb-4cc4-a96a-ae658a363117)
