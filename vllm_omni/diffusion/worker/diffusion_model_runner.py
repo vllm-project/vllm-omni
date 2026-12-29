@@ -656,7 +656,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 
-        is_cpu_device = getattr(self.device, "type", str(self.device).split(":", 1)[0]) == "cpu"
+        device = getattr(self, "device", None)
+        is_cpu_device = device is not None and getattr(device, "type", str(device).split(":", 1)[0]) == "cpu"
         memory_profiler = DeviceMemoryProfiler() if not is_cpu_device else nullcontext()
         # Built inline: ``load_class_methods`` executes this method with a
         # whitelisted namespace, so module-level helpers are not reachable here.
@@ -1198,7 +1199,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             AttentionScheduleTrace() if summary_enabled and (attention_schedule or sigma_schedule) else None
         )
 
-        is_cpu_device = getattr(self.device, "type", str(self.device).split(":", 1)[0]) == "cpu"
+        device = getattr(self, "device", None)
+        is_cpu_device = device is not None and getattr(device, "type", str(device).split(":", 1)[0]) == "cpu"
         record_output_peak_memory = record_output_peak_memory and not is_cpu_device
 
         # Use no_grad() for HSDP compatibility, inference_mode() otherwise for

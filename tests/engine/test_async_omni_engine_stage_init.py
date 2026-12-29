@@ -190,7 +190,14 @@ def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch, stage
             "only supports distributed_executor_backend='mp'",
         ),
         ("encode", None, 1, "mp", {"enable_sleep_mode": True}, "does not support enable_sleep_mode=True"),
-        ("encode", None, 1, "mp", {"diffusion_kv_mode": "paged_scheduler"}, "does not support paged diffusion KV cache"),
+        (
+            "encode",
+            None,
+            1,
+            "mp",
+            {"diffusion_kv_mode": "paged_scheduler"},
+            "does not support paged diffusion KV cache",
+        ),
     ],
 )
 def test_build_diffusion_config_rejects_unsupported_cpu_stage(
@@ -200,8 +207,7 @@ def test_build_diffusion_config_rejects_unsupported_cpu_stage(
     from vllm_omni.engine import stage_init_utils as init_mod
 
     resolved_extras = {
-        key: DiffusionKVCacheMode(value) if key == "diffusion_kv_mode" else value
-        for key, value in extra_attrs.items()
+        key: DiffusionKVCacheMode(value) if key == "diffusion_kv_mode" else value for key, value in extra_attrs.items()
     }
     metadata = types.SimpleNamespace(
         runtime_cfg=OmniStageRuntimeConfig(devices="cpu"),
