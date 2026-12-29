@@ -9,10 +9,12 @@ your eight-device profile to generate the launch command.
 
 | Hardware | Host memory settings |
 | --- | --- |
+| [Ascend 910B](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910b) | Use unpinned staging and 16,384-row MoE chunks. Leave `magi2_dlo_cache_gib` unset. |
+| [Ascend 910C (A3)](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910c) | Use eight logical NPUs and reserve 16 GiB of pinned cache per worker. See the [tested A3 image command](#ascend-a3) for `Magi2BasePipeline`. |
+| [Ascend 950PR](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950pr_8x) | Use unpinned staging and 16,384-row MoE chunks. Leave `magi2_dlo_cache_gib` unset. |
 | [Ascend 950DT](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950dt) | Reserve 16 GiB of pinned cache per worker, in addition to weights and staging. |
-| [Ascend 910B](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910b) and [950PR](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950pr_8x) | Use unpinned staging and 16,384-row MoE chunks. Leave `magi2_dlo_cache_gib` unset. |
 
-All three profiles request text TP8 and VAE8 with rank-local offload.
+All four profiles request text TP8 and VAE8 with rank-local offload.
 These combinations still need end-to-end validation. Start with the
 [asynchronous text request](MAGI-2-requests.md#text) and
 [download the result](MAGI-2-requests.md#poll-and-download).
