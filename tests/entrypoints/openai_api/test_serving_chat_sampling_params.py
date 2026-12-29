@@ -8,16 +8,20 @@ are correctly applied to the comprehension stage while preserving YAML defaults.
 """
 
 import asyncio
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pybase64 as base64
 import pytest
+from PIL import Image
 from pytest_mock import MockerFixture
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -1295,3 +1299,141 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params.seed == default.seed
         assert stage_params.num_outputs_per_prompt == default.num_outputs_per_prompt
         assert stage_params is not default
+
+
+@pytest.mark.parametrize(
+    ("count", "invalid"),
+    [
+        (2, None),
+        (4, None),
+        (5, None),
+        (3, "data:image/png;base64,YmFk"),
+        (3, "data:image/png;base64"),
+        (3, "https://example.org/middle.png"),
+    ],
+)
+@pytest.mark.parametrize("getter", [True, False])
+def test_bagel_chat_ordered_references(mock_engine_client, count, invalid, getter, mocker):
+    from vllm_omni.entrypoints.openai import serving_chat
+
+    decoder = mocker.spy(serving_chat, "open_image")
+    config = get_diffusion_model_metadata("BagelPipeline")
+    source: dict[str, object] = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_model_name = "test"
+    received = []
+
+    async def generate(**kwargs):
+        received.extend(kwargs["prompt"]["multi_modal_data"]["image"])
+        if False:
+            yield None
+
+    server._diffusion_engine = SimpleNamespace(
+        **source,
+        stage_configs=[SimpleNamespace(stage_type="diffusion")],
+        default_sampling_params_list=[OmniDiffusionSamplingParams()],
+        generate=generate,
+    )
+    content = []
+    for i in range(count):
+        buf = BytesIO()
+        Image.new("RGB", (8, 8), (i, 0, 0)).save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        if invalid and i == 1:
+            url = invalid
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    content.append({"type": "text", "text": "edit"})
+    request = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": content}])
+    result = asyncio.run(
+        server._create_diffusion_chat_completion(request, normalized_extra_args={}, diffusion_request_args={})
+    )
+    if invalid:
+        assert not received
+        assert result.error.code == 400
+        assert "reference image 2" in result.error.message
+    elif count > 4:
+        decoder.assert_not_called()
+        assert not received
+        assert result.error.code == 400
+        assert "at most 4" in result.error.message
+    else:
+        assert [image.getpixel((0, 0))[0] for image in received] == list(range(count))
+
+
+@pytest.mark.parametrize("getter", [True, False])
+def test_edit_references_validate_order_and_configured_limit(mock_engine_client, getter):
+    config = SimpleNamespace(
+        model_class_name="BagelPipeline", supports_multimodal_inputs=True, max_multimodal_image_inputs=2
+    )
+    source: dict[str, object] = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = SimpleNamespace(
+        **source,
+        stage_configs=[None, None],
+    )
+    image = Image.new("RGB", (8, 8))
+    for inputs, message in [([image, "invalid"], "reference image 2"), ([image] * 3, "at most 2")]:
+        result = server._prepare_diffusion_image_request(prompt="edit", reference_images=inputs)
+        assert result.error.code == 400
+        assert message in result.error.message
+
+
+def test_two_stage_extraction_skips_malformed_data_url_before_valid_input(mock_engine_client):
+    server = build_serving_chat(engine_client=mock_engine_client)
+    content = [
+        {"type": "image_url", "image_url": {"url": url}}
+        for url in ("data:image/png;base64", "data:image/png;base64,YWJj")
+    ]
+    _, images = server._extract_diffusion_prompt_and_images_from_messages([{"role": "user", "content": content}])
+    assert images == ["YWJj"]
+
+
+@pytest.mark.parametrize(
+    "middle", ["unsupported://second", "https://example.org/second.png", "data:image/png;base64,YmFk"]
+)
+@pytest.mark.parametrize("pipeline", ["QwenImage21Pipeline", "Flux2KleinPipeline"])
+def test_non_bagel_chat_skips_invalid_reference(mock_engine_client, pipeline, middle):
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_model_name = "test"
+    received = []
+
+    async def generate(**kwargs):
+        received.extend(kwargs["prompt"]["multi_modal_data"]["image"])
+        yield SimpleNamespace(images=[received[0]], stage_durations={}, peak_memory_mb=0.0)
+
+    config = get_diffusion_model_metadata(pipeline)
+    assert config.supports_multimodal_inputs
+    server._diffusion_engine = SimpleNamespace(
+        od_config=config,
+        stage_configs=[SimpleNamespace(stage_type="diffusion")],
+        default_sampling_params_list=[OmniDiffusionSamplingParams()],
+        generate=generate,
+    )
+
+    def data_url(color):
+        buf = BytesIO()
+        Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    content = [{"type": "image_url", "image_url": {"url": url}} for url in (data_url("red"), middle, data_url("blue"))]
+    content.append({"type": "text", "text": "edit"})
+    request = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": content}])
+    result = asyncio.run(
+        server._create_diffusion_chat_completion(request, normalized_extra_args={}, diffusion_request_args={})
+    )
+    assert result.choices
+    assert [image.getpixel((0, 0)) for image in received] == [(255, 0, 0), (0, 0, 255)]
+
+
+def test_non_bagel_edit_preserves_legacy_decoding(mock_engine_client):
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = SimpleNamespace(
+        od_config=SimpleNamespace(supports_multimodal_inputs=True, max_multimodal_image_inputs=2),
+        stage_configs=[None, None],
+    )
+    images = [Image.new("RGB", (8, 8), color) for color in ("red", "green", "blue")]
+    _, prompt, _, decoded = server._prepare_diffusion_image_request(
+        prompt="edit", reference_images=[images[0], "invalid", *images[1:]]
+    )
+    assert prompt["multi_modal_data"]["image"] == decoded
+    assert [image.getpixel((0, 0)) for image in decoded] == [image.getpixel((0, 0)) for image in images]
