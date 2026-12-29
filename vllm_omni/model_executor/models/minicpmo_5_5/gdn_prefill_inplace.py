@@ -112,7 +112,7 @@ def _get_cp_dummy_fixed_state(device: torch.device, hv: int) -> torch.Tensor:
     handle is required by the kernel wrapper.
     """
     if device.index is None and device.type == "cuda":
-        device = torch.device("cuda", torch.accelerator.current_device_index())
+        device = torch.device(device.type, torch.accelerator.current_device_index())
     key = (device, hv)
     buf = _CP_DUMMY_FIXED_STATES.get(key)
     if buf is None:

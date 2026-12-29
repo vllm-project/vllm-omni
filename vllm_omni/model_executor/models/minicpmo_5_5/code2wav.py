@@ -2813,7 +2813,7 @@ class _SharedTerminalFlowGraphs:
         try:
             with (
                 torch.cuda.stream(self._stream),
-                torch.autocast("cuda", enabled=self._amp[0], dtype=self._amp[1], cache_enabled=False),
+                torch.autocast(self.tokens.device.type, enabled=self._amp[0], dtype=self._amp[1], cache_enabled=False),
             ):
                 for rows, width, terminal in ordered:
                     lengths = self.lengths[:rows].fill_(width)

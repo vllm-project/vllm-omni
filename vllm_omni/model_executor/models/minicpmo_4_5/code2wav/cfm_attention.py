@@ -616,7 +616,7 @@ def prepare_cfm_sdpa_plan(
     ):
         return None
     if device.index is None:
-        device = torch.device("cuda", torch.accelerator.current_device_index())
+        device = torch.device(device.type, torch.accelerator.current_device_index())
     if attn_mask is not None and (
         attn_mask.dtype != torch.bool
         or attn_mask.ndim != 3
