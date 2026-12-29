@@ -2006,12 +2006,8 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     @cached_property
     def _use_native_audio_cache(self) -> bool:
-        # Keep 910B1 preparation unchanged. On 9382 only the audio encoder opts in.
         if getattr(self, "_colocated_npu_duplex", False):
             return True
-        config = getattr(self.thinker, "config", None)
-        if getattr(config, "duplex_audio_encoder_batching", None) is not True:
-            return False
         vllm_config = getattr(self.stage_model, "vllm_config", None)
         if not has_colocated_npu_duplex_placement(getattr(vllm_config, "additional_config", None) or {}):
             return False
