@@ -112,6 +112,7 @@ def test_batched_decode_matches_per_request_streams(device):
     assert sorted(decoder._free) == [0, 1, 2, 3]
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -149,6 +150,7 @@ def test_short_flow_attention_matches_sdpa(tokens):
     torch.testing.assert_close(_short_attention(query, key, value), expected, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("shape", [(5, 3, 16), (7, 16)])

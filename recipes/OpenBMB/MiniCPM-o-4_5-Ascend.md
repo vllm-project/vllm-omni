@@ -26,15 +26,13 @@ switch in #11863, client TTFT measures the first streamed text delta. Earlier
 Duplex runs waited for the complete Thinker text. Start a new TTFT baseline
 at that boundary. The C64 run also records WER and speaker similarity.
 
-On Ascend, stage 0 uses `additional_config.enable_per_request_rope` to switch
+On Ascend, stage 0 uses `additional_config.per_request_rope` to switch
 between native RoPE and YaRN per request. Disable it when using prefix caching.
-Older configurations can still use `minicpmo_request_rope`. Update overlays to
-the new name because it takes precedence when both keys are present.
+Older configurations can still use `enable_per_request_rope` or
+`minicpmo_request_rope`. The canonical key takes precedence.
 
 Use a local model directory in place of the model ID for offline serving.
-Wait for `/health` before sending requests. The chat-capable frontend qualifies
-prefill graphs during startup. The session-only frontend selected by
-`--duplex-engine-backend-as-process` skips this warmup.
+Wait for `/health` before sending requests.
 
 ## Optional Thinker DSpark
 
@@ -52,5 +50,21 @@ speculative_config:
   draft_tensor_parallel_size: 1
 ```
 
-DSpark can accelerate ordinary chat generation. Native duplex requests use
-their session sampler and skip drafts.
+DSpark can accelerate ordinary chat generation. For native duplex DSpark,
+use a dedicated endpoint with synchronous MRv2 Thinker scheduling
+(`async_scheduling: false`). The session sampler verifies deterministic
+drafts. Keep ordinary chat requests on a separate endpoint.
+
+On a dedicated 910B1 duplex endpoint with a separate MRv2 Thinker, opt in
+to CPU vision prefetch and batched audio preparation by adding this setting
+to the same stage 0 entry under `platforms.npu.stages`. Merge it into any
+existing `additional_config` mapping.
+
+```yaml
+additional_config:
+  duplex_dedicated_preparation: true
+```
+
+This option defaults to off for separate stages. It does not enable DSpark
+or bypass the 910B1 hardware check. A colocated single-NPU deployment
+selects preparation automatically from its resolved placement.

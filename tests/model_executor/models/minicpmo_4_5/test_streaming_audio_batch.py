@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The cross-session batched streaming audio encoder against the per-session path."""
 
+import contextlib
+import gc
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -62,11 +64,11 @@ def test_streaming_graph_unit_must_fit_position_table(mocker):
         StreamingAudioGraphEncoder(encoder, nn.Identity(), nn.Identity(), unit_frames=24, pool_step=1)
 
 
-def _thinker() -> Any:
+def _thinker(*, max_positions: int = 40) -> Any:
     """The audio half of the thinker: real modules and methods, toy sizes."""
     torch.manual_seed(0)
     config = WhisperConfig(num_mel_bins=N_MELS, d_model=32, encoder_layers=2, encoder_attention_heads=2)
-    config.update(dict(encoder_ffn_dim=128, max_source_positions=40, dropout=0.0, attention_dropout=0.0))
+    config.update(dict(encoder_ffn_dim=128, max_source_positions=max_positions, dropout=0.0, attention_dropout=0.0))
     config._attn_implementation = "sdpa"
     thinker = MiniCPMO45OmniLLMForConditionalGeneration.__new__(MiniCPMO45OmniLLMForConditionalGeneration)
     nn.Module.__init__(thinker)
@@ -293,6 +295,37 @@ def test_graph_build_captures_on_cuda(mocker) -> None:
     assert replay.call_count > 0
 
 
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_bf16_long_audio_graph_matches_fallback_across_cache_reset(mocker) -> None:
+    def build(buckets):
+        model = _thinker(max_positions=1500).cuda().bfloat16()
+        model._enforce_eager = False
+        model.config.duplex_audio_encoder_cuda_graph_cache_buckets = buckets
+        model.config.duplex_audio_encoder_cuda_graph_batch_sizes = [1]
+        assert model.build_streaming_audio_graph_encoder(unit_frames=104)
+        return model
+
+    short = [250, 500, 750, 900]
+    baseline = build(short)
+    extended = build([*short, *range(950, 1450, 50)])
+    replay = mocker.spy(extended._duplex_audio_cuda_graph_encoder, "_replay")
+    fallback = mocker.spy(baseline._duplex_audio_cuda_graph_encoder, "_replay")
+    cache = reference = None
+    rng = torch.Generator().manual_seed(42)
+    for index in range(31):
+        mel = torch.randn((1, N_MELS, 104 if index else 102), generator=rng)
+        extra = dict(prefix_extra_frames=2 if index else 0, suffix_extra_frames=2)
+        (output,), (cache,) = extended.get_audio_embedding_streaming_batch([StreamingAudioChunk(mel, cache, **extra)])
+        (want,), (reference,) = baseline.get_audio_embedding_streaming_batch(
+            [StreamingAudioChunk(mel, reference, **extra)]
+        )
+        assert cache.length == reference.length == (index % 29 + 1) * 50
+        torch.testing.assert_close(output, want, rtol=0, atol=0)
+        torch.testing.assert_close(cache.history(cache.length), reference.history(reference.length), rtol=0, atol=0)
+    assert replay.call_count - fallback.call_count == 10
+
+
 @pytest.mark.cpu
 def test_isolated_graph_rejects_reentry_and_fences_work_on_error(mocker):
     device = torch.device("cuda")
@@ -322,7 +355,7 @@ def test_isolated_graph_rejects_reentry_and_fences_work_on_error(mocker):
     assert replay.call_count == stream.record_event.call_count == 2
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
 def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
     if not torch.cuda.is_available():
@@ -422,3 +455,50 @@ def test_duplex_audio_graphs_capture_while_the_model_loads(monkeypatch, session_
     )
     model._capture_duplex_audio_graphs()
     assert len(calls) == captures
+
+
+@pytest.mark.cpu
+def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
+    encoder = mocker.Mock()
+    encoder.conv1.weight = SimpleNamespace(device=torch.device("cuda"), dtype=torch.float32)
+    encoder.config = SimpleNamespace(d_model=32, encoder_attention_heads=2, num_mel_bins=N_MELS)
+    encoder.embed_positions.weight = torch.empty(40, 32)
+    encoder.layers = [object()]
+    mocker.patch("torch.Event")
+    graph = StreamingAudioGraphEncoder(
+        encoder,
+        nn.Identity(),
+        nn.Identity(),
+        unit_frames=24,
+        pool_step=1,
+        batch_sizes=(1,),
+        cache_buckets=(32,),
+        isolated_pool=True,
+    )
+    graph.device = torch.device("cpu")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+
+    gc_states: list[bool] = []
+
+    def fake_forward(*_args):
+        gc_states.append(gc.isenabled())
+        return torch.zeros(1, graph.pooled_length, 32)
+
+    monkeypatch.setattr(graph, "_forward", fake_forward)
+
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        graph.capture()
+        gc_after = gc.isenabled()
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert gc_states == [True, True, True, False]
+    assert gc_after

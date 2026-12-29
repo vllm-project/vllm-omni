@@ -140,6 +140,7 @@ def _canonical_gpu_uuid(value: str) -> str:
 def _device_uuid(device_index: int) -> str:
     # This helper expects a torch-visible ordinal. Platform.get_device_uuid
     # expects a vLLM logical index, which can differ in assigned-GPU workers.
+    import torch
     from vllm.utils.import_utils import import_pynvml
     from vllm.utils.platform_utils import cuda_get_device_properties
 
@@ -149,6 +150,9 @@ def _device_uuid(device_index: int) -> str:
     # parent. Validate each actual UUID once; repeated NVML init/shutdown can
     # hang on some driver stacks when interleaved with CUDA IPC operations.
     key = (os.getpid(), device_uuid)
+    if torch.version.hip is not None:
+        # ROCm has no NVML and no MIG; HIP reports the physical device UUID.
+        return device_uuid
     with _gpu_uuid_lock:
         if key not in _validated_gpu_uuids:
             nvml = import_pynvml()
@@ -168,10 +172,10 @@ def _device_uuid(device_index: int) -> str:
 def _runtime_snapshot(context: SessionContext) -> list[dict[str, object]]:
     import torch
 
-    if sys.platform != "linux" or torch.version.cuda is None or torch.version.hip is not None:
-        raise UnsupportedError("CUDA weight sharing requires Linux and NVIDIA CUDA")
+    if sys.platform != "linux" or (torch.version.cuda is None and torch.version.hip is None):
+        raise UnsupportedError("CUDA weight sharing requires Linux and CUDA or ROCm")
     if torch.accelerator.current_accelerator(check_available=True) != torch.device("cuda"):
-        raise UnsupportedError("an available NVIDIA CUDA accelerator is required")
+        raise UnsupportedError("an available CUDA or ROCm accelerator is required")
 
     device_uuid = _device_uuid(context.device_index)
     if device_uuid != context.identity.device_uuid:

@@ -16,11 +16,12 @@ import hashlib
 import json
 import math
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import anyio
@@ -56,6 +57,7 @@ from .omni_duplex_eval_media import (
     read_soundtrack_pcm16,
     video_duration,
 )
+from .playout import Playout
 
 #: MiniCPM-o's native duplex system prompt, the historical default.
 DEFAULT_INSTRUCTIONS = "Streaming Omni Conversation."
@@ -65,8 +67,19 @@ MIX_SOUNDTRACK = "soundtrack"
 MIX_MODES = (MIX_QUESTION, MIX_SOUNDTRACK)
 logger = init_logger(__name__)
 
+#: Session endpoints: ``/v1/realtime`` duplex, or OpenAI Live ``/v1/live/sessions``.
+BACKEND_REALTIME = "openai-realtime-duplex"
+BACKEND_LIVE = "openai-live"
+BACKENDS = (BACKEND_REALTIME, BACKEND_LIVE)
+
 _SERVER_TURN_SETTLE_S = 2.0
 _COMPLETION_SETTLE_S = 2.0
+# A Live session has no end-of-response event and MiniCPM-o emits nothing while
+# it listens, so output counts as drained after this much server silence.
+_LIVE_SETTLE_S = 5.0
+# One-shot capability probe: a hung server must not stall the run before its
+# per-request timeout applies.
+_LIVE_MODELS_TIMEOUT_S = 10.0
 #: Slack over the input duration when bounding a drain: the reply can
 #: legitimately outlast the clip (a 37 s soundtrack can answer for close to a minute).
 _DRAIN_SLACK_S = 120.0
@@ -79,12 +92,16 @@ _FINAL_CLOSE_TIMEOUT_S = 20.0
 _ADMISSION_RETRY_WINDOW_S = 120.0
 # Optional session.stats fetch: the deadline covers the send as well as the reply.
 _SESSION_STATS_TIMEOUT_S = 5.0
+# After the first snapshot confirms queued audio, allow accepted input to finish
+# behind playback. A silent stats endpoint gets only the ordinary first read.
+_QUEUED_AUDIO_STATS_TIMEOUT_S = 45.0
 # How long a cancelled close may take to unwind before the transport goes down.
 _FORCE_CLOSE_GRACE_S = 5.0
 # Bound the commit write: it rides the session socket like the close, so a
 # server that stopped reading must not hold the sample open until the
 # benchmark's per-request timeout — the padding then still starts.
 _FINAL_COMMIT_TIMEOUT_S = 20.0
+_RECEIPT_STALL_S = 2.0
 # Slack over the clip's own duration when bounding the input: paced realtime
 # streaming and the encode of every frame must fit; anything longer is a
 # stalled write on the session socket.
@@ -130,6 +147,7 @@ class GenerateSampleResult:
     audio_sample_rate: int = 24_000
     error: str = ""
     generated: bool = True
+    playout: Playout | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -155,6 +173,7 @@ class PreparedSample:
     ref_audio: str | None = field(repr=False)
     ref_audio_sha256: str | None
     mix: str = MIX_QUESTION
+    capture_playout: bool = False
 
 
 def prepare_sample(
@@ -203,6 +222,23 @@ def _cached_response_mix(output: Path) -> str:
     if mix not in MIX_MODES:
         raise ValueError(f"{meta_path} records unsupported mix={mix!r}")
     return str(mix)
+
+
+def _cached_response_backend(output: Path) -> str:
+    """Return the backend recorded for an existing sample; missing metadata is Realtime."""
+    meta_path = output.with_name(output.stem + ".meta.json")
+    if not meta_path.exists():
+        return BACKEND_REALTIME
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"cannot read backend from {meta_path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"cannot read backend from {meta_path}: metadata must be a JSON object")
+    backend = meta.get("backend", BACKEND_REALTIME)
+    if backend not in BACKENDS:
+        raise ValueError(f"{meta_path} records unsupported backend={backend!r}")
+    return str(backend)
 
 
 def _cached_response_has_chunks(output: Path) -> bool:
@@ -809,21 +845,105 @@ def _drain_timeout_s(prepared_duration: float) -> float:
     return max(20.0, prepared_duration + _DRAIN_SLACK_S)
 
 
-async def _pad_silence_until_stopped(client, period_ms: int, stop: asyncio.Event) -> None:
-    """Keep appending silence so the server keeps stepping while the reply drains.
+def _has_pending_audio(stats: dict) -> bool:
+    turns = stats.get("turns")
+    if not isinstance(turns, list):
+        return False
+    for turn in turns:
+        if not isinstance(turn, dict) or turn.get("status") != "done" or turn.get("final") is not False:
+            continue
+        ids = turn.get("response_ids")
+        if not isinstance(ids, list) or not any(isinstance(i, str) and i for i in ids):
+            continue
+        chunks = turn.get("chunks", [])
+        if not isinstance(chunks, list) or (chunks and not any(isinstance(chunk, dict) for chunk in chunks)):
+            continue
+        if not any(isinstance(chunk, dict) and chunk.get("truncated") for chunk in chunks):
+            return True
+    return False
 
-    The step loop is driven by the frames the client appends, which stop at EOF.
-    The append goes through the client's own ``append_silence`` — the same event
-    shape streaming sends. The server acknowledges every padded unit with a
-    ``response.listen``; the drain deliberately counts only ``_DRAIN_ACTIVITY``
-    so those acknowledgements do not reset the quiet window (see
-    ``_DRAIN_ACTIVITY``). If drains start ending at ``_drain_timeout_s`` after
-    this padding, check what a padded unit produces server-side first.
-    """
+
+async def _collect_turn_stats(
+    client, request_ids: set[str], *, wait_for_work: bool, request_deadline: float | None = None
+) -> dict | None:
+    """Keep the last available snapshot if queued audio outlives the stats budget."""
+    deadline = time.monotonic() + (_QUEUED_AUDIO_STATS_TIMEOUT_S if wait_for_work else _SESSION_STATS_TIMEOUT_S)
+    if request_deadline is not None:
+        # Reserve the close handshake, cancellation join and forced transport close.
+        deadline = min(deadline, request_deadline - _FINAL_CLOSE_TIMEOUT_S - 3 * _FORCE_CLOSE_GRACE_S)
+    snapshot = None
+    delay = 0.25
+    while (remaining := deadline - time.monotonic()) > 0:
+        event_id = f"evt_{uuid4().hex}"
+        request_ids.add(event_id)
+        send_timeout = min(remaining, _SESSION_STATS_TIMEOUT_S)
+        try:
+            result = await client.get_session_stats(
+                timeout_s=send_timeout if snapshot is None else remaining,
+                send_timeout_s=send_timeout,
+                event_id=event_id,
+            )
+        except (TimeoutError, ConnectionError) as exc:
+            logger.warning("Omni-DuplexEval session stats unavailable: %s", exc)
+            break
+        if not isinstance(result, dict) or not result:
+            break
+        snapshot = result
+        if not wait_for_work or not _has_pending_audio(result):
+            break
+        await asyncio.sleep(min(delay, max(0, deadline - time.monotonic())))
+        delay = min(2.0, 2 * delay)
+    return snapshot
+
+
+async def _pad_silence_until_stopped(
+    client, period_ms: int, stop: asyncio.Event, *, clip_units: int | None = None
+) -> None:
+    """Drive the server after EOF. Listen acknowledgements do not reset the drain quiet window."""
     period_ms = max(20, int(period_ms or 0))
+    period_us = period_ms * 1000
+    padded = 0
+    last_completed_us = 0
+    last_progress = time.monotonic()
+    probe_after_us: int | None = None
     while not stop.is_set():
         try:
+            if clip_units is not None:
+                completed_us = next(
+                    (
+                        event["audio_end_us"]
+                        for event in reversed(client.events.events)
+                        if event.get("type") == "input_audio_buffer.unit_done"
+                        and isinstance(event.get("audio_end_us"), int)
+                        and not isinstance(event["audio_end_us"], bool)
+                    ),
+                    0,
+                )
+                completed_units = (completed_us + period_us - 1) // period_us
+                now = time.monotonic()
+                if completed_us > last_completed_us:
+                    last_completed_us = completed_us
+                    last_progress = now
+                if padded >= 2 and completed_units < clip_units + padded - 1:
+                    probe_advanced = probe_after_us is not None and completed_us > probe_after_us
+                    if not probe_advanced and now - last_progress < _RECEIPT_STALL_S:
+                        try:
+                            await asyncio.wait_for(stop.wait(), timeout=0.05)
+                        except TimeoutError:
+                            continue
+                        return
+                    if probe_after_us is None:
+                        logger.warning(
+                            "Duplex drain stalled at %d us of receipts after %d sent periods; probing with silence",
+                            completed_us,
+                            clip_units + padded,
+                        )
+                    probe_after_us = completed_us
+                    last_progress = now
+                else:
+                    probe_after_us = None
             await client.append_silence(period_ms)
+            padded += 1
         except (ConnectionClosed, OSError):
             # A dead transport ends the padding; anything else (a coding
             # error, a cancelled write) must surface instead of ending it
@@ -835,7 +955,9 @@ async def _pad_silence_until_stopped(client, period_ms: int, stop: asyncio.Event
             continue
 
 
-async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> tuple[asyncio.Task[None], str | None]:
+async def _commit_clip_then_pad(
+    client, period_ms: int, stop: asyncio.Event, *, clip_units: int | None = None
+) -> tuple[asyncio.Task[None], str | None]:
     """Commit the clip, then keep the session stepping while it drains.
 
     Padding must not start before the commit: an extra unit in the pre-commit
@@ -853,13 +975,16 @@ async def _commit_clip_then_pad(client, period_ms: int, stop: asyncio.Event) -> 
         await asyncio.wait_for(asyncio.shield(commit), timeout=_FINAL_COMMIT_TIMEOUT_S)
     except TimeoutError as exc:
         commit_timeout = str(exc) or "input commit timed out"
-    return asyncio.create_task(_pad_silence_until_stopped(client, period_ms, stop)), commit_timeout
+    return asyncio.create_task(
+        _pad_silence_until_stopped(client, period_ms, stop, clip_units=clip_units)
+    ), commit_timeout
 
 
 @dataclass
 class AdmissionMetrics:
     retry_count: int = 0
     wait_ms: float = 0.0
+    units_expected: int = 0
 
 
 @asynccontextmanager
@@ -911,6 +1036,43 @@ async def _admitted_session(
         yield client
 
 
+def _served_model_root(url: str, model: str, additional_headers: dict[str, str] | None) -> str | None:
+    """Resolve a served model id to the checkpoint path the server loaded.
+
+    ``/v1/models`` reports the client-facing ``--served-model-name`` as ``id``
+    and the loaded checkpoint as ``root`` (vLLM's ``BaseModelPath.model_path``),
+    so an alias such as ``voice`` does not hide the model family from the Live
+    capability checks. An empty ``model`` selects the server default, which is
+    the first card.
+    """
+    import urllib.request
+
+    parts = urlsplit(url)
+    scheme = {"ws": "http", "wss": "https"}.get(parts.scheme, parts.scheme)
+    if scheme not in {"http", "https"} or not parts.netloc:
+        raise ValueError(f"Unsupported server URL: {url!r}")
+    request = urllib.request.Request(
+        urlunsplit((scheme, parts.netloc, "/v1/models", "", "")),
+        headers=dict(additional_headers or {}),
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_LIVE_MODELS_TIMEOUT_S) as response:
+            payload = json.load(response)
+    except (OSError, ValueError) as exc:
+        # The session connect below reports a dead or non-conforming server;
+        # the requested name remains the best available capability signal.
+        logger.warning("DuplexEval: could not resolve served model %r via /v1/models: %s", model, exc)
+        return None
+    cards = payload.get("data") if isinstance(payload, dict) else None
+    for card in cards or []:
+        if not isinstance(card, dict):
+            continue
+        if not model or card.get("id") == model:
+            root = card.get("root")
+            return str(root) if root else None
+    return None
+
+
 async def generate_sample(
     sample: DuplexSample,
     *,
@@ -932,6 +1094,9 @@ async def generate_sample(
     instructions: str | None = DEFAULT_INSTRUCTIONS,
     turn_detection: str = TURN_DETECTION_NONE,
     admission: AdmissionMetrics | None = None,
+    backend: str = BACKEND_REALTIME,
+    voice: str | None = None,
+    request_deadline: float | None = None,
 ) -> GenerateSampleResult:
     """Generate one sample's timed sentences and collect duplex session metrics.
 
@@ -940,10 +1105,11 @@ async def generate_sample(
     ``duplex_metrics.json``; they are not written into meta.
     ``server_vad`` uses one detector frame per append, overriding the native
     ``unit_ms`` setting while keeping the decoded video samples unchanged.
-    An existing sample is reused only when its metadata records the same ``mix``
-    and, for proactive-reminder samples, the response carries ``chunks``.
-    Metadata written before mix was recorded counts as ``question``. RTD only
-    reads sentences, so its bare sentence lists are still reused.
+    An existing sample is reused only when its metadata records the same
+    ``backend`` and ``mix`` and, for proactive-reminder samples, the response
+    carries ``chunks``. Metadata written before these fields were recorded
+    counts as Realtime and ``question``. RTD only reads sentences, so its bare
+    sentence lists are still reused.
     """
     # The CLI imports this module while composing the server. Load client
     # libraries only when a benchmark session actually runs.
@@ -956,11 +1122,40 @@ async def generate_sample(
         raise ValueError(f"turn_detection must be one of {TURN_DETECTION_MODES}")
     if mix not in MIX_MODES:
         raise ValueError(f"mix must be one of {MIX_MODES}")
+    if backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}")
+    if backend == BACKEND_LIVE:
+        if turn_detection != TURN_DETECTION_NONE:
+            raise ValueError("Live sessions use the model's native turn-taking; turn_detection must be 'none'")
+        if ref_audio is not None or (prepared is not None and prepared.ref_audio is not None):
+            raise ValueError("Live sessions select a voice by name; ref_audio is not supported")
+        served_root = None
+        if "personaplex" not in model.lower():
+            served_root = await asyncio.to_thread(_served_model_root, url, model, additional_headers)
+        if any("personaplex" in identity.lower() for identity in (model, served_root or "")):
+            raise ValueError(
+                "PersonaPlex Live sessions return no output transcripts, so Omni-DuplexEval cannot score them; "
+                "use --backend openai-realtime-duplex for PersonaPlex quality evaluation"
+            )
+    elif voice is not None:
+        raise ValueError("voice is only supported by the Live backend")
     server_turns = turn_detection == TURN_DETECTION_SERVER_VAD
+    input_clock = bool(extra_body and extra_body.get("clock") == "input")
+    unit_receipts = bool(extra_body and extra_body.get("unit_receipts") is True)
+    if unit_receipts and (input_clock or server_turns or pace != "realtime" or backend == BACKEND_LIVE):
+        raise ValueError("unit_receipts requires native Realtime duplex with realtime pacing and the default clock")
+    if input_clock and (server_turns or pace != "realtime" or backend == BACKEND_LIVE):
+        raise ValueError("clock=input requires native Realtime duplex with realtime pacing")
     if server_turns and pace != "realtime":
         raise ValueError("server_vad requires pace='realtime' to preserve turn and playback timing")
     output = Path(output_root) / sample.split / f"{sample.id}.json"
     if not defer_artifacts and output.exists() and not overwrite:
+        cached_backend = _cached_response_backend(output)
+        if cached_backend != backend:
+            raise ValueError(
+                f"existing response {output} was generated with backend={cached_backend!r}, not {backend!r}; "
+                "pass --overwrite or choose another response directory"
+            )
         cached_mix = _cached_response_mix(output)
         if cached_mix != mix:
             raise ValueError(
@@ -984,6 +1179,28 @@ async def generate_sample(
         )
     if not math.isfinite(prepared.duration) or prepared.duration < 0:
         raise ValueError("video duration must be finite and nonnegative")
+    if backend == BACKEND_LIVE:
+        return await _generate_live_sample(
+            sample,
+            output=output,
+            prepared=prepared,
+            url=url,
+            model=model,
+            voice=voice,
+            instructions=instructions,
+            fps=fps,
+            mix=mix,
+            pace=pace,
+            clock=clock,
+            unit_ms=unit_ms,
+            defer_artifacts=defer_artifacts,
+            additional_headers=additional_headers,
+        )
+    if prepared.capture_playout:
+        if pace != "realtime" or input_clock or unit_receipts:
+            raise ValueError("Playout capture requires realtime pacing without input clock or unit receipts")
+        if not server_turns:
+            unit_ms = 20
     # Short instruction audio must not cut off the clip's remaining frames.
     # Pad before adding VAD silence or reserving a residual unit for commit.
     video_bytes = math.ceil(prepared.duration * PCM16_SAMPLE_RATE) * PCM16_BYTES_PER_SAMPLE
@@ -1003,9 +1220,10 @@ async def generate_sample(
     server_errors: list[str] = []
     session_stats_errors: list[str] = []
     session_stats: dict[str, object] | None = None
-    stats_event_id: str | None = None
+    stats_event_ids: set[str] = set()
     input_committed = False
     stream_start: float | None = None
+    input_duration_s: float | None = None
     if collect_stage_metrics:
         extra_body = {**(extra_body or {}), "return_stage_metrics": True}
     if admission is None:
@@ -1023,13 +1241,31 @@ async def generate_sample(
         # Use the deployment default; a text-only deployment rejects audio.
         modalities=None,
     ) as client:
-        frame_transport = select_frame_transport(_session_capabilities(client))
-        if not server_turns:
+        capabilities = _session_capabilities(client)
+        if prepared.capture_playout:
+            Playout.require_audio(capabilities)
+        frame_transport = select_frame_transport(capabilities)
+        if input_clock:
+            from vllm_omni.clients.duplex import chunk_period_ms
+
+            period_ms = chunk_period_ms(client.events.events)
+            if unit_ms != period_ms:
+                raise ValueError(f"clock=input requires unit_ms={period_ms}")
+            pcm = _pad_pcm16_to_whole_units(
+                pcm, period_ms, bytes_per_sample=PCM16_BYTES_PER_SAMPLE, sample_rate_hz=PCM16_SAMPLE_RATE
+            )
+            expected_units = len(pcm) // (period_ms * PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE // 1000)
+            admission.units_expected = expected_units
+        elif not server_turns:
             from vllm_omni.clients.duplex import chunk_period_ms, has_residual_model_unit
 
             # Keep a residual model unit for the commit to flush, so the
             # model's decision on the end of the clip arrives after the commit.
             period_ms = chunk_period_ms(client.events.events)
+            if unit_receipts:
+                unit_bytes = PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE * period_ms // 1000
+                expected_units = math.ceil(len(pcm) / unit_bytes)
+                admission.units_expected = expected_units
             if len(pcm) >= PCM16_BYTES_PER_SAMPLE and not has_residual_model_unit(pcm, chunk_period_ms=period_ms):
                 trimmed_end_s = (len(pcm) // PCM16_BYTES_PER_SAMPLE - 1) / PCM16_SAMPLE_RATE
                 if prepared.frames and prepared.frames[-1][0] >= trimmed_end_s:
@@ -1043,9 +1279,19 @@ async def generate_sample(
             if frame_transport == FRAME_TRANSPORT_IMAGE_ITEMS
             else None
         )
-        ack_task = asyncio.create_task(_ack_playback(client))
+        if not realtime:
+            input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+        stream_start = time.monotonic()
+        playout = Playout(stream_start) if prepared.capture_playout else None
+
+        async def acknowledge() -> None:
+            if playout is None:
+                await client.acknowledge_playback()
+            elif _session_capabilities(client).get("supports_playback_ack") is True:
+                await playout.acknowledge(client)
+
+        ack_task = asyncio.create_task(_ack_playback(acknowledge))
         try:
-            stream_start = time.monotonic()
             # The input rides the session socket: bound it over the clip's own
             # duration plus slack, so a server that stopped reading is recorded
             # as ``input_timeout`` instead of pinning the sample until the
@@ -1071,6 +1317,13 @@ async def generate_sample(
             settle_s = _SERVER_TURN_SETTLE_S if server_turns else _COMPLETION_SETTLE_S
 
             def terminal_decision(*, settled_silence_is_terminal: bool = False) -> bool:
+                if input_clock:
+                    for event in reversed(client.events.events[commit_from:]):
+                        units = event.get("units")
+                        if event.get("type") == "input_audio_buffer.processed" and isinstance(units, list) and units:
+                            last = units[-1]
+                            return last["end_ms"] > expected_units * period_ms and last["decision"] == "listen"
+                    return False
                 if server_turns:
                     return not server_turns_pending(client.events.events)
                 return _residual_unit_decided(
@@ -1102,8 +1355,12 @@ async def generate_sample(
             silence_task: asyncio.Task[None] | None = None
 
             try:
-                if not server_turns:
-                    silence_task, commit_timeout = await _commit_clip_then_pad(client, period_ms, silence_stop)
+                if input_clock:
+                    silence_task = asyncio.create_task(_pad_silence_until_stopped(client, period_ms, silence_stop))
+                elif not server_turns:
+                    silence_task, commit_timeout = await _commit_clip_then_pad(
+                        client, period_ms, silence_stop, clip_units=expected_units if unit_receipts else None
+                    )
                     input_committed = commit_timeout is None
                 await wait_for_condition(
                     responses_finished,
@@ -1118,7 +1375,7 @@ async def generate_sample(
                 # every created response is done and the usual quiet window
                 # still holds.
                 drain_finished = responses_finished(settled_silence_is_terminal=True)
-                if drain_finished and not server_turns:
+                if drain_finished and not server_turns and not input_clock:
                     response_done = True
                 else:
                     drain_timeout = str(exc)
@@ -1158,14 +1415,14 @@ async def generate_sample(
             # After an unanswered error, only an observed decision can mark the
             # input complete. Settled silence at the deadline just ends the wait.
             if client.events.model_failed_without_response and (
-                server_turns or not _residual_unit_decided(client.events.events, commit_from)
+                input_clock or server_turns or not _residual_unit_decided(client.events.events, commit_from)
             ):
                 response_done = False
         finally:
             ack_task.cancel()
             await _bounded_ack_join(ack_task)
         try:
-            ack_probe = asyncio.ensure_future(client.acknowledge_playback())
+            ack_probe = asyncio.ensure_future(acknowledge())
             ack_probe.add_done_callback(_consume_task_exception)
             await asyncio.wait_for(asyncio.shield(ack_probe), timeout=_FINAL_ACK_TIMEOUT_S)
         except TimeoutError as exc:
@@ -1176,16 +1433,12 @@ async def generate_sample(
             ack_timeout = str(exc) or "playback ack timed out"
             logger.warning("DuplexEval: playback ack not delivered for sample %s: %s", sample.id, exc)
         if _session_capabilities(client).get("supports_session_stats") is True:
-            stats_event_id = f"evt_{uuid4().hex}"
-            try:
-                fetched = await client.get_session_stats(
-                    timeout_s=_SESSION_STATS_TIMEOUT_S,
-                    event_id=stats_event_id,
-                )
-            except (TimeoutError, ConnectionError) as exc:
-                logger.warning("Omni-DuplexEval session stats unavailable: %s", exc)
-                fetched = None
-            session_stats = fetched or None
+            session_stats = await _collect_turn_stats(
+                client,
+                stats_event_ids,
+                wait_for_work=response_done and not drain_timeout,
+                request_deadline=request_deadline,
+            )
         try:
             await _close_duplex_session(client, timeout_s=_FINAL_CLOSE_TIMEOUT_S)
         except TimeoutError as exc:
@@ -1211,6 +1464,7 @@ async def generate_sample(
         "fps": fps,
         "unit_ms": unit_ms,
         "model": model,
+        "backend": BACKEND_REALTIME,
         "turn_detection": turn_detection,
         "frame_transport": frame_transport,
         "admission_retry_count": admission.retry_count,
@@ -1227,20 +1481,12 @@ async def generate_sample(
         "session_stats_errors": session_stats_errors,
         "ref_audio_sha256": prepared.ref_audio_sha256,
     }
-    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
-
-    bundle = collect_duplex_session_metrics(
-        collector,
-        stream_start=stream_start if stream_start is not None else 0.0,
-        session_id=sample.id,
-        session_stats=session_stats,
-    )
     errors = []
     # Server-side failures are recorded apart from the timeouts below, which are
     # folded into ``error``: a retry policy must tell a reported failure from a stall.
     for event in client.events.errors():
         code = _event_error_code(event)
-        if _correlates_to_request(event, stats_event_id):
+        if any(_correlates_to_request(event, request_id) for request_id in stats_event_ids):
             session_stats_errors.append(str(event))
             continue
         # As in OmniInteract, an ACK racing a later commit is harmless. All
@@ -1270,17 +1516,49 @@ async def generate_sample(
             at_limit = (
                 status == "incomplete" and isinstance(details, dict) and details.get("reason") == "continuation_limit"
             )
+            if at_limit and prepared.capture_playout:
+                meta["continuation_limit"] = True
             if status not in {"completed", "cancelled"} and not at_limit:
                 errors.append(f"Response did not complete: {response}")
     # A turn may be created while closing the continuous session. Record this
     # boundary in metadata; drain/close timeouts and server errors above still
     # fail the sample instead of silently publishing a broken session.
     meta["unfinished_response_ids"] = sorted(set(client.events.response_ids) - finished)
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
+
+    bundle = collect_duplex_session_metrics(
+        collector,
+        stream_start=stream_start if stream_start is not None else 0.0,
+        session_id=sample.id,
+        session_stats=session_stats,
+        input_duration_s=input_duration_s,
+        measure_real_time_factor=server_turns,
+        real_time_factor_success=response_done and not errors,
+    )
     session_metrics = _with_sample_identity(bundle.session_metrics, sample)
+    if input_clock or unit_receipts:
+        from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics
+
+        session_metrics.update(
+            collect_unit_metrics(
+                collector,
+                expected=expected_units,
+                period_ms=period_ms,
+                success=response_done and not errors,
+                packet_ms=unit_ms if unit_receipts else None,
+                clip_end_us=len(pcm) * 1_000_000 // (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+                if unit_receipts
+                else None,
+            )
+        )
+        meta["input_clock" if input_clock else "unit_receipts"] = True
     if server_stats := _session_stats_diagnostics(session_stats):
         session_metrics["server_stats"] = server_stats
+    if playout is not None and not errors:
+        playout.ingest(collector)
     result = GenerateSampleResult(
         output=output,
+        playout=playout,
         request_metrics=[_with_sample_identity(metric, sample) for metric in bundle.request_metrics],
         session_metrics=session_metrics,
         timed_sentences=timed,
@@ -1297,7 +1575,131 @@ async def generate_sample(
     return result
 
 
-async def _ack_playback(client: RealtimeDuplexClient) -> None:
+def _pad_pcm16_to_whole_units(
+    pcm: bytes,
+    unit_ms: int,
+    *,
+    bytes_per_sample: int,
+    sample_rate_hz: int,
+) -> bytes:
+    """Zero-pad the final partial input unit so the server commits it."""
+    if unit_ms <= 0:
+        return pcm
+    unit_bytes = sample_rate_hz * bytes_per_sample * unit_ms // 1000
+    remainder = len(pcm) % unit_bytes
+    if not remainder:
+        return pcm
+    return pcm + b"\x00" * (unit_bytes - remainder)
+
+
+async def _generate_live_sample(
+    sample: DuplexSample,
+    *,
+    output: Path,
+    prepared: PreparedSample,
+    url: str,
+    model: str,
+    voice: str | None,
+    instructions: str | None,
+    fps: float,
+    mix: str,
+    pace: str,
+    clock: str,
+    unit_ms: int,
+    defer_artifacts: bool,
+    additional_headers: dict[str, str] | None,
+) -> GenerateSampleResult:
+    """One sample over ``/v1/live/sessions``: the clip's audio in, no commit, drain on silence.
+
+    Live is audio-only, so the clip's video frames are not sent.
+    """
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_duplex_session_metrics
+    from vllm_omni.clients.duplex import PCM16_BYTES_PER_SAMPLE, PCM16_SAMPLE_RATE
+    from vllm_omni.clients.live import LiveClient
+
+    realtime = pace == "realtime"
+    pcm = prepared.pcm
+    input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+    # A Live session advances only on whole input units. A partial final unit
+    # would never reach the model before the session closes, so a short
+    # question clip would be scored as if the model heard nothing.
+    pcm = _pad_pcm16_to_whole_units(
+        pcm,
+        unit_ms,
+        bytes_per_sample=PCM16_BYTES_PER_SAMPLE,
+        sample_rate_hz=PCM16_SAMPLE_RATE,
+    )
+    client = LiveClient(url, sample_rate_hz=PCM16_SAMPLE_RATE, additional_headers=additional_headers)
+    drained = False
+    drain_timeout = None
+    close_timeout = None
+    stream_start: float | None = None
+    async with client:
+        await client.start(model, instructions=instructions, voice=voice)
+        stream_start = time.monotonic()
+        await client.stream_pcm16(pcm, chunk_ms=unit_ms, realtime=realtime)
+        try:
+            await client.wait_quiet(settle_s=_LIVE_SETTLE_S, timeout_s=max(20.0, prepared.duration + 20.0))
+            drained = not client.closed_by_server
+        except TimeoutError as exc:
+            drain_timeout = str(exc)
+        try:
+            await client.close(timeout_s=20.0)
+        except TimeoutError:
+            close_timeout = "Timed out waiting for session.closed"
+    events = list(client.events.events)
+    timed = [sentence.as_dict() for sentence in extract_timed_sentences(events, clock=clock)]
+    chunks = [chunk.as_dict() for chunk in extract_timed_chunks(events, clock=clock)]
+    meta = {
+        "id": sample.id,
+        "split": sample.split,
+        "clock": clock if realtime else "invalid",
+        "pace": pace,
+        "mix": mix,
+        "fps": fps,
+        "unit_ms": unit_ms,
+        "model": model,
+        "backend": BACKEND_LIVE,
+        "turn_detection": TURN_DETECTION_NONE,
+        "frame_transport": None,
+        "instructions": instructions,
+        "voice": voice,
+        "live_session_id": client.session_id,
+        "response_done": drained,
+        "drain_timeout": drain_timeout,
+        "close_timeout": close_timeout,
+        "close_code": client.close_code,
+        "ref_audio_sha256": None,
+    }
+    bundle = collect_duplex_session_metrics(
+        client.events,
+        stream_start=stream_start if stream_start is not None else 0.0,
+        session_id=sample.id,
+        stream_response_ids=[client.stream_id],
+        input_duration_s=None if realtime else input_duration_s,
+    )
+    errors = [str(event) for event in client.errors()]
+    if client.closed_by_server:
+        errors.append(f"Live session closed by the server (close code {client.close_code})")
+    errors.extend(str(error) for error in (drain_timeout, close_timeout) if error)
+    result = GenerateSampleResult(
+        output=output,
+        request_metrics=[_with_sample_identity(metric, sample) for metric in bundle.request_metrics],
+        session_metrics=_with_sample_identity(bundle.session_metrics, sample),
+        timed_sentences=timed,
+        timed_chunks=chunks,
+        metadata=meta,
+        output_tokens=bundle.output_tokens,
+        audio_bytes=len(client.audio_bytes()),
+        audio_sample_rate=client.sample_rate_hz,
+        error="; ".join(errors),
+    )
+    if not defer_artifacts:
+        write_sample_result(result)
+    return result
+
+
+async def _ack_playback(acknowledge: Callable[[], Awaitable[None]]) -> None:
     while True:
         await asyncio.sleep(0.25)
-        await client.acknowledge_playback()
+        await acknowledge()

@@ -139,11 +139,32 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
-## Avatar acceleration on 910B4
+## Avatar Mini VAE on Ascend A2
 
-Avatar selects the accelerated path on 910B4. It uses BF16 activations with
-the checkpoint's groupwise INT8 weights, runs AdaLN precomputation on the
-device, and overlaps MP4 encoding with generation.
+For Vidu S3 Avatar Mini, set `model_config.enable_vae_fast_path` to
+`true` to opt in on Ascend. The development measurements used Ascend A2.
+The encoder and decoder can be configured independently.
+
+```yaml
+model_config:
+  model_variant: avatar-mini
+  enable_vae_fast_path: true
+vae_encode_fast_path: channels_last
+vae_fast_path: channels_last
+```
+
+At the `channels_last` level, the encoder can use Conv2D for an uncached
+single frame. The decoder can pass symmetric spatial padding to Conv3D.
+Both keep channels-first storage on NPU. Rounding can differ from the
+reference. The default `lossless` level skips both substitutions.
+Use `off` to retain the reference forward for either component.
+
+## Ascend 910B acceleration
+
+On Ascend 910B devices, groupwise INT8 projections use BF16 activations with
+the checkpoint's INT8 weights (`npu_weight_quant_batchmatmul`). Across Ascend
+devices, AdaLN precomputation runs on the NPU and offline MP4 encoding overlaps
+with generation.
 The optional Pro packed layout also uses BF16 activations with the original
 4-bit weights and G16 scales. Outputs can differ from the original W8A8 and
 W4A8 paths.
@@ -152,6 +173,11 @@ For Mini, set `task = "avatar"`, `size = "mini"`, and change the example
 to `model_config["text_encoder_device"] = "npu:1"` and `parallelism = {}`.
 Expose two 910B4 devices. One runs video generation and the other runs
 T5Gemma and DAC audio conditioning.
+
+When DAC and Wav2Vec2 share an NPU, the pipeline loads Wav2Vec2 first.
+If DAC runs out of NPU memory while loading or encoding, it retries once
+on CPU and stays there for subsequent requests. Wav2Vec2 stays on its
+configured device and its errors propagate.
 
 For Pro, expose four 910B4 devices and keep TP4. To enable the native G16
 backbone, prepare its cache once from the local, indexed Avatar Pro
@@ -177,3 +203,8 @@ audio, and prompt. Set `num_frames=241`, `seed=42`, and
 `backbone_resolution="512"`. Time `omni.generate` after engine startup and
 validate the completed MP4 with both commands above. The resulting
 768 × 1376 video has 241 frames at 24 fps and 48 kHz AAC.
+
+## Streaming on Ascend 950DT (A5)
+
+For Avatar and Editing over WebSocket, see the
+[Ascend 950DT streaming recipe](./Vidu-S3-NPU-950DT.md).

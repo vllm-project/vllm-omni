@@ -19,8 +19,9 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from vllm_omni.entrypoints.openai import serving_speech_stream as streaming_speech_module
+from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest, StreamingSpeechSessionConfig
-from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech, _create_wav_header
+from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
 from vllm_omni.entrypoints.openai.tts_adapters.base import TTSModelAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
@@ -1400,7 +1401,7 @@ class TestStreamingSpeechWebSocket:
                 assert start["sample_rate"] == 48000
                 assert start["channels"] == 2
 
-                header = _create_wav_header(sample_rate=48000, num_channels=2, bits_per_sample=16)
+                header = create_wav_header(sample_rate=48000, num_channels=2, bits_per_sample=16)
                 binary_stream = bytearray()
                 while True:
                     message = ws.receive()
@@ -2333,7 +2334,7 @@ class TestSessionConfigRestParameters:
         assert target_rates == [8000]
         assert start["sample_rate"] == 8000
         if response_format == "wav":
-            assert audio.startswith(_create_wav_header(sample_rate=8000, num_channels=1, bits_per_sample=16))
+            assert audio.startswith(create_wav_header(sample_rate=8000, num_channels=1, bits_per_sample=16))
         assert speech_service._prepare_speech_generation.await_args.args[0].sample_rate == 8000
 
     def test_word_timestamps_stream_uses_requested_sample_rate(self, mocker: MockerFixture):

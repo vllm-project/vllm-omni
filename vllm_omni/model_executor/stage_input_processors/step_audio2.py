@@ -62,7 +62,7 @@ def thinker2token2wav_async_chunk(
     - ``finished``            → marks request as finished in adapter
 
     Args:
-        transfer_manager: OmniChunkTransferAdapter instance (has
+        transfer_manager: OmniRunnerDataPlane instance (has
             ``code_prompt_token_ids`` defaultdict for state tracking).
         multimodal_output: Multimodal output dict (unused — audio tokens are in
             the token ID stream, not in hidden states).

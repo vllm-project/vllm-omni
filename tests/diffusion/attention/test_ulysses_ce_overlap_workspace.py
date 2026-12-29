@@ -27,6 +27,7 @@ def fake_runtime(monkeypatch):
     allocations, events = [], []
 
     def empty_strided_p2p(size, stride, dtype, device):
+        events.append("alloc")
         alloc = torch.empty(size, dtype=dtype)
         allocations.append(alloc)
         return alloc
@@ -37,6 +38,7 @@ def fake_runtime(monkeypatch):
     monkeypatch.setattr(ulysses_ce_overlap.dist, "get_rank", lambda group: 0)
     monkeypatch.setattr(ulysses_ce_overlap.dist, "barrier", lambda group: events.append("barrier"))
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda device=None: events.append("sync"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: events.append("empty_cache"))
     monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -62,21 +64,38 @@ def test_mixed_shapes_share_one_grow_only_workspace(fake_runtime):
     allocations, events = fake_runtime
     runner = _configure((384, 56, 7))
     assert len(allocations) == 1
+    assert events[:3] == ["sync", "empty_cache", "alloc"]
     first = runner.alloc
     # Smaller sequences, fewer chunks and fewer heads reuse the same allocation.
+    events.clear()
     for shape in ((256, 56, 7), (384, 56, 2), (128, 16, 4), (384, 56, 7)):
         assert _configure(shape) is runner
         assert runner.alloc is first
     assert len(allocations) == 1
+    assert "empty_cache" not in events
     # A larger sequence grows it once, after synchronizing so nothing still reads the old allocation.
     events.clear()
     _configure((768, 56, 7))
     assert len(allocations) == 2 and runner.alloc is allocations[-1]
-    assert events[0] == "sync"
+    assert events[:3] == ["sync", "empty_cache", "alloc"]
     # More chunks than the flag region holds also grows it.
     _configure((768, 56, 14))
     assert len(allocations) == 3
     assert len(ulysses_ce_overlap._RUNNERS) == 1
+
+
+def test_grow_during_capture_preserves_workspace(fake_runtime, monkeypatch):
+    _, events = fake_runtime
+    runner = _configure((384, 56, 7))
+    first = runner.alloc
+    events.clear()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    with pytest.raises(RuntimeError, match="cannot grow"):
+        _configure((768, 56, 7))
+
+    assert events == []
+    assert runner.alloc is first
 
 
 def test_views_fit_in_the_workspace_after_the_flags(fake_runtime):
@@ -104,3 +123,26 @@ def test_a2a_permute_teardown_releases_the_runners(fake_runtime, monkeypatch):
     a2a_permute.clear_a2a_permute_workspaces()
     assert not ulysses_ce_overlap._RUNNERS
     assert events == ["sync"]
+
+
+@pytest.mark.parametrize(("heads", "kv_heads", "chunks"), [(16, 2, 4), (16, 4, 4), (16, 8, 2)])
+def test_gqa_workspace_shares_complete_heads(fake_runtime, heads, kv_heads, chunks):
+    runner = _configure((7, 8, 2))
+    runner._configure(7, heads, 128, chunks, torch.bfloat16, kv_heads=kv_heads)
+    assert runner.out_off - runner.data_off == 7 * (heads + 2 * kv_heads) * 128 * 2
+    for dst in runner.self_inputs:
+        dst.copy_(torch.arange(dst.numel()).reshape(dst.shape))
+    for c, (q, k, v) in enumerate(runner.inputs):
+        assert q.shape == (1, 14, heads // (2 * chunks), 128)
+        assert k.shape == v.shape == (1, 14, max(kv_heads // (2 * chunks), 1), 128)
+        for tensor, source, (_, _, reuse) in zip((q, k, v), runner.self_inputs, runner.banks):
+            torch.testing.assert_close(tensor[0, :7], source[c // reuse], rtol=0, atol=0)
+        if c:
+            reuse = runner.banks[1][-1]
+            assert (k.data_ptr() == runner.inputs[c - 1][1].data_ptr()) == bool(c % reuse)
+
+
+def test_gqa_overlap_rejects_split_kv_group(fake_runtime):
+    runner = _configure((7, 8, 2))
+    with pytest.raises(ValueError, match="align with KV head groups"):
+        runner._configure(7, 24, 128, 3, torch.bfloat16, kv_heads=4)
