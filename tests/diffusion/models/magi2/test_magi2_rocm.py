@@ -92,3 +92,20 @@ def test_model_attention_uses_aiter_and_deterministic_mode_keeps_the_reference(m
     assert len(calls) == 1
     expected_out, expected_lse = modeling_module._torch_attention_with_lse(q, k, v)
     assert torch.equal(out, expected_out) and torch.equal(lse, expected_lse)
+
+
+@hardware_test(res={"rocm": "MI300"}, num_cards=1)
+@pytest.mark.parametrize("case", ["aiter_missing", "unsupported_arch", "fp32"])
+def test_model_attention_falls_back_to_the_reference(monkeypatch, case):
+    q, k, v = (tensor.cuda() for tensor in _qkv(300, 700, 8, 2, 128, seed=3))
+    if case == "fp32":
+        q, k, v = q.float(), k.float(), v.float()
+    elif case == "aiter_missing":
+        monkeypatch.setattr("vllm._aiter_ops.is_aiter_found_and_supported", lambda: False)
+    else:
+        monkeypatch.setattr("vllm.platforms.rocm.on_gfx942", lambda: False)
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+    out, lse = modeling_module._attention_block(q, k, v)
+    expected_out, expected_lse = modeling_module._torch_attention_with_lse(q, k, v)
+    torch.testing.assert_close(out, expected_out)
+    torch.testing.assert_close(lse, expected_lse)
