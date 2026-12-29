@@ -64,6 +64,8 @@ class FixedFramePcmAppendReservation(PcmAppendReservation):
 class FixedFramePcmAppendBuffer(PcmAppendBuffer):
     """Frame ``pcm_f32le`` at one sample rate into ``frame_samples`` units, transactionally."""
 
+    requeue_on_output_cancel = True
+
     def __init__(
         self,
         *,

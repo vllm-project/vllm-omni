@@ -2811,7 +2811,11 @@ class DuplexSessionRunner:
             epoch=attempt.epoch,
             final=attempt.final,
             response_bound=attempt.owns_request,
-            rollback_queued_pcm=attempt.rollback_queued_pcm if attempt.pcm_reservation is not None else None,
+            rollback_queued_pcm=(
+                attempt.rollback_queued_pcm
+                if attempt.pcm_reservation is not None and self.model_state.audio_buffer.requeue_on_output_cancel
+                else None
+            ),
         )
         task.add_done_callback(self._wake_memory)
         if self.tool_input.enabled and self.tool_input.started:
@@ -3448,6 +3452,7 @@ class DuplexSessionRunner:
             self.ctx.history_calibration.request_ready()
         if (
             event_type in {"response.cancel", "output_audio_buffer.clear"}
+            and model_state.audio_buffer.requeue_on_output_cancel
             and model_state.audio_buffer.pending_byte_count > buffered_before_cancel
             and self._session_auto_responds()
         ):
