@@ -1050,3 +1050,32 @@ def test_shared_results_show_home_paths_as_tilde():
 
     row = {"id": "a", "meta": {"source_image": str(Path.home() / ".cache" / "x.png"), "step": 1}}
     assert _without_home(row)["meta"] == {"source_image": "~/.cache/x.png", "step": 1}
+
+
+def test_user_file_mistakes_are_counted_skips_not_model_failures(tmp_path):
+    Image.new("RGB", (8, 8)).save(tmp_path / "in.png")
+    base = {"category": "photo_edit", "prompt": "x"}
+    p = write_jsonl(
+        tmp_path,
+        [
+            {**base, "id": "a", "task": "t", "source_image": "in.png"},
+            {**base, "id": "b", "task": "t", "source_from_step": 1},
+            {**base, "id": "c", "source_image": "in.png", "keep_box": [0.5, 0.0, 0.2, 1.0]},
+        ],
+    )
+    ds = dataset.from_jsonl(p)
+    assert [s.id for s in ds.steps] == ["a"]
+    assert ds.skipped == {
+        "source_from_step names no step of its task": 1,
+        "keep_box is not [left, top, right, bottom] within 0-1": 1,
+    }
+
+
+def test_ids_repeating_across_dataset_files_stop_the_run(tmp_path, capsys):
+    """Two files' default line-<n> ids used to overwrite each other's images and merge tasks."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    rows = [{"category": "coloring_page", "prompt": "x"}]
+    a, b = write_jsonl(tmp_path / "a", rows), write_jsonl(tmp_path / "b", rows)
+    assert main(["--base-url", "x", "--model", "m", "--dataset", str(a), str(b), "--check-dataset"]) == 2
+    assert "repeat across --dataset entries" in capsys.readouterr().err

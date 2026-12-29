@@ -149,6 +149,13 @@ def size_for_ratio(target: float, megapixels: float = MEGAPIXELS) -> tuple[int, 
     return best
 
 
+def _is_box(box: object) -> bool:
+    if not (isinstance(box, list) and len(box) == 4 and all(isinstance(v, (int, float)) for v in box)):
+        return False
+    left, top, right, bottom = box
+    return 0 <= left < right <= 1 and 0 <= top < bottom <= 1
+
+
 def _resolve(dataset_file: Path, value: str) -> Path:
     """A path from a record, relative to the dataset file unless absolute."""
     p = Path(value)
@@ -185,6 +192,10 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
             category = rec.get("category")
             if not isinstance(category, str) or category not in known:
                 skip(f"no scorer for category {category!r}")
+                continue
+            box = rec.get("keep_box")
+            if box is not None and not _is_box(box):
+                skip("keep_box is not [left, top, right, bottom] within 0-1")
                 continue
             bad_type = [key for key in ("source_image", "keep_mask") if rec.get(key) and not isinstance(rec[key], str)]
             if bad_type:
@@ -235,4 +246,12 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                     meta=meta,
                 )
             )
-    return Dataset(trajectories=group(steps), source=str(path), skipped=skipped)
+    numbered = {(s.meta.get("task"), s.meta.get("step")) for s in steps if s.meta.get("task")}
+    kept = []
+    for s in steps:
+        ref = s.meta.get("source_from_step")
+        if ref is not None and (s.meta.get("task"), ref) not in numbered:
+            skip("source_from_step names no step of its task")
+        else:
+            kept.append(s)
+    return Dataset(trajectories=group(kept), source=str(path), skipped=skipped)

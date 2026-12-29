@@ -44,7 +44,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--num-steps",
         type=int,
         default=100,
-        help="Image steps to run, per sub-type (default 100). Trajectories are taken whole, so this may overshoot.",
+        help="Image steps to run per --dataset entry (default 100). Whole tasks are taken, so it may overshoot.",
     )
     p.add_argument(
         "--budget",
@@ -569,6 +569,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[agentic] {ds.describe()}", file=sys.stderr)
         ds_trajectories.extend(ds.trajectories)
     steps = [s for t in ds_trajectories for s in t.steps]
+    repeated = [i for i, c in Counter(s.id for s in steps).items() if c > 1]
+    repeated += [t for t, c in Counter(t.task for t in ds_trajectories).items() if c > 1]
+    if repeated:
+        print(f"[agentic] ids or tasks repeat across --dataset entries ({repeated[0]!r}); make them unique",
+              file=sys.stderr)  # fmt: skip
+        return 2
     if not steps:
         print("[agentic] nothing scorable in the dataset", file=sys.stderr)
         return 2

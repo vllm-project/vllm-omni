@@ -57,7 +57,7 @@ vllm serve MiniMaxAI/MiniMax-H3-Image --omni --port 8000 \
   --num-gpus 2 --tensor-parallel-size 2 --usp 1 --text-encoder-tp-size 2
 
 # Editing only; the 4-GPU configuration measured below (CFG-parallel 2 x Ulysses 2)
-vllm serve Qwen/Qwen-Image-Edit --omni --port 8001 \
+vllm serve Qwen/Qwen-Image-Edit --omni --port 8001 --model-class-name QwenImageEditPipeline \
   --num-gpus 4 --cfg-parallel-size 2 --ulysses-degree 2
 ```
 
@@ -160,22 +160,12 @@ added.
 
 Compare only runs over the **same tasks**: same dataset and `--seed`, and no `--budget` cut
 (a slow model reaches fewer tasks in the same time, and the report marks such a run partial).
-The same 34 edit tasks on H100, each model at its own settings (MiniMax-H3-Image is fixed at
-6 steps; Qwen-Image-Edit uses its published 50 steps with true CFG), so throughput and cost
-compare model + settings + GPUs, not serving efficiency:
-
-| | MiniMax-H3-Image (2 GPUs) | Qwen-Image-Edit (4 GPUs) |
-| --- | --- | --- |
-| Tasks delivered | 100% | 100% |
-| `preserved`, round 1 median | 0.98: edits in place | 0.18: keeps the product, re-composes the scene |
-| Image quality by round 3 (by eye) | visible noise | faint speckle |
-| Throughput | 24.5 images/min | 4.6 images/min |
-| Cost per accepted image | $0.0027 | $0.029 |
-
-Both pass every check here, so the difference shows only in `preserved`, in throughput and in the
-images: the checks do not see the round-3 noise. `preserved` is most telling in round 1; later
-rounds compare against the previous round's output with the original mask, so they measure
-round-to-round stability rather than the product itself.
+Each model runs at its own published settings (MiniMax-H3-Image is fixed at 6 steps;
+Qwen-Image-Edit uses 50 steps with true CFG), so throughput and cost compare model + settings +
+GPUs rather than serving efficiency. Look at `preserved` and at the images themselves too: the
+checks do not see quality problems such as noise that builds up over edit rounds, and
+`preserved` is most telling in round 1 (later rounds compare against the previous round's
+output).
 
 ### 6. Run your own workload
 
@@ -242,7 +232,7 @@ skipped and counted, and the rest still runs.
 | `--dataset` | both built-in samples | one or more `.jsonl` files or built-in names, space-separated |
 | `--check-dataset` | — | load, report, exit; sends no requests |
 | `--budget` | none | `90s`, `20m`, `1h`; no new task starts after it, running ones finish and are counted |
-| `--num-steps` | 100 | images to run per category; whole tasks are taken, so may overshoot |
+| `--num-steps` | 100 | images to run per `--dataset` entry; whole tasks are taken, so may overshoot |
 | `--concurrency` | 4 | tasks in flight |
 | `--num-inference-steps` | 20 | denoising steps |
 | `--gen-param K=V` | — | extra generation field; repeatable |
@@ -275,7 +265,7 @@ belongs to its settings.
 
 1. Add `scorers/<name>.py` with `score(image, step)`.
 2. Return an object with `.passed` and `.to_dict()` (the measured values).
-3. Register it in `SCORERS` in `bench.py`. If it compares against the edited image, set
+3. Register it in `SCORERS` in `scorers/__init__.py`. If it compares against the edited image, set
    `score.needs_source = True` so lines without a source are skipped at load time.
 
 The runner and report need no other change.
