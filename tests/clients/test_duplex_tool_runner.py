@@ -12,7 +12,7 @@ import pytest
 
 from tests.clients.test_duplex_client import SESSION_CLOSED, SESSION_CREATED, FakeSocket, make_client
 from vllm_omni.clients.duplex import wrap_event
-from vllm_omni.clients.tool_calls import DuplexToolRunner, function_call_session_defaults
+from vllm_omni.clients.tool_calls import _MAX_AUTO_CREATE_RETRIES, DuplexToolRunner, function_call_session_defaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -34,6 +34,15 @@ def settled_event(call_id="call_a"):
 
 def sent(sock: FakeSocket, event_type: str) -> list[dict[str, object]]:
     return [event for event in sock.sent if event.get("type") == event_type]
+
+
+def sent_call_ids(sock: FakeSocket) -> list[str]:
+    ids = []
+    for event in sent(sock, "conversation.item.create"):
+        item = event["item"]
+        assert isinstance(item, dict)
+        ids.append(item["call_id"])
+    return ids
 
 
 def session_with(continuation: str) -> dict[str, object]:
@@ -367,7 +376,9 @@ async def test_failed_result_is_recoverable_without_rerunning_handler(monkeypatc
 async def test_immediate_tool_waits_for_generation_and_playback(ack_only):
     sock = FakeSocket()
     created = session_with("client_response_create")
-    created["session"]["playback_commit_policy"] = "ack_only" if ack_only else "commit_all_on_done"
+    session = created["session"]
+    assert isinstance(session, dict)
+    session["playback_commit_policy"] = "ack_only" if ack_only else "commit_all_on_done"
     sock.feed(created)
     client, _ = make_client(sock)
 
@@ -594,7 +605,9 @@ async def test_settlement_discards_a_failed_continuation(monkeypatch):
 async def test_hard_truncate_releases_playback_without_another_ack(truncate_before_done):
     sock = FakeSocket()
     created = session_with("client_response_create")
-    created["session"]["playback_commit_policy"] = "ack_only"
+    session = created["session"]
+    assert isinstance(session, dict)
+    session["playback_commit_policy"] = "ack_only"
     sock.feed(created)
     client, _ = make_client(sock)
 
@@ -670,14 +683,13 @@ async def test_sibling_tool_defers_response_create_until_batch_finishes():
         runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
         runner.handle_event(wrap_event(call_event("b", arguments='{"city":"Tokyo"}')))
         await settle()
-        # A delivered its output, but B is still running: no early response.create.
-        assert [e["item"]["call_id"] for e in sent(sock, "conversation.item.create")] == ["a"]
+        assert sent_call_ids(sock) == ["a"]
         assert sent(sock, "response.create") == []
         assert runner.pending_continuations == {"a"}
 
         gate.set()
         await settle()
-        assert [e["item"]["call_id"] for e in sent(sock, "conversation.item.create")] == ["a", "b"]
+        assert sent_call_ids(sock) == ["a", "b"]
         assert len(sent(sock, "response.create")) == 1
         assert calls == ["Paris", "Tokyo"]
         assert runner.pending_continuations == set()
@@ -704,12 +716,11 @@ async def test_sibling_timeout_settlement_releases_waiting_continuation():
         await settle()
         assert sent(sock, "response.create") == []
 
-        # Server settles B on timeout while A is waiting for the batch.
         runner.handle_event(
             wrap_event({"type": "duplex.function_call.settled", "event": {"call_id": "b", "reason": "timeout"}})
         )
         await settle()
-        assert [e["item"]["call_id"] for e in sent(sock, "conversation.item.create")] == ["a"]
+        assert sent_call_ids(sock) == ["a"]
         assert len(sent(sock, "response.create")) == 1
         assert runner.pending_continuations == set()
         sock.feed(SESSION_CLOSED)
@@ -735,7 +746,6 @@ async def test_correlated_error_retries_after_active_turn_via_runner_run():
             first_id = creates[0]["event_id"]
             assert runner.pending_continuations == set()
 
-            # Back-to-back correlated rejection + another turn's response.created without yielding.
             sock.feed(
                 {
                     "type": "error",
@@ -751,13 +761,12 @@ async def test_correlated_error_retries_after_active_turn_via_runner_run():
             assert len(sent(sock, "response.create")) == 1
             assert runner.pending_continuations == {"a"}
 
-            # Once the active response ends, runner retries with a fresh event_id.
             sock.feed({"type": "response.done", "response": {"id": "resp_other"}})
             await settle()
             creates = sent(sock, "response.create")
             assert len(creates) == 2
             assert creates[1]["event_id"] != first_id
-            assert [e["item"]["call_id"] for e in sent(sock, "conversation.item.create")] == ["a"]
+            assert sent_call_ids(sock) == ["a"]
             assert runner.pending_continuations == set()
         finally:
             sock.feed(SESSION_CLOSED)
@@ -790,7 +799,6 @@ async def test_correlated_error_during_backpressured_send_retries_once_ready(mon
         await asyncio.wait_for(sending.wait(), 2.0)
         first_id = sent(sock, "response.create")[0]["event_id"]
 
-        # Correlated error + active turn arrive before send() returns.
         runner.handle_event(
             wrap_event(
                 {
@@ -834,8 +842,6 @@ async def test_unrelated_error_does_not_clear_pending_response_create():
         await settle()
         first_id = sent(sock, "response.create")[0]["event_id"]
 
-        # Uncorrelated errors (different nested ID, missing nested ID, or matching only top-level event_id)
-        # must not release the pending response.create reservation.
         runner.handle_event(
             wrap_event({"type": "error", "error": {"event_id": "evt_other", "code": "invalid_request"}})
         )
@@ -845,7 +851,6 @@ async def test_unrelated_error_does_not_clear_pending_response_create():
         assert len(sent(sock, "response.create")) == 1
         assert runner._pending_response_create_id == first_id
 
-        # Matching nested error.event_id afterward must still recover and retry.
         runner.handle_event(
             wrap_event(
                 {
@@ -881,8 +886,6 @@ async def test_correlated_error_retries_when_previous_task_done_before_forget():
         runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
         done_task = runner._tasks["a"]
         await asyncio.wait_for(done_task, timeout=1.0)
-        # Simulate the event-loop tick where the task is done() before its
-        # done_callback (_forget) has removed it from _tasks.
         runner._tasks["a"] = done_task
         first_id = sent(sock, "response.create")[0]["event_id"]
 
@@ -925,7 +928,6 @@ async def test_response_created_before_correlated_error_still_retries_after_done
             assert len(creates) == 1
             first_id = creates[0]["event_id"]
 
-            # Wire order: another turn's response.created arrives BEFORE the correlated rejection.
             sock.feed({"type": "response.created", "response": {"id": "resp_other"}})
             sock.feed(
                 {
@@ -967,7 +969,6 @@ async def test_non_retryable_correlated_error_does_not_loop_and_keeps_pending():
         await settle()
         first_id = sent(sock, "response.create")[0]["event_id"]
 
-        # Non-retryable error clears the reservation and restores pending_continuations without spinning.
         runner.handle_event(
             wrap_event(
                 {
@@ -985,7 +986,6 @@ async def test_non_retryable_correlated_error_does_not_loop_and_keeps_pending():
         assert runner._pending_response_create_id is None
         assert runner.pending_continuations == {"a"}
 
-        # Application can still explicitly retry later via retry_continuation().
         assert await runner.retry_continuation("a") is True
         creates = sent(sock, "response.create")
         assert len(creates) == 2
@@ -1027,7 +1027,6 @@ async def test_settling_one_restored_sibling_does_not_strand_other_retry():
         await settle()
         assert runner.pending_continuations == {"a", "b"}
 
-        # Settling "a" while waiting on resp_other must not strand "b".
         runner.handle_event(
             wrap_event({"type": "duplex.function_call.settled", "event": {"call_id": "a", "reason": "cancelled"}})
         )
@@ -1041,4 +1040,254 @@ async def test_settling_one_restored_sibling_does_not_strand_other_retry():
         assert len(creates) == 2
         assert creates[1]["event_id"] != first_id
         assert runner.pending_continuations == set()
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["invalid_request", "response_already_active"])
+async def test_queued_sibling_respects_shared_create_retry_limit(monkeypatch, code):
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return args["city"]
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        original = client.send
+
+        async def reject_before_send_returns(event):
+            event_id = await original(event)
+            if event["type"] == "response.create":
+                runner.handle_event(
+                    wrap_event(
+                        {
+                            "type": "error",
+                            "error": {"event_id": event["event_id"], "code": code, "message": "Rejected"},
+                        }
+                    )
+                )
+                await asyncio.sleep(0)
+            return event_id
+
+        monkeypatch.setattr(client, "send", reject_before_send_returns)
+        for cid in ("a", "b"):
+            runner.handle_event(wrap_event(call_event(cid)))
+        await asyncio.wait_for(asyncio.gather(*runner._tasks.values()), timeout=2)
+        attempts = 1 if code == "invalid_request" else 1 + _MAX_AUTO_CREATE_RETRIES
+        assert len(sent(sock, "response.create")) == attempts
+        assert runner.pending_continuations == {"a", "b"}
+        assert set(runner.continuation_errors) == {"a", "b"}
+
+        monkeypatch.setattr(client, "send", original)
+        assert await asyncio.wait_for(runner.retry_continuation("b"), timeout=2)
+        assert len(sent(sock, "response.create")) == attempts + 1
+        assert sent_call_ids(sock) == ["a", "b"]
+        assert not runner.pending_continuations
+        assert not runner.continuation_errors
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle_during_send", [False, True])
+async def test_failed_sibling_waits_for_server_settlement(monkeypatch, settle_during_send):
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        if args["city"] == "Tokyo":
+            raise ValueError("tool failed")
+        return args["city"]
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        settled = wrap_event(
+            {
+                "type": "duplex.function_call.settled",
+                "event": {"call_id": "b", "state": "cancelled", "reason": "client_failed"},
+            }
+        )
+        original = client.cancel_function_call
+
+        async def cancel(call_id, **kwargs):
+            await original(call_id, **kwargs)
+            if settle_during_send:
+                runner.handle_event(settled)
+
+        monkeypatch.setattr(client, "cancel_function_call", cancel)
+        runner.handle_event(wrap_event(call_event("a")))
+        runner.handle_event(wrap_event(call_event("b", arguments='{"city":"Tokyo"}')))
+        await settle()
+        assert sent_call_ids(sock) == ["a"]
+        assert [e["call_id"] for e in sent(sock, "function_call.cancel")] == ["b"]
+        if not settle_during_send:
+            assert sent(sock, "response.create") == []
+            runner.handle_event(settled)
+            await settle()
+        assert len(sent(sock, "response.create")) == 1
+        assert not runner.pending_continuations
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_failed_cancel_write_blocks_sibling_until_cancellation_recovers(monkeypatch):
+    from vllm_omni.clients.duplex import DuplexConnectionError
+
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return args["city"]
+
+    async def fail_cancel(*args, **kwargs):
+        raise DuplexConnectionError("not delivered")
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        original = client.cancel_function_call
+        monkeypatch.setattr(client, "cancel_function_call", fail_cancel)
+        runner.handle_event(wrap_event(call_event("ok")))
+        runner.handle_event(wrap_event(call_event("bad", name="unknown")))
+        await settle()
+        assert sent_call_ids(sock) == ["ok"]
+        assert runner.pending_cancellations == {"bad"}
+        assert not sent(sock, "response.create")
+        monkeypatch.setattr(client, "cancel_function_call", original)
+        await client.cancel_function_call("bad", reason="failed")
+        await settle()
+        assert not sent(sock, "response.create")
+        runner.handle_event(wrap_event(settled_event("bad")))
+        await settle()
+        assert not runner.pending_cancellations
+        assert len(sent(sock, "response.create")) == 1
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_undelivered_sibling_blocks_continuation_until_retried_or_settled(monkeypatch, retry):
+    from vllm_omni.clients.duplex import DuplexConnectionError
+
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return args["city"]
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        original = client.send_function_call_output
+
+        async def fail_b(call_id, output):
+            if call_id == "b":
+                raise DuplexConnectionError("disconnected")
+            await original(call_id, output)
+
+        monkeypatch.setattr(client, "send_function_call_output", fail_b)
+        runner.handle_event(wrap_event(call_event("a")))
+        runner.handle_event(wrap_event(call_event("b")))
+        await settle()
+        assert sent_call_ids(sock) == ["a"]
+        assert runner.pending_continuations == {"a"}
+        assert runner.undelivered_results == {"b": "Taipei"}
+        assert not sent(sock, "response.create")
+        if retry:
+            monkeypatch.setattr(client, "send_function_call_output", original)
+            assert await asyncio.wait_for(runner.retry_result("b"), timeout=2)
+        else:
+            runner.handle_event(wrap_event(settled_event("b")))
+        await settle()
+        assert sent_call_ids(sock) == (["a", "b"] if retry else ["a"])
+        assert len(sent(sock, "response.create")) == 1
+        assert not runner.undelivered_results
+        assert not runner.pending_continuations
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_settlement_during_create_does_not_automatically_resend(monkeypatch):
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return args["city"]
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        original = client.send
+        written = asyncio.Event()
+
+        async def pause_after_write(event):
+            event_id = await original(event)
+            if event["type"] == "response.create":
+                written.set()
+                await asyncio.Event().wait()
+            return event_id
+
+        monkeypatch.setattr(client, "send", pause_after_write)
+        runner.handle_event(wrap_event(call_event("a")))
+        runner.handle_event(wrap_event(call_event("b")))
+        await asyncio.wait_for(written.wait(), timeout=2)
+        runner.handle_event(wrap_event(settled_event("a")))
+        await settle()
+        assert len(sent(sock, "response.create")) == 1
+        assert runner.pending_continuations == {"b"}
+        assert set(runner.continuation_errors) == {"b"}
+        monkeypatch.setattr(client, "send", original)
+        assert await asyncio.wait_for(runner.retry_continuation("b"), timeout=2)
+        assert len(sent(sock, "response.create")) == 2
+        assert sent_call_ids(sock) == ["a", "b"]
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["settled", "retried", "settled_during_retry"])
+async def test_failed_sibling_outputs_can_be_retried_sequentially(monkeypatch, last):
+    from vllm_omni.clients.duplex import DuplexConnectionError
+
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return args["city"]
+
+    async def fail(*args, **kwargs):
+        raise DuplexConnectionError("disconnected")
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        original = client.send_function_call_output
+        monkeypatch.setattr(client, "send_function_call_output", fail)
+        runner.handle_event(wrap_event(call_event("a")))
+        runner.handle_event(wrap_event(call_event("b")))
+        await settle()
+        assert set(runner.delivery_errors) == {"a", "b"}
+        monkeypatch.setattr(client, "send_function_call_output", original)
+        assert await asyncio.wait_for(runner.retry_result("a"), timeout=2)
+        assert runner.pending_continuations == {"a"}
+        assert not sent(sock, "response.create")
+        if last == "retried":
+            assert await asyncio.wait_for(runner.retry_result("b"), timeout=2)
+        elif last == "settled_during_retry":
+            runner.handle_event(wrap_event({"type": "response.created", "response": {"id": "active"}}))
+            retry = asyncio.create_task(runner.retry_result("b"))
+            await settle()
+            assert runner.pending_continuations == {"a", "b"}
+            runner.handle_event(wrap_event(settled_event("b")))
+            assert not await asyncio.wait_for(retry, timeout=2)
+            assert not sent(sock, "response.create")
+            runner.handle_event(wrap_event({"type": "response.done", "response": {"id": "active"}}))
+        else:
+            runner.handle_event(wrap_event(settled_event("b")))
+        await settle()
+        assert sent_call_ids(sock) == (["a"] if last == "settled" else ["a", "b"])
+        assert len(sent(sock, "response.create")) == 1
+        assert not runner.pending_continuations
+        assert not runner.delivery_errors
         sock.feed(SESSION_CLOSED)
