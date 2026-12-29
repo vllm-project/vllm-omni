@@ -1,35 +1,32 @@
 # MiniCPM-o 5.5 on Ascend 910B2
 
 This recipe records opt-in deployments for the **pinned** [#13183 integration](https://github.com/vllm-project/vllm-omni/commit/ecc3fd7fcfbda1537a4d70f7067c10e4a5294e31).
-That revision provides the Turn pipeline and duplex graph APIs used here.
-The standalone duplex profiles on main have different interfaces. Keep the
-experiment in a separate worktree. Applying these patches to main or a moving
-PR head is unsupported.
+The patches depend on the graph and vocoder implementations at this revision.
+Use a separate worktree at the pinned commit. The recipe leaves mainline
+deployment defaults unchanged.
 
-| Profile | Thinker TP2 groups | Talker devices | Code2Wav devices | Flow steps |
-| --- | --- | --- | --- | --- |
-| [Turn](turn.yaml) | 0–1, 2–3 | 0, 2, 4, 5 | 1, 3, 4, 5 | 5 |
-| [Duplex](duplex.yaml) | 0–1, 2–3, 4–5 | 0, 2, 4 | 1, 3, 5 | 4 |
+Run **one profile at a time on exactly two 64 GiB 910B2 cards**.
+Both profiles place a single tensor-parallel Thinker across logical devices
+0 and 1. The audio workers share these cards with the Thinker.
 
-The following overlays inherit the base profiles. Keep the YAML files together.
+| Profile | Talker | Code2Wav | Client concurrency |
+| --- | --- | --- | --- |
+| [Turn](turn.yaml) | One replica per card | One replica per card | 64 requests |
+| [Duplex](duplex.yaml) | Device 0 | Device 1 | 16 sessions |
 
-| Overlay | Cards | Changes |
-| --- | --- | --- |
-| [Turn Ngram](turn-ngram.yaml) | 6 | Seven Thinker draft tokens, asynchronous single-frame Talker, four Flow steps |
-| [Turn Ngram with three TP2 groups](turn-ngram-7.yaml) | 7 | Thinker on 0–5, Talker on 0, 2, 4, 6 and Code2Wav on 1, 3, 5, 6 |
-| [Duplex with four admissions](duplex-admit4.yaml) | 6 | Admit up to four prefills at a time |
-
-Use one profile at a time. All use BF16 Thinker weights and FP16 Flow.
-The reduced step counts and Turn's 50-frame Flow reference limit can affect
-quality. The tested configuration used 64 GiB per card.
+Turn allows up to 64 sequences on the Thinker and reserves 7 GiB of KV
+cache per rank. Include queue time for all 64 clients in the measurement.
+Duplex admits up to eight prefills per scheduling step. Both profiles use
+BF16 Thinker weights and four FP16 Flow steps. The reduced step count and
+Turn's 50-frame Flow reference limit can affect quality.
 
 ## Prepare an isolated checkout
 
 Run from the root of the checkout containing this recipe. Use a fresh
 destination and a separate Python environment for the integration. The
 second diff takes just the Thinker factory and its hybrid state from
-[#13228](https://github.com/vllm-project/vllm-omni/pull/13228). This avoids
-replacing the pinned Turn-aware vocoder with the standalone duplex backend.
+[#13228](https://github.com/vllm-project/vllm-omni/pull/13228) so the
+integration retains its own vocoder.
 
 ```bash
 set -eo pipefail
@@ -72,20 +69,30 @@ export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=4
 
 ## Validate and serve
 
-Expose the reserved cards as consecutive logical IDs starting at 0. Use a vllm-omni CLI
-installed for this integration. Set `MODEL_PATH` to the local checkpoint and
-select a YAML filename without its extension as `profile`. The session
-mode comes from the first part of the filename.
+Use the scheduler or container runtime to expose only the reserved pair
+as logical devices 0 and 1. Use a vllm-omni CLI installed for this integration.
+Set `MODEL_PATH` to the local checkpoint. Select `turn` for Seed-TTS or
+`duplex` for Omni-DuplexEval. Stop the first service before switching profiles.
 
 ```bash
+set -eo pipefail
+python - <<'PYTHON'
+import torch
+import torch_npu
+
+count = torch.npu.device_count()
+if count != 2:
+    raise SystemExit(f"Expected exactly two visible NPUs, got {count}")
+PYTHON
+
 python -m pytest -o addopts= -q --run-level core_model -m 'not cuda' \
   tests/engine/test_scheduler_ngram_adapter.py \
   tests/core/sched/test_pd_phase_rotation.py \
   tests/model_executor/models/minicpmo_4_5/test_streaming_audio_batch.py \
   tests/model_executor/models/minicpmo_5_5
 
-profile=turn-ngram
-export VLLM_OMNI_MINICPMO_5_5_SESSION_MODE="${profile%%-*}"
+profile=turn
+export VLLM_OMNI_MINICPMO_5_5_SESSION_MODE="$profile"
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
   --host 127.0.0.1 --port 24385 --deploy-config "$recipe/$profile.yaml" \
   --parallel-stage-init --stage-init-timeout 1600 --init-timeout 1850
@@ -95,14 +102,15 @@ The [source patch](910b2.patch) reuses the pinned vocoder's shared graph pool
 and the NPU exact-shape runner. It bounds causal Flow at 12 graphs and HiFT
 at 24. Variable final Flow chunks stay eager. Streaming audio capture uses
 the NPU runtime settings context to restore the internal format option.
-Duplex keeps each session in one replica group and permits twelve consecutive
-decode steps during contention. The scheduler regression also covers normal
-single-step rotation on 4.5 and on CUDA.
+Duplex permits up to twelve consecutive decode steps during contention.
+The scheduler regression also covers normal single-step rotation on 4.5
+and on CUDA.
 
-The Turn overlays reuse the existing Ascend scheduler Ngram proposer.
+The Turn Thinker reuses the existing Ascend scheduler Ngram proposer.
 The patch enables it for MiniCPM-o 5.5 on the NPU Turn Thinker only.
-Keep that stage synchronous. The Talker uses asynchronous scheduling
-with no speculative configuration. Its sampling temperature is 0.55.
+It proposes up to seven tokens at a time. Keep that stage synchronous.
+The Talker uses asynchronous scheduling with no speculative configuration.
+Its sampling temperature is 0.55.
 
 ## Workload and measurement boundaries
 
@@ -118,14 +126,12 @@ with no speculative configuration. Its sampling temperature is 0.55.
   and `assets/ref_audio_en.wav`. Warm up IDs 73 and 88 and the first 16 sessions.
   Use response aggregation and `mean_duplex_client_rtf` from client append to
   last received audio. Check input receipts and the latency tail separately.
-- Warm-up rows overlap the measured sets. These YAML files are snapshots
-  from that experiment. The packaged patch scopes the scheduling change
-  to NPU 5.5, uses the shared runtime settings helper and uses the PR's
-  model-state hook. The original full runs predate those packaging changes.
+- Warm-up rows overlap the measured sets. Rerun every measured request.
+  Use the same input order, prompts and pacing for comparisons.
 
-### Overlay experiments
+### Duplex benchmark
 
-With the `duplex-admit4` server running, use a second shell in the
+With the `duplex` server running, use a second shell in the
 integration environment. Set `MODEL_PATH` as above and `EVAL_JSONL` to a
 local manifest of the 120 IDs in the same order with accessible media.
 After warm-up, run the following measurement. The shared instruction can
@@ -150,9 +156,7 @@ vllm-omni bench serve --omni --backend openai-realtime-duplex \
   --result-dir "$out" --result-filename results.json
 ```
 
-The overlays describe experiments on the pinned integration. Compare complete
-runs with identical request settings, and report the number of cards. Measure
-inter-chunk latency across consecutive audio packets within each response.
+Measure inter-chunk latency across consecutive audio packets within each response.
 Include the final packet and exclude gaps between requests. Check this
 alongside first text and first audio latency, word error rate and speaker
 similarity. For duplex, measure correction accuracy and input receipts as well.
