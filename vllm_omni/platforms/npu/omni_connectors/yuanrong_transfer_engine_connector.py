@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import queue
 import socket
@@ -101,6 +101,8 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
         self._listener_ready = threading.Event()
         self._control_executor: ThreadPoolExecutor | None = None
         self._local_buffers: dict[str, Any] = {}
+        self._unread_chunks: dict[str, set[str]] = {}
+        self._claimed_buffers: set[str] = set()
         self._local_buffers_lock = threading.Lock()
         self._req_local = threading.local()
         self._worker_local = threading.local()
@@ -381,11 +383,15 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                 return False, 0, None
 
             with self._local_buffers_lock:
-                old_item = self._local_buffers.pop(put_key, None)
-                if old_item:
-                    _, _, old_holder, old_should_release, _, _ = old_item
-                    if old_should_release and isinstance(old_holder, ManagedBuffer):
-                        old_holder.release()
+                if put_key in self._claimed_buffers:
+                    if should_release_holder and isinstance(holder, ManagedBuffer):
+                        holder.release()
+                    self._metrics["errors"] += 1
+                    logger.warning("Rejecting duplicate put for claimed key: %s", put_key)
+                    return False, 0, None
+                if put_key in self._local_buffers:
+                    self._release_buffer_locked(put_key)
+                    logger.warning("Replaced duplicate put_key: %s", put_key)
                 self._local_buffers[put_key] = (
                     [src_addr],
                     [size],
@@ -394,6 +400,9 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                     is_fast_path,
                     _time_mod.monotonic(),
                 )
+                prefix = self._chunk_prefix(put_key)
+                if prefix is not None:
+                    self._unread_chunks.setdefault(prefix, set()).add(put_key)
 
             metadata = {
                 "source_host": self.host,
@@ -424,7 +433,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             if resp == INFO_NOT_FOUND:
                 return None
 
-            query_resp = msgspec.msgpack.decode(resp, type=QueryResponse)
+            query_resp: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
                 "source_host": host,
                 "source_port": port,
@@ -629,6 +638,37 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             recv_buffer.release()
             return None
 
+    @staticmethod
+    def _chunk_prefix(key: str) -> str | None:
+        """Parse <external_id>_<stage>_<chunk>@<stage>_<next> from the right."""
+        raw, _, route = key.rpartition("@")
+        source, _, target = route.partition("_")
+        prefix, _, chunk = raw.rpartition("_")
+        if not (source.isdecimal() and target.isdecimal() and chunk.isdecimal() and prefix.endswith(f"_{source}")):
+            return None
+        return f"{prefix}_"
+
+    def _forget_unread_locked(self, key: str) -> None:
+        prefix = self._chunk_prefix(key)
+        if prefix is not None and (keys := self._unread_chunks.get(prefix)):
+            keys.discard(key)
+            if not keys:
+                del self._unread_chunks[prefix]
+
+    def _release_buffer_locked(self, key: str) -> None:
+        _, _, holder, should_release, _, _ = self._local_buffers.pop(key)
+        self._claimed_buffers.discard(key)
+        if should_release and isinstance(holder, ManagedBuffer):
+            holder.release()
+
+    def cleanup_prefix(self, key_prefix: str) -> int:
+        """Retire unread chunks for one request and source stage, atomically with query claim."""
+        with self._local_buffers_lock:
+            keys = self._unread_chunks.pop(key_prefix, ())
+            for key in keys:
+                self._release_buffer_locked(key)
+            return len(keys)
+
     def cleanup(self, request_id: str, from_stage: str | None = None, to_stage: str | None = None) -> None:
         if (from_stage is None) != (to_stage is None):
             raise ValueError(
@@ -639,12 +679,9 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             request_id = self._make_key(request_id, from_stage, to_stage)
 
         with self._local_buffers_lock:
-            item = self._local_buffers.pop(request_id, None)
-            if not item:
-                return
-            _, _, holder, should_release, _, _ = item
-            if should_release and isinstance(holder, ManagedBuffer):
-                holder.release()
+            if request_id in self._local_buffers:
+                self._forget_unread_locked(request_id)
+                self._release_buffer_locked(request_id)
 
     def health(self) -> dict[str, Any]:
         if self._closed:
@@ -675,11 +712,10 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             self._control_executor.shutdown(wait=True, cancel_futures=False)
 
         with self._local_buffers_lock:
-            for _, item in list(self._local_buffers.items()):
-                _, _, holder, should_release, _, _ = item
-                if should_release and isinstance(holder, ManagedBuffer):
-                    holder.release()
-            self._local_buffers.clear()
+            for key in list(self._local_buffers):
+                self._release_buffer_locked(key)
+            self._unread_chunks.clear()
+            self._claimed_buffers.clear()
 
         cache: dict[str, zmq.Socket] = getattr(self._req_local, "cache", None)  # type: ignore[assignment]
         if cache:
@@ -719,10 +755,8 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
         with self._local_buffers_lock:
             stale_keys = [k for k, v in self._local_buffers.items() if now - v[5] > _BUFFER_TTL_SECONDS]
             for key in stale_keys:
-                item = self._local_buffers.pop(key)
-                _, _, holder, should_release, _, _ = item
-                if should_release and isinstance(holder, ManagedBuffer):
-                    holder.release()
+                self._forget_unread_locked(key)
+                self._release_buffer_locked(key)
                 logger.warning("TTL expired (%ss): cleaned up stale buffer for %s", _BUFFER_TTL_SECONDS, key)
 
     def _zmq_listener_loop(self) -> None:
@@ -774,6 +808,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                     if socket_obj in events:
                         frames = socket_obj.recv_multipart()
                         if len(frames) >= 2:
+                            assert self._control_executor is not None
                             self._control_executor.submit(
                                 self._handle_control_request,
                                 response_queue,
@@ -810,9 +845,12 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
 
     def _handle_query_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload: bytes) -> None:
         try:
-            query = msgspec.msgpack.decode(payload, type=QueryRequest)
+            query: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
             with self._local_buffers_lock:
                 item = self._local_buffers.get(query.request_id)
+                if item:
+                    self._forget_unread_locked(query.request_id)
+                    self._claimed_buffers.add(query.request_id)
 
             if not item:
                 response_queue.put((identity, INFO_NOT_FOUND))
@@ -835,7 +873,7 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
 
     def _handle_cleanup_request(self, response_queue: queue.Queue, notify_addr: str, identity, payload: bytes) -> None:
         try:
-            request = msgspec.msgpack.decode(payload, type=CleanupRequest)
+            request: CleanupRequest = msgspec.msgpack.decode(payload, type=CleanupRequest)
             self.cleanup(request.request_id)
             response_queue.put((identity, ACK_OK))
         except Exception as exc:
