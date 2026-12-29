@@ -13,6 +13,17 @@ from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize(("height", "width"), [(528, 528), (1024, 1168), (1168, 1024)])
+def test_checker_uses_model_coordinates_for_odd_grids(height: int, width: int):
+    from benchmarks.monokernel.qwen_image_21.check import target_rope
+
+    freqs = target_rope(height, width, 28, device="cpu")
+    h, w = height // 16, width // 16
+    assert freqs.shape == (h * w, 64)
+    corners = torch.tensor([[28, -(h - h // 2), -(w - w // 2)], [28, h // 2 - 1, w // 2 - 1]], dtype=torch.float32)
+    torch.testing.assert_close(freqs[[0, -1]][:, [0, 8, 36]], torch.polar(torch.ones_like(corners), corners))
+
+
 def _binding(m, p, device="meta"):
     binding = object.__new__(DecodePlan)
     binding.m = m

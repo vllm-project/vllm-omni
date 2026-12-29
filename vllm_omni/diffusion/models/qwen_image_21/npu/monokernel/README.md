@@ -40,13 +40,22 @@ share this workspace, from low to high addresses.
 The planner puts Q after the larger of the packed projection and FA
 scratch. Each KV panel holds `M + P` rows rounded up to 128, where P
 counts prefix tokens. The same offsets work for a partial final window.
+The first call to `q21_plan_v2` queries the metadata size. The second
+populates the metadata and returns the FA scratch size. The checker uses
+1024 × 1152 for exactly one projection window and 1024 × 1168 for a
+64-row tail. It uses the model's RoPE coordinates for odd grid sizes.
+
 Windowing keeps attention global. Full Q, KV and attention output still
 scale with the sequence length. Prefix caches, model weights and VAE
 memory are separate from this workspace.
 
 For untiled VAE decode, the pipeline checks free and reusable allocator
 memory against an estimate based on the output area, batch size and
-channels of the last upsampling block. If space is tight it drops the
+channels of the last upsampling block. The VAE interpolates in FP32.
+The estimate allows four FP32 feature maps for the interpolation,
+residuals, convolution scratch and allocator rounding. With 288 channels
+and a single 2048 × 2048 image this works out to 18 GiB.
+If space is tight it drops the
 13 GiB of packed projections before decoding the image. The original
 weights remain resident. The next eligible decode repacks them once.
 This estimate cannot guarantee that the request fits. Use
@@ -139,7 +148,7 @@ The exchange can return an NCDHW tensor. Only that case needs a fresh
 | `split` | Omni parallel attention | 64 |
 | `bridge` | Omni parallel attention | 33 |
 | `packed` | One QKV all-to-all, NPU FA and one reverse exchange per layer | 33 |
-| `overlap` | Two asynchronous groups of heads per layer | 33 |
+| `overlap` (layer benchmark only) | Two asynchronous groups of heads per layer | 33 |
 
 The count excludes attention, layout operations and communication. The
 bridge writes the rounded residual and reuses it in UB for the next norm.
@@ -155,9 +164,10 @@ depends on HCCL, the stream implementation and tensor sizes.
 The packed paths require unmasked strict Ulysses with evenly divisible heads.
 On two or four devices with strict Ulysses, the default
 `--ulysses-overlap-chunks 0` selects one packed exchange without chunk
-overlap. A value of 2 selects two equal head chunks. Explicit
-`ulysses_overlap_chunk_sizes`, other chunk counts and other supported SP
-layouts delegate attention to the Omni backend in bridge mode.
+overlap. Any nonzero chunk count or explicit `ulysses_overlap_chunk_sizes`
+selects `bridge`. Omni attention then owns the per-peer size threshold,
+joint KV checks, first-use cross-rank equality check and fallback to the
+standard exchange. Other supported SP layouts also use `bridge`.
 Enable `mask_sp_padding` in the parallel config
 to mask synthetic rows when a target does not divide evenly. Ring uses the
 existing Omni backend and requires support for the attention operation

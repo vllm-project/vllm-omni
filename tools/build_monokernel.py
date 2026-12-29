@@ -18,7 +18,6 @@ TARGETS = {
 
 
 def resolve_arch(arch: str | None = None) -> str:
-    # setup.py runs before vllm_omni can be imported in an isolated build.
     registry = runpy.run_path(str(ROOT / "vllm_omni/platforms/npu/monokernel/arch/registry.py"))
     target = arch or os.getenv("VLLM_OMNI_MONOKERNEL_ARCH")
     return registry["require_arch"](target) if target else registry["detect_arch"]()

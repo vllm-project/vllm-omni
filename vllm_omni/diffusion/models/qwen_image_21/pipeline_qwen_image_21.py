@@ -1194,10 +1194,6 @@ class QwenImage21Pipeline(
         executor = getattr(self.transformer, "_monokernel", None)
         if executor is None or self.vae.use_tiling:
             return
-        # The final upsampler interpolates in FP32 before casting back to BF16.
-        # A 2048-square decode on 910B2 needed up to 16.5 GiB beyond the live
-        # weights. Allow four FP32 feature maps (18 GiB for 288 channels)
-        # for interpolation, residuals, convolution scratch and allocator rounding.
         channels = self.vae.decoder.up_blocks[-2].out_dim
         headroom = 4 * latents.shape[0] * height * width * channels * torch.float32.itemsize
         device = latents.device

@@ -47,7 +47,6 @@ extern "C" CATLASS_GLOBAL void q21_sp(uint64_t ffts, uint32_t m, uint32_t phase,
                       q + 2 * slab, phase == Bridge, peers, chunks);
 }
 
-// Query metadata bytes first, then populate metadata and return the FA scratch bytes.
 extern "C" uint64_t q21_plan_v2(uint32_t m, uint32_t p, void *data, uint32_t *windowRows) {
     *windowRows = m < WindowRows ? m : WindowRows;
     const uint32_t pages = page_count(m + p);

@@ -13,7 +13,6 @@ using namespace omni::npu;
 constexpr uint32_t Heads = 32;
 constexpr uint32_t H = Heads * 128;
 constexpr uint32_t Expansion = 3;
-// Reuse projection scratch at the existing Cube/Vector drain boundary.
 constexpr uint32_t WindowRows = kGroup * CurrentArch::DrainGroups;
 static_assert(WindowRows > 0);
 struct Meta {
@@ -77,7 +76,6 @@ CATLASS_DEVICE void pre_attention(uint32_t m, uint32_t p, GM_ADDR x, GM_ADDR wQk
         if (p)
             output.copy_prefix();
     }
-    // Recycle only the packed projection. FA and SP still see every target row.
     for (uint32_t start = 0; start < m; start += WindowRows) {
         const uint32_t rows = m - start < WindowRows ? m - start : WindowRows;
         output.start = start;
@@ -90,8 +88,6 @@ CATLASS_DEVICE void pre_attention(uint32_t m, uint32_t p, GM_ADDR x, GM_ADDR wQk
 CATLASS_DEVICE void post_attention(uint32_t m, GM_ADDR x, GM_ADDR attn, GM_ADDR wOut, GM_ADDR wGate,
                                    GM_ADDR wUp, GM_ADDR wDown, GM_ADDR gate1, GM_ADDR scale2, GM_ADDR gate2,
                                    GM_ADDR h, GM_ADDR y, GM_ADDR nextScale) {
-    // Preserve all M attention rows (and, for SP bridge, the next normalized input).
-    // Projection, gate and up need only one window at a time.
     GM_ADDR gate = h + uint64_t(m) * H * sizeof(BF);
     for (uint32_t start = 0; start < m; start += WindowRows) {
         const uint32_t rows = m - start < WindowRows ? m - start : WindowRows;

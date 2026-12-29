@@ -36,20 +36,15 @@ def load_weights(root: Path, layer: int) -> BlockWeights:
     )
 
 
-def target_rope(height, width, prefix):
-    """Target rows for one image preceded by text, matching QwenImage21Rope."""
+def target_rope(height: int, width: int, prefix: int, *, device: str = "npu") -> torch.Tensor:
+    """Use the model's target rows for one image preceded by text."""
+    from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Rope
+
     h, w = height // 16, width // 16
-    positions = (
-        torch.full((h * w,), prefix),
-        torch.arange(h).repeat_interleave(w) - h // 2,
-        torch.arange(w).repeat(h) - w // 2,
-    )
-    phases = []
-    for pos, dim in zip(positions, (16, 56, 56), strict=True):
-        inv = 1.0 / torch.pow(10000, torch.arange(0, dim, 2).float() / dim)
-        phases.append(torch.outer(pos, inv))
-    phase = torch.cat(phases, dim=-1)
-    return torch.polar(torch.ones_like(phase), phase).to("npu")
+    rope = QwenImage21Rope(theta=10000, axes_dim=[16, 56, 56])
+    cpu = torch.device("cpu")
+    image_mask = torch.arange(prefix + h * w, device=cpu) >= prefix
+    return rope([(1, h, w)], image_mask, cpu)[prefix:].to(device)
 
 
 def reference(x, weights, modulation, freqs, prefix_k, prefix_v):
@@ -117,8 +112,8 @@ def main():
         (768, 1024, 57),
         (1024, 768, 57),
         (1024, 1024, 256),
-        (1024, 1152, 28),  # exactly one A2 projection window
-        (1024, 1168, 28),  # short tail after a full window
+        (1024, 1152, 28),
+        (1024, 1168, 28),
         (1024, 1536, 91),
         (1536, 1536, 4128),
         (2048, 2048, 28),

@@ -88,7 +88,6 @@ class CatlassExecutor:
         if parallel.sequence_parallel_size == 1:
             return "single" if metadata is None else None
         peers = parallel.ulysses_degree
-        chunks = parallel.ulysses_overlap_chunks
         if (
             metadata is not None
             or parallel.ring_degree > 1
@@ -96,10 +95,10 @@ class CatlassExecutor:
             or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
             or peers not in (2, 4)
             or self._custom_chunks
-            or chunks not in (0, 2)
+            or parallel.ulysses_overlap_chunks != 0
         ):
             return "bridge"
-        return "overlap" if chunks == 2 else "packed"
+        return "packed"
 
     def _run(self, mode, blocks, x, freqs, modulation, cache, branch, metadata, geometry, parallel):
         prefixes = [(entry[branch]["key"], entry[branch]["value"]) for entry in cache]

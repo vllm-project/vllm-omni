@@ -94,15 +94,23 @@ def test_model_routing_preserves_unsupported_paths():
     assert stack._select(sp, x, None, 41) == "packed"
     x.shape = (1, 2048, 4096)
     assert stack._select(sp, x, None, 41) == "packed"
-    sp.ulysses_overlap_chunks = 4
-    assert stack._select(sp, x, None, 41) == "bridge"
-    sp.ulysses_overlap_chunks = 2
-    assert stack._select(sp, x, None, 41) == "overlap"
     custom = CatlassExecutor(chunk_sizes=[6, 10])
     assert custom._select(sp, x, None, 41) == "bridge"
     assert stack._select(sp, x, object(), 41) == "bridge"
     sp.ulysses_a2a_backend = "copy_engine"
     assert stack._select(sp, x, None, 41) == "bridge"
+
+
+@pytest.mark.parametrize("peers", [2, 4])
+@pytest.mark.parametrize("rows", [512, 4096])
+@pytest.mark.parametrize("chunks", [2, 4])
+@torch.inference_mode()
+def test_chunked_ulysses_keeps_omni_attention_guards(peers: int, rows: int, chunks: int):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    sp = DiffusionParallelConfig(ulysses_degree=peers, ulysses_overlap_chunks=chunks)
+    x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(1, rows, 4096))
+    assert CatlassExecutor()._select(sp, x, None, 28) == "bridge"
 
 
 def test_disabled_and_named_plan_selection():

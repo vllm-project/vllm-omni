@@ -5,7 +5,6 @@
 Keep this module usable in an isolated wheel build without importing vLLM or torch.
 """
 
-# Supported Cube grids, largest first. Each Cube needs two Vector cores.
 GRIDS = {"2201": (24, 20)}
 
 

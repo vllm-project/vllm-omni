@@ -15,7 +15,7 @@ HEADS = 32
 HEAD_DIM = 128
 HIDDEN = HEADS * HEAD_DIM
 INTERMEDIATE = 3 * HIDDEN
-ROW_BYTES = HIDDEN * 2  # BF16
+ROW_BYTES = HIDDEN * torch.bfloat16.itemsize
 MAX_TOKENS = 131072
 
 
@@ -58,13 +58,10 @@ class DecodePlan(MonoKernelPlan):
         m, total = self.m, self.m + self.p
         if not 0 < window <= m:
             raise ValueError(f"invalid projection window {window} for {m} tokens")
-        # Post uses M attention rows plus two 3H FFN panels. SP owns separate QKV.
         post_rows = m + 6 * window
         if sp:
             self.reserve(post_rows * ROW_BYTES)
             return
-        # FA reuses the dead packed QKV projection. Keep Q and paged KV live
-        # outside both scratch regions until the entire attention launch finishes.
         padded = (total + 127) // 128 * 128
         q_start = m + max(3 * window, (fa_bytes + ROW_BYTES - 1) // ROW_BYTES)
         self.reserve(max(post_rows, q_start + m + 2 * padded) * ROW_BYTES)

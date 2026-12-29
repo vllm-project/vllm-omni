@@ -50,7 +50,6 @@ class BuildMonoKernels(build_ext):
         _monokernel_builder()["build_monokernel"](ext.name, output)
 
     def copy_extensions_to_source(self) -> None:
-        # Editable installs copy into a generated architecture directory.
         for ext in self.extensions:
             Path(self.get_ext_fullpath(ext.name)).parent.mkdir(parents=True, exist_ok=True)
         super().copy_extensions_to_source()
