@@ -286,6 +286,7 @@ class UlyssesParallelAttention:
             else 1
         )
         if ulysses_a2a_permute:
+            from vllm_omni.diffusion.distributed import parallel_state
             from vllm_omni.diffusion.distributed.a2a_permute import (
                 ensure_a2a_permute_available,
                 validate_a2a_permute_config,
@@ -295,6 +296,8 @@ class UlyssesParallelAttention:
                 ulysses_degree=sp_group.ulysses_world_size,
                 ring_degree=sp_group.ring_world_size,
                 allgather_degree=sp_group.allgather_world_size,
+                pipeline_parallel_size=parallel_state._PP.world_size if parallel_state._PP is not None else 1,
+                data_parallel_size=parallel_state._DP.world_size if parallel_state._DP is not None else 1,
                 scatter_idx=scatter_idx,
                 gather_idx=gather_idx,
             )

@@ -94,14 +94,23 @@ def build_parallel_attention_strategy(
     ulysses_a2a_backend = getattr(p, "ulysses_a2a_backend", AUTO)
     ulysses_a2a_permute = ulysses_a2a_backend == COPY_ENGINE
     if ulysses_a2a_permute:
+        from vllm_omni.diffusion.distributed import parallel_state
         from vllm_omni.diffusion.distributed.a2a_permute import validate_a2a_permute_config
 
+        pp_size = getattr(p, "pipeline_parallel_size", 1)
+        if parallel_state._PP is not None and parallel_state._PP.world_size != 1:
+            pp_size = parallel_state._PP.world_size
+        dp_size = getattr(p, "data_parallel_size", None) or 1
+        if parallel_state._DP is not None and parallel_state._DP.world_size != 1:
+            dp_size = parallel_state._DP.world_size
         validate_a2a_permute_config(
             enforce_eager=getattr(cfg, "enforce_eager", False),
             ulysses_mode=ulysses_mode,
             ulysses_degree=ulysses_degree,
             ring_degree=ring_degree,
             allgather_degree=allgather_degree,
+            pipeline_parallel_size=pp_size,
+            data_parallel_size=dp_size,
             scatter_idx=scatter_idx,
             gather_idx=gather_idx,
         )

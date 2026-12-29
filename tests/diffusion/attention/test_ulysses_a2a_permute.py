@@ -4,6 +4,7 @@
 import ctypes
 import math
 import threading
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -202,6 +203,7 @@ def test_qkv_views_survive_gate_exchange_and_output_is_copied_out(monkeypatch):
 
     heads = shape[2] // world_size
     for rank, outputs in enumerate(results):
+        assert outputs is not None
         for output, name in zip(outputs, ("query", "key", "value", "gate")):
             expected = torch.cat([x[name][:, :, rank * heads : (rank + 1) * heads] for x in inputs], dim=1)
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
@@ -212,10 +214,12 @@ def test_qkv_views_survive_gate_exchange_and_output_is_copied_out(monkeypatch):
     "overrides, message",
     [
         ({"enforce_eager": False}, "enforce_eager"),
-        ({"ulysses_mode": "advanced_uaa"}, "strict, pure Ulysses"),
-        ({"ring_degree": 2}, "strict, pure Ulysses"),
-        ({"allgather_degree": 2}, "strict, pure Ulysses"),
-        ({"ulysses_degree": 1}, "strict, pure Ulysses"),
+        ({"pipeline_parallel_size": 2}, "pipeline_parallel_size = 1"),
+        ({"data_parallel_size": 2}, "data_parallel_size = 1"),
+        ({"ulysses_mode": "advanced_uaa"}, "strict Ulysses without Ring"),
+        ({"ring_degree": 2}, "strict Ulysses without Ring"),
+        ({"allgather_degree": 0}, "strict Ulysses without Ring"),
+        ({"ulysses_degree": 1}, "strict Ulysses without Ring"),
         ({"scatter_idx": 1}, "scatter_idx=2, gather_idx=1"),
         ({"gather_idx": 2}, "scatter_idx=2, gather_idx=1"),
     ],
@@ -237,12 +241,118 @@ def test_npu_backend_rejects_unsupported_config(monkeypatch, overrides, message)
         factory.build_parallel_attention_strategy(scatter_idx=scatter_idx, gather_idx=gather_idx, use_sync=False)
 
 
+@dataclass(slots=True)
+class _FakeNpuPlatform:
+    def is_npu(self) -> bool:
+        return True
+
+
+@dataclass(slots=True)
+class _FakeDiffusionConfig:
+    parallel_config: object
+    enforce_eager: bool = True
+
+
+@dataclass(slots=True)
+class _FakeForwardContext:
+    omni_diffusion_config: _FakeDiffusionConfig
+
+
+@dataclass(slots=True)
+class _FakeCoordinator:
+    world_size: int
+
+
+@dataclass(slots=True)
+class _FakeSPGroup:
+    ulysses_group: object
+    ulysses_world_size: int
+    ring_world_size: int
+    allgather_world_size: int
+    allgather_group: object = None
+    ulysses_rank: int = 0
+    allgather_rank: int = 0
+
+
+def test_npu_backend_accepts_ulysses_allgather_kv(monkeypatch):
+    from vllm_omni.diffusion.attention.parallel.ulysses_allgather import UlyssesAllGatherKVParallelAttention
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    config = _FakeDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(
+            ulysses_a2a_backend="copy_engine",
+            ulysses_degree=2,
+            ring_degree=1,
+            allgather_degree=2,
+            ulysses_mode="strict",
+        ),
+        enforce_eager=True,
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(a2a_permute, "current_omni_platform", _FakeNpuPlatform())
+    monkeypatch.setattr(a2a_permute, "ensure_a2a_permute_available", lambda: calls.append("ensured"))
+    monkeypatch.setattr(factory, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(factory, "get_forward_context", lambda: _FakeForwardContext(omni_diffusion_config=config))
+    sp_group = _FakeSPGroup(
+        ulysses_group=object(),
+        ulysses_world_size=2,
+        ring_world_size=1,
+        allgather_world_size=2,
+        allgather_group=object(),
+    )
+    monkeypatch.setattr(factory, "get_sp_group", lambda: sp_group)
+    monkeypatch.setattr(factory, "get_sequence_parallel_world_size", lambda: 4)
+
+    strategy = factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+    assert isinstance(strategy, UlyssesAllGatherKVParallelAttention)
+    assert strategy._ulysses._ulysses_a2a_permute is True
+    assert calls == ["ensured"]
+
+
+@pytest.mark.parametrize(
+    "attr, match",
+    [
+        ("_PP", "pipeline_parallel_size = 1"),
+        ("_DP", "data_parallel_size = 1"),
+    ],
+)
+def test_npu_factory_and_direct_strategy_reject_initialized_pp_dp(monkeypatch, attr, match):
+    from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    monkeypatch.setattr(a2a_permute, "current_omni_platform", _FakeNpuPlatform())
+    monkeypatch.setattr(parallel_state, attr, _FakeCoordinator(world_size=2))
+    config = _FakeDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(
+            ulysses_a2a_backend="copy_engine",
+            ulysses_degree=2,
+            ring_degree=1,
+            allgather_degree=1,
+            ulysses_mode="strict",
+        ),
+        enforce_eager=True,
+    )
+    monkeypatch.setattr(factory, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(factory, "get_forward_context", lambda: _FakeForwardContext(omni_diffusion_config=config))
+    with pytest.raises(ValueError, match=match):
+        factory.build_parallel_attention_strategy(scatter_idx=2, gather_idx=1, use_sync=False)
+
+    sp_group = _FakeSPGroup(
+        ulysses_group=object(),
+        ulysses_world_size=2,
+        ring_world_size=1,
+        allgather_world_size=1,
+    )
+    with pytest.raises(ValueError, match=match):
+        UlyssesParallelAttention(sp_group, scatter_idx=2, gather_idx=1, use_sync=False, ulysses_a2a_permute=True)
+
+
 @pytest.mark.parametrize(
     "ulysses_size, ring_size, allgather_size, scatter_idx, gather_idx, message",
     [
-        (1, 1, 1, 2, 1, "strict, pure Ulysses"),
-        (2, 2, 1, 2, 1, "strict, pure Ulysses"),
-        (2, 1, 2, 2, 1, "strict, pure Ulysses"),
+        (1, 1, 1, 2, 1, "strict Ulysses without Ring"),
+        (2, 2, 1, 2, 1, "strict Ulysses without Ring"),
         (2, 1, 1, 1, 1, "scatter_idx=2, gather_idx=1"),
         (2, 1, 1, 2, 2, "scatter_idx=2, gather_idx=1"),
     ],
@@ -264,6 +374,21 @@ def test_direct_npu_strategy_validates_initialized_groups(
     )
     with pytest.raises(ValueError, match=message):
         ulysses.UlyssesParallelAttention(group, scatter_idx, gather_idx, False, ulysses_a2a_permute=True)
+
+
+def test_direct_npu_strategy_accepts_allgather_group(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(a2a_permute, "current_omni_platform", _FakeNpuPlatform())
+    monkeypatch.setattr(a2a_permute, "ensure_a2a_permute_available", lambda: calls.append("ensured"))
+    group = _FakeSPGroup(
+        ulysses_group=object(),
+        ulysses_world_size=2,
+        ring_world_size=1,
+        allgather_world_size=2,
+    )
+    strategy = ulysses.UlyssesParallelAttention(group, 2, 1, False, ulysses_a2a_permute=True)
+    assert strategy._ulysses_a2a_permute is True
+    assert calls == ["ensured"]
 
 
 def test_npu_strategy_checks_each_forward_context_mode(monkeypatch):

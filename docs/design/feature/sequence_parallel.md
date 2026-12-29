@@ -54,17 +54,52 @@ loads the runtime from the installed `cann-shmem` wheel, or from the loader
 search path for a separately installed `libshmem.so`. Triton uses its normal
 JIT toolchain; no repository C++/AscendC extension is built.
 
-The backend requires eager execution, strict Ulysses, `ulysses_degree > 1`,
-`ring_degree = 1`, `allgather_degree = 1`, and a Ulysses group containing all
-WORLD ranks in the same order within one HCCS domain. Every rank must issue
-matching exchanges on one stream. A publication barrier precedes peer reads
-and a reuse barrier follows them. Outputs own their storage; one growable staging workspace is reused
-across layers. Worker shutdown must clear it collectively before destroying
-the process group.
+The backend requires eager execution, strict Ulysses (`ulysses_mode='strict'`),
+`ulysses_degree > 1`, `ring_degree = 1`, `allgather_degree >= 1`,
+`pipeline_parallel_size = 1`, `data_parallel_size = 1`, and a Ulysses group
+with a strictly ascending constant-stride rank layout within one HCCS domain.
+Full-WORLD Ulysses and composed multi-dimensional topologies — `CFG × Ulysses`,
+`TP × Ulysses` (strided subgroups), and `Ulysses × AllGather-KV` — are
+supported. Pipeline parallelism (`PP > 1`) and data parallelism (`DP > 1`) are
+rejected up front because TorchNPU's NPUSHMEM allocator (`symm_mem.empty`) is
+WORLD-collective.
 
-The NPU attention factory rejects Ulysses × AllGather-KV when this option is
-enabled: its Ulysses subgroup cannot use the runtime's WORLD-wide barriers.
-The same topology remains available through the standard communication path.
+Each subgroup binds its own SHMEM team via `aclshmem_team_split_strided` and
+synchronizes on its active NPU stream with `aclshmemx_barrier_on_stream`
+(full-WORLD workspaces keep `aclshmemx_barrier_all_on_stream`), so disjoint
+subgroups execute steady-state cached exchanges independently without
+cross-group blocking. SHMEM team handles are cached per
+`(device, (pe_start, pe_stride, pe_size))` rather than destroyed on workspace
+growth or reset because `cann-shmem` recycles destroyed team slots without
+resetting their device-side sync counters. Every rank in a Ulysses group must
+issue matching exchanges on one stream. A publication barrier precedes peer
+reads and a reuse barrier follows them. Outputs own their storage; one staging
+workspace per `(device, group_name)` is reused across layers. Equal-shape
+grouped QKV forward exchanges always stage into an interleaved `[B, S, 3, H, D]`
+layout independent of per-rank input strides (a single copy for packed views and
+view-wise copies into unbound staging views otherwise), while unequal-head GQA
+uses separate concatenated Q/K/V staging. Local preflight precedes collective
+workspace setup. Once the workspace exists, input validation remains recoverable
+and zero-token exchanges skip the data-transfer barriers; a cold zero-token call
+still participates in collective workspace setup with sibling ranks. Once
+collective initialization, nonempty exchange preparation or synchronization,
+subgroup HCCL overflow, or teardown starts, failures retain active or partial
+symmetric storage until process exit, block standalone retries or barrier
+replay, and raise `DistributedExecutionError` so the worker group exits cleanly.
+Because
+`symm_mem.empty` (`aclshmem_malloc`) is WORLD-collective, initial subgroup
+workspace creation synchronizes capacity across `WORLD` (`ReduceOp.MAX`), and
+all `WORLD` ranks must reach initial allocation and shutdown cleanup
+(`clear_ulysses_symmetric_memory_workspace`) in lockstep before destroying
+process groups. Full-WORLD workspaces grow dynamically on larger requests; for subgroups,
+workspace capacity is sized from the `WORLD` maximum of the first exchange
+after initialization (or after a collective `clear_a2a_permute_workspaces()` at
+a `WORLD` boundary), so if every rank's leading exchange fits within `64 MiB` —
+such as a single `gate_compress` tensor or a zero-token prefill — capacity
+stays at the `64 MiB` floor. Post-init subgroup exchanges exceeding the active
+workspace capacity do not enter an uncoordinated `WORLD` reallocation and
+instead run subgroup-local HCCL `all_to_all_4D` (with a one-time warning) to
+avoid deadlocking sibling subgroups.
 
 ### NPU chunked HCCL overlap
 
