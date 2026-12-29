@@ -328,3 +328,203 @@ def test_mhmoe_projection_routing_and_chunk_parity(monkeypatch):
     refilled = layer(x, ctx)
     assert not torch.equal(expected, refilled)
     assert (actual.float() - refilled.float()).norm() / refilled.float().norm() < 0.015
+
+
+@pytest.mark.parametrize(("rows", "valid", "heads"), [(137, 137, 8), (145, 137, 8), (64, 0, 8), (129, 121, 16)])
+@pytest.mark.parametrize("cap_bytes", [1, 16384, model._NPU_SCALE_CHUNK_BYTES])
+@torch.inference_mode()
+def test_scale_sink_npu_chunked_bit_exact(monkeypatch, rows, valid, heads, cap_bytes):
+    dim = 128
+    q = torch.empty(rows, heads, dim, dtype=torch.bfloat16, device="npu")
+    out = torch.randn(valid, heads, dim, dtype=torch.bfloat16, device="npu")
+    lse = torch.randn(heads, valid, dtype=torch.float32, device="npu")
+    sinks = torch.linspace(-5, 9, heads, dtype=torch.float32, device="npu")
+
+    weight = torch.sigmoid(lse.float().T - sinks.float())
+    expected = (out.float() * weight[..., None]).to(q.dtype)
+    if valid < rows:
+        expected = torch.cat([expected, expected.new_zeros(rows - valid, heads, dim)])
+
+    calls = 0
+    orig_scale = model._scale_rows_chunked
+
+    def spy_scale(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_scale(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_NPU_SCALE_CHUNK_BYTES", cap_bytes)
+    monkeypatch.setattr(model, "_scale_rows_chunked", spy_scale)
+    for deterministic in ("0", "1"):
+        monkeypatch.setenv("MAGI2_DETERMINISTIC", deterministic)
+        actual = model._scale_sink(out, lse, sinks, q)
+        assert torch.equal(actual.contiguous().view(torch.int16), expected.contiguous().view(torch.int16))
+    assert calls == 2
+
+
+@torch.inference_mode()
+def test_scale_sink_npu_bounds_peak_memory(monkeypatch):
+    rows, valid, heads, dim = 65536, 65000, 8, 128
+    q = torch.empty(rows, heads, dim, dtype=torch.bfloat16, device="npu")
+    out = torch.randn(valid, heads, dim, dtype=torch.bfloat16, device="npu")
+    lse = torch.randn(heads, valid, dtype=torch.float32, device="npu")
+    sinks = torch.randn(heads, dtype=torch.float32, device="npu")
+
+    def measure(*, use_eager_fallback: bool) -> tuple[torch.Tensor, int]:
+        with monkeypatch.context() as patch:
+            if use_eager_fallback:
+                patch.setattr(torch.compiler, "is_compiling", lambda: True)
+            torch.npu.synchronize()
+            torch.npu.empty_cache()
+            torch.npu.reset_peak_memory_stats()
+            base = torch.npu.memory_allocated()
+            res = model._scale_sink(out, lse, sinks, q)
+            torch.npu.synchronize()
+            return res, torch.npu.max_memory_allocated() - base
+
+    unchunked, peak_unchunked = measure(use_eager_fallback=True)
+    chunked, peak_chunked = measure(use_eager_fallback=False)
+    assert torch.equal(chunked.contiguous().view(torch.int16), unchunked.contiguous().view(torch.int16))
+    # Eager allocates full FP32 intermediates + cat buffer (~510 MiB); 64 MiB chunks save >200 MiB.
+    assert peak_unchunked - peak_chunked > (200 << 20)
+
+
+@pytest.mark.parametrize("rows", [1, 137])
+@pytest.mark.parametrize("cap_bytes", [1, 32768, model._NPU_SCALE_CHUNK_BYTES])
+@torch.inference_mode()
+def test_attention_output_npu_chunked_bit_exact(monkeypatch, rows, cap_bytes):
+    cfg = model.Magi2Config(hidden_size=256, head_dim=32, num_heads_q=8, num_heads_kv=2)
+    attention = model.Magi2Attention(cfg, num_modality=3).npu()
+    for p in attention.parameters():
+        p.normal_(0, 0.02)
+    modalities = torch.randint(0, 3, (rows,), device="npu")
+    ctx = model.ForwardContext(modalities, rows, [rows])
+    out = torch.randn(rows, cfg.num_heads_q, cfg.head_dim, dtype=torch.bfloat16, device="npu")
+    gate = torch.randn(rows, cfg.num_heads_q, dtype=torch.float32, device="npu")
+
+    gate_sig = torch.sigmoid(gate).view(rows, cfg.num_heads_q).float()
+    expected = attention.linear_proj((out[ctx.perm].float() * gate_sig[..., None]).flatten(1).bfloat16(), ctx.sizes)
+
+    calls = 0
+    orig_scale = model._scale_rows_chunked
+
+    def spy_scale(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_scale(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_NPU_SCALE_CHUNK_BYTES", cap_bytes)
+    monkeypatch.setattr(model, "_scale_rows_chunked", spy_scale)
+    for deterministic in ("0", "1"):
+        monkeypatch.setenv("MAGI2_DETERMINISTIC", deterministic)
+        actual = attention._output(out, gate, ctx)
+        assert torch.equal(actual.contiguous().view(torch.int16), expected.contiguous().view(torch.int16))
+    assert calls == 2
+
+
+@torch.inference_mode()
+def test_attention_output_npu_bounds_peak_memory(monkeypatch):
+    rows, heads, dim = 16384, 64, 128
+    cfg = model.Magi2Config(hidden_size=heads * dim, head_dim=dim, num_heads_q=heads, num_heads_kv=8)
+    with torch.device("meta"):
+        attention = model.Magi2Attention(cfg, num_modality=1)
+    monkeypatch.setattr(attention.linear_proj, "forward", lambda tensor, _sizes: tensor)
+    out = torch.randn(rows, heads, dim, dtype=torch.bfloat16, device="npu")
+    gate = torch.randn(rows, heads, dtype=torch.float32, device="npu")
+    ctx = model.ForwardContext(torch.randint(0, 3, (rows,), device="npu"), rows, [rows])
+
+    def measure(*, use_eager_fallback: bool) -> tuple[torch.Tensor, int]:
+        with monkeypatch.context() as patch:
+            if use_eager_fallback:
+                patch.setattr(torch.compiler, "is_compiling", lambda: True)
+            torch.npu.synchronize()
+            torch.npu.empty_cache()
+            torch.npu.reset_peak_memory_stats()
+            base = torch.npu.memory_allocated()
+            res = attention._output(out, gate, ctx)
+            torch.npu.synchronize()
+            return res, torch.npu.max_memory_allocated() - base
+
+    unchunked, peak_unchunked = measure(use_eager_fallback=True)
+    chunked, peak_chunked = measure(use_eager_fallback=False)
+    assert torch.equal(chunked.contiguous().view(torch.int16), unchunked.contiguous().view(torch.int16))
+    # Eager materializes full gathered BF16 + FP32 copies (~1 GiB); 64 MiB chunks save >500 MiB.
+    assert peak_unchunked - peak_chunked > (500 << 20)
+
+
+@torch.inference_mode()
+def test_post_adapter_npu_chunks_bit_exact(monkeypatch):
+    cfg = model.Magi2Config(hidden_size=128, video_in_channels=48, audio_in_channels=64)
+    adapter = model.Magi2PostAdapter(cfg).npu()
+    for p in adapter.parameters():
+        p.normal_(0, 0.02)
+
+    n_vid, n_aud, n_txt = 137, 73, 19
+    total = n_vid + n_aud + n_txt
+    modalities = torch.tensor([0] * n_vid + [1] * n_aud + [2] * n_txt, device="npu")
+    modalities = modalities[torch.randperm(total, device="npu")]
+    ctx = model.ForwardContext(modalities, total, [total])
+    x = torch.randn(total, cfg.virtual_width, dtype=torch.bfloat16, device="npu")
+
+    total_mem = model.current_omni_platform.get_device_total_memory(x.get_device())
+    assert model._use_post_adapter_row_chunk(x) == (total_mem < (200 << 30))
+    assert not model._use_post_adapter_row_chunk(x.cpu())
+    with monkeypatch.context() as patch:
+        patch.setattr(model.current_omni_platform, "get_device_total_memory", lambda _dev: 200 << 30)
+        assert not model._use_post_adapter_row_chunk(x)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "_use_post_adapter_row_chunk", lambda _rows: False)
+        expected = adapter(x, ctx)
+
+    seen_chunks: list[int] = []
+    orig_rms_norm = model.rms_norm
+
+    def spy_rms_norm(rows, *args, **kwargs):
+        seen_chunks.append(rows.shape[0])
+        return orig_rms_norm(rows, *args, **kwargs)
+
+    monkeypatch.setattr(model.current_omni_platform, "get_device_total_memory", lambda _dev: 64 << 30)
+    monkeypatch.setattr(model, "_POST_ADAPTER_ROW_CHUNK", 64)
+    monkeypatch.setattr(model, "rms_norm", spy_rms_norm)
+    actual = adapter(x, ctx)
+
+    assert seen_chunks == [64, 64, 9, 64, 9]
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+@torch.inference_mode()
+def test_post_adapter_npu_bounds_peak_memory(monkeypatch):
+    cfg = model.Magi2Config()
+    adapter = model.Magi2PostAdapter(cfg).npu()
+    for p in adapter.parameters():
+        p.normal_(0, 0.02)
+
+    n_vid, n_aud = 20480, 1024
+    total = n_vid + n_aud
+    modalities = torch.cat(
+        [
+            torch.zeros(n_vid, dtype=torch.long, device="npu"),
+            torch.ones(n_aud, dtype=torch.long, device="npu"),
+        ]
+    )
+    ctx = model.ForwardContext(modalities, total, [total])
+    x = torch.randn(total, cfg.virtual_width, dtype=torch.bfloat16, device="npu")
+
+    def measure(chunk_enabled: bool) -> tuple[torch.Tensor, int]:
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_use_post_adapter_row_chunk", lambda _rows: chunk_enabled)
+            patch.setattr(model, "_POST_ADAPTER_ROW_CHUNK", 4096)
+            torch.npu.synchronize()
+            torch.npu.empty_cache()
+            torch.npu.reset_peak_memory_stats()
+            base = torch.npu.memory_allocated()
+            res = adapter(x, ctx)
+            torch.npu.synchronize()
+            return res, torch.npu.max_memory_allocated() - base
+
+    unchunked, peak_unchunked = measure(False)
+    chunked, peak_chunked = measure(True)
+    torch.testing.assert_close(chunked, unchunked, rtol=1e-5, atol=1e-5)
+    # 20480 x 24576 FP32 RMSNorm peaks ~3.8 GiB unchunked vs ~0.8 GiB with 4096-row tiles.
+    assert peak_unchunked - peak_chunked > (2048 << 20)
