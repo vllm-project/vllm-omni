@@ -8,7 +8,11 @@ import torch
 import torch.nn as nn
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.models.magi2.layers.cuda.turbo_vae_norm import try_rmsnorm_activation
+from vllm_omni.diffusion.models.magi2.layers.cuda.turbo_vae_norm import (
+    _MIN_CHUNK_PIXELS,
+    _pixel_chunk_lengths,
+    try_rmsnorm_activation,
+)
 from vllm_omni.diffusion.models.magi2.turbo_vae import _RMSNorm
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
@@ -94,5 +98,35 @@ def test_turbo_norm_chunked_edge_shapes_bit_parity(shape, transposed):
     norm = _RMSNorm(1e-8)
     expected = norm(x, nn.SiLU())
     actual = try_rmsnorm_activation(x, norm.eps, nn.SiLU())
+    assert actual is not None and actual.stride() == expected.stride()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.cpu
+def test_turbo_norm_pixel_chunk_planner_invariants():
+    assert _pixel_chunk_lengths(260, 128, 64 << 10) is None
+    assert _pixel_chunk_lengths(256, 128, 64 << 10) == [128, 128]
+    for channels in (64, 128, 256, 512):
+        for cap in (64 << 10, 128 << 10, 1 << 20, 8 << 20, 64 << 20):
+            for pixels in (256, 260, 384, 516, 1024, 32832, 262144):
+                lengths = _pixel_chunk_lengths(pixels, channels, cap)
+                if lengths is not None:
+                    assert sum(lengths) == pixels
+                    assert all(
+                        cur_p >= _MIN_CHUNK_PIXELS and cur_p % 4 == 0 and cur_p * channels * 4 <= cap
+                        for cur_p in lengths
+                    )
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@pytest.mark.parametrize("shape", [(1, 128, 1, 16, 16), (1, 128, 1, 10, 26)])
+@pytest.mark.parametrize("transposed", [False, True])
+@torch.inference_mode()
+def test_turbo_norm_tiny_cap_parity_and_fallback(shape, transposed):
+    data = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    x = data.transpose(1, 2).contiguous().transpose(1, 2) if transposed else data
+    norm = _RMSNorm(1e-8)
+    expected = norm(x, nn.SiLU())
+    actual = try_rmsnorm_activation(x, norm.eps, nn.SiLU(), max_squares_bytes=64 << 10)
     assert actual is not None and actual.stride() == expected.stride()
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))

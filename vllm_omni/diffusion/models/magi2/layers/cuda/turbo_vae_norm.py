@@ -93,7 +93,9 @@ def _pixel_chunk_lengths(pixels: int, channels: int, max_squares_bytes: int) -> 
     full, rem = divmod(pixels, p_chunk)
     lengths = [p_chunk] * full
     if rem:
-        if rem < _MIN_CHUNK_PIXELS and lengths:
+        if rem < _MIN_CHUNK_PIXELS:
+            if not lengths or lengths[-1] + rem < 2 * _MIN_CHUNK_PIXELS:
+                return None
             combined = lengths.pop() + rem
             first = (combined // 8) * 4
             lengths.extend((first, combined - first))
