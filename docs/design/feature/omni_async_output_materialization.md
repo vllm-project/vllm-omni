@@ -52,6 +52,11 @@ Opting out omits hidden-state output copies, while logits and sampling continue
 to receive the original hidden states. Models without the flag retain the
 existing hidden-state payload behavior.
 
+Preprocessing exposes each request's one-dimensional device positions as
+`_omni_positions` so learned embeddings can follow the corrected decode
+position after a rejection. For multi-axis rotary positions the slice comes
+from the input batch's sequential positions.
+
 During speculative verification, each request keeps the leading
 `query_start_loc[i + 1] - query_start_loc[i] - num_rejected[i]` rows.
 Adaptive verification can redistribute drafts on device. The CPU schedule is

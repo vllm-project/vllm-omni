@@ -45,6 +45,7 @@ class _DummyInputBatch:
     input_ids: SimpleNamespace
     logits_indices: torch.Tensor
     num_draft_tokens: int
+    positions: torch.Tensor
     query_start_loc: torch.Tensor
 
     def __init__(self, indices, *, num_computed_tokens_cpu=None, req_ids=None):
@@ -2271,3 +2272,44 @@ def test_compacted_speculative_decode_skips_span_read_when_hook_ignores_spans(mo
     state.postprocess_model_output(hidden, batch, SimpleNamespace())
     assert span_spy.call_count == 2
     assert observed_spans == [[(0, 1), (1, 4)], [(0, 1), (1, 4)]]
+
+
+@pytest.mark.parametrize("mrope_inputs", [False, True])
+def test_run_preprocess_forwards_1d_omni_positions(mrope_inputs: bool) -> None:
+    state = _make_state(max_num_reqs=2, has_preprocess=True)
+    _fill_buffers(state, "r0", "r1")
+    seen_positions: list[torch.Tensor] = []
+
+    def preprocess(input_ids: torch.Tensor, input_embeds: torch.Tensor, **info: object):
+        pos = info["_omni_positions"]
+        assert isinstance(pos, torch.Tensor)
+        seen_positions.append(pos)
+        return input_ids, input_embeds, {}
+
+    state.model.preprocess = preprocess
+    batch = _DummyInputBatch([0, 1], num_computed_tokens_cpu=[4, 8], req_ids=["r0", "r1"])
+    batch.num_scheduled_tokens = [2, 3]
+    batch.query_start_loc_np = np.array([0, 2, 5], dtype=np.int32)
+    batch.positions = torch.tensor([10, 11, 20, 21, 22], dtype=torch.long)
+    model_inputs: dict[str, torch.Tensor] = {
+        "input_ids": torch.ones(5, dtype=torch.long),
+        "inputs_embeds": torch.zeros(5, 4),
+    }
+    if mrope_inputs:
+        model_inputs["positions"] = batch.positions.unsqueeze(0).expand(3, -1)
+    else:
+        model_inputs["positions"] = batch.positions
+        batch.positions = torch.zeros_like(batch.positions)
+
+    class _ReqStatesStub:
+        prompt_len = np.array([4, 8], dtype=np.int32)
+        num_computed_tokens = None
+
+    state.run_preprocess(
+        batch,
+        model_inputs,
+        _ReqStatesStub(),
+    )
+    assert len(seen_positions) == 2
+    assert torch.equal(seen_positions[0], torch.tensor([10, 11], dtype=torch.long))
+    assert torch.equal(seen_positions[1], torch.tensor([20, 21, 22], dtype=torch.long))

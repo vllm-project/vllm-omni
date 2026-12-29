@@ -817,6 +817,9 @@ class OmniModelState(DefaultModelState):
         input_ids = model_inputs.get("input_ids")
         if input_ids is None:
             input_ids = input_batch.input_ids
+        positions = model_inputs.get("positions")
+        if not (isinstance(positions, torch.Tensor) and positions.ndim == 1):
+            positions = getattr(input_batch, "positions", None)
 
         embeds = model_inputs.get("inputs_embeds")
         if embeds is None:
@@ -908,6 +911,8 @@ class OmniModelState(DefaultModelState):
                 info["_omni_num_computed_tokens"] = int(num_computed_tokens)
             if prompt_len is not None and num_computed_tokens is not None:
                 info["_omni_is_prefill"] = int(num_computed_tokens) < int(prompt_len)
+            if isinstance(positions, torch.Tensor) and positions.ndim == 1 and positions.shape[0] >= start + n_tok:
+                info["_omni_positions"] = positions[start : start + n_tok]
 
             is_prefill = (
                 int(num_computed_tokens) < int(prompt_len)
