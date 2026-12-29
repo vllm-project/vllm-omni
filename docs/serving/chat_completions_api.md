@@ -166,9 +166,14 @@ call to the named function is returned, and at most one call per choice. With a
 Hugging Face tokenizer, start the server with both `--enable-auto-tool-choice`
 and `--tool-call-parser`.
 
-Some parsers, such as `hermes`, extract the call from the model's own format.
-With these, the model is not forced to call the function: if it writes only text,
-the response has that text as `content` and no tool call. A streamed call arrives
+With `hermes` and a backend that supports structural tags, a named choice
+constrains generation to the specified function. To require one call to any
+of the supplied tools, set both `tool_choice="required"` and
+`parallel_tool_calls=false`. Parallel calls are enabled by default, so
+`tool_choice="required"` alone does not guarantee a call with Hermes.
+
+For parsers that only extract calls after generation, a text-only response
+has that text as `content` and no tool call. A streamed call arrives
 in one piece when generation ends. Check `finish_reason`: when the output is cut
 off, some parsers return no call and others return one with incomplete arguments.
 

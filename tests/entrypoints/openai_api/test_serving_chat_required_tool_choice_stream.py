@@ -780,16 +780,8 @@ async def test_named_tool_choice_returns_an_error_response_when_only_another_too
     async def generate(**_kwargs):
         yield make_text_omni_output(text=_hermes_call("get_time"), finish_reason="stop")
 
-    serving = build_serving_chat()
-    serving.models = MagicMock()
-    serving.parser_cls = _HERMES_PARSER
-    serving.online_renderer.validate_chat_template.return_value = None
-    serving.engine_client.output_modalities = ["text"]
+    serving = _tool_choice_serving("hermes")
     serving.engine_client.generate = generate
-    serving._check_model = AsyncMock(return_value=None)
-    serving._maybe_get_adapters = MagicMock(return_value=None)
-    serving._preprocess_chat = AsyncMock(return_value=([], [{}]))
-    serving._build_sampling_params_list_from_request = MagicMock(return_value=[SamplingParams()])
     request = _request(tool_choice=_NAMED_TOOL_CHOICE)
     request.stream = False
 
@@ -1088,16 +1080,31 @@ async def test_required_tool_choice_propagates_structured_outputs_to_comprehensi
         def extract_tool_calls_streaming(self, *args, **kwargs):
             raise NotImplementedError
 
-    comprehension_stage = SimpleNamespace(
-        stage_type="llm",
-        is_comprehension=True,
-        model_config=SimpleNamespace(default_sampling_params={"temperature": 0.4, "max_tokens": 512}),
+    from vllm.parser import DelegatingParser
+
+    class _JsonParser(DelegatingParser):
+        tool_parser_cls = _JsonRequiredToolParser
+
+    serving = _tool_choice_serving()
+    serving.parser_cls = _JsonParser
+    request = _request()
+    thinker = await _thinker_sampling(serving, request)
+
+    assert request.structured_outputs is not None
+    assert request.structured_outputs.json is not None
+    assert thinker.structured_outputs == request.structured_outputs
+
+    overridden = to_sampling_params_list(
+        serving.engine_client,
+        [{}, {}],
+        request_overrides=serving._request_sampling_overrides(request),
     )
-    talker_stage = SimpleNamespace(
-        stage_type="llm",
-        is_comprehension=False,
-        model_config=SimpleNamespace(default_sampling_params={"temperature": 0.9, "max_tokens": 1024}),
-    )
+    assert overridden[0].structured_outputs == request.structured_outputs
+    assert overridden[1].structured_outputs is None
+
+
+def _tool_choice_serving(tool_parser: str | None = None) -> OmniOpenAIServingChat:
+    defaults = [{"temperature": 0.4, "max_tokens": 512}, {"temperature": 0.9, "max_tokens": 1024}]
     engine_client = MagicMock()
     engine_client.errored = False
     engine_client.output_modalities = ["text", "audio"]
@@ -1105,51 +1112,32 @@ async def test_required_tool_choice_propagates_structured_outputs_to_comprehensi
     engine_client.get_diffusion_od_config.return_value = None
     engine_client.model_config.max_model_len = 4096
     engine_client.model_config.multimodal_config = None
-    engine_client.stage_configs = [comprehension_stage, talker_stage]
-    engine_client.default_sampling_params_list = [
-        SamplingParams(temperature=0.4, max_tokens=512),
-        SamplingParams(temperature=0.9, max_tokens=1024),
+    engine_client.model_config.is_encoder_decoder = False
+    engine_client.stage_configs = [
+        SimpleNamespace(
+            stage_type="llm", is_comprehension=i == 0, model_config=SimpleNamespace(default_sampling_params=params)
+        )
+        for i, params in enumerate(defaults)
     ]
+    engine_client.default_sampling_params_list = [SamplingParams(**params) for params in defaults]
     models = OpenAIServingModels(
         engine_client=engine_client,
         base_model_paths=[BaseModelPath(name="test-model", model_path="test-model")],
     )
-    serving = build_serving_chat(engine_client=engine_client, models=models)
-    serving.parser_cls = SimpleNamespace(tool_parser_cls=_JsonRequiredToolParser, reasoning_parser_cls=None)
-    serving._check_model = AsyncMock(return_value=None)
-    serving._maybe_get_adapters = MagicMock(return_value=None)
-    serving.online_renderer.validate_chat_template.return_value = None
-    serving.renderer = MagicMock()
-    serving.renderer.tokenizer = MagicMock()
-    serving.renderer.get_tokenizer.return_value = MagicMock()
-    serving.renderer.render_chat_async = AsyncMock(return_value=([[]], [{"prompt": "rendered"}]))
-    serving._needs_multistage_multimodal_split = MagicMock(return_value=False)
-
-    request = _request()
-    response = await serving._create_chat_completion(request)
-
-    assert not isinstance(response, ErrorResponse)
-
-    assert request.structured_outputs is not None
-    assert request.structured_outputs.json is not None
-    engine_params = engine_client.generate.call_args.kwargs["sampling_params_list"]
-    assert engine_params[0].structured_outputs == request.structured_outputs
-    assert engine_params[1].structured_outputs is None
-
-    overridden = to_sampling_params_list(
-        engine_client,
-        [{}, {}],
-        request_overrides=serving._request_sampling_overrides(request),
+    serving = build_serving_chat(
+        engine_client=engine_client, models=models, enable_auto_tools=tool_parser is not None, tool_parser=tool_parser
     )
-    assert overridden[0].structured_outputs == request.structured_outputs
-    assert overridden[1].structured_outputs is None
+    serving.online_renderer.validate_chat_template.return_value = None
+    serving.renderer.render_chat_async = AsyncMock(return_value=([[]], [{"prompt": "rendered"}]))
+    return serving
 
-    hermes_req = _request()
-    hermes_adjusted = Hermes2ProToolParser(MagicMock()).adjust_request(hermes_req)
-    assert isinstance(hermes_adjusted, ChatCompletionRequest)
-    assert hermes_adjusted.skip_special_tokens is False
-    hermes_built = serving._build_sampling_params_list_from_request(hermes_adjusted)
-    assert hermes_built[0].skip_special_tokens is False
+
+async def _thinker_sampling(serving: OmniOpenAIServingChat, request: ChatCompletionRequest) -> SamplingParams:
+    response = await serving._create_chat_completion(request)
+    assert not isinstance(response, ErrorResponse)
+    thinker, talker = serving.engine_client.generate.call_args.kwargs["sampling_params_list"]
+    assert talker.structured_outputs is None
+    return thinker
 
 
 @pytest.mark.asyncio
@@ -1163,3 +1151,88 @@ async def test_non_required_stream_unaffected_when_scanners_unallocated():
     content = "".join(choice["delta"].get("content") or "" for choice in _choices(chunks))
     assert content == "hello world"
     assert _finish_reasons(chunks) == ["stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["full", "stream"])
+@pytest.mark.parametrize(
+    ("choice", "parallel"),
+    [("required", False), (_NAMED_TOOL_CHOICE, False), (_NAMED_TOOL_CHOICE, True)],
+    ids=["required-single", "named-single", "named-parallel"],
+)
+async def test_hermes_forced_tool_choice_constrains_engine_sampling(stream: bool, choice: str | dict, parallel: bool):
+    serving = _tool_choice_serving("hermes")
+    serving.chat_completion_full_generator = AsyncMock()
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Write one short sentence about cats."}],
+        tools=[_tool("get_weather"), _tool("get_time")],
+        tool_choice=choice,
+        parallel_tool_calls=parallel,
+        stream=stream,
+    )
+
+    thinker = await _thinker_sampling(serving, request)
+
+    assert thinker.structured_outputs is not None
+    tag = thinker.structured_outputs.structural_tag
+    assert tag is not None
+    assert json.loads(tag)["format"]["at_least_one"]
+    assert "get_weather" in tag
+    assert ("get_time" in tag) == (choice == "required")
+    assert thinker.skip_special_tokens is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("choice", "parallel"), [("auto", False), ("none", False), ("required", True), ("required", None)]
+)
+async def test_hermes_unconstrained_tool_choice_preserves_sampling(choice, parallel):
+    serving = _tool_choice_serving("hermes")
+    request = _request(tool_choice=choice, parallel_tool_calls=parallel)
+
+    thinker = await _thinker_sampling(serving, request)
+
+    assert thinker.structured_outputs is None
+    assert thinker.skip_special_tokens is (choice == "none")
+
+
+@pytest.mark.asyncio
+async def test_parser_receives_rendered_prompt_ids_before_adjustment(mocker):
+    from vllm.inputs import tokens_input
+
+    serving = _tool_choice_serving("hermes")
+    serving.renderer.render_chat_async.return_value = ([[]], [tokens_input([17, 42, 9])])
+    request = _request(parallel_tool_calls=False)
+    parser = mocker.patch.object(serving, "_make_parser").return_value
+    parser.adjust_request.return_value = request
+
+    await _thinker_sampling(serving, request)
+
+    parser.assert_has_calls([mocker.call.set_prompt_token_ids([17, 42, 9]), mocker.call.adjust_request(request)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["required", "auto"])
+async def test_engine_samples_from_request_returned_by_parser(monkeypatch, choice):
+    serving = _tool_choice_serving("hermes")
+    parser_cls = serving.parser_cls if choice == "required" else serving.parser_cls.tool_parser_cls
+    adjust_request = parser_cls.adjust_request
+
+    def adjust_copy(parser, request):
+        return adjust_request(parser, request.model_copy(deep=True))
+
+    monkeypatch.setattr(parser_cls, "adjust_request", adjust_copy)
+    request = _request(tool_choice=choice, parallel_tool_calls=False)
+    request.skip_special_tokens = True
+
+    thinker = await _thinker_sampling(serving, request)
+
+    assert request.structured_outputs is None
+    assert request.skip_special_tokens is True
+    if choice == "required":
+        assert thinker.structured_outputs is not None
+        assert thinker.structured_outputs.structural_tag is not None
+    else:
+        assert thinker.structured_outputs is None
+    assert thinker.skip_special_tokens is False
