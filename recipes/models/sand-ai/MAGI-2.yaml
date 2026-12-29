@@ -440,7 +440,7 @@ hardware_notes:
     title: "Ascend 950DT · BF16 routed experts"
     body: "Keep BF16 for this Magi2VideoPipeline launch. The linked NPU recipe targets builds with Magi2BasePipeline."
     link:
-      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#bf16
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#ascend
       label: "BF16 offload for Magi2BasePipeline"
   rtx_pro_6000_8x:
     title: "RTX PRO 6000 · NVFP4 with eight resident layers"
