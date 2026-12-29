@@ -366,9 +366,10 @@ def test_async_stage2_nonfinite_audio_isolated_by_request() -> None:
     outputs = [torch.empty(0, dtype=torch.float32) for _ in items]
     model._synthesize(items, outputs)
     assert model._pending_async_finite_check is not None
-    req_indices, flags = model._pending_async_finite_check
+    req_indices, flags, reason = model._pending_async_finite_check
     assert req_indices == [1, 2]
     assert flags.tolist() == [True, False]
+    assert reason == "Causal vocoder returned non-finite audio"
 
     # 2. Verify OmniGenerationAsyncOutput isolates only req 2 into request_errors without dropping req 1 audio.
     runner_out = OmniModelRunnerOutput(
@@ -391,6 +392,7 @@ def test_async_stage2_nonfinite_audio_isolated_by_request() -> None:
     async_out._finite_slab = None
     async_out._finite_req_indices = req_indices
     async_out._finite_check_cpu = flags
+    async_out._finite_error_reason = reason
     async_out.multimodal_outputs_cpu = {"audio": [outputs[0], outputs[1], outputs[2]]}
 
     materialized = async_out._materialize_output()

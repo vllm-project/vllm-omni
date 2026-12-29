@@ -4310,7 +4310,11 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             if isinstance(raw_check, tuple) and len(raw_check) == 2:
                 cuda_row_indices, finite_flags = raw_check
                 output_indices = [items[active_indices[r]].output_index for r in cuda_row_indices]
-                self._pending_async_finite_check = (output_indices, finite_flags)
+                self._pending_async_finite_check = (
+                    output_indices,
+                    finite_flags,
+                    "Causal vocoder returned non-finite audio",
+                )
             else:
                 self._pending_async_finite_check = raw_check
         for index, item, (audio, state) in zip(active_indices, active, decoded, strict=True):

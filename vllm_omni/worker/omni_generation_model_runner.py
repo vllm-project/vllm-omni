@@ -606,7 +606,9 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
         check_ep_fault: bool = False,
         pending_aux_output: Any | None = None,
         clone_cpu: bool = True,
-        finite_check: torch.Tensor | tuple[list[int], torch.Tensor] | None = None,
+        finite_check: (
+            torch.Tensor | tuple[list[int], torch.Tensor] | tuple[list[int], torch.Tensor, str] | None
+        ) = None,
         slab_ring: _PinnedD2HSlabRing | None = None,
         finite_ring: _PinnedD2HSlabRing | None = None,
         copy_event: torch.cuda.Event | None = None,
@@ -626,6 +628,7 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
         self._has_fault: torch.Tensor | None = None
         self._finite_check_cpu: torch.Tensor | None = None
         self._finite_req_indices: list[int] | None = None
+        self._finite_error_reason: str = "Generation model returned non-finite output"
         self._finite_slab: _StagedSlab | None = None
 
         with torch.cuda.stream(copy_stream):
@@ -639,7 +642,11 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
             )
             if finite_check is not None:
                 if isinstance(finite_check, tuple):
-                    req_indices, finite_tensor = finite_check
+                    if len(finite_check) == 3:
+                        req_indices, finite_tensor, reason = finite_check
+                        self._finite_error_reason = str(reason)
+                    else:
+                        req_indices, finite_tensor = finite_check
                     self._finite_req_indices = list(req_indices)
                 else:
                     finite_tensor = finite_check
@@ -737,7 +744,7 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
                         mm_outputs[req_idx] = {}
                     if 0 <= req_idx < len(req_ids):
                         bad_req_id = req_ids[req_idx]
-                        req_errors[bad_req_id] = "Causal vocoder returned non-finite audio"
+                        req_errors[bad_req_id] = self._finite_error_reason
                         pending_gen.discard(bad_req_id)
                 self.model_runner_output.request_errors = req_errors
             self.model_runner_output.multimodal_outputs = mm_outputs
@@ -1204,9 +1211,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         output.pending_generation_req_ids = pending
 
         raw_multimodal_outputs = model_output.multimodal_outputs
-        finite_check = getattr(self.model, "_pending_async_finite_check", None)
-        if finite_check is not None:
-            self.model._pending_async_finite_check = None
+        model = getattr(self, "model", None)
+        finite_check = getattr(model, "_pending_async_finite_check", None)
+        if finite_check is not None and model is not None:
+            model._pending_async_finite_check = None
         can_copy_async = getattr(getattr(self, "device", None), "type", "cpu") == "cuda" and (
             self.check_ep_fault
             or pending_aux_output is not None
@@ -1222,7 +1230,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 with event_pool_lock:
                     if event_pool:
                         copy_event = event_pool.pop()
-            immutable_spec = getattr(self.model, "mm_cpu_outputs_immutable", False)
+            immutable_spec = getattr(model, "mm_cpu_outputs_immutable", False)
             clone_cpu = not bool(immutable_spec(raw_multimodal_outputs) if callable(immutable_spec) else immutable_spec)
             async_output = OmniGenerationAsyncOutput(
                 model_runner_output=output,
