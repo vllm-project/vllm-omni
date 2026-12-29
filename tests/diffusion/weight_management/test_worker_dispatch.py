@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import gc
 import weakref
-from collections import OrderedDict
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -237,10 +236,12 @@ def test_ar_runner_forwards_memory_pools(monkeypatch):
 
 
 def test_ar_reload_releases_old_session_and_pipeline():
+    from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVWorkerState
     from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 
     runner = object.__new__(ARDiffusionModelRunner)
-    runner._sessions = OrderedDict()
+    manager = DiffusionKVWorkerState(SimpleNamespace(num_blocks=2))
+    runner._sessions = manager.histories
     runner._stepwise_chunk_started = {}
     runner._new_session_state = lambda session_id: SimpleNamespace(release_history=lambda sid: None)
     closed = []
@@ -249,13 +250,11 @@ def test_ar_reload_releases_old_session_and_pipeline():
         runner.pipeline = runner._ar_diffusion_capability = SimpleNamespace(
             close_ar_diffusion_session=lambda sid, gen=generation: closed.append((gen, sid))
         )
-        runner._ar_diffusion_noisy_kv_capability = runner.pipeline
-        runner.kv_cache = object()
-        runner.noisy_kv_cache = None
-        runner._session_capacity = 1
+        runner._noisy_kv_policy = runner.pipeline
+        runner.kv_cache = SimpleNamespace(cache_manager=manager, close=manager.close, session_capacity=1, noisy=None)
         states.append(runner._get_or_create_session("default"))
         runner.close_weight_runtime()
-        assert runner.kv_cache is runner._ar_diffusion_capability is runner._ar_diffusion_noisy_kv_capability is None
+        assert runner.kv_cache is runner._ar_diffusion_capability is runner._noisy_kv_policy is None
         assert not runner._sessions
     assert states[0] is not states[1]
     assert closed == [(0, "default"), (1, "default")]

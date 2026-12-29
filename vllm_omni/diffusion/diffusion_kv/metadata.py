@@ -10,7 +10,7 @@ native cache builders and Worker installation path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -57,3 +57,35 @@ class DiffusionKVMetadata:
     allocation_generation: int
     sequences: tuple[DiffusionKVSequenceMetadata, ...]
     contexts: tuple[DiffusionKVContextMetadata, ...] = ()
+    owner_id: str | None = None
+    retained_block_ids: tuple[int, ...] = ()
+    retiring_owner: str | None = None
+
+
+@dataclass(frozen=True)
+class DiffusionKVBatchMetadata:
+    """One dispatch. Shared rows travel with their request in DP envelopes."""
+
+    shared: dict[str, DiffusionKVMetadata] = field(default_factory=dict)
+    by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = ()
+
+    def for_rank(self, rank: int) -> dict[str, DiffusionKVMetadata]:
+        if self.by_rank:
+            if self.shared:
+                raise ValueError("Ambiguous shared and rank-local KV metadata")
+            if not 0 <= rank < len(self.by_rank):
+                raise ValueError(f"Missing KV metadata for rank {rank}")
+            return self.by_rank[rank]
+        return self.shared
+
+
+@dataclass(frozen=True)
+class DiffusionKVCommit:
+    """Rank-local pages still referenced after the Worker has drained a dispatch."""
+
+    request_id: str
+    allocation_generation: int
+    owner_id: str
+    block_ids: tuple[int, ...]
+    admitted: bool = True
+    keep_owner: bool = False

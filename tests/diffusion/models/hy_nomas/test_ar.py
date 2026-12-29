@@ -391,23 +391,23 @@ def test_invalid_continuation_fails_closed(runner, bad):
 
 
 def test_clean_forward_failure_releases_kv_and_decoder(runner):
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     execute(runner, batch())
     runner.pipeline.fail_clean = True
     with pytest.raises(RuntimeError, match="injected clean-forward failure"):
         execute(runner, batch(index=1))
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     assert not runner._sessions and not runner.pipeline._ar_sessions
 
 
 def test_reset_replays_the_initial_frames_and_close_reclaims_pages(runner):
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     expected = execute(runner, batch()).output["payload"]["video"]
     runner.reset_session("s")
     actual = execute(runner, batch()).output["payload"]["video"]
     np.testing.assert_array_equal(actual, expected)
     runner.close_session("s")
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     assert not runner.pipeline._ar_sessions
 
 
@@ -507,11 +507,11 @@ def test_aggregated_ar_request_reports_the_first_visible_frame(runner):
 
 
 def test_cancel_releases_step_session_without_another_execution_wave(runner):
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     execute(runner, batch(session="live"), "live")
     runner.release_step_requests(["live"])
     assert not runner.pipeline._ar_sessions and not runner._sessions
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
 
 
 def test_incomplete_chunk_cannot_commit(runner):
@@ -643,7 +643,7 @@ def test_decode_failure_is_propagated_to_every_sp_rank(runner, monkeypatch, loca
         lambda: SimpleNamespace(all_reduce=reduce_status),
     )
     state = StepRequestState(request_id="live", sampling=sampling(), prompt="forest")
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     match = "injected decode failure" if local_failure else "another SP rank"
     with pytest.raises(RuntimeError, match=match), runner._bound_ar_session("live", description="test"):
         pipeline = runner.pipeline
@@ -657,7 +657,7 @@ def test_decode_failure_is_propagated_to_every_sp_rank(runner, monkeypatch, loca
         pipeline.post_decode(state)
     assert flags == [0, 0, int(local_failure)]
     assert not runner._sessions and not runner.pipeline._ar_sessions
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
 
 
 def test_cache_commit_timestep_keeps_reference_precision(runner):
@@ -669,7 +669,7 @@ def test_cache_commit_timestep_keeps_reference_precision(runner):
 
 def test_recent_crosses_legacy_limits_with_bounded_exact_history(recent_runner):
     runner = recent_runner
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     positions = []
     for index in range(45):
         output = execute(runner, batch(index=index, close=index == 44))
@@ -693,7 +693,7 @@ def test_recent_crosses_legacy_limits_with_bounded_exact_history(recent_runner):
     assert positions == list(range(0, 135, 3))
     assert metadata["withheld_frames"] == 0 and session.emitted_frames == 405
     runner.close_session("s")
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     assert not runner._sessions and not runner.pipeline._ar_sessions
 
 
@@ -775,7 +775,7 @@ def _published_undo_state(runner):
 
 def test_undo_restores_evicted_rows_and_replays_the_same_pixels(undo_runner, monkeypatch):
     runner = undo_runner
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     camera = ARDiffusionControlInput("camera", "hy_nomas.camera.v1", {"camera_trajectory": "pan_left"})
     noise = []
     prepare = runner.pipeline.prepare_next_chunk
@@ -822,7 +822,7 @@ def test_undo_restores_evicted_rows_and_replays_the_same_pixels(undo_runner, mon
     np.testing.assert_array_equal(actual, expected)
     runner.close_session("s")
     runner.close_session("reference")
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
 
 
 def test_undo_failed_second_layer_preserves_current_history_and_can_retry(undo_runner, monkeypatch):
@@ -832,7 +832,7 @@ def test_undo_failed_second_layer_preserves_current_history_and_can_retry(undo_r
     cache = runner._sessions["s"].segmented("cond")
     original = _published_undo_state(runner)
     handles = cache.handles
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     validate_layer = cache._validate_layer
     attempted = []
 
@@ -847,10 +847,48 @@ def test_undo_failed_second_layer_preserves_current_history_and_can_retry(undo_r
         assert runner.undo_last_segment("s", 2) is None
     assert attempted == [0, 1]
     assert cache.handles == handles and not cache.commit_active
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     torch.testing.assert_close(_published_undo_state(runner), original, rtol=0, atol=0)
     assert runner.undo_last_segment("s", 2) is not None
     runner.close_session("s")
+
+
+def test_scheduled_undo_restores_archived_rows_into_granted_pages(undo_runner):
+    from tests.diffusion.ar_diffusion.test_scheduler_reservation import _assert_released, _engine
+    from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
+    from vllm_omni.diffusion.worker.utils import RunnerOutput
+
+    runner = undo_runner
+    engine = _engine(runner, step=False, explicit=True)
+    allocation = engine.scheduler.kv_cache_manager
+
+    def generate(index):
+        tick = batch(index=index)
+        (req,) = tick.requests
+        new = NewRequestData(req.request_id, req)
+        output = DiffusionSchedulerOutput(index, [new], CachedRequestData.make_empty(), set(), 1, 0)
+        allocation.schedule(output)
+        metadata = output.kv_metadata.for_rank(0)
+        with runner.bind_diffusion_kv_metadata(metadata, [req]):
+            video = execute(runner, tick).output["payload"]["video"]
+        allocation.update(output, RunnerOutput(req.request_id, kv_commits=(runner.kv_commits(metadata),)))
+        return video
+
+    generate(0)
+    generate(1)
+    expected = generate(2)
+    before = allocation._histories[0]["s"]
+    method = "undo_last_ar_diffusion_segment"
+    assert engine._execute_rpc(method, None, ("s", 1), {}, None) == [{"frame_start": None}]
+    assert allocation._histories[0]["s"] == before
+    _assert_released(engine.scheduler)
+    (result,) = engine._execute_rpc(method, None, ("s", 2), {}, None)
+    assert result["frame_start"] is not None and "kv_commit" not in result
+    assert set(allocation._histories[0]["s"]) - set(before)
+    assert allocation._histories[0]["s"] == runner.retained_kv("s")
+    _assert_released(engine.scheduler)
+    np.testing.assert_array_equal(generate(2), expected)
+    engine.scheduler.close()
 
 
 def test_default_recent_undo_is_non_destructive(recent_runner):
@@ -868,12 +906,12 @@ def test_default_recent_undo_is_non_destructive(recent_runner):
 def test_recent_total_limits_fail_closed_and_allow_fresh_generation(recent_runner, limit):
     runner = recent_runner
     runner.pipeline.ar_config = replace(runner.pipeline.ar_config, **{limit: 3 if limit.endswith("frames") else 1})
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     expected = execute(runner, batch()).output["payload"]["video"]
     with pytest.raises(OmniClientError, match="total.*limit"):
         execute(runner, batch(index=1))
     assert not runner._sessions and not runner.pipeline._ar_sessions
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     np.testing.assert_array_equal(execute(runner, batch()).output["payload"]["video"], expected)
     runner.close_session("s")
 
@@ -889,7 +927,7 @@ def test_recent_failed_commit_preserves_published_history(recent_runner, monkeyp
     cache = runner._sessions["s"].segmented("cond")
     handles = cache.handles
     masks = runner.pipeline._ar_sessions["s"].history_mask.clone()
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
 
     def fail(*args, **kwargs):
         raise RuntimeError("injected commit failure")
@@ -928,7 +966,7 @@ def test_recent_failed_commit_preserves_published_history(recent_runner, monkeyp
         with pytest.raises(RuntimeError, match="no pending"):
             archive.publish()
         torch.testing.assert_close(runner.pipeline._ar_sessions["s"].history_mask, masks)
-        assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+        assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     runner.close_session("s")
 
 
@@ -989,14 +1027,14 @@ def test_archive_limit_reclaims_session_and_allows_fresh_generation(recent_runne
         history_archive_max_bytes=903 if limit.endswith("bytes") else 1 << 20,
         history_archive_max_frames=3 if limit.endswith("frames") else 4096,
     )
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     expected = execute(runner, batch()).output["payload"]["video"]
     archive = runner.pipeline._ar_sessions["s"].history_archive
     with pytest.raises(OmniClientError, match="archive quota"):
         execute(runner, batch(index=1))
     assert archive.records == () and archive.payload_bytes == 0
     assert not runner._sessions and not runner.pipeline._ar_sessions
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     np.testing.assert_array_equal(execute(runner, batch()).output["payload"]["video"], expected)
     runner.close_session("s")
 
@@ -1021,7 +1059,7 @@ def test_archive_client_error_response_reclaims_runner_session(recent_runner, mo
             return DiffusionOutput.from_exception(exc)
 
     monkeypatch.setattr(DiffusionModelRunner, "execute_model", serialized_forward)
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
     expected = runner.execute_model(batch().requests[0]).output["payload"]["video"]
     archive = runner.pipeline._ar_sessions["s"].history_archive
     error = runner.execute_model(batch(index=1).requests[0])
@@ -1029,7 +1067,7 @@ def test_archive_client_error_response_reclaims_runner_session(recent_runner, mo
     assert error.error_status_code == 400
     assert archive.records == () and archive.payload_bytes == 0
     assert not runner._sessions and not runner.pipeline._ar_sessions
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
     actual = runner.execute_model(batch().requests[0]).output["payload"]["video"]
     np.testing.assert_array_equal(actual, expected)
     runner.close_session("s")
@@ -1043,7 +1081,7 @@ def test_worker_cancellation_reclaims_committed_and_pending_archive_tensors(rece
     worker = object.__new__(DiffusionWorker)
     worker.model_runner = runner
     worker._step_lora_state = {}
-    free = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free = runner.kv_cache.cache_manager.get_num_free_blocks()
 
     def stage_pending_and_observe(archive):
         record = archive.records[-1]
@@ -1080,7 +1118,7 @@ def test_worker_cancellation_reclaims_committed_and_pending_archive_tensors(rece
         with pytest.raises(RuntimeError, match="no pending"):
             archive.publish()
         assert not runner._sessions and not runner.pipeline._ar_sessions
-        assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free
+        assert runner.kv_cache.cache_manager.get_num_free_blocks() == free
 
 
 def test_chunk_reuses_mask_across_denoise_steps_and_clears_after_commit(runner):

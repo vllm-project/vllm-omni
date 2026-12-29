@@ -69,6 +69,15 @@ The control plane describes and reserves logical sequences. The data plane
 installs the resulting snapshot on each Worker and runs the native attention
 backend.
 
+At the data-plane layer, native paged attention, AR-Diffusion, and NoisyKV
+share a layer-local K/V block representation. The canonical page view is
+`[blocks, tokens_per_block, heads, head_dim]`. Native backends keep their
+physical cache tensor and adopt strided K/V views over it. AR-Diffusion and
+NoisyKV use separate contiguous K and V backing tensors. Their shared
+`KVCacheConfig` lists Plane-layer views, and the Worker derives page and flat
+token-slot views from its tensor strides. Their page-window and ring/Plane
+mappings remain policy-owned.
+
 ```mermaid
 flowchart LR
     subgraph CP[Control plane]
@@ -87,6 +96,11 @@ flowchart LR
     X --> W
 ```
 
+The Scheduler output exposes `kv_metadata.for_rank(rank)` for shared MoT
+allocations and rank-local streaming tables, including cached steps. The
+backend validates table installations and exposes `layer_storage(layer, plane)`
+as a zero-copy view of either native or separate K/V tensors.
+
 ### Ownership boundary
 
 | Component | Owns | Does not own |
@@ -98,9 +112,16 @@ flowchart LR
 | Paged attention adapter | Layout translation, slot metadata, and backend dispatch | Capacity management or request admission |
 | Platform backend | Native page geometry, metadata construction, and kernel selection | Model-specific token semantics |
 
-`DiffusionKVCacheManager` is the request-facing Scheduler facade: it groups and
-atomically allocates the internal sequences for one request, then publishes
-`DiffusionKVMetadata` over the Worker-owned physical pool.
+`DiffusionKVCacheManager` accepts `KVCacheConfig` and passes its native
+`KVCacheManager` to the block operations defined on `DiffusionKVPolicy`.
+MoT admission reserves the request's CFG rows atomically before connector
+registration or prefetch. `MoTKVPolicy.schedule()` attaches those rows to
+each new request. `MoTKVPolicy.update()` publishes the stable prefix on
+successful completion. AR-Diffusion and NoisyKV use the same manager to
+reserve block IDs across PP stages at dispatch. Worker-local execution state binds
+the reserved IDs to window, segment and NoisyKV attention views. The
+[AR KV backend contract](ar_diffusion_kv_backends.md#scheduler-reservations)
+describes the reservation metadata.
 
 ### Request lifecycle
 
@@ -112,6 +133,13 @@ atomically allocates the internal sequences for one request, then publishes
    later steps write only the changing target span and read retained pages.
 4. **Release:** completion, cancellation, errors, and reinitialization release
    Scheduler blocks and clear Worker rows.
+
+Admission counts each distinct prefix hit once across CFG branches and
+pins those hits while reserving the suffixes. If a branch cannot fit,
+the manager rolls back all rows. The Scheduler rechecks eligibility before
+registering connector destinations, so it can release a deferred request's
+pages immediately. Once registration starts, the Scheduler holds the pages
+until the connector confirms completion or rollback, or the Workers shut down.
 
 Dense requests do not install paged metadata. Paged requests reject legacy
 dense KV payloads or stale/incomplete native metadata instead of silently
@@ -334,7 +362,8 @@ required.
 - Only strict Ulysses SP and the current two-branch CFG layout are supported;
   Ring, AllGather-KV, and independent Hunyuan KV contexts are not implemented.
 - Imported AR-to-DiT page transfer and cross-request canonical prefix caching
-  are follow-up integrations; `ar_diffusion_kv` is a separate contract.
+  are follow-up integrations. AR-Diffusion and NoisyKV use the shared K/V
+  storage representation through their existing execution contracts.
 - Quantized KV and CPU/DLO offload combinations are untested.
 - For a formal `paged_scheduler` request, missing native metadata or backend
   support is an explicit error, not a dense or SDPA fallback. The marked

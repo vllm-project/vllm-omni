@@ -59,7 +59,7 @@ def visible_rows(cache, ctx, layer):
     slots = (
         ctx.block_table[0].long()[:, None] * cache.block_size + torch.arange(cache.block_size, device=cache.device)
     ).flatten()[: ctx.kv_len]
-    return cache._k_pools[layer][slots], cache._v_pools[layer][slots]
+    return cache.blocks.key_pools[layer][slots], cache.blocks.value_pools[layer][slots]
 
 
 def token_ids(key):

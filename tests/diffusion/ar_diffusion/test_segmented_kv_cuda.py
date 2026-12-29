@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CUDA scatter/gather and fixed-address replay with the native KV allocator."""
+"""CUDA scatter/gather and fixed-address replay with Worker page tables."""
 
 from functools import partial
 
@@ -23,13 +23,13 @@ pytestmark = [
 def cuda_state():
     # Keep the unindexed device: allocations resolve it to the current GPU.
     cache = make_cache(device=torch.device("cuda"), dtype=torch.bfloat16)
-    free = cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache_manager.get_num_free_blocks()
     owner = make_state(cache)
-    for pool in cache._k_pools + cache._v_pools:
+    for pool in cache.blocks.key_pools + cache.blocks.value_pools:
         pool.fill_(float("nan"))
     yield owner.segmented("main")
     owner.close()
-    assert cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache_manager.get_num_free_blocks() == free
 
 
 _rows = partial(rows, device="cuda", dtype=torch.bfloat16)
@@ -38,9 +38,9 @@ _rows = partial(rows, device="cuda", dtype=torch.bfloat16)
 @pytest.mark.parametrize("lengths", [(15, 3), (17, 5)])
 def test_cuda_partial_pages_exclude_poisoned_padding(cuda_state, lengths):
     state = cuda_state
-    free = state.cache.manager.block_pool.get_num_free_blocks()
+    free = state.cache.cache_manager.get_num_free_blocks()
     _append(state, lengths, offset=2)
-    assert free - state.cache.manager.block_pool.get_num_free_blocks() == sum((n + 15) // 16 for n in lengths)
+    assert free - state.cache.cache_manager.get_num_free_blocks() == sum((n + 15) // 16 for n in lengths)
     state.prepare_layer_views(4, 2)
     for layer in range(state.cache.num_layers):
         media, condition = _rows(4, 5), _rows(2, -3)
@@ -60,7 +60,7 @@ def test_cuda_partial_pages_exclude_poisoned_padding(cuda_state, lengths):
 def test_cuda_partial_commit_rollback_preserves_history(cuda_state):
     state = cuda_state
     old = _append(state, (17, 5), offset=7)
-    free = state.cache.manager.block_pool.get_num_free_blocks()
+    free = state.cache.cache_manager.get_num_free_blocks()
     state.prepare_layer_views(6, 2)
     pending = state.begin_commit((2, 4))
     state.assemble(0, _rows(2), _rows(2), _rows(6, 99), _rows(6, 99))
@@ -69,7 +69,7 @@ def test_cuda_partial_commit_rollback_preserves_history(cuda_state):
         state.commit(retain=pending)
     state.rollback()
     assert state.handles == old
-    assert state.cache.manager.block_pool.get_num_free_blocks() == free
+    assert state.cache.cache_manager.get_num_free_blocks() == free
     state.prepare_layer_views(2, 0)
     for layer in range(state.cache.num_layers):
         key, value = state.assemble(layer, _rows(0), _rows(0), _rows(2), _rows(2))
@@ -85,7 +85,10 @@ def test_cuda_graph_replays_assembled_views_with_stable_independent_storage(cuda
     staging_key, staging_value = state._staging().layers[0]
     addresses = (staging_key.data_ptr(), staging_value.data_ptr())
     assert staging_key.untyped_storage().data_ptr() != staging_value.untyped_storage().data_ptr()
-    assert state.cache._k_pools[0].untyped_storage().data_ptr() != state.cache._v_pools[0].untyped_storage().data_ptr()
+    assert (
+        state.cache.blocks.key_pools[0].untyped_storage().data_ptr()
+        != state.cache.blocks.value_pools[0].untyped_storage().data_ptr()
+    )
     media, condition = _rows(4), _rows(2)
     media_value, condition_value = -media, -condition
     stream = torch.cuda.Stream()

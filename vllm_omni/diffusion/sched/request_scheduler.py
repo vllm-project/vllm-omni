@@ -155,7 +155,7 @@ class RequestScheduler(BaseScheduler):
         current_state = self._request_states.get(self._running[0])
         if current_state is None or state.requires_single_request or current_state.requires_single_request:
             return False
-        manager = self._diffusion_kv_manager
+        manager = self.kv_cache_manager
         if manager is None or not manager.has_request(state.request_id):
             return True
         # The request-level runner uses one first-step query boundary per wave.
@@ -260,4 +260,4 @@ class RequestScheduler(BaseScheduler):
                 terminal_statuses[request_id] = DiffusionRequestStatus.FINISHED_COMPLETED
                 terminal_errors[request_id] = None
 
-        return self._finalize_update_from_output(sched_output, terminal_statuses, terminal_errors)
+        return self._finalize_update_from_output(sched_output, output, terminal_statuses, terminal_errors)

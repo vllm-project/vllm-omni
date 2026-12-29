@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -23,7 +23,6 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     CellPlan,
     Inflight,
     Ordering,
-    can_admit,
     is_group_boundary,
     rank_of_block,
     rank_work,
@@ -261,7 +260,7 @@ class PendingAdmit:
     req: str
     plan: CellPlan
     chunk_tokens: int
-    retain: frozenset[Cell] = field(default_factory=frozenset)
+    persist: bool = False
 
 
 @runtime_checkable
@@ -271,15 +270,16 @@ class SupportsNoisyPPKV(Protocol):
     Mainline plan/executor only depend on this structural interface (same idea as
     stepwise ``SupportsStepExecution``), not on ``experimental...kv_cache.noisy``.
 
-    ``end_request(..., retain=None)`` keeps the existing protect set (normal
-    plan completion); ``retain=()`` clears retained versions (fail-closed drop).
+    Finishing a persistent request keeps its block table for continuation.
     ``slot`` arguments are global pipeline tick indices, not inflight lists.
     """
 
     @property
-    def uses_comm_stream(self) -> bool: ...
+    def max_chunk_tokens(self) -> int: ...
 
     def bind_rank(self, rank: int, pp_group: Any | None) -> None: ...
+
+    def can_admit(self, req: str) -> bool: ...
 
     def begin_request(
         self,
@@ -287,19 +287,18 @@ class SupportsNoisyPPKV(Protocol):
         plan: CellPlan,
         *,
         chunk_tokens: int,
-        t0: int = 0,
-        retain: Collection[Cell] | None = None,
+        persist: bool = False,
     ) -> None: ...
 
     def set_inflight(self, inflight: Sequence[Inflight]) -> None: ...
 
     def finish_request(self, owner: str) -> None: ...
 
-    def end_request(self, req: str, *, retain: Collection[Cell] | None = None) -> None: ...
+    def end_request(self, req: str) -> None: ...
 
     def chunk_tokens(self, req: str) -> int: ...
 
-    def exchange_and_await_prior_handoffs(self, slot: int) -> list[Any]: ...
+    def exchange_and_await_prior_handoffs(self, slot: int) -> None: ...
 
     def await_task_sources(self, tasks: Sequence[tuple[str, Cell]]) -> int: ...
 
@@ -309,9 +308,7 @@ class SupportsNoisyPPKV(Protocol):
 
     def wait_sends(self) -> None: ...
 
-    def evict(self, slot: int) -> None: ...
-
-    def exchange(self, slot: int) -> list[Any]: ...
+    def exchange(self, slot: int) -> None: ...
 
     def await_ready(self, slot: int) -> int: ...
 
@@ -331,14 +328,14 @@ class ARDiffusionCellContext:
         plan: CellPlan,
         *,
         chunk_tokens: int,
-        retain: Collection[Cell] | None = None,
+        persist: bool = False,
     ) -> None:
         self.pending.append(
             PendingAdmit(
                 req=req,
                 plan=plan,
                 chunk_tokens=chunk_tokens,
-                retain=frozenset(retain or ()),
+                persist=persist,
             )
         )
 
@@ -349,7 +346,7 @@ class ARDiffusionCellContext:
         *,
         chunk_tokens: int,
         slot: int,
-        retain: Collection[Cell] | None = None,
+        persist: bool = False,
     ) -> bool:
         pending = tuple(self.inflight)
         # Sink bootstrap contains a replica-local wrap. Keep its activation
@@ -359,12 +356,12 @@ class ARDiffusionCellContext:
             or any(item.plan.schedule.ordering is Ordering.SAME_STEP for item in pending)
         ):
             return False
-        if not can_admit(pending, slot, plan, max_batch_size=self.spec.max_batch_size):
+        if len(pending) >= self.spec.max_batch_size or (pending and not self.kv.can_admit(req)):
             return False
         inflight_tokens = {self.kv.chunk_tokens(item.req) for item in self.inflight}
         if inflight_tokens and chunk_tokens not in inflight_tokens:
             return False
-        self.kv.begin_request(req, plan, chunk_tokens=chunk_tokens, t0=slot, retain=retain)
+        self.kv.begin_request(req, plan, chunk_tokens=chunk_tokens, persist=persist)
         self.inflight.append(Inflight(req=req, t0=slot, plan=plan))
         self.kv.set_inflight(tuple(self.inflight))
         return True
@@ -373,7 +370,7 @@ class ARDiffusionCellContext:
         self.inflight = [item for item in self.inflight if item.req != req]
         self.pending = [item for item in self.pending if item.req != req]
         # Fail-closed: drop session history for this id as well as temporary cells.
-        self.kv.end_request(req, retain=())
+        self.kv.end_request(req)
         self.kv.set_inflight(tuple(self.inflight))
 
     def admit_pending(self, slot: int) -> None:
@@ -387,7 +384,7 @@ class ARDiffusionCellContext:
                 item.plan,
                 chunk_tokens=item.chunk_tokens,
                 slot=slot,
-                retain=item.retain,
+                persist=item.persist,
             ):
                 continue
             still.append(item)
@@ -612,8 +609,6 @@ def run_cell_pipeline(
     pending_hidden: dict[str, tuple[Cell, Any]] = {}
     act_stash: dict[tuple[str, int, int], dict[str, torch.Tensor]] = {}
     try:
-        kv_stream = kv.uses_comm_stream
-        prev_slot_for_evict: int | None = None
         act_device = getattr(primary, "device", None)
         if act_device is None:
             act_device = (
@@ -677,10 +672,6 @@ def run_cell_pipeline(
                         pending_hidden[req] = (consumer, part)
                     else:
                         pending_hidden.pop(req, None)
-            if kv_stream and prev_slot_for_evict is not None:
-                kv.wait_sends()
-                kv.evict(prev_slot_for_evict)
-                prev_slot_for_evict = None
             comm_handles: list[Any] = []
             if pp is not None and spec.topology.world > 1 and schedule is not None:
                 edges = _activation_edges(
@@ -732,11 +723,9 @@ def run_cell_pipeline(
                         device=act_device,
                         act_stash=act_stash,
                     )
-            kv_handles = kv.exchange(slot)
-            if not kv_stream:
-                comm_handles.extend(kv_handles)
-            # Outbound KV (+ legacy act). Fixed-shape act already waited in _post_activations_ws.
+            kv.exchange(slot)
             _wait(comm_handles)
+            kv.wait_sends()
             still = []
             for item in ctx.inflight:
                 local = slot - item.t0
@@ -749,14 +738,7 @@ def run_cell_pipeline(
             kv.set_inflight(tuple(ctx.inflight))
             # End-of-slot wait for remotes first consumed at slot+1 (plan wait_ready).
             kv.await_ready(slot)
-            if kv_stream:
-                prev_slot_for_evict = slot
-            else:
-                kv.evict(slot)
             slot += 1
-        if kv_stream and prev_slot_for_evict is not None:
-            kv.wait_sends()
-            kv.evict(prev_slot_for_evict)
         kv.drain()
     except Exception:
         for req in {item.req for item in ctx.inflight} | {item.req for item in ctx.pending}:

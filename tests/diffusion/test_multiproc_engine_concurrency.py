@@ -22,6 +22,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 import vllm_omni.diffusion.worker.diffusion_worker as diffusion_worker_module
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVCommit
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -1041,6 +1042,25 @@ class TestWorkerProcRpcRankStatus:
         proc.result_mq = object() if has_result_mq else None
         proc.worker = SimpleNamespace(execute_method=Mock(return_value=True))
         return proc
+
+    def test_undo_returns_each_ranks_retained_pages(self, monkeypatch):
+        executor, _, results = _make_executor(num_gpus=2)
+        proc = self._make_worker_proc()
+        local = {"frame_start": 8, "kv_commit": DiffusionKVCommit("world", 1, "world", (2, 3))}
+        peer = {"frame_start": 8, "kv_commit": DiffusionKVCommit("world", 1, "world", (5,))}
+        proc.worker.execute_method.return_value = local
+
+        def gather(status):
+            return [status, {**status, "rank": 1, "rank_result": peer}]
+
+        def execute(request):
+            envelope, reply = proc._execute_rpc(request)
+            assert reply
+            results.put(envelope)
+
+        monkeypatch.setattr(proc, "_gather_rpc_rank_statuses", gather)
+        monkeypatch.setattr(executor._broadcast_mq, "enqueue", execute)
+        assert executor.collective_rpc("undo_last_ar_diffusion_segment", args=("world", 2)) == [local, peer]
 
     def test_execute_rpc_returns_rank_status_envelope(self, monkeypatch):
         proc = self._make_worker_proc()

@@ -28,7 +28,8 @@ from vllm_omni.diffusion.models.causvid_wan.transformer import StageWanTransform
 from vllm_omni.diffusion.models.causvid_wan.wan_cell import WanCell
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVCache, NoisyKVState
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
+from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -306,7 +307,9 @@ def test_same_step_pipeline_single_chunk_sink_matches_session_policy(persistent)
             extra_args={"cell_schedule": "same_step", "num_denoise_steps": 3, "num_chunks": 1}
         ),
     )
-    plan, _, _ = pipeline._plan_for(request, same_step_session=persistent)
+    if persistent:
+        request.sampling_params.extra_args["session_id"] = "world"
+    plan, _, _ = pipeline._plan_for(request)
     produced = {plan.task(slot, rank) for slot in range(plan.num_slots) for rank in range(plan.world)}
     assert ((0, 3, 0) in produced) is persistent
     assert (0, 0, 0) in produced
@@ -320,7 +323,7 @@ def test_cell_schedule_rejects_removed_aliases(name):
         request_id=f"sched-alias-{name}",
         sampling_params=OmniDiffusionSamplingParams(extra_args={"cell_schedule": name}),
     )
-    with pytest.raises(ValueError, match="cell_schedule|same_step is not supported"):
+    with pytest.raises(ValueError, match="cell_schedule"):
         pipeline._plan_for(req)
 
 
@@ -419,7 +422,7 @@ def test_causvid_rejects_explicit_s_eq_d():
 
 
 def test_causvid_rejects_vertical_self_forcing():
-    """Vertical (S>1) step replicas are Latest-KV only; Self-Forcing is S=1 layer PP."""
+    """Self-Forcing requires S=1 layer PP."""
     pipeline = _bare_pipeline(step_replicas=4, history=6)
     req = OmniDiffusionRequest(
         prompt="x",
@@ -474,11 +477,10 @@ def test_pipeline_rejects_token_count_change_before_admission(shape):
     pipeline._chunk_ctx = None
     pipeline._default_shift = CAUSVID_DEFAULT_SHIFT
     pipeline._default_denoise = CAUSVID_DEFAULT_DENOISE_STEPS
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(1, 1, 1, 16, 16, 1),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     ctx = ARDiffusionCellContext(CellRunSpec(CellTopology(1, 1)), NoisyKVState(cache))
@@ -490,8 +492,8 @@ def test_pipeline_rejects_token_count_change_before_admission(shape):
     with pipeline.bind_ar_diffusion_noisy_kv(ctx.kv):
         with pytest.raises(ValueError, match="does not match preallocated NoisyKV"):
             pipeline.forward(req)
-    assert pipeline.block_size == pipeline.max_chunk_tokens == cache.spec.max_chunk_tokens == 16
-    assert not ctx.pending and not ctx.inflight and not cache.pool.keys
+    assert pipeline.block_size == pipeline.max_chunk_tokens == cache.noisy.spec.max_chunk_tokens == 16
+    assert not ctx.pending and not ctx.inflight and not cache.cache_manager.sequences
 
 
 def test_latent_adapter_g_gt1_packs_hidden_and_advances_on_last_only():
@@ -613,7 +615,7 @@ def test_conditioning_cache_reuses_blocks_and_invalidates_member_order(monkeypat
     """Exercise real StageWanTransformer caching, not the WanCell test double."""
     tf = StageWanTransformer.__new__(StageWanTransformer)
     torch.nn.Module.__init__(tf)
-    calls = []
+    calls: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     condition = partial(_recording_condition, calls)
 
@@ -659,48 +661,27 @@ def _tick_request(*, session_id: str, chunk_index: int, request_id: str = "turn-
     )
 
 
-def test_noisy_lifecycle_agrees_with_the_shared_binding_for_typed_ticks():
-    """CausVid must resolve session ownership the same way the Runner does.
-
-    A streaming tick puts the session in ``ar_diffusion_tick``. Reading only the
-    legacy top-level ``session_id`` made CausVid fall back to the request id, drop
-    history retention and restart at chunk 0 while the Runner used the session --
-    the same request, two different answers.
-    """
-    from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
-
-    req = _tick_request(session_id="s", chunk_index=5)
-
-    kv_id, persist, reset, close = CausVidWanPipeline._noisy_request_lifecycle(req)
-    binding = kv_request_binding(req)
-
-    assert kv_id == binding.owner == "s"
-    assert persist is binding.persist is True
-    assert reset is binding.reset is False
-    assert close is binding.close is False
-
-
-def test_noisy_lifecycle_agrees_with_the_shared_binding_for_reset_and_close():
-    """Reset/close ticks must also reach the model layer unchanged."""
-    from vllm_omni.experimental.ar_diffusion.request_binding import kv_request_binding
-
-    for tick_kwargs in ({"reset": True}, {"close_session": True}):
-        req = _tick_request(session_id="s", chunk_index=5, **tick_kwargs)
-        kv_id, persist, reset, close = CausVidWanPipeline._noisy_request_lifecycle(req)
-        binding = kv_request_binding(req)
-
-        assert (kv_id, persist, reset, close) == (binding.owner, binding.persist, binding.reset, binding.close)
+@pytest.mark.parametrize("reset, close", [(False, False), (True, False), (False, True)])
+def test_typed_tick_uses_the_same_binding_for_reservation_and_execution(reset, close):
+    pipeline = _bare_pipeline()
+    req = _tick_request(session_id="s", chunk_index=5, reset=reset, close_session=close)
+    policy = pipeline.ar_diffusion_kv_planner()
+    binding = policy.binding(req)
+    assert (binding.owner, binding.persist, binding.reset, binding.close) == ("s", not close, reset, close)
+    reserved = policy.cell_schedule(req, binding)
+    plan, _, _ = pipeline._plan_for(req)
+    assert plan.schedule == reserved
+    assert plan.schedule.chunk_base == 5
 
 
 def test_noisy_lifecycle_keeps_the_legacy_fields_working():
-    """A request with no tick still resolves from the legacy top-level fields."""
-    legacy = OmniDiffusionRequest(
+    req = OmniDiffusionRequest(
         prompt="x",
         request_id="turn-5",
         sampling_params=OmniDiffusionSamplingParams(extra_args={"session_id": "s", "reset": True}),
     )
-
-    assert CausVidWanPipeline._noisy_request_lifecycle(legacy) == ("s", True, True, False)
+    binding = _bare_pipeline().ar_diffusion_kv_planner().binding(req)
+    assert (binding.owner, binding.persist, binding.reset, binding.close) == ("s", True, True, False)
 
 
 @pytest.mark.parametrize("texts", [(torch.zeros(2, 3, 4),), (torch.zeros(1, 3, 4), torch.zeros(1, 5, 4))])

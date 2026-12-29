@@ -10,8 +10,9 @@
 
 `ARDiffusionEngine` is an opt-in diffusion backend for pipelines that keep
 autoregressive attention KV across requests. The engine only selects
-`ARDiffusionModelRunner`; the runner owns paged KV pools, session lookup, LRU
-eviction, and failure cleanup.
+`ARDiffusionModelRunner`; the runner owns one `ARDiffusionKVCache`, session
+lookup, LRU eviction, and failure cleanup. The cache composes the NoisyKV
+layout and Cell policy when the pipeline opts into NoisyKV.
 
 A pipeline opts in by implementing `SupportsARDiffusionPipeline`. Its immutable
 `ARDiffusionKVCacheSpec` reports worker-local KV geometry and policy:
@@ -52,12 +53,21 @@ successful forward. The runner also exposes `reset_session()` and
 
 ## Current execution limits
 
-The experimental runner supports `max_num_seqs=1`. Request-batch execution is
-still rejected. Step execution is allowed only when the loaded pipeline
+The frame-window and segmented paths support `max_num_seqs=1`. NoisyKV also
+supports request batches with distinct owners. Step execution is allowed only when the loaded pipeline
 implements `SupportsStepExecution`; other AR-Diffusion pipelines still fail at
 load if `step_execution=True`. Capable pipelines bind KV around each
 `execute_stepwise` invocation instead of inheriting the generic runner entry
 point unwrapped.
+
+The Scheduler uses `frames_per_block`, `tokens_per_frame` and the local branch
+count to reserve pages before dispatch. `prefill_frames` accounts for an
+initial write such as ABot's source frame. `multi_block_rollout` lets a
+request turn the window repeatedly within one reservation. Segmented
+pipelines declare retained and pending bounds. NoisyKV pipelines provide
+`ar_diffusion_kv_planner()` to describe the owner and Cell schedule before
+admission. The Scheduler receives the serializable policy at initialization.
+See the [Scheduler reservations](feature/ar_diffusion_kv_backends.md#scheduler-reservations).
 
 The implementation may retain multiple sessions per model instance. It selects
 the largest feasible capacity up to the pipeline's `session_capacity`, based on

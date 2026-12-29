@@ -9,6 +9,7 @@ owners:
 primary_code_paths:
   - vllm_omni/diffusion/cache/**
 related_code_paths:
+  - vllm_omni/diffusion/diffusion_kv/**
   - vllm_omni/diffusion/distributed/noisy_pipeline_parallel/**
   - vllm_omni/experimental/ar_diffusion/kv_cache/**
   - vllm_omni/core/**
@@ -40,6 +41,33 @@ while an earlier GPU step still reads it.
 Diffusion supplies worker attention specs to the native KV planner and uses
 its default grouping. Its model-config adapter declares that it does not use
 a registered model's custom `SupportsKVCacheGrouping` hook.
+
+The Scheduler owns one `DiffusionKVCacheManager` per KV-enabled stage.
+MoT reserves all CFG rows together with `reserve_request()` before connector
+registration. At dispatch, the manager calls the selected policy's
+`schedule()` to attach those rows or reserve a streaming grant. On
+`update()`, MoT publishes successful prefixes and streaming policies
+validate Worker commits before releasing pages.
+
+```mermaid
+flowchart TB
+    S[BaseScheduler] -->|schedule and update| M[DiffusionKVCacheManager]
+    M -->|selects one| P[DiffusionKVPolicy]
+    P --> T[MoTKVPolicy]
+    P --> Q[StreamingKVPolicy]
+    Q -->|requirements| A[ARKVSchedule]
+    Q -->|requirements| N[NoisyKVSchedule]
+    P -->|shared block operations| V[vLLM KVCacheManager]
+    M -->|DiffusionKVMetadata| W[Worker and model runner]
+    W --> B[DiffusionKVModelRunnerBackend owns K/V tensors]
+    W -->|streaming DiffusionKVCommit| M
+```
+
+The Scheduler selects the session to evict. `DiffusionKVWorkerState`
+binds the assigned IDs and tracks local histories and active invocations.
+Attention backends select frames, segments or denoising planes and complete
+transport waits before reusing storage. See the
+[AR cache ownership contract](../feature/ar_diffusion_kv_backends.md#cache-ownership).
 
 ## Candidate invariants
 

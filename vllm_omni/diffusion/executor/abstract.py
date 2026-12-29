@@ -18,12 +18,22 @@ from vllm_omni.diffusion.sched.interface import CachedRequestData
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
+    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput, NewRequestData
     from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
 
 class DiffusionExecutor(ABC):
     """Abstract base class for Diffusion executors."""
+
+    @staticmethod
+    def _request_kv_args(output: DiffusionSchedulerOutput, new_req: NewRequestData | None = None) -> tuple:
+        """Return request-local Scheduler metadata for the Worker call."""
+        batch = getattr(output, "kv_metadata", None)
+        by_rank = batch.by_rank if batch is not None else ()
+        metadata = new_req.diffusion_kv_metadata if new_req is not None else None
+        if by_rank:
+            return (metadata, by_rank)
+        return () if metadata is None else (metadata,)
 
     uses_multiproc: bool = False
 

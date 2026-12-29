@@ -65,6 +65,7 @@ def runtime(monkeypatch):
 @dataclass
 class Branch:
     name: str
+    local_index: int
 
 
 @dataclass
@@ -73,7 +74,7 @@ class Adapter:
 
 
 class LifecycleCache:
-    kv_branches = (Branch("positive"), Branch("negative"))
+    kv_branches = (Branch("positive", 0), Branch("negative", 1))
     cross_attention_lengths = {"text": 1}
 
     def begin_request(self, request_id):

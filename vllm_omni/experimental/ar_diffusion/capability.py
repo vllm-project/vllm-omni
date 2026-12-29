@@ -14,6 +14,7 @@ from vllm_omni.errors import OmniClientError
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec, NoisyKVState
+    from vllm_omni.experimental.ar_diffusion.kv_cache.scheduling import NoisyKVSchedule
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 
 AR_DIFFUSION_REQUEST_REJECTED_ERROR_TYPE = "ARDiffusionRequestRejectedError"
@@ -116,10 +117,10 @@ class ARDiffusionSegmentedKVSpec:
 class ARDiffusionKVCacheSpec:
     """KV geometry and session policy supplied by an AR-Diffusion pipeline.
 
-    ``tokens_per_frame`` is also the paged KV block size. A model forward may
-    commit ``frames_per_block`` such blocks at once. ``window_frames`` is the
-    recent sliding tail and ``sink_frames`` is the separately retained prefix;
-    both are expressed in the same frame/block unit.
+    A forward may commit ``frames_per_block`` frames of ``tokens_per_frame``
+    tokens. The Scheduler converts that span to physical pages using the
+    rank's actual block size. ``window_frames`` is the recent sliding tail and
+    ``sink_frames`` is the separately retained prefix.
 
     ``segmented`` opts into exact-token segments instead of frame-window
     retention. Its token bounds govern storage and the model supplies ordered
@@ -136,7 +137,7 @@ class ARDiffusionKVCacheSpec:
     ``session_capacity`` is the pipeline's upper bound; a runner may retain
     fewer sessions when its current memory and execution policy is stricter.
 
-    The runner owns all pool allocations and session lifetime. The pipeline
+    The runner owns device storage and session lifetime. The pipeline
     owns its non-KV model state and receives reset/close notifications through
     :class:`SupportsARDiffusionPipeline`.
     """
@@ -158,6 +159,8 @@ class ARDiffusionKVCacheSpec:
     model_owned_state_bytes_per_session: int = 0
     max_scratch_frames_per_branch: int | None = None
     segmented: ARDiffusionSegmentedKVSpec | None = None
+    prefill_frames: int = 0
+    multi_block_rollout: bool = False
 
     def __post_init__(self) -> None:
         positive_fields = {
@@ -175,6 +178,8 @@ class ARDiffusionKVCacheSpec:
                 raise ValueError(f"AR-Diffusion {name} must be positive, got {value}")
         if self.sink_frames < 0:
             raise ValueError(f"AR-Diffusion sink_frames must be non-negative, got {self.sink_frames}")
+        if self.prefill_frames < 0:
+            raise ValueError("AR-Diffusion prefill_frames must be non-negative")
         if self.max_scratch_frames_per_branch is not None and self.max_scratch_frames_per_branch < 0:
             raise ValueError(
                 "AR-Diffusion max_scratch_frames_per_branch must be non-negative, "
@@ -292,14 +297,11 @@ class SupportsARDiffusionWarmup(Protocol):
 
 @runtime_checkable
 class SupportsARDiffusionNoisyKV(Protocol):
-    """Noisy KV declaration and bind. Independent of how a request is advanced.
+    """Declare Worker geometry, Scheduler policy and per-invocation binding."""
 
-    Mirrors :class:`SupportsARDiffusionPipeline`: the pipeline declares the
-    pool, and the runner initializes it, binds it for one mainline request
-    invocation, and releases it. Cell planning and ``run_cell_pipeline`` are
-    not part of this contract. Presence of the pool does not select an
-    execution algorithm.
-    """
+    def ar_diffusion_kv_planner(self) -> NoisyKVSchedule:
+        """Return a serializable policy for request ownership and Cell scheduling."""
+        ...
 
     def ar_diffusion_noisy_kv_spec(self) -> ARDiffusionNoisyKVSpec:
         """Return immutable Noisy KV geometry for this worker."""

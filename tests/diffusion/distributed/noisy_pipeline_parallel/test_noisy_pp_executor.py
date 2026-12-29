@@ -24,9 +24,9 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     Ordering,
     build_cell_plan,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
-    NoisyKVCache,
     NoisyKVState,
 )
 
@@ -223,7 +223,7 @@ def test_executor_runs_all_slots_r1():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=2,
             num_kv_heads=2,
@@ -234,7 +234,6 @@ def test_executor_runs_all_slots_r1():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     kv = NoisyKVState(cache)
@@ -247,7 +246,7 @@ def test_executor_runs_all_slots_r1():
     run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
     assert adapter.calls
     assert not ctx.inflight
-    assert kv.resident_versions == 0
+    assert not kv.cache.cache_manager.sequences
 
 
 def test_mixed_chunk_tokens_refused_while_inflight():
@@ -261,7 +260,7 @@ def test_mixed_chunk_tokens_refused_while_inflight():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,
@@ -272,7 +271,6 @@ def test_mixed_chunk_tokens_refused_while_inflight():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -294,7 +292,7 @@ def test_continuous_batch_two_requests_same_tokens():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,
@@ -305,7 +303,6 @@ def test_continuous_batch_two_requests_same_tokens():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -333,7 +330,7 @@ def test_executor_releases_versions_when_forward_raises():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,
@@ -344,7 +341,6 @@ def test_executor_releases_versions_when_forward_raises():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     kv = NoisyKVState(cache)
@@ -360,7 +356,7 @@ def test_executor_releases_versions_when_forward_raises():
 
     assert not ctx.inflight
     assert not ctx.pending
-    assert len(cache.pool.keys) == 0
+    assert not cache.cache_manager.sequences
 
 
 @pytest.mark.parametrize("groups", [1, 2])
@@ -406,13 +402,12 @@ def test_sink_bootstrap_requests_are_admitted_sequentially():
             kv_history_chunks=1,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1, num_kv_heads=2, head_size=4, block_size=4, max_chunk_tokens=4, max_history_chunks=1
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -439,7 +434,7 @@ def test_same_rank_clean_receives_final_latent_without_adapter_cache():
             kv_history_chunks=0,
         )
     )
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=1,
@@ -450,7 +445,6 @@ def test_same_rank_clean_receives_final_latent_without_adapter_cache():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=1,
     )
     ctx = ARDiffusionCellContext(
@@ -462,7 +456,7 @@ def test_same_rank_clean_receives_final_latent_without_adapter_cache():
     adapter = _StatelessAdapter()
     run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
     assert not ctx.inflight
-    assert ctx.kv.resident_versions == 0
+    assert not ctx.kv.cache.cache_manager.sequences
 
 
 def test_run_slot_batches_uses_per_request_stash_rows():
@@ -523,7 +517,7 @@ def test_mixed_latent_geometry_same_slot_retains_shapes():
     # 1*4*1*2*4 == 1*4*1*4*2 == 32 tokens; pool uses max_chunk_tokens only.
     shape_a = (1, 4, 1, 2, 4)
     shape_b = (1, 4, 1, 4, 2)
-    cache = NoisyKVCache(
+    cache = ARDiffusionKVCache.for_noisy(
         ARDiffusionNoisyKVSpec(
             num_layers=1,
             num_kv_heads=2,
@@ -534,7 +528,6 @@ def test_mixed_latent_geometry_same_slot_retains_shapes():
         ),
         dtype=torch.float32,
         device=torch.device("cpu"),
-        layer_groups=1,
         max_batch_size=2,
     )
     ctx = ARDiffusionCellContext(
@@ -678,14 +671,13 @@ def test_executor_preserves_mid_group_hidden_beside_boundary_member():
     )
 
     kv = MagicMock()
-    kv.uses_comm_stream = False
     kv.prepare.side_effect = lambda tasks: [[None] for _ in tasks]
     ctx = ARDiffusionCellContext(spec=CellRunSpec(CellTopology(1, 2), rank=0, max_batch_size=2), kv=kv)
     ctx.inflight = [
         Inflight("A", 0, _slot_plan([(0, 0, 1), None], schedule=schedule)),
         Inflight("B", 0, _slot_plan([(0, 0, 0), (0, 0, 1)], schedule=schedule)),
     ]
-    seen = []
+    seen: list[tuple[str, int]] = []
 
     run_cell_pipeline(ctx=ctx, members={"A": _MidGroupAdapter(seen), "B": _MidGroupAdapter(seen)})
     assert seen == [("A", 1), ("B", 0), ("B", 1)]

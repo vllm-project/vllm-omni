@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Slot-mapping / block-table tests for the AR-Diffusion engine (Phase 1, Step 3)."""
 
 import pytest
@@ -7,7 +8,7 @@ import torch
 from vllm_omni.experimental.ar_diffusion.kv_cache import (
     ARDiffusionRequestAdapter,
     ChunkWindowSpec,
-    build_kv_manager,
+    build_kv_config,
     chunk_slot_mapping,
     compute_slot_mapping,
     resident_block_ids,
@@ -62,7 +63,12 @@ def test_blocktable_build_single_request():
     that the manager actually allocated for the request.
     """
     spec = make_spec()
-    mgr = build_kv_manager(spec, ["l0"], num_blocks=16, max_model_len=1024)
+    from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
+
+    config = build_kv_config(spec, ["l0"], num_blocks=16)
+    mgr = DiffusionKVCacheManager(
+        config, max_model_len=1024, scheduler_block_size=spec.block_size, hash_block_size=spec.block_size
+    ).native_manager
     null_id = mgr.block_pool.null_block.block_id
     adapter = ARDiffusionRequestAdapter("req", chunk_size=BLOCK)
 

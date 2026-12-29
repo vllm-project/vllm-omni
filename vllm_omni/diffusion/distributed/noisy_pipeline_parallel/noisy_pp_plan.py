@@ -192,7 +192,6 @@ class CellPlan:
         completions: dict[Cell, int],
         sources: dict[tuple[int, Cell], tuple[KVSource, ...]],
         transfers: dict[int, tuple[KVTransfer, ...]],
-        last_use: dict[int, dict[Cell, int]],
         wait_ready: dict[int, dict[int, frozenset[Cell]]],
     ) -> None:
         self.schedule = schedule
@@ -200,7 +199,6 @@ class CellPlan:
         self._completions = completions
         self._sources = sources
         self._transfers = transfers
-        self._last_use = last_use
         self._wait_ready = wait_ready
         self.num_slots = len(slots)
         self.num_ticks = self.num_slots
@@ -212,6 +210,10 @@ class CellPlan:
         if rank < 0 or rank >= self.world:
             raise ValueError(f"rank {rank} out of range for world {self.world}")
         return self._slots[slot][rank]
+
+    def owns(self, task: Cell, rank: int) -> bool:
+        tick = self._completions.get(task)
+        return tick is not None and self.task(tick, rank) == task
 
     def completion_tick(self, version: Cell) -> int:
         return self._completions[version]
@@ -226,9 +228,6 @@ class CellPlan:
 
     def transfers(self, slot: int) -> tuple[KVTransfer, ...]:
         return self._transfers.get(slot, ())
-
-    def last_use(self, rank: int) -> dict[Cell, int]:
-        return dict(self._last_use.get(rank, {}))
 
     def wait_ready(self, slot: int, rank: int) -> frozenset[Cell]:
         """Remote source versions that ``rank`` first consumes at ``slot + 1`` (await by end of ``slot``)."""
@@ -391,11 +390,6 @@ def _completions(slots: tuple[tuple[Cell | None, ...], ...]) -> dict[Cell, int]:
 def expected_prior_cells(schedule: CellSchedule) -> frozenset[Cell]:
     """Logical prior cells implied by ``chunk_base`` / ``H`` / ordering.
 
-    Must agree with what :func:`clean_history_cells` kept for the request that
-    produced chunk ``chunk_base - 1``: the plan reads these versions and the
-    caller checks residency against them, so declaring a cell the previous
-    request never produced (or never kept) fails the continuation closed.
-
     This is independent of which ranks currently hold the versions. Callers that
     need residency checks must verify owners separately and schedule handoffs.
     """
@@ -541,30 +535,6 @@ def _slot_or_empty(
     return slots[slot]
 
 
-def _last_use(
-    slots: tuple[tuple[Cell | None, ...], ...],
-    sources: dict[tuple[int, Cell], tuple[KVSource, ...]],
-    transfers: dict[int, tuple[KVTransfer, ...]],
-    schedule: CellSchedule,
-) -> dict[int, dict[Cell, int]]:
-    world = schedule.step_replicas * schedule.layer_groups
-    last: dict[int, dict[Cell, int]] = {rank: {} for rank in range(world)}
-    for t, row in enumerate(slots):
-        for rank, task in enumerate(row):
-            if task is None:
-                continue
-            last[rank][task] = max(last[rank].get(task, -1), t)
-            for src in sources.get((rank, task), ()):
-                last[rank][src.version] = max(last[rank].get(src.version, -1), t)
-        for xfer in transfers.get(t, ()):
-            last[xfer.src][xfer.version] = max(last[xfer.src].get(xfer.version, -1), t)
-            last[xfer.dst][xfer.version] = max(last[xfer.dst].get(xfer.version, -1), t)
-    for xfer in transfers.get(PRIOR_HANDOFF_SLOT, ()):
-        last[xfer.src][xfer.version] = max(last[xfer.src].get(xfer.version, -1), PRIOR_HANDOFF_SLOT)
-        last[xfer.dst][xfer.version] = max(last[xfer.dst].get(xfer.version, -1), PRIOR_HANDOFF_SLOT)
-    return last
-
-
 def _assert_invariants(plan: CellPlan, prior_history: frozenset[Cell] | None = None) -> None:
     schedule = plan.schedule
     prior = prior_history or frozenset()
@@ -657,7 +627,6 @@ def build_cell_plan(
     slots = _cell_slots(schedule)
     completions = _completions(slots)
     sources, transfers = _sources_and_transfers(slots, completions, schedule, prior_history)
-    last_use = _last_use(slots, sources, transfers, schedule)
     world = schedule.step_replicas * schedule.layer_groups
     # Await remote KV at the tick before first consumption — not only when the
     # transfer lands in the same slot as next-tick consume (cell expand breaks that).
@@ -683,7 +652,7 @@ def build_cell_plan(
             by_wait.setdefault(wait_slot, set()).add(version)
         for wait_slot, versions in by_wait.items():
             wait_ready[rank][wait_slot] = frozenset(versions)
-    plan = CellPlan(schedule, slots, completions, sources, transfers, last_use, wait_ready)
+    plan = CellPlan(schedule, slots, completions, sources, transfers, wait_ready)
     _assert_invariants(plan, prior_history)
     return plan
 
@@ -719,19 +688,3 @@ def union_wait_ready(
         for version in item.plan.wait_ready(local, rank):
             acc.add((item.req, version))
     return frozenset(acc)
-
-
-def can_admit(
-    inflight: tuple[Inflight, ...],
-    slot: int,
-    plan: CellPlan,
-    *,
-    max_batch_size: int,
-) -> bool:
-    """Admit when every stage-0 rank still has a free microbatch lane."""
-    if max_batch_size < 1:
-        return False
-    for rank in range(plan.schedule.layer_groups):
-        if len(rank_work(inflight, slot, rank)) >= max_batch_size:
-            return False
-    return True

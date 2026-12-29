@@ -135,7 +135,7 @@ def test_failed_rebuild_keeps_committed_archive_and_pages(sampled_runner, monkey
     records = session.history_archive.records
     handles = cache.handles
     mask = session.history_mask.clone()
-    free = cache.cache.manager.block_pool.get_num_free_blocks()
+    free = cache.cache.cache_manager.get_num_free_blocks()
     original = cache.stage_replacement
 
     def fail(*args, **kwargs):
@@ -159,7 +159,7 @@ def test_failed_rebuild_keeps_committed_archive_and_pages(sampled_runner, monkey
             pipeline.forward(batch(index=1))
     assert session.history_archive.records is records
     assert cache.handles == handles
-    assert cache.cache.manager.block_pool.get_num_free_blocks() == free
+    assert cache.cache.cache_manager.get_num_free_blocks() == free
     torch.testing.assert_close(session.history_mask, mask, rtol=0, atol=0)
     assert not cache.commit_active
 

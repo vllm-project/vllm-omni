@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.schedule import AttentionSchedule, AttentionScheduleTrace, AttentionSigmaSchedule
     from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCacheStats
     from vllm_omni.diffusion.data import DiffusionOutput
+    from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVCommit
     from vllm_omni.diffusion.interaction.types import (
         InteractionBoundaryContext,
         InteractionChunkMetadata,
@@ -301,6 +302,7 @@ class RunnerOutput(BaseRunnerOutput):
     wait_for_interaction: StepWait | None = None
     streaming_media_duration: float = 0.0
     streaming_next_media_duration: float = 0.0
+    kv_commits: tuple[dict[str, DiffusionKVCommit], ...] = ()
 
     def get_request_output(self, request_id: str) -> RunnerOutput | None:
         return self if self.request_id == request_id else None
@@ -309,6 +311,7 @@ class RunnerOutput(BaseRunnerOutput):
 @dataclass
 class BatchRunnerOutput(BaseRunnerOutput):
     runner_outputs: list[RunnerOutput]
+    kv_commits: tuple[dict[str, DiffusionKVCommit], ...] = ()
     _id_to_idx: dict[str, int] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:

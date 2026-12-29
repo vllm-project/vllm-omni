@@ -341,7 +341,7 @@ def test_file_cancel_releases_session_before_next_request(bundle, monkeypatch):
     runner.od_config = config
     runner.vllm_config = None
     runner.kv_transfer_manager = runner.cache_backend = runner.offload_backend = None
-    pool = runner.kv_cache.manager.block_pool
+    pool = runner.kv_cache.cache_manager
     free = pool.get_num_free_blocks()
     decoded = []
 
@@ -845,8 +845,8 @@ def test_clean_commit_stages_all_layers_without_output_rows(monkeypatch):
     assembled: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     staged: list[int] = []
     cache = Mock()
-    cache.assemble.side_effect = lambda layer_idx, _kc, _vc, km, vm: (
-        assembled.setdefault(layer_idx, (km.clone(), vm.clone()))
+    cache.assemble.side_effect = lambda layer_idx, _kc, _vc, km, vm: assembled.setdefault(
+        layer_idx, (km.clone(), vm.clone())
     )
     cache.stage.side_effect = lambda layer_idx: staged.append(layer_idx)
 

@@ -40,7 +40,7 @@ class SegmentedStaging:
 
 @dataclass
 class _Allocation:
-    adapter: ARDiffusionRequestAdapter
+    block_ids: tuple[int, ...]
     slots: torch.Tensor
 
 
@@ -61,17 +61,16 @@ class ARDiffusionSegmentedKVState:
     only staging, so neither failures nor denoise steps mutate committed KV.
     """
 
-    def __init__(self, cache: ARDiffusionKVCache, request_id: str, kv_branch: str) -> None:
+    def __init__(self, cache: ARDiffusionKVCache, adapter: ARDiffusionRequestAdapter, kv_branch: str) -> None:
         if cache.segmented_spec is None:
             raise RuntimeError("Segmented KV requires a segmented cache capability")
         self.cache = cache
         self.spec = cache.segmented_spec
-        self.request_id = request_id
+        self.adapter = adapter
         self.kv_branch = kv_branch
         self._allocations: dict[SegmentHandle, _Allocation] = {}
         self._retained: tuple[SegmentHandle, ...] = ()
         self._pending: _Pending | None = None
-        self._next_id = 0
         self._revision = 0
         self._closed = False
         self._prepared: tuple[int, int] | None = None
@@ -81,6 +80,9 @@ class ARDiffusionSegmentedKVState:
     @property
     def history_tokens(self) -> int:
         return sum(handle.num_tokens for handle in self._retained)
+
+    def resident_block_ids(self) -> list[int]:
+        return self.adapter.block_ids.copy()
 
     @property
     def handles(self) -> tuple[SegmentHandle, ...]:
@@ -120,8 +122,8 @@ class ARDiffusionSegmentedKVState:
             if self._retained:
                 slots = torch.cat([self._allocations[handle].slots for handle in self._retained])
                 for index, (key, value) in enumerate(staging.layers):
-                    torch.index_select(self.cache._k_pools[index], 0, slots, out=key[: self.history_tokens])
-                    torch.index_select(self.cache._v_pools[index], 0, slots, out=value[: self.history_tokens])
+                    torch.index_select(self.cache.blocks.key_pools[index], 0, slots, out=key[: self.history_tokens])
+                    torch.index_select(self.cache.blocks.value_pools[index], 0, slots, out=value[: self.history_tokens])
                 self.history_gathers += 1
             staging.owner, staging.revision = self, self._revision
         self._prepared = (int(media_tokens), int(condition_tokens))
@@ -219,26 +221,22 @@ class ARDiffusionSegmentedKVState:
             or sum(lengths) > self.spec.max_pending_tokens
         ):
             raise ValueError("Invalid segmented KV pending segment lengths")
-        handles: list[SegmentHandle] = []
-        empty_slots = torch.empty(0, dtype=torch.long, device=self.cache.device)
-        try:
-            for length in lengths:
-                handle = SegmentHandle(length)
-                request_id = f"{self.request_id}__segment_{self._next_id}"
-                self._next_id += 1
-                adapter = self.cache.begin_segment(request_id, length)
-                handles.append(handle)
-                self._allocations[handle] = _Allocation(adapter, empty_slots)
-                slots = compute_slot_mapping(self.cache.block_table(adapter), range(length), self.cache.block_size)
-                self._allocations[handle].slots = slots.to(device=self.cache.device)
-            pending_slots = torch.cat([self._allocations[handle].slots for handle in handles])
-        except BaseException:
-            for handle in handles:
-                self._release(handle)
-            raise
-        self._pending = _Pending(tuple(handles), pending_slots)
+        size = self.cache.block_size
+        counts = [-(-length // size) for length in lengths]
+        pages = self.cache.cache_manager.available_pages(sum(counts))
+        staged = {}
+        start = 0
+        for length, count in zip(lengths, counts, strict=True):
+            blocks = pages[start : start + count]
+            slots = compute_slot_mapping(blocks, range(length), size)
+            staged[SegmentHandle(length)] = _Allocation(blocks, slots.to(device=self.cache.device))
+            start += count
+        pending_slots = torch.cat([item.slots for item in staged.values()])
+        self._pending = _Pending(tuple(staged), pending_slots)
+        self._allocations.update(staged)
+        self.adapter.block_ids.extend(pages)
         self._assembled.clear()
-        return tuple(handles)
+        return self._pending.handles
 
     def stage_replacement(
         self,
@@ -267,7 +265,9 @@ class ARDiffusionSegmentedKVState:
             for layer, (key, value) in enumerate(layers):
                 self._validate_layer(layer)
                 for source, buffer, pool in zip(
-                    (key, value), staging.layers[layer], (self.cache._k_pools[layer], self.cache._v_pools[layer])
+                    (key, value),
+                    staging.layers[layer],
+                    (self.cache.blocks.key_pools[layer], self.cache.blocks.value_pools[layer]),
                 ):
                     if (
                         source.device.type != "cpu"
@@ -304,8 +304,8 @@ class ARDiffusionSegmentedKVState:
         key_rows, value_rows = key[start:end], value[start:end]
         if start and key.device.type == "npu":
             key_rows, value_rows = key_rows.clone(), value_rows.clone()
-        self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
-        self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
+        self.cache.blocks.key_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
+        self.cache.blocks.value_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
         pending.written_layers.add(layer_idx)
 
     def _validate_retention(self, handles: Sequence[SegmentHandle]) -> tuple[SegmentHandle, ...]:
@@ -359,10 +359,8 @@ class ARDiffusionSegmentedKVState:
         self._publish_retention(self._validate_retention(handles))
 
     def _publish_retention(self, retained: tuple[SegmentHandle, ...]) -> None:
-        keep = set(retained)
-        for handle in tuple(self._allocations):
-            if handle not in keep:
-                self._release(handle)
+        self._allocations = {handle: self._allocations[handle] for handle in retained}
+        self.adapter.block_ids = [page for item in self._allocations.values() for page in item.block_ids]
         if retained != self._retained:
             self._retained = retained
             self._revision += 1
@@ -370,22 +368,15 @@ class ARDiffusionSegmentedKVState:
         self._assembled.clear()
 
     def rollback(self) -> None:
-        if self._pending is not None:
-            for handle in self._pending.handles:
-                self._release(handle)
-            self._pending = None
-        self._assembled.clear()
-
-    def _release(self, handle: SegmentHandle) -> None:
-        self.cache.release_history(self._allocations.pop(handle).adapter)
+        self._publish_retention(self._retained)
+        self._pending = None
 
     def close(self) -> None:
         """Release committed and pending allocations; safe to call twice."""
         if self._closed:
             return
-        self.rollback()
-        for handle in tuple(self._allocations):
-            self._release(handle)
+        self._publish_retention(())
+        self._pending = None
         staging = self._staging()
         if staging.owner is self:
             staging.owner, staging.revision = None, -1

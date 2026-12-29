@@ -14,6 +14,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from typing import TYPE_CHECKING, Any, cast
 
@@ -66,7 +67,7 @@ class _ExecutorShutdownCleaner:
 
     broadcast_mq: MessageQueue | None = None
     num_workers: int = 0
-    processes: list[mp.Process] | None = None
+    processes: list[BaseProcess] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def __call__(self) -> None:
@@ -136,7 +137,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     _rpc_wave_id: int = 0
 
     def _init_executor(self) -> None:
-        self._processes: list[mp.Process] = []
+        self._processes: list[BaseProcess] = []
         self._closed = False
         self._is_failed = False
         self._failure_callbacks: list[Callable[[], None]] = []
@@ -344,7 +345,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         self,
         broadcast_handle: Handle,
         wake_events: list[Event],
-    ) -> tuple[list[mp.Process], list[Handle]]:
+    ) -> tuple[list[BaseProcess], list[Handle]]:
         od_config = self.od_config
         # The shared registry is only valid as a spawn argument. Request RPCs
         # serialize od_config with ordinary pickle, which cannot carry it.
@@ -359,7 +360,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         set_multiprocessing_worker_envs(local_world_size=num_gpus)
         mp.set_start_method("spawn", force=True)
         mp_context = getattr(self, "_mp_context", mp.get_context("spawn"))
-        processes = []
+        processes: list[BaseProcess] = []
 
         # Extract worker_extension_cls and custom_pipeline_args from od_config
         worker_extension_cls = od_config.worker_extension_cls
@@ -585,7 +586,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 results = self.collective_rpc(
                     "execute_model",
                     timeout=_DLO_DP_WAVE_TIMEOUT_S,
-                    args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job),
+                    args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job)
+                    + self._request_kv_args(scheduler_output),
                     unique_reply_rank=None,
                     exec_all_ranks=True,
                 )
@@ -621,8 +623,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             req = new_req.req
             try:
                 args: tuple = (req, self.od_config, scheduler_output.kv_prefetch_job)
-                if new_req.diffusion_kv_metadata is not None:
-                    args += (new_req.diffusion_kv_metadata,)
+                args += self._request_kv_args(scheduler_output, new_req)
                 timeout_options: dict[str, Any] = {"timeout": _DLO_DP_WAVE_TIMEOUT_S}
                 result = self.collective_rpc(
                     "execute_model",
@@ -639,6 +640,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                             finished=True,
                             result=None,
                             async_output_id=result.async_output_id,
+                            kv_commits=result.kv_commits,
                         )
                     )
                 elif isinstance(result, DiffusionOutput):
@@ -707,6 +709,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             # Propagate async_output_id to per-request RunnerOutputs so the
             # engine waits in step_streaming() instead of blocking here.
             batch_id = result.async_output_id
+            if batch_id is None:
+                raise RuntimeError("Async batch completion is missing its output ID")
             per_req_map: dict[str, str] = {}
             runner_outputs: list[RunnerOutput] = []
             for new_req in scheduler_output.scheduled_new_reqs:
@@ -719,6 +723,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         finished=True,
                         result=None,
                         async_output_id=per_req_id,
+                        kv_commits=result.kv_commits,
                     )
                 )
             # The worker's background D2H/SHM thread can publish OUTPUT_READY
@@ -793,6 +798,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             "exec_all_ranks": execute_all_ranks,
             "collect_rank_status": collect_rank_status,
         }
+        if collect_rank_status and method == "undo_last_ar_diffusion_segment":
+            rpc_request["collect_rank_results"] = True
 
         # ── Path 1: async execute_model / execute_model_batch ──
         # Request-mode methods use the compute_done/output_ready split
@@ -889,9 +896,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     except Exception as e:
                         logger.warning("SHM unpack failed (data may already be inline): %s", e)
 
-                    response = MultiprocDiffusionExecutor._handle_rpc_response(response)
-
-                    responses.append(response)
+                    result = MultiprocDiffusionExecutor._handle_rpc_response(response)
+                    if rpc_request.get("collect_rank_results"):
+                        return [status["rank_result"] for status in response["rank_statuses"]]
+                    responses.append(result)
 
             return responses[0] if unique_reply_rank is not None else responses
         except Exception as e:
@@ -1141,9 +1149,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 for fut in self._rpc_futures.values():
                     if not fut.done():
                         try_set_exception(fut, RuntimeError("Executor shut down"))
-                for fut in self._output_futures.values():
-                    if not fut.done():
-                        try_set_exception(fut, RuntimeError("Executor shut down"))
+                for output_future in self._output_futures.values():
+                    if not output_future.done():
+                        try_set_exception(output_future, RuntimeError("Executor shut down"))
                 self._rpc_futures.clear()
                 self._output_futures.clear()
                 self._batch_split_map.clear()

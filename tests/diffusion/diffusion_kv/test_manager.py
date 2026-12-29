@@ -7,6 +7,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.kv_layout import build_kv_cache_tensor
+from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockBackend
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
+from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor as build_diffusion_kv_cache_tensor
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVAdmissionError, DiffusionKVCacheManager
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVContext, DiffusionKVRequest
 
@@ -65,6 +68,140 @@ def _manager(
         hash_block_size=BLOCK_SIZE,
         enable_prefix_caching=enable_prefix_caching,
     )
+
+
+def test_manager_dispatches_allocation_to_policy_members(mocker):
+    manager = _manager(8)
+    sequence = _request("sequence", 0)
+    policy = manager.policy
+    allocate = mocker.spy(policy, "allocate")
+    block_ids = mocker.spy(policy, "block_ids")
+    release = mocker.spy(policy, "release")
+    native = manager.native_manager
+    metadata = manager.reserve_request("sequence", (sequence,))
+    assert metadata is not None
+    allocate.assert_called_once_with(native, sequence, mocker.ANY, 0)
+    (pages,) = metadata.sequences[0].block_ids
+    assert (pages,) == native.get_block_ids(sequence.request_id)
+    block_ids.assert_called_once_with(native, sequence)
+    block = native.block_pool.blocks[pages[0]]
+    policy.retain_blocks(native, [block])
+    manager.free_request("sequence")
+    release.assert_called_once_with(native, sequence)
+    assert block.ref_cnt == 1
+    policy.release_blocks(native, [block])
+    assert block.ref_cnt == 0
+    manager.close()
+
+
+def test_shared_lifecycle_publishes_mot_prefix_and_releases_all_cfg_rows():
+    manager = _manager(8, enable_prefix_caching=True)
+    requests = tuple(_request("cold", row, cache_token_ids=range(4)) for row in range(2))
+    free = manager.native_manager.block_pool.get_num_free_blocks()
+    assert manager.reserve_request("cold", requests) is not None
+    manager.finish_request("cold")
+    manager.release_history("cold")
+    assert not manager.has_request("cold")
+    assert manager.native_manager.block_pool.get_num_free_blocks() == free
+    warm = _request("warm", 0, cache_token_ids=range(4))
+    metadata = manager.reserve_request("warm", (warm,))
+    assert metadata.sequences[0].cached_prefix_len == 4
+    manager.close()
+
+
+@pytest.mark.parametrize("planes", [1, 3])
+def test_shared_block_cache_plane_layout_and_flat_views(planes):
+    layer_names = [f"plane.{plane}.layer.{layer}" for plane in range(planes) for layer in range(2)]
+    spec = AttentionSpec(block_size=12, num_kv_heads=2, head_size=8, dtype=torch.float32)
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[build_diffusion_kv_cache_tensor(spec, 4, layer_names)],
+        kv_cache_groups=[full_attention_group(layer_names, spec)],
+    )
+    layout = DiffusionKVBlockLayout(
+        num_layers=2, num_blocks=4, tokens_per_block=12, num_heads=2, head_dim=8, num_planes=planes
+    )
+    assert layout.shape == (planes, 2, 4, 12, 2, 8)
+    backend = DiffusionKVBlockBackend()
+    backend.initialize_block_cache(
+        layout,
+        kv_cache_config=config,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    cache = backend.block_cache
+    assert cache is not None
+    assert cache.key_backing.numel() == 2 * 4 * 12 * 2 * 8 * planes
+    assert cache.value_backing.numel() == cache.key_backing.numel()
+    key_storage_ptrs = {
+        cache.layer_storage(layer, plane).keys.untyped_storage().data_ptr()
+        for plane in range(planes)
+        for layer in range(2)
+    }
+    value_storage_ptrs = {
+        cache.layer_storage(layer, plane).values.untyped_storage().data_ptr()
+        for plane in range(planes)
+        for layer in range(2)
+    }
+    assert key_storage_ptrs == {cache.key_backing.untyped_storage().data_ptr()}
+    assert value_storage_ptrs == {cache.value_backing.untyped_storage().data_ptr()}
+    assert key_storage_ptrs.isdisjoint(value_storage_ptrs)
+    assert list(layout.attention_pages(2, 4, 8)) == [6, 7]
+    allocated = 0
+    for plane in range(planes):
+        for layer in range(2):
+            keys, values = cache.slot_views(layer, plane)
+            assert not keys[:12].count_nonzero() and not values[:12].count_nonzero()
+            allocated += keys.nbytes + values.nbytes
+            keys[24:32].fill_(10 * plane + layer + 1)
+            values[24:32].fill_(-1)
+    assert allocated == layout.nbytes(torch.float32.itemsize)
+    for plane in range(planes):
+        for layer in range(2):
+            storage = cache.layer_storage(layer, plane)
+            assert (storage.keys[2, :8] == 10 * plane + layer + 1).all()
+            assert (storage.values[2, :8] == -1).all()
+
+
+def test_block_layout_validates_plane_and_page_bounds():
+    with pytest.raises(ValueError, match="positive"):
+        DiffusionKVBlockLayout(2, 4, 12, 2, 8, num_planes=0)
+    layout = DiffusionKVBlockLayout(2, 4, 12, 2, 8)
+    with pytest.raises(IndexError):
+        layout.attention_pages(4, 4, 12)
+    for size, tokens in [(0, 8), (5, 5), (4, 6), (4, 16)]:
+        with pytest.raises(ValueError, match="align"):
+            layout.attention_pages(0, size, tokens)
+
+
+def test_native_request_cannot_collide_with_a_registered_sequence():
+    manager = _manager(8)
+    sequence = _request("world", 0)
+    manager.register_sequence(sequence)
+    with pytest.raises(ValueError, match="already allocated"):
+        manager.reserve_request("world", (sequence,))
+    manager.release(sequence)
+    assert manager.reserve_request("world", (sequence,)) is not None
+    assert manager.sequences == {sequence.request_id: sequence}
+    with pytest.raises(ValueError, match="already active"):
+        manager.register_sequence(sequence)
+    manager.close()
+    assert not manager.sequences
+
+
+def test_sequence_rejects_stale_release_after_id_reuse():
+    manager = _manager(8)
+    old = _request("world", 0)
+    assert manager.reserve_request("world", (old,)) is not None
+    manager.free_request("world")
+    current = _request("world", 0)
+    metadata = manager.reserve_request("world", (current,))
+    assert metadata is not None
+    blocks = metadata.sequences[0].block_ids
+    with pytest.raises(RuntimeError, match="matching active adapter"):
+        manager.release(old)
+    assert manager.native_manager.get_block_ids(current.request_id) == blocks
+    manager.close()
 
 
 def test_successful_request_publishes_prefix_for_a_warm_hit() -> None:
@@ -273,10 +410,11 @@ def test_reallocated_request_gets_a_new_allocation_generation() -> None:
     assert second.allocation_generation == first.allocation_generation + 1
 
 
-def test_cfg_allocation_exception_rolls_back(monkeypatch) -> None:
+@pytest.mark.parametrize("operation", ["allocate", "block_ids"])
+def test_cfg_allocation_exception_rolls_back(monkeypatch, operation) -> None:
     manager = _manager(8)
     free_before = manager.native_manager.block_pool.get_num_free_blocks()
-    native_allocate = manager.native_manager.allocate_slots
+    original = getattr(manager.policy, operation)
     num_calls = 0
 
     def fail_second_allocation(*args, **kwargs):
@@ -284,9 +422,9 @@ def test_cfg_allocation_exception_rolls_back(monkeypatch) -> None:
         num_calls += 1
         if num_calls == 2:
             raise RuntimeError("injected allocation failure")
-        return native_allocate(*args, **kwargs)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(manager.native_manager, "allocate_slots", fail_second_allocation)
+    monkeypatch.setattr(manager.policy, operation, fail_second_allocation)
 
     with pytest.raises(RuntimeError, match="injected allocation failure"):
         manager.reserve_request(
@@ -295,6 +433,7 @@ def test_cfg_allocation_exception_rolls_back(monkeypatch) -> None:
         )
 
     assert manager.has_request("public") is False
+    assert not manager.sequences
     assert manager.native_manager.block_pool.get_num_free_blocks() == free_before
 
 

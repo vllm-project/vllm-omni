@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.attn_utils import init_attn_backend, init_kv_cache
 from vllm.v1.worker.gpu.block_table import BlockTables
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockBackend
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
 from vllm_omni.diffusion.diffusion_kv.layout import (
     adopt_kv_cache_layout,
@@ -29,6 +30,7 @@ from vllm_omni.diffusion.diffusion_kv.paged_attention_adapter import (
     DiffusionPagedAttentionRowBinding,
     DiffusionPagedAttentionRuntime,
 )
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage
 from vllm_omni.platforms import current_omni_platform
 
 DiffusionKVIdentity = tuple[str, int | None, str | None]
@@ -49,7 +51,7 @@ class _DiffusionKVRequestState:
     row_installs: tuple[_DiffusionKVRowInstall, ...]
 
 
-class DiffusionKVModelRunnerBackend:
+class DiffusionKVModelRunnerBackend(DiffusionKVBlockBackend):
     """Native paged-KV state and BlockTable operations for a model runner."""
 
     def __init__(
@@ -59,6 +61,7 @@ class DiffusionKVModelRunnerBackend:
         od_config: OmniDiffusionConfig,
         device: torch.device,
     ) -> None:
+        super().__init__()
         self.vllm_config = vllm_config
         self.od_config = od_config
         self.device = device
@@ -189,6 +192,14 @@ class DiffusionKVModelRunnerBackend:
                 f"Diffusion paged attention currently supports only strict Ulysses; got ulysses_mode={ulysses_mode!r}"
             )
         return ulysses_degree
+
+    def layer_storage(self, layer: int | str, plane: int = 0) -> DiffusionKVBlockStorage:
+        if isinstance(layer, int):
+            return super().layer_storage(layer, plane)
+        storage = self._kv_cache_layer_adapters[layer].kv_storage
+        if plane or storage is None:
+            raise ValueError(f"Missing native KV layer {layer!r} plane {plane}")
+        return storage
 
     @property
     def kv_caches_by_layer(self) -> dict[str, torch.Tensor]:

@@ -1728,14 +1728,17 @@ def _make_batch_runner(pipeline):
     return runner
 
 
-def _make_scheduler_output(num_reqs: int):
+def _make_scheduler_output(num_reqs: int) -> DiffusionSchedulerOutput:
     reqs = [_make_request() for _ in range(num_reqs)]
     for i, req in enumerate(reqs):
         req.request_id = f"req-{i}"
-    return SimpleNamespace(
-        scheduled_new_reqs=[
-            SimpleNamespace(request_id=req.request_id, req=req, diffusion_kv_metadata=None) for req in reqs
-        ],
+    return DiffusionSchedulerOutput(
+        step_id=0,
+        scheduled_new_reqs=[NewRequestData(request_id=req.request_id, req=req) for req in reqs],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        finished_req_ids=set(),
+        num_running_reqs=num_reqs,
+        num_waiting_reqs=0,
     )
 
 

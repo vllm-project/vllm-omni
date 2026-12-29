@@ -860,7 +860,8 @@ class RayDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 results = self.collective_rpc(
                     "execute_model",
                     timeout=_DLO_DP_WAVE_TIMEOUT_S,
-                    args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job),
+                    args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job)
+                    + self._request_kv_args(scheduler_output),
                     unique_reply_rank=None,
                     exec_all_ranks=True,
                 )
@@ -897,8 +898,7 @@ class RayDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         outputs = []
         for new_req in new_reqs:
             args: tuple = (new_req.req, self.od_config, scheduler_output.kv_prefetch_job)
-            if new_req.diffusion_kv_metadata is not None:
-                args += (new_req.diffusion_kv_metadata,)
+            args += self._request_kv_args(scheduler_output, new_req)
             try:
                 from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
 

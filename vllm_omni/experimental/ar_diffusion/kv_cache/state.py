@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
@@ -29,6 +30,7 @@ class PagedKVTask:
     kv_branch: str
     seq_len: int
     commit_current: bool
+    defer_allocation: bool = False
 
 
 if TYPE_CHECKING:
@@ -67,8 +69,9 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self.kv_cache = kv_cache
         self.session_id = session_id
         self.adapters = dict(adapters)
+        for branch in kv_cache.kv_branches:
+            self.adapters[branch.name].local_index = branch.local_index
         self.num_layers = num_layers
-        self._committed: dict[str, int] = dict.fromkeys(expected, 0)
         self._paged_pending: dict[str, ARDiffusionPagedForwardContext | None] = dict.fromkeys(expected)
         self._paged_tasks: dict[str, PagedKVTask] = {}
         self._closed = False
@@ -96,8 +99,35 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         """Return this branch's runner-owned exact-token segment state."""
         adapter = self.adapter(kv_branch)
         if kv_branch not in self._segments:
-            self._segments[kv_branch] = ARDiffusionSegmentedKVState(self.kv_cache, adapter.request_id, kv_branch)
+            self._segments[kv_branch] = ARDiffusionSegmentedKVState(self.kv_cache, adapter, kv_branch)
         return self._segments[kv_branch]
+
+    def window_grant(self, pages: tuple[int, ...], retained: tuple[int, ...]) -> tuple[int, ...]:
+        """Align the grant with each branch's position once per dispatch."""
+        branches = self.kv_cache.num_local_kv_branches
+        width, remainder = divmod(len(pages), branches)
+        if remainder:
+            raise ValueError("Scheduler KV table does not cover whole branches")
+        if retained and pages[-len(retained) :] != retained:
+            raise ValueError("Scheduler KV rollout must include the ordered retained table")
+        rows: list[list[int]] = [[] for _ in range(branches)]
+        for adapter in self.adapters.values():
+            history = self.kv_cache.window_block_ids(adapter) if retained else ()
+            rows[adapter.local_index].extend(history)
+            adapter.first_granted_block = (
+                adapter.compacted_tokens // self.kv_cache.block_size + len(adapter.block_ids) - len(history)
+            )
+        if not retained:
+            return pages
+        fresh = iter(pages)
+        for row in rows:
+            if len(row) > width:
+                raise ValueError("Scheduler KV branch exceeds the granted width")
+            row.extend(islice(fresh, width - len(row)))
+        return tuple(page for row in rows for page in row)
+
+    def resident_block_ids(self) -> list[int]:
+        return [page for adapter in self.adapters.values() for page in self.kv_cache.window_block_ids(adapter)]
 
     @property
     def kv_branch_names(self) -> tuple[str, ...]:
@@ -138,6 +168,12 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             if pending is not None and pending.commit_current and pending._allocated_video and not pending._committed:
                 raise RuntimeError("AR-Diffusion paged context replaced before its managed current chunk was committed")
         views = [self._prepare_paged_context(task.kv_branch, task.seq_len, task.commit_current) for task in tasks]
+        for task, layers in zip(tasks, views, strict=True):
+            if not task.commit_current or task.defer_allocation:
+                continue
+            layers[0].forward_ctx.reserved_block_ids = self.kv_cache.allocate_token_slots(
+                self.adapter(task.kv_branch), task.seq_len
+            )
         self._paged_tasks.update((task.kv_branch, task) for task in tasks)
         return views
 
@@ -159,10 +195,13 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         seq_len: int,
         commit_current: bool,
     ) -> list[ARDiffusionPagedLayerContext]:
-        return self.prepare((PagedKVTask(kv_branch, seq_len, commit_current),))[0]
+        return self.prepare((PagedKVTask(kv_branch, seq_len, commit_current, defer_allocation=True),))[0]
 
     def _prepare_paged_context(
-        self, kv_branch: str, seq_len: int, commit_current: bool
+        self,
+        kv_branch: str,
+        seq_len: int,
+        commit_current: bool,
     ) -> list[ARDiffusionPagedLayerContext]:
         """Return per-layer paged attention contexts for one KV branch forward.
 
@@ -220,15 +259,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             n_chunks = ctx.seq_len // self.kv_cache.spec.chunk_size
             for _ in range(n_chunks):
                 self.kv_cache.commit_chunk(ctx.adapter)
-            self._committed[kv_branch] += ctx.seq_len
-            _log.debug(
-                "AR-Diffusion COMMIT [%s] new_tokens=%d chunks=%d resident=%d/%d",
-                kv_branch,
-                ctx.seq_len,
-                n_chunks,
-                len(self.kv_cache.window_block_ids(ctx.adapter)),
-                self.kv_cache.spec.window_chunks,
-            )
         ctx.mark_committed()
         self._paged_pending[kv_branch] = None
         self._paged_tasks.pop(kv_branch, None)
@@ -248,8 +278,8 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         slots = slots.to(self.kv_cache.device)
         layers = []
         for layer in range(self.num_layers):
-            key = self.kv_cache._k_pools[layer].index_select(0, slots).cpu().contiguous()
-            value = self.kv_cache._v_pools[layer].index_select(0, slots).cpu().contiguous()
+            key = self.kv_cache.blocks.key_pools[layer].index_select(0, slots).cpu().contiguous()
+            value = self.kv_cache.blocks.value_pools[layer].index_select(0, slots).cpu().contiguous()
             layers.append((key, value))
         return tuple(layers)
 
@@ -258,7 +288,7 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         adapter = self.adapter(kv_branch)
         kv_cache = self.kv_cache
         key = snapshot.key
-        if adapter.completed_chunks or self._committed[kv_branch]:
+        if adapter.completed_chunks:
             raise RuntimeError("first-block K/V can only be restored into an empty request")
         if key.branch != kv_branch or key.num_layers != self.num_layers:
             raise ValueError("first-block snapshot has an incompatible branch or layer count")
@@ -282,7 +312,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
                     adapter,
                 )
             kv_cache.commit_chunk(adapter)
-        self._committed[kv_branch] = key.token_count
         self._paged_pending[kv_branch] = None
 
     def is_cross_attention_populated(self, kv_branch: str, cache_name: str) -> bool:
@@ -391,7 +420,8 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         self.adapters = {
             kv_branch: self.kv_cache.begin_request(request_id) for kv_branch, request_id in request_ids.items()
         }
-        self._committed = dict.fromkeys(self.adapters, 0)
+        for branch in self.kv_cache.kv_branches:
+            self.adapters[branch.name].local_index = branch.local_index
         self._paged_pending = dict.fromkeys(self.adapters)
         self._paged_tasks.clear()
         self._closed = False

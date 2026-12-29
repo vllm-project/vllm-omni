@@ -614,6 +614,7 @@ class ABotWorldCausalPipeline(
             head_size=int(cfg.attention_head_dim),
             tokens_per_frame=tokens_per_frame,
             frames_per_block=self._num_frame_per_block,
+            prefill_frames=int(cfg.use_relative_rope),
             window_frames=int(cfg.local_attn_size),
             sink_frames=0,
             kv_branches=(ARDiffusionKVBranchSpec(self._AR_BRANCH, 0),),

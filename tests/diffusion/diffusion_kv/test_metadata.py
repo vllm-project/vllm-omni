@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
 
@@ -81,7 +81,7 @@ def test_scheduler_copies_opaque_params_to_sequence_requests() -> None:
     )
     scheduler = _MetadataScheduler()
     scheduler.od_config = SimpleNamespace(diffusion_attention_schedule=None)
-    scheduler._diffusion_kv_manager = object()
+    scheduler.kv_cache_manager = SimpleNamespace(is_streaming=False)
 
     state = scheduler._make_request_state("req-0", request)
 

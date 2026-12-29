@@ -18,6 +18,7 @@ from vllm_omni.diffusion.diffusion_kv.layout import (
     assert_backend_layout_supported,
     build_kv_cache_tensor,
     get_connector_required_kv_cache_layout,
+    is_diffusion_kv_layout_heads_first,
     resolve_diffusion_kv_cache_layout,
 )
 
@@ -105,6 +106,17 @@ def test_worker_without_a_carried_layout_falls_back_to_the_same_default() -> Non
     worker = _config()
 
     assert adopt_kv_cache_layout(worker, SimpleNamespace(kv_cache_layout=None)) is DEFAULT_DIFFUSION_KV_CACHE_LAYOUT
+    assert is_diffusion_kv_layout_heads_first(worker) is False
+
+
+def test_native_cache_axis_order_follows_resolved_kv_layout() -> None:
+    config = _config()
+    config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC.name
+
+    assert is_diffusion_kv_layout_heads_first(config) is False
+
+    config.cache_config.kv_cache_layout = KVCacheLayout.LBHNC.name
+    assert is_diffusion_kv_layout_heads_first(config) is True
 
 
 def test_worker_disagreeing_with_the_control_plane_raises() -> None:

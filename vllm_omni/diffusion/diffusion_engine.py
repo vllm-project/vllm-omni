@@ -534,6 +534,22 @@ class DiffusionEngine:
             self.execute_fn = self.executor.execute_step
         else:
             self.execute_fn = self.executor.execute_batch
+        runner_path = (
+            getattr(self.od_config, "diffusion_model_runner_cls", None) or self.default_diffusion_model_runner_cls
+        )
+        if isinstance(runner_path, str) and runner_path:
+            runner_cls = resolve_obj_by_qualname(runner_path)
+            if isinstance(runner_cls, type) and getattr(runner_cls, "uses_scheduler_kv_reservation", False):
+                specs = self.executor.collective_rpc(
+                    "get_streaming_kv_configs", unique_reply_rank=0, exec_all_ranks=True
+                )
+                if not specs:
+                    raise ValueError("Missing rank-local KV configuration")
+                if all(spec is None for spec in specs):
+                    return
+                if any(spec is None for spec in specs):
+                    raise ValueError("Inconsistent streaming KV capabilities across ranks")
+                self.scheduler.initialize_streaming_kv(specs)
 
     def _log_execution_mode(self, od_config: OmniDiffusionConfig) -> None:
         if self.execution_mode == DiffusionExecutionMode.REQUEST_BATCH:
@@ -1258,13 +1274,7 @@ class DiffusionEngine:
             elif task.method == "resume_scheduler":
                 self._open_scheduling_gate()
             else:
-                result = self.executor.collective_rpc(
-                    method=task.method,
-                    timeout=remaining,
-                    args=task.args,
-                    kwargs=task.kwargs,
-                    unique_reply_rank=task.unique_reply_rank,
-                )
+                result = self._execute_rpc(task.method, remaining, task.args, task.kwargs, task.unique_reply_rank)
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
             try_set_exception(fut, exc)
             if isinstance(exc, Exception) and self._uni_executor_unavailable():
@@ -1276,6 +1286,32 @@ class DiffusionEngine:
                     self.scheduler.notify_interaction(request_id)
                     self._cv.notify_all()
             try_set_result(fut, result)
+
+    def _execute_rpc(
+        self, method: str, timeout: float | None, args: tuple, kwargs: dict | None, unique_reply_rank: int | None
+    ) -> object:
+        undo = method == "undo_last_ar_diffusion_segment"
+        allocation = None
+        if undo or method in ("close_ar_diffusion_session", "reset_ar_diffusion_session"):
+            manager = self.scheduler.kv_cache_manager
+            if manager is not None and manager.is_streaming:
+                allocation = manager
+        if allocation is not None:
+            if unique_reply_rank is not None and (self.od_config.num_gpus or 1) > 1:
+                raise ValueError("Streaming KV session operations require all Worker ranks")
+            owner = args[0] if args else (kwargs or {})["session_id"]
+            if undo:
+                kwargs = {**(kwargs or {}), "kv_metadata_by_rank": allocation.reserve_undo(owner)}
+        result = self.executor.collective_rpc(
+            method=method, timeout=timeout, args=args, kwargs=kwargs, unique_reply_rank=unique_reply_rank
+        )
+        if allocation is None:
+            return result
+        if undo:
+            allocation.undo(owner, result if isinstance(result, list) else [result])
+        elif result is None or result is True or (isinstance(result, list) and all(v is True for v in result)):
+            allocation.release_history(owner)
+        return result
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
@@ -2346,13 +2382,7 @@ class DiffusionEngine:
                         raise self._closed_error()
                     if method in ("pause_scheduler", "resume_scheduler"):
                         return self._run_engine_control(method, timeout, kwargs)
-                    return self.executor.collective_rpc(
-                        method=method,
-                        timeout=timeout,
-                        args=args,
-                        kwargs=kwargs,
-                        unique_reply_rank=unique_reply_rank,
-                    )
+                    return self._execute_rpc(method, timeout, args, kwargs, unique_reply_rank)
 
         task = self._submit_rpc(method, timeout, args, kwargs, unique_reply_rank)
         try:
@@ -2561,6 +2591,10 @@ class DiffusionEngine:
             # Abort processing is serialized with execution. There may never be
             # another scheduler wave to deliver finished_req_ids to the runner.
             self.executor.collective_rpc("release_step_requests", args=(request_ids,))
+            allocation = getattr(self.scheduler, "kv_cache_manager", None)
+            if allocation is not None:
+                for rid in request_ids:
+                    allocation.cancel(rid)
         self._remove_diffusion_kv_requests(request_ids)
 
     def _finalize_finished_request(

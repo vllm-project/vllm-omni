@@ -201,7 +201,7 @@ class StepScheduler(BaseScheduler):
                             inf if wait.timeout_seconds is None else time.monotonic() + wait.timeout_seconds
                         )
 
-        return self._finalize_update_from_output(sched_output, terminal_statuses, terminal_errors)
+        return self._finalize_update_from_output(sched_output, output, terminal_statuses, terminal_errors)
 
     def _pop_extra_request_state(self, request_id: str) -> None:
         self._request_progress.pop(request_id, None)

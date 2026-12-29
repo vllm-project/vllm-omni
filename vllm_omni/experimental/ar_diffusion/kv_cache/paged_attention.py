@@ -102,6 +102,7 @@ class ARDiffusionPagedForwardContext:
     seq_len: int
     commit_current: bool
     max_video_tokens: int
+    reserved_block_ids: list[int] | None = None
     current_video_block_ids: list[int] = field(default_factory=list)
     current_video_slot_mapping: torch.Tensor | None = None
     action_scratch_block_ids: list[int] = field(default_factory=list)
@@ -222,8 +223,9 @@ class ARDiffusionPagedForwardContext:
         if self.commit_current:
             start = int(self.adapter.num_computed_tokens)
             self._current_offset = start % self.block_size
-            self.kv_cache.allocate_token_slots(self.adapter, self.seq_len)
-            table = self.kv_cache.block_table(self.adapter)
+            table = self.reserved_block_ids
+            if table is None:
+                table = self.kv_cache.allocate_token_slots(self.adapter, self.seq_len)
             start_block = start // self.block_size
             self.current_video_block_ids = [int(b) for b in table[start_block : start_block + n_blocks]]
             positions = torch.arange(start, start + self.seq_len, dtype=torch.long)
@@ -564,9 +566,9 @@ class ARDiffusionPagedForwardContext:
             # zero-size buffers there; the op treats an empty stage buffer
             # like None (fresh allocation). Other devices keep the upstream
             # None contract.
-            k_pool = self.kv_cache._k_pools[layer_idx]
+            k_pool = self.kv_cache.blocks.key_pools[layer_idx]
             if k_pool.device.type == "npu":
-                v_pool = self.kv_cache._v_pools[layer_idx]
+                v_pool = self.kv_cache.blocks.value_pools[layer_idx]
                 return (
                     torch.empty(0, device=k_pool.device, dtype=k_pool.dtype),
                     torch.empty(0, device=v_pool.device, dtype=v_pool.dtype),
@@ -577,8 +579,8 @@ class ARDiffusionPagedForwardContext:
     def layer_inputs(self, layer_idx: int, *, sp2_fast_path: bool = False) -> ARDiffusionPagedLayerInputs:
         if not getattr(self, "_prepared", False):
             raise RuntimeError("ARDiffusionPagedForwardContext.layer_inputs() before prepare()")
-        key_pool = self.kv_cache._k_pools[layer_idx]
-        value_pool = self.kv_cache._v_pools[layer_idx]
+        key_pool = self.kv_cache.blocks.key_pools[layer_idx]
+        value_pool = self.kv_cache.blocks.value_pools[layer_idx]
         stage_key, stage_value = self.history_staging(layer_idx)
         sp2_length = None
         if (

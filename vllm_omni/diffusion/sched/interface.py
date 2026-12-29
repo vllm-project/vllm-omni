@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVBatchMetadata, DiffusionKVMetadata
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
 if TYPE_CHECKING:
@@ -312,6 +312,18 @@ class DiffusionSchedulerOutput:
     # A single host-selected boundary decision is delivered to every Worker.
     step_resumes: dict[str, Literal["interaction", "timeout"]] = field(default_factory=dict)
     interaction_boundaries: dict[str, InteractionBoundaryContext] = field(default_factory=dict)
+    kv_metadata_by_rank: tuple[dict[str, DiffusionKVMetadata], ...] = ()
+
+    @property
+    def kv_metadata(self) -> DiffusionKVBatchMetadata:
+        return DiffusionKVBatchMetadata(
+            shared={
+                r.request_id: r.diffusion_kv_metadata
+                for r in self.scheduled_new_reqs
+                if r.diffusion_kv_metadata is not None
+            },
+            by_rank=self.kv_metadata_by_rank,
+        )
 
     @property
     def has_sync_kv_loads(self) -> bool:

@@ -351,7 +351,7 @@ def test_scheduler_prefetches_one_waiting_request_and_reuses_allocation(monkeypa
     assert output.kv_connector_metadata == ("A/0", "A/1")
     assert output.kv_prefetch_connector_metadata == ("B/0", "B/1")
     assert scheduler.get_request_state("B").status == DiffusionRequestStatus.WAITING
-    manager = scheduler._diffusion_kv_manager
+    manager = scheduler.kv_cache_manager
     b_meta = manager.get_metadata("B")
     assert not manager.has_request("C")
     a_blocks = {b for row in manager.get_metadata("A").sequences for group in row.block_ids for b in group}
@@ -401,7 +401,7 @@ def test_prefetch_capacity_failure_rolls_back_all_cfg_rows(monkeypatch):
         scheduler.add_request(_request(rid))
     output = scheduler.schedule()
     assert output.kv_transfer_request_ids == {"A/0", "A/1"}
-    assert not scheduler._diffusion_kv_manager.has_request("B")
+    assert not scheduler.kv_cache_manager.has_request("B")
     assert scheduler._native_prefetch_request_id is None
     assert connector.commits == ["A/0", "A/1"]
 
@@ -414,7 +414,7 @@ def test_abort_drains_b_before_releasing_pages(monkeypatch):
     scheduler.update_kv_connector_output(_completed("A/0", "A/1"))
     scheduler.finish_requests("B", DiffusionRequestStatus.FINISHED_ABORTED)
     assert "B" in scheduler._kv_draining_requests
-    assert scheduler._diffusion_kv_manager.has_request("B")
+    assert scheduler.kv_cache_manager.has_request("B")
     engine = object.__new__(DiffusionEngine)
     engine._request_chunk_states = {}
     engine._streaming_playback = None
@@ -424,13 +424,13 @@ def test_abort_drains_b_before_releasing_pages(monkeypatch):
 
     def drain(output):
         assert output.kv_required_request_ids == {"B/0", "B/1"}
-        assert scheduler._diffusion_kv_manager.has_request("B")
+        assert scheduler.kv_cache_manager.has_request("B")
         engine._remove_diffusion_kv_requests.assert_not_called()
         return _completed("A/0", "A/1", "B/0", "B/1")
 
     engine.executor = SimpleNamespace(prepare_kv_for_forward=drain)
     engine._abort_requests(["B"])
-    assert not scheduler._diffusion_kv_manager.has_request("B")
+    assert not scheduler.kv_cache_manager.has_request("B")
     assert scheduler.get_request_state("B").status == DiffusionRequestStatus.FINISHED_ABORTED
     assert scheduler._native_prefetch_request_id is None
 
@@ -457,7 +457,7 @@ def test_missing_source_skips_prefetch_without_allocating(monkeypatch):
     del b.kv_transfer_params["remote_bootstrap_addr"]
     scheduler.add_request(b)
     scheduler.schedule()
-    assert not scheduler._diffusion_kv_manager.has_request("B")
+    assert not scheduler.kv_cache_manager.has_request("B")
     assert connector.commits == ["A/0", "A/1"]
 
 
@@ -465,7 +465,7 @@ def test_prefetch_reservation_error_does_not_fail_current_request(monkeypatch):
     scheduler, connector = _scheduler(monkeypatch)
     for rid in ("A", "B"):
         scheduler.add_request(_request(rid))
-    manager = scheduler._diffusion_kv_manager
+    manager = scheduler.kv_cache_manager
     reserve = manager.reserve_request
 
     def fail_b(request_id, requests):
@@ -491,7 +491,7 @@ def test_invalid_prefetch_boundary_is_rejected_before_reservation(monkeypatch):
         scheduler.add_request(_request(rid))
     b_rows = scheduler.get_request_state("B").diffusion_kv_requests
     b_rows[1].kv_transfer_params["num_transfer_tokens"] = b_rows[1].num_tokens + 1
-    manager = scheduler._diffusion_kv_manager
+    manager = scheduler.kv_cache_manager
     reserve = manager.reserve_request
 
     def fail_if_b_reserved(request_id, requests):
@@ -522,7 +522,7 @@ def test_abort_timeout_keeps_target_pages(monkeypatch):
         engine._abort_requests(["B"])
     engine._fail_engine.assert_called_once()
     engine._remove_diffusion_kv_requests.assert_not_called()
-    assert scheduler._diffusion_kv_manager.has_request("B")
+    assert scheduler.kv_cache_manager.has_request("B")
 
 
 def test_sleep_rejects_live_prefetch_before_touching_allocator():
@@ -557,8 +557,8 @@ def test_registration_failure_retires_b_and_flushes_cancellation(monkeypatch):
     assert not output.kv_prefetch_request_ids
     assert output.num_waiting_reqs == 0
     assert scheduler.get_request_state("B").status == DiffusionRequestStatus.FINISHED_ERROR
-    assert not scheduler._diffusion_kv_manager.has_request("B")
-    assert scheduler._diffusion_kv_manager.has_request("A")
+    assert not scheduler.kv_cache_manager.has_request("B")
+    assert scheduler.kv_cache_manager.has_request("A")
 
 
 def test_partial_cfg_registration_rolls_back_every_row(monkeypatch):
@@ -588,13 +588,13 @@ def test_partial_cfg_registration_rolls_back_every_row(monkeypatch):
     rows = state.diffusion_kv_requests
     for row in rows:
         row.kv_transfer_params = dict(state.req.kv_transfer_params)
-    allocation = scheduler._diffusion_kv_manager.reserve_request("B", rows)
+    allocation = scheduler.kv_cache_manager.reserve_request("B", rows)
     connector = FakeMooncakeConnector()
 
     with pytest.raises(kv_connector.KVTransferRegistrationError, match="Could not register"):
         kv_connector.commit_kv_load(
             connector,
-            scheduler._diffusion_kv_manager.native_manager,
+            scheduler.kv_cache_manager.native_manager,
             rows,
             [4, 4],
         )
@@ -612,7 +612,7 @@ def test_drain_after_terminal_request_state_was_popped(monkeypatch):
     scheduler.pop_request_state("B")
     output = scheduler.native_kv_poll_output(drain_request_ids=["B"])
     assert output.kv_required_request_ids == {"B/0", "B/1"}
-    assert scheduler._diffusion_kv_manager.has_request("B")
+    assert scheduler.kv_cache_manager.has_request("B")
 
 
 @pytest.mark.parametrize("prefetch", [False, True])

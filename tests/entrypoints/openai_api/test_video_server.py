@@ -95,7 +95,7 @@ class FakeAsyncOmni:
             )
         ]
         self.default_sampling_params_list = [OmniDiffusionSamplingParams()]
-        self.model_class_name = "WanPipeline"
+        self.model_class_name: str | None = "WanPipeline"
         self.captured_prompt = None
         self.captured_reference_video_bytes = None
         self.captured_latent_edit_source_bytes = {}
@@ -4794,8 +4794,8 @@ def test_sync_null_ar_diffusion_tick_returns_400(test_client, mocker: MockerFixt
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
     runner = object.__new__(ARDiffusionModelRunner)
-    runner._ar_diffusion_noisy_kv_capability = None
     runner.kv_cache = mocker.Mock()
+    runner._noisy_kv_policy = None
     runner._ar_diffusion_capability = mocker.Mock()
     diffusion_engine = object.__new__(DiffusionEngine)
 

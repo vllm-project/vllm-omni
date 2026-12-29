@@ -45,7 +45,7 @@ def test_full_request_lifecycle_and_eviction():
     memory (pool plateaus) and frees cleanly.
     """
     kv = make_cache(chunk_size=16, window_chunks=2)
-    free_total = kv.manager.block_pool.get_num_free_blocks()
+    free_total = kv.cache_manager.get_num_free_blocks()
 
     adapter = kv.begin_request("req-0")
     free_after = []
@@ -62,13 +62,13 @@ def test_full_request_lifecycle_and_eviction():
         kv.commit_chunk(adapter)
         # A successful commit immediately prunes physical ownership.
         assert len(kv.window_block_ids(adapter)) <= kv.spec.window_chunks
-        free_after.append(kv.manager.block_pool.get_num_free_blocks())
+        free_after.append(kv.cache_manager.get_num_free_blocks())
 
     # Pool memory plateaus once the window is full (eviction recycles blocks).
     assert free_after[-1] == free_after[kv.spec.window_chunks - 1]
 
     kv.end_request(adapter)
-    assert kv.manager.block_pool.get_num_free_blocks() == free_total
+    assert kv.cache_manager.get_num_free_blocks() == free_total
 
 
 def test_num_computed_advances_per_chunk():
@@ -84,25 +84,25 @@ def test_num_computed_advances_per_chunk():
 def test_lifecycle_completion_preserves_legacy_history_and_allows_continuation():
     kv = make_cache()
     lifecycle: KVCacheLifecycle[ARDiffusionRequestAdapter] = kv
-    free = kv.manager.block_pool.get_num_free_blocks()
+    free = kv.cache_manager.get_num_free_blocks()
     adapter = kv.begin_request("session-branch")
     kv.allocate_chunk(adapter)
     kv.commit_chunk(adapter)
     blocks = kv.window_block_ids(adapter)
-    occupied = kv.manager.block_pool.get_num_free_blocks()
+    occupied = kv.cache_manager.get_num_free_blocks()
 
     lifecycle.finish_request(adapter)
     lifecycle.finish_request(adapter)
     assert kv.window_block_ids(adapter) == blocks
     assert adapter.completed_chunks == 1
-    assert kv.manager.block_pool.get_num_free_blocks() == occupied
+    assert kv.cache_manager.get_num_free_blocks() == occupied
 
     kv.allocate_chunk(adapter)
     kv.commit_chunk(adapter)
     assert adapter.completed_chunks == 2
     lifecycle.finish_request(adapter)
     lifecycle.release_history(adapter)
-    assert kv.manager.block_pool.get_num_free_blocks() == free
+    assert kv.cache_manager.get_num_free_blocks() == free
 
 
 def test_lifecycle_rejects_stale_legacy_owner_without_releasing_replacement():
@@ -131,7 +131,7 @@ def test_state_close_frees_both_branch_blocks():
     from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 
     kv = make_cache(chunk_size=16, window_chunks=2)
-    free_total = kv.manager.block_pool.get_num_free_blocks()
+    free_total = kv.cache_manager.get_num_free_blocks()
 
     pos = kv.begin_request("bde__s")
     neg = kv.begin_request("bde__s__neg")
@@ -146,11 +146,11 @@ def test_state_close_frees_both_branch_blocks():
             kv.allocate_chunk(adapter)
             kv.commit_chunk(adapter)
     # Both kv_branches hold resident blocks now.
-    assert kv.manager.block_pool.get_num_free_blocks() < free_total
+    assert kv.cache_manager.get_num_free_blocks() < free_total
 
     state.close()
     # All blocks returned — no leak across an evicted session.
-    assert kv.manager.block_pool.get_num_free_blocks() == free_total
+    assert kv.cache_manager.get_num_free_blocks() == free_total
 
 
 @pytest.mark.parametrize(
@@ -185,7 +185,7 @@ def test_rollout_keeps_metadata_bounded(
     )
     adapter = kv.begin_request("long-rollout")
     state = ARDiffusionKVState(kv, "long-rollout", {"main": adapter}, num_layers=1)
-    free_total = kv.manager.block_pool.get_num_free_blocks()
+    free_total = kv.cache_manager.get_num_free_blocks()
     pool_shape = kv.key_cache(0).shape
     retained_frames = sink_chunks + (0 if reset_at_boundary else 3)
     for call_index in range(num_calls):
@@ -206,7 +206,7 @@ def test_rollout_keeps_metadata_bounded(
             kv.commit_chunk(adapter)
         else:
             state.commit_paged_context("main")
-            assert state._committed["main"] == stop
+            assert state.adapter("main").absolute_num_computed_tokens == stop
         sink_end = min(stop, sink_chunks * block_size)
         tail_start = stop if reset_at_boundary else max(sink_end, stop - 3 * block_size)
         expected = torch.cat((torch.arange(sink_end), torch.arange(tail_start, stop))).float()
@@ -219,21 +219,21 @@ def test_rollout_keeps_metadata_bounded(
         assert len(kv.block_table(adapter)) <= retained_frames
         assert adapter.num_computed_tokens <= retained_frames * block_size
         assert kv.key_cache(0).shape == pool_shape
-        assert free_total - kv.manager.block_pool.get_num_free_blocks() == min(stop // block_size, retained_frames)
+        assert free_total - kv.cache_manager.get_num_free_blocks() == min(stop // block_size, retained_frames)
     state.reset()
     fresh = state.adapter("main")
     assert fresh.compacted_tokens == fresh.absolute_num_computed_tokens == fresh.num_computed_tokens == 0
     assert kv.block_table(fresh) == []
-    assert kv.manager.block_pool.get_num_free_blocks() == free_total
+    assert kv.cache_manager.get_num_free_blocks() == free_total
     kv.allocate_chunk(fresh)
     assert len(kv.chunk_write_slots(fresh)) == block_size
     state.close()
-    assert kv.manager.block_pool.get_num_free_blocks() == free_total
+    assert kv.cache_manager.get_num_free_blocks() == free_total
 
 
 def test_compaction_offsets_are_request_local():
     kv = make_cache()
-    free_total = kv.manager.block_pool.get_num_free_blocks()
+    free_total = kv.cache_manager.get_num_free_blocks()
     first, second = kv.begin_request("first"), kv.begin_request("second")
     for index in range(8):
         kv.allocate_chunk(first)
@@ -249,6 +249,5 @@ def test_compaction_offsets_are_request_local():
     assert set(kv.block_table(first)).isdisjoint(kv.block_table(second))
     kv.end_request(first)
     kv.end_request(second)
-    group = kv.manager.coordinator.single_type_managers[0]
-    assert not group.req_to_blocks and not group.num_cached_block
-    assert kv.manager.block_pool.get_num_free_blocks() == free_total
+    assert not kv.cache_manager.sequences
+    assert kv.cache_manager.get_num_free_blocks() == free_total

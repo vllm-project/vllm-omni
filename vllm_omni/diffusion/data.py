@@ -45,6 +45,7 @@ from vllm_omni.diffusion.diffusion_kv.config import (
     DiffusionKVCacheMode,
     parse_diffusion_kv_cache_mode,
 )
+from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVCommit
 from vllm_omni.diffusion.lora.manager import LoRABackend
 from vllm_omni.diffusion.media import DiffusionMediaOutput
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
@@ -2375,6 +2376,7 @@ class DiffusionOutput:
     error_type: str | None = None
     aborted: bool = False
     abort_message: str | None = None
+    kv_commits: tuple[dict[str, DiffusionKVCommit], ...] = ()
 
     post_process_func: Callable[..., Any] | None = None
 
@@ -2588,6 +2590,7 @@ class AsyncDiffusionOutput:
     error: str | None = None
     request_id: str | None = None
     chunk_index: int | None = None
+    kv_commits: tuple[dict[str, DiffusionKVCommit], ...] = ()
 
 
 class DiffusionRequestAbortedError(RuntimeError):

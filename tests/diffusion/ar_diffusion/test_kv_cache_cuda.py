@@ -14,9 +14,13 @@ CI job.
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
+from tests.helpers.kv_groups import full_attention_group
 from tests.helpers.mark import hardware_test
-from vllm_omni.experimental.ar_diffusion.kv_cache import allocate_kv_pool_with_views
+from vllm_omni.diffusion.diffusion_kv.block_cache import DiffusionKVBlockBackend
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
+from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor as build_diffusion_kv_cache_tensor
 
 BLOCK = 16
 
@@ -25,7 +29,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
-    """Same assertion as the CPU test, against the real op's schema and CUDA codegen.
+    """Check the real mutation schema with multiple layers sharing K and V pools.
 
     The CPU test compiles a stand-in with the same ``mutates_args`` contract,
     because the real op needs a device and an attention kernel. That leaves
@@ -54,7 +58,7 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
     from torch._inductor.utils import run_and_get_code
 
     device = torch.device("cuda")
-    num_blocks, heads, dim, num_tokens = 8, 4, 64, 8
+    num_blocks, num_layers, heads, dim, num_tokens = 8, 4, 4, 64, 8
     pool_numel = num_blocks * BLOCK * heads * dim
     # The size a genuine clone would produce: K and V pool-sized allocations,
     # coalesced into one buffer the way `auto_functionalized_v2` was cloning
@@ -116,36 +120,58 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
             return torch.empty_like(query)
 
     class _Holder(torch.nn.Module):
-        def __init__(self, key_flat, value_flat):
+        def __init__(self, key_flats, value_flats):
             super().__init__()
-            self.register_buffer("key_flat", key_flat)
-            self.register_buffer("value_flat", value_flat)
+            self.key_names = []
+            self.value_names = []
+            for index, (key_flat, value_flat) in enumerate(zip(key_flats, value_flats, strict=True)):
+                key_name = f"key_flat_{index}"
+                value_name = f"value_flat_{index}"
+                self.register_buffer(key_name, key_flat)
+                self.register_buffer(value_name, value_flat)
+                self.key_names.append(key_name)
+                self.value_names.append(value_name)
 
         def forward(self, query, k_curr, v_curr, video_slots, action_slots, block_table, query_start_loc, seq_lens):
-            return torch.ops.test_kv_pool_clone_schema.write(
-                query,
-                k_curr,
-                v_curr,
-                None,
-                None,
-                self.key_flat,
-                self.value_flat,
-                BLOCK,
-                video_slots,
-                action_slots,
-                block_table,
-                query_start_loc,
-                seq_lens,
-                num_tokens,
-                num_tokens,
-                dim**-0.5,
-            )
+            outputs = []
+            for index, key_name in enumerate(self.key_names):
+                outputs.append(
+                    torch.ops.test_kv_pool_clone_schema.write(
+                        query,
+                        k_curr[index],
+                        v_curr[index],
+                        None,
+                        None,
+                        getattr(self, key_name),
+                        getattr(self, self.value_names[index]),
+                        BLOCK,
+                        video_slots,
+                        action_slots,
+                        block_table,
+                        query_start_loc,
+                        seq_lens,
+                        num_tokens,
+                        num_tokens,
+                        dim**-0.5,
+                    )
+                )
+            return torch.stack(outputs)
 
-    def compiled_pool_allocations(key_flat, value_flat) -> list[int]:
+    def compiled_pool_allocations(key_flats, value_flats) -> list[int]:
         args = (
             torch.randn(num_tokens, heads, dim, dtype=torch.bfloat16, device=device),
-            torch.randn(num_tokens, heads, dim, dtype=torch.bfloat16, device=device),
-            torch.randn(num_tokens, heads, dim, dtype=torch.bfloat16, device=device),
+            torch.stack(
+                [
+                    torch.full((num_tokens, heads, dim), index + 2, dtype=torch.bfloat16, device=device)
+                    for index in range(len(key_flats))
+                ]
+            ),
+            torch.stack(
+                [
+                    torch.full((num_tokens, heads, dim), index + 4, dtype=torch.bfloat16, device=device)
+                    for index in range(len(key_flats))
+                ]
+            ),
             torch.arange(num_tokens, device=device),
             torch.empty(0, dtype=torch.long, device=device),
             torch.arange(num_blocks, device=device, dtype=torch.int32).unsqueeze(0),
@@ -154,10 +180,9 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
         )
         torch._dynamo.reset()
         # See the CPU test: inductor's cache outlives torch._dynamo.reset().
+        compiled = torch.compile(_Holder(key_flats, value_flats), backend="inductor", fullgraph=True)
         with inductor_config.patch(force_disable_caches=True):
-            _, codes = run_and_get_code(
-                torch.compile(_Holder(key_flat, value_flat), backend="inductor", fullgraph=True), *args
-            )
+            _, codes = run_and_get_code(compiled, *args)
         sizes = []
         for shape in re.findall(r"empty_strided_cuda\(\(([\d, ]*?)\)", "\n".join(codes)):
             dims = [int(part) for part in shape.replace(" ", "").strip(",").split(",") if part]
@@ -166,29 +191,66 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
                 numel *= dim_size
             if dims and numel >= pool_numel:
                 sizes.append(numel)
+        result = compiled(*args)
+        expected = torch.stack([args[0] * 2 for _ in key_flats])
+        assert torch.equal(result, expected)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_result = compiled(*args)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(graph_result, expected)
+        args[1].add_(3)
+        args[2].sub_(2)
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert torch.equal(graph_result, expected)
+        for index, (key_flat, value_flat) in enumerate(zip(key_flats, value_flats, strict=True)):
+            torch.testing.assert_close(key_flat[:num_tokens], args[1][index], rtol=0, atol=0)
+            torch.testing.assert_close(value_flat[:num_tokens], args[2][index], rtol=0, atol=0)
         return sizes
 
     # Positive control: one allocation, K and V as its two halves. This must
     # produce an allocation of exactly `clone_numel` -- that is the clone
     # signature the assertion below checks for, not "no allocation this big".
     shared = torch.empty(2, num_blocks * BLOCK, heads, dim, dtype=torch.bfloat16, device=device)
-    control = compiled_pool_allocations(shared[0], shared[1])
+    control = compiled_pool_allocations([shared[0]], [shared[1]])
     assert clone_numel in control, (
         f"the shared layout produced no {clone_numel}-element allocation ({control}), so this test can no "
         "longer tell the two layouts apart -- inductor's codegen or the detector changed"
     )
 
-    _, k_pools, v_pools = allocate_kv_pool_with_views(
+    layer_names = [f"layer_{index}" for index in range(num_layers)]
+    spec = AttentionSpec(block_size=BLOCK, num_kv_heads=heads, head_size=dim, dtype=torch.bfloat16)
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
-        block_size=BLOCK,
-        num_layers=1,
-        num_kv_heads=heads,
-        head_dim=dim,
+        kv_cache_tensors=[build_diffusion_kv_cache_tensor(spec, num_blocks, layer_names)],
+        kv_cache_groups=[full_attention_group(layer_names, spec)],
+    )
+    backend = DiffusionKVBlockBackend()
+    backend.initialize_block_cache(
+        DiffusionKVBlockLayout(
+            num_layers=num_layers,
+            num_blocks=num_blocks,
+            tokens_per_block=BLOCK,
+            num_heads=heads,
+            head_dim=dim,
+        ),
+        kv_cache_config=kv_cache_config,
         dtype=torch.bfloat16,
         device=device,
     )
-    separate = compiled_pool_allocations(k_pools[0], v_pools[0])
-    assert clone_numel not in separate, (
-        f"the compiled graph allocates a {clone_numel}-element buffer, so the pool is being cloned "
-        f"rather than written in place: {separate} (control saw {control})"
+    assert backend.block_cache is not None
+    cache = backend.block_cache
+    assert len({pool.untyped_storage().data_ptr() for pool in cache.key_pools}) == 1
+    assert len({pool.untyped_storage().data_ptr() for pool in cache.value_pools}) == 1
+    assert cache.key_backing.untyped_storage().data_ptr() != cache.value_backing.untyped_storage().data_ptr()
+    shared_layers = compiled_pool_allocations(cache.key_pools, cache.value_pools)
+    assert not shared_layers, (
+        "the compiled graph allocates a pool-sized buffer while K/V layer views share their separate backing "
+        f"tensors: {shared_layers} (the K/V aliasing control saw {control})"
     )
+    for index, (key_flat, value_flat) in enumerate(zip(cache.key_pools, cache.value_pools, strict=True)):
+        assert torch.equal(key_flat[:num_tokens], torch.full_like(key_flat[:num_tokens], index + 5))
+        assert torch.equal(value_flat[:num_tokens], torch.full_like(value_flat[:num_tokens], index + 2))

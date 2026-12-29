@@ -1525,22 +1525,17 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         installed_request_ids: list[str] = []
         reqs = [nr.req for nr in scheduler_output.scheduled_new_reqs]
         try:
-            for new_req in scheduler_output.scheduled_new_reqs:
-                if new_req.diffusion_kv_metadata is not None:
-                    self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
-                    installed_request_ids.append(new_req.request_id)
+            allocations = scheduler_output.kv_metadata.shared
+            for request_id, metadata in allocations.items():
+                self.install_diffusion_kv_metadata(metadata)
+                installed_request_ids.append(request_id)
             return self._execute_request_list(
                 reqs,
                 od_config=od_config,
                 allow_single_output=False,
                 require_request_batch_support=True,
                 record_name="pipeline_forward_batch",
-                diffusion_kv_metadata=[
-                    new_req.diffusion_kv_metadata
-                    for new_req in scheduler_output.scheduled_new_reqs
-                    if new_req.diffusion_kv_metadata is not None
-                ]
-                or None,
+                diffusion_kv_metadata=list(allocations.values()) or None,
             )
         except OmniClientError as exc:
             return self._runner_output_from_outputs(reqs, [DiffusionOutput.from_exception(exc) for _ in reqs])
@@ -1860,10 +1855,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # fallback dispatch above.
         installed_request_ids: list[str] = []
         try:
-            for new_req in scheduler_output.scheduled_new_reqs:
-                if new_req.diffusion_kv_metadata is not None:
-                    self.install_diffusion_kv_metadata(new_req.diffusion_kv_metadata)
-                    installed_request_ids.append(new_req.request_id)
+            allocations = scheduler_output.kv_metadata.shared
+            for request_id, metadata in allocations.items():
+                self.install_diffusion_kv_metadata(metadata)
+                installed_request_ids.append(request_id)
             self._dispatch_step_resumes(scheduler_output)
             run_step = partial(
                 self._execute_stepwise_core,

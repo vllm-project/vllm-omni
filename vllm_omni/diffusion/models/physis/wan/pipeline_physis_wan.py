@@ -20,6 +20,7 @@ from vllm_omni.diffusion.models.causvid_wan.transformer import StageWanTransform
 from vllm_omni.diffusion.models.physis.common import (
     PhysisCell,
     build_physis_cell_plan,
+    physis_kv_planner,
     prepare_video_output,
     validate_physis_parallel_config,
     validate_physis_request,
@@ -180,7 +181,6 @@ class PhysisWanPipeline(CausVidWanPipeline):
         self.profile = profile
         self.latent_shape = shape
         self.default_chunks = chunks
-        self._default_denoise = 4
         self.max_history_chunks = 18
         self.block_size = self.transformer.seq_len_for_latent(shape)
         self.max_chunk_tokens = self.block_size
@@ -213,6 +213,8 @@ class PhysisWanPipeline(CausVidWanPipeline):
         if pp is not None and pp.world_size > 1:
             pp.broadcast(encoded, src=0)
         return encoded
+
+    ar_diffusion_kv_planner = physis_kv_planner
 
     def _plan_for(self, req):
         extra = dict(req.sampling_params.extra_args or {})

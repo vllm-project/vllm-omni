@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for the ARDiffusionKVState paged-attention pipeline bridge."""
 
 import pytest
@@ -75,7 +76,7 @@ def test_managed_paged_context_commits_only_after_forward():
     st.commit_paged_context(POS)
 
     assert st.adapter(POS).completed_chunks == 2
-    assert st._committed[POS] == 2 * BLOCK
+    assert st.adapter(POS).absolute_num_computed_tokens == 2 * BLOCK
     assert len(kv.window_block_ids(st.adapter(POS))) == 2
 
 
@@ -89,7 +90,7 @@ def test_scratch_paged_context_does_not_commit():
     st.commit_paged_context(POS)
 
     assert st.adapter(POS).completed_chunks == 0
-    assert st._committed[POS] == 0
+    assert st.adapter(POS).absolute_num_computed_tokens == 0
     assert kv.window_block_ids(st.adapter(POS)) == []
 
 
@@ -116,16 +117,17 @@ def test_reset_clears_session_window():
     kv, st = make_state(num_layers=1, window_chunks=4)
     _prepare_and_commit(st, POS, 2)
     _prepare_and_commit(st, NEG, 1)
-    assert st._committed[POS] == 2 * BLOCK and st._committed[NEG] == BLOCK
-    free_before = kv.manager.block_pool.get_num_free_blocks()
+    assert st.adapter(POS).absolute_num_computed_tokens == 2 * BLOCK
+    assert st.adapter(NEG).absolute_num_computed_tokens == BLOCK
+    free_before = kv.cache_manager.get_num_free_blocks()
 
     st.reset()
 
-    assert st._committed == {POS: 0, NEG: 0}
+    assert all(st.adapter(branch).absolute_num_computed_tokens == 0 for branch in (POS, NEG))
     assert st._paged_pending == {POS: None, NEG: None}
     assert kv.window_block_ids(st.adapter(POS)) == []
     assert kv.window_block_ids(st.adapter(NEG)) == []
-    assert kv.manager.block_pool.get_num_free_blocks() > free_before
+    assert kv.cache_manager.get_num_free_blocks() > free_before
     _prepare_and_commit(st, POS, 1)
     assert len(kv.window_block_ids(st.adapter(POS))) == 1
 

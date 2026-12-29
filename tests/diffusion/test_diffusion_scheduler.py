@@ -235,7 +235,7 @@ async def test_single_native_kv_failure_reaches_output_stream(mocker, scheduler_
     assert terminal.error == ("Timed out receiving diffusion KV" if failure == "timeout" else "registration failed")
     assert scheduler.get_request_state("failed") is None
     # Reporting failure must not recycle pages that the sender can still write.
-    assert scheduler._diffusion_kv_manager.has_request("failed") == (failure == "timeout")
+    assert scheduler.kv_cache_manager.has_request("failed") == (failure == "timeout")
 
 
 class _StubScheduler:
@@ -808,7 +808,7 @@ class TestRequestScheduler:
     @pytest.mark.parametrize("num_branches", [1, 2])
     def test_diffusion_kv_batches_only_matching_prefix_boundaries(self, boundaries, num_branches) -> None:
         _initialize_paged_scheduler(self.scheduler, max_num_seqs=2, enable_prefix_caching=True)
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         assert manager is not None
         pool = manager.native_manager.block_pool
         empty_free_blocks = pool.get_num_free_blocks()
@@ -874,7 +874,7 @@ class TestRequestScheduler:
 
     def test_deferred_allocation_is_not_registered_for_transfer(self, mocker) -> None:
         _initialize_paged_scheduler(self.scheduler, max_num_seqs=2)
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         connector = mocker.Mock()
         connector.get_num_new_matched_tokens.return_value = (4, True)
         self.scheduler._kv_connector = connector
@@ -904,7 +904,7 @@ class TestRequestScheduler:
 
     def test_diffusion_kv_deferred_request_can_be_cancelled(self) -> None:
         _initialize_paged_scheduler(self.scheduler, max_num_seqs=2, enable_prefix_caching=True)
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         pool = manager.native_manager.block_pool
         empty_free_blocks = pool.get_num_free_blocks()
         for request_id, tokens in (("warmup", range(4)), ("hit", range(4)), ("miss", range(10, 14))):
@@ -924,7 +924,7 @@ class TestRequestScheduler:
 
     def test_diffusion_kv_preempted_request_keeps_reservation_when_deferred(self) -> None:
         _initialize_paged_scheduler(self.scheduler, max_num_seqs=2, enable_prefix_caching=True)
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         warmup = _make_request("warmup")
         _attach_diffusion_kv(warmup, cache_token_ids=range(4))
         self.scheduler.add_request(warmup)
@@ -1082,7 +1082,7 @@ class TestRequestScheduler:
         request = _make_request("native-error")
         _attach_diffusion_kv(request)
         self.scheduler.add_request(request)
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         assert manager is not None
         reserve_request = manager.reserve_request
         next_request = _make_request("after-error")
@@ -1128,7 +1128,7 @@ class TestRequestScheduler:
             for i in range(2)
         )
         request.kv_transfer_params = {"num_transfer_tokens": 4, "do_remote_prefill": True}
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         assert manager is not None
         pool = manager.native_manager.block_pool
         initial_free_blocks = pool.get_num_free_blocks()
@@ -1220,15 +1220,15 @@ class TestRequestScheduler:
         assert scheduled.finished_req_ids == {"slow"}
         expected_status = DiffusionRequestStatus.FINISHED_ABORTED if cancel else DiffusionRequestStatus.FINISHED_ERROR
         assert self.scheduler.get_request_state("slow").status == expected_status
-        assert self.scheduler._diffusion_kv_manager.has_request("slow")
+        assert self.scheduler.kv_cache_manager.has_request("slow")
         engine._remove_diffusion_kv_requests(["slow"])
         engine.executor.remove_diffusion_kv_requests.assert_not_called()
         self.scheduler.pop_request_state("slow")
         generation = self.scheduler._kv_request_generations["slow"]
         engine._prepare_kv_for_forward(self.scheduler.schedule())
         engine.executor.remove_diffusion_kv_requests.assert_called_once_with([("slow", generation)])
-        assert not self.scheduler._diffusion_kv_manager.has_request("slow")
-        assert self.scheduler._diffusion_kv_manager.has_request("ready")
+        assert not self.scheduler.kv_cache_manager.has_request("slow")
+        assert self.scheduler.kv_cache_manager.has_request("ready")
         fail_engine.assert_not_called()
 
     def test_slow_kv_match_does_not_block_later_request(self, mocker):
@@ -1252,7 +1252,7 @@ class TestRequestScheduler:
         _attach_diffusion_kv(request)
         self.scheduler.add_request(request)
         self.scheduler.schedule()
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         assert manager is not None
         metadata = manager.get_metadata("preempted")
 
@@ -1277,7 +1277,7 @@ class TestRequestScheduler:
         _attach_diffusion_kv(request)
         self.scheduler.add_request(request)
         self.scheduler.schedule()
-        manager = self.scheduler._diffusion_kv_manager
+        manager = self.scheduler.kv_cache_manager
         assert manager is not None
         assert manager.has_request("terminal") is True
 

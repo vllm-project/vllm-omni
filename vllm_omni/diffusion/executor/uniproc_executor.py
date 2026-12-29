@@ -138,8 +138,7 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
             validate_new_request_data_identity(new_req)
             try:
                 args: tuple = (new_req.req, self.od_config, scheduler_output.kv_prefetch_job)
-                if new_req.diffusion_kv_metadata is not None:
-                    args += (new_req.diffusion_kv_metadata,)
+                args += self._request_kv_args(scheduler_output, new_req)
                 result = self.collective_rpc(
                     "execute_model",
                     args=args,

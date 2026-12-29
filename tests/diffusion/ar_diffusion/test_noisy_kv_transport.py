@@ -18,9 +18,9 @@ from vllm_omni.diffusion.distributed.noisy_pipeline_parallel.noisy_pp_plan impor
     Ordering,
     build_cell_plan,
 )
+from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
 from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import (
     ARDiffusionNoisyKVSpec,
-    NoisyKVCache,
     NoisyKVState,
 )
 from vllm_omni.platforms import current_omni_platform
@@ -135,7 +135,7 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
     spec = ARDiffusionNoisyKVSpec(
         num_layers=2, num_kv_heads=2, head_size=4, block_size=4, max_chunk_tokens=12, max_history_chunks=2
     )
-    cache = NoisyKVCache(spec, dtype=torch.float32, device=device, layer_groups=1, max_batch_size=1)
+    cache = ARDiffusionKVCache.for_noisy(spec, dtype=torch.float32, device=device, max_batch_size=1)
     state = NoisyKVState(cache)
     state.bind_rank(rank, pp_group)
     plan = build_cell_plan(
@@ -148,68 +148,64 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
             kv_history_chunks=2,
         )
     )
-    state.begin_request("A", plan, chunk_tokens=chunk_tokens)
+    state.begin_request("A", plan, chunk_tokens=chunk_tokens, persist=mode == "retain")
     state.set_inflight((Inflight(req="A", t0=0, plan=plan),))
     transfers = [(slot, xfer) for slot in range(plan.num_slots) for xfer in plan.transfers(slot)]
     assert len(transfers) == 1
     slot, xfer = transfers[0]
-    key = ("A", *xfer.version)  # (req,c,s,b)
-    pool = cache.pool
+    key = ("A", xfer.version)
+    blocks = cache.blocks
     shape = (chunk_tokens, spec.num_kv_heads, spec.head_size)
-    layer = key[3] % spec.num_layers
+    layer = xfer.version[2]
+    start = cache.noisy.policy("A").block_id(xfer.version) * spec.max_chunk_tokens
     if rank == xfer.src:
-        source_slot = pool.alloc(key)
         for li in range(spec.num_layers):
-            pool.k_pools[li].fill_(77)
-            pool.v_pools[li].fill_(77)
-        start = source_slot * spec.max_chunk_tokens
+            blocks.key_pools[li].fill_(77)
+            blocks.value_pools[li].fill_(77)
         expected_key = torch.arange(
             chunk_tokens * spec.num_kv_heads * spec.head_size, dtype=torch.float32, device=device
         ).reshape(shape)
-        pool.k_pools[layer][start : start + chunk_tokens] = expected_key + layer
-        pool.v_pools[layer][start : start + chunk_tokens] = expected_key + layer + 0.5
+        blocks.key_pools[layer][start : start + chunk_tokens] = expected_key + layer
+        blocks.value_pools[layer][start : start + chunk_tokens] = expected_key + layer + 0.5
     else:
         for li in range(spec.num_layers):
-            pool.k_pools[li].fill_(-1)
-            pool.v_pools[li].fill_(-1)
+            blocks.key_pools[li].fill_(-1)
+            blocks.value_pools[li].fill_(-1)
 
-    handles = state.exchange(slot)
-    for handle in handles:
-        handle.wait()
+    state.exchange(slot)
+    state.wait_sends()
     expected_bytes = 2 * chunk_tokens * spec.num_kv_heads * spec.head_size * 4
     if mode not in ("immediate", "retain"):
-        assert cache.transport.await_ready(frozenset()) == (1 if rank == xfer.dst else 0)
+        assert cache.noisy.transport.await_ready(frozenset()) == (1 if rank == xfer.dst else 0)
         torch.distributed.barrier()
-        cache.transport.exchange((), rank=rank, pp_group=pp_group, chunk_tokens_by_request={"A": chunk_tokens})
+        cache.noisy.transport.exchange((), rank=rank, pp_group=pp_group)
         if mode == "discard":
             if rank == xfer.dst:
-                state.evict(plan.last_use(rank)[xfer.version])
-                assert not pool.has(key)
-                assert key not in cache.transport._pending_recv
-                assert cache.transport.bytes_received == expected_bytes
+                state.end_request("A")
+                assert "A" not in cache.cache_manager.sequences
+                assert key not in cache.noisy.transport._pending_recv
+                assert cache.noisy.transport.bytes_received == expected_bytes
             torch.distributed.barrier()
             state.end_request("A")
             pp_group.destroy()
             torch.distributed.destroy_process_group()
             return
         assert mode == "delayed"
-        assert cache.transport.await_ready(frozenset({key})) == 0
+        assert cache.noisy.transport.await_ready(frozenset({key})) == 0
     else:
         state.await_ready(slot)
 
     if rank == xfer.src:
         assert state.bytes_sent == expected_bytes
     else:
-        assert cache.transport.bytes_received == expected_bytes
-        received_slot = pool.slot_of(key)
-        start = received_slot * spec.max_chunk_tokens
+        assert cache.noisy.transport.bytes_received == expected_bytes
         expected_key = torch.arange(
             chunk_tokens * spec.num_kv_heads * spec.head_size, dtype=torch.float32, device=device
         ).reshape(shape)
-        torch.testing.assert_close(pool.k_pools[layer][start : start + chunk_tokens], expected_key + layer)
-        torch.testing.assert_close(pool.v_pools[layer][start : start + chunk_tokens], expected_key + layer + 0.5)
-        assert torch.all(pool.k_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
-        assert torch.all(pool.v_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
+        torch.testing.assert_close(blocks.key_pools[layer][start : start + chunk_tokens], expected_key + layer)
+        torch.testing.assert_close(blocks.value_pools[layer][start : start + chunk_tokens], expected_key + layer + 0.5)
+        assert torch.all(blocks.key_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
+        assert torch.all(blocks.value_pools[layer][start + chunk_tokens : start + spec.max_chunk_tokens] == -1)
     print(
         f"rank={rank} device={device_kind} chunk_tokens={chunk_tokens} "
         f"sent={state.bytes_sent} received={state.bytes_received}",
@@ -217,12 +213,10 @@ def _transfer_worker(rank: int, chunk_tokens: int, init_method: str, device_kind
     )
     torch.distributed.barrier()
     if mode == "retain":
-        state.retain_history("A", [xfer.version])
-        state.evict(plan.last_use(rank)[xfer.version])
         state.finish_request("A")
-        assert pool.has(key)
+        assert "A" in cache.cache_manager.sequences
         state.release_history("A")
-        assert not pool.has(key)
+        assert "A" not in cache.cache_manager.sequences
     else:
         state.end_request("A")
     pp_group.destroy()
@@ -306,13 +300,11 @@ def _sink_pipeline_worker(
             max_chunk_tokens=1,
             max_history_chunks=max(1, history),
         )
-        cache = NoisyKVCache(
+        cache = ARDiffusionKVCache.for_noisy(
             spec,
             dtype=torch.float32,
             device=device,
-            layer_groups=groups,
             max_batch_size=1,
-            step_replicas=steps,
         )
         state = NoisyKVState(cache)
 
@@ -351,7 +343,7 @@ def _sink_pipeline_worker(
         )
         ctx.enqueue("A", plan, chunk_tokens=1)
         run_cell_pipeline(ctx=ctx, members={item.req: adapter for item in (*ctx.inflight, *ctx.pending)})
-        assert state.resident_versions == 0
+        assert not cache.cache_manager.sequences
         assert bool(fixed_recorder.calls) == fixed_shape
         expected_clean = sum(
             cell is not None and cell[1] == steps for cell in (plan.task(t, rank) for t in range(plan.num_slots))

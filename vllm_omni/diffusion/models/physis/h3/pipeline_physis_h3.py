@@ -24,6 +24,7 @@ from vllm_omni.diffusion.models.causvid_wan.pipeline_causvid_wan import CausVidW
 from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
 from vllm_omni.diffusion.models.physis.common import (
     build_physis_cell_plan,
+    physis_kv_planner,
     prepare_video_output,
     validate_physis_parallel_config,
     validate_physis_request,
@@ -31,7 +32,6 @@ from vllm_omni.diffusion.models.physis.common import (
 from vllm_omni.diffusion.models.physis.wan.pipeline_physis_wan import PhysisWanCell
 from vllm_omni.diffusion.models.physis.wan.sampler import WAN22_5B, WanFourStepSampler
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import get_wan22_post_process_func as get_wan22_post_process_func
-from vllm_omni.experimental.ar_diffusion.kv_cache.noisy import ARDiffusionNoisyKVSpec
 
 from .positions import output_frames
 from .transformer import PhysisStageH3Transformer
@@ -139,16 +139,6 @@ class PhysisH3Pipeline(CausVidWanPipeline):
         # Both native components enforce strict completeness themselves; the VAE loaded eagerly.
         return None
 
-    def ar_diffusion_noisy_kv_spec(self):
-        return ARDiffusionNoisyKVSpec(
-            num_layers=self.transformer.local_num_layers,
-            num_kv_heads=self.transformer.num_heads,
-            head_size=self.transformer.head_dim,
-            block_size=self.block_size,
-            max_chunk_tokens=self.block_size,
-            max_history_chunks=18,
-        )
-
     def _encode_prompt(self, prompt, device, dtype):
         if not isinstance(prompt, str) or not prompt:
             raise ValueError("Physis H3 requires a nonempty text prompt")
@@ -167,6 +157,8 @@ class PhysisH3Pipeline(CausVidWanPipeline):
             pp.broadcast(encoded, src=0)
         return encoded
 
+    ar_diffusion_kv_planner = physis_kv_planner
+
     def _plan_for(self, req):
         extra = dict(req.sampling_params.extra_args or {})
         if int(extra.get("num_denoise_steps", 4)) != 4:
@@ -175,7 +167,7 @@ class PhysisH3Pipeline(CausVidWanPipeline):
             raise ValueError("Physis H3 requires Same-Step history")
         if int(extra.get("kv_history_chunks", 18)) != 18:
             raise ValueError("Physis H3 requires 18 recent chunks plus a permanent clean sink")
-        chunks = int(extra.get("num_chunks", 48))
+        chunks = int(extra.get("num_chunks", self.default_chunks))
         if chunks < 3:
             raise ValueError("H3 whole-sequence VAE decoding requires at least three latent chunks")
         validate_physis_request(req.sampling_params, num_frames=output_frames(chunks))

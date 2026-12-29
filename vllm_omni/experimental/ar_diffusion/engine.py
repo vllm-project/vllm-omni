@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The AR-Diffusion Engine (AR-Diffusion)."""
 
 from __future__ import annotations
 
-from vllm.logger import init_logger
-
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
-
-logger = init_logger(__name__)
 
 #: Import path of the runner the AR-Diffusion engine routes its workers to.
 AR_DIFFUSION_MODEL_RUNNER_CLS = "vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner"
@@ -16,22 +13,10 @@ AR_DIFFUSION_MODEL_RUNNER_CLS = "vllm_omni.experimental.ar_diffusion.runner.ARDi
 class ARDiffusionEngine(DiffusionEngine):
     """AR-Diffusion engine with engine-level KV cache management.
 
-    AR-Diffusion serves autoregressive / chunked blockwise-causal diffusion models
-    (world models, AR-DiT) that materialize persistent attention KV. It reuses
-    vLLM's paged KV stack (``KVCacheManager`` / ``BlockPool`` / ``BlockTables``)
-    as a library, driven from the engine rather than hand-rolled inside each
-    model.
-
-    It is selected per model via ``OmniDiffusionConfig.engine_backend = "ar_diffusion"``
-    (resolved by :meth:`DiffusionEngine.make_engine`), so models that do not opt
-    in keep using the base ``DiffusionEngine`` unchanged.
-
-    Architecture note: in the multiproc setup the KV cache lives in the worker /
-    runner process (GPU side), co-located with the model and KV tensors — so the
-    actual KV *body* is :class:`~vllm_omni.experimental.ar_diffusion.kv_cache.manager.ARDiffusionKVCache`, owned
-    by :class:`~vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner`. ``ARDiffusionEngine`` itself is the
-    thin selection / injection seam; it wires the AR-Diffusion executor → worker → runner
-    so capable pipelines run against runner-owned KV session state.
+    :meth:`DiffusionEngine.make_engine` selects this engine for
+    ``OmniDiffusionConfig.engine_backend = "ar_diffusion"``. The Scheduler
+    reserves block IDs from one native KVCacheManager before dispatch.
+    Workers hold device tensors, session state and model-facing attention views.
     """
 
     #: Workers of this engine build the AR-Diffusion runner (unless the config

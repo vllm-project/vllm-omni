@@ -1,28 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""AR-Diffusion engine-level KV cache helpers.
-
-Thin glue over vLLM's paged KV stack (``KVCacheManager`` / ``BlockPool`` /
-``SlidingWindowManager``), used by the AR-Diffusion Engine to manage KV for
-AR-diffusion models.
-
-Layout: ``config`` (public knob) · ``paged`` (engine-generic paging mechanics +
-chunk-window eviction spec) · ``manager`` (the ARDiffusionKVCache orchestrator + its
-request adapter / pool builders) · ``state`` (the model-facing ARDiffusionKVState bridge).
-"""
+"""AR session state and attention views over Scheduler-reserved KV pages."""
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
 from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVBackend, KVCacheLifecycle
 from vllm_omni.experimental.ar_diffusion.kv_cache.manager import (
     ARDiffusionKVCache,
     ARDiffusionRequestAdapter,
-    build_kv_manager,
+    build_kv_config,
     compute_num_blocks,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     ChunkWindowManager,
     ChunkWindowSpec,
-    allocate_kv_pool_with_views,
     chunk_slot_mapping,
     compute_slot_mapping,
     pool_write_chunk,
@@ -47,9 +37,8 @@ __all__ = [
     "ChunkWindowSpec",
     "KVBackend",
     "KVCacheLifecycle",
-    "allocate_kv_pool_with_views",
     "ar_diffusion_paged_attention",
-    "build_kv_manager",
+    "build_kv_config",
     "chunk_slot_mapping",
     "compute_num_blocks",
     "compute_slot_mapping",

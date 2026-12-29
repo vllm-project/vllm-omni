@@ -319,6 +319,7 @@ class Cosmos3NanoSimAutoPipeline(Cosmos3OmniDiffusersPipeline):
             head_size=self.transformer.head_dim,
             tokens_per_frame=self._frame_unit(num_views=num_views, joint=joint, height=height, width=width, fps=fps),
             frames_per_block=1,
+            multi_block_rollout=True,
             window_frames=self.manifest.cache_chunks - self.manifest.sink_chunks,
             sink_frames=self.manifest.sink_chunks,
             kv_branches=(ARDiffusionKVBranchSpec(self._MAIN_BRANCH, 0),),

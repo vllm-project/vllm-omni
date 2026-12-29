@@ -414,7 +414,7 @@ def test_same_step_clean_sink_plan(steps, groups, blocks, history, chunks):
         for src in sources:
             assert src.version == (src.version[0], steps if src.version[0] == 0 else step, block)
             assert plan.completion_tick(src.version) < t
-            assert plan.last_use(rank)[src.version] >= t
+        assert plan.owns(cell, rank)
         if chunk and rank // groups != steps - 1:
             sink = (0, steps, block)
             assert sum(x.version == sink and x.dst == rank for x in transfers) == 1

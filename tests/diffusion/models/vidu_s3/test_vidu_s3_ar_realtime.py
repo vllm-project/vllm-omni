@@ -128,7 +128,7 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         )
         state = StepRequestState("req-1", req.sampling_params, req.prompts[0])
     runner = make_runner(pipe, step_execution=True)
-    free_pages = runner.kv_cache.manager.block_pool.get_num_free_blocks()
+    free_pages = runner.kv_cache.cache_manager.get_num_free_blocks()
     with pytest.raises(RuntimeError, match="session binding"):
         pipe.prepare_encode(state)
 
@@ -146,7 +146,7 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
     monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
     first = runner.execute_stepwise(scheduler_output()).get_request_output(state.request_id).result
     assert pipe._bound_ar_kv is None
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() < free_pages
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() < free_pages
     media = vidu.vidu_s3_post_process(first.output)["payload"]
     handler = ViduS3PromptInteractionHandler.from_pipeline(pipe)
     event = dict(event_id="prompt", received_at=1.0, payload={"prompt": "smile and wave"}, transition_chunks=2)
@@ -172,7 +172,7 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         if task == "avatar":
             assert len(payload["audio"]) == 24_000
             assert chunks[-1].prompt.size(-2) == 3
-    assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
+    assert runner.kv_cache.cache_manager.get_num_free_blocks() == free_pages
     assert pipe._active_session is None
     assert not pipe.vae.started
 
@@ -198,7 +198,7 @@ def test_vidu_paged_avatar_keeps_sink_and_exact_audio_spans():
         audio = torch.full((a, 2, 4), float(index + 10))
         history.append([(video, -video, audio, -audio)] * 2, sink_chunks=1, window_chunks=2)
     owner.close()
-    assert not pool._adapters
+    assert not pool.cache_manager.sequences
 
 
 @pytest.mark.parametrize("task", ["avatar", "editing"])
@@ -322,7 +322,7 @@ def test_vidu_moe_backbone_paged_kv_history_and_eviction(task, monkeypatch):
 
     assert backbone.history == ((), ())
     owner.close()
-    assert not pool._adapters
+    assert not pool.cache_manager.sequences
 
 
 def test_vidu_realtime_cpu_offload_moves_stages_back_to_cpu_on_close(tmp_path, monkeypatch):

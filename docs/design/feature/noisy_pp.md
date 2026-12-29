@@ -3,7 +3,7 @@
 > **Status:** `noisy_pp_plan` / `noisy_pp_executor` live under
 > `vllm_omni.diffusion.distributed.noisy_pipeline_parallel` (request path).
 > Mainline types KV only as `SupportsNoisyPPKV` (like stepwise
-> `SupportsStepExecution`); concrete NoisyKV pools stay experimental
+> `SupportsStepExecution`). The NoisyKV adapter stays experimental
 > (`vllm_omni.experimental.ar_diffusion.kv_cache.noisy`). AR-Diffusion
 > engine/runner wiring remains experimental. Not a public HTTP schema.
 >
@@ -30,9 +30,10 @@
 
 ## Overview
 
-Noisy PP is the Cell path on Omni's existing **layer PP**. Scheduler and
-worker exchange a single request; the cell pipeline runs to completion inside
-that request (`forward` → `admit_cell_request` → `run_cell_pipeline` →
+Noisy PP is the Cell path on Omni's existing **layer PP**. The Scheduler
+reserves block IDs shared by PP stages for a request or request batch before
+dispatch. The Cell pipeline runs to completion inside
+that invocation (`forward` → `admit_cell_request` → `run_cell_pipeline` →
 `emit_cell_output`).
 
 ### Symbols
@@ -82,11 +83,11 @@ feeds the next group). KV is keyed **per block** `b`: publish / transfer /
 wait when that cell finishes; a remote reader of `b` does not wait for the
 producer's other local blocks.
 
-CausVidWan accepts Self-Forcing / Latest-KV only. Pair schedule with topology: Self-Forcing →
-`S=1` layer PP only (`deploy/causvid_wan_self_forcing.yaml`); Latest-KV →
-vertical `S=D+1` (`deploy/causvid_wan_latest_kv.yaml`). Clean is an ordering
-property, independent of the history window (Self-Forcing and Latest-KV always,
-Same-Step runs it for chunk 0 only).
+CausVidWan defaults to Self-Forcing with one step replica
+(`deploy/causvid_wan_self_forcing.yaml`) and Latest-KV with vertical replicas
+(`deploy/causvid_wan_latest_kv.yaml`). Select Same-Step explicitly with
+`cell_schedule: same_step` and `S=D`. Self-Forcing and Latest-KV run a clean
+pass for every chunk. Same-Step runs it for the initial sink when needed.
 
 Acceptance for #102: reproducible basic function + recorded config. No FPS /
 speedup SLA. DreamZero / LingBot paged-session defaults must not regress.
@@ -98,13 +99,9 @@ speedup SLA. DreamZero / LingBot paged-session defaults must not regress.
 | **Model / weight split** | Unchanged PP: ranks own contiguous layer groups (`G = ⌈B/K⌉`); `pipeline_parallel_size = S·G` |
 | **Schedule / KV** | Cell `(chunk, step, block)` — one transformer block per tick |
 
-`cell_schedule` (request `extra_args`) must match the deployment topology:
-`S=1` → Self-Forcing, vertical `S=D+1` → Latest-KV (CausVidWan derives the
-default from `step_replicas` and rejects a mismatched explicit choice);
-Same-Step (`S=D`) is a generic schedule primitive with a fixed first-chunk clean
-sink; CausVidWan does not expose it. It is not a session property.
-Optional session only keeps clean KV across generations
-([Realtime AR-Diffusion sessions](realtime_ar_diffusion.md)).
+The deployment topology constrains `cell_schedule` in request `extra_args`.
+A [realtime session](realtime_ar_diffusion.md) can retain the selected
+history across requests with a compatible schedule and contiguous chunk positions.
 
 ## Architecture
 
@@ -130,11 +127,11 @@ ARDiffusionModelRunner (experimental)
 
 ### How it works
 
-1. The pipeline builds a `CellSchedule` from request `extra_args` and calls
-   `build_cell_plan()` (pure function, no torch).
-2. `ARDiffusionModelRunner` binds an `ARDiffusionCellContext` over a
-   `SupportsNoisyPPKV` backend (today: experimental `NoisyKVState` on a shared
-   `NoisyKVCache`) for the request.
+1. The Scheduler uses the pipeline's serializable `NoisyKVSchedule` to
+   resolve owners and reserve block IDs before dispatch.
+2. The runner binds the granted block tables and a `NoisyKVState`. The
+   pipeline builds a `CellPlan` from its `CellSchedule` and enqueues it in
+   an `ARDiffusionCellContext`.
 3. `run_cell_pipeline()` admits inflight plans, runs one cell per tick on each
    rank, and overlaps KV / activation P2P with compute.
 4. Rank 0 gathers finished chunk latents (or streams them) for VAE decode.
@@ -143,9 +140,10 @@ ARDiffusionModelRunner (experimental)
 
 Implemented in `vllm_omni/diffusion/distributed/noisy_pipeline_parallel/noisy_pp_plan.py`.
 
-- **In:** `CellSchedule(N, D, S, G, B, K, ordering, H)`.
-- **Out:** `CellPlan` — per-tick cells `(c,s,b)`, plus `sources` / `transfers` /
-  `last_use` keyed by cell.
+- `CellSchedule` describes the chunk range, ordering, step and layer topology,
+  history depth and sink requirements.
+- `CellPlan` assigns cells to ticks and ranks and derives the `sources`,
+  `transfers` and `wait_ready` tables.
 
 Visibility for history of the same block `b`:
 
@@ -166,7 +164,7 @@ Invariants:
 - No Latest-KV edge inside the same micro-batch / tick
 - Cross-rank KV ready before use (Latest-KV / Self-Forcing when remote)
 - Ordinary Same-Step history never needs KV P2P; the clean sink is distributed once
-- Finite `H` + `last_use` bounds residency
+- A ring of `H+1` blocks and an optional sink bound residency per owner
 - Consumer of `b` never waits on producer's `b' ≠ b` (activation edges are separate)
 
 ## Noisy PP executor
@@ -177,11 +175,11 @@ Per tick on each rank:
 
 1. Wait transfers required by this cell's `sources` (same `b`).
 2. Forward one block via `CellAdapter`; **publish KV immediately**.
-3. Post planned KV `isend` (do not wait for remote recv).
-4. Wait posted handles; `evict` versions past last-use once sends complete.
+3. Post planned sends and receives, then wait for activation transfers and KV sends.
+4. Finish completed requests and wait for remote KV needed at the next tick.
 
-Received versions are readable only on a later tick. Same-tick producer /
-consumer of the same version is forbidden.
+The executor drains outstanding transfers at the end of the run. Continuations
+exchange prior history before preparing their first cell.
 
 On the request path, Runner `execute_model` / `execute_model_batch` share the
 same Noisy KV lifecycle (`reset` before bind; `close_session` / ephemeral
@@ -190,7 +188,7 @@ delegate to Pipeline `forward`, which admits via `admit_cell_request`, runs
 `run_cell_pipeline` to completion, then `emit_cell_output`. A batch may not
 schedule two requests on the same session id (batch-wide reset would otherwise
 run before per-request execution). Admit / drop / fail-closed cleanup prevent
-mid-request leaks of `VersionPool` slots.
+mid-request leaks of shared diffusion KV slots.
 `streaming_output=True` enables `async_chunk_decode`; non-streaming requests
 can opt into decode overlap with `extra_args.async_chunk_decode=True`.
 Decode requires a vertical topology or `S=1, G=1`, with a non-tiled,
@@ -200,42 +198,35 @@ single-owner VAE. Abort cancels any active `AsyncStreamDecodeJob`.
 
 ### KV lifecycle boundary
 
-The [AR-Diffusion backend contract](ar_diffusion_kv_backends.md) describes the
-shared preparation/publication, request/history lifetime, and compute-member
-boundaries used by the legacy and Noisy paths. Storage remains backend-specific.
+The [AR-Diffusion backend contract](ar_diffusion_kv_backends.md#scheduler-reservations)
+defines block ownership and the request lifecycle. A `KVSource.version`
+identifies a producer cell `(chunk, step, block)` in the plan. The Scheduler
+reserves one block table per concurrent owner. Every local layer and plane
+uses the same IDs.
 
-`KVCacheLifecycle[OwnerT]` separates `finish_request(owner)` from
-`release_history(owner)`. Owners are backend-local: a legacy session/branch
-adapter or a Noisy version namespace. The protocol does not require shared
-token, layer or Cell coordinates.
+`NoisyKVPolicy` maps each cell to the Worker's storage as follows.
 
-Legacy window/segment commits and Noisy retention select history independently.
-Finishing a request keeps that history and retires temporary execution state;
-releasing history returns pool pages/slots, not their backing tensors. Model
-computation must stop before either operation; storage communication must
-complete before a page or slot is recycled.
-
-Noisy `protect` can declare future products to retain, while `retain_history`
-validates already-resident products. `finish_request` preserves those versions;
-`release_history` rejects active owners and releases finished history. A later
-request may bind the retained namespace using the existing continuation plan
-and absolute chunk positions. `end_request(req, retain=...)` remains the
-compatibility boundary; `retain=()` clears history explicitly.
-
-Implemented in `vllm_omni/experimental/ar_diffusion/kv_cache/noisy.py`
-(`NoisyKVCache` / `NoisyKVState`). Stays experimental; not graduated with
-the plan/executor. Mainline only sees `SupportsNoisyPPKV` on the cell
-context.
-
-| | |
+| Coordinate | Storage selection |
 | --- | --- |
-| Unit | K/V for `(req, c, s, b)` — one block |
-| Storage | Per-layer `VersionPool` from `ARDiffusionNoisyKVSpec` |
-| Transport | Planned PP-group P2P; post on cell complete |
-| Eviction | `last_use` per cell; no in-place overwrite of live sends |
+| Chunk `c` | Ring entry `c % (H + 1)`, with space for the current write and `H` previous chunks |
+| Clean sink | Extra block at the end of the table when `same_step_has_sink` is true |
+| Denoise step `s` | Same-Step uses plane `s % num_planes`. Other orderings and sink writes use plane 0 |
+| Transformer block `b` | Local layer `b - layer_offset` |
 
-Per-tick KV traffic ≈ history depth × one block × tokens × heads × dim per
-remote source. Mitigations: post-on-produce, dedupe `(version, dst)`, larger `G`.
+`NoisyKVAdapter` reads and writes views of the runner backend's contiguous K
+and V tensors. A local sink write or completed sink receive is copied to
+all configured planes. `NoisyKVState.prepare()` selects source views and
+write slots. `publish()` confirms writes after the model forward.
+
+`finish_request(owner)` drains transfers and retires invocation state.
+A persistent session keeps its table for the next request. An ephemeral
+request releases its table immediately after the drain. A later request
+can reuse a temporary ring once its previous owner retires.
+`release_history(owner)` drops retained history on reset or close.
+Gloo returns one work handle per operation. A coalesced NCCL batch can
+share one list of handles across sends and receives. Each successful wait
+removes its handle. If a wait fails, the table and unfinished handles stay
+available for a cleanup retry.
 
 ### Same-Step with a first-chunk clean sink
 
@@ -262,7 +253,7 @@ requires separate validation.
 | `ar_diffusion_stage_config` | `step_replicas` | `S` |
 | | `max_batch_size` | `R` |
 | | `max_history_chunks` | Cap for `H` |
-| Request `extra_args` | `cell_schedule` | CausVidWan (this stack layer): `self_forcing` \| `latest_kv`. Same-Step is shared plan/executor support only — the CausVidWan parser rejects it until the exposing stack layer lands. |
+| Request `extra_args` | `cell_schedule` | CausVidWan accepts `self_forcing`, `latest_kv` and `same_step` |
 | | `num_chunks`, `num_denoise_steps`, `kv_history_chunks` | `N`, `D`, `H` (clean scheduling follows the ordering and CellPlan shape) |
 
 Backend: `ARDiffusionEngine` + mp executor from deploy YAML.
@@ -282,24 +273,16 @@ DreamZero / LingBot YAMLs must not silently enter `run_cell_pipeline`.
 | No session + Self-Forcing / Latest-KV | Supported (opt-in; CausVid) |
 | No session + Same-Step | Supported schedule path with a clean sink; checkpoint quality requires validation |
 | Session + legacy loop | Supported (unchanged) |
-| Session + Cell path | Supported (single active session; see [#9758](https://github.com/vllm-project/vllm-omni/pull/9758)) |
+| Session + Cell path | One active request per owner. Compatible CausVid sessions can batch. Same-Step runs serially. |
 
-**CausVidWan S=1 default:** if request `extra_args` omits `kv_history_chunks`,
-`H` defaults to model `max_history_chunks` (not `0`) — that adds the history
-window (and its KV reuse) versus the previous unset→`H=0` behavior; set
-`kv_history_chunks: 0` to run without history. The clean step is unaffected:
-`self_forcing` always runs it (ordering property).
+CausVidWan defaults `kv_history_chunks` to `max_history_chunks`. Setting
+`kv_history_chunks: 0` disables recent history. The ordering determines clean
+passes and Same-Step sink visibility independently of the window size.
 
-**S=1 without the clean step is intentionally gone:** `self_forcing` always
-runs the clean step regardless of `H`. Same-Step (`S=D`, including `S=1`
-when `D=1`) runs clean only for chunk 0. `kv_history_chunks: 0` removes recent
-history but retains the Same-Step sink.
-
-KV assembly is `SupportsARDiffusionNoisyKV`: `ar_diffusion_noisy_kv_spec()`
-and `bind_ar_diffusion_noisy_kv()`. The runner allocates, binds, and releases
-that pool around the existing request entry. It does not open a Cell mode, and
-it does not choose the executor from `noisy_kv_cache is not None`. The pipeline
-builds the plan and calls `run_cell_pipeline` from its request `forward`.
+`SupportsARDiffusionNoisyKV` exposes `ar_diffusion_noisy_kv_spec()`,
+`ar_diffusion_kv_planner()` and `bind_ar_diffusion_noisy_kv()`. The runner
+builds one `ARDiffusionKVCache` and binds the invocation state around the
+pipeline's request forward.
 
 ## Testing
 
@@ -327,9 +310,7 @@ reply can retire request state. A drain timeout stops the Worker.
 ## Open issues
 
 - Streaming: multi-GPU end-to-end coverage and chunk reorder/buffering remain open.
-- Paged session vs NoisyKV still separate prealloc; no TP × Noisy PP yet.
-- Multi-session NoisyKV pool admission / bounded eviction (single-session is the
-  current contract).
+- Tensor parallelism with Noisy PP.
 - Micro-batch packing (`R`): attention still loops per-member paged-KV views;
   DiT FFN/embed/unembed pack via executor-organized ``ComputeBatch`` +
   ``CellAdapter.forward`` when ``max_batch_size>1``. Varlen / pad merge
