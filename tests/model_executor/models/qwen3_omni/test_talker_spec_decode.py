@@ -85,6 +85,7 @@ class _FakeSpecConfig:
     adaptive_verification_config: object = None
     max_speculative_tokens: int | None = None
     prefill_context_kv_only: bool = False
+    prefill_skip_draft_verification: bool = False
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
     max_num_new_slots_for_drafting: int = 0
     enforce_eager: bool = False
