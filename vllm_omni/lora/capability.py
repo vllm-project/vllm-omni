@@ -417,6 +417,7 @@ _NON_LLM_STAGE = "non-LLM audio/codec/encoder stage without merged-LoRA linear a
 
 DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     # Migrated to SupportsMergedLoRA
+    "Magi2VideoPipeline": _SUPPORTED,
     "QwenImagePipeline": _SUPPORTED,
     "QwenImageDMD2Pipeline": _SUPPORTED,
     "HunyuanImage3ForCausalMM": _SUPPORTED,

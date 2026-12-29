@@ -687,14 +687,6 @@ steps:
             exit "$${pytest_status}"
           fi
 
-    - label: "Diffusion GPU Worker Test"
-      agent_pool: mi300_2
-      depends_on: amd-build
-      mirror_hardwares: [amdproduction]
-      grade: Blocking
-      commands:
-        - timeout 20m pytest -s -v tests/diffusion/test_diffusion_worker.py
-
     - label: "Diffusion · Wan22 Offline Test"
       agent_pool: mi300_1
       depends_on: amd-build

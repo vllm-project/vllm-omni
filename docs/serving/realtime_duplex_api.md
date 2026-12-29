@@ -547,31 +547,76 @@ confirmed fix for recognition errors or post-commit drain timeouts.
 
 Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
 Set `MODEL_PATH` to a checkpoint with
-`text_model_type="qwen3_5_moe_text"`. The Thinker-only profile uses two GPUs
-and returns text over the duplex endpoint.
+`text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
+starts three-stage realtime speech with CUDA graphs and pipelined
+synthesis. This is the `duplex` profile. It needs two BF16-capable GPUs
+and more than 80 GB of memory on GPU 0. On two 80 GB H100s, use one
+of the TP2 profiles below.
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
-    --stage-init-timeout 1800 --init-timeout 1800 \
-    --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
+    --stage-init-timeout 1800 --init-timeout 1800
 ```
 
+This profile runs the full BF16 Thinker on GPU 0 with a memory fraction
+of 0.91 and a 98,304-token context.
+The Talker and causal vocoder share GPU 1 with fractions of 0.25 and 0.58.
+The 32-session admission limit does not guarantee 32 full contexts.
+The Thinker selects `attention_config.flash_attn_version: 3` for Hopper
+(SM90). On other CUDA architectures, override this setting in a deployment
+overlay if needed. Scaled JPEG decoding can change image pixels. Set
+`duplex_scaled_jpeg: false` in the Thinker's `hf_overrides` to disable it.
+
+The default profile also enables `duplex_cache_ref_audio`. Each Thinker
+worker can reuse the last reference embedding across sessions with
+identical decoded PCM, shape and dtype, even if their `cache_salt` values
+differ. To prevent this reuse, set `duplex_cache_ref_audio: false` in
+the Thinker's `hf_overrides`. This setting is independent of KV prefix caching.
+
+The default duplex vocoder runs ten Flow steps with FP16 Flow and HiFT.
+It enables causal CUDA graphs and warms up variable chunk lengths.
+Reduced precision can change the waveform. Graph buffers share GPU 1
+with the Talker and can exhaust its memory during startup.
+
+To adjust these settings, edit the Code2Wav stage's `additional_config`
+in a copy of `minicpmo_5_5.yaml` and pass it to `--deploy-config`.
+For FP32, set `tts_flow_fp16` and `tts_hift_fp16` to `false`.
+To reduce startup memory, set `tts_warmup_variable_chunks: false`.
+To disable graph capture entirely for the vocoder, set
+`tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
+
+For the previous eight-session, text-only TP2 deployment, set
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`. This runs the BF16 Thinker
+across both GPUs in eager mode. For TP2 speech, use
+`--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`. The Talker
+shares GPU 0 with the Thinker and the vocoder shares GPU 1.
+The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
+both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
+their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
+for new text-only configurations.
+
 In the [client example](#open-a-session), pass the served model name to
-`DuplexClient` and use `create_duplex_session_config(modalities=("text",))`.
-This deployment supports realtime duplex only. Send 16 kHz audio in
+`DuplexClient` and request `("text", "audio")` for speech or `("text",)`
+for text. Send 16 kHz audio in
 one-second units. Each unit can include a video frame. The session accepts
 audio and video inputs. It rejects `input.text.append`.
 With tools enabled, omit `initial_user_text` and its legacy alias
 `extra_body.duplex_initial_user_text`. Both are rejected in this mode.
 The deployment uses unsliced frames with 16x downsampling and Canvas M-RoPE.
-Keep `enforce_eager: true` on stage 0 so the Thinker applies the current
-Canvas positions on every forward pass.
+The native runner refreshes Canvas positions before replaying a graph.
 Keep a session within the configured context length. Sliding-window eviction
 is disabled for the hybrid attention and recurrent state. Omit
 `sliding_window_mode` or set it to `"off"`. The session uses the checkpoint's
 `duplex_slot_protocol` setting by default. If you override `slot_protocol`
 in `extra_body`, set it at session creation. It controls the boundary tokens
 between consecutive units and must stay constant for the session.
+
+By default, a session without tools keeps listening when the audio is
+classified as silent and no reply is pending or in progress. Camera frames
+sent with silent audio do not start a new reply. For proactive narration,
+set `extra_body={"allow_proactive_speech": true}` to let the model decide
+whether to speak during silence. Standalone video observations, explicit
+response requests and tool sessions keep their native decisions.
 
 By default, a free decision starts speech when the probability of Speak
 among Listen and Speak exceeds 0.3. An unfinished turn continues speaking
@@ -647,9 +692,7 @@ its own spoken and non-spoken decoding steps, so speech and unfinished
 tool calls can continue across units. Committing a long recording at once
 can delay the final response.
 
-For speech output, select `minicpmo_5_5_audio.yaml` and request both
-`audio` and `text`. The Thinker spans both GPUs. The Talker shares GPU 0
-and the vocoder shares GPU 1. This profile needs the checkpoint's
+Speech output needs the checkpoint's
 `assets/token2wav_causal_vocoder` directory
 and the causal StepAudio2 implementation from `minicpmo-utils[tts]>=2.0.2`. Pass a WAV in
 `ref_audio` to override the default voice. The server searches the checkpoint
@@ -671,13 +714,40 @@ unit in a turn. The Talker can stop early on the first or last unit.
 It carries the attention cache across units and applies the codec
 repetition penalty only within the current unit.
 
-The vocoder keeps three codes of lookahead per turn. A short first unit
-can produce no audio until more codes arrive. Nonempty, nonfinal units
-shorter than one second are left-padded with silence. The final unit
-flushes all remaining speech without padding the waveform to one second.
+The vocoder keeps three codes of lookahead per turn. In the default `duplex` profile it can start
+synthesis after the first 13 codes while the Talker generates the rest
+of the opening unit. The connector then submits whole units at every
+concurrency level. Set `codec_first_chunk_frames` on the connector to
+choose the opening block size (13 to 25 codes). A short opening unit may
+wait for more codes. If an opening block has already been sent and speech
+continues, the vocoder fills any shortfall with silence codes before
+decoding the rest of the unit. It flushes the final waveform without padding.
 Stage 2 enables the three-code silence prefix and turn-start smoothing
 by default. For checkpoints trained with the earlier empty-buffer policy,
 set `additional_config.tts_silence_prefix` to `false` on that stage.
+
+#### Switching to turn-based speech
+
+The same `minicpmo_5_5.yaml` also serves turn-based chat completions and TTS.
+Select a profile at startup and restart the server to switch profiles.
+For `turn`, install `s3tokenizer==0.3.0` and make
+`nvidia-cuda-mps-control` available on the executable path.
+
+```bash
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --api-server-count 4
+```
+
+For high concurrency this command starts four API processes sharing one
+set of stage workers. Keep one API process for realtime duplex.
+Turn mode places the Talker (`gpu_memory_utilization: 0.15`) beside the
+BF16 Thinker (`gpu_memory_utilization: 0.65`) on GPU 0 and requires ~140 GB+
+of memory per GPU (such as H200 or L20X). Two Code2Wav replicas share GPU 1
+with FP16 Flow/HiFT and `token2wav_cfg_rate: 0.25`. Keep vLLM's breakable
+CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
+the stock `turn` profile. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
+for the graph and synthesis settings.
 
 ### Multiple Frontends
 
