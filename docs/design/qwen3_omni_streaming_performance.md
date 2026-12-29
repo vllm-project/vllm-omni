@@ -298,6 +298,26 @@ streaming graph plan. Talker and Code2Wav share a device in the default NPU
 deployment, so graph-count limits alone do not provide a memory budget for
 these longer non-streaming windows (#10090).
 
+Opt-in incremental streaming (`CodecStream`) is also supported on Ascend NPU
+when `async_chunk: true` (top-level deploy default) and stage-2
+`enforce_eager: false` are active alongside `codec_state_slots > 0` and
+`codec_chunk_ramp: null` under
+`platforms.npu.connectors.connector_of_shared_memory.extra` in an overlay.
+Because the default NPU profile sets `codec_graph_batch_sizes: []` under
+`platforms.npu.connectors.connector_of_shared_memory.extra`, overlays
+inheriting `qwen3_omni_moe.yaml` should also specify `codec_graph_batch_sizes`
+(for example `[2, 4, 8]`) in that same `extra` mapping to capture batched
+incremental graphs instead of serializing multi-row batches at batch size 1;
+windowed fallback graphs remain captured alongside incremental graphs on
+stage 2. The default NPU deployment keeps `codec_chunk_ramp` and windowed
+decoding unchanged. During warmup, NPU `CodecStream` prepares the Code2Wav
+ACLNN runtime, captures per-batch `NPUGraph` pairs for first and steady chunks
+on a dedicated capture stream and graph pool, clears dummy warmup state
+in-place, and fails stage startup if capture fails or
+`ASCEND_LAUNCH_BLOCKING=1` is set. Index staging uses pinned non-blocking H2D
+copies on both CUDA and NPU. Full end-to-end NPU serving performance and
+audio-quality qualification with real checkpoints remain separate.
+
 ## Ascend prefix cache
 
 The default Thinker prefix cache is enabled on CUDA only. On NPU, cold/hit

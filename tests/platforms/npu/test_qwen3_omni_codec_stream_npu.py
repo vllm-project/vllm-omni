@@ -1,0 +1,642 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Ascend NPU graph capture, pinned H2D staging, and real-device parity for Qwen3-Omni CodecStream."""
+
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from unittest.mock import Mock
+
+import pytest
+import torch
+import torch.nn as nn
+from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeCode2WavConfig,
+    Qwen3OmniMoeConfig,
+)
+
+from tests.helpers.mark import hardware_test
+from vllm_omni.model_executor.models.qwen3_omni.codec_stream import _NPU_WARMUP_ITERS, CodecStream, Replay
+from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
+from vllm_omni.platforms import current_omni_platform
+
+
+@dataclass
+class _FakeDevice:
+    type: str
+
+
+@dataclass
+class _FakeCodeOffset:
+    device: _FakeDevice
+
+
+@dataclass
+class _FakeCodecConfig:
+    num_quantizers: int
+
+
+@dataclass
+class _FakeCodecModel:
+    code_offset: _FakeCodeOffset
+    config: _FakeCodecConfig
+    total_upsample: int = 1
+
+
+@dataclass
+class _FakeMultimodalConfig:
+    skip_mm_profiling: bool = False
+
+
+@dataclass
+class _FakeStageModelConfig:
+    hf_config: Qwen3OmniMoeCode2WavConfig | Qwen3OmniMoeConfig | None = None
+    model_stage: str = "code2wav"
+    multimodal_config: _FakeMultimodalConfig = field(default_factory=_FakeMultimodalConfig)
+    async_chunk: bool = True
+    enforce_eager: bool = False
+    stage_connector_config: dict[str, dict[str, object]] = field(default_factory=dict)
+
+
+@dataclass
+class _FakeSchedulerConfig:
+    max_num_seqs: int = 2
+
+
+@dataclass
+class _FakeVllmConfig:
+    model_config: _FakeStageModelConfig
+    scheduler_config: _FakeSchedulerConfig = field(default_factory=_FakeSchedulerConfig)
+
+    def with_hf_config(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+
+@dataclass
+class _FakeCode2WavHandle:
+    enable_cudagraph: Mock
+    _max_decode_rows: int = 8
+
+
+@dataclass
+class _FakeStreamHandle:
+    warmup: Mock
+
+
+class _FakeStream:
+    def __init__(self, device=None):
+        self.device = device
+        self.waited: list[object] = []
+
+    def wait_stream(self, other) -> None:
+        self.waited.append(other)
+
+
+class _FakeNPUGraph:
+    def __init__(self, *, reset_error: RuntimeError | None = None):
+        self.replayed = 0
+        self.reset_calls = 0
+        self.reset_error = reset_error
+
+    def replay(self) -> None:
+        self.replayed += 1
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        if self.reset_error is not None:
+            raise self.reset_error
+
+
+class _FakeNPUModule:
+    def __init__(self):
+        self.pool = object()
+        self.default_stream = _FakeStream("npu:0")
+        self.created_streams: list[_FakeStream] = []
+        self.created_graphs: list[_FakeNPUGraph] = []
+        self.graph_calls: list[dict[str, object]] = []
+        self.sync_calls = 0
+        self.in_capture = False
+        self.sync_hook: Callable[[int], None] | None = None
+
+    def graph_pool_handle(self):
+        return self.pool
+
+    def Stream(self, device=None):  # noqa: N802
+        stream = _FakeStream(device=device)
+        self.created_streams.append(stream)
+        return stream
+
+    def current_stream(self):
+        return self.default_stream
+
+    @contextmanager
+    def stream(self, _stream):
+        yield
+
+    def synchronize(self) -> None:
+        self.sync_calls += 1
+        if self.sync_hook is not None:
+            self.sync_hook(self.sync_calls)
+
+    def NPUGraph(self):  # noqa: N802
+        graph = _FakeNPUGraph()
+        self.created_graphs.append(graph)
+        return graph
+
+    @contextmanager
+    def graph(self, graph, *, stream=None, pool=None):
+        self.graph_calls.append({"graph": graph, "stream": stream, "pool": pool})
+        self.in_capture = True
+        try:
+            yield
+        finally:
+            self.in_capture = False
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_codec_stream_npu_warmup_captures_graphs_and_zeros_tables(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni import codec_stream
+    from vllm_omni.platforms.npu.models import code2wav_graph
+
+    fake_npu = _FakeNPUModule()
+    prepare_runtime = Mock()
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(code2wav_graph, "prepare_code2wav_graph_runtime", prepare_runtime)
+
+    real_zeros = torch.zeros
+    real_arange = torch.arange
+    monkeypatch.setattr(
+        codec_stream.torch,
+        "zeros",
+        lambda *args, device=None, **kwargs: real_zeros(*args, **kwargs),
+    )
+    monkeypatch.setattr(
+        codec_stream.torch,
+        "arange",
+        lambda *args, device=None, **kwargs: real_arange(*args, **kwargs),
+    )
+
+    stream = CodecStream(capacity=4, first=4, steady=5)
+    decode_calls: list[tuple[bool, int, int]] = []
+
+    def fake_decode(_model, codes, slots, starts, cold):
+        del slots, starts
+        decode_calls.append((cold, codes.shape[0], codes.shape[-1]))
+        table = stream._table("history", codes.float(), (2, 3))
+        table.fill_(7.0)
+        return codes.float()
+
+    monkeypatch.setattr(stream, "decode", fake_decode)
+    model = _FakeCodecModel(
+        code_offset=_FakeCodeOffset(device=_FakeDevice("npu")),
+        config=_FakeCodecConfig(num_quantizers=2),
+    )
+
+    stream.warmup(model, [2, 16])
+
+    prepare_runtime.assert_called_once_with()
+    assert stream.batches == [2, 1]
+    assert set(stream.graphs) == {(True, 2), (True, 1), (False, 2), (False, 1)}
+    assert len(fake_npu.graph_calls) == 4
+    assert all(call["pool"] is fake_npu.pool for call in fake_npu.graph_calls)
+    assert all(call["stream"] is fake_npu.created_streams[0] for call in fake_npu.graph_calls)
+    assert len(decode_calls) == 4 * (_NPU_WARMUP_ITERS + 1)
+    assert fake_npu.sync_calls == 8
+    assert torch.equal(stream.tables["history"], torch.zeros_like(stream.tables["history"]))
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_codec_stream_npu_warmup_rejects_launch_blocking(monkeypatch):
+    from vllm_omni.platforms.npu.models import code2wav_graph
+
+    fake_npu = _FakeNPUModule()
+    prepare_runtime = Mock()
+    monkeypatch.setenv("ASCEND_LAUNCH_BLOCKING", "1")
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(code2wav_graph, "prepare_code2wav_graph_runtime", prepare_runtime)
+
+    stream = CodecStream(capacity=2, first=4, steady=5)
+    model = _FakeCodecModel(
+        code_offset=_FakeCodeOffset(device=_FakeDevice("npu")),
+        config=_FakeCodecConfig(num_quantizers=2),
+    )
+    with pytest.raises(RuntimeError, match="ASCEND_LAUNCH_BLOCKING=1"):
+        stream.warmup(model, [1])
+    prepare_runtime.assert_not_called()
+    assert not stream.graphs
+    assert not fake_npu.graph_calls
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_codec_stream_npu_warmup_rejects_missing_npu_apis(monkeypatch):
+    from vllm_omni.platforms.npu.models import code2wav_graph
+
+    class _IncompleteNPU:
+        pass
+
+    prepare_runtime = Mock()
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    monkeypatch.setattr(torch, "npu", _IncompleteNPU(), raising=False)
+    monkeypatch.setattr(code2wav_graph, "prepare_code2wav_graph_runtime", prepare_runtime)
+
+    stream = CodecStream(capacity=2, first=4, steady=5)
+    model = _FakeCodecModel(
+        code_offset=_FakeCodeOffset(device=_FakeDevice("npu")),
+        config=_FakeCodecConfig(num_quantizers=2),
+    )
+    with pytest.raises(RuntimeError, match="torch.npu graph and stream APIs"):
+        stream.warmup(model, [1])
+    prepare_runtime.assert_not_called()
+    assert not stream.graphs
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_codec_stream_warmup_clears_partial_graphs_and_tables_on_failure(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni import codec_stream
+    from vllm_omni.platforms.npu.models import code2wav_graph
+
+    fake_npu = _FakeNPUModule()
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(code2wav_graph, "prepare_code2wav_graph_runtime", Mock())
+    real_zeros = torch.zeros
+    real_arange = torch.arange
+    monkeypatch.setattr(codec_stream.torch, "zeros", lambda *a, device=None, **kw: real_zeros(*a, **kw))
+    monkeypatch.setattr(codec_stream.torch, "arange", lambda *a, device=None, **kw: real_arange(*a, **kw))
+
+    stream = CodecStream(capacity=2, first=4, steady=5)
+    calls = 0
+
+    def fail_on_second_graph(_model, codes, slots, starts, cold):
+        nonlocal calls
+        del slots, starts, cold
+        calls += 1
+        stream._table("history", codes.float(), (2, 3)).fill_(3.0)
+        if calls > _NPU_WARMUP_ITERS + 1:
+            raise RuntimeError("boom during capture")
+        return codes.float()
+
+    monkeypatch.setattr(stream, "decode", fail_on_second_graph)
+    model = _FakeCodecModel(
+        code_offset=_FakeCodeOffset(device=_FakeDevice("npu")),
+        config=_FakeCodecConfig(num_quantizers=2),
+    )
+    with pytest.raises(RuntimeError, match="boom during capture"):
+        stream.warmup(model, [1])
+    assert not stream.graphs
+    assert not stream.tables
+    captured_graph = fake_npu.graph_calls[0]["graph"]
+    assert isinstance(captured_graph, _FakeNPUGraph)
+    assert captured_graph.reset_calls == 1
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("failure_point", ["in_capture", "post_capture_sync"])
+def test_codec_stream_warmup_resets_active_graph_on_capture_failure(monkeypatch, failure_point):
+    from vllm_omni.model_executor.models.qwen3_omni import codec_stream
+    from vllm_omni.platforms.npu.models import code2wav_graph
+
+    fake_npu = _FakeNPUModule()
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(code2wav_graph, "prepare_code2wav_graph_runtime", Mock())
+    real_zeros = torch.zeros
+    real_arange = torch.arange
+    monkeypatch.setattr(codec_stream.torch, "zeros", lambda *a, device=None, **kw: real_zeros(*a, **kw))
+    monkeypatch.setattr(codec_stream.torch, "arange", lambda *a, device=None, **kw: real_arange(*a, **kw))
+
+    stream = CodecStream(capacity=2, first=4, steady=5)
+
+    def fake_decode(_model, codes, slots, starts, cold):
+        del slots, starts, cold
+        stream._table("history", codes.float(), (2, 3)).fill_(3.0)
+        if failure_point == "in_capture" and fake_npu.in_capture and len(fake_npu.graph_calls) == 2:
+            fake_npu.created_graphs[0].reset_error = RuntimeError("reset boom")
+            raise RuntimeError("boom inside capture")
+        return codes.float()
+
+    if failure_point == "post_capture_sync":
+
+        def fail_on_fourth_sync(count: int) -> None:
+            if count == 4:
+                raise RuntimeError("boom on post-capture sync")
+
+        fake_npu.sync_hook = fail_on_fourth_sync
+
+    monkeypatch.setattr(stream, "decode", fake_decode)
+    model = _FakeCodecModel(
+        code_offset=_FakeCodeOffset(device=_FakeDevice("npu")),
+        config=_FakeCodecConfig(num_quantizers=2),
+    )
+    expected_msg = "boom inside capture" if failure_point == "in_capture" else "boom on post-capture sync"
+    with pytest.raises(RuntimeError, match=expected_msg):
+        stream.warmup(model, [1])
+    assert not stream.graphs
+    assert not stream.tables
+    assert len(fake_npu.created_graphs) == 2
+    assert fake_npu.created_graphs[0].reset_calls == 1
+    assert fake_npu.created_graphs[1].reset_calls == 1
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_codec_stream_reset_synchronizes_and_resets_npu_graphs(monkeypatch):
+    fake_npu = _FakeNPUModule()
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+
+    class _NPUCodesStub:
+        device = _FakeDevice("npu")
+
+    stream = CodecStream(capacity=2, first=4, steady=5)
+    graph_a = _FakeNPUGraph(reset_error=RuntimeError("reset failed"))
+    graph_b = _FakeNPUGraph()
+    stream.graphs[True, 1] = Replay(
+        graph=graph_a,
+        codes=_NPUCodesStub(),  # type: ignore[arg-type]
+        slots=torch.zeros(1, dtype=torch.long),
+        starts=torch.zeros(1, dtype=torch.long),
+        output=torch.zeros(1),
+    )
+    stream.graphs[False, 1] = Replay(
+        graph=graph_b,
+        codes=_NPUCodesStub(),  # type: ignore[arg-type]
+        slots=torch.zeros(1, dtype=torch.long),
+        starts=torch.zeros(1, dtype=torch.long),
+        output=torch.zeros(1),
+    )
+    stream.tables["history"] = torch.ones(2, 1)
+    slot = stream.free.pop()
+    stream.owners["req-1"] = (slot, 1, 4)
+
+    stream.reset()
+
+    assert fake_npu.sync_calls == 1
+    assert graph_a.reset_calls == 1
+    assert graph_b.reset_calls == 1
+    assert not stream.graphs
+    assert not stream.tables
+    assert not stream.owners
+    assert len(stream.free) == 2
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_codec_stream_run_uses_pinned_non_blocking_staging_for_npu(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni import codec_stream
+
+    class _RecordingTarget:
+        def __init__(self, device_type: str):
+            self.device = _FakeDevice(device_type)
+            self.copies: list[tuple[torch.Tensor, bool]] = []
+
+        def copy_(self, src, non_blocking=False):
+            self.copies.append((src, non_blocking))
+            return self
+
+    pin_flags: list[bool] = []
+    real_tensor = torch.tensor
+
+    def spy_tensor(data, *, device=None, pin_memory=False):
+        pin_flags.append(bool(pin_memory))
+        return real_tensor(data, device=device, pin_memory=False)
+
+    monkeypatch.setattr(codec_stream.torch, "tensor", spy_tensor)
+
+    stream = CodecStream(capacity=2, first=4, steady=5)
+    slots_target = _RecordingTarget("npu")
+    starts_target = _RecordingTarget("npu")
+    codes_buf = torch.zeros((1, 1, 4), dtype=torch.long)
+    stream.graphs[True, 1] = Replay(
+        graph=_FakeNPUGraph(),
+        codes=codes_buf,
+        slots=slots_target,  # type: ignore[arg-type]
+        starts=starts_target,  # type: ignore[arg-type]
+        output=codes_buf.float(),
+    )
+    model = _FakeCodecModel(
+        code_offset=_FakeCodeOffset(device=_FakeDevice("npu")),
+        config=_FakeCodecConfig(num_quantizers=1),
+        total_upsample=1,
+    )
+    codes = torch.arange(4).reshape(1, 1, 4)
+    stream.run(model, codes, [4], [0], ["req-1"], [0], [True])
+
+    assert pin_flags == [True, True]
+    assert slots_target.copies[0][1] is True
+    assert starts_target.copies[0][1] is True
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("extra", "async_chunk", "enforce_eager", "expect_stream"),
+    [
+        (
+            {
+                "codec_state_slots": 4,
+                "initial_codec_chunk_frames": 4,
+                "codec_chunk_frames": 25,
+                "codec_chunk_ramp": None,
+            },
+            True,
+            False,
+            True,
+        ),
+        (
+            {
+                "codec_state_slots": 4,
+                "initial_codec_chunk_frames": 4,
+                "codec_chunk_frames": 25,
+                "codec_chunk_ramp": [1, 25],
+            },
+            True,
+            False,
+            False,
+        ),
+        (
+            {
+                "codec_state_slots": 4,
+                "initial_codec_chunk_frames": 4,
+                "codec_chunk_frames": 25,
+                "codec_chunk_ramp": None,
+            },
+            True,
+            True,
+            False,
+        ),
+        (
+            {
+                "codec_state_slots": 4,
+                "initial_codec_chunk_frames": 4,
+                "codec_chunk_frames": 25,
+                "codec_chunk_ramp": None,
+            },
+            False,
+            False,
+            False,
+        ),
+    ],
+    ids=["npu-optin", "npu-ramp", "npu-eager", "npu-sync"],
+)
+def test_qwen3_omni_init_enables_codec_stream_on_npu_when_opted_in(
+    monkeypatch, extra, async_chunk, enforce_eager, expect_stream
+):
+    from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
+
+    monkeypatch.setattr(qwen3_omni, "init_vllm_registered_model", lambda **_kwargs: nn.Identity())
+    monkeypatch.setattr(qwen3_omni.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(qwen3_omni.current_omni_platform, "is_cuda", lambda: False)
+
+    config = _FakeVllmConfig(
+        model_config=_FakeStageModelConfig(
+            hf_config=Qwen3OmniMoeConfig(),
+            model_stage="code2wav",
+            async_chunk=async_chunk,
+            enforce_eager=enforce_eager,
+            stage_connector_config={"extra": extra},
+        ),
+        scheduler_config=_FakeSchedulerConfig(max_num_seqs=4),
+    )
+    model = Qwen3OmniMoeForConditionalGeneration(vllm_config=config)  # type: ignore[arg-type]
+
+    if expect_stream:
+        assert isinstance(model.codec_stream, CodecStream)
+        assert (model.codec_stream.first, model.codec_stream.steady, model.codec_stream.capacity) == (4, 25, 4)
+        assert model.requires_request_ids is True
+        assert model.on_requests_finished == model.codec_stream.release_requests
+    else:
+        assert not hasattr(model, "codec_stream")
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_qwen3_omni_propagates_recoverable_codec_stream_capture_error_on_npu(monkeypatch):
+    from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
+
+    monkeypatch.setattr(qwen3_omni.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(qwen3_omni.current_omni_platform, "is_cuda", lambda: False)
+
+    model = object.__new__(Qwen3OmniMoeForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.vllm_config = _FakeVllmConfig(
+        model_config=_FakeStageModelConfig(
+            async_chunk=True,
+            enforce_eager=False,
+            stage_connector_config={"extra": {"codec_state_slots": 4, "codec_chunk_frames": 5}},
+        ),
+        scheduler_config=_FakeSchedulerConfig(max_num_seqs=2),
+    )
+    model.code2wav = _FakeCode2WavHandle(enable_cudagraph=Mock())
+    stream = _FakeStreamHandle(warmup=Mock(side_effect=torch.OutOfMemoryError("npu capture oom")))
+    model.codec_stream = stream
+    model.on_requests_finished = Mock()
+
+    with pytest.raises(torch.OutOfMemoryError, match="npu capture oom"):
+        model._maybe_enable_code2wav_cudagraph()
+    assert model.codec_stream is stream
+
+
+@pytest.mark.core_model
+@pytest.mark.omni
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_codec_stream_npu_real_device_matches_full_decode(dtype):
+    config = Qwen3OmniMoeCode2WavConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=2,
+        num_quantizers=2,
+        codebook_size=16,
+        sliding_window=6,
+        decoder_dim=16,
+        upsample_rates=[3],
+        upsampling_ratios=[2],
+    )
+    config._attn_implementation = "sdpa"
+    device = torch.device("npu:0")
+    model = (
+        Qwen3OmniMoeCode2Wav(
+            vllm_config=_FakeVllmConfig(model_config=_FakeStageModelConfig(hf_config=config))  # type: ignore[arg-type]
+        )
+        .to(device=device, dtype=dtype)
+        .eval()
+    )
+    codes = torch.randint(16, (2, 2, 17), generator=torch.Generator().manual_seed(719)).to(device)
+    expected = model(codes)
+
+    stream = CodecStream(capacity=4, first=4, steady=5)
+    try:
+        stream.warmup(model, [2])
+        assert set(stream.graphs) == {(True, 2), (True, 1), (False, 2), (False, 1)}
+
+        atol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+        rtol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+
+        out_chunks: list[list[torch.Tensor]] = [[], []]
+        rids = ["req-0", "req-1"]
+        step_widths = [(4, True), (5, False), (5, False), (3, False)]
+        start = 0
+        for seq, (width, fresh) in enumerate(step_widths):
+            order = [1, 0] if seq % 2 else [0, 1]
+            batch_codes = codes[order, :, start : start + width]
+            waves = stream.run(
+                model,
+                batch_codes,
+                [width, width],
+                [0, 0],
+                [rids[i] for i in order],
+                [seq, seq],
+                [fresh, fresh],
+            )
+            for idx, wave in zip(order, waves, strict=True):
+                out_chunks[idx].append(wave)
+            start += width
+        assert not stream.owners and len(stream.free) == 4
+        actual = torch.stack([torch.cat(parts, dim=-1) for parts in out_chunks], dim=0)
+        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+        codes2 = torch.randint(16, (2, 2, 9), generator=torch.Generator().manual_seed(917)).to(device)
+        expected2 = model(codes2)
+        out_chunks2: list[list[torch.Tensor]] = [[], []]
+        rids2 = ["req-2", "req-3"]
+        start = 0
+        for seq, (width, fresh) in enumerate([(4, True), (5, False)]):
+            order = [1, 0] if seq % 2 else [0, 1]
+            waves = stream.run(
+                model,
+                codes2[order, :, start : start + width],
+                [width, width],
+                [0, 0],
+                [rids2[i] for i in order],
+                [seq, seq],
+                [fresh, fresh],
+            )
+            for idx, wave in zip(order, waves, strict=True):
+                out_chunks2[idx].append(wave)
+            start += width
+        stream.release_requests(rids2)
+        assert not stream.owners and len(stream.free) == 4
+        actual2 = torch.stack([torch.cat(parts, dim=-1) for parts in out_chunks2], dim=0)
+        torch.testing.assert_close(actual2, expected2, rtol=rtol, atol=atol)
+
+        stream.reset()
+        assert not stream.graphs and not stream.tables and len(stream.free) == 4
+        stream.warmup(model, [2])
+        recaptured = stream.run(model, codes2[:, :, :4], [4, 4], [0, 0], ["req-4", "req-5"], [0, 0], [True, True])
+        stream.release_requests(["req-4", "req-5"])
+        assert not stream.owners and len(stream.free) == 4
+        torch.testing.assert_close(torch.stack(recaptured, dim=0), model(codes2[:, :, :4]), rtol=rtol, atol=atol)
+    finally:
+        stream.reset()
