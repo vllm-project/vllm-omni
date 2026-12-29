@@ -606,7 +606,7 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
         check_ep_fault: bool = False,
         pending_aux_output: Any | None = None,
         clone_cpu: bool = True,
-        finite_check: torch.Tensor | None = None,
+        finite_check: torch.Tensor | tuple[list[int], torch.Tensor] | None = None,
         slab_ring: _PinnedD2HSlabRing | None = None,
         finite_ring: _PinnedD2HSlabRing | None = None,
         copy_event: torch.cuda.Event | None = None,
@@ -625,6 +625,7 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
         self._result: OmniModelRunnerOutput | None = None
         self._has_fault: torch.Tensor | None = None
         self._finite_check_cpu: torch.Tensor | None = None
+        self._finite_req_indices: list[int] | None = None
         self._finite_slab: _StagedSlab | None = None
 
         with torch.cuda.stream(copy_stream):
@@ -637,23 +638,29 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
                 slab_ring=slab_ring,
             )
             if finite_check is not None:
+                if isinstance(finite_check, tuple):
+                    req_indices, finite_tensor = finite_check
+                    self._finite_req_indices = list(req_indices)
+                else:
+                    finite_tensor = finite_check
+                n_flags = int(finite_tensor.numel())
                 acquired = (
-                    finite_ring.acquire(1, finite_check.dtype)
-                    if (finite_check.is_cuda and PIN_MEMORY and finite_ring is not None and finite_check.numel() == 1)
+                    finite_ring.acquire(n_flags, finite_tensor.dtype)
+                    if (finite_tensor.is_cuda and PIN_MEMORY and finite_ring is not None and n_flags > 0)
                     else None
                 )
                 if acquired is not None and finite_ring is not None:
                     slot, staged_view = acquired
                     self._finite_slab = _StagedSlab(finite_ring, slot, staged_view)
-                    staged_view.copy_(finite_check.detach().reshape(1), non_blocking=True)
-                    finite_check.record_stream(copy_stream)
+                    staged_view.copy_(finite_tensor.detach().reshape(n_flags), non_blocking=True)
+                    finite_tensor.record_stream(copy_stream)
                     self._finite_check_cpu = staged_view
-                elif finite_check.is_cuda:
+                elif finite_tensor.is_cuda:
                     self._finite_check_cpu = _async_copy_tensor(
-                        finite_check, copy_stream=copy_stream, pin_memory=PIN_MEMORY
+                        finite_tensor, copy_stream=copy_stream, pin_memory=PIN_MEMORY
                     )
                 else:
-                    self._finite_check_cpu = finite_check
+                    self._finite_check_cpu = finite_tensor
             if pending_aux_output is not None:
                 # Generation stages emit no sampled/rejected token IDs.
                 counts = np.zeros(num_reqs, dtype=np.int32)
@@ -695,11 +702,16 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
             self.copy_event.synchronize()
             synced = True
             self._recycle_copy_event()
+            non_finite_req_indices: set[int] = set()
             if self._finite_check_cpu is not None:
-                is_finite = bool(self._finite_check_cpu.item())
+                raw_flags = self._finite_check_cpu.reshape(-1).tolist()
                 if self._finite_slab is not None:
                     self._finite_slab.release()
-                if not is_finite:
+                if self._finite_req_indices is not None:
+                    for req_idx, ok in zip(self._finite_req_indices, raw_flags, strict=True):
+                        if not ok:
+                            non_finite_req_indices.add(req_idx)
+                elif not all(raw_flags):
                     raise RuntimeError("Generation model returned non-finite output")
             if self.pending_aux_output is not None:
                 self.model_runner_output.aux_output_connector_output = self.pending_aux_output.process_output()
@@ -715,9 +727,20 @@ class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
                 materialized_cpu,
                 self.num_reqs,
             )
-            self.model_runner_output.multimodal_outputs = [
-                _ensure_tensor_values(payload) if payload else {} for payload in payloads
-            ]
+            mm_outputs = [_ensure_tensor_values(payload) if payload else {} for payload in payloads]
+            if non_finite_req_indices:
+                req_errors = dict(self.model_runner_output.request_errors or {})
+                req_ids = self.model_runner_output.req_ids
+                pending_gen = self.model_runner_output.pending_generation_req_ids
+                for req_idx in sorted(non_finite_req_indices):
+                    if 0 <= req_idx < len(mm_outputs):
+                        mm_outputs[req_idx] = {}
+                    if 0 <= req_idx < len(req_ids):
+                        bad_req_id = req_ids[req_idx]
+                        req_errors[bad_req_id] = "Causal vocoder returned non-finite audio"
+                        pending_gen.discard(bad_req_id)
+                self.model_runner_output.request_errors = req_errors
+            self.model_runner_output.multimodal_outputs = mm_outputs
             if self.finalize_output is not None:
                 return self.finalize_output(self.model_runner_output)
             return self.model_runner_output

@@ -83,16 +83,21 @@ class TestKeyBasedReadWrite:
         result = connector.get("s0", "s1", "no_such_key_xyz", metadata=None)
         assert result is None
 
-    def test_get_does_not_open_shm_before_writer_sizes_it(self, connector, tmp_path, monkeypatch, mocker):
+    def test_get_does_not_open_shm_before_writer_sizes_it(self, connector, tmp_path, monkeypatch):
         import threading
+        from unittest.mock import MagicMock
 
         from vllm_omni.distributed.omni_connectors.connectors import shm_connector as module
+        from vllm_omni.entrypoints import stage_utils
 
+        # Force the SharedMemory + ftruncate fallback path even on Linux.
+        monkeypatch.setattr(stage_utils, "_USE_DIRECT_DEV_SHM", False)
         # Isolate the publication lock from the host's coordination directory.
         monkeypatch.setattr(module, "open", lambda path, mode: (tmp_path / "writer.lock").open(mode), raising=False)
         entered, release = threading.Event(), threading.Event()
         original = os.ftruncate
-        opens = mocker.spy(module.shm_pkg, "SharedMemory")
+        opens = MagicMock(wraps=module.shm_pkg.SharedMemory)
+        monkeypatch.setattr(module.shm_pkg, "SharedMemory", opens)
 
         def pause_size(fd, size):
             entered.set()
@@ -110,6 +115,61 @@ class TestKeyBasedReadWrite:
                 before_read = opens.call_count
                 assert connector.get("0", "1", key) is None
                 assert opens.call_count == before_read
+            finally:
+                release.set()
+                writer.join(timeout=5)
+        assert not writer.is_alive()
+        assert result[0][0]
+        assert connector.get("0", "1", key, metadata=result[0][2])[0] == {"ready": True}
+
+    def test_get_does_not_read_direct_shm_before_writer_writes_it(self, connector, tmp_path, monkeypatch):
+        import threading
+        from unittest.mock import MagicMock
+
+        from vllm_omni.distributed.omni_connectors.connectors import shm_connector as module
+        from vllm_omni.entrypoints import stage_utils
+
+        if not stage_utils._USE_DIRECT_DEV_SHM:
+            pytest.skip("Direct /dev/shm writer is Linux-only")
+
+        monkeypatch.setattr(module, "open", lambda path, mode: (tmp_path / "writer.lock").open(mode), raising=False)
+        key = "direct_sizing_" + uuid.uuid4().hex[:16]
+        target_suffix = connector._shm_name(key)
+        entered, release = threading.Event(), threading.Event()
+        target_fds: set[int] = set()
+        original_open = os.open
+        original_write = os.write
+        original_close = os.close
+        read_spy = MagicMock(wraps=connector._read_bytes)
+        monkeypatch.setattr(connector, "_read_bytes", read_spy)
+
+        def tracked_open(path, flags, mode=0o777, *args, **kwargs):
+            fd = original_open(path, flags, mode, *args, **kwargs)
+            if isinstance(path, str) and path.endswith(target_suffix):
+                target_fds.add(fd)
+            return fd
+
+        def pause_first_write(fd, data):
+            if fd in target_fds and not entered.is_set():
+                entered.set()
+                assert release.wait(timeout=5)
+            return original_write(fd, data)
+
+        def tracked_close(fd):
+            target_fds.discard(fd)
+            return original_close(fd)
+
+        result = []
+        with monkeypatch.context() as patch:
+            patch.setattr(stage_utils.os, "open", tracked_open)
+            patch.setattr(stage_utils.os, "write", pause_first_write)
+            patch.setattr(stage_utils.os, "close", tracked_close)
+            writer = threading.Thread(target=lambda: result.append(connector.put("0", "1", key, {"ready": True})))
+            writer.start()
+            try:
+                assert entered.wait(timeout=5)
+                assert connector.get("0", "1", key) is None
+                assert read_spy.call_count == 0
             finally:
                 release.set()
                 writer.join(timeout=5)

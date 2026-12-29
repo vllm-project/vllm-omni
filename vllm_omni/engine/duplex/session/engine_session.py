@@ -177,6 +177,7 @@ class InputBufferState:
     overlap_speech_ms: int = 0
     reserved_input_bytes: int = 0
     queued_input_bytes: int = 0
+    staged_input_bytes: int = 0
     pending_turns: int = 0
 
 
@@ -1103,7 +1104,13 @@ class DuplexEngineSession:
 
     @property
     def pending_input_bytes(self) -> int:
-        return self._input.reserved_input_bytes + self._input.queued_input_bytes
+        return self._input.reserved_input_bytes + self._input.queued_input_bytes + self._input.staged_input_bytes
+
+    def charge_staged_input_bytes(self, size: int) -> None:
+        self._input.staged_input_bytes += max(0, int(size))
+
+    def release_staged_input_bytes(self, size: int) -> None:
+        self._input.staged_input_bytes = max(0, self._input.staged_input_bytes - max(0, int(size)))
 
     @property
     def pending_input_turns(self) -> int:

@@ -932,6 +932,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         stopped_preempted_reqs: set[Request] = set()
         async_chunk_transport = self._async_chunk_transport_enabled()
         supports_pending_generation = async_chunk_transport and getattr(self, "_supports_pending_generation", False)
+        request_errors_map = getattr(model_runner_output, "request_errors", None)
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -1029,21 +1030,35 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             finish_reason = None
             is_segment_finished = False
             routed_experts = None
+            model_error = request_errors_map.get(req_id) if request_errors_map else None
+            if model_error is not None:
+                logger.error("[generation] model failed for request %s: %s", req_id, model_error)
+                request.status = RequestStatus.FINISHED_ERROR
+                request.stop_reason = model_error
+                request.resumable = False
+                mm_output = None
+                pooler_output = None
+                new_token_ids = []
 
             # Decode the pooling output before stop handling so a decoder
             # failure finishes the request with FinishReason.ERROR (500).
-            try:
-                pooling_output_payload = self._maybe_decode_pooling_output(request, pooler_output)
-            except Exception as exc:
-                logger.exception("[pooling] decoder hook failed for request %s", req_id)
+            if model_error is not None:
                 pooling_output_payload = None
-                request.status = RequestStatus.FINISHED_ERROR
-                request.stop_reason = f"pooling output decode failed: {exc}"
-                request.resumable = False
+            else:
+                try:
+                    pooling_output_payload = self._maybe_decode_pooling_output(request, pooler_output)
+                except Exception as exc:
+                    logger.exception("[pooling] decoder hook failed for request %s", req_id)
+                    pooling_output_payload = None
+                    request.status = RequestStatus.FINISHED_ERROR
+                    request.stop_reason = f"pooling output decode failed: {exc}"
+                    request.resumable = False
 
             # One-shot generation request: finish after its current input unit
             # has been fully processed.
-            generation_pending = req_id in getattr(model_runner_output, "pending_generation_req_ids", set())
+            generation_pending = model_error is None and req_id in getattr(
+                model_runner_output, "pending_generation_req_ids", set()
+            )
             pending_inputs = getattr(self, "_generation_pending_inputs", None)
             if pending_inputs is not None:
                 if generation_pending:

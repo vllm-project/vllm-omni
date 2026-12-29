@@ -158,20 +158,20 @@ def _extract_native_runtime_ref_audio(data_plane_metadata):
     return torch.as_tensor(waveform, dtype=torch.float32).reshape(-1).cpu(), int(sample_rate)
 
 
-def _pack_native_runtime_ref_audio(data_plane_metadata) -> tuple[bytes, int] | None:
-    """Decode and pack inline native-duplex ref audio with bounded LRU reuse.
+def _pack_native_runtime_ref_audio(data_plane_metadata) -> tuple[bytes, int, bool] | None:
+    """Decode and pack inline native-duplex ref audio.
 
-    ``pack_handoff_tensor`` produces immutable ``bytes``, so caching the packed
-    snapshot eliminates repeated base64 decode, float32 allocation, and
-    serialization across speech units without any tensor-aliasing risk.
-    CPython caches the hash of each immutable string. Keep normal references
-    as keys for constant-time identity hits, and only a digest for large ones.
+    Process-wide LRU reuse is reserved for bundled default references
+    (``duplex_default_reference=True``). Custom user voice clips are cached only
+    inside the live session's ``data_plane_metadata`` so they are reclaimed as
+    soon as the session closes.
     """
     if not isinstance(data_plane_metadata, dict):
         return None
     runtime_config = data_plane_metadata.get("runtime_config")
     if not isinstance(runtime_config, dict):
         return None
+    is_bundled = runtime_config.get("duplex_default_reference") is True
     audio_data = runtime_config.get("ref_audio_data")
     fmt = runtime_config.get("ref_audio_format") or "pcm_f32le"
     raw_sr = runtime_config.get("ref_audio_sample_rate_hz") or 16000
@@ -189,28 +189,37 @@ def _pack_native_runtime_ref_audio(data_plane_metadata) -> tuple[bytes, int] | N
         if sample_rate > 0:
             key: str | bytes = (
                 audio_data
-                if len(audio_data) <= _NATIVE_REF_AUDIO_MAX_KEY_CHARS
+                if (is_bundled and len(audio_data) <= _NATIVE_REF_AUDIO_MAX_KEY_CHARS)
                 else hashlib.sha256(audio_data.encode("utf-8")).digest()
             )
             resolved_key: tuple[int, str | bytes, int] = (len(audio_data), key, sample_rate)
             cache_key = resolved_key
-            with _NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
-                cached = _NATIVE_REF_AUDIO_PACK_CACHE.get(resolved_key)
-                if cached is not None:
-                    _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(resolved_key)
-                    return cached
+            if is_bundled:
+                with _NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+                    cached = _NATIVE_REF_AUDIO_PACK_CACHE.get(resolved_key)
+                    if cached is not None:
+                        _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(resolved_key)
+                        return cached[0], cached[1], True
+            else:
+                session_cached = data_plane_metadata.get("_packed_custom_ref_audio")
+                if isinstance(session_cached, tuple) and len(session_cached) == 2 and session_cached[0] == resolved_key:
+                    packed_bytes, cached_sr = session_cached[1]
+                    return packed_bytes, cached_sr, False
     ref_audio = _extract_native_runtime_ref_audio(data_plane_metadata)
     if ref_audio is None:
         return None
     ref_waveform, ref_sr = ref_audio
     packed = (pack_handoff_tensor(ref_waveform), ref_sr)
     if cache_key is not None:
-        with _NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
-            _NATIVE_REF_AUDIO_PACK_CACHE[cache_key] = packed
-            _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(cache_key)
-            while len(_NATIVE_REF_AUDIO_PACK_CACHE) > _NATIVE_REF_AUDIO_PACK_CACHE_MAX_ENTRIES:
-                _NATIVE_REF_AUDIO_PACK_CACHE.popitem(last=False)
-    return packed
+        if is_bundled:
+            with _NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+                _NATIVE_REF_AUDIO_PACK_CACHE[cache_key] = packed
+                _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(cache_key)
+                while len(_NATIVE_REF_AUDIO_PACK_CACHE) > _NATIVE_REF_AUDIO_PACK_CACHE_MAX_ENTRIES:
+                    _NATIVE_REF_AUDIO_PACK_CACHE.popitem(last=False)
+        else:
+            data_plane_metadata["_packed_custom_ref_audio"] = (cache_key, packed)
+    return packed[0], packed[1], is_bundled
 
 
 _INT_TORCH_DTYPES = frozenset((torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64))
@@ -676,7 +685,12 @@ def tts2code2wav_async_chunk(
     if int(record["cache_epoch"]) == 0 and chunk_seq == 0:
         codes_info = _request_intermediate_section(request, "codes")
         meta_info = _request_intermediate_section(request, "meta")
-        raw_ref_audio = _unpack_ref_audio_cached(codes_info.get("ref"))
+        raw_ref_value = codes_info.get("ref")
+        raw_ref_audio = (
+            _unpack_ref_audio_cached(raw_ref_value)
+            if meta_info.get("duplex_default_reference") is True
+            else unpack_handoff_tensor(raw_ref_value)
+        )
         raw_ref_audio_sr = meta_info.get("ref_audio_sr")
         ref_audio_sr = _coerce_int(raw_ref_audio_sr)
         if raw_ref_audio is not None:
@@ -1764,7 +1778,10 @@ def llm2tts(
         elif is_native_duplex_handoff:
             packed_ref_audio = _pack_native_runtime_ref_audio(_native_duplex_bridge_state(_streaming_context))
             if packed_ref_audio is not None:
-                set_ref_audio(model_intermediate_buffer, *packed_ref_audio)
+                packed_bytes, packed_sr, is_bundled_ref = packed_ref_audio
+                set_ref_audio(model_intermediate_buffer, packed_bytes, packed_sr)
+                if is_bundled_ref:
+                    model_intermediate_buffer.setdefault("meta", {})["duplex_default_reference"] = True
         turn_text_ends_sentence = False
         set_tts_handoff(
             model_intermediate_buffer,

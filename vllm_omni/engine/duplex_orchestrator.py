@@ -159,7 +159,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         )
         self._stage0_inflight_units: dict[str, int] = {}
         self._stage0_bound_replicas: dict[str, int] = {}
-        self._stage0_pending_updates: dict[str, deque[EngineCoreRequest]] = {}
+        self._stage0_pending_updates: dict[str, deque[tuple[EngineCoreRequest, int, Any]]] = {}
+        self._stage0_pending_bytes: dict[str, int] = {}
         self._stage0_pump_tasks: dict[str, asyncio.Task[None]] = {}
         admission_limit = None
         if duplex_session_config.replica_policy == "least_sessions":
@@ -933,6 +934,46 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    @staticmethod
+    def _estimate_payload_bytes(value: Any) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return len(value)
+        if isinstance(value, str):
+            return len(value)
+        nbytes = getattr(value, "nbytes", None)
+        if isinstance(nbytes, int):
+            return nbytes
+        if isinstance(value, Mapping):
+            return sum(DuplexOrchestrator._estimate_payload_bytes(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return sum(DuplexOrchestrator._estimate_payload_bytes(v) for v in value)
+        return 0
+
+    @classmethod
+    def _stage0_request_queued_bytes(cls, submission: DuplexStageSubmission, request: EngineCoreRequest) -> int:
+        total = cls._estimate_payload_bytes(getattr(request, "model_intermediate_buffer", None))
+        total += cls._estimate_payload_bytes(getattr(request, "prompt_embeds", None))
+        if total <= 0:
+            total = cls._estimate_payload_bytes(submission.prompt)
+        return max(1, total)
+
+    def _stage0_pending_bytes_limit(self) -> int:
+        runtime_config = getattr(getattr(self, "session_manager", None), "runtime_config", None)
+        limit = int(getattr(runtime_config, "max_pending_input_bytes_per_session", 8 * 1024 * 1024))
+        return max(1, limit)
+
+    def _release_stage0_queued_bytes(self, request_id: str, queued_bytes: int, session: Any) -> None:
+        remaining = self._stage0_pending_bytes.get(request_id, 0) - queued_bytes
+        if remaining > 0:
+            self._stage0_pending_bytes[request_id] = remaining
+        else:
+            self._stage0_pending_bytes.pop(request_id, None)
+        release = getattr(session, "release_staged_input_bytes", None)
+        if callable(release):
+            release(queued_bytes)
+
     def _drop_stage0_pacing(self, request_id: str) -> asyncio.Task[None] | None:
         """Fence this request before cleanup can yield or its ID can be reused."""
         state = self.request_states.get(request_id)
@@ -940,7 +981,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             state.stage0_closed = True
             state.stage0_retired_units = 0
             state.stage0_has_video = False
-        self._stage0_pending_updates.pop(request_id, None)
+        pending = self._stage0_pending_updates.pop(request_id, None)
+        if pending:
+            for _req, queued_bytes, session in pending:
+                release = getattr(session, "release_staged_input_bytes", None)
+                if callable(release):
+                    release(queued_bytes)
+        self._stage0_pending_bytes.pop(request_id, None)
         self._stage0_inflight_units.pop(request_id, None)
         self._stage0_bound_replicas.pop(request_id, None)
         task = self._stage0_pump_tasks.pop(request_id, None)
@@ -993,7 +1040,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 if state.session_owned and self.session_manager.runner_for_request_id(rid) is None:
                     self._drop_stage0_pacing(rid)
                     return
-                request = pending.popleft()
+                request, queued_bytes, charged_session = pending.popleft()
+                self._release_stage0_queued_bytes(rid, queued_bytes, charged_session)
                 self._stage0_inflight_units[rid] += 1
                 stamp_downstream_stage_submit(state, 0, pool, already_submitted=True, after_submit=False)
                 await pool.submit_update(rid, state, request, pinned_replica_id=replica_id)
@@ -1169,8 +1217,25 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     await self._flush_stage0_pending_updates_for_interruption(request_state)
                 elif inflight or rid in self._stage0_pending_updates:
                     replica_id = self._stage0_bound_replicas[rid]
+                    queued_bytes = self._stage0_request_queued_bytes(submission, request)
+                    limit = self._stage0_pending_bytes_limit()
+                    current_staged = self._stage0_pending_bytes.get(rid, 0)
+                    session = None
+                    if getattr(self, "session_manager", None) is not None:
+                        runner = self.session_manager.runner_for_request_id(rid)
+                        session = getattr(runner, "session", None)
+                    mailbox_queued = int(getattr(getattr(session, "_input", None), "queued_input_bytes", 0))
+                    if current_staged + mailbox_queued + queued_bytes > limit:
+                        raise DuplexInputCapacityError(
+                            "Duplex session has too many pending Stage-0 input bytes",
+                            code="input_backpressure",
+                        )
                     pending_queue = self._stage0_pending_updates.setdefault(rid, deque())
-                    pending_queue.append(request)
+                    pending_queue.append((request, queued_bytes, session))
+                    self._stage0_pending_bytes[rid] = current_staged + queued_bytes
+                    charge = getattr(session, "charge_staged_input_bytes", None)
+                    if callable(charge):
+                        charge(queued_bytes)
                     request_state.stage0_has_video = has_video
                     if inflight < self._stage0_inflight_limit(request_state):
                         self._schedule_stage0_update_pump(request_state)

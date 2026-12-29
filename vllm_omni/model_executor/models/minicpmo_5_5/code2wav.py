@@ -3334,7 +3334,7 @@ class CausalVocoder:
                     cuda_tensors.append(audio)
 
         cpu_audios: list[torch.Tensor | None] = [None] * len(rows)
-        self._last_async_finite_check: torch.Tensor | None = None
+        self._last_async_finite_check: tuple[list[int], torch.Tensor] | None = None
         if cuda_tensors and cuda_dev is not None and torch.cuda.is_available():
             lengths = [int(t.numel()) for t in cuda_tensors]
             if async_cuda_audio:
@@ -3342,7 +3342,13 @@ class CausalVocoder:
                 # copies all waveforms in a single pinned async DMA on output_copy_stream
                 # without blocking execute_model or aliasing any CUDA graph buffer.
                 cat_gpu = cuda_tensors[0].clone() if len(cuda_tensors) == 1 else torch.cat(cuda_tensors, dim=0)
-                self._last_async_finite_check = torch.isfinite(cat_gpu).all()
+                cat_isfinite = torch.isfinite(cat_gpu)
+                per_wave_finite = (
+                    cat_isfinite.all().reshape(1)
+                    if len(cuda_tensors) == 1
+                    else torch.stack([sl.all() for sl in cat_isfinite.split(lengths)])
+                )
+                self._last_async_finite_check = (list(cuda_indices), per_wave_finite)
                 for idx, sl in zip(cuda_indices, cat_gpu.split(lengths), strict=True):
                     cpu_audios[idx] = sl
             else:
@@ -4299,8 +4305,14 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             )
         )
         if use_async_cuda:
-            self._pending_async_finite_check = getattr(self.backend, "_last_async_finite_check", None)
+            raw_check = getattr(self.backend, "_last_async_finite_check", None)
             self.backend._last_async_finite_check = None
+            if isinstance(raw_check, tuple) and len(raw_check) == 2:
+                cuda_row_indices, finite_flags = raw_check
+                output_indices = [items[active_indices[r]].output_index for r in cuda_row_indices]
+                self._pending_async_finite_check = (output_indices, finite_flags)
+            else:
+                self._pending_async_finite_check = raw_check
         for index, item, (audio, state) in zip(active_indices, active, decoded, strict=True):
             _commit_text_and_state(index, item, audio, state)
         return pending

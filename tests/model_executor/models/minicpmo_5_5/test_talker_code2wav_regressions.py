@@ -266,3 +266,214 @@ def test_causal_vocoder_cuda_graphs_false_skips_turbo_and_causal_graphs(monkeypa
     calls.clear()
     code2wav.CausalVocoder(tmp_path / "m", cuda_graphs=True)
     assert calls == ["causal"]
+
+
+@pytest.mark.cpu
+def test_async_stage2_nonfinite_audio_isolated_by_request() -> None:
+    """A NaN waveform in one request must fail only that request while sibling audio arrives intact."""
+    from types import SimpleNamespace
+
+    from vllm.v1.engine import FinishReason
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import _WorkItem
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import CausalVocoder, MiniCPMO55Code2Wav, _TurnState
+    from vllm_omni.outputs import OmniModelRunnerOutput
+    from vllm_omni.worker.omni_generation_model_runner import OmniGenerationAsyncOutput
+
+    # 1. Verify _synthesize maps cuda_indices through active_indices -> output_index with an empty row.
+    model = MiniCPMO55Code2Wav.__new__(MiniCPMO55Code2Wav)
+    model._batched_turn = False
+    model._emit_cuda_audio_async = True
+    backend = CausalVocoder.__new__(CausalVocoder)
+    valid_audio = torch.tensor([0.25, -0.5, 0.75], dtype=torch.float32)
+    nan_audio = torch.tensor([0.1, float("nan"), 0.2], dtype=torch.float32)
+    # Row 0 is unstarted/empty (skipped from active), row 1 is valid, row 2 has NaN.
+    items = [
+        _WorkItem(
+            output_index=0,
+            state_id="r0",
+            request_id="r0",
+            cache_epoch=0,
+            chunk_seq=0,
+            prompt_cache_id="p",
+            prompt_wav="w",
+            last_chunk=False,
+            tokens=torch.empty(0, dtype=torch.long),
+            previous=None,
+            runtime_prompt_key=None,
+            duplex_epoch=0,
+            duplex_turn_id=-1,
+            segment_text_utf8=torch.empty(0, dtype=torch.uint8),
+            tts_is_last_chunk=False,
+            segment_end=False,
+            turn_end=False,
+            has_payload=True,
+        ),
+        _WorkItem(
+            output_index=1,
+            state_id="r1",
+            request_id="r1",
+            cache_epoch=0,
+            chunk_seq=0,
+            prompt_cache_id="p",
+            prompt_wav="w",
+            last_chunk=True,
+            tokens=torch.tensor([1, 2], dtype=torch.long),
+            previous=None,
+            runtime_prompt_key=None,
+            duplex_epoch=0,
+            duplex_turn_id=-1,
+            segment_text_utf8=torch.empty(0, dtype=torch.uint8),
+            tts_is_last_chunk=True,
+            segment_end=True,
+            turn_end=True,
+            has_payload=True,
+        ),
+        _WorkItem(
+            output_index=2,
+            state_id="r2",
+            request_id="r2",
+            cache_epoch=0,
+            chunk_seq=0,
+            prompt_cache_id="p",
+            prompt_wav="w",
+            last_chunk=True,
+            tokens=torch.tensor([3, 4], dtype=torch.long),
+            previous=None,
+            runtime_prompt_key=None,
+            duplex_epoch=0,
+            duplex_turn_id=-1,
+            segment_text_utf8=torch.empty(0, dtype=torch.uint8),
+            tts_is_last_chunk=True,
+            segment_end=True,
+            turn_end=True,
+            has_payload=True,
+        ),
+    ]
+
+    def _fake_decode_batch(active_items, *, async_cuda_audio=False):
+        assert async_cuda_audio is True and len(active_items) == 2
+        backend._last_async_finite_check = ([0, 1], torch.tensor([True, False], dtype=torch.bool))
+        return [
+            (valid_audio, _TurnState({}, {}, started=True)),
+            (nan_audio, _TurnState({}, {}, started=True)),
+        ]
+
+    backend.decode_batch = _fake_decode_batch  # type: ignore[method-assign]
+    model.backend = backend
+    outputs = [torch.empty(0, dtype=torch.float32) for _ in items]
+    model._synthesize(items, outputs)
+    assert model._pending_async_finite_check is not None
+    req_indices, flags = model._pending_async_finite_check
+    assert req_indices == [1, 2]
+    assert flags.tolist() == [True, False]
+
+    # 2. Verify OmniGenerationAsyncOutput isolates only req 2 into request_errors without dropping req 1 audio.
+    runner_out = OmniModelRunnerOutput(
+        req_ids=["r0", "r1", "r2"],
+        sampled_token_ids=[[], [], []],
+        logprobs=None,
+        prompt_logprobs_dict={},
+        pooler_output=[None, None, None],
+        pending_generation_req_ids={"r2"},
+    )
+    async_out = object.__new__(OmniGenerationAsyncOutput)
+    async_out.model_runner_output = runner_out
+    async_out.num_reqs = 3
+    async_out.finalize_output = None
+    async_out.pending_aux_output = None
+    async_out.copy_event = SimpleNamespace(synchronize=lambda: None)
+    async_out._event_pool = None
+    async_out._event_pool_lock = None
+    async_out._has_fault = None
+    async_out._finite_slab = None
+    async_out._finite_req_indices = req_indices
+    async_out._finite_check_cpu = flags
+    async_out.multimodal_outputs_cpu = {"audio": [outputs[0], outputs[1], outputs[2]]}
+
+    materialized = async_out._materialize_output()
+    assert materialized.request_errors == {"r2": "Causal vocoder returned non-finite audio"}
+    assert "r2" not in materialized.pending_generation_req_ids
+    assert materialized.multimodal_outputs is not None
+    assert torch.equal(materialized.multimodal_outputs[1]["audio"], valid_audio)
+    assert materialized.multimodal_outputs[2] == {}
+
+    # 3. Verify OmniGenerationScheduler propagates FinishReason.ERROR only for r2 while r1 emits valid audio.
+    class _FakeReq:
+        def __init__(self, rid: str) -> None:
+            self.request_id = rid
+            self.client_index = 0
+            self.status = RequestStatus.RUNNING
+            self.resumable = False
+            self.stop_reason: str | None = None
+            self.num_prompt_tokens = 1
+            self.num_computed_tokens = 1
+            self.prompt_token_ids = [1]
+            self.has_encoder_inputs = False
+            self.sampling_params = None
+            self.num_nans_in_logits = 0
+            self.num_stale_output_tokens = 0
+            self.num_in_flight_tokens = 1
+            self.num_output_placeholders = 0
+            self.num_output_placeholder_steps = 0
+            self.trace_headers = None
+
+        def take_events(self) -> list[object]:
+            return []
+
+        def is_finished(self) -> bool:
+            return self.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_ERROR)
+
+        def get_finished_reason(self) -> FinishReason | None:
+            if self.status == RequestStatus.FINISHED_ERROR:
+                return FinishReason.ERROR
+            if self.status == RequestStatus.FINISHED_STOPPED:
+                return FinishReason.STOP
+            return None
+
+        def take_prefill_stats(self):
+            return None
+
+    sched = object.__new__(OmniGenerationScheduler)
+    sched.requests = {rid: _FakeReq(rid) for rid in ("r0", "r1", "r2")}
+    sched.running = list(sched.requests.values())
+    sched.waiting = []
+    sched.kv_cache_manager = SimpleNamespace(estimate_cached_tokens=lambda _r: 0, take_events=lambda: [])
+    sched.connector = None
+    sched.ec_connector = None
+    sched.aux_output_connector = None
+    sched.input_coordinator = None
+    sched.async_chunk = False
+    sched._supports_pending_generation = False
+    sched._native_data_plane = False
+    sched._pending_finish_reqs = []
+    sched._pending_chunk_error_outputs = []
+    sched._generation_pending_inputs = set()
+    sched.perf_metrics = None
+    sched.grammar_compile_error_reqs = {}
+    sched.model_config = SimpleNamespace(async_chunk=False)
+    sched._maybe_decode_pooling_output = lambda _r, _p: None
+    sched._handle_stopped_request = lambda _r: True
+    sched._free_request = lambda _r: (None, None)
+    sched._remove_stopped_requests_from_queues = lambda *_a, **_k: None
+    sched._handle_failed_kv_load_outputs = lambda *_a, **_k: None
+    sched._publish_kv_cache_events = lambda: None
+    sched._attach_finished_request_sets = lambda *_a, **_k: None
+    sched._attach_scheduler_stats = lambda *_a, **_k: None
+    sched._capture_omni_connector_output = lambda *_a, **_k: None
+    sched.make_stats = lambda *_a, **_k: None
+
+    sched_out = SimpleNamespace(
+        num_scheduled_tokens={"r0": 1, "r1": 1, "r2": 1},
+        scheduled_spec_decode_tokens={},
+        kv_connector_metadata=None,
+    )
+    engine_outputs = sched.update_from_output(sched_out, materialized)
+    by_id = {out.request_id: out for out in engine_outputs[0].outputs}
+    assert by_id["r1"].finish_reason == FinishReason.STOP
+    assert torch.equal(by_id["r1"].multimodal_output["audio"], valid_audio)
+    assert by_id["r2"].finish_reason == FinishReason.ERROR
+    assert by_id["r2"].stop_reason == "Causal vocoder returned non-finite audio"
+    assert by_id["r2"].multimodal_output is None

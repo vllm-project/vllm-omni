@@ -283,3 +283,217 @@ def test_talker_precapture_skips_low_gpu_memory_utilization() -> None:
         model=owner,
     )
     assert precapture_talker_kstep_graphs(runner) == 0
+
+
+def test_stage0_pacing_queue_enforces_backpressure_fifo_and_abort_cleanup() -> None:
+    """Unsent Stage-0 updates must stay byte-bounded, deliver FIFO on drain, and release bytes on abort."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from vllm_omni.engine.duplex.contracts import DuplexStageSubmission
+    from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+    from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, InputBufferState
+    from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator, DuplexOrchestratorRequestState
+
+    async def _run() -> None:
+        orch = object.__new__(DuplexOrchestrator)
+        orch._stage0_max_inflight_units = 2
+        orch._stage0_inflight_units = {}
+        orch._stage0_bound_replicas = {}
+        orch._stage0_pending_updates = {}
+        orch._stage0_pending_bytes = {}
+        orch._stage0_pump_tasks = {}
+        orch._window_replicas = {}
+        orch.async_chunk = False
+        orch._stage_input_submission = lambda _sid: SimpleNamespace(
+            __aenter__=lambda: asyncio.sleep(0),
+            __aexit__=lambda *_a: asyncio.sleep(0),
+        )
+        orch._session_route = lambda _sid, _st: 0
+
+        submitted: list[bytes] = []
+
+        class _FakePool:
+            stage_vllm_config = SimpleNamespace(model_config=SimpleNamespace(scheduler_window_policy=None))
+
+            def bind_request_to_replica(self, _rid, _rep) -> None:
+                pass
+
+            async def submit_initial(self, _rid, _st, req, **_kw) -> int:
+                submitted.append(req.model_intermediate_buffer["audio"])
+                return 0
+
+            async def submit_update(self, _rid, _st, req, **_kw) -> int:
+                submitted.append(req.model_intermediate_buffer["audio"])
+                return 0
+
+        orch.stage_pools = {0: _FakePool()}
+        session = object.__new__(DuplexEngineSession)
+        session._input = InputBufferState()
+        # Allow exactly 256 bytes of queued unsent Stage-0 updates (2 x 100B fits, 3rd triggers backpressure).
+        orch.session_manager = SimpleNamespace(
+            runtime_config=SimpleNamespace(max_pending_input_bytes_per_session=256),
+            runner_for_request_id=lambda rid: SimpleNamespace(session=session) if rid == "req-bp" else None,
+        )
+        req_state = DuplexOrchestratorRequestState(request_id="req-bp", session_id="sess-bp", session_owned=True)
+        orch.request_states = {"req-bp": req_state}
+
+        async def _build_req(rid, _sid, prompt_dict, _sp, **_kw):
+            return SimpleNamespace(
+                request_id=rid,
+                external_req_id=rid,
+                model_intermediate_buffer=prompt_dict["model_intermediate_buffer"],
+                prompt_token_ids=[1],
+                prompt_embeds=None,
+                mm_features=None,
+            )
+
+        orch._build_next_stage_request = _build_req
+        orch._record_stage_admission = lambda _st, ctx, rep: SimpleNamespace(request_id=ctx.request_id, replica_id=rep)
+
+        def _make_sub(tag: bytes, *, already_submitted: bool) -> DuplexStageSubmission:
+            return DuplexStageSubmission(
+                context=SimpleNamespace(
+                    session_id="sess-bp",
+                    request_id="req-bp",
+                    stage_id=0,
+                    stage_sampling_params=SimpleNamespace(),
+                ),
+                prompt={"model_intermediate_buffer": {"audio": tag * 100}},
+                resumable=True,
+                already_submitted=already_submitted,
+            )
+
+        # Unit 0 goes straight in-flight (inflight=1).
+        await orch.submit(_make_sub(b"0", already_submitted=False))
+        assert submitted == [b"0" * 100]
+        # Unit 1 pumps immediately (inflight=2); units 2 and 3 fill the 256B pending queue (200B charged).
+        await orch.submit(_make_sub(b"1", already_submitted=True))
+        await asyncio.sleep(0)
+        assert submitted == [b"0" * 100, b"1" * 100]
+        await orch.submit(_make_sub(b"2", already_submitted=True))
+        await orch.submit(_make_sub(b"3", already_submitted=True))
+        assert orch._stage0_pending_bytes["req-bp"] == 200
+        assert session.pending_input_bytes == 200
+
+        # Unit 4 would push queued bytes to 300 > 256 -> backpressure!
+        with pytest.raises(DuplexInputCapacityError) as exc_info:
+            await orch.submit(_make_sub(b"4", already_submitted=True))
+        assert exc_info.value.code == "input_backpressure"
+        assert orch._stage0_pending_bytes["req-bp"] == 200
+        assert session.pending_input_bytes == 200
+
+        # Complete one Stage-0 segment -> unit 2 drains FIFO, freeing 100B so unit 4 is admitted.
+        orch._on_stage0_segment_finished("req-bp")
+        await asyncio.sleep(0)
+        assert submitted == [b"0" * 100, b"1" * 100, b"2" * 100]
+        assert orch._stage0_pending_bytes["req-bp"] == 100
+        assert session.pending_input_bytes == 100
+        await orch.submit(_make_sub(b"4", already_submitted=True))
+        assert orch._stage0_pending_bytes["req-bp"] == 200
+        assert session.pending_input_bytes == 200
+
+        # Abort releases all remaining queued updates and resets byte charges to zero.
+        await orch._stop_stage0_pumps(["req-bp"])
+        assert "req-bp" not in orch._stage0_pending_updates
+        assert "req-bp" not in orch._stage0_pending_bytes
+        assert session.pending_input_bytes == 0
+
+    asyncio.run(_run())
+
+
+def test_custom_voice_handoff_does_not_retain_clips_in_process_caches() -> None:
+    """Custom voice clips (>1 KiB) must not linger in process-wide pack/unpack caches after close."""
+    import base64
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.stage_input_processors import minicpmo_4_5_omni as sip
+
+    clip_a = np.linspace(-0.5, 0.5, 600, dtype=np.float32)  # 2,400 bytes (> 1 KiB)
+    clip_b = np.linspace(0.5, -0.5, 600, dtype=np.float32)
+    b64_a = base64.b64encode(clip_a.tobytes()).decode("ascii")
+    b64_b = base64.b64encode(clip_b.tobytes()).decode("ascii")
+
+    with sip._NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+        sip._NATIVE_REF_AUDIO_PACK_CACHE.clear()
+    with sip._REF_AUDIO_UNPACK_CACHE_LOCK:
+        sip._REF_AUDIO_UNPACK_CACHE.clear()
+
+    try:
+        for idx, b64_clip in enumerate((b64_a, b64_b)):
+            meta_state: dict[str, object] = {
+                "runtime_config": {
+                    "ref_audio_data": b64_clip,
+                    "ref_audio_format": "pcm_f32le",
+                    "ref_audio_sample_rate_hz": 16000,
+                }
+            }
+            packed_res = sip._pack_native_runtime_ref_audio(meta_state)
+            assert packed_res is not None
+            packed_bytes, packed_sr, is_bundled = packed_res
+            assert is_bundled is False and packed_sr == 16000
+            assert len(packed_bytes) > 1024
+            # Second unit in the same live session reuses session-scoped cache only.
+            packed_res2 = sip._pack_native_runtime_ref_audio(meta_state)
+            assert packed_res2 is not None and packed_res2[0] is packed_bytes
+
+            tm = SimpleNamespace(request_payload={})
+            req = SimpleNamespace(
+                external_req_id=f"custom-{idx}",
+                request_id=f"custom-{idx}",
+                model_intermediate_buffer={
+                    "codes": {"ref": packed_bytes},
+                    "meta": {"ref_audio_sr": packed_sr},
+                },
+            )
+            payload = sip.tts2code2wav_async_chunk(
+                tm,
+                {"audio_codes": torch.tensor([1, 2, 3], dtype=torch.long), "finished": True},
+                req,
+                is_finished=True,
+            )
+            assert payload is not None
+            assert payload.codes.ref is not None and payload.codes.ref.numel() == 600
+            del meta_state
+
+        with sip._NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+            assert len(sip._NATIVE_REF_AUDIO_PACK_CACHE) == 0
+        with sip._REF_AUDIO_UNPACK_CACHE_LOCK:
+            assert len(sip._REF_AUDIO_UNPACK_CACHE) == 0
+
+        # Bundled default references still reuse both process-wide caches.
+        bundled_meta: dict[str, object] = {
+            "runtime_config": {
+                "duplex_default_reference": True,
+                "ref_audio_data": b64_a,
+                "ref_audio_format": "pcm_f32le",
+                "ref_audio_sample_rate_hz": 16000,
+            }
+        }
+        b_packed = sip._pack_native_runtime_ref_audio(bundled_meta)
+        assert b_packed is not None and b_packed[2] is True
+        tm_b = SimpleNamespace(request_payload={})
+        req_b = SimpleNamespace(
+            external_req_id="bundled-0",
+            request_id="bundled-0",
+            model_intermediate_buffer={
+                "codes": {"ref": b_packed[0]},
+                "meta": {"ref_audio_sr": b_packed[1], "duplex_default_reference": True},
+            },
+        )
+        payload_b = sip.tts2code2wav_async_chunk(
+            tm_b,
+            {"audio_codes": torch.tensor([1, 2, 3], dtype=torch.long), "finished": True},
+            req_b,
+            is_finished=True,
+        )
+        assert payload_b is not None and payload_b.codes.ref is not None
+        with sip._NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+            assert len(sip._NATIVE_REF_AUDIO_PACK_CACHE) == 1
+        with sip._REF_AUDIO_UNPACK_CACHE_LOCK:
+            assert len(sip._REF_AUDIO_UNPACK_CACHE) == 1
+    finally:
+        with sip._NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
+            sip._NATIVE_REF_AUDIO_PACK_CACHE.clear()
+        with sip._REF_AUDIO_UNPACK_CACHE_LOCK:
+            sip._REF_AUDIO_UNPACK_CACHE.clear()
