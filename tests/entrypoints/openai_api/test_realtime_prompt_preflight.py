@@ -1652,9 +1652,13 @@ async def test_run_response_streams_tool_calls_from_audio(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch) -> None:
+@pytest.mark.parametrize("later_item, truncated_prefix", [(False, False), (True, False), (True, True)])
+async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch, later_item, truncated_prefix) -> None:
     websocket = _FakeWebSocket()
     connection = _make_run_connection(websocket)
+    session = connection.session
+    if truncated_prefix:
+        session.insert_item(_message_item("excluded"))
     await connection._handle_item_create(
         types.ConversationItemCreateEvent(
             type="conversation.item.create",
@@ -1663,10 +1667,14 @@ async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch
         )
     )
 
+    session.commit_model_context_items(session.items[-1:])
+
     class _DeletingDuringToolCallParser(_ToolCallResponseParser):
         def parse_delta(self, *args: Any, **kwargs: Any) -> Any:
-            if connection.session.find_item("msg_1") is not None:
-                connection.session.remove_item("msg_1")
+            if session.find_item("msg_1") is not None:
+                if later_item:
+                    session.insert_item(_message_item("msg_2"))
+                session.remove_item("msg_1")
             return super().parse_delta(*args, **kwargs)
 
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_DeletingDuringToolCallParser()))
@@ -1679,6 +1687,128 @@ async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch
     assert done_event["response"]["status"] == "completed"
     fc_items = [item for item in connection.session.items if item.type == "function_call"]
     assert [item.call_id for item in fc_items] == ["call_1"]
+    expected = [fc_items[0].id, "msg_2"] if later_item else [fc_items[0].id]
+    assert [item.id for item in session.model_context_items()] == expected
+    if truncated_prefix:
+        assert session.find_item("excluded") is not None
+
+    await connection._handle_item_create(
+        types.ConversationItemCreateEvent(
+            type="conversation.item.create",
+            event_id="evt_result",
+            item=types.RealtimeConversationItemFunctionCallOutput(
+                type="function_call_output", call_id="call_1", output="12:00"
+            ),
+        )
+    )
+    await connection._build_full_prompt(items=session.model_context_items())
+    messages = connection.chat_handler.renderer.conversations[-1]
+    assert [m["role"] for m in messages if m["role"] != "system"] == (
+        ["assistant", "user", "tool"] if later_item else ["assistant", "tool"]
+    )
+    assistant = next(m for m in messages if m["role"] == "assistant")
+    assert assistant["tool_calls"][0]["id"] == messages[-1]["tool_call_id"] == "call_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("early_result", [False, True])
+async def test_tool_call_predecessor_deleted_during_argument_done(monkeypatch, early_result) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    session = connection.session
+    session.insert_item(_message_item("msg_1"))
+    send_event = connection._send_event
+
+    async def delete_on_arguments_done(event):
+        if getattr(event, "type", None) == "response.function_call_arguments.done":
+            session.insert_item(_message_item("msg_2"))
+            session.remove_item("msg_1")
+            if early_result:
+                session.insert_item(
+                    types.RealtimeConversationItemFunctionCallOutput(
+                        id="result", type="function_call_output", call_id="call_1", output="12:00"
+                    )
+                )
+        await send_event(event)
+
+    monkeypatch.setattr(connection, "_send_event", delete_on_arguments_done)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
+    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+
+    events = _websocket_events(websocket)
+    added = [event for event in events if event["type"] == "conversation.item.added"]
+    assert len(added) == 1
+    assert added[0]["previous_item_id"] == "msg_2"
+    expected = ["msg_2", added[0]["item"]["id"]]
+    if early_result:
+        expected.append("result")
+    assert [item.id for item in session.model_context_items()] == expected
+    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["completed"]
+
+
+@pytest.mark.asyncio
+async def test_tool_call_keeps_original_position_when_placeholder_is_deleted(monkeypatch) -> None:
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    session = connection.session
+    session.insert_item(_message_item("msg_1"))
+
+    class _DeletePlaceholderParser(_ToolCallResponseParser):
+        def parse_delta(self, *args: Any, **kwargs: Any) -> Any:
+            session.insert_item(_message_item("msg_2"))
+            active = session.active_response
+            assert active is not None and active.item_id is not None
+            session.remove_item(active.item_id)
+            return super().parse_delta(*args, **kwargs)
+
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_DeletePlaceholderParser()))
+    await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+    added = [event for event in _websocket_events(websocket) if event["type"] == "conversation.item.added"]
+    assert len(added) == 1
+    assert added[0]["previous_item_id"] == "msg_1"
+    assert [item.id for item in session.model_context_items()] == ["msg_1", added[0]["item"]["id"], "msg_2"]
+
+
+@pytest.mark.parametrize("prefix_id", ["excluded", "root"])
+def test_generated_calls_stay_visible_without_reviving_a_hidden_prefix(prefix_id: str) -> None:
+    session = AudioFullDuplexSessionState()
+    session.insert_item(_message_item("later"))
+    session.insert_item(_message_item(prefix_id), previous_item_id="root")
+    session.remove_item("later")
+    assert session.model_context_cursor_at_end
+
+    def call(item_id: str) -> types.RealtimeConversationItemFunctionCall:
+        return types.RealtimeConversationItemFunctionCall(
+            id=item_id, type="function_call", name="get_time", call_id=f"call_{item_id}", arguments="{}"
+        )
+
+    assert session.insert_function_call(call("first"), None) == prefix_id
+    assert not session.model_context_cursor_at_end
+    assert session.insert_function_call(call("second"), "first") == "first"
+    assert [item.id for item in session.model_context_items()] == ["first", "second"]
+
+    session.remove_item(prefix_id)
+    session.insert_item(_message_item(prefix_id))
+    assert session.insert_function_call(call("third"), prefix_id) == prefix_id
+    assert [item.id for item in session.model_context_items()] == ["first", "second", prefix_id, "third"]
+
+
+def test_early_tool_result_follows_its_call_even_with_a_live_predecessor() -> None:
+    session = AudioFullDuplexSessionState()
+    session.insert_item(_message_item("msg_1"))
+    session.insert_item(
+        types.RealtimeConversationItemFunctionCallOutput(
+            id="result", type="function_call_output", call_id="call_1", output="12:00"
+        ),
+        previous_item_id="msg_1",
+    )
+    call = types.RealtimeConversationItemFunctionCall(
+        id="fc", type="function_call", name="get_time", call_id="call_1", arguments="{}"
+    )
+    assert session.insert_function_call(call, "result") == "msg_1"
+    session.insert_item(_message_item("msg_2"))
+    assert session.insert_function_call(call.model_copy(update={"id": "fc_2"}), "deleted") == "msg_2"
+    assert [item.id for item in session.model_context_items()] == ["msg_1", "fc", "result", "msg_2", "fc_2"]
 
 
 def test_build_response_parser_matches_chat_path() -> None:

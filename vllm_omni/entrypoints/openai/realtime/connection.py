@@ -1451,7 +1451,6 @@ class OpenAIFullDuplexConnection:
         )
 
     async def _run_response_inner(self, response_id, response, s, active, engine_input: EngineInput):
-        previous_item_id = s.items[-1].id if s.items else None
         modalities = response.modalities
         is_audio = "audio" in modalities
         tools, tool_choice = response.tools, response.tool_choice
@@ -1487,16 +1486,8 @@ class OpenAIFullDuplexConnection:
             content=[],
         )
 
-        try:
-            s.insert_item(item_obj, previous_item_id=previous_item_id or "root")
-        except ValueError:
-            logger.warning(
-                "[realtime] previous item '%s' vanished while starting response %s; appending instead",
-                previous_item_id,
-                response_id,
-            )
-            previous_item_id = s.items[-1].id if s.items else None
-            s.insert_item(item_obj)
+        previous_item_id = s.items[-1].id if s.items else None
+        s.insert_item(item_obj)
         s.item_in_progress[item_id] = True
 
         await self._send_event(
@@ -1922,12 +1913,8 @@ class OpenAIFullDuplexConnection:
             if not drop_message_item and pending_event is not None:
                 await self._do_item_truncate(pending_event)
         else:
-            chain_after = s.items[-1].id if s.items else None
+            chain_after = previous_item_id
 
-        # Function calls aren't subject to the truncate-race protection the
-        # message item needed above -- per spec only assistant message items
-        # can ever be truncated, so there's no client action that could race
-        # ahead and remove one of these before we get here.
         function_call_items: list[types.RealtimeConversationItemFunctionCall] = []
         for entry in pending_tool_calls.values():
             await self._send_event(
@@ -1959,16 +1946,7 @@ class OpenAIFullDuplexConnection:
                     item=fc_item,  # type: ignore[arg-type]
                 )
             )
-            try:
-                s.insert_item(fc_item, previous_item_id=chain_after or "root")
-            except ValueError:
-                logger.warning(
-                    "[realtime] previous item '%s' vanished while committing function call %s; appending instead",
-                    chain_after,
-                    fc_item.id,
-                )
-                chain_after = s.items[-1].id if s.items else None
-                s.insert_item(fc_item)
+            chain_after = s.insert_function_call(fc_item, chain_after)
             await self._send_conversation_item_added_and_done(fc_item, chain_after)
             chain_after = fc_item.id
             function_call_items.append(fc_item)
