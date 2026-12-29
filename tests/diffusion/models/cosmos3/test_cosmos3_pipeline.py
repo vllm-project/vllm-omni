@@ -21,6 +21,7 @@ from PIL import Image
 from torch import nn
 
 from tests.diffusion.models.cosmos3.multiview_fixtures import multiview_contract, multiview_lidar_contract
+from vllm_omni.diffusion.attention.contracts import AttentionExecutionEnvironment
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.world_models.session_state import SessionStateManager
@@ -3382,7 +3383,7 @@ def test_diffuse_publishes_exact_seacache_metadata_and_cfg_contexts(make_cosmos3
 
 
 @pytest.fixture
-def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
+def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> nn.Module:
     """A two-layer fp32 Cosmos3 transformer with random weights, runnable on CPU."""
     from vllm.model_executor import parameter
     from vllm.model_executor.layers import linear
@@ -3406,10 +3407,11 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     )
     selector._cached_get_backend_cls.cache_clear()
     torch.manual_seed(0)
+    config = _tiny_cosmos3_config(num_hidden_layers=2, **getattr(request, "param", {}))
     model = transformer_cosmos3.Cosmos3VFMTransformer(
         OmniDiffusionConfig(
             model=None,
-            tf_model_config=TransformerConfig.from_dict(_tiny_cosmos3_config(num_hidden_layers=2)),
+            tf_model_config=TransformerConfig.from_dict(config),
             dtype=torch.float32,
         )
     ).eval()
@@ -3418,6 +3420,114 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
             param.normal_(0, 0.5)
     yield model
     selector._cached_get_backend_cls.cache_clear()
+
+
+@pytest.mark.parametrize("tiny_real_cosmos3_transformer", [{"latent_patch_size": 2}], indirect=True)
+@pytest.mark.parametrize("mode", ["prepared", "strategy", "offload", "sea_cache"])
+@torch.inference_mode()
+def test_diffuse_cfg_text_with_padded_masks(make_cosmos3_pipeline, tiny_real_cosmos3_transformer, mocker, mode) -> None:
+    from vllm_omni.diffusion.cache.seacache import SeaCacheBackend, SeaCacheRootHook
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    pipeline = make_cosmos3_pipeline()
+    model = tiny_real_cosmos3_transformer
+    pipeline.transformer = model
+    if mode == "sea_cache":
+        pipeline.od_config.cache_backend = mode
+        SeaCacheBackend(DiffusionCacheConfig(sea_threshold=0.0)).enable(pipeline)
+    elif mode == "strategy":
+        model.attention_execution = AttentionExecutionEnvironment(strategy_enabled=True)
+    elif mode == "offload":
+        model._model_cpu_offload_enabled = True
+        mocker.patch.object(model, "_activate_model_cpu_offload_component")
+
+    prepare = mocker.spy(model, "prepare_cfg_text")
+    request = model._prepare_gen_request
+
+    def check_kv(**kwargs):
+        req = request(**kwargs)
+        assert req.cached_kv[0][0].shape[1] == int(kwargs["text_mask"].sum())
+        return req
+
+    mocker.patch.object(model, "_prepare_gen_request", check_kv)
+    for length, video_shape in ((2, (1, 2, 2)), (3, (1, 3, 2))):
+        shared = {"video_shape": video_shape, "fps": 24.0}
+        inputs = dict(
+            latents=torch.randn(1, 2, *video_shape),
+            timesteps=pipeline.scheduler.timesteps,
+            cond_ids=torch.tensor([[1, 2, 3, 0]]),
+            cond_mask=torch.tensor([[1, 1, int(length == 3), 0]]),
+            uncond_ids=torch.tensor([[4, 0]]),
+            uncond_mask=torch.tensor([[1, 0]]),
+            guidance_scale=3.0,
+            shared_kwargs=shared,
+        )
+        expected = pipeline.diffuse(**inputs)
+        prepare.assert_not_called()
+        actual = pipeline.diffuse(**inputs, prompt_lengths=(length, 1))
+        assert prepare.call_count == (2 if mode == "prepared" else 0)
+        assert "prepared_text" not in shared
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        prepare.reset_mock()
+    if mode == "sea_cache":
+        assert model._hook_registry.get_hook(SeaCacheRootHook._HOOK_NAME).full_count == 4 * 2 * 2
+
+
+@pytest.mark.parametrize(
+    ("modality", "frames", "interval", "counts"),
+    [
+        ("image", 1, (0, 1000), [2, 2, 2, 2]),
+        ("video", 5, (0, 1000), [2, 2, 2, 2]),
+        ("image", 1, (1.25, 1.75), [1, 1]),
+        ("image", 1, (1, 1), [1, 2, 2]),
+    ],
+)
+def test_forward_prepares_cfg_text_only_on_npu(
+    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, mocker, monkeypatch, modality, frames, interval, counts
+) -> None:
+    pipeline = make_cosmos3_pipeline()
+    model = tiny_real_cosmos3_transformer
+    pipeline.transformer = model
+    pos, neg = torch.tensor([[1, 2, 3]]), torch.tensor([[4, 5]])
+    prompts = pos, torch.ones_like(pos), neg, torch.ones_like(neg)
+    mocker.patch.object(pipeline, "_format_and_tokenize_prompts", return_value=prompts)
+    params = make_sampling_params(
+        height=16,
+        width=16,
+        num_frames=frames,
+        num_inference_steps=2,
+        guidance_scale=3.0,
+        guidance_scale_provided=True,
+        extra_args={"guidance_interval": interval},
+    )
+    batch = make_request_batch({"prompt": "A robot", "modalities": [modality]}, params)
+    rope = mocker.spy(model, "_compute_rope_freqs")
+    decode = mocker.spy(pipeline, "_decode_latents")
+    latents = mocker.spy(pipeline, "_prepare_latents")
+    pipeline.forward(batch)
+    expected = decode.call_args.args[0]
+    assert all(call.kwargs.get("prepared_length") is None for call in rope.call_args_list)
+    rope.reset_mock()
+
+    observed = []
+    request, diffuse = model._prepare_gen_request, pipeline.diffuse
+    cpu = latents.spy_return
+
+    def observe(*args, **kwargs):
+        observed.append(rope.call_count)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "item", lambda self: pytest.fail("unexpected text length sync"))
+            return request(*args, **kwargs)
+
+    mocker.patch.object(model, "_prepare_gen_request", observe)
+    mocker.patch.object(pipeline, "_prepare_latents", return_value=Mock(shape=cpu.shape, device=Mock(type="npu")))
+    mocker.patch.object(pipeline, "diffuse", lambda *, latents, **kw: diffuse(latents=cpu, **kw))
+    pipeline.forward(batch)
+    actual = decode.call_args.args[0]
+    assert decode.call_count == 2
+    assert observed == counts
+    assert [c.kwargs["prepared_length"] for c in rope.call_args_list] == [3, 2][: max(counts)]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("session_state", [False, True])

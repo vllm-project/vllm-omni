@@ -93,27 +93,19 @@ def t3_to_s3gen_async_chunk(
     token; earlier tokens are never sent again.
 
     Tokens come from the request snapshot, never from ``multimodal_output``.
-    The scheduler-side transport hands over the full output history on every
-    call. The runner-side transport hands it over until the first chunk was
-    sent and from then on only the count and the last id, one call per
-    sampled token.
+    The runner provides full output history until the first chunk is sent,
+    then the token count and last ID for each sampled token.
 
     Per-request state is the two entries the transport frees when a request
     finishes or is aborted: ``request_payload[external_req_id]`` and
     ``code_prompt_token_ids[external_req_id]``.
 
     Args:
-        transfer_manager: The stage's transport, one of two classes with no
-            common type. Its connector's config holds the four ``codec_*``
-            settings of the deploy file.
+        transfer_manager: The runner data plane, with the deploy file's
+            four ``codec_*`` settings in its connector config.
         multimodal_output: The step's payload for the request, unused.
-        request: The transport's snapshot of the request, a different type
-            on each: ``external_req_id``, ``output_token_ids``,
-            ``output_token_count``, ``last_output_token_id`` (runner-side
-            only) and ``additional_information``.
-        is_finished: Whether the request ended. The scheduler-side transport
-            sets it on the call that brings the last token, the runner-side
-            one on a call of its own, also after an abort.
+        request: The runner's snapshot with token history and prompt metadata.
+        is_finished: True on the separate terminal call, including after abort.
 
     Returns:
         The chunk, or None when none is due. A finished request with nothing
@@ -204,11 +196,6 @@ def t3_to_s3gen_async_chunk(
         ),
         embed=state.pop("reference", None),
     )
-
-
-# The scheduler-side transport calls a processor on a step that has sampled
-# tokens but no tensor payload only when the processor asks for it.
-setattr(t3_to_s3gen_async_chunk, "requires_token_updates", True)
 
 
 def t3_to_s3gen(

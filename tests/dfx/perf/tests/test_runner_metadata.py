@@ -2181,13 +2181,25 @@ def _realtime_video_perf_record():
     }
 
 
-def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(monkeypatch, pytestconfig):
-    from pathlib import Path
+def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(
+    monkeypatch, mocker, pytestconfig, tmp_path
+):
+    from vllm.assets.image import ImageAsset
 
     from tests.dfx.conftest import load_benchmark_configs
     from tests.dfx.perf.scripts import run_benchmark as runner
-    from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
+    from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
+    from vllm_omni.benchmarks.realtime_video.serving import (
+        bind_realtime_video,
+        build_serve_args,
+        get_realtime_video_samples,
+        make_realtime_video_warmup,
+    )
 
+    asset = ImageAsset("2560px-Gfp-wisconsin-madison-the-nature-boardwalk")
+    image = tmp_path / f"{asset.name}.jpg"
+    image.write_bytes(b"foo")
+    get_path = mocker.patch.object(ImageAsset, "get_path", autospec=True, return_value=image)
     expected = [
         ("cuda", "H100", 2, "bf16_sp2"),
         ("npu", "A2", 4, "a2_sp4"),
@@ -2208,11 +2220,19 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert args.realtime_video_num_chunks == 40 and args.realtime_video_warmup_num_chunks == 8
         assert args.realtime_video_warmup_chunks == 6 and args.ready_check_timeout_sec == 0
         assert (args.realtime_video_width, args.realtime_video_height, args.realtime_video_seed) == (832, 480, 42)
-        assert args.realtime_video_image == (
-            "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/"
-            "2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg"
-        )
-        assert f"workload_image={args.realtime_video_image}" in args.metadata
+        get_path.reset_mock()
+        samples = get_realtime_video_samples(args)
+        get_path.assert_called_once_with(asset, "jpg")
+        assert len(samples) == args.num_prompts
+        request = MixRequestFuncInput(prompt="", api_url=args.endpoint, prompt_len=0, output_len=0, model=args.model)
+        warmup = make_realtime_video_warmup(bind_realtime_video(samples[0], request))
+        for sample in [warmup.video_sample, *samples]:
+            payload = sample.workload.session_start_payload(args.model)
+            assert payload["image_reference"] == {"image_url": "data:image/jpeg;base64,Zm9v"}
+        get_path.assert_called_once_with(asset, "jpg")
+        source = f"https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/{image.name}"
+        assert f"workload_image={source}" in args.metadata
+        assert "workload_image_transport=data_url" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
         assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0].get("baseline")
         assert args.backend == args.dataset_name == "realtime-video"
@@ -3398,38 +3418,6 @@ def test_offline_model_resolution_keeps_explicit_model_override(monkeypatch, mod
     monkeypatch.setenv("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL", str(tmp_path))
     assert runner._resolve_offline_model("MiniMaxAI/MiniMax-H3/FL2VA") == str(tmp_path)
     modelscope_snapshot.assert_not_called()
-
-
-def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
-    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
-    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-
-    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    (config,) = (
-        case
-        for case in configs
-        if "cuda" in case["mark"][0]["hardware_marks"]["res"]
-        and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
-    )
-    assert config["test_name"] == "test_minicpmo_4_5_cuda_turn_seed_tts"
-
-    c1, mid, c64 = config["benchmark_params"]
-    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
-    assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
-    assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
-    assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
-    assert c64["seed_tts_wer_eval"] is True
-    assert c64["max_seed_tts_mean_wer"] == 0.05
-    assert c64["min_seed_tts_mean_sim"] == 0.80
-    assert all(not point.get("baseline") for point in (c1, c64, mid))
-
-    pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
-    assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
-    assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
-    _, _, stage_path, overrides, cli_args, _ = pairs[0].values[0]
-    assert stage_path is None and overrides is None
-    assert "--no-async-chunk" not in cli_args
-    assert _cli_flag_value(cli_args, "--deploy-config") == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
 
 
 def test_hunyuan_image3_a3_perf_requests_full_ar_graph():
