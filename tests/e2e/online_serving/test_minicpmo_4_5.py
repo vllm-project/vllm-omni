@@ -3,8 +3,9 @@
 
 """E2E online tests for MiniCPM-o 4.5 multimodal input and audio/text output.
 
-Exercises async chunk streaming (``--async-chunk``) across separate Thinker,
-Talker, and Code2Wav stages.
+Exercises async chunk streaming (``--async-chunk``) on Ready/Merge, synchronous
+handoff (``--no-async-chunk``) on CUDA Weekly and NPU Nightly, and Turn / Talker-DSpark serving
+across separate Thinker, Talker, and Code2Wav stages.
 """
 
 import json
@@ -89,6 +90,26 @@ test_params = [
         id="async_chunk",
     ),
 ]
+
+# Deploy YAML defaults to ``async_chunk: true``; keep a weekly (``slow``)
+# synchronous handoff case on CUDA. NPU runs it nightly because it has no weekly job.
+no_async_chunk_params = [
+    pytest.param(
+        OmniServerParams(
+            model=_MODEL,
+            stage_config_path=get_deploy_config_path("minicpmo_4_5.yaml"),
+            use_stage_cli=False,
+            server_args=["--trust-remote-code", "--no-async-chunk"],
+        ),
+        id="default",
+        marks=pytest.mark.slow,
+    ),
+]
+
+# Reuse the Merge ``async_chunk`` server for ``advanced_model`` runs.
+long_form_and_isolation_params = [
+    pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model]) for p in test_params
+] + no_async_chunk_params
 
 turn_test_params = [
     pytest.param(
@@ -252,8 +273,6 @@ def get_system_prompt():
 def get_prompt(prompt_type: str = "text_only") -> str:
     prompts = {
         "text_only": "What is the capital of China? Answer in 20 words.",
-        "mix": "What is recited in the audio? What is in this image? Describe the video briefly.",
-        "text_image": "What color are the squares in this image?",
     }
     return prompts.get(prompt_type, prompts["text_only"])
 
@@ -282,32 +301,6 @@ def _read_prompt_selection_log(offset: int) -> str:
     with open(_PROMPT_SELECTION_LOG, "rb") as log_file:
         log_file.seek(offset)
         return log_file.read().decode("utf-8")
-
-
-@pytest.mark.full_model
-@pytest.mark.omni
-@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", test_params + turn_test_params, indirect=True)
-def test_text_to_audio_001(omni_server, openai_client) -> None:
-    """
-    Test text-only input generating text + audio output via OpenAI API.
-    This exercises Talker TTS region detection and the Code2Wav stage.
-    Deploy Setting: default single GPU
-    Input Modal: text
-    Output Modal: text + audio
-    Input Setting: stream=True
-    """
-    messages = dummy_messages_from_mix_data(system_prompt=get_system_prompt(), content_text=get_prompt())
-
-    request_config = {
-        "model": omni_server.model,
-        "messages": messages,
-        "stream": True,
-        "key_words": {"audio": ["Beijing"]},
-        "extra_body": _TTS_EXTRA_BODY,
-    }
-
-    openai_client.send_omni_request(request_config)
 
 
 # Merge selection (`-m 'advanced_model and cuda'`) reuses module-scoped
@@ -361,6 +354,7 @@ def test_text_to_audio_with_default_reference(omni_server, openai_client) -> Non
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_mix_to_text_audio_001(omni_server, openai_client) -> None:
     """
@@ -395,6 +389,74 @@ def test_mix_to_text_audio_001(omni_server, openai_client) -> None:
         "extra_body": _TTS_EXTRA_BODY,
     }
 
+    openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
+
+
+@pytest.mark.omni
+@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", long_form_and_isolation_params, indirect=True)
+def test_sequential_requests_independent(omni_server, openai_client) -> None:
+    """
+    Verify that sequential requests produce independent results and that the
+    second request does not receive the first request's audio or token state.
+    Deploy Setting: default single GPU (async_chunk or --no-async-chunk)
+    Input Modal: text (two different prompts)
+    Output Modal: text + audio (both)
+    """
+    messages_1 = dummy_messages_from_mix_data(
+        system_prompt=get_system_prompt(),
+        content_text="What is the capital of France?",
+    )
+    messages_2 = dummy_messages_from_mix_data(
+        system_prompt=get_system_prompt(),
+        content_text="What is the capital of China?",
+    )
+
+    openai_client.send_omni_request(
+        {
+            "model": omni_server.model,
+            "messages": messages_1,
+            "stream": True,
+            "extra_body": _TTS_EXTRA_BODY,
+        },
+        request_num=1,
+    )
+
+    openai_client.send_omni_request(
+        {
+            "model": omni_server.model,
+            "messages": messages_2,
+            "stream": True,
+            "key_words": {"text": ["Beijing"]},
+            "extra_body": _TTS_EXTRA_BODY,
+        },
+        request_num=1,
+    )
+
+
+@pytest.mark.omni
+@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", long_form_and_isolation_params, indirect=True)
+def test_text_to_audio_long_form_001(omni_server, openai_client) -> None:
+    """
+    Input Modal: text only (Chinese long-form generation prompt).
+    Output Modal: text, audio (default ``modalities``);
+    Input Setting: stream=True
+    """
+    messages = dummy_messages_from_mix_data(
+        system_prompt=get_system_prompt(),
+        content_text="帮我讲一个100字的故事.",
+    )
+
+    request_config = {
+        "model": omni_server.model,
+        "messages": messages,
+        "stream": True,
+        # Override the async_chunk server's _CI_DEPLOY limits (stage 0: 64, stage 1: 1024)
+        # so the 100-char Chinese story and its Talker codec stream are not truncated.
+        "sampling_params_list": [{"max_tokens": 512}, {"max_tokens": 4096}],
+        "extra_body": _TTS_EXTRA_BODY,
+    }
     openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
@@ -465,99 +527,3 @@ def test_text_to_audio_talker_dspark(omni_server, openai_client) -> None:
 @pytest.mark.parametrize("omni_server", talker_dspark_params, indirect=True)
 def test_text_to_text_talker_dspark(omni_server, openai_client) -> None:
     _check_text_to_text(omni_server, openai_client)
-
-
-@pytest.mark.full_model
-@pytest.mark.omni
-@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_audio_to_text_audio_001(omni_server, openai_client) -> None:
-    """
-    Test audio input generating text + audio output via OpenAI API.
-    Deploy Setting: default single GPU
-    Input Modal: text + audio
-    Output Modal: text + audio
-    Input Setting: stream=True
-    """
-    audio_data_url = f"data:audio/wav;base64,{generate_synthetic_audio(5, 1)['base64']}"
-    messages = dummy_messages_from_mix_data(
-        system_prompt=get_system_prompt(),
-        audio_data_url=audio_data_url,
-        content_text=get_prompt(),
-    )
-
-    request_config = {
-        "model": omni_server.model,
-        "messages": messages,
-        "stream": True,
-        "key_words": {"text": ["Beijing"]},
-        "modalities": ["text", "audio"],
-        "extra_body": _TTS_EXTRA_BODY,
-    }
-
-    openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
-
-
-@pytest.mark.full_model
-@pytest.mark.omni
-@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_image_to_text_audio_001(omni_server, openai_client) -> None:
-    """
-    Test image input generating text + audio output via OpenAI API.
-    Deploy Setting: default single GPU
-    Input Modal: text + image
-    Output Modal: text + audio
-    Input Setting: stream=True
-    """
-    image_data_url = f"data:image/jpeg;base64,{generate_synthetic_image(24, 24)['base64']}"
-    # Match the native image-chat layout explicitly; do not rely on the
-    # renderer moving media placeholders ahead of text.
-    messages = [
-        get_system_prompt(),
-        {
-            "role": "user",
-            "content": [
-                {"type": "image_url", "image_url": {"url": image_data_url}},
-                {"type": "text", "text": get_prompt("text_image")},
-            ],
-        },
-    ]
-
-    request_config = {
-        "model": omni_server.model,
-        "messages": messages,
-        "stream": True,
-        "extra_body": _TTS_EXTRA_BODY,
-    }
-
-    openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
-
-
-@pytest.mark.full_model
-@pytest.mark.omni
-@hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_video_to_text_audio_001(omni_server, openai_client) -> None:
-    """
-    Test video input generating text + audio output via OpenAI API.
-    Deploy Setting: default single GPU
-    Input Modal: text + video
-    Output Modal: text + audio
-    Input Setting: stream=True
-    """
-    video_data_url = f"data:video/mp4;base64,{generate_synthetic_video(24, 24, 20)['base64']}"
-    messages = dummy_messages_from_mix_data(
-        system_prompt=get_system_prompt(),
-        video_data_url=video_data_url,
-        content_text=get_prompt("mix"),
-    )
-
-    request_config = {
-        "model": omni_server.model,
-        "messages": messages,
-        "stream": True,
-        "extra_body": _TTS_EXTRA_BODY,
-    }
-
-    openai_client.send_omni_request(request_config, request_num=get_max_batch_size())

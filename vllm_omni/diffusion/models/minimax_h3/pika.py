@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from Pika-Labs/Pika-H3-Flex f961d7e (Apache-2.0), Copyright © 2026 Mellis, Inc.
-"""Pika H3 Flex six-step adapter contract for MiniMax-H3 Ref2VA serving.
+"""Pika H3 Flex six-step adapter contract for MiniMax-H3 Ref2VA and T2VA serving.
 
 :func:`read_pika_spec` and :func:`read_startup_pika_spec` recognise and validate an adapter directory by its
 ``manifest.json``, :func:`verify_pika_weights` checks its SHA-256 and :func:`mismatched_base_revision` compares the
@@ -49,7 +49,7 @@ PIKA_RENOISE_SEED_OFFSET = 1
 PIKA_AUGMENTATION_SEED_OFFSET = 7919
 PIKA_CONDITION_NOISE_AUG = 0.999
 PIKA_NUMERICS_POLICY = {"ref2va": "fp32_conditioning_v1", "fl2va": "bf16_conditioning_v1"}
-PIKA_SERVED_TASKS = frozenset({"ref2va"})
+PIKA_REQUEST_TASKS = {"ref2va": frozenset({"ref2va"}), "fl2va": frozenset({"t2va"})}
 PIKA_TIERS = (
     (480, 832 * 480),
     (544, 960 * 544),
@@ -109,6 +109,11 @@ class PikaSpec:
     denoise_steps: ClassVar[int] = len(PIKA_KNOTS) - 1
 
     @property
+    def conditioning_dtype(self) -> torch.dtype:
+        """Dtype visual conditions are rounded to: fp32 under ``fp32_conditioning_v1``, else BF16."""
+        return torch.float32 if self.numerics_policy == "fp32_conditioning_v1" else torch.bfloat16
+
+    @property
     def base_schedule(self) -> tuple[float, ...]:
         """Release knots as rectified-flow positions (``knot / 1000``), from 1.0 down to 0.0."""
         return tuple(knot / 1000 for knot in PIKA_KNOTS)
@@ -135,15 +140,21 @@ class PikaSpec:
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
         """Refuse a request the release does not serve.
 
-        The request must target ``self.task`` and leave sampling to the release: ``num_inference_steps``,
-        ``flow_shift`` and ``audio_flow_shift`` omitted or equal to the release values; no timesteps, sigmas,
-        sampler, request LoRA, regenerate, keep_steps or reference_resize_mode; one full-mode window without
-        continuation prompts, ``continue_from`` or ``continue_into``; native audio; no ``quality=high``; and one
+        The request must target a task the adapter serves (``PIKA_REQUEST_TASKS``: ``ref2va`` for ``ref2va/``,
+        ``t2va`` for ``fl2va/``) and leave sampling to the release: ``num_inference_steps``, ``flow_shift`` and
+        ``audio_flow_shift`` omitted or equal to the release values; no timesteps, sigmas, sampler, request LoRA,
+        regenerate, keep_steps or reference_resize_mode; one full-mode window without continuation prompts
+        (``continue_from`` and ``continue_into`` chain such windows); native audio; no ``quality=high``; and one
         output per request. Control, timeline guides, latent-mask edits and ``latent_refine`` are refused by the
-        pipeline, not here. Raises ``ValueError`` naming the field, or ``TypeError`` for a ``num_inference_steps``
-        of the wrong type.
+        pipeline, not here. Raises ``ValueError`` naming the field (for ``task=fl2va`` under ``fl2va/``, the
+        unported first/last-frame conditioning), or ``TypeError`` for a ``num_inference_steps`` of the wrong type.
         """
-        if task != self.task:
+        if task not in PIKA_REQUEST_TASKS[self.task]:
+            if self.task == "fl2va" and task == "fl2va":
+                raise ValueError(
+                    f"{self.name} fl2va adapter: first/last-frame conditioning (Pika i2va / l2va / fl2va) is not "
+                    "ported to vLLM-Omni yet; send task=t2va without images"
+                )
             raise ValueError(f"{self.name} {self.task} adapter cannot serve task={task}")
         steps = sampling.num_inference_steps
         if steps is not None and int(steps) != self.denoise_steps:
@@ -167,11 +178,9 @@ class PikaSpec:
         if resolve_long_video_mode(extra, task) != "full" or extra.get("continuation_prompts") is not None:
             raise ValueError(
                 f"{self.name} generates one window per request (no long_video_mode=continuation or "
-                "continuation_prompts; send long_video_mode=full with long_video)"
+                "continuation_prompts; send long_video_mode=full with long_video, or chain requests with "
+                "continue_from)"
             )
-        for key in ("continue_from", "continue_into"):
-            if extra.get(key) is not None:
-                raise ValueError(f"{self.name} serves single requests; {key} is not supported")
         if extra.get("audio_mode", "native") != "native":
             raise ValueError(f"{self.name} requires audio_mode=native")
         if extra.get("regenerate", False):
@@ -389,15 +398,22 @@ class PikaNoise(RenoiseNoiseSource):
         audio = self.audio(self.initial)
         return video, audio
 
-    def visual_anchor(self, rows: torch.Tensor, shapes: Sequence[Sequence[int]]) -> torch.Tensor:
+    def visual_anchor(
+        self,
+        rows: torch.Tensor,
+        shapes: Sequence[Sequence[int]],
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
         """Noise-augment packed visual condition rows at the release's fixed condition timestep.
 
-        ``shapes`` lists each condition's latent ``(T, H, W)`` in packed order; each block becomes
-        ``PIKA_CONDITION_NOISE_AUG * rows + (1 - PIKA_CONDITION_NOISE_AUG) * noise`` with noise from the
+        ``rows`` are first rounded to the required ``dtype`` (the spec's :attr:`PikaSpec.conditioning_dtype`) and
+        then computed in fp32. ``shapes`` lists each condition's latent ``(T, H, W)`` in packed order; each block
+        becomes ``PIKA_CONDITION_NOISE_AUG * rows + (1 - PIKA_CONDITION_NOISE_AUG) * noise`` with noise from the
         augmentation generator. Returns fp32 rows on this source's device; raises ``ValueError`` when ``shapes``
         cover fewer rows than ``rows`` holds.
         """
-        rows = rows.to(device=self.device, dtype=torch.float32)
+        rows = rows.to(device=self.device, dtype=dtype).float()
         output = []
         offset = 0
         t = PIKA_CONDITION_NOISE_AUG

@@ -43,7 +43,7 @@ def _resolve_flash_attention() -> Any:
 
 
 def _resolve_gdn_kernels(device: torch.device) -> tuple[Any, Any, str, str]:
-    """Select fastest available ``(causal_conv1d_fn, chunk_gated_delta_rule, conv_name, gdn_name)``."""
+    """Select the convolution and GDN backends for this device."""
     if device.type != "cuda":
         return None, qwen.torch_chunk_gated_delta_rule, "torch_conv1d", "torch_gdn"
 
@@ -58,42 +58,22 @@ def _resolve_gdn_kernels(device: torch.device) -> tuple[Any, Any, str, str]:
         except ImportError:
             pass
 
-    gdn_fn = getattr(qwen, "chunk_gated_delta_rule", None)
-    gdn_name = "transformers.chunk_gated_delta_rule" if gdn_fn is not None else ""
-    if gdn_fn is None:
-        try:
-            from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_gdn
-
-            gdn_fn = _fla_gdn
-            gdn_name = "fla.chunk_gated_delta_rule"
-        except ImportError:
-            pass
-    if gdn_fn is None:
-        for mod_path in (
-            "vllm.model_executor.layers.mamba.ops.fla.chunk",
-            "vllm.model_executor.layers.fla.ops",
-        ):
-            try:
-                mod = importlib.import_module(mod_path)
-                fn = getattr(mod, "chunk_gated_delta_rule", None)
-                if fn is not None:
-                    gdn_fn = fn
-                    gdn_name = f"{mod_path}.chunk_gated_delta_rule"
-                    break
-            except ImportError:
-                pass
-    if gdn_fn is None:
-        gdn_fn = qwen.torch_chunk_gated_delta_rule
-        gdn_name = "torch_gdn"
-
-    # Also patch module-level symbols on transformers' modeling_qwen3_5 when missing so
-    # non-refiner layers 0..17 benefit from the fused kernel too.
     if conv_fn is not None and getattr(qwen, "causal_conv1d_fn", None) is None:
         qwen.causal_conv1d_fn = conv_fn
-    if gdn_fn is not qwen.torch_chunk_gated_delta_rule and getattr(qwen, "chunk_gated_delta_rule", None) is None:
-        qwen.chunk_gated_delta_rule = gdn_fn
-
-    return conv_fn, gdn_fn, conv_name, gdn_name
+    for module in (
+        "fla.ops.gated_delta_rule",
+        "vllm.third_party.flash_linear_attention.ops.chunk",
+        "vllm.model_executor.layers.mamba.ops.fla.chunk",
+        "vllm.model_executor.layers.fla.ops",
+    ):
+        try:
+            kernel = getattr(importlib.import_module(module), "chunk_gated_delta_rule", None)
+        except ImportError:
+            continue
+        if callable(kernel):
+            name = "fla" if module == "fla.ops.gated_delta_rule" else module
+            return conv_fn, kernel, conv_name, f"{name}.chunk_gated_delta_rule"
+    return conv_fn, qwen.torch_chunk_gated_delta_rule, conv_name, "torch_gdn"
 
 
 def _load_refiner_buffers(layers: nn.ModuleList, state: dict[str, Tensor], bidirectional: bool) -> bool:
