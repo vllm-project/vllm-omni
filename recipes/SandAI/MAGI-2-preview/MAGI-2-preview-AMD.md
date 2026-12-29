@@ -27,8 +27,8 @@ The four-GPU 540p profiles of the L20X recipe were not run on ROCm.
 
 | Component | Version |
 | --- | --- |
-| Image | `rocm/vllm-omni:cd8e04ebe5da7bce9113536ccd406e62798ef27a` |
-| vLLM | `0.35.0` |
+| Image | `rocm/vllm-omni:85bf73ba1c9cd428ebe640201781e17fb92f39c1` |
+| vLLM | `0.36.0` |
 | PyTorch | `2.13.0+rocm10.0.0` (HIP 7.15) |
 | Triton | `3.8.0` |
 | AITER | `0.1.28.post1` |
@@ -36,6 +36,21 @@ The four-GPU 540p profiles of the L20X recipe were not run on ROCm.
 
 Download the checkpoint as described in
 [Prepare the checkpoint](./MAGI-2-preview-L20X.md#prepare-the-checkpoint).
+
+The image above was built before the ROCm layers of this recipe. With an image
+that does not include them, run a checkout that does: start the container from
+the checkout root and put it ahead of the installed package.
+
+```bash
+docker run --rm -it --device /dev/kfd --device /dev/dri --group-add video \
+  --ipc=host --security-opt seccomp=unconfined \
+  -v "$PWD":/workspace/vllm-omni -v "$MAGI2_CKPT_ROOT":/models/MAGI-2-preview \
+  -e PYTHONPATH=/workspace/vllm-omni -e MAGI2_CKPT_ROOT=/models/MAGI-2-preview \
+  -w /workspace/vllm-omni --entrypoint bash \
+  rocm/vllm-omni:85bf73ba1c9cd428ebe640201781e17fb92f39c1
+```
+
+Run the commands below inside that container.
 
 ## Offline generation
 
@@ -66,19 +81,23 @@ A 272p result contains 125 448x256 frames at 12.5 fps, 10.0 s, and a stereo
 
 ## Validated output
 
-All runs used the command above on one MI325X with checkpoint revision
-`2dea51b64db47ee5b4402d36fd90829a0c58913b`, seed 42 and the default
-`MAGI2_DETERMINISTIC=0`.
+All runs used the command above on one MI325X in the image above, with
+checkpoint revision `2dea51b64db47ee5b4402d36fd90829a0c58913b`, seed 42 and the
+default `MAGI2_DETERMINISTIC=0`. "Reference layers" is `main` at `85bf73ba1`,
+before the ROCm layers.
 
-| Steps | Runs | End-to-end time | Peak reserved memory | Output |
-| ---: | ---: | --- | --- | --- |
-| 4 | 3 | 62.0–62.2 s | 49.5 GiB | 125 frames, 448x256, 12.5 fps, 10.0 s; stereo 44.1 kHz audio, 10.0 s |
-| 100 | 2 | 473.7–473.9 s | 49.5 GiB | Same contract; the two runs decode to identical video |
+| Steps | Layers | Runs | End-to-end time | Output |
+| ---: | --- | ---: | --- | --- |
+| 4 | ROCm | 3 | median 76.4 s (73.3–96.2 s) | 125 frames, 448x256, 12.5 fps, 10.0 s; stereo 44.1 kHz audio, 10.0 s |
+| 4 | Reference | 3 | median 158.4 s (157.3–165.8 s) | Same contract |
+| 100 | ROCm | 1 | 482.3 s | Same contract |
 
 End-to-end time includes text encoding and decoding and excludes model
-loading. The 100-step output shows the prompted fox walking through snow in
-front of pine branches. With the reference ROCm layers the same 4-step and
-100-step runs take 146–152 s and 2705 s.
+loading. Sampled device memory peaked at about 52 GiB in these runs. The
+100-step output shows the prompted fox walking through snow in front of pine
+branches. At 4 steps both layer sets give a mostly dark picture with a strip of
+snow, so use 4 steps only to check timing. Because the AITER and Triton kernels
+are not deterministic by default, two runs of the same command differ slightly.
 
 Not run on ROCm: I2VA, the four-GPU 540p profiles, online serving, Cache-DiT,
 and distributed layerwise offload.
