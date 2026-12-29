@@ -83,6 +83,26 @@ def test_npu_pool_uses_camem_allocator(mocker: MockerFixture, mock_gpu_worker):
     allocator.use_memory_pool.assert_called_once_with(tag="weights")
 
 
+@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
+def test_non_npu_pool_uses_generic_allocator(mocker: MockerFixture, mock_gpu_worker, device_type: str):
+    mocker.patch(
+        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.device_type",
+        device_type,
+    )
+    mock_gpu_worker.od_config.enable_sleep_mode = True
+    mock_gpu_worker._owns_sleep_pool = False
+    allocator = mocker.Mock()
+    allocator.get_current_usage.return_value = 0
+    allocator.use_memory_pool = mocker.MagicMock()
+    mocker.patch("vllm.device_allocator.get_mem_allocator_instance", return_value=allocator)
+
+    with mock_gpu_worker._maybe_get_memory_pool_context("weights"):
+        pass
+
+    allocator.get_current_usage.assert_called_once_with()
+    allocator.use_memory_pool.assert_called_once_with(tag="weights")
+
+
 class TestDiffusionWorkerSleep:
     """Test DiffusionWorker.sleep method."""
 
