@@ -1726,6 +1726,14 @@ class OpenAIFullDuplexConnection:
         except asyncio.CancelledError:
             cancelled = True
         finally:
+            # Generation is over; only generator cleanup and the closing
+            # events remain. Mark the response as closing *before* awaiting
+            # generator cleanup: aclose() may suspend, and a response.cancel
+            # landing in that window must not cancel the task and drop the
+            # finished item from the conversation (#12880). A genuine
+            # mid-generation cancel has already raised (cancelled=True), so
+            # it still takes the normal cancelled-response teardown.
+            active.closing = True
             aclose = getattr(gen, "aclose", None)
             if aclose is not None:
                 try:
@@ -1733,11 +1741,6 @@ class OpenAIFullDuplexConnection:
                 except Exception:
                     logger.debug("Error closing generator for %s", active.request_id, exc_info=True)
 
-        # Generation is over; everything below only *sends* the closing
-        # events. Mark the response as closing so a response.cancel that
-        # lands in this window does not cancel the task and drop the
-        # finished item from the conversation (#12880).
-        active.closing = True
         if self._response_cancel_event.is_set():
             cancelled = True
 
