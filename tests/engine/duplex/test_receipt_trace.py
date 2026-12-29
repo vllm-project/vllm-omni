@@ -7,13 +7,13 @@ import pytest
 from tests.engine.duplex import test_session_runner as runner_harness
 from tests.engine.duplex.test_input_clock import _append, _clock, _plugin, _progress
 from vllm_omni.engine.duplex.session.input_clock import InputClock, ReceiptTrace
-from vllm_omni.protocol.duplex.events import InputUnitDone
+from vllm_omni.protocol.duplex.events import DuplexEvent, InputUnitDone
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def _receipt_clock():
-    events = []
+    events: list[DuplexEvent] = []
     clock = InputClock(
         session_id="s", emit=events.extend, plugin=_plugin(), runtime_config=dict, clock=lambda: 0.0, receipts_only=True
     )
@@ -86,7 +86,7 @@ def test_receipts_are_unchanged_without_an_observer(zero_duration_between):
 
 def test_an_input_clocked_session_produces_no_trace():
     clock, sent = _clock()
-    rows = []
+    rows: list[ReceiptTrace] = []
     clock.on_receipt_trace = rows.append
     _append(clock)
     _progress(clock, stage_id=0, decision="listen")
@@ -97,7 +97,7 @@ def test_an_input_clocked_session_produces_no_trace():
 @pytest.mark.asyncio
 async def test_the_runner_binds_each_sessions_own_id(monkeypatch):
     harnesses = {}
-    rows = {"a": [], "b": []}
+    rows: dict[str, list[ReceiptTrace]] = {"a": [], "b": []}
     try:
         for session_id in rows:
             monkeypatch.setattr(runner_harness, "SESSION_ID", session_id)
@@ -122,7 +122,7 @@ async def test_the_runner_binds_each_sessions_own_id(monkeypatch):
 def test_traces_join_append_mappings_by_unit_seq_in_either_order(receipt_first):
     """The seq of the trace is the one ``new_unit`` handed to the append, so a lost mapping shifts nothing."""
     clock, _ = _receipt_clock()
-    traces = []
+    traces: list[ReceiptTrace] = []
     clock.on_receipt_trace = traces.append
     mappings = {}
     for chunk in ("chunk-1", None, "chunk-3"):
