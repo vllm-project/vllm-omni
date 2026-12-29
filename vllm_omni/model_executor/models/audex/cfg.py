@@ -40,7 +40,7 @@ from vllm_omni.model_executor.models.common.cfg_pairing import (
     apply_cfg_patches,
     cfg_patches_applied,
 )
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
+from vllm_omni.worker.omni_sampler import OmniSampler
 
 logger = init_logger(__name__)
 

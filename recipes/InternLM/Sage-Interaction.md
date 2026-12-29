@@ -7,7 +7,7 @@
 - Vendor: InternLM (Shanghai AI Laboratory)
 - Model: [`internlm/Sage-Interaction`](https://huggingface.co/internlm/Sage-Interaction) (also mirrored at `Shanghai_AI_Laboratory/Sage-Interaction` on ModelScope)
 - Task: Full-duplex streaming audio-video dialogue with 24 kHz mono speech output and native asynchronous task delegation (`<|delegate|>`)
-- Mode: Online full-duplex serving over `/v1/realtime?duplex=1` (alias `/v1/duplex`) on the three-stage MRv2 pipeline (Thinker -> Talker -> Code2Wav)
+- Mode: Online full-duplex serving over `/v1/realtime?duplex=1` on the three-stage MRv2 pipeline (Thinker -> Talker -> Code2Wav)
 - Maintainer: Community
 
 ## When to use this recipe

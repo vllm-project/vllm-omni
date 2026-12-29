@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Ban dangerous / policy-violating imports unless a file is allowlisted.
+"""Check forbidden imports and shared-model portability rules.
 
 Ported from vllm/tools/pre_commit/check_forbidden_imports.py. Existing
 vllm_omni/ usages are grandfathered; add a path to the matching
 allowed_files set only after a security/policy review.
 """
 
+import ast
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import regex as re
+from shared_model_checks import check_shared_models
+
+_VENDOR_MODULES = {"torch_npu", "vllm_ascend"}
 
 # Hub entry points that must go through the vLLM-tagged repo_utils helpers.
 _HF_NAMES = (
@@ -221,11 +226,25 @@ def check_file(path: str) -> int:
     return return_code
 
 
+def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
+    tree = ast.parse(source, filename=path)
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            modules = {alias.name.partition(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            modules = {(node.module or "").partition(".")[0]}
+        else:
+            continue
+        for module in sorted(modules & _VENDOR_MODULES):
+            yield node.lineno, module, (f"Load {module} through platform dispatch or a vendor-specific backend.")
+
+
 def main():
+    paths = [_normalize_path(path) for path in sys.argv[1:]]
     returncode = 0
-    for path in sys.argv[1:]:
+    for path in paths:
         returncode |= check_file(path)
-    return returncode
+    return returncode | check_shared_models(paths, _shared_model_findings)
 
 
 def test_regex():

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
 import logging
 import sys
 import weakref
@@ -15,7 +16,7 @@ from vllm.platforms import current_platform
 
 import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs as wrapper_module
 from tests.helpers.cudnn import ieee_cudnn_fp32
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.hifigan import (
     HiFTGenerator,
 )
@@ -28,8 +29,9 @@ from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
     BatchedToken2Wav,
     _trim_streaming_cache,
 )
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
+pytestmark = pytest.mark.core_model
 
 
 class _F0Predictor(nn.Module):
@@ -69,6 +71,7 @@ def _small_hift() -> HiFTGenerator:
     return hift.eval().cuda()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_hift_graph_replay_matches_eager_for_uncached_and_cached_shapes() -> None:
     torch.manual_seed(0)
@@ -101,6 +104,7 @@ def test_hift_graph_replay_matches_eager_for_uncached_and_cached_shapes() -> Non
             torch.testing.assert_close(actual_source, expected_source, rtol=1e-4, atol=1e-5)
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @torch.inference_mode()
 def test_exact_continuation_key_replays_without_padding() -> None:
@@ -162,6 +166,7 @@ def test_exact_continuation_key_replays_without_padding() -> None:
     assert wrapper._width_pad_target(3, 0) is None
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @torch.inference_mode()
 def test_hift_capture_primes_every_replay_batch_before_live_requests():
@@ -233,6 +238,7 @@ def _fake_wrapper(monkeypatch: pytest.MonkeyPatch) -> HiFTGraphWrapper:
     return wrapper
 
 
+@pytest.mark.cpu
 def test_unseen_shape_is_lazily_captured(monkeypatch: pytest.MonkeyPatch) -> None:
     wrapper = _fake_wrapper(monkeypatch)
     speech, source = wrapper.replay(torch.randn(1, 80, 7), torch.zeros(1, 1, 0))
@@ -244,6 +250,7 @@ def test_unseen_shape_is_lazily_captured(monkeypatch: pytest.MonkeyPatch) -> Non
     wrapper.decode_fn.assert_not_called()
 
 
+@pytest.mark.cpu
 def test_lazy_capture_limit_falls_back_to_eager(monkeypatch: pytest.MonkeyPatch) -> None:
     wrapper = _fake_wrapper(monkeypatch)
     wrapper.lazy_graph_count = wrapper.max_lazy_graphs
@@ -259,6 +266,41 @@ def test_lazy_capture_limit_falls_back_to_eager(monkeypatch: pytest.MonkeyPatch)
     assert wrapper._eager_fallbacks == {(1, 9, 0): 1}
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("batch,tail", [(19, 4), (32, 16)])
+def test_hift_burst_reuses_captured_batches(monkeypatch, batch, tail):
+    monkeypatch.setattr(torch.version, "hip", None)
+    wrapper = _fake_wrapper(monkeypatch)
+    wrapper.device = torch.device("cuda")
+    wrapper.capture_batch_sizes = [1, 2, 4, 8, 16]
+    wrapper.graph = {(b, 7, 0): _FakeGraph() for b in wrapper.capture_batch_sizes}
+    rows = torch.arange(batch).reshape(batch, 1, 1)
+    replay = Mock(side_effect=lambda key, mel, src: (mel, src))
+    wrapper._replay_key = replay
+    speech, source = wrapper._replay_frames(rows, rows + 1, 7, 0, batch)
+    assert [call.args[0][0] for call in replay.call_args_list] == [16, tail]
+    torch.testing.assert_close(speech, rows)
+    torch.testing.assert_close(source, rows + 1)
+    wrapper.decode_fn.assert_not_called()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("batch", "missing"), [(19, 16), (19, 4), (33, None)])
+def test_hift_burst_falls_back_before_replay(monkeypatch, batch, missing):
+    monkeypatch.setattr(torch.version, "hip", None)
+    wrapper = _fake_wrapper(monkeypatch)
+    wrapper.device = torch.device("cuda")
+    wrapper.capture_batch_sizes = [1, 2, 4, 8, 16]
+    wrapper.graph = {(b, 7, 0): _FakeGraph() for b in wrapper.capture_batch_sizes if b != missing}
+    wrapper._replay_key = Mock()
+    mel = torch.zeros(batch, 80, 7)
+    source = torch.zeros(batch, 1, 0)
+    wrapper._replay_frames(mel, source, 7, 0, batch)
+    wrapper._replay_key.assert_not_called()
+    wrapper.decode_fn.assert_called_once_with(mel, source)
+
+
+@pytest.mark.cpu
 def test_eager_fallbacks_are_counted_by_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bucket-miss and unsupported-batch eager fallbacks are counted per shape.
 
@@ -278,6 +320,7 @@ def test_eager_fallbacks_are_counted_by_shape(monkeypatch: pytest.MonkeyPatch) -
     wrapper._capture.assert_not_called()
 
 
+@pytest.mark.cpu
 def test_eager_fallback_census_is_logged_on_the_summary_boundary(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -299,6 +342,7 @@ def test_eager_fallback_census_is_logged_on_the_summary_boundary(
     assert "(100 total)" in census[0].getMessage()
 
 
+@pytest.mark.cpu
 def test_padded_replay_fallback_is_counted_under_the_request_width(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -318,6 +362,7 @@ def test_padded_replay_fallback_is_counted_under_the_request_width(
     assert wrapper._eager_fallbacks == {(1, 11, 0): 1}
 
 
+@pytest.mark.cpu
 def test_multibatch_serial_replay_with_batch1_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     wrapper = _fake_wrapper(monkeypatch)
     # 3-batch input with only batch size 1 supported
@@ -332,6 +377,38 @@ def test_multibatch_serial_replay_with_batch1_graph(monkeypatch: pytest.MonkeyPa
     wrapper.decode_fn.assert_not_called()
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("size", [17, 25, 32])
+def test_oversized_hift_batch_reuses_only_existing_graphs(monkeypatch, size):
+    wrapper = _fake_wrapper(monkeypatch)
+    wrapper.device = torch.device("cuda")
+    wrapper.capture_batch_sizes = [1, 2, 4, 8, 16]
+    wrapper.max_serial_batch = 4
+    mel = torch.arange(size).float().reshape(size, 1, 1).expand(-1, 1, 7)
+    cache = torch.empty(size, 1, 0)
+    tail = next(b for b in wrapper.capture_batch_sizes if b >= size - 16)
+    first, second = (16, 7, 0), (tail, 7, 0)
+    seen = []
+
+    def replay(key, inputs, sources):
+        seen.append(key)
+        return inputs[:, 0, 0].clone(), inputs[:, :, :1].clone()
+
+    wrapper._replay_key = replay
+    wrapper.graph = {key: object() for key in (first, second)}
+    speech, source = wrapper._replay_frames(mel, cache, 7, 0, size)
+    assert seen == [first, second]
+    torch.testing.assert_close(speech, mel[:, 0, 0])
+    torch.testing.assert_close(source, mel[:, :, :1])
+    seen.clear()
+    del wrapper.graph[second]
+    wrapper._replay_frames(mel, cache, 7, 0, size)
+    assert not seen
+    wrapper.decode_fn.assert_called_once_with(mel, cache)
+    wrapper._capture.assert_not_called()
+
+
+@pytest.mark.cpu
 def test_hift_replay_clears_padding_and_preserves_previous_outputs(monkeypatch):
     wrapper = _fake_wrapper(monkeypatch)
     key = (4, 7, 8)
@@ -435,6 +512,7 @@ def _cfm_inputs(
     return estimator_input, time_emb, cnn_cache, att_cache, cnn_out, att_out
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_graph_replay_matches_eager_for_uncached_and_cached_shapes(
     monkeypatch: pytest.MonkeyPatch,
@@ -478,6 +556,7 @@ def test_cfm_graph_replay_matches_eager_for_uncached_and_cached_shapes(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_capture_keeps_the_real_mask(monkeypatch: pytest.MonkeyPatch) -> None:
     """Static buffers must be built from the real inputs, mask included.
@@ -509,7 +588,8 @@ def test_cfm_capture_keeps_the_real_mask(monkeypatch: pytest.MonkeyPatch) -> Non
     wrapper._flush()
 
 
-def test_importing_wrapper_does_not_resolve_platform() -> None:
+@pytest.mark.cpu
+def test_importing_wrapper_does_not_resolve_platform(monkeypatch) -> None:
     """Importing this module must not build the OmniPlatform singleton.
 
     The NPU platform's ``__init__`` patches Code2Wav, which imports
@@ -525,14 +605,13 @@ def test_importing_wrapper_does_not_resolve_platform() -> None:
 
     name = "vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs"
     importlib.import_module(name)
-    saved = platforms_module._current_omni_platform
-    try:
-        del sys.modules[name]
-        platforms_module._current_omni_platform = None
+    package = importlib.import_module(name.rsplit(".", 1)[0])
+    with monkeypatch.context() as patch:
+        patch.delattr(package, "graphs")
+        patch.delitem(sys.modules, name)
+        patch.setattr(platforms_module, "_current_omni_platform", None)
         importlib.import_module(name)
         assert platforms_module._current_omni_platform is None
-    finally:
-        platforms_module._current_omni_platform = saved
 
 
 def _cfm_mock_wrapper(monkeypatch: pytest.MonkeyPatch, *, max_graphs: int = 1) -> CFMGraphWrapper:
@@ -550,6 +629,7 @@ def _cfm_mock_wrapper(monkeypatch: pytest.MonkeyPatch, *, max_graphs: int = 1) -
     return wrapper
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_unseen_shape_is_lazily_captured(monkeypatch: pytest.MonkeyPatch) -> None:
     wrapper = _cfm_mock_wrapper(monkeypatch)
@@ -561,6 +641,7 @@ def test_cfm_unseen_shape_is_lazily_captured(monkeypatch: pytest.MonkeyPatch) ->
     wrapper.graph_fn.assert_called_once()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_returning_no_entry_falls_back_to_eager(monkeypatch: pytest.MonkeyPatch) -> None:
     """A capture that yields no entry must still serve the request eagerly.
@@ -578,6 +659,7 @@ def test_cfm_returning_no_entry_falls_back_to_eager(monkeypatch: pytest.MonkeyPa
     assert wrapper._stats["eager"] == 1
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_capture_failure_disables_further_capture(monkeypatch: pytest.MonkeyPatch) -> None:
     """A real capture failure must stop the wrapper capturing for good.
@@ -609,6 +691,7 @@ def test_cfm_capture_failure_disables_further_capture(monkeypatch: pytest.Monkey
     assert wrapper._stats["eager"] == 2
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_unsupported_dtype_eagers_only_that_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """A key that cannot round-trip is a property of one shape, not of the GPU.
@@ -649,6 +732,7 @@ def test_cfm_unsupported_dtype_eagers_only_that_shape(monkeypatch: pytest.Monkey
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_hift_replay_survives_a_cfm_generation_flush(monkeypatch: pytest.MonkeyPatch) -> None:
     """Retiring a CFM generation must not disturb the vocoder.
@@ -698,6 +782,7 @@ def test_hift_replay_survives_a_cfm_generation_flush(monkeypatch: pytest.MonkeyP
     cfm._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_cache_flushes_whole_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     """A full cache is retired all at once, never one graph at a time.
@@ -743,6 +828,7 @@ def test_cfm_cache_flushes_whole_generation(monkeypatch: pytest.MonkeyPatch) -> 
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_cfm_none_cache_parity_between_graph_and_eager(
     monkeypatch: pytest.MonkeyPatch,
@@ -948,6 +1034,7 @@ def _eager_solve_euler(
     return cur_x[:, :, :mel_frames], torch.stack(next_cnns), torch.stack(next_atts)
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_whole_euler_graph_replay_matches_eager_for_uncached_and_cached_shapes(
     monkeypatch: pytest.MonkeyPatch,
@@ -1014,6 +1101,7 @@ def test_whole_euler_graph_replay_matches_eager_for_uncached_and_cached_shapes(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_whole_euler_graph_with_padding_matches_eager(
     monkeypatch: pytest.MonkeyPatch,
@@ -1080,6 +1168,7 @@ def test_whole_euler_graph_with_padding_matches_eager(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_whole_euler_graph_boundary_enforces_budget_and_falls_back_to_eager(
     monkeypatch: pytest.MonkeyPatch,
@@ -1129,6 +1218,7 @@ def test_whole_euler_graph_boundary_enforces_budget_and_falls_back_to_eager(
     assert wrapper._stats["captures"] == 2
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_whole_euler_precapture_enforces_budget_boundary(
     monkeypatch: pytest.MonkeyPatch,
@@ -1177,6 +1267,7 @@ def test_whole_euler_precapture_enforces_budget_boundary(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_whole_euler_slot_entry_enforces_budget_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: torch.cuda.graph_pool_handle())
@@ -1221,6 +1312,7 @@ def test_whole_euler_slot_entry_enforces_budget_boundary(monkeypatch: pytest.Mon
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_whole_euler_arena_cleaned_when_first_capture_fails(
     monkeypatch: pytest.MonkeyPatch,
@@ -1257,6 +1349,7 @@ def test_whole_euler_arena_cleaned_when_first_capture_fails(
     assert not wrapper.arena._buffers
 
 
+@pytest.mark.cpu
 @pytest.mark.parametrize(
     ("micro", "pad_max_rows", "plans"),
     [
@@ -1293,6 +1386,7 @@ def test_whole_euler_plan_groups_uses_power_of_two_graph_batches(
         assert sum(rows for _, rows in plan) == batch_size
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 @pytest.mark.parametrize(("pad_max_rows", "graph_batches"), [(1, {4}), (0, {1, 2})])
 def test_whole_euler_multibatch_remainder_replay(
@@ -1338,6 +1432,7 @@ def test_whole_euler_multibatch_remainder_replay(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_hierarchical_microbatch_b4_and_b8(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = torch.cuda.graph_pool_handle()
@@ -1454,6 +1549,7 @@ def test_whole_euler_hierarchical_microbatch_b4_and_b8(monkeypatch: pytest.Monke
     wrapper_16._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_same_bucket_different_padding_hits_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = torch.cuda.graph_pool_handle()
@@ -1519,6 +1615,7 @@ def test_whole_euler_same_bucket_different_padding_hits_cache(monkeypatch: pytes
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_mask_presence_does_not_split_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """#7416 fills static buffers every replay; mask presence is data, not a key."""
@@ -1570,6 +1667,7 @@ def test_whole_euler_mask_presence_does_not_split_key(monkeypatch: pytest.Monkey
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_query_capture_bucket_reuses_decode_widths(monkeypatch: pytest.MonkeyPatch) -> None:
     """Same capture grid as _cfm_pad_frames, but 64 so 16/32/48/64 share one graph."""
@@ -1613,6 +1711,7 @@ def test_whole_euler_query_capture_bucket_reuses_decode_widths(monkeypatch: pyte
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_max_serial_batch_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = torch.cuda.graph_pool_handle()
@@ -1667,6 +1766,7 @@ def test_whole_euler_max_serial_batch_dispatch(monkeypatch: pytest.MonkeyPatch) 
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_cfm_step_graph_captures_distinct_batch_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Step-level CFM keys by tensor signature (upstream #7416): a larger CFG batch is another shape."""
@@ -1688,6 +1788,7 @@ def test_cfm_step_graph_captures_distinct_batch_shapes(monkeypatch: pytest.Monke
     wrapper._flush()
 
 
+@pytest.mark.cpu
 def test_zero_padded_cnn_cache_clears_every_timestep_of_a_whole_euler_cache() -> None:
     # Whole-Euler keeps every timestep's CNN cache as (n_timesteps, depth, 2B, C, W)
     # and hands the helper a block-first view of it.
@@ -1702,6 +1803,7 @@ def test_zero_padded_cnn_cache_clears_every_timestep_of_a_whole_euler_cache() ->
     torch.testing.assert_close(cache, expected)
 
 
+@pytest.mark.cpu
 def test_euler_step_applies_cfg_guidance() -> None:
     torch.manual_seed(42)
     B, C, T = 2, 8, 16
@@ -1718,6 +1820,7 @@ def test_euler_step_applies_cfg_guidance() -> None:
     torch.testing.assert_close(actual, expected)
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_execution_arena_buffer_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = torch.cuda.graph_pool_handle()
@@ -1796,6 +1899,7 @@ def _split_cfg_rows(stacked: torch.Tensor, batch_size: int, cfg_axis: int = 2) -
     ]
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_graphs_share_one_attention_storage(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every offset and batch size reads and writes prefix views of one storage, not a copy each."""
@@ -1850,8 +1954,8 @@ def _fail_first_staging_clone(monkeypatch, arena, failures):
         failures.append("clone")
         raise torch.OutOfMemoryError("simulated input clone OOM")
 
-    def stage(*args):
-        x = get_x(*args)
+    def stage(*args, **kwargs):
+        x = get_x(*args, **kwargs)
         if not failures:
             x.clone = fail
         return x
@@ -1859,6 +1963,7 @@ def _fail_first_staging_clone(monkeypatch, arena, failures):
     monkeypatch.setattr(arena, "get_x_staging", stage)
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 @pytest.mark.parametrize(
     "oom_at",
@@ -1976,6 +2081,7 @@ def test_whole_euler_storage_growth_retires_the_graphs_on_the_old_storage(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_per_request_rows_match_stacked(monkeypatch: pytest.MonkeyPatch) -> None:
     """Per-request cache in/out (with the streaming trim) equals the stacked path, row for row."""
@@ -2116,6 +2222,7 @@ class _RealAttentionCausalConvDiT(nn.Module):
         return x
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_real_attention_causal_conv_parity_across_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
     pool = torch.cuda.graph_pool_handle()
@@ -2314,6 +2421,7 @@ def with_ieee_cudnn_fp32():
         yield
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_query_bucket_keeps_current_first_cache_layout(
     monkeypatch: pytest.MonkeyPatch, with_ieee_cudnn_fp32
@@ -2404,6 +2512,7 @@ def _whole_euler_token2wav():
     return _MockToken2Wav()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_skipped_when_trt_stepper_configured() -> None:
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
@@ -2442,6 +2551,7 @@ def test_whole_euler_skipped_when_trt_stepper_configured() -> None:
     assert mock_stepper.step.call_count == adapter.n_timesteps
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_disabled_via_serving_config() -> None:
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
@@ -2492,6 +2602,7 @@ def _tiny_upstream_dit() -> nn.Module:
     return estimator.eval().cuda()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("slots", [False, True], ids=["arena", "slots"])
 @torch.no_grad()
@@ -2538,6 +2649,7 @@ def _ragged_mask(lengths: list[int], width: int, offset: int) -> torch.Tensor:
     return valid.unsqueeze(2) & torch.cat((current, old), dim=2)
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_ragged_rows_match_per_row_exact_solves(
     monkeypatch: pytest.MonkeyPatch, with_ieee_cudnn_fp32
@@ -2611,6 +2723,7 @@ def test_whole_euler_ragged_rows_match_per_row_exact_solves(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_mixed_histories_match_independent_streams(
     monkeypatch: pytest.MonkeyPatch, with_ieee_cudnn_fp32
@@ -2685,6 +2798,7 @@ def test_whole_euler_mixed_histories_match_independent_streams(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_mixed_prompts_reuse_caches_after_streaming_trim(
     monkeypatch: pytest.MonkeyPatch, with_ieee_cudnn_fp32
@@ -2772,6 +2886,7 @@ def test_whole_euler_mixed_prompts_reuse_caches_after_streaming_trim(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_padded_ragged_replay_after_a_wider_replay(
     monkeypatch: pytest.MonkeyPatch, with_ieee_cudnn_fp32
@@ -2824,6 +2939,7 @@ def test_whole_euler_padded_ragged_replay_after_a_wider_replay(
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for graph capture")
 def test_whole_euler_request_caches_grow_and_update_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
     """A request's cache is allocated once, with room for the steady length, then updated in place.
@@ -2870,6 +2986,7 @@ def test_whole_euler_request_caches_grow_and_update_in_place(monkeypatch: pytest
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_whole_euler_reclaims_reserve_between_groups(monkeypatch: pytest.MonkeyPatch) -> None:
     """A later group's staging OOM must release the first graph before retrying."""
@@ -2909,6 +3026,7 @@ def test_whole_euler_reclaims_reserve_between_groups(monkeypatch: pytest.MonkeyP
     wrapper._flush()
 
 
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.parametrize("fail", [False, True])
 def test_vocoder_restores_tf32_policy(fail, monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.watchdog import Code2WavWatchdog
@@ -2941,12 +3059,14 @@ def test_vocoder_restores_tf32_policy(fail, monkeypatch):
     assert torch.backends.cuda.matmul.allow_tf32 == previous
 
 
+@pytest.mark.cpu
 def test_pack_att_cache_passes_the_cold_start_placeholder_through() -> None:
     placeholder = [None, None, None]
     assert wrapper_module._pack_att_cache(None) is None
     assert wrapper_module._pack_att_cache(placeholder) is placeholder
 
 
+@pytest.mark.cpu
 def test_pack_att_cache_lays_the_kv_halves_side_by_side() -> None:
     split = torch.arange(2 * 2 * 3 * 4 * 5 * 6, dtype=torch.float32).reshape(2, 2, 3, 4, 5, 6)
     packed = wrapper_module._pack_att_cache(split)
@@ -2955,6 +3075,7 @@ def test_pack_att_cache_lays_the_kv_halves_side_by_side() -> None:
     assert torch.equal(packed[..., 6:], split[:, 1])
 
 
+@pytest.mark.cpu
 def test_unpack_att_cache_round_trips_the_split_halves() -> None:
     split = torch.randn(2, 2, 3, 4, 5, 6)
     packed = wrapper_module._packed_att_buffer(split)
@@ -2965,13 +3086,393 @@ def test_unpack_att_cache_round_trips_the_split_halves() -> None:
     assert torch.equal(restored, split)
 
 
+@pytest.mark.cpu
 @pytest.mark.parametrize("rank", [4, 5, 7])
 def test_pack_att_cache_rejects_a_non_split_rank(rank: int) -> None:
     with pytest.raises(ValueError, match="split K/V cache"):
         wrapper_module._pack_att_cache(torch.zeros(tuple(range(2, 2 + rank))))
 
 
+@pytest.mark.cpu
 def test_pack_att_cache_rejects_a_partially_filled_placeholder() -> None:
     split = torch.zeros(2, 2, 3, 4, 5, 6)
     with pytest.raises(TypeError):
         wrapper_module._pack_att_cache([None, split])
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("prefix,suffix,initial", [(7, 3, 4), (5, 2, 7), (1, 1, 1)])
+def test_streaming_attention_history_matches_dense_trim(prefix, suffix, initial):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import StreamingAttCache
+
+    expected = torch.randn(2, 2, 2, 2, 2, initial, 4)
+    prompt = expected.clone()
+    ring = StreamingAttCache(prompt, (prefix, suffix))
+    pointer = ring.storage.data_ptr()
+    for count in (1, 3, 2, 10, 4, 4, 1):
+        current = torch.randn(*expected.shape[:-2], count, expected.shape[-1])
+        expected = torch.cat((current, expected), dim=-2)
+        if expected.shape[-2] > prefix + suffix:
+            expected = torch.cat((expected[..., :prefix, :], expected[..., -suffix:, :]), dim=-2)
+        ring.prepend(current)
+        current.zero_()
+        assert ring.shape == expected.shape
+        assert ring.storage.data_ptr() == pointer
+        assert ring.storage.shape[-2] == prefix + suffix
+        torch.testing.assert_close(ring.materialize(), expected)
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
+def test_prompt_rows_share_only_immutable_attention_history(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache, StreamingAttCache
+
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    wrapper = WholeEulerCFMGraphWrapper(
+        estimator=_tiny_upstream_dit(),
+        n_timesteps=2,
+        max_graphs=16,
+        ragged_body=BatchedToken2Wav._blocks_forward_chunk_ragged,
+    )
+    prompt = _whole_euler_chunk(2, 12)
+    _, _, stacked = wrapper.replay(**prompt, cnn_cache=None, att_cache=None)
+    _, cnn, initial = wrapper.replay(**prompt, cnn_cache=None, att_cache=None, prompt_rows=True, att_keep=(12, 4))
+    for row, expected in zip(initial, _split_cfg_rows(stacked, 2, cfg_axis=3), strict=True):
+        torch.testing.assert_close(row, expected, rtol=0, atol=0)
+        assert row.untyped_storage().nbytes() == row.numel() * row.element_size()
+    saved = initial[0].clone()
+    histories = [initial[0], initial[0]]
+    for step in range(4):
+        current = _whole_euler_chunk(2, 2)
+        dense = [h if isinstance(h, torch.Tensor) else h.materialize() for h in histories]
+        expected = wrapper.replay(**current, cnn_cache=cnn, att_cache=[v.clone() for v in dense], att_keep=(12, 4))
+        result = wrapper.replay(
+            **current,
+            cnn_cache=cnn,
+            att_cache=histories,
+            att_keep=(12, 4),
+            discard_history=[False, False],
+        )
+        output, cnn, histories = result
+        torch.testing.assert_close(output, expected[0], rtol=0, atol=0)
+        torch.testing.assert_close(cnn, expected[1], rtol=0, atol=0)
+        for row, reference in zip(histories, expected[2], strict=True):
+            assert isinstance(row, PromptBackedAttCache if step < 2 else StreamingAttCache)
+            torch.testing.assert_close(row.materialize(), reference, rtol=0, atol=0)
+        torch.testing.assert_close(initial[0], saved, rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA streams")
+def test_parallel_hift_resblocks_replay_in_original_sum_order():
+    from torch import nn
+
+    from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.hifigan import HiFTGenerator
+
+    model = HiFTGenerator.__new__(HiFTGenerator)
+    nn.Module.__init__(model)
+    model.num_kernels = 3
+    model.resblocks = nn.ModuleList([nn.Conv1d(8, 8, 3, padding=1) for _ in range(6)]).cuda().eval()
+    x = torch.randn(4, 8, 128, device="cuda")
+    model.enable_parallel_cuda_resblocks(x.device)
+
+    def reference():
+        return (model.resblocks[3](x) + model.resblocks[4](x) + model.resblocks[5](x)) / model.num_kernels
+
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            model._parallel_resblocks(1, x, model._resblock_streams), reference(), rtol=0, atol=0
+        )
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = model._parallel_resblocks(1, x, model._resblock_streams)
+        for factor in (-2, 0.25):
+            x.mul_(factor)
+            graph.replay()
+            torch.testing.assert_close(result, reference(), rtol=0, atol=0)
+
+
+def _fp16_whole_euler_options(monkeypatch, **overrides):
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+    return {
+        "estimator": _tiny_upstream_dit().half(),
+        "n_timesteps": 2,
+        "att_cache_dtype": torch.float16,
+        "ragged_body": BatchedToken2Wav._blocks_forward_chunk_ragged,
+        **overrides,
+    }
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+@pytest.mark.parametrize("insufficient_memory", [False, True])
+def test_parallel_cfm_groups_own_graph_buffers_and_keep_order(monkeypatch, insufficient_memory):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
+
+    options = _fp16_whole_euler_options(monkeypatch, max_graphs=6, micro_batch_size=2)
+    par = WholeEulerCFMGraphWrapper(**options)
+    if insufficient_memory:
+        original = par._new_companion
+
+        def allocate():
+            if len(par._companions) == 2:
+                raise torch.OutOfMemoryError("simulated private arena exhaustion")
+            return original()
+
+        monkeypatch.setattr(par, "_new_companion", allocate)
+    seq = WholeEulerCFMGraphWrapper(**options)
+    monkeypatch.setattr(seq, "_parallel_entry", lambda *a, **k: None)
+    histories = [None, None]
+    cnns = [None, None]
+    for i, width in enumerate((10, 4, 4, 6, 4, 4)):
+        chunk = {k: v.half() for k, v in _whole_euler_chunk(8, width).items()}
+        results = []
+        for n, wrapper in enumerate((seq, par)):
+            result = wrapper.replay(
+                **chunk,
+                cnn_cache=cnns[n],
+                att_cache=histories[n],
+                att_keep=(10, 4),
+                prompt_rows=(i == 0),
+                discard_history=[False] * 8 if i else None,
+            )
+            assert result is not None
+            mel, cnns[n], histories[n] = result
+            results.append((mel, cnns[n], _materialize_att_rows(histories[n])))
+        torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+        assert par.stats_snapshot()["cache_size"] <= options["max_graphs"]
+        assert all(len(peer._cache) <= 1 for peer in par._companions)
+        if i == 1:
+            assert len(par._companions) == (2 if insufficient_memory else 3)
+            assert all(peer._cache for peer in par._companions)
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+def test_ragged_microbatch_width_preserves_valid_mel_and_successor_state(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
+
+    options = _fp16_whole_euler_options(monkeypatch, query_bucket_frames=(4, 8), micro_batch_size=2, max_graphs=24)
+    wrappers = [WholeEulerCFMGraphWrapper(**options) for _ in range(2)]
+    first = {k: v.half() for k, v in _whole_euler_chunk(6, 8).items()}
+    states = [wrapper.replay(**first, cnn_cache=None, att_cache=None, prompt_rows=True) for wrapper in wrappers]
+    for lengths in ([4, 3, 7, 6, 2, 3], [6, 5, 2, 4, 4, 2]):
+        width = max(lengths)
+        inputs = {k: v.half() for k, v in _whole_euler_chunk(6, width).items()}
+        out = []
+        for i, wrapper in enumerate(wrappers):
+            _, cnn, old = states[i]
+            offsets = [row.shape[-2] for row in old]
+            q = torch.arange(width, device="cuda")[None, :] < torch.tensor(lengths * 2, device="cuda")[:, None]
+            k = torch.arange(max(offsets), device="cuda")[None, :] < torch.tensor(offsets * 2, device="cuda")[:, None]
+            mask = q[:, :, None] & torch.cat((q, k), 1)[:, None]
+            states[i] = wrapper.replay(
+                **inputs,
+                cnn_cache=cnn,
+                att_cache=old,
+                att_keep=(8, 6),
+                valid_lengths=lengths,
+                attn_mask=mask,
+                discard_history=[False] * 6,
+                trim_masked_queries=bool(i),
+            )
+            mel, cnn, history = states[i]
+            out.append(
+                ([mel[row, :, :n].clone() for row, n in enumerate(lengths)], cnn, _materialize_att_rows(history))
+            )
+        torch.testing.assert_close(out[0], out[1], rtol=0.002, atol=0.003)
+    assert any(key[2] == 4 for key in wrappers[1]._cache)
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+@pytest.mark.parametrize("rows", [5, 6, 9])
+def test_short_group_overlaps_full_groups_without_reordering(monkeypatch, rows):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _materialize_att_rows
+
+    options = _fp16_whole_euler_options(monkeypatch, micro_batch_size=4, max_graphs=24)
+    serial, parallel = (WholeEulerCFMGraphWrapper(**options) for _ in range(2))
+    monkeypatch.setattr(serial, "_parallel_entry", lambda *args, **kwargs: [])
+    previous = [(None, None), (None, None)]
+    for step, width in enumerate((8, 4, 4)):
+        inputs = {k: v.half() for k, v in _whole_euler_chunk(rows, width).items()}
+        snapshots = []
+        for index, wrapper in enumerate((serial, parallel)):
+            cnn, history = previous[index]
+            mel, cnn, history = wrapper.replay(
+                **inputs,
+                cnn_cache=cnn,
+                att_cache=history,
+                att_keep=(8, 4),
+                prompt_rows=step == 0,
+                discard_history=[False] * rows if step else None,
+            )
+            previous[index] = cnn, history
+            snapshots.append((mel.clone(), cnn.clone(), _materialize_att_rows(history)))
+        torch.testing.assert_close(*snapshots, rtol=0, atol=0)
+    assert parallel._stats["peak_secondary_streams"] == rows // 4
+    assert all(key[1] == 4 for peer in parallel._companions for key in peer._cache)
+
+
+class _StaleGraphOwner:
+    """A reference cycle that owns a captured graph, like a model's graph cache."""
+
+    def __init__(self, graph: torch.cuda.CUDAGraph) -> None:
+        self.graph = graph
+        self.cycle = self
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_whole_euler_capture_pauses_gc_before_finalizing_stale_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for #12265: automatic GC must not free a graph owner during capture.
+
+    Keeps a stale graph outside a cycle until the captured body drops it, so
+    only cyclic GC can destroy it while the new capture is in flight, and
+    churns ordinary Python allocations under a low GC threshold.
+    """
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+
+    gc.collect()
+    stale_static = torch.zeros(4, device="cuda")
+    stale_graph = torch.cuda.CUDAGraph()
+    with pause_gc_during_capture(), torch.cuda.graph(stale_graph):
+        stale_static.add_(1)
+    stale_holder = [stale_graph]
+    del stale_graph
+
+    injected: list[weakref.ReferenceType[_StaleGraphOwner]] = []
+    gc_enabled_during_capture: list[bool] = []
+
+    estimator = _WholeEulerDiT().eval().cuda()
+    original_forward = estimator.blocks_forward_chunk
+
+    def blocks_forward_chunk(*args, **kwargs):
+        if torch.cuda.is_current_stream_capturing() and not injected:
+            gc_enabled_during_capture.append(gc.isenabled())
+            graph = stale_holder.pop()
+            owner = _StaleGraphOwner(graph)
+            injected.append(weakref.ref(owner))
+            del owner, graph
+            churn: list[list[object]] = [[] for _ in range(32)]
+            del churn
+        return original_forward(*args, **kwargs)
+
+    monkeypatch.setattr(estimator, "blocks_forward_chunk", blocks_forward_chunk)
+    wrapper = WholeEulerCFMGraphWrapper(estimator=estimator, n_timesteps=10, max_graphs=16)
+
+    x = torch.randn(2, 4, 10, device="cuda")
+    mu = torch.randn(2, 4, 10, device="cuda")
+    speakers = torch.randn(2, 4, device="cuda")
+    cond = torch.randn(2, 4, 10, device="cuda")
+    mu_cfg = torch.cat((mu, torch.zeros_like(mu)), dim=0)
+    speakers_cfg = torch.cat((speakers, torch.zeros_like(speakers)), dim=0)
+    cond_cfg = torch.cat((cond, torch.zeros_like(cond)), dim=0)
+
+    was_enabled = gc.isenabled()
+    previous_threshold = gc.get_threshold()
+    collections_during_capture: list[int] = []
+
+    def record_collection(phase: str, info: dict) -> None:
+        if phase == "start" and torch.cuda.is_current_stream_capturing():
+            collections_during_capture.append(info["generation"])
+
+    gc.collect()
+    try:
+        gc.enable()
+        gc.set_threshold(1, 1, 1)
+        gc.callbacks.append(record_collection)
+        result = wrapper.replay(
+            x=x,
+            mu_cfg=mu_cfg,
+            speakers_cfg=speakers_cfg,
+            cond_cfg=cond_cfg,
+            cnn_cache=None,
+            att_cache=None,
+            attn_mask=None,
+        )
+        gc_enabled_after_replay = gc.isenabled()
+    finally:
+        if record_collection in gc.callbacks:
+            gc.callbacks.remove(record_collection)
+        gc.set_threshold(*previous_threshold)
+        (gc.enable if was_enabled else gc.disable)()
+        gc.collect()
+    torch.accelerator.synchronize()
+
+    assert result is not None
+    assert wrapper.enabled
+    assert wrapper._stats["captures"] == 1
+    assert len(injected) == 1
+    assert gc_enabled_during_capture == [False]
+    assert gc_enabled_after_replay
+    assert collections_during_capture == []
+    assert injected[0]() is None
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_hift_and_cfm_capture_pause_gc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HiFTGraphWrapper and CFMGraphWrapper pause automatic GC during capture and restore it."""
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+
+    hift = _small_hift()
+    token2wav = SimpleNamespace(
+        hift=hift,
+        flow=SimpleNamespace(
+            encoder=SimpleNamespace(pre_lookahead_layer=SimpleNamespace(pre_lookahead_len=3)),
+            token_mel_ratio=2,
+        ),
+        mel_cache_len=2,
+        source_cache_len=960,
+    )
+    hift_wrapper = HiFTGraphWrapper(
+        token2wav,
+        connector_config={"codec_chunk_frames": 2, "codec_left_context_frames": 3},
+        capture_batch_sizes=[1],
+    )
+    hift_gc_during: list[bool] = []
+    original_hift_graph_fn = hift_wrapper.graph_fn
+
+    def observed_hift_graph_fn(*args, **kwargs):
+        if torch.cuda.is_current_stream_capturing():
+            hift_gc_during.append(gc.isenabled())
+        return original_hift_graph_fn(*args, **kwargs)
+
+    hift_wrapper.graph_fn = observed_hift_graph_fn
+
+    estimator = _MiniDiT().eval().cuda()
+    cfm_gc_during: list[bool] = []
+    original_cfm_forward = estimator.blocks_forward_chunk
+
+    def observed_cfm_forward(*args, **kwargs):
+        if torch.cuda.is_current_stream_capturing():
+            cfm_gc_during.append(gc.isenabled())
+        return original_cfm_forward(*args, **kwargs)
+
+    cfm_wrapper = CFMGraphWrapper(graph_fn=estimator.blocks_forward_chunk, max_graphs=4)
+    cfm_wrapper.graph_fn = observed_cfm_forward
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    try:
+        gc.enable()
+        hift_wrapper._capture(1, 4, 0)
+        hift_gc_after = gc.isenabled()
+
+        with torch.inference_mode():
+            cfm_result = cfm_wrapper.replay(*_cfm_inputs(2, 10, 0))
+        cfm_gc_after = gc.isenabled()
+    finally:
+        cfm_wrapper._flush()
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert hift_gc_during == [False]
+    assert hift_gc_after
+    assert cfm_result is not None
+    assert cfm_gc_during == [False]
+    assert cfm_gc_after

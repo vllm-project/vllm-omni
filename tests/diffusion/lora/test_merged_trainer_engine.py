@@ -841,6 +841,7 @@ def test_trainer_http_client_start_failure_never_aborts_other_session(
             resp = requests.Response()
             resp.url = url
             if path == "init_weight_transfer_engine":
+                assert json is not None
                 worker.init_weight_transfer_engine(json["init_info"])
                 resp.status_code = 200
                 resp._content = b'{"message":"ok"}'
@@ -1167,6 +1168,7 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
     from types import SimpleNamespace
 
     import requests
+    from vllm.lora import lora_model
 
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
     from vllm_omni.lora.weight_transfer import OmniHTTPWeightSyncClient
@@ -1175,6 +1177,7 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
     for mod in (linear, parameter):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
         monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(lora_model, "PIN_MEMORY", False)
 
     def _expected_merged(base_weight: torch.Tensor, lora_a: torch.Tensor, lora_b: torch.Tensor) -> torch.Tensor:
         expected = base_weight.detach().clone()
@@ -1200,6 +1203,10 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
         )
         worker_engine.lora_manager = manager
         monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+        replaced_weights: list[torch.Tensor] = []
+
+        def record_replaced_weights() -> None:
+            replaced_weights.append(model.transformer.gate_up.weight.detach().clone())
 
         if worker_kind == "diffusion":
             worker = object.__new__(DiffusionWorker)
@@ -1217,7 +1224,8 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
             worker.model_runner = SimpleNamespace(
                 get_model=lambda: model,
                 extensible_kv_cache=None,
-                reset_lora_state=lambda: None,
+                reset_lora_state=record_replaced_weights,
+                on_target_weights_replaced=record_replaced_weights,
             )
 
         exported: dict[bytes, torch.Tensor] = {}
@@ -1236,7 +1244,7 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
         monkeypatch.setattr(IPCWeightTransferEngine, "receive_weights", fake_receive)
 
         fault_armed = {"armed": False}
-        delivered_start_id = {"id": None}
+        delivered_start_id: dict[str, str | None] = {"id": None}
 
         if not client_has_abort_method:
             import json
@@ -1273,6 +1281,7 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
                 return resp
 
             monkeypatch.setattr(requests, "post", fake_post)
+            monkeypatch.delattr(OmniHTTPWeightSyncClient, "abort_weight_update")
             client: Any = OmniHTTPWeightSyncClient("http://127.0.0.1:8000")
             expected_exc: type[BaseException] = requests.exceptions.ReadTimeout
         else:
@@ -1341,6 +1350,9 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
         trainer.send_weights()
         assert manager.list_adapters() == [10]
         torch.testing.assert_close(model.transformer.gate_up.weight, expected_10, rtol=0, atol=0)
+        if worker_kind == "ar":
+            assert len(replaced_weights) == 1
+            torch.testing.assert_close(replaced_weights[0], expected_10, rtol=0, atol=0)
 
         # Next attempt delivers start_weight_update(update_id=...) to worker, then loses the reply.
         source.update(
@@ -1361,6 +1373,7 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
         assert worker_engine._update_id is None
         if worker_kind == "ar":
             assert worker.has_incomplete_weight_update() is False
+            assert len(replaced_weights) == 1
         assert manager.list_adapters() == [10]
         torch.testing.assert_close(model.transformer.gate_up.weight, expected_10, rtol=0, atol=0)
 
@@ -1370,6 +1383,9 @@ def test_trainer_recovers_lost_start_reply_with_update_id(
         assert manager.list_adapters() == [11]
         torch.testing.assert_close(model.transformer.gate_up.weight, expected_11, rtol=0, atol=0)
         torch.testing.assert_close(model.transformer.gate_up.weight[6:], base[6:], rtol=0, atol=0)
+        if worker_kind == "ar":
+            assert len(replaced_weights) == 2
+            torch.testing.assert_close(replaced_weights[1], expected_11, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("worker_kind", ["diffusion", "ar"])
@@ -1446,6 +1462,7 @@ def test_trainer_mismatched_update_id_preserves_other_session(
             path = url.rsplit("/", 1)[-1]
             resp = requests.Response()
             resp.url = url
+            assert json is not None
             if path == "init_weight_transfer_engine":
                 worker.init_weight_transfer_engine(json["init_info"])
                 resp.status_code = 200
@@ -1462,6 +1479,10 @@ def test_trainer_mismatched_update_id_preserves_other_session(
                     resp._content = str(exc).encode("utf-8")
                     return resp
                 raise AssertionError("start_weight_update_with_id should have raised already active")
+            if path == "abort_weight_update":
+                assert worker.abort_weight_update(update_id=json["update_id"]) is False
+                resp.status_code = 409
+                return resp
             if path == "update_weights":
                 try:
                     worker.update_weights(json["update_info"])

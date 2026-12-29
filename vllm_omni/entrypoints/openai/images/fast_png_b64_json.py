@@ -1,18 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Parallel Stored PNG + Base64 JSON streaming encoder for ``/v1/images/generations``.
+"""Build stored PNG bands and a JSON envelope without a second full Base64 copy.
 
-Encodes uncompressed (zlib level 0) 8-bit L/RGB/RGBA ``PIL.Image.Image`` outputs
-directly into 3-byte-aligned RFC 1951 Stored PNG + Base64 chunks across the shared
-fork-safe PNG thread pool, combining per-band Adler-32 checksums algebraically in
-O(1) and framing the JSON response around cryptographic sentinel placeholders
-serialized from ``ImageGenerationResponse`` via ``orjson``.
-
-Each non-final band's IDAT chunk is aligned to a multiple of 3 bytes using at
-most two 5-byte empty stored deflate blocks (``\\x00\\x00\\x00\\xff\\xff``),
-eliminating trailing ``=`` Base64 padding between bands so workers can Base64-
-encode independently and stream directly without allocating a full-image UTF-8
-string or re-serializing multi-megabyte base64 payloads through Pydantic/JSON.
+All encoded chunks are ready before the HTTP response starts. The working set
+still grows with the input and the complete encoded payload.
 """
 
 from __future__ import annotations
@@ -22,8 +13,10 @@ import secrets
 import struct
 import zlib
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Any
 
+import anyio
 import numpy as np
 import pybase64
 from PIL import Image
@@ -32,6 +25,7 @@ from vllm_omni.entrypoints.openai.image_api_utils import (
     _PNG_THREADS,
     _STORED_BLOCK,
     _UNCOMPRESSED_PNG_MODES,
+    _png_compress_level,
     _png_pool,
 )
 from vllm_omni.entrypoints.openai.protocol.images import ImageData, ImageGenerationResponse
@@ -43,6 +37,7 @@ except ImportError:
 
 _ADLER_BASE = 65521
 DEFAULT_STREAM_MIN_RAW_BYTES = 8 << 20
+_PNG_RESPONSE_LIMITER = anyio.CapacityLimiter(_PNG_THREADS)
 _EMPTY_STORED_BLOCK = b"\x00\x00\x00\xff\xff"
 _IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -62,14 +57,13 @@ def can_use_fast_png_b64(
     images: Sequence[Image.Image],
     *,
     output_format: str = "png",
-    output_compression: int = 100,
+    output_compression: int | None = 100,
     min_raw_bytes: int = 0,
 ) -> bool:
     """Return True iff uncompressed Stored PNG streaming is protocol-exact for all images."""
-    if output_format.lower() != "png":
+    if output_format.lower() != "png" or output_compression is None:
         return False
-    compress_level = max(0, min(9, 9 - int(output_compression) // 11))
-    if compress_level != 0 or not images:
+    if _png_compress_level(output_compression) != 0 or not images:
         return False
     total_raw_bytes = 0
     for img in images:
@@ -245,15 +239,15 @@ def build_image_json_response_chunks(
     sentinel_strs = [f"__VLLM_OMNI_B64_{nonce}_{i}__" for i in range(n)]
     sentinels = [s.encode("ascii") for s in sentinel_strs]
 
-    w0, h0 = images[0].size
-    resolved_size = size if size is not None else f"{w0}x{h0}"
-    envelope = ImageGenerationResponse(
-        created=int(created),
-        data=[ImageData(b64_json=sentinel_strs[i], revised_prompt=None) for i in range(n)],
-        output_format=output_format,
-        size=resolved_size,
-        metrics=dict(metrics) if metrics is not None else None,
-    ).model_dump(mode="json")
+    fields: dict[str, Any] = {
+        "created": created,
+        "data": [ImageData(b64_json=marker, revised_prompt=None) for marker in sentinel_strs],
+        "output_format": output_format,
+        "metrics": metrics,
+    }
+    if size is not None:
+        fields["size"] = size
+    envelope = ImageGenerationResponse(**fields).model_dump(mode="json")
     parts = _serialize_envelope_parts(envelope, sentinels)
     threads = n_threads if n_threads is not None and n_threads > 0 else _PNG_THREADS
 
@@ -267,3 +261,27 @@ def build_image_json_response_chunks(
         chunks.append(parts[-1])
     total_len = sum(len(c) for c in chunks)
     return chunks, total_len
+
+
+async def encode_image_response(
+    images: Sequence[Image.Image],
+    *,
+    created: int,
+    output_format: str,
+    size: str | None,
+    metrics: Mapping[str, Any] | None,
+) -> tuple[list[bytes], int]:
+    """Bound image encoding separately from the event loop's default executor.
+
+    Cancellation can skip a queued request. Already-running native work finishes
+    before the worker releases its slot.
+    """
+    encode = partial(
+        build_image_json_response_chunks,
+        images,
+        created=created,
+        output_format=output_format,
+        size=size,
+        metrics=metrics,
+    )
+    return await anyio.to_thread.run_sync(encode, limiter=_PNG_RESPONSE_LIMITER)

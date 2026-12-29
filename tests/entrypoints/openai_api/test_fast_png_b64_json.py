@@ -102,6 +102,7 @@ def test_single_image_bit_exact_roundtrip(h: int, w: int, ch: int, mode: str):
     chunks, total_len = fast_png.build_image_json_response_chunks(
         [img],
         created=1765123456,
+        size=f"{w}x{h}",
         metrics=metrics,
         n_threads=4,
     )
@@ -128,6 +129,7 @@ def test_multi_image_and_nonce_sentinel_uniqueness():
     chunks, total_len = fast_png.build_image_json_response_chunks(
         [im1, im2],
         created=1765000000,
+        size="256x256",
         metrics=metrics,
         n_threads=4,
     )
@@ -146,11 +148,13 @@ def test_stdlib_json_fallback_without_orjson(monkeypatch: pytest.MonkeyPatch):
     arr = rng.integers(0, 256, size=(129, 131, 3), dtype=np.uint8)
     img = Image.fromarray(arr, mode="RGB")
     chunks, total_len = fast_png.build_image_json_response_chunks([img], created=1765000001, n_threads=4)
-    _decode_and_check(chunks, total_len, [(arr, "RGB")], {"created": 1765000001, "size": "131x129"})
+    _decode_and_check(chunks, total_len, [(arr, "RGB")], {"created": 1765000001, "size": None})
 
 
 def test_guards_and_min_raw_bytes_threshold():
     small = Image.new("RGB", (64, 64))
+    assert fast_png.can_use_fast_png_b64([small]) is True
+    assert fast_png.can_use_fast_png_b64([small], output_compression=None) is False
     assert fast_png.can_use_fast_png_b64([small], output_format="png", output_compression=100) is True
     assert fast_png.can_use_fast_png_b64([small], output_format="png", output_compression=99) is True
     assert fast_png.can_use_fast_png_b64([small], output_format="png", output_compression=80) is False
@@ -204,12 +208,13 @@ async def test_build_image_generation_response_threshold_and_route(monkeypatch: 
     small_img = Image.fromarray(rng.integers(0, 256, size=(128, 128, 3), dtype=np.uint8), mode="RGB")
     large_arr = rng.integers(0, 256, size=(2048, 2048, 3), dtype=np.uint8)
     large_img = Image.fromarray(large_arr, mode="RGB")
-    req = ImageGenerationRequest(prompt="test", output_format="png", output_compression=100)
+    req = ImageGenerationRequest(prompt="test")
 
     small_resp = await api_server._build_image_generation_response(
         images=[small_img], request=req, stage_durations={"s0": 1.0}, peak_memory_mb=100.0
     )
     assert isinstance(small_resp, ImageGenerationResponse)
+    assert small_resp.size == "128x128"
 
     stream_resp = await api_server._build_image_generation_response(
         images=[large_img], request=req, stage_durations={"s0": 1.0}, peak_memory_mb=100.0
@@ -273,7 +278,7 @@ async def test_build_image_generation_response_threshold_and_route(monkeypatch: 
     client = TestClient(app)
     http_resp = client.post(
         "/v1/images/generations",
-        json={"prompt": "a large canvas", "output_format": "png", "output_compression": 100},
+        json={"prompt": "a large canvas"},
     )
     assert http_resp.status_code == 200
     assert http_resp.headers["content-type"] == "application/json"

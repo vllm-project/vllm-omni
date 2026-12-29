@@ -350,7 +350,7 @@ class ChunkedVideoMP4Session:
     silent entry), so a caller with several outputs per prompt repeats a
     request's waveform across its entries. ``batch_frames`` coalesces transfers
     for producers that publish finer than a transfer is worth; ``crop`` trims
-    the decoder's padding to the requested output size, and ``skip_frames``
+    the decoder's padding to the requested size from row ``crop_top``. ``skip_frames``
     drops leading frames a producer decodes only as context. ``transfer_slots`` sets
     how many chunks may be in flight to the host at once, while
     ``max_pending_bytes`` bounds their combined uint8 payload size.
@@ -367,6 +367,7 @@ class ChunkedVideoMP4Session:
         max_pending: int = 2,
         video_codec_options: dict[str, str] | None = None,
         crop: tuple[int, int] | None = None,
+        crop_top: int = 0,
         transfer_slots: int = 2,
         max_pending_bytes: int | None = _DEFAULT_MAX_PENDING_BYTES,
         skip_frames: int = 0,
@@ -384,6 +385,9 @@ class ChunkedVideoMP4Session:
         self._batch_frames = batch_frames
         self._max_pending = max_pending
         self._video_codec_options = video_codec_options
+        if crop_top < 0 or (crop_top and crop is None):
+            raise ValueError("crop_top must be non-negative and requires a crop size")
+        self._crop_top = crop_top
         self._crop = crop
         self._skip_frames = skip_frames
         self._transfer_slots = transfer_slots
@@ -427,7 +431,7 @@ class ChunkedVideoMP4Session:
         """Queue one committed ``BCTHW`` chunk."""
         if self._crop is not None:
             height, width = self._crop
-            chunk = chunk[..., :height, :width]
+            chunk = chunk[..., self._crop_top : self._crop_top + height, :width]
         if self._skip_frames:
             skipped = min(self._skip_frames, int(chunk.shape[2]))
             self._skip_frames -= skipped

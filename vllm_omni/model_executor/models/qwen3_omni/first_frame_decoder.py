@@ -42,9 +42,12 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
         """Load the checkpoint's ``code2wav.*`` weights as the Code2Wav stage does."""
         # Captured kernels reference the old Snake buffers by address.
         self.release()
+        if hasattr(self.code2wav, "disable_time_major_conv"):
+            self.code2wav.disable_time_major_conv()
         loaded = self.code2wav.load_weights(weights)
         if hasattr(self.code2wav, "precompute_snake_caches"):
             self.code2wav.precompute_snake_caches()
+        self.code2wav.enable_time_major_conv()
         return loaded
 
     @torch.inference_mode()

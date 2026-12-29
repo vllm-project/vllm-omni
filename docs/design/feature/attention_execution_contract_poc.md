@@ -119,7 +119,7 @@ because Dynamo cannot trace AITER's Python dispatch; `rocm_dense` still reports
 | --- | --- | --- |
 | Dense | `npu_dense` | `rocm_dense` |
 | Padding mask | `npu_masked`: expand the key mask to `[B, 1, Q, K]` | `rocm_masked_varlen`: unpad, call varlen attention, then restore rows |
-| Packed inputs | Opt-in `[real, pad]` contract; choose varlen or prefix-KV slicing from the environment | Forward complete packed-document boundaries to varlen attention |
+| Packed inputs | Slice K/V for a validated mask-free padding suffix with `fused_attn_score`, or for explicit Laser. Other accepted packings use varlen. | Forward complete packed-document boundaries to varlen attention |
 | Incomplete packing | Rebuild a mask when possible; otherwise reject before the kernel | Shared CUDA-like normalization rejects incomplete metadata |
 | Unpublished mask semantics | Route to the masked wrapper | Keep resolution runtime-dependent without reading mask values |
 
@@ -147,7 +147,7 @@ library, and compiler versions, then validate the corresponding rows above:
    including unequal Q/K lengths. Compare valid query rows; do not assume both
    platforms define padded-query outputs identically.
 2. Compare packed outputs with separate per-document references. On NPU, cover
-   both varlen and laser prefix-slicing modes, plus mask reconstruction and the
+   varlen, dense and Laser prefix slicing, mask reconstruction and the
    missing-mask error. A padding fallback does not establish multi-document
    isolation. On ROCm, cover multiple real documents.
 3. Check output shape, dtype, device, finite values, and unchanged inputs.
