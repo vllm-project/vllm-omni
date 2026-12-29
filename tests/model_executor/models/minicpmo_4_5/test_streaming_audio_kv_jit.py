@@ -21,7 +21,8 @@ def _variants(kernel) -> int:
     caches = getattr(kernel, "device_caches", None)
     if caches is None:
         pytest.skip("this Triton has no JITFunction.device_caches")
-    return sum(len(entry[0]) for entry in caches.values())
+        raise AssertionError("unreachable")
+    return sum((len(entry[0]) for entry in caches.values()), 0)
 
 
 def _launch(kernel, n: int, cache_len: int, commit: bool) -> None:
