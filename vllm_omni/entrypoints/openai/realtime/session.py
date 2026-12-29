@@ -39,6 +39,10 @@ class ActiveResponse:
     request_id: str
     item_id: str | None = None
     terminal_event_sent: bool = False
+    #: Generation has finished and only the closing events (item done,
+    #: response.done) are still being sent. A response.cancel arriving in
+    #: this window must not tear the finished item out of the conversation.
+    closing: bool = False
 
 
 def _default_config() -> types.RealtimeSessionCreateRequest:
