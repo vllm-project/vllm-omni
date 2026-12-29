@@ -759,14 +759,20 @@ def _sidecar_forward(module: nn.Module, inputs: tuple[Any, ...], output: Any) ->
     return (result, *output[1:]) if isinstance(output, tuple) else result
 
 
+def _install_writer_hooks(module: nn.Module) -> None:
+    module.register_forward_pre_hook(_stash_writer_input, prepend=True)
+    module.register_forward_hook(_writer_correction_forward, always_call=True)
+
+
 def _stash_writer_input(module: nn.Module, args: tuple[Any, ...]) -> None:
+    module.__dict__.pop("_sparkar_writer_input", None)
     if is_writing():
         module.__dict__["_sparkar_writer_input"] = args[0]
 
 
 def _writer_correction_forward(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> Any:
     source = module.__dict__.pop("_sparkar_writer_input", None)
-    if source is None:
+    if source is None or output is None or not is_writing():
         return output
     base = output[0] if isinstance(output, tuple) else output
     delta = module._modules["sparkstreamer_lora_writer"](source)
@@ -815,8 +821,7 @@ def install_static_adapter(
                     "sparkstreamer_lora_writer",
                     _StaticLoRASidecar(correction, scale, device=device, reduce_partial=reduce_partial),
                 )
-                module.register_forward_pre_hook(_stash_writer_input, prepend=True)
-                module.register_forward_hook(_writer_correction_forward)
+                _install_writer_hooks(module)
                 summary["writer_correction"] = summary.get("writer_correction", 0) + 1
             continue
         module.add_module(
