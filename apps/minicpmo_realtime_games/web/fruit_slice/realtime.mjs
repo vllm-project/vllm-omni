@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-import {nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs'
+import {clickTool, parseClick} from '../click.mjs'
+import {isSessionError, nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs'
 import {Microphone, hasVoice} from '../microphone.mjs'
 import {SpokenReply} from '../playback.mjs'
 import {ROUND} from './engine.mjs'
@@ -8,15 +9,6 @@ import {fruitNames, colorNames, taskFor, targetFor} from './targets.mjs'
 
 const VISION_FPS = 3
 const SILENT_SESSION_FRAMES = 64
-
-const tool = {
-  type: 'function', name: 'slice_fruit',
-  description: '按最新目标核对水果种类或果皮颜色，读取匹配水果中央的编号。没有目标时不调用。',
-  parameters: {
-    type: 'object', properties: { id: { type: 'integer', minimum: 1, maximum: 99, description: '水果中央显示的数字编号' } },
-    required: ['id'],
-  },
-}
 
 const targetTool = {
   type: 'function', name: 'set_target',
@@ -41,28 +33,19 @@ export function sessionConfig(model, task, mic = false, speak = false) {
     model, modalities: speak ? ['text','audio'] : ['text'], temperature: 0,
     instructions: '你正在实时玩切水果。'
       + (mic ? voice : '当前任务：' + (task || '等待指定水果或颜色') + '。')
-      + '每帧以画面顶部最新的“只切”指令为准。颜色只看完整果实的外皮，忽略叶片。匹配任一指定目标且未被排除时，立刻读取它中心的数字，调用 slice_fruit 出刀。'
+      + '每帧以画面顶部最新的“只切”指令为准。颜色只看完整果实的外皮，忽略叶片。匹配任一指定目标且未被排除时，调用 click 点击水果中心。优先点击接近最高处的目标。固定网格的白字是格子中心坐标(x,y)，每格宽高200，参考最近的白字估算水果中心坐标。每帧最多点击一次。'
       + '切完立刻看下一帧，连续出刀，不用等待确认。其他水果和炸弹都跳过，没有目标就等待。'
       + (speak ? '每次 set_target 成功后，只说一次“好，只切”加上新目标，随后静默操作。禁止解说游戏。' : '只调用工具，不要说话。'),
     input_audio_format: 'pcm16', sample_rate_hz: 16000, turn_detection: null,
     overlap_policy: 'listen_only', playback_commit_policy: 'ack_only',
     audio: {input: {sample_rate_hz: 16000}},
-    tools: mic ? [tool, targetTool] : [tool], extra_body: {
+    tools: mic ? [clickTool, targetTool] : [clickTool], extra_body: {
       auto_response: true, force_listen_count: realtime ? ROUND + Number(speak) : SILENT_SESSION_FRAMES,
       ...(realtime ? {unit_receipts: true} : {clock: 'input'}),
       ls_speak_threshold: speak ? .3 : 1,
       slot_protocol: true, sliding_window_mode: 'off', listening_budget: 64, speaking_budget: 48,
     },
   }
-}
-
-export function parseCall(item) {
-  if (item.name !== tool.name) return null
-  try {
-    const args = JSON.parse(item.arguments)
-    if (!args || Object.keys(args).length !== 1 || !Number.isSafeInteger(args.id)) return null
-    return args.id >= 1 && args.id <= 99 ? args.id : null
-  } catch { return null }
 }
 
 export class RealtimePlayer {
@@ -72,7 +55,7 @@ export class RealtimePlayer {
     this.audio = []
     this.seq = 0
     this.completed = 0
-    this.frameIds = new Map()
+    this.clickableFrames = new Set()
     this.voiceUntil = 0
     this.voiceFrame = 0
     if (playback) this.reply = new SpokenReply(playback, e => this.send(e), seq => seq + ROUND)
@@ -110,13 +93,17 @@ export class RealtimePlayer {
   capture(data) {
     if (hasVoice(data)) {
       this.reply?.interrupt(this.seq)
-      this.frameIds.clear()
+      this.invalidateClicks()
       if (!this.voiceUntil) this.onListening?.(true)
       this.voiceUntil = performance.now() + 4000
     }
     this.audio.push(data)
     if (this.audio.length > 12) this.audio.shift()
     this.checkPendingTarget()
+  }
+
+  invalidateClicks() {
+    this.clickableFrames.clear()
   }
 
   changeTask(task) {
@@ -126,7 +113,7 @@ export class RealtimePlayer {
     this.task = task
     this.voiceUntil = 0
     this.audio = []
-    this.frameIds.clear()
+    this.invalidateClicks()
   }
 
   send(data) {
@@ -178,13 +165,13 @@ export class RealtimePlayer {
     const hideBoard = this.speaking || (voiced && this.task)
     const frame = hideBoard ? null : this.snapshot(goal)
     this.seq++
-    if (this.task && !this.voiceUntil && !this.warming) this.frameIds.set(this.seq, frame.ids)
-    this.send(observation(this.seq, frame?.image, pcm))
+    if (frame && this.task && !this.voiceUntil && !this.warming) this.clickableFrames.add(this.seq)
+    this.send(observation(this.seq, frame, pcm))
   }
 
   receive(e) {
     if (this.closed) return
-    if (e.type === 'error') return this.fail(e.error?.message || '模型会话出错')
+    if (isSessionError(e)) return this.fail(e.error?.message || '模型会话出错')
     const connected = e.type === 'session.updated' && !this.ready && !this.warming
     if (connected && this.playback) {
       clearTimeout(this.timeout)
@@ -217,12 +204,10 @@ export class RealtimePlayer {
       } else result = this.setVoiceTarget(item)
     } else if (!this.task || this.voiceUntil) result = {ok:false, error:'awaiting_target', task:this.task}
     else {
-      const id = parseCall(item)
-      const ids = this.frameIds.get(this.completed + 1)
-      if (id === null) result = {ok:false, error:'invalid_call'}
-      else if (!ids) result = {ok:false, error:'stale_frame'}
-      else if (!ids.has(id)) result = {ok:false, error:'not_visible', id}
-      else result = this.onCall(id)
+      const point = parseClick(item)
+      if (!point) result = {ok:false, error:'invalid_call'}
+      else if (!this.clickableFrames.delete(this.completed + 1)) result = {ok:false, error:'stale_frame'}
+      else result = this.onCall(point)
     }
     this.answer(item, result)
   }
@@ -234,7 +219,7 @@ export class RealtimePlayer {
 
   finishFrames(index) {
     if (!Number.isInteger(index) || index > this.seq) return
-    while (this.completed < index) this.frameIds.delete(++this.completed)
+    while (this.completed < index) this.clickableFrames.delete(++this.completed)
   }
 
   setVoiceTarget(item) {
@@ -257,7 +242,7 @@ export class RealtimePlayer {
 
   pause(value) {
     this.paused = value
-    this.frameIds.clear()
+    this.invalidateClicks()
     this.voiceUntil = 0
     if (value) {
       this.discardPendingTarget()

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import {agentClick, clickAt} from '../click.mjs'
 import {Round, ROUND, names, fruitNames, BOMB} from './engine.mjs'
 import {colorNames, targetFor, taskFor} from './targets.mjs'
 import {Painter, loaded} from './painter.mjs'
@@ -314,11 +315,10 @@ function start(which, recording = replay) {
       $('log').textContent = active ? '正在听新的目标…'
         : '没听清，请再说一次水果或颜色'
     },
-    onCall: id => {
-      const result = round.cut(id)
-      if (result.error === 'wrong_target') $('log').textContent = '已跳过' + result.fruit + '，只切' + result.target
-      if (result.error === 'not_visible') $('log').textContent = '水果已离场，等待下一刀'
-      return result.ok ? {ok:true, id, fruit:result.fruit} : result
+    onCall: point => {
+      const result = clickAt(field, point, target => target === field)
+      if (!result.ok) $('log').textContent = result.error === 'wrong_target' ? '跳过非目标水果' : '未命中，等待下一次点击'
+      return result
     },
     onError: err => showAI(err),
   })
@@ -393,7 +393,16 @@ function end() {
   }
   show('break', round.mode === 'demo' ? '回放结束' : '时间到！')
 }
-const point = e => ({x:e.clientX,y:e.clientY})
+function point(e) {
+  const rect = field.getBoundingClientRect()
+  return {x:(e.clientX - rect.left)*painter.w/rect.width, y:(e.clientY - rect.top)*painter.h/rect.height}
+}
+field.onclick = e => {
+  if (mode !== 'playing' || round.mode !== 'ai') return
+  if (!e[agentClick]) ai.invalidateClicks()
+  const result = round.tap(point(e))
+  if (e[agentClick]) e[agentClick] = result.ok ? {ok:true, fruit:result.fruit} : {ok:false, error:result.error}
+}
 field.onpointerdown = e => {
   if (mode !== 'playing' || !round.hand || !e.isPrimary || e.button !== 0) return
   field.setPointerCapture(e.pointerId)
@@ -419,6 +428,7 @@ window.addEventListener('keydown', e => {
 })
 window.addEventListener('resize', () => {
   if (!painter) return
+  ai?.invalidateClicks()
   painter.resize()
   painter.draw(round)
 })

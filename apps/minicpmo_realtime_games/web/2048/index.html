@@ -41,12 +41,22 @@
       <button class="circle" id="help" aria-label="玩法说明" title="玩法说明">?</button>
     </header>
     <section class="play">
-      <div class="field">
-        <div class="board" id="board" role="img" aria-label="数字棋盘"></div>
-        <div id="result" hidden>
-          <h2></h2><p></p>
-          <button class="primary" id="continue">继续挑战</button>
-          <button id="again">再来一局</button>
+      <div id="surface">
+        <div class="field">
+          <div class="board" id="board" role="img" aria-label="数字棋盘"></div>
+          <div id="result" hidden>
+            <h2></h2><p></p>
+            <button class="primary" id="continue">继续挑战</button>
+            <button id="again">再来一局</button>
+          </div>
+        </div>
+        <div class="keys">
+          <div role="group" aria-label="移动方向">
+            <button data-dir="left" aria-label="向左"><svg class="icon"><use href="#arrow"/></svg></button>
+            <button data-dir="up" aria-label="向上"><svg class="icon"><use href="#arrow"/></svg></button>
+            <button data-dir="down" aria-label="向下"><svg class="icon"><use href="#arrow"/></svg></button>
+            <button data-dir="right" aria-label="向右"><svg class="icon"><use href="#arrow"/></svg></button>
+          </div>
         </div>
       </div>
       <div class="bar">
@@ -83,24 +93,16 @@
           </div>
         </div>
       </div>
-      <div class="keys">
-        <p>方向键移动，也可以滑动棋盘</p>
-        <div role="group" aria-label="移动方向">
-          <button data-dir="left" aria-label="向左"><svg class="icon"><use href="#arrow"/></svg></button>
-          <button data-dir="up" aria-label="向上"><svg class="icon"><use href="#arrow"/></svg></button>
-          <button data-dir="down" aria-label="向下"><svg class="icon"><use href="#arrow"/></svg></button>
-          <button data-dir="right" aria-label="向右"><svg class="icon"><use href="#arrow"/></svg></button>
-        </div>
-      </div>
+      <p class="tip">点击方向按钮，也可按方向键或滑动棋盘</p>
     </aside>
   </main>
   <dialog id="guide" aria-labelledby="guideTitle">
     <h2 id="guideTitle">合出 2048</h2>
     <p>按方向键、WASD 或滑动棋盘。相同数字相撞会合并，合出的数字计入得分。每次有效移动后，预告的方块会落在一个随机空位。</p>
-    <p>点击「AI 接管」让模型看棋盘选方向。要用声音叫停，请同时点「开启语音」。随时按方向键接管，按 Esc 停止 AI 并关闭麦克风。按 Z 可以撤销一步。</p>
+    <p>点击「AI 接管」让模型看棋盘并点击方向按钮，光圈显示鼠标落点。要用声音叫停，请同时点「开启语音」。随时按方向键接管，按 Esc 停止 AI 并关闭麦克风。按 Z 可以撤销一步。</p>
     <h3>打开语音后，试着说</h3>
     <p>“向左”、“往下移”、“你自己玩”、“再快点”、“慢一点”或“停一下”。每次说一条指令。</p>
-    <small>AI 和语音需要连接 MiniCPM-o 5.5。只发送棋盘画面和已开启的麦克风语音，不录制桌面。</small>
+    <small>AI 和语音需要连接 MiniCPM-o 5.5。只发送棋盘和方向按钮的画面和已开启的麦克风语音，不录制桌面。</small>
     <form method="dialog"><button class="primary">知道了</button></form>
   </dialog>
   <dialog id="confirm" aria-labelledby="confirmTitle">

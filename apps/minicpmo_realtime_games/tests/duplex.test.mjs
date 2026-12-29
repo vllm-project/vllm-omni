@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {observation, realtimeURL} from '../web/duplex.mjs'
+import {isSessionError, observation, realtimeURL} from '../web/duplex.mjs'
 
 test('both games use duplex without autostart and preserve the served alias', t => {
   const location = {href: 'https://localhost:7865/2048/'}
@@ -27,4 +27,10 @@ test('an observation encodes only the given PCM view and can resume silence', ()
   assert.deepEqual(frame.video_frames, ['jpeg'])
   assert.deepEqual(Buffer.from(frame.audio, 'base64'), Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength))
   assert.deepEqual(Buffer.from(observation(3, 'jpeg').audio, 'base64'), Buffer.alloc(32000))
+})
+
+test('a malformed model call can be skipped without hiding session errors', () => {
+  assert(!isSessionError({type:'error', error:{code:'invalid_tool_call'}}))
+  assert(isSessionError({type:'error', error:{code:'resource_exhausted'}}))
+  assert(isSessionError({type:'error', code:'backend_unavailable'}))
 })

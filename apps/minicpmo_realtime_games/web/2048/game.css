@@ -83,7 +83,7 @@ button:enabled:active, button.pressed { transform: translateY(3px); box-shadow: 
 .bar { gap: 14px; margin-top: 26px; }
 .next { gap: 12px; margin-right: auto; color: var(--sub); font-weight: 600; font-size: 15px; }
 #next { width: 39px; height: 39px; font-size: 24px; box-shadow: inset 0 -3px #20293624, 0 1px var(--ink); border-width: 2px; }
-aside { display: flex; flex-direction: column; justify-content: space-between; gap: 22px; }
+aside { display: flex; flex-direction: column; justify-content: center; gap: 22px; }
 .pilot, dialog {
   border: var(--line); border-radius: 25px;
   box-shadow: 0 5px var(--ink); overflow: hidden; background: var(--paper);
@@ -109,10 +109,10 @@ h2 strong { font: inherit; }
 .speed button { font-size: 14px; background: transparent; padding: 5px 12px; color: var(--sub); border-radius: 8px; border: none; }
 .speed button, .speed button:hover { box-shadow: none; transform: none; }
 .speed button[aria-pressed=true] { color: var(--paper); background: var(--ink); }
-.keys { text-align: center; padding-bottom: 2px; }
-.keys p { color: var(--sub); margin-bottom: 13px; font-size: 14px; }
+.keys { margin-top: 36px; }
+.tip { color: var(--sub); text-align: center; font-size: 14px; }
 .keys div { justify-content: center; gap: 12px; }
-.keys button { width: 55px; height: 48px; padding: 0; }
+.keys button { flex: 1; height: 54px; padding: 0; }
 .keys .icon { width: 25px; height: 25px; }
 [data-dir=left] svg { transform: rotate(-90deg); }
 [data-dir=down] svg { transform: rotate(180deg); }
@@ -159,6 +159,6 @@ dialog form { margin-top: 24px; }
   #status { font-size: 13px; margin-top: 1px; margin-bottom: 15px; }
   .actions button { padding: 9px 5px; }
   .speed { margin-top: 16px; }
-  .keys button { height: 42px; width: 47px; }
-  .keys p { font-size: 13px; }
+  .keys button { height: 44px; }
+  .tip { font-size: 13px; }
 }

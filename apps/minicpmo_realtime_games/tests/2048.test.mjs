@@ -52,15 +52,28 @@ const call = (name, action, call_id = 'a') => ({
   type: 'function_call', name, call_id, arguments: JSON.stringify({action}),
 });
 
+const click = (call_id = 'a') => ({
+  type: 'function_call', name: 'click', call_id, arguments: '{"x":375,"y":950}',
+});
+
 test('voice-only actions require a finished utterance and the correct tool', () => {
   const config = sessionConfig({model: 'test'});
   assert.equal(config.extra_body.clock, 'input');
   assert.equal(config.extra_body.slot_protocol, true);
-  assert.deepEqual(config.tools.map(t => t.name), ['move', 'command']);
+  assert.deepEqual(config.tools.map(t => t.name), ['click']);
+  assert.deepEqual(sessionConfig({mic: true}).tools.map(t => t.name), ['click', 'command']);
   const voice = (words, action) => ({name: 'command', arguments: JSON.stringify({words, action})});
   assert.equal(actionFor(voice('暂停游戏', 'pause'), 'VOICE'), 'pause');
-  assert.equal(actionFor(voice('停下来', 'down'), 'VOICE'), 'pause');
-  assert.equal(actionFor(voice('向下移动', 'down'), 'VOICE'), 'down');
+  assert.equal(actionFor(voice('停下来', 'click'), 'VOICE'), 'pause');
+  assert.equal(actionFor(voice('向下移动', 'click'), 'VOICE'), null);
+  const spoken = words => actionFor({
+    name: 'command', arguments: JSON.stringify({words, action: 'click', x: 620, y: 950}),
+  }, 'VOICE');
+  assert.deepEqual(spoken('向下移动'), {x: 620, y: 950, direction: 'down'});
+  assert.equal(spoken('停一下'), 'pause');
+  assert.equal(spoken('你好'), null);
+  assert.equal(actionFor(click(), 'VOICE'), null);
+  assert.deepEqual(actionFor(click(), 'AUTO'), {x: 375, y: 950});
   assert.equal(actionFor(voice('你自己玩吧', 'auto'), 'VOICE'), 'auto');
   assert.equal(actionFor(voice('快点', 'faster'), 'VOICE'), 'faster');
   assert.equal(actionFor(voice('慢点', 'slower'), 'VOICE'), 'slower');
@@ -76,7 +89,7 @@ test('voice-only actions require a finished utterance and the correct tool', () 
 test('one in-flight frame, one move, one reply per call and manual takeover', () => {
   const sent = [], actions = [];
   const player = new Player({}, {
-    action(direction) { actions.push(direction); return {ok: true}; },
+    action(point) { actions.push(point); return {ok: true}; },
     done() {},
     error: assert.fail,
   });
@@ -88,19 +101,19 @@ test('one in-flight frame, one move, one reply per call and manual takeover', ()
     assert.equal(sent.length, 1);
     assert.deepEqual(sent[0].video_frames, ['frame1']);
     assert.equal(Buffer.from(sent[0].audio, 'base64').length, 32000);
-    const item = call('move', 'up');
+    const item = click();
     player.receive({...item, type: 'response.function_call_arguments.done'});
     player.receive({type: 'response.output_item.done', item});
-    player.receive({type: 'response.output_item.done', item: call('move', 'down', 'b')});
+    player.receive({type: 'response.output_item.done', item: click('b')});
     assert.equal(sent.length, 3);
     assert.equal(JSON.parse(sent[1].item.output).ok, true);
     assert.equal(JSON.parse(sent[2].item.output).ok, false);
     player.receive({type: 'input_audio_buffer.processed', input_index: 1});
     player.observe('AUTO', 'frame2');
     player.invalidate();
-    player.receive({type: 'response.output_item.done', item: call('move', 'left', 'c')});
+    player.receive({type: 'response.output_item.done', item: click('c')});
     assert.equal(JSON.parse(sent[4].item.output).ok, false);
-    assert.deepEqual(actions, ['up']);
+    assert.deepEqual(actions, [{x: 375, y: 950}]);
   } finally {
     player.close();
   }
@@ -153,11 +166,11 @@ test('long AUTO sessions rotate between frames without losing state or accepting
       }
       player.observe('AUTO', `board-${i}`);
       if (previous !== player) {
-        previous.receive({type: 'response.output_item.done', item: call('move', 'up', 'late')});
+        previous.receive({type: 'response.output_item.done', item: click('late')});
         assert.equal(turn, i);
       }
       assert.equal(player.closeIfNeeded(false, 0), false);
-      player.receive({type: 'response.output_item.done', item: call('move', 'left', String(i))});
+      player.receive({type: 'response.output_item.done', item: click(String(i))});
       player.receive({type: 'input_audio_buffer.processed', input_index: player.sequence});
       assert.equal(player.closeIfNeeded(true, 0), false);
       assert.equal(player.closeIfNeeded(false, 1), false);
@@ -180,7 +193,7 @@ function voiceSession() {
   player.send = event => sent.push(event);
   const command = id => player.receive({
     type: 'response.function_call_arguments.done', name: 'command', call_id: id,
-    arguments: JSON.stringify({words: '向上', action: 'up'}),
+    arguments: JSON.stringify({words: '向上', action: 'click', x: 375, y: 950}),
   });
   const finish = decision => player.receive({type: 'input_audio_buffer.processed', input_index: player.sequence, decision});
   return {player, sent, actions, played, command, finish};
@@ -203,7 +216,7 @@ test('only speech-enabled sessions ask for audio and only a voice action opens a
     command('one');
     command('one');
     finish();
-    assert.deepEqual(actions, ['up']);
+    assert.deepEqual(actions, [{x: 375, y: 950, direction: 'up'}]);
     assert.equal(sent.at(-2).type, 'conversation.item.create');
     assert.equal(sent.at(-1).session.extra_body.force_listen_count, 0);
     player.receive({type: 'session.updated'});
@@ -212,7 +225,7 @@ test('only speech-enabled sessions ask for audio and only a voice action opens a
     audio('reply');
     assert.deepEqual(played, ['reply']);
     command('during-reply');
-    assert.deepEqual(actions, ['up']);
+    assert.deepEqual(actions, [{x: 375, y: 950, direction: 'up'}]);
     player.invalidate();
     audio('reply');
     finish('cancelled');
@@ -234,7 +247,7 @@ test('an early command only executes after a silent tail, never after more speec
       assert.deepEqual(actions, []);
       if (next === 'manual') player.invalidate();
       player.observe('VOICE', 'voice', {trailingSilence: next !== 'speech'});
-      assert.deepEqual(actions, next === 'quiet' ? ['up'] : []);
+      assert.deepEqual(actions, next === 'quiet' ? [{x: 375, y: 950, direction: 'up'}] : []);
       assert.equal(sent.filter(e => e.item?.call_id === 'early').length, 1);
     } finally {
       player.close();
@@ -256,7 +269,7 @@ test('unrelated transcripts cannot move the board or start automatic play', () =
   const parse = (words, action) => actionFor({name: 'command', arguments: JSON.stringify({words, action})}, 'VOICE');
   assert.equal(parse('你好今天天气怎么样', 'auto'), null);
   assert.equal(parse('你最近心情怎么样', 'left'), null);
-  assert.equal(parse('向上移动', 'down'), 'up');
+  assert.equal(parse('向上移动', 'down'), null);
   assert.equal(parse('请你慢一点', 'slower'), 'slower');
   assert.equal(parse('你自己玩吧', 'auto'), 'auto');
 });

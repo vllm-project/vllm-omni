@@ -130,19 +130,44 @@ export class Painter {
   }
 
   drawCamera(task) {
-    const ids = new Set()
     const g = this.camera.getContext('2d')
     const {width, height} = this.camera
     g.drawImage(this.canvas, 0, 0, width, height)
     g.save()
-    g.scale(width / this.w, height / this.h)
-    for (const f of this.round.fruits) {
-      if (!f.visible || f.kind === BOMB) continue
-      g.save()
-      g.translate(f.x,f.y)
-      ids.add(f.id)
-      drawNumber(g, f)
-      g.restore()
+    if (this.round.replay) {
+      g.scale(width / this.w, height / this.h)
+      for (const f of this.round.fruits) {
+        if (!f.visible || f.kind === BOMB) continue
+        g.save()
+        g.translate(f.x,f.y)
+        drawNumber(g, f)
+        g.restore()
+      }
+    } else {
+      g.strokeStyle = 'rgba(8,42,78,.52)'
+      g.lineWidth = 2
+      g.setLineDash([7,6])
+      g.beginPath()
+      for (let i = 1; i < 5; i++) {
+        const x = width*i/5, y = height*i/5
+        g.moveTo(0,y)
+        g.lineTo(width,y)
+        g.moveTo(x,0)
+        g.lineTo(x,height)
+      }
+      g.stroke()
+      g.font = 'bold ' + Math.round(Math.min(width * .026, height * .03)) + 'px sans-serif'
+      g.fillStyle = '#fff'
+      g.textAlign = 'center'
+      g.lineWidth = 4
+      g.setLineDash([])
+      for (let x = 100; x < 1000; x += 200) {
+        for (let y = 300; y < 1000; y += 200) {
+          const label = x + ',' + y
+          g.strokeText(label,width*x/1000,height*y/1000)
+          g.fillText(label,width*x/1000,height*y/1000)
+        }
+      }
     }
     g.restore()
     if (task) {
@@ -155,12 +180,11 @@ export class Painter {
       g.fillStyle = '#073c58'
       g.fillText(task, width/2, 4+size*1.05)
     }
-    return ids
   }
 
   snapshot(task) {
-    const ids = this.drawCamera(task)
-    return {image: this.camera.toDataURL('image/jpeg', .9).split(',')[1], ids}
+    this.drawCamera(task)
+    return this.camera.toDataURL('image/jpeg', .9).split(',')[1]
   }
 
   streak(a,b,now) {

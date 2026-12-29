@@ -1,9 +1,23 @@
-# MiniCPM-o 5.5 realtime games
+# MiniCPM-o 5.5 realtime games with mouse control
 
 Play Fruit Slice and 2048 in a browser, give commands in Chinese or let
 MiniCPM-o 5.5 play. Both games use the same local server. The interface is in
 Chinese. Manual play and two recorded Fruit Slice rounds work without a
 checkpoint, microphone or GPU.
+
+## How mouse control works
+
+In live play MiniCPM-o chooses where to click from a game image. Both
+games declare the same `click(x, y)` tool. Coordinates are integers from
+0 to 1000 on each axis, from the top left to the bottom right of the
+image. For example, `click(500, 500)` points at its center.
+
+The browser maps the point to CSS pixels, hit-tests the visible page and
+dispatches a synthetic left-click event only to the fruit canvas or a
+direction button. A ring marks the click. The UI reports the result and
+the next image shows what changed. A covered control, a miss or a move
+that leaves the board unchanged cannot score. The app has no desktop
+access and does not move the operating system pointer.
 
 ## Play locally
 
@@ -86,7 +100,7 @@ enabled microphone input.
 Select **AI 挑战**, choose a fruit, skin color or **自定义组合** (custom
 combination), then select **连接并开始**. Change targets from the top of
 the playfield without losing time or points. **AI 视野** shows the last
-numbered image sent to the model.
+image sent to the model, including the fixed coordinate grid.
 
 Enable **用麦克风实时指挥** to speak a target. If you start without a target,
 the clock waits for one. Speak after the playfield appears and pause between
@@ -105,11 +119,13 @@ button controls game sound effects independently.
 | 红色不要草莓 | Apples only |
 | 再加上绿色 | Add watermelons to the current selection |
 
-The model calls `slice_fruit(id)` using the number drawn on a fruit in the
-camera image. Each number is unique within the round. Bombs have no label.
-The browser checks that the number appeared in the observed frame and
-that the fruit is still visible and matches the current target. Pausing or
-changing the target invalidates outstanding shots.
+The grid labels mark fixed positions in the image. They never follow
+fruit. The game tests the point against the topmost fruit when the click
+arrives. A moving target may have left that point during inference. The
+game rejects bombs and fruit outside the selected target. A new target,
+speech, resize, pause or a manual click invalidates pending clicks. The
+two offline replays retain the original numbered recordings and do not
+exercise live mouse control.
 
 The client waits for a pause before accepting `set_target`. If a call
 arrives while you are speaking, the next 200 ms of quiet microphone input
@@ -135,8 +151,13 @@ confirmation after executing a command. A new utterance interrupts playback.
 The Thinker profile shows **仅文字回应** and still accepts microphone input.
 Noise and recognition errors can cause missed or incorrect moves.
 
-During automatic play the model sees a settled board and legal directions.
-Speech temporarily replaces it with a listening or command prompt. The game
+During automatic play the browser renders a compact view of the displayed
+tiles and four direction buttons from their on-page positions. Each button
+shows its center coordinates in this view. The model receives no list of
+legal moves. Speech replaces the tiles with a listening or command prompt.
+For a spoken direction the model supplies coordinates in `command` and the
+client checks that the button there matches the transcript. Automatic play,
+pause and speed remain voice controls. The game
 allows one action per observation and invalidates pending actions on manual
 takeover. A command returned while listening is held until the next unit.
 If it contains only trailing silence, the command runs once. More speech or
@@ -176,4 +197,12 @@ Both suites run on CPU without a model.
 ```bash
 node --test apps/minicpmo_realtime_games/tests/*.test.mjs
 python -m pytest -q apps/minicpmo_realtime_games/tests/test_server.py
+```
+
+To test browser clicks and manual takeover at desktop and phone sizes,
+install Python Playwright 1.45+ and Chromium, or set `CHROME_BIN` to an
+installed Chrome executable. The browser test uses a scripted model.
+
+```bash
+python -m pytest -q apps/minicpmo_realtime_games/tests/test_click.py
 ```

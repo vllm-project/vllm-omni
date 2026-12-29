@@ -30,6 +30,10 @@ export function observation(index, frame, pcm) {
   }
 }
 
+export function isSessionError(event) {
+  return event.type === 'error' && event.error?.code !== 'invalid_tool_call'
+}
+
 export function nextCall(event, seen) {
   const call = event.type === 'response.function_call_arguments.done' ? event
     : event.type === 'response.output_item.done' && event.item?.type === 'function_call' ? event.item : null

@@ -1,43 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import {nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs';
+import {isSessionError, nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs';
 import {SpokenReply} from '../playback.mjs';
-import {directions} from './board.mjs';
+import {clickTool, parseClick, validPoint} from '../click.mjs';
 
 const commandWords = {
-  left: /左|\bleft\b/i, right: /右|\bright\b/i, up: /上|\bup\b/i, down: /下|\bdown\b/i,
   pause: /停|我来|别动|别走|\b(pause|stop)\b/i,
   auto: /自动|自己|交给|接管|你来|你玩|继续|帮我|开始|代玩|\b(auto|play|start|resume)\b/i,
   faster: /快|加速|提速|\bfaster\b/i, slower: /慢|减速|降速|\bslower\b/i,
 };
-const commands = [...directions, 'auto', 'pause', 'faster', 'slower'];
+const command = {
+  type: 'function', name: 'command',
+  description: '仅在 VOICE 时执行语音口令。指定方向时填 click，并填写对应箭头的 x、y 坐标。',
+  parameters: {
+    type: 'object', required: ['words', 'action'],
+    properties: {
+      words: {type: 'string', description: '逐字转写刚刚听到的口令'},
+      action: {type: 'string', enum: ['click', ...Object.keys(commandWords)]},
+      ...clickTool.parameters.properties,
+    },
+  },
+};
 
-function tool(name, description, actions) {
-  const properties = {};
-  if (name === 'command') properties.words = {type: 'string', description: '逐字写下刚刚听到的语音口令'};
-  properties.action = {type: 'string', enum: actions};
-  return {
-    type: 'function', name, description,
-    parameters: {type: 'object', properties, required: Object.keys(properties)},
-  };
-}
-
-export function sessionConfig({model, playback}) {
+export function sessionConfig({model, playback, mic = false}) {
   return {
     model, modalities: playback ? ['text', 'audio'] : ['text'], temperature: 0, turn_detection: null,
     ...(playback ? {playback_commit_policy: 'ack_only', overlap_policy: 'listen_only'} : {}),
     input_audio_format: 'pcm16', audio: {input: {sample_rate_hz: 16000}},
-    instructions: '你正在实时玩2048，用户随时可以语音指挥你。'
-      + (playback ? '自动走棋时只调用工具，不要说话。收到 command 工具结果后，用中文简短确认一次执行结果，不要解说棋盘，不要重复。看到 VOICE 必须调用 command，即使只有一个字。' : '只调用工具，不要说话。')
-      + '严格按每张图上方最新的模式执行。'
-      + '看到 AUTO，必须马上调用 move 工具走一步。每次工具返回后都是新棋盘，请你立刻再次调用 move，不要等待，绝不能停。优先合并相同数字，尽量把大数留在左下角，避免反复横跳。'
-      + '看到 VOICE 必须马上调用 command 工具执行刚才的口令，优先于之前的任何操作。用户说“你自己玩、交给你了、自动玩”就填 auto；“停、停下来、暂停游戏、我来”都填 pause，绝不是 down；“快点”填 faster；“慢点”填 slower；指定方向时才填 left、right、up、down。'
-      + '当画面为 LISTEN，话还没说完，请等待。不要重复旧指令。',
-    tools: [
-      tool('move', '仅在 AUTO 画面走棋。每次看到新棋盘，必须且只能调用一次，每步之后继续。', directions),
-      tool('command', '听从语音指令。VOICE 必须调用一次，用户要求你自己玩填 auto，停止填 pause，加快填 faster，减慢填 slower。', commands),
-    ],
+    instructions: '你正在实时玩2048。每张 AUTO 图都必须立刻调用一次 click，连续操作，不要等待。'
+      + '看棋盘选择能移动或合并的方向，点击底部对应按钮。每个按钮上印着方向和中心坐标，读取 x 和 y 两个整数作为 click 的两个参数。每一帧只调用一次 click。'
+      + '工具返回后立即观察下一张图并再次点击，无法移动时换一个方向。'
+      + (mic ? '语音优先。看到 LISTEN 等待，看到 VOICE 必须调用 command 执行最新口令。指定方向时 action 填 click，x 和 y 填该方向按钮上标出的坐标。自己玩填 auto，停下或我来填 pause，快点填 faster，慢点填 slower。' : '')
+      + (playback ? '只有 command 执行后用中文简短确认一次。自动走棋只调用工具。' : '只调用工具，不要说话。'),
+    tools: mic ? [clickTool, command] : [clickTool],
     extra_body: {
       auto_response: true, clock: 'input', slot_protocol: true, force_listen_count: 1000,
       ls_speak_threshold: 1, listening_budget: 64, sliding_window_mode: 'off',
@@ -46,20 +42,20 @@ export function sessionConfig({model, playback}) {
 }
 
 export function actionFor(call, mode) {
-  const name = mode === 'AUTO' ? 'move' : 'command';
-  if (!['AUTO', 'VOICE'].includes(mode) || call.name !== name) return null;
+  if (mode === 'AUTO') return parseClick(call);
+  if (mode !== 'VOICE' || call.name !== command.name) return null;
   try {
-    const args = JSON.parse(call.arguments);
-    if (name === 'move') {
-      return args && Object.keys(args).length === 1 && directions.includes(args.action) ? args.action : null;
+    const {words, action, ...point} = JSON.parse(call.arguments);
+    if (typeof words !== 'string' || !words.trim()) return null;
+    if (commandWords.pause.test(words)) return 'pause';
+    if (action === 'click') {
+      const match = words.match(/左|右|上|下|\b(?:left|right|up|down)\b/i);
+      if (!match || !validPoint(point)) return null;
+      const dir = match[0].toLowerCase();
+      return {...point, direction: {左: 'left', 右: 'right', 上: 'up', 下: 'down'}[dir] || dir};
     }
-    if (typeof args?.words !== 'string' || !args.words.trim() || Object.keys(args).length !== 2
-        || !commands.includes(args.action)) return null;
-    const words = args.words.trim();
-    if (args.action === 'down' && /停下|停一下|暂停/.test(words)) return 'pause';
-    const direction = words.match(/^(?:请)?(?:往|向)?([左右上下])(?:移动|移|滑)?(?:一步)?[吧。！!]*$/);
-    if (direction) return {左: 'left', 右: 'right', 上: 'up', 下: 'down'}[direction[1]];
-    return commandWords[args.action].test(words) ? args.action : null;
+    if (Object.keys(point).length || typeof action !== 'string' || !Object.hasOwn(commandWords, action)) return null;
+    return commandWords[action].test(words) ? action : null;
   } catch {
     return null;
   }
@@ -126,7 +122,7 @@ export class Player {
   }
 
   receive(event) {
-    if (event.type === 'error') {
+    if (isSessionError(event)) {
       return this.fail(event.code === 'backend_unavailable' ? '模型未连接，请先启动 MiniCPM-o 服务'
         : event.error?.message || event.message || '模型会话出错');
     }

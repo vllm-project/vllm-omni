@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-export const directions = ['left', 'up', 'right', 'down'];
+const directions = ['left', 'up', 'right', 'down'];
 
 const lines = {};
 for (const direction of directions) {

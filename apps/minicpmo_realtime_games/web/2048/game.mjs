@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import {directions, legalMoves, newGame, play} from './board.mjs';
+import {agentClick, clickAt} from '../click.mjs';
+import {newGame, play} from './board.mjs';
 import {Player} from './realtime.mjs';
 import {Microphone} from '../microphone.mjs';
 import {VoicePlayback} from '../playback.mjs';
@@ -32,6 +33,7 @@ let auto = false;
 let speed = 1;
 let misses = 0;
 let lastFrame = 0;
+let settledAt = 0;
 const audio = [];
 
 function tile(node, value) {
@@ -44,6 +46,7 @@ function paint(result) {
   const board = $('board');
   board.querySelectorAll('.tile').forEach(el => el.remove());
   const animate = !reduced.matches && result;
+  settledAt = animate ? performance.now() + 240 : 0;
   game.cells.forEach((value, i) => {
     if (!value) return;
     const node = document.createElement('div');
@@ -88,36 +91,52 @@ function paint(result) {
   }
 }
 
+const surface = $('surface');
 const canvas = document.createElement('canvas');
-canvas.width = 384;
-canvas.height = 464;
 const pen = canvas.getContext('2d');
 
 function snapshot(mode) {
+  const rect = surface.getBoundingClientRect();
+  canvas.width = 480;
+  canvas.height = Math.round(canvas.width * rect.height / rect.width);
+  pen.scale(canvas.width / rect.width, canvas.height / rect.height);
   pen.fillStyle = '#e3eee9';
-  pen.fillRect(0, 0, 384, 464);
-  pen.fillStyle = '#162533';
+  pen.fillRect(0, 0, rect.width, rect.height);
   pen.textAlign = 'center';
-  pen.font = 'bold 32px sans-serif';
+  pen.textBaseline = 'middle';
   if (mode !== 'AUTO') {
-    pen.fillText(mode, 192, 205);
-    pen.font = 'bold 22px sans-serif';
-    pen.fillText(mode === 'VOICE' ? 'Call command now' : 'Wait for voice', 192, 256);
-    return canvas.toDataURL('image/jpeg', .9).split(',')[1];
+    pen.fillStyle = '#162533';
+    pen.font = 'bold 32px sans-serif';
+    pen.fillText(mode, rect.width / 2, rect.width / 2);
   }
-  pen.fillText('AUTO  ·  MOVE #' + (game.turns + 1), 192, 36);
-  pen.font = 'bold 19px sans-serif';
-  pen.fillText('Move: ' + legalMoves(game.cells).join(' / '), 192, 69);
-  game.cells.forEach((value, i) => {
-    const x = (i % 4) * 94 + 7, y = (i >> 2) * 94 + 85;
-    pen.fillStyle = value ? '#fffef8' : '#b4c9c5';
-    pen.fillRect(x, y, 88, 88);
-    if (value) {
-      pen.fillStyle = '#172332';
-      pen.font = 'bold 40px sans-serif';
-      pen.fillText(value, x + 44, y + 14 + 44, 82);
+  for (const el of surface.querySelectorAll('.slot, .tile, button[data-dir]')) {
+    const button = el.dataset.dir;
+    if (!button && mode !== 'AUTO') continue;
+    const box = el.getBoundingClientRect();
+    const x = box.left - rect.left, y = box.top - rect.top;
+    const cx = x + box.width / 2, cy = y + box.height / 2;
+    const css = getComputedStyle(el);
+    pen.fillStyle = css.backgroundColor;
+    pen.beginPath();
+    pen.roundRect(x, y, box.width, box.height, 9);
+    pen.fill();
+    pen.fillStyle = css.color;
+    if (button) {
+      const center = [cx / rect.width, cy / rect.height].map(v => Math.round(v * 1000));
+      pen.font = 'bold 22px sans-serif';
+      pen.fillText(el.getAttribute('aria-label'), cx, cy - 8, box.width);
+      pen.font = 'bold 15px sans-serif';
+      pen.fillText('x=' + center[0] + ' y=' + center[1], cx, cy + 11, box.width - 4);
+    } else {
+      pen.font = 'bold ' + css.fontSize + ' sans-serif';
+      pen.fillText(el.textContent, cx, cy, box.width);
     }
-  });
+  }
+  if (mode === 'AUTO') {
+    pen.fillStyle = '#162533';
+    pen.font = 'bold 20px sans-serif';
+    pen.fillText('AUTO  ·  Click (x, y)  #' + (player.sequence + 1), rect.width / 2, rect.width + 19);
+  }
   return canvas.toDataURL('image/jpeg', .9).split(',')[1];
 }
 
@@ -198,12 +217,19 @@ function manual(direction) {
 }
 
 function handleAction(action, mode) {
-  if (directions.includes(action)) {
+  if (typeof action === 'object') {
     if (mode === 'VOICE') auto = false;
-    const ok = move(action, mode === 'AUTO' ? 'AI ' : '按口令');
-    misses = ok ? 0 : misses + 1;
-    if (!auto) return ok ? {ok} : {ok, error: '无法向' + labels[action] + '移动，请换个方向'};
-    return {ok, next: '继续游戏，立刻调用 move。允许的方向：' + legalMoves(game.cells).join(', ')};
+    const {x, y, direction} = action;
+    const result = clickAt(surface, {x, y}, target => {
+      const button = target.closest('button[data-dir]:enabled');
+      return button && (!direction || direction === button.dataset.dir);
+    });
+    misses = result.ok ? 0 : misses + 1;
+    if (result.error === 'miss') status('未点中方向按钮。');
+    if (auto) {
+      result.next = result.ok ? '下一张图是新棋盘，立刻调用 click 继续。' : '这次没有移动，立刻点击其他方向。';
+    }
+    return result;
   }
   if (action === 'auto' || action === 'pause') {
     auto = action === 'auto';
@@ -213,7 +239,7 @@ function handleAction(action, mode) {
     setSpeed(speed + (action === 'faster' ? 1 : -1));
     status('AI 速度已调至' + speeds[speed] + '。');
   }
-  return {ok: true, auto, speed: speeds[speed], next: auto ? '立刻调用 move 开始连续走棋。' : '等待语音'};
+  return {ok: true, auto, speed: speeds[speed], next: auto ? '看下一张 AUTO 画面点击方向按钮。' : '等待语音'};
 }
 
 const utterance = new Utterance(
@@ -257,11 +283,16 @@ function pump() {
     player = null;
     return;
   }
-  if (opening || player?.pending) return;
+  if (opening) return;
+  if (player && player.config.mic !== !!mic) {
+    player.close();
+    player = null;
+  }
+  if (player?.pending) return;
   if (player?.closeIfNeeded(utterance.active, audio.length, auto ? misses : 0)) player = null;
   if (!player) {
     if (!utterance.active) status('正在连接模型…');
-    player = new Player({...config, playback}, {
+    player = new Player({...config, playback, mic: !!mic}, {
       ready() {
         if (utterance.active) status('正在听…');
         else if (audio.length) status('正在识别口令…');
@@ -284,7 +315,7 @@ function pump() {
   } else if (player.reply?.active && !utterance.active) {
     player.observe('REPLY');
   } else if (auto && !utterance.active) {
-    const wait = lastFrame + interval[speed] - performance.now();
+    const wait = Math.max(settledAt, lastFrame + interval[speed]) - performance.now();
     if (wait > 0) timer = setTimeout(pump, Math.ceil(wait));
     else {
       lastFrame = performance.now();
@@ -342,11 +373,7 @@ $('voice').onclick = async () => {
       ]);
       if (capture !== mic) return;
       opening = false;
-      if (speak) {
-        player?.close();
-        player = null;
-        playback = new VoicePlayback(capture.context);
-      }
+      if (speak) playback = new VoicePlayback(capture.context);
       status('试着说“向左”或“你自己玩”。');
     } catch (error) {
       if (capture !== mic) return;
@@ -395,7 +422,11 @@ for (const button of document.querySelectorAll('[data-speed]')) {
   button.onclick = () => { setSpeed(Number(button.dataset.speed)); pump(); };
 }
 for (const button of document.querySelectorAll('[data-dir]')) {
-  button.onclick = () => manual(button.dataset.dir);
+  button.onclick = event => {
+    if (!event[agentClick]) return manual(button.dataset.dir);
+    const ok = move(button.dataset.dir, auto ? 'AI ' : '按口令');
+    event[agentClick] = ok ? {ok} : {ok, error: 'no_change'};
+  };
 }
 
 const keys = {arrowup: 'up', arrowdown: 'down', arrowleft: 'left', arrowright: 'right',
@@ -424,6 +455,7 @@ $('board').onpointerup = event => {
   if (Math.max(Math.abs(x), Math.abs(y)) < 22) return;
   manual(Math.abs(x) > Math.abs(y) ? (x > 0 ? 'right' : 'left') : (y > 0 ? 'down' : 'up'));
 };
+window.addEventListener('resize', () => player?.invalidate());
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && (player || mic)) stop('页面已暂停，点击按钮重新连接。');
 });

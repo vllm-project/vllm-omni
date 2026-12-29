@@ -69,12 +69,12 @@
     <h2 id="heading"></h2>
     <section id="guide" hidden>
       <p><b>手动挑战</b>在 60 秒内划过水果，或打开「数字键提示」后按对应数字键。每颗 10 分，快速连切还有加分。小心黑色炸弹，切中扣 30 分。</p>
-      <p><b>AI 挑战</b>可按种类或果皮颜色选目标。红色包括苹果和草莓，西瓜算绿色。点「AI 视野」查看模型读到的编号。</p>
+      <p><b>AI 挑战</b>可按种类或果皮颜色选目标。红色包括苹果和草莓，西瓜算绿色。模型点击画面中的水果，光圈显示落点。点「AI 视野」查看坐标网格。</p>
       <p><b>语音指挥</b>打开麦克风，说“只切红色”“再加上黄色”或“换成苹果”。看顶部确认目标。模型只接收游戏画面及你授权的声音。</p>
       <button class="big gold" id="understood">知道了</button>
     </section>
     <section id="setup" hidden>
-      <p class="lead">按水果或颜色选目标，AI 看图出刀</p>
+      <p class="lead">按水果或颜色选目标，AI 看图点击水果</p>
       <label>本局目标<select id="target"><option value="">请选择水果或颜色</option></select></label>
       <label class="mic"><input id="mic" type="checkbox">用麦克风实时指挥</label>
       <label class="mic" id="speechRow" hidden><input id="speech" type="checkbox" checked>听 MiniCPM-o 语音回应</label>
