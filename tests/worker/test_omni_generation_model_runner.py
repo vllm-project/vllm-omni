@@ -98,7 +98,7 @@ def test_control_only_step_keeps_lifecycle_and_skips_input_construction(aux_enab
     for name in ("_handle_async_chunk_updates", "add_requests", "update_requests", "_sync_native_data_plane_payloads"):
         setattr(runner, name, MagicMock(side_effect=AssertionError("control step built model inputs")))
     output = object()
-    runner.kv_connector = SimpleNamespace(no_forward=lambda _s: output)
+    runner.kv_connector = SimpleNamespace(handle_preemptions=lambda _s: None, no_forward=lambda _s: output)
     runner._merge_ec_connector_no_forward = lambda _s, value: value
     runner._attach_native_data_plane_signals = lambda value: value
     metadata = object()
@@ -636,7 +636,7 @@ def test_prewarm_runs_after_finish_and_only_on_consecutive_idle_steps(cached):
         setattr(runner, name, MagicMock())
     runner.aux_output_connector = None
     output = object()
-    runner.kv_connector = SimpleNamespace(no_forward=lambda s: output)
+    runner.kv_connector = SimpleNamespace(handle_preemptions=lambda _s: None, no_forward=lambda s: output)
     runner._merge_ec_connector_no_forward = lambda s, value: value
     runner._attach_native_data_plane_signals = lambda value: value
     cached_reqs = CachedRequestData.make_empty()
