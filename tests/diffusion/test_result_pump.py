@@ -162,6 +162,34 @@ class TestWaitOutputReady:
 class TestResultPumpDispatch:
     """Test _result_pump message routing (running the real pump in a thread)."""
 
+    @pytest.mark.parametrize("local_reader", [True, False])
+    @pytest.mark.parametrize("dequeue_error", [TimeoutError, RuntimeError])
+    def test_pump_waits_for_notifications_and_rechecks_after_a_burst(
+        self, local_reader: bool, dequeue_error: type[Exception]
+    ) -> None:
+        executor = _make_executor()
+        spin = SimpleNamespace(busy_loop_s=1.0) if local_reader else None
+        waits: list[float] = []
+
+        def dequeue(timeout: float) -> int:
+            waits.append(timeout)
+            if len(waits) <= 2:
+                return len(waits)
+            if len(waits) == 3:
+                raise dequeue_error
+            executor._pump_stop.set()
+            raise TimeoutError
+
+        reader = SimpleNamespace(_spin_condition=spin, dequeue=dequeue)
+        executor._result_pump(reader)
+
+        assert [executor._sync_result_buffer.get_nowait() for _ in range(2)] == [1, 2]
+        if spin is not None:
+            assert spin.busy_loop_s == 0
+            assert waits == [1.0, 0.005, 0.005, 1.0]
+        else:
+            assert waits == [1.0] * 4
+
     def test_non_async_message_placed_in_sync_buffer(self):
         executor = _make_executor()
         msg = DiffusionOutput(output="sync_result")
@@ -356,7 +384,7 @@ class TestBatchSplitDelivery:
     @pytest.mark.parametrize("batch_id", [None, ""])
     def test_compute_done_requires_batch_id(self, batch_id: str | None) -> None:
         executor = _make_executor()
-        with pytest.raises(RuntimeError, match="Batch COMPUTE_DONE requires an async_output_id"):
+        with pytest.raises(RuntimeError, match="async_output_id"):
             self._run(executor, ["r0", "r1"], batch_id, deliver_early=False)
         assert not executor._batch_split_map
 

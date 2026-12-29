@@ -202,7 +202,7 @@ Copy structure from `test_cosmos3_vllm_omni.json` (2-GPU mark example).
 |------------|-------------|----------------|
 | Diffusion X2I/X2V | `dfx/perf/scripts/run_benchmark.py` | `test_cosmos3_vllm_omni.json` |
 | TTS | `dfx/perf/scripts/run_benchmark.py` | `test_tts.json`, `test_voxcpm2.json`, `test_higgs_audio_v3.json` |
-| Omni | `dfx/perf/scripts/run_benchmark.py` | `test_qwen3_omni_async_chunk.json`, `test_qwen3_omni_no_async_chunk.json`, … |
+| Omni | `dfx/perf/scripts/run_benchmark.py` | `test_qwen3_omni_non_full_duplex.json`, `test_qwen3_omni_duplex_omni_duplex_eval.json`, … |
 
 Do **not** put throughput/latency baselines inside `test_*_expansion.py` — that belongs in the dfx perf JSON + nightly Perf job.
 

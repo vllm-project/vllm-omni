@@ -63,6 +63,7 @@ _CFG: GroupCoordinator | None = None
 _DP: GroupCoordinator | None = None
 _FS: GroupCoordinator | None = None  # Fully Sharded (HSDP shard dimension)
 _HSDP_REPLICATE: GroupCoordinator | None = None  # HSDP replica dimension
+_VAE_ENCODER_GROUP: GroupCoordinator | None = None
 _TEXT_ENCODER_TP: GroupCoordinator | None = None  # generic HF text-encoder TP
 
 # Rank-layout metadata for expert parallelism. This is not a process group;
@@ -381,6 +382,26 @@ def is_dp_last_group():
 
 
 # * SET
+
+
+def get_vae_encoder_group(size: int) -> GroupCoordinator:
+    """Contiguous groups of ranks tiling the same input, created once by all workers."""
+    global _VAE_ENCODER_GROUP
+    world = get_world_group()
+    if size < 2 or world.world_size % size or (_DP is not None and _DP.world_size > 1):
+        raise ValueError("Parallel VAE encoding needs equal groups in a single request replica")
+    if size == world.world_size:
+        return world
+    if _VAE_ENCODER_GROUP is None:
+        _VAE_ENCODER_GROUP = init_model_parallel_group(
+            group_ranks=[world.ranks[i : i + size] for i in range(0, world.world_size, size)],
+            local_rank=world.local_rank,
+            backend=torch.distributed.get_backend(world.device_group),
+            parallel_mode="tensor",
+        )
+    if _VAE_ENCODER_GROUP.world_size != size:
+        raise ValueError("The VAE encoder group size cannot change within a worker")
+    return _VAE_ENCODER_GROUP
 
 
 def get_text_encoder_tp_group(tp_size: int) -> GroupCoordinator:
@@ -1236,6 +1257,61 @@ def initialize_model_parallel(
         raise
 
 
+def warmup_device_communicators() -> None:
+    """Create the device communicator of every multi-rank group now, in one fixed order on all ranks.
+
+    Called at worker startup where ``current_omni_platform.eager_device_communicator_init()`` holds.
+    Some backends build a group's communicator at the group's first collective; with CFG parallel
+    that is the distributed VAE's all_reduce in the middle of the first request, after the ring
+    buffers exist, and that lazy creation has hung on such a platform. Creating every communicator
+    at startup, before any ring buffer exists, avoids it.
+
+    Each rank belongs to exactly one group of each kind, so walking the kinds in the same order on
+    every rank cannot deadlock. Single-rank groups need no communicator and are skipped.
+    """
+    groups = []
+    seen: set[int] = set()
+
+    def add_group(group) -> None:
+        if group is not None and id(group) not in seen:
+            seen.add(id(group))
+            groups.append(group)
+
+    for coordinator in (
+        _WORLD,
+        _DP,
+        _CFG,
+        _PP,
+        _SP,
+        vllm_parallel_state._DP,
+        vllm_parallel_state._PP,
+        vllm_parallel_state._PCP,
+        vllm_parallel_state._TP,
+        vllm_parallel_state._EP,
+        _FS,
+        _HSDP_REPLICATE,
+    ):
+        if coordinator is not None:
+            add_group(coordinator.device_group)
+            for group in getattr(coordinator, "device_groups", ()):
+                add_group(group)
+            add_group(getattr(coordinator, "skip_device_group", None))
+        if coordinator is _SP and _SP is not None:
+            add_group(_SP.ulysses_group)
+            add_group(_SP.ring_group)
+            add_group(_SP.allgather_group)
+    device = current_omni_platform.get_torch_device(get_world_group().local_rank)
+    probe = torch.zeros(1, device=device)
+    created = 0
+    for group in groups:
+        if group is None or torch.distributed.get_world_size(group) < 2:
+            continue
+        torch.distributed.all_reduce(probe, group=group)
+        created += 1
+    current_omni_platform.synchronize()
+    logger.info("Created %d device communicators at startup.", created)
+
+
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _DP, _CFG, _SP, _PP, _FS, _HSDP_REPLICATE, _TEXT_ENCODER_TP, _EXPERT_PARALLEL_GROUP_RANKS
@@ -1246,6 +1322,8 @@ def destroy_model_parallel():
     a2a_permute = sys.modules.get("vllm_omni.diffusion.distributed.a2a_permute")
     if a2a_permute is not None:
         a2a_permute.clear_a2a_permute_workspaces()
+
+    current_omni_platform.release_ring_kv_comms()
 
     if vllm_parallel_state._DP and vllm_parallel_state._DP is not _DP:
         vllm_parallel_state._DP.destroy()
@@ -1263,6 +1341,10 @@ def destroy_model_parallel():
         _HSDP_REPLICATE.destroy()
     _HSDP_REPLICATE = None
 
+    global _VAE_ENCODER_GROUP
+    if _VAE_ENCODER_GROUP is not None:
+        _VAE_ENCODER_GROUP.destroy()
+    _VAE_ENCODER_GROUP = None
     if _TEXT_ENCODER_TP:
         _TEXT_ENCODER_TP.destroy()
     _TEXT_ENCODER_TP = None
