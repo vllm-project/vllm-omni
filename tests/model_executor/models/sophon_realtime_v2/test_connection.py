@@ -126,6 +126,14 @@ def test_a_refused_update_changes_nothing() -> None:
     assert refused.session.heard == control.session.heard > 0
 
 
+@pytest.mark.parametrize("tools", [{}, "get_weather", [1], ["get_weather"], [{"name": "get_weather"}, None]])
+def test_tools_that_are_not_tool_objects_refuse_the_update(tools) -> None:
+    made = connection()
+    with pytest.raises(ValueError):
+        made.update({"audio": {"input": {"format": {"rate": 8000}}}, "tools": tools})
+    assert made.input_rate == 24000 and made.session.configured == []
+
+
 def test_an_update_that_is_accepted_takes_effect_as_a_whole() -> None:
     made = connection()
     made.update({"audio": {"input": {"format": {"rate": 8000}}}, "voice": "brand", "output_modalities": ["text"]})

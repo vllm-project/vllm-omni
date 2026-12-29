@@ -230,8 +230,8 @@ class SophonRealtimeV2Connection(RealtimeConnection):
         if rate is not None and (isinstance(rate, bool) or rate not in INPUT_RATES_HZ):
             raise ValueError(f"input rate must be one of {INPUT_RATES_HZ}")
         tools = values.get("tools")
-        if tools is not None and not isinstance(tools, list):
-            raise ValueError("tools must be a list")
+        if tools is not None and not (isinstance(tools, list) and all(isinstance(tool, Mapping) for tool in tools)):
+            raise ValueError("tools must be a list of tool objects")
         voice = extra.get("voice") or values.get("voice") or mapping(audio.get("output")).get("voice")
         voice = self.voices.voice(voice, self.session.voice) if isinstance(voice, str) and voice else None
         modalities = values.get("output_modalities")
