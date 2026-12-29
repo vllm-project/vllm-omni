@@ -2719,9 +2719,12 @@ def test_failed_deferred_draft_is_not_retried(monkeypatch):
     assert runner.take_draft_token_ids() == "tokens"
 
 
+@pytest.mark.parametrize("meta_per_request", [False, True])
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.cpu
-def test_async_output_trims_request_scoped_lists_and_preserves_static_axes(monkeypatch, mocker, async_chunk) -> None:
+def test_async_output_trims_request_scoped_lists_and_preserves_static_axes(
+    monkeypatch, mocker, async_chunk, meta_per_request
+) -> None:
     """Request-scoped token lists drop rejected draft rows without cropping reference or media axes."""
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -2744,13 +2747,21 @@ def test_async_output_trims_request_scoped_lists_and_preserves_static_axes(monke
     batch.num_tokens_after_padding = 8
     batch.num_computed_tokens_np = np.array([5, 10], dtype=np.int32)
 
+    meta_payload: Any = (
+        [
+            {"codec_frame_valid": valid_r0, "S_ref": s_ref},
+            {"codec_frame_valid": valid_r1, "S_ref": s_ref},
+        ]
+        if meta_per_request
+        else {
+            "codec_frame_valid": [valid_r0, valid_r1],
+            "S_ref": [s_ref, s_ref],
+        }
+    )
     mm_outputs = {
         "codes": {"mel": [mel_r0, mel_r1], "audio": [mel_r0, mel_r1], "ref": [ref_codes, ref_codes]},
         "hidden_states": {"latent": [lat_r0, lat_r1]},
-        "meta": {
-            "codec_frame_valid": [valid_r0, valid_r1],
-            "S_ref": [s_ref, s_ref],
-        },
+        "meta": meta_payload,
         "model_outputs": [quad_audio, quad_audio],
     }
     output = _async_output(

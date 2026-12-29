@@ -1394,13 +1394,22 @@ def _iter_pooler_payloads(
         scheduled_tokens = int(scheduled_rows[i]) if scheduled_rows is not None and i < len(scheduled_rows) else None
         audio_deltas = False
         if scheduled_tokens is not None and kept_tokens < scheduled_tokens:
-            valid = validity[list_idx] if isinstance(validity, list) else validity
+            if isinstance(meta, list):
+                req_meta = meta[list_idx] if list_idx < len(meta) else None
+                valid = req_meta.get("codec_frame_valid") if isinstance(req_meta, dict) else None
+                request_valid = True
+            elif isinstance(validity, list):
+                valid = validity[list_idx] if list_idx < len(validity) else None
+                request_valid = True
+            else:
+                valid = validity
+                request_valid = False
             audio_deltas = (
                 isinstance(valid, torch.Tensor)
                 and valid.ndim == 1
                 and (
                     len(valid) == scheduled_tokens
-                    if isinstance(validity, list)
+                    if request_valid
                     else len(valid) in (total_tokens, padded_total_tokens)
                 )
             )

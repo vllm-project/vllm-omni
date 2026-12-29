@@ -43,6 +43,7 @@ class _DummyInputBatch:
 
     input_ids: SimpleNamespace
     logits_indices: torch.Tensor
+    num_draft_tokens: int
     query_start_loc: torch.Tensor
 
     def __init__(self, indices, *, num_computed_tokens_cpu=None, req_ids=None):
@@ -2205,3 +2206,65 @@ def test_run_postprocess_excludes_rejected_draft_rows(batched: bool, use_gpu_qsl
         torch.testing.assert_close(seen_slices[0], hidden[0:5])
         torch.testing.assert_close(seen_slices[1], hidden[5:7])
         torch.testing.assert_close(seen_slices[2], hidden[9:10])
+
+
+@pytest.mark.cpu
+def test_compacted_speculative_decode_skips_span_read_when_hook_ignores_spans(mocker) -> None:
+    from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import CosyVoice3Model
+
+    state = _make_state(max_num_reqs=2, have_multimodal_outputs=True)
+    _fill_buffers(state, "r0", "r1")
+    cosy = object.__new__(CosyVoice3Model)
+    torch.nn.Module.__init__(cosy)
+    cosy._mrv2_step_conditioning = None
+    cosy.make_omni_output_mrv2 = None  # type: ignore[attr-defined]
+    cosy.requires_request_sample_eligibility = False  # type: ignore[attr-defined]
+    cosy.postprocess_requires_multimodal_outputs = False  # type: ignore[attr-defined]
+    state.model = cosy
+
+    batch = _DummyInputBatch([0, 1], req_ids=["r0", "r1"])
+    batch.num_draft_tokens = 2
+    batch.num_scheduled_tokens = [3, 3]
+    batch.query_start_loc_np = np.array([0, 2, 4], dtype=np.int32)
+    batch.query_start_loc = torch.tensor([0, 1, 4], dtype=torch.long)
+    batch.logits_indices = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+
+    span_spy = mocker.spy(state, "_request_token_spans")
+    hidden = torch.zeros(4, 2)
+    text_hidden, mm_out = state.postprocess_model_output(hidden, batch, SimpleNamespace())
+    assert text_hidden is hidden
+    assert mm_out == {}
+    span_spy.assert_not_called()
+
+    observed_spans: list[list[tuple[int, int]]] = []
+
+    def _span_consumer(h: torch.Tensor, *, request_token_spans: list[tuple[int, int]], **_kw: object) -> OmniOutput:
+        observed_spans.append(request_token_spans)
+        return OmniOutput(text_hidden_states=h, multimodal_outputs={})
+
+    state.model = SimpleNamespace(
+        make_omni_output=_span_consumer,
+        requires_request_sample_eligibility=False,
+        postprocess_requires_multimodal_outputs=False,
+    )
+    state.postprocess_model_output(hidden, batch, SimpleNamespace())
+    span_spy.assert_called_once_with(batch)
+    assert observed_spans == [[(0, 1), (1, 4)]]
+
+    def _consume_dict(h: torch.Tensor, kw: dict[str, object]) -> OmniOutput:
+        spans = kw["request_token_spans"]
+        assert isinstance(spans, list)
+        observed_spans.append(spans)
+        return OmniOutput(text_hidden_states=h, multimodal_outputs={})
+
+    def _delegating_consumer(h: torch.Tensor, **kwargs: object) -> OmniOutput:
+        return _consume_dict(h, kwargs)
+
+    state.model = SimpleNamespace(
+        make_omni_output=_delegating_consumer,
+        requires_request_sample_eligibility=False,
+        postprocess_requires_multimodal_outputs=False,
+    )
+    state.postprocess_model_output(hidden, batch, SimpleNamespace())
+    assert span_spy.call_count == 2
+    assert observed_spans == [[(0, 1), (1, 4)], [(0, 1), (1, 4)]]

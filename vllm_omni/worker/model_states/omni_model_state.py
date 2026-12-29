@@ -13,6 +13,8 @@ Extends ``DefaultModelState`` with:
 
 from __future__ import annotations
 
+import dis
+import functools
 import inspect
 import threading
 import types
@@ -112,6 +114,99 @@ class RequestLifecycleUpdate:
 
     reset_req_ids: set[str] = field(default_factory=set)
     release_req_ids: set[str] = field(default_factory=set)
+
+
+def _consts_mention_request_token_spans(consts: Iterable[Any]) -> bool:
+    for item in consts:
+        if item == "request_token_spans":
+            return True
+        if isinstance(item, (tuple, frozenset)) and _consts_mention_request_token_spans(item):
+            return True
+        if isinstance(item, types.CodeType) and _consts_mention_request_token_spans(item.co_consts):
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=64)
+def _code_consumes_request_token_spans(code: types.CodeType) -> bool:
+    argcount = code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & inspect.CO_VARARGS)
+    if "request_token_spans" in code.co_varnames[:argcount]:
+        return True
+    if not (code.co_flags & inspect.CO_VARKEYWORDS):
+        return False
+    if _consts_mention_request_token_spans(code.co_consts):
+        return True
+    kw_name = code.co_varnames[argcount]
+    ins: list[tuple[str, Any, str]] = []
+    for inst in dis.get_instructions(code):
+        if inst.opname in ("CACHE", "NOP", "RESUME", "EXTENDED_ARG", "NOT_TAKEN"):
+            continue
+        if (
+            inst.opname in ("LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW")
+            and isinstance(inst.argval, tuple)
+            and len(inst.argval) == 2
+        ):
+            ins.append(("LOAD_FAST", inst.argval[0], ""))
+            ins.append(("LOAD_FAST", inst.argval[1], ""))
+        elif (
+            inst.opname in ("STORE_FAST_LOAD_FAST", "STORE_FAST_STORE_FAST")
+            and isinstance(inst.argval, tuple)
+            and len(inst.argval) == 2
+        ):
+            second_op = "LOAD_FAST" if inst.opname == "STORE_FAST_LOAD_FAST" else "STORE_FAST"
+            ins.append(("STORE_FAST", inst.argval[0], ""))
+            ins.append((second_op, inst.argval[1], ""))
+        else:
+            ins.append((inst.opname, inst.argval, inst.argrepr))
+    for idx, (op, arg, _repr) in enumerate(ins):
+        if op in ("LOAD_CLOSURE", "MAKE_CELL") and arg == kw_name:
+            return True
+        if op in ("LOAD_FAST", "LOAD_DEREF", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW") and arg == kw_name:
+            nxt = ins[idx + 1] if idx + 1 < len(ins) else None
+            prev = ins[idx - 1] if idx > 0 else None
+            if nxt is None:
+                return True
+            if nxt[0] == "CONTAINS_OP" and prev is not None and prev[0] == "LOAD_CONST" and isinstance(prev[1], str):
+                continue
+            if (
+                nxt[0] in ("LOAD_ATTR", "LOAD_METHOD")
+                and nxt[1] in ("get", "pop")
+                and idx + 2 < len(ins)
+                and ins[idx + 2][0] == "LOAD_CONST"
+                and isinstance(ins[idx + 2][1], str)
+            ):
+                continue
+            if (
+                nxt[0] == "LOAD_CONST"
+                and isinstance(nxt[1], str)
+                and idx + 2 < len(ins)
+                and (ins[idx + 2][0] == "BINARY_SUBSCR" or (ins[idx + 2][0] == "BINARY_OP" and ins[idx + 2][2] == "[]"))
+            ):
+                continue
+            return True
+    return False
+
+
+def _hook_consumes_request_token_spans(hook: Any) -> bool:
+    func = hook.__func__ if isinstance(hook, types.MethodType) else hook
+    if isinstance(func, types.FunctionType) and not hasattr(func, "__wrapped__"):
+        return _code_consumes_request_token_spans(func.__code__)
+    if not callable(hook):
+        return False
+    if isinstance(hook, functools.partial):
+        if hook.keywords and "request_token_spans" in hook.keywords:
+            return False
+        return _hook_consumes_request_token_spans(hook.func)
+    target = inspect.unwrap(hook)
+    if not (inspect.isfunction(target) or inspect.ismethod(target)):
+        call = getattr(target, "__call__", None)
+        if call is None:
+            return True
+        target = inspect.unwrap(call)
+    code = getattr(target, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return True
+    return _code_consumes_request_token_spans(code)
 
 
 class OmniModelState(DefaultModelState):
@@ -1286,11 +1381,13 @@ class OmniModelState(DefaultModelState):
             )
         if not isinstance(model_output, OmniOutput) and hasattr(self.model, "make_omni_output"):
             if isinstance(model_output, (list, tuple)) or self.have_multimodal_outputs:
+                make_output = self.model.make_omni_output
                 buffer_list = self.intermediate_buffer.gather(input_batch)
-                make_output_kwargs = {
+                make_output_kwargs: dict[str, Any] = {
                     "model_intermediate_buffer": buffer_list,
-                    "request_token_spans": self._request_token_spans(input_batch),
                 }
+                if _hook_consumes_request_token_spans(make_output):
+                    make_output_kwargs["request_token_spans"] = self._request_token_spans(input_batch)
                 if requires_request_sample_eligibility(self.model):
                     make_output_kwargs["request_sample_eligible"] = self._request_sample_eligible(
                         input_batch, buffer_list
@@ -1304,7 +1401,7 @@ class OmniModelState(DefaultModelState):
                         )
                 make_output_kwargs["logits_index"] = logits_index
                 make_output_kwargs["runtime_additional_information"] = buffer_list
-                model_output = self.model.make_omni_output(model_output, **make_output_kwargs)
+                model_output = make_output(model_output, **make_output_kwargs)
 
         if isinstance(model_output, OmniOutput):
             text_hidden = model_output.text_hidden_states
