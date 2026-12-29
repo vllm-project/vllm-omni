@@ -649,6 +649,13 @@ CUDA/NPU retain the `ready` label trigger; `merge-test`, `nightly-test`, and `we
 
 [`skip_ci.py`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/scripts/skip_ci.py) classifies the git diff into buckets (docs / qualifying skip-mark / whitelisted L2·L3·L4/L5 YAML / other), then picks one decision path. CUDA/NPU apply that decision by injecting Buildkite `if` on `bootstrap-upload-steps.yml` step keys; AMD/Intel call `gate_bootstrap_ci <platform> <l2|l3>`.
 
+Buildkite counts files under `docs/`, `.md` files anywhere, and `mkdocs.yml` as documentation. The following recipe files also qualify.
+
+- Images under `recipes/` with the extensions `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, or `.webp`
+- `recipes/manifest.yaml` and `.yaml` or `.yml` files under `recipes/models/`
+
+The [Recipes workflow](https://github.com/vllm-project/vllm-omni/blob/main/.github/workflows/recipes.yml) still runs on GitHub for the manifest and changes under `recipes/models/`. Runtime inputs such as `recipes/attention/*.json` and deployment YAML under `recipes/FastVideo/` still trigger normal CI.
+
 ##### Decision overview
 
 | Diff shape | Path | Default L2/L3 |

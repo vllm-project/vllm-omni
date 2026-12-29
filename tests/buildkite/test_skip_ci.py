@@ -51,6 +51,38 @@ def test_docs_only_change() -> None:
     assert _decision(["docs/foo.md", "README.md", "mkdocs.yml"]).skip_all
 
 
+def test_recipe_docs_only_skip_ci() -> None:
+    files = [
+        "recipes/SandAI/MAGI-2/README.md",
+        "recipes/SandAI/MAGI-2/magi-2-architecture.svg",
+        "recipes/models/sand-ai/MAGI-2.yaml",
+        "recipes/manifest.yaml",
+    ]
+    assert _decision(files).skip_all
+
+
+@pytest.mark.parametrize("extension", ["png", "jpg", "jpeg", "gif", "webp"])
+def test_recipe_images_skip_ci(extension: str) -> None:
+    assert _decision([f"recipes/vendor/model/example.{extension}"]).skip_all
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "recipes/attention/fa4-subblock.json",
+        "recipes/FastVideo/fasth3-8step-8gpu.yaml",
+        "recipes/models/vendor/loader.py",
+        "recipes/models-extra/model.yaml",
+        "examples/architecture.svg",
+        "vllm_omni/foo.py",
+    ],
+)
+def test_recipe_docs_mixed_with_other_files_run_normal_ci(path: str) -> None:
+    decision = _decision(["recipes/manifest.yaml", path])
+    assert not decision.skip_all
+    assert not decision.skip_l2_l3
+
+
 def test_docs_only_rejects_product_code() -> None:
     assert not _decision(["docs/foo.md", "vllm_omni/foo.py"]).skip_all
 
@@ -335,7 +367,7 @@ def test_mixed_product_code_disables_targeting() -> None:
 
 
 def test_docs_mixed_with_ci_yaml_follows_yaml_gating() -> None:
-    decision = _decision(["docs/a.md", ".buildkite/cuda/test-ready.yml"])
+    decision = _decision(["docs/a.md", "recipes/models/vendor/model.yml", ".buildkite/cuda/test-ready.yml"])
     assert _is_yaml_gated(decision)
     assert not decision.skip_all
     assert decision.is_run("cuda", "l2")
