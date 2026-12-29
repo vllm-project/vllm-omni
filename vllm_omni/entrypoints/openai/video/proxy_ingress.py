@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
+from dataclasses import dataclass
 from typing import Any, cast
 
 from vllm_omni.diffusion.interaction.proxy import ProxyPacket, ProxySequence, ProxyStreamSpec
@@ -11,27 +12,39 @@ from vllm_omni.inputs.data import OmniInteractionEvent, OmniInteractionPrompt
 from vllm_omni.model_extras import get_proxy_stream_spec_resolver
 
 
-def live_proxy_spec(engine_client: Any, stage_configs: list[Any] | None) -> ProxyStreamSpec | None:
-    config = resolve_diffusion_od_config(None, engine_client)
-    stages = stage_configs or getattr(engine_client, "stage_configs", None) or ()
-    stage = next((s for s in stages if get_stage_type(s) == "diffusion"), None)
-    architecture = _config_value(config, "model_class_name") or _stage_diffusion_model_class_name(stage)
-    resolver = get_proxy_stream_spec_resolver(architecture)
-    if resolver is None:
-        return None
+@dataclass(frozen=True)
+class LiveDiffusionStage:
+    """The served diffusion stage: its architecture and the configs that can hold its options."""
 
-    def option(name: str) -> Any:
-        for source in (config, _config_value(stage, "diffusion_config"), _config_value(stage, "engine_args")):
+    architecture: str | None
+    sources: tuple[Any, ...]
+
+    def option(self, name: str) -> Any:
+        for source in self.sources:
             value = _config_value(source, name)
             if value is not None:
                 return value
         return None
 
-    if not option("streaming_output"):
+
+def live_diffusion_stage(engine_client: Any, stage_configs: list[Any] | None) -> LiveDiffusionStage:
+    config = resolve_diffusion_od_config(None, engine_client)
+    stages = stage_configs or getattr(engine_client, "stage_configs", None) or ()
+    stage = next((s for s in stages if get_stage_type(s) == "diffusion"), None)
+    return LiveDiffusionStage(
+        architecture=_config_value(config, "model_class_name") or _stage_diffusion_model_class_name(stage),
+        sources=(config, _config_value(stage, "diffusion_config"), _config_value(stage, "engine_args")),
+    )
+
+
+def live_proxy_spec(engine_client: Any, stage_configs: list[Any] | None) -> ProxyStreamSpec | None:
+    stage = live_diffusion_stage(engine_client, stage_configs)
+    resolver = get_proxy_stream_spec_resolver(stage.architecture)
+    if resolver is None or not stage.option("streaming_output"):
         return None
-    model = option("model") or getattr(engine_client, "model", None)
+    model = stage.option("model") or getattr(engine_client, "model", None)
     if not model:
-        raise ValueError(f"{architecture} requires a model path for proxy streaming")
+        raise ValueError(f"{stage.architecture} requires a model path for proxy streaming")
     return resolver(model)
 
 

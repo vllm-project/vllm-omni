@@ -149,6 +149,8 @@ cancellation discards them.
 | Server to client | Binary frame | Carries one fragmented MP4 chunk |
 | Client to server | `session.interaction` | Queues an optional interaction (e.g., prompt. camera action) during generation |
 | Server to client | `session.interaction.queued` | Confirms that an interaction was queued |
+| Client to server | `session.input.append` | Adds streamed speech; the next frame is binary PCM16 |
+| Client to server | `session.input.commit`, `session.input.clear`, `session.input.reset` | Ends an utterance, drops buffered speech, or restarts the model history |
 | Client to server | `session.ping` | Refreshes the stall clock |
 | Server to client | `session.pong` | Acknowledges a ping |
 | Client to server | `session.stop` | Cancels the active generation; the resulting `session.done` reports `stop_latency_s` |
@@ -334,6 +336,77 @@ message. If the model rejects the interaction later, for example because the
 modality is unsupported or the payload is invalid, the server sends an `error`
 with `"code": "interaction_failed"` and the same `event_id`. Generation keeps
 streaming, and the `event_id` may be reused.
+
+## Live Input
+
+A model can take its driving media while it generates, instead of as one clip in
+`session.start`. The Vidu S3 realtime deployments support this: Avatar takes
+speech, and Editing takes camera frames. Open the session with `live_input` and
+without `num_frames`, playback pacing or media paths:
+
+```json
+{
+  "type": "session.start",
+  "prompt": "The person talks to the camera",
+  "image_reference": {"image_url": "data:image/png;base64,..."},
+  "extra_params": {"live_input": true}
+}
+```
+
+`image_reference` is the Avatar portrait or an Editing reference. It can also be
+sent later with `session.input.reference`; nothing renders before it arrives.
+`video.start` describes the expected media in `input`:
+
+| Task | `input` | One `session.input.append` carries |
+| ---- | ------- | ---------------------------------- |
+| Avatar | `{"type": "speech", "format": "pcm16", "channels": 1, "sample_rate": 48000, "unit_samples": 24000}` | PCM16 of any length, up to 120 s in the buffer |
+| Editing | `{"type": "video", "format": ["jpeg", "png"], "fps": 24, "first_unit_frames": 1, "unit_frames": 4}` | One encoded frame, up to 240 frames or 64 MiB in the buffer. All frames have the size of the first one |
+
+Each unit renders one chunk, and `generation_chunk_index` counts chunks from
+zero for the whole session. The session has no planned length, and it renders
+nothing while no media arrives.
+
+| Message | Effect | Reply |
+| ------- | ------ | ----- |
+| `session.input.append` | Buffers the media in the next binary frame | `session.input.appended` |
+| `session.input.commit` | Renders the last partial unit now, padded with silence or its last frame | `session.input.committed` |
+| `session.input.clear` | Drops the media that is still buffered | `session.input.cleared` |
+| `session.input.cancel` | Also drops the chunks in progress, and restarts the model from the current prompt and references | `session.input.cancelled` |
+| `session.input.reference` | Replaces the reference images with the next `images` binary frames (default 1; Editing takes up to 2). Requires an `event_id` | `session.input.reference.queued` |
+| `session.input.reset` | Restarts the model history and keeps buffered media. Requires an `event_id` | `session.input.reset.queued` |
+| `session.input.finish` | Takes no more input, renders everything buffered, and ends with `session.done` | `session.input.finish.queued` |
+
+Replies repeat the `event_id` when the message has one. `appended`, `committed`
+and `finish.queued` carry `buffered_samples` or `buffered_frames`; `cleared` and
+`cancelled` carry `discarded_samples` or `discarded_frames`. A message that
+cannot be applied is answered with an `error` whose code is `input_rejected`,
+and the session continues. `session.stop` ends the session at once, without
+rendering what is buffered.
+
+**Interrupting.** At most two units are ahead of the output. After `clear`,
+these still render, and new media starts at `next_chunk_index`. After `cancel`,
+they do not: the next chunk is `next_chunk_index`, and it starts from the
+reference image instead of continuing the motion. `cancel` takes effect once
+the chunk being computed is done.
+
+**Changing conditions.** Prompt updates use `session.interaction`, for Editing
+too. Prompts, references and resets overtake buffered media. The chunk an update
+takes effect on lists its `event_id` in `started_event_ids` and
+`completed_event_ids`; an update replaced by a later one before that is listed
+in `coalesced_event_ids`. One that fails is reported as an `error` with code
+`interaction_failed`, and the session keeps its previous conditions.
+
+- A new Avatar portrait restarts the model history. It is cropped to the aspect
+  ratio of the first one, because the size of the output video is fixed.
+- Editing prepares new conditions while the camera keeps rendering with the old
+  ones, and then switches on a single frame that starts a new history.
+- An Avatar chunk that starts a history has 13 frames instead of 12, because the
+  portrait plays over one frame of silence.
+
+Chunks render as fast as the model allows, without playback pacing. Append media
+at about the speed it plays, so that an interruption has little left to play.
+Send silence to keep an Avatar moving between utterances, or `session.ping` to
+keep an idle session open.
 
 The default start timeout is 10 seconds and the server reports a stall after
 about 60 seconds without generation progress or a `session.ping`. See the
