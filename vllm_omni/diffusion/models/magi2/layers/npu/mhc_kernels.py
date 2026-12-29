@@ -12,7 +12,6 @@ from vllm_omni.platforms.npu import is_a5
 _cann = getattr(getattr(tl, "extra", None), "cann", None) if HAS_TRITON else None
 extract_slice = getattr(getattr(_cann, "extension", None), "extract_slice", None)
 _FORMAT_ND = 2
-# With one program per token, each launch grid must fit in the 16-bit coreDim field.
 _MAX_TOKENS_PER_LAUNCH = 65535
 
 
