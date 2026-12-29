@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MiniCPM-o 5.5 duplex Thinker with streaming Whisper and hybrid Qwen3.5."""
 
-from collections.abc import Iterable
-from dataclasses import astuple
+from collections.abc import Iterable, Mapping
+from dataclasses import astuple, replace
 
 import torch
 from torch import nn
@@ -19,6 +19,9 @@ from vllm.model_executor.models.minicpmo5_5 import (
 from vllm.model_executor.models.minicpmv import MiniCPMVMultiModalDataParser
 from vllm.model_executor.models.minicpmv4_7 import MiniCPMV4_7MultiModalProcessor
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.inputs import MultiModalKwargsItems, NestedTensors
+from vllm.multimodal.parse import MultiModalDataItems
+from vllm.multimodal.processing.processor import MultiModalPromptUpdates
 from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
@@ -26,7 +29,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMForConditionalGeneration as StreamingAudio,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
-    MiniCPMOAudioProcessingInfo,
+    MiniCPMOAudioPromptMixin,
     MiniCPMOMultiModalDataParser,
     MiniCPMWhisperEncoder,
     MultiModalProjector,
@@ -97,7 +100,7 @@ class MiniCPMO55DataParser(MiniCPMVMultiModalDataParser, MiniCPMOMultiModalDataP
     """Use vLLM's visual embedding items and Omni's audio embedding items."""
 
 
-class MiniCPMO55ProcessingInfo(MiniCPMOAudioProcessingInfo, MiniCPMO5_5ProcessingInfo):
+class MiniCPMO55ProcessingInfo(MiniCPMOAudioPromptMixin, MiniCPMO5_5ProcessingInfo):
     def get_data_parser(self):
         return MiniCPMO55DataParser(
             target_sr=self.get_default_audio_sampling_rate(), expected_hidden_size=self._get_expected_hidden_size()
@@ -108,6 +111,16 @@ class MiniCPMO55Processor(MiniCPMO5_5MultiModalProcessor):
     def apply(self, inputs, timing_ctx):
         return super().apply(self.info.with_tts_prompt(inputs), timing_ctx)
 
+    def process_mm_inputs(
+        self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
+    ) -> Mapping[str, NestedTensors]:
+        vision_kwargs = {k: v for k, v in mm_kwargs.items() if k not in ("chunk_input", "live_duplex_unit", "use_tts")}
+        audio_kwargs = {"chunk_input": self.info.get_audio_chunk_input(mm_kwargs)}
+        return {
+            **MiniCPMV4_7MultiModalProcessor.process_mm_inputs(self, mm_data, vision_kwargs),
+            **self.process_audios(mm_data, audio_kwargs),
+        }
+
     def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
         vision = MiniCPMV4_7MultiModalProcessor._get_prompt_updates(
             self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs
@@ -116,6 +129,21 @@ class MiniCPMO55Processor(MiniCPMO5_5MultiModalProcessor):
             mm_items, hf_processor_mm_kwargs, chunk_input=self.info.get_audio_chunk_input(hf_processor_mm_kwargs)
         )
         return [*vision, audio]
+
+    def _get_mm_prompt_updates(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_processor_mm_kwargs: Mapping[str, object],
+        out_mm_kwargs: MultiModalKwargsItems,
+    ) -> MultiModalPromptUpdates:
+        """Accept checkpoint markers as aliases of the resolved native replacements."""
+        updates = dict(super()._get_mm_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs))
+        aliases = {"image": "(<image>./</image>)", "video": "(<video>./</video>)", "audio": "<audio>./</audio>"}
+        for modality, marker in aliases.items():
+            if items := updates.get(modality):
+                target = self.info.get_tokenizer().encode(marker, add_special_tokens=False)
+                updates[modality] = [[*choices, replace(choices[0], target=target)] for choices in items]
+        return updates
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -135,6 +163,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     talker = None
     prefer_model_sampler = True
     have_multimodal_outputs = True
+    get_placeholder_str = MiniCPMO5_5.get_placeholder_str
     packed_modules_mapping = MiniCPMO5_5.packed_modules_mapping
     get_mamba_state_dtype_from_config = MiniCPMO5_5.get_mamba_state_dtype_from_config
     get_mamba_state_shape_from_config = MiniCPMO5_5.get_mamba_state_shape_from_config

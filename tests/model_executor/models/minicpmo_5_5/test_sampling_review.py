@@ -328,7 +328,8 @@ def test_private_marker_only_in_non_spoken(marker):
 
 
 @pytest.mark.parametrize("size,max_slices,expected", [((448, 224), 1, 66), ((896, 448), 9, 194)])
-def test_turn_image_placeholders_follow_processed_grids(model, mocker, size, max_slices, expected):
+@pytest.mark.parametrize("marker", ["<|image_pad|>", "(<image>./</image>)"])
+def test_turn_image_placeholders_follow_processed_grids(model, mocker, size, max_slices, expected, marker):
     from PIL import Image
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -350,9 +351,10 @@ def test_turn_image_placeholders_follow_processed_grids(model, mocker, size, max
     mc = mocker.Mock(spec=ModelConfig, model="test", hf_config=config, multimodal_config=mm, dtype=torch.float32)
     mc.get_multimodal_config.return_value = mm
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")))
-    marker = model.get_placeholder_str("image", 0)
+    assert model.get_placeholder_str("image", 0) == "<|image_pad|>"
+    assert model.get_placeholder_str("video", 0) == "<|video_pad|>"
     tokenizer.add_tokens(
-        [marker, model.get_placeholder_str("video", 0), "<|image_pad|>", "<|video_pad|>"], special_tokens=True
+        ["(<image>./</image>)", "(<video>./</video>)", "<|image_pad|>", "<|video_pad|>"], special_tokens=True
     )
     proc = model._processor_factory.build_processor(InputProcessingContext(mc, tokenizer))
     items = proc.info.parse_mm_data({"image": [Image.new("RGB", size)]}, validate=False)
@@ -360,3 +362,88 @@ def test_turn_image_placeholders_follow_processed_grids(model, mocker, size, max
     result = proc.apply(inputs, TimingContext(enabled=False))
     grids = result["mm_kwargs"]["image"][0]["tgt_sizes"].data
     assert result["mm_placeholders"]["image"][0].get_num_embeds() == grids.prod(-1).sum().item() // 16 == expected
+
+
+def test_turn_checkpoint_prompt_ranges(model, mocker):
+    """Run the 5.5 vendored processor with a local checkpoint, without loading model weights."""
+    import os
+
+    import numpy as np
+    from PIL import Image
+    from transformers import AutoConfig, AutoTokenizer
+    from vllm.config import ModelConfig
+    from vllm.config.multimodal import MultiModalConfig
+    from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5, MiniCPMO5_5ImageProcessor
+    from vllm.multimodal.processing import InputProcessingContext
+    from vllm.multimodal.processing.context import TimingContext
+    from vllm.multimodal.processing.inputs import ProcessorInputs
+    from vllm.transformers_utils.processors.minicpmo import MiniCPMOProcessor
+
+    path = os.environ.get("MINICPMO_5_5_MODEL_PATH")
+    if not path:
+        pytest.skip("Set MINICPMO_5_5_MODEL_PATH to a local MiniCPM-o 5.5 checkpoint")
+    config = AutoConfig.from_pretrained(path, trust_remote_code=True, local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True, local_files_only=True)
+    mm = MultiModalConfig(limit_per_prompt={"image": 1, "video": 1, "audio": 1})
+    mc = mocker.Mock(
+        spec=ModelConfig,
+        model=path,
+        revision=None,
+        trust_remote_code=True,
+        hf_config=config,
+        multimodal_config=mm,
+        dtype=torch.bfloat16,
+        session_mode="turn",
+    )
+    mc.get_multimodal_config.return_value = mm
+    mc.get_inputs_embeds_size.return_value = config.text_config.hidden_size
+    proc = model._processor_factory.build_processor(InputProcessingContext(mc, tokenizer))
+    hf = proc.info.get_hf_processor()
+    assert isinstance(hf, MiniCPMOProcessor)
+    assert isinstance(hf.image_processor, MiniCPMO5_5ImageProcessor)
+    data = {
+        "image": [Image.new("RGB", (448, 224))],
+        "video": [np.zeros((2, 224, 448, 3), dtype=np.uint8)],
+        "audio": [np.zeros(32_000, dtype=np.float32)],
+    }
+    markers = [MiniCPMO5_5.get_placeholder_str(modality, 0) for modality in data]
+    assert markers == [model.get_placeholder_str(modality, 0) for modality in data]
+    template = tokenizer.apply_chat_template(
+        [{"role": "user", "content": [{"type": "image"}, {"type": "audio"}]}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    for prompt, modalities in [
+        ("\n".join(markers), ["image", "video", "audio"]),
+        ("(<image>./</image>)\n(<video>./</video>)\n<audio>./</audio>", ["image", "video", "audio"]),
+        (template, ["image", "audio"]),
+    ]:
+        items = proc.info.parse_mm_data({m: data[m] for m in modalities}, validate=False)
+        inputs = ProcessorInputs(
+            tokenizer.encode(prompt, add_special_tokens=False),
+            items,
+            hf_processor_mm_kwargs={"max_slice_nums": 1, "chunk_input": True, "use_tts": True},
+        )
+        result = proc.apply(inputs, TimingContext(enabled=False))
+        ids = result["prompt_token_ids"]
+        end = 0
+        for modality in modalities:
+            (span,) = result["mm_placeholders"][modality]
+            assert end <= span.offset
+            end = span.offset + span.length
+            if modality == "audio":
+                expected = 2 * (50 // config.audio_pool_step)
+                token = "<unk>"
+                assert ids[span.offset : end].count(tokenizer.audio_start_id) == 2
+                assert ids[span.offset : end].count(tokenizer.audio_end_id) == 2
+            else:
+                key = "tgt_sizes" if modality == "image" else "video_tgt_sizes"
+                grids = result["mm_kwargs"][modality][0][key].data
+                expected = grids.prod(-1).sum().item() // 16
+                token = f"<|{modality}_pad|>"
+            assert (
+                span.get_num_embeds()
+                == ids[span.offset : end].count(tokenizer.convert_tokens_to_ids(token))
+                == expected
+            )
+        assert ids[-4:] == tokenizer.convert_tokens_to_ids(["<|spk_bos|>", "<|spk|>", "<|spk_eos|>", "<|tts_bos|>"])

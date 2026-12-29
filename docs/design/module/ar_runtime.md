@@ -159,7 +159,7 @@ monitoring. These startup passes leave EPLB load recording disabled.
 The opt-in boolean `minicpmo_duplex_split_prefill_decode` (implemented in
 `vllm_omni/core/sched/pd_rotation.py` via `LocalPDRotator`) schedules ready
 MiniCPM-o 4.5 and 5.5 duplex Thinker prefill and decode requests in separate
-local steps. The option defaults to false. The default 5.5 duplex profile
+local steps. The option defaults to false. The opt-in 5.5 `duplex` profile
 enables it and limits new prefill admissions to one per step. Enabling it
 on turn mode, the Talker, or other models logs a warning once and leaves
 normal scheduling active.

@@ -757,10 +757,27 @@ def test_duplex_sampler_uses_session_policy_in_batch_order():
     assert fallback == [(0.6, 50.0, 0.9), (0.6, 50.0, 0.9)]
 
 
+def test_no_override_keeps_eager_tp2_thinker(monkeypatch, checkpoint_factory):
+    monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
+    path = get_deploy_config_path("minicpmo_5_5.yaml")
+    deploy = load_deploy_config(path)
+    for override in (None, path):
+        pipeline = checkpoint_factory.get_pipeline_config("checkpoint", True, override)
+        assert deploy.pipeline == pipeline.model_type == "minicpmo_5_5_thinker_only"
+        (stage,) = merge_pipeline_deploy(pipeline, deploy)
+        args = stage.yaml_engine_args
+        assert stage.yaml_runtime["devices"] == "0,1"
+        assert args["tensor_parallel_size"] == 2 and args["enforce_eager"]
+        assert args["max_num_seqs"] == deploy.duplex_session.max_sessions == 8
+        assert not deploy.duplex_session.collect_stats and not deploy.async_chunk
+        assert not (args.get("hf_overrides") or {}).get("duplex_scaled_jpeg")
+        assert not (args.get("additional_config") or {}).get("minicpmo_duplex_split_prefill_decode")
+
+
 def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkpoint_factory):
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
 
-    monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "duplex")
     deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5.yaml"))
     structured = checkpoint_factory.create_from_model(
         "checkpoint", trust_remote_code=True, cli_overrides={}, deploy_config_path=None
@@ -777,6 +794,7 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(monkeypatch, checkp
     assert opts["minicpmo_duplex_split_prefill_decode"] and opts["minicpmo_duplex_max_prefill_admissions"] == 1
     overrides = actual[0]["hf_overrides"]
     assert opts["minicpmo_duplex_early_cpu_preprocessing"] and overrides["duplex_overlap_encoders"]
+    assert overrides["duplex_scaled_jpeg"]
     assert overrides["duplex_cache_ref_audio"] and overrides["duplex_cache_silent_prefix"]
     vocoder = actual[2]["additional_config"]
     codec = deploy.connectors["connector_of_shared_memory"]["extra"]

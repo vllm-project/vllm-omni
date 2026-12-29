@@ -2875,18 +2875,20 @@ cancels its tasks and releases its recordings.
 The [default CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
 uses `minicpmo_5_5.yaml` for both session modes. Checkpoint discovery reads
 the selected pipeline from the same file as an explicit launch.
-`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` selects three-stage speech
-(`duplex`), turn-based speech (`turn`) or TP2 text-only duplex (`thinker`).
+With `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `thinker`,
+the eager TP2 Thinker serves up to eight text-only duplex sessions.
+Set it to `duplex` for the experimental three-stage speech profile or
+`turn` for turn-based speech with FP16 Flow and HiFT.
 The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
 Thinker-only pipeline independently of the default profile.
-Turn mode uses the native 5.5 processor to match image placeholders to
-the source and slice grids while retaining the checkpoint's chat markers.
+Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
+`<|video_pad|>` markers. The legacy image and video markers and the
+checkpoint's unparenthesized audio marker reuse the same prompt ranges.
 For turn-based speech the 5.5 bridge supplies its own TTS boundaries.
 Only the final prompt token or a marker in the current reply can open a
 speech span. Plain chat without a marker uses the assistant reply.
-The default `duplex` mode
-reuses the MiniCPM-o 4.5 transport and session lifecycle.
+Realtime duplex reuses the MiniCPM-o 4.5 transport and session lifecycle.
 Both model versions declare rotation, the reference audio key and the
 chat audio handoff in `PipelineConfig.capabilities`. The chat handler reads
 the selected pipeline. Stage construction passes rotation support to the
@@ -2949,7 +2951,7 @@ Thinker's image positions and delta. Duplex preprocessing stores the
 scheduled positions in each request's buffer. The native runner consumes
 those slices in batch order using `seq_token_counts` and updates the static
 position tensor before graph replay. The eager forward also accepts
-unconsumed slices. The default CUDA profile enables decode-only CUDA graphs
+unconsumed slices. The opt-in `duplex` profile enables decode-only CUDA graphs
 in vLLM and alternates prefill and decode in the local Thinker scheduler.
 The optional `minicpmo_duplex_vision_graphs` path replays the native vision
 tower for unpadded frames of one grid size. Patch embedding uses the
@@ -2986,7 +2988,7 @@ Sliding-window eviction would require replaying the Canvas and recurrent
 state. A forced interruption starts a new epoch and discards the old
 request's KV cache. The Talker uses 1D rotary positions.
 
-Both modes load the Thinker and its routed experts in BF16. Allow
+Both opt-in profiles load the Thinker and its routed experts in BF16. Allow
 enough memory on device 0 for the full weights, KV cache and CUDA graphs.
 The Thinker enables FlashInfer autotuning on supported GPUs. The first
 startup can take longer while FlashInfer builds and tunes its kernels.
@@ -2994,7 +2996,7 @@ The prefill admission limit bounds new prefills per scheduling step.
 Paused streams retain their slots, and the scheduler restores the original
 capacity before the next step. It does not cap the number of decodes.
 
-The default CUDA profile also overlaps the encoders and prepares camera frames
+The `duplex` profile also overlaps the encoders and prepares camera frames
 on the CPU as soon as they arrive. Early preprocessing is limited to TP1.
 The streaming audio encoder uses pinned host transfers and captures its
 CUDA graphs during model loading, before KV cache sizing. It captures
@@ -3018,7 +3020,7 @@ the checkpoint processor. If that check fails, it recomputes the window.
 For a new accelerator, check the selected MoE kernel and compare response
 accuracy and busy RTF on the same sessions.
 
-For live camera input, the default CUDA profile keeps the 448² target
+For live camera input, the `duplex` profile keeps the 448² target
 area and all input frames. Scaled JPEG decoding can change pixel values.
 A JPEG with a valid header and an undecodable body fails its own append.
 Other sessions in the same batch retain their prepared frames.
@@ -3036,10 +3038,15 @@ enabled, it also casts the waveform decoder's filters once while keeping
 the pitch predictor in its native precision.
 The Thinker admits one new prefill per scheduling step to limit the cost
 of uncommon batch layouts. Up to 32 sessions can remain active and
-share decode steps. Each worker caches one reference
-embedding keyed by the decoded waveform’s bytes, shape and dtype. Set
-`duplex_cache_ref_audio` to `false` in the Thinker's `hf_overrides` to
-disable the reference cache.
+share decode steps.
+
+With `duplex_cache_ref_audio` enabled and no LoRA, each Thinker worker
+caches one reference embedding keyed by the decoded PCM bytes, shape
+and dtype. A hit returns a clone. This cache is independent of Thinker
+KV prefix caching, which is disabled in the supplied profiles.
+Changing `cache_salt` does not partition the reference embedding cache.
+Set `duplex_cache_ref_audio: false` in the Thinker's `hf_overrides` to
+disable this cross-session reuse.
 
 The profile also enables `duplex_cache_silent_prefix` for a single
 streaming audio input per encoder call. For up to 29 initial units
@@ -3091,7 +3098,7 @@ Changing block boundaries can change the waveform and the measured
 interval between packets. Compare playback deadlines and audio duration
 alongside packet latency.
 
-The default duplex profile uses the same speech and sampling settings for all
+The opt-in `duplex` profile uses the same speech and sampling settings for all
 sessions. All three stages share the 32-session limit. The
 Thinker captures decode graphs for batches of one through eight and
 for larger batches up to 32. For repeated sampling policies it replays
@@ -3337,7 +3344,7 @@ warning once and leaves the duplex hook unbound.
 ## Local P/D phase rotation
 
 The Stage 0 option `minicpmo_duplex_split_prefill_decode` defaults to
-`false`. The MiniCPM-o 5.5 duplex deployment explicitly enables it.
+`false`. The opt-in MiniCPM-o 5.5 `duplex` profile enables it.
 It applies only to MiniCPM-o 4.5 and 5.5 native-duplex Thinkers. Enabling
 it in turn mode, on the Talker or on other models logs a warning once
 and keeps normal scheduling. When

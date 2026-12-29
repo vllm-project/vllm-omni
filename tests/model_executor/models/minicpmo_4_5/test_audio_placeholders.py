@@ -157,7 +157,10 @@ def processor_5_5(mocker):
 
     mocker.patch.object(MiniCPMV4_7MultiModalProcessor, "_get_prompt_updates", return_value=[])
     info = object.__new__(MiniCPMO55ProcessingInfo)
-    info.ctx = _processing_info(_FakeProcessor()).ctx
+    processor = _FakeProcessor()
+    processor.pool_step = POOL_STEP
+    info.ctx = _processing_info(processor).ctx
+    mocker.patch.object(info, "get_hf_processor", return_value=processor)
     proc = object.__new__(MiniCPMO55Processor)
     proc.info = info
     return proc

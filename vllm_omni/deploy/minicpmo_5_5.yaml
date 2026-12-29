@@ -1,4 +1,4 @@
-profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,duplex}
+profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,thinker}
 session_mode: ${modes.${profile}.session_mode}
 pipeline: ${modes.${profile}.pipeline}
 cuda_mps: ${modes.${profile}.cuda_mps}
