@@ -20,6 +20,7 @@ from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.model_executor.models.haru.duplex.plugin import (
+    CHUNK_PERIOD_MS,
     FRAME_SAMPLES,
     SAMPLE_RATE,
     HaruDuplexPlugin,
@@ -76,6 +77,27 @@ def test_the_first_append_schedules_the_prompt_and_later_appends_one_frame() -> 
     assert buffer["request_id"] == "req" and buffer["global_request_id"] == ["session"]
     assert buffer["duplex"]["runtime_config"] == {"haru": {"seed": 3}}
     assert "runtime_config" not in second.prompt["model_intermediate_buffer"]["duplex"]
+
+
+def test_two_200_ms_appends_forward_three_frames_in_order() -> None:
+    plugin = _plugin()
+    buffer = plugin.create_session_state().audio_buffer
+    pcm = np.linspace(-0.5, 0.5, 3 * FRAME_SAMPLES, dtype="<f4")
+    frames: list[bytes] = []
+    for i, chunk in enumerate(np.split(pcm, 2)):
+        payload = {**_payload(), "audio": base64.b64encode(chunk.tobytes()).decode()}
+        frame = buffer.prepare_append(
+            payload, operation_id=f"append-{i}", chunk_period_ms=CHUNK_PERIOD_MS, allow_emit=True
+        )
+        while frame is not None:
+            plan = _plan(plugin, seq=len(frames) + 2, payload=frame.payload)
+            frames.append(plan.prompt["model_intermediate_buffer"]["duplex"]["payload"]["audio"])
+            frame.commit()
+            frame = buffer.prepare_backlog(operation_id=f"drain-{len(frames)}", chunk_period_ms=CHUNK_PERIOD_MS)
+
+    assert len(frames) == 3
+    assert b"".join(frames) == pcm.tobytes()
+    assert buffer.pending_byte_count == 0
 
 
 def _nonfinite_payload() -> dict[str, object]:

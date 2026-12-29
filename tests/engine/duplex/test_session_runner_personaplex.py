@@ -195,6 +195,44 @@ async def test_half_frames_are_buffered_until_a_whole_frame_exists() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_append_submits_every_complete_frame_and_retains_only_the_partial_tail() -> None:
+    h = await open_personaplex_harness()
+    try:
+        samples = np.arange(FRAME_SIZE * 2 + FRAME_SIZE // 2, dtype="<f4") / (FRAME_SIZE * 3)
+        raw = samples.tobytes()
+        events = await h.run(
+            commands.AppendAudio(audio=raw, format="pcm_f32le", sample_rate_hz=SAMPLE_RATE, is_speech=True)
+        )
+
+        submissions = submitted_duplex(h.port)
+        assert [item["seq"] for item in submissions] == [1, 2]
+        assert [len(sub.prompt["prompt_token_ids"]) for sub in h.port.submissions] == [1 + PREFILL_SLOTS, 1]
+        forwarded = bytearray()
+        for item in submissions:
+            payload = item["payload"]
+            assert isinstance(payload, dict)
+            forwarded.extend(base64.b64decode(payload["audio"]))
+        complete_bytes = FRAME_SIZE * 8
+        assert forwarded == raw[:complete_bytes]
+        retained_bytes = len(raw) - complete_bytes
+        assert h.runner.model_state.audio_buffer.pending_byte_count == retained_bytes
+        assert h.session.pending_input_bytes == retained_bytes
+        assert not any(event.type == "error" for event in events)
+
+        next_half = frame(FRAME_SIZE // 2, value=0.5)
+        await h.run(next_half)
+
+        submission = submitted_duplex(h.port)[-1]
+        assert submission["seq"] == 3
+        payload = submission["payload"]
+        assert isinstance(payload, dict)
+        assert base64.b64decode(payload["audio"]) == raw[complete_bytes:] + next_half.audio
+        assert h.session.pending_input_bytes == 0
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_a_wrong_rate_append_is_refused_without_a_submission() -> None:
     h = await open_personaplex_harness()
     try:

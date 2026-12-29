@@ -131,10 +131,10 @@ the model without any vendor flag.
 
 `PersonaPlexPcmAppendBuffer` is the `FixedFramePcmAppendBuffer` of
 `model_executor/common/duplex/pcm_buffer.py` at 24 kHz / 1920 samples /
-80 ms. It accepts 24 kHz `pcm_f32le` only, groups client packets into whole
-frames, takes one frame out per append as a reservation (committed when the
-stage accepted the append, rolled back to the front of the buffer when it did
-not), zero-pads only a final residual on commit, and never encodes audio.
+80 ms. It accepts 24 kHz `pcm_f32le` only. The session submits every complete
+frame in order and retains any partial frame for later input. Each frame is
+reserved until Stage 0 accepts it. If submission fails, the reservation is
+rolled back to the front of the buffer. A final residual is zero-padded on commit.
 
 ### Stage 0 streaming runtime (worker side)
 

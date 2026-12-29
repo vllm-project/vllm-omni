@@ -3,10 +3,9 @@
 """Transactional framing of client PCM into fixed model units.
 
 A frame-locked model (PersonaPlex: 1920 samples every 80 ms at 24 kHz) takes
-exactly one frame per append. Clients send arbitrary chunks, so the session
-runner buffers them here and takes one whole frame out at a time as a
-*reservation*: committed once the stage accepted the append, rolled back
-(the bytes go back to the front of the buffer) when it did not.
+exactly one frame per model submission. The session runner buffers client PCM
+and reserves each complete frame in order. A reservation commits once the
+stage accepts the frame or returns its bytes to the buffer on failure.
 """
 
 from __future__ import annotations
@@ -85,6 +84,10 @@ class FixedFramePcmAppendBuffer(PcmAppendBuffer):
     def has_pending(self) -> bool:
         return bool(self._buffer)
 
+    def has_ready_unit(self, *, chunk_period_ms: int) -> bool:
+        self._require_chunk_period(chunk_period_ms)
+        return len(self._buffer) >= self.frame_bytes
+
     def has_reserved(self) -> bool:
         return any(reservation.active for reservation in self._reservations)
 
@@ -106,12 +109,17 @@ class FixedFramePcmAppendBuffer(PcmAppendBuffer):
         allow_emit: bool,
     ) -> FixedFramePcmAppendReservation | None:
         self._require_chunk_period(chunk_period_ms)
-        if any(reservation.active and reservation.operation_id == operation_id for reservation in self._reservations):
-            raise ValueError(f"{self.model} duplicate active operation_id: {operation_id}")
+        self._require_available_operation_id(operation_id)
         self._buffer.extend(self._decode_payload(payload))
         if not allow_emit or len(self._buffer) < self.frame_bytes:
             return None
         return self._reserve_frame(payload, operation_id=operation_id, flush=False)
+
+    def prepare_backlog(self, *, operation_id: str, chunk_period_ms: int) -> FixedFramePcmAppendReservation | None:
+        if not self.has_ready_unit(chunk_period_ms=chunk_period_ms):
+            return None
+        self._require_available_operation_id(operation_id)
+        return self._reserve_frame({}, operation_id=operation_id, flush=False)
 
     def prepare_commit(self, *, operation_id: str, chunk_period_ms: int) -> FixedFramePcmAppendReservation:
         self._require_chunk_period(chunk_period_ms)
@@ -141,6 +149,10 @@ class FixedFramePcmAppendBuffer(PcmAppendBuffer):
     def _require_chunk_period(self, chunk_period_ms: int) -> None:
         if chunk_period_ms != self.chunk_period_ms:
             raise ValueError(f"{self.model} chunk_period_ms must be {self.chunk_period_ms}")
+
+    def _require_available_operation_id(self, operation_id: str) -> None:
+        if any(reservation.active and reservation.operation_id == operation_id for reservation in self._reservations):
+            raise ValueError(f"{self.model} duplicate active operation_id: {operation_id}")
 
     def _decode_payload(self, payload: dict[str, object]) -> bytes:
         if payload.get("format") != "pcm_f32le":
