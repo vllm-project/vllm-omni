@@ -116,9 +116,9 @@ Output of the command above (abridged):
       patterns               50%   of 4
 
   images         97.0% accepted
-  latency       p50 6.96s   p90 10.68s   p99 12.68s   (incl. queueing, concurrency 4)
-  throughput    29.35 images/min
-  cost          $0.00234 per accepted image
+  latency       p50 5.69s   p90 11.72s   p99 14.01s   (incl. queueing, concurrency 4)
+  throughput    31.35 images/min
+  cost          $0.00219 per accepted image
   coverage      101/101 of the dataset (100%)
 
   what failed   (coloring_page)
@@ -168,8 +168,8 @@ compare model + settings + GPUs, not serving efficiency:
 | Tasks delivered | 100% | 100% |
 | `preserved`, round 1 median | 0.98: edits in place | 0.18: keeps the product, re-composes the scene |
 | Image quality by round 3 (by eye) | visible noise | faint speckle |
-| Throughput | 22.8 images/min | 4.6 images/min |
-| Cost per accepted image | $0.0029 | $0.029 |
+| Throughput | 24.5 images/min | 4.6 images/min |
+| Cost per accepted image | $0.0027 | $0.029 |
 
 Both pass every check here, so the difference shows only in `preserved`, in throughput and in the
 images: the checks do not see the round-3 noise. `preserved` is most telling in round 1; later
