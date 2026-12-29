@@ -114,7 +114,7 @@ modes:
           minicpmo_duplex_prefill_graphs: true
           minicpmo_duplex_sampling_graphs: true
           minicpmo_duplex_early_cpu_preprocessing: true
-          minicpmo_duplex_max_prefill_admissions: 1
+          minicpmo_duplex_max_prefill_admissions: 4
         hf_overrides:
           duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2]
           duplex_overlap_encoders: true

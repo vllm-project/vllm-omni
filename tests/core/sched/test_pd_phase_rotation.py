@@ -388,23 +388,25 @@ def test_split_prefill_decode_accounts_for_pad_spec_decode_on_one_token_resume()
     assert s.schedule().num_scheduled_tokens == {"resumed": 8}
 
 
-def test_prefill_admission_limit_keeps_live_streams_and_restores_capacity():
+@pytest.mark.parametrize("limit", [1, 4])
+def test_prefill_admission_limit_keeps_live_streams_and_restores_capacity(limit):
     s = _rotation_scheduler(max_num_seqs=8, model_arch="MiniCPMO55OmniForConditionalGeneration")
-    s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = 1
+    s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = limit
     s._pd_rotator = LocalPDRotator.from_vllm_config(s.vllm_config)
     capacity = s.max_num_active_reqs
-    s.add_request(_duplex_request("one"))
-    s.add_request(_duplex_request("two"))
+    ids = [f"stream-{i}" for i in range(limit + 1)]
+    for req_id in ids:
+        s.add_request(_duplex_request(req_id))
     s.num_waiting_for_streaming_input = 2
     with pytest.raises(RuntimeError, match="injected"):
         with s._pd_rotator.step(s, False):
-            assert s.max_num_active_reqs == 3
+            assert s.max_num_active_reqs == 2 + limit
             raise RuntimeError("injected")
     assert s.max_num_active_reqs == capacity
     first = s.schedule()
-    assert list(first.num_scheduled_tokens) == ["one"]
+    assert list(first.num_scheduled_tokens) == ids[:limit]
     assert s.max_num_active_reqs == capacity
-    assert [r.request_id for r in s.waiting] == ["two"]
+    assert [r.request_id for r in s.waiting] == ids[limit:]
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
