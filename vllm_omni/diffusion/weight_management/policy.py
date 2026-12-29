@@ -439,6 +439,7 @@ def resolve_selection(
 
 LEGACY_RESIDENT_DIT_MODELS: frozenset[str] = frozenset(
     {
+        "Magi2VideoPipeline",
         "MiniMaxH3Pipeline",
         "TaoMateH3Pipeline",
         "TaoMateR1Pipeline",

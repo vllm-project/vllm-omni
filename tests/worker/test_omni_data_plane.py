@@ -7,14 +7,17 @@ import time
 import uuid
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Queue
 from types import SimpleNamespace
 from typing import Any
 
+import msgspec
 import pytest
 import torch
 from vllm import SamplingParams
 
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
+from vllm_omni.distributed.omni_connectors.connectors import mooncake_transfer_engine_connector as mooncake
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
@@ -1711,6 +1714,197 @@ def test_native_snapshot_distinguishes_fresh_samples_from_ledger_tail(plane):
     assert next_snapshot.last_output_token_id == 2150
     assert next_snapshot.sampled_token_ids == []
     assert first.sampled_token_ids == [2150]
+
+
+def test_release_skips_connectors_without_prefix_cleanup(plane):
+    plane._omni_connector = SimpleNamespace()
+    plane._request_ids_mapping = {}
+    plane.register_request(_new_request())
+    assert plane.release_shm_resources(["internal", "unknown"]) == 0
+    assert not plane._deferred_shm_releases
+
+
+@pytest.fixture
+def mooncake_plane(plane, mocker, request):
+    engine = mocker.patch.object(mooncake, "TransferEngine").return_value
+    engine.initialize.return_value = engine.register_memory.return_value = 0
+    cls = mooncake.MooncakeTransferEngineConnector
+    mocker.patch.object(cls, "_init_listener")
+    mocker.patch.object(cls, "_notify_listener")
+    blocks = getattr(request, "param", 1)
+    config = {"host": "127.0.0.1", "memory_pool_device": "cpu:0", "memory_pool_size": blocks * 4096}
+    with cls(config) as connector:
+        plane.__dict__.update(_omni_connector=connector, _stage_id=0, _request_ids_mapping={})
+        yield plane, connector
+
+
+@pytest.fixture
+def pull_for_a() -> bytes:
+    key = mooncake.MooncakeTransferEngineConnector._make_key("a_0_0", "0", "1")
+    return msgspec.msgpack.encode(mooncake.MooncakeAgentMetadata("127.0.0.1", 1234, key, [1], [4]))
+
+
+def test_release_reclaims_unread_mooncake_buffer_before_ttl(mooncake_plane):
+    plane, connector = mooncake_plane
+    data = torch.arange(128, dtype=torch.uint8)
+    assert connector.put("0", "1", "a_0_0", data)[0]
+    assert not connector.put("0", "1", "b_0_0", data)[0]
+    assert plane.release_shm_resources(["a"]) == 1
+    assert plane.release_shm_resources(["a", "unknown"]) == 0
+    assert connector.put("0", "1", "b_0_0", data)[0]
+
+
+def test_mooncake_release_before_late_pull(mooncake_plane, pull_for_a):
+    plane, connector = mooncake_plane
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert plane.release_shm_resources(["a"]) == 1
+    assert connector.put("0", "1", "b_0_0", torch.ones(1))[0]
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+    connector._handle_pull_request(responses, "", b"id", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_ERROR
+    connector.engine.batch_transfer_sync_write.assert_not_called()
+    assert not connector.allocator.free_blocks
+
+
+def test_mooncake_release_waits_for_terminal_publication(mooncake_plane):
+    plane, connector = mooncake_plane
+    plane.register_request(_new_request())
+    assert plane.release_shm_resources(["internal"]) == 0
+    assert connector.put("0", "1", "external_0_0", torch.ones(1))[0]
+    plane._cleanup_finished_entries(["internal"])
+    assert not connector._local_buffers
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+def test_mooncake_release_preserves_external_owner(mooncake_plane):
+    plane, connector = mooncake_plane
+    offset = connector.allocator.alloc(128)
+    with mooncake.ManagedBuffer(connector.allocator, offset, 128, connector.pool) as borrowed:
+        assert connector.put("0", "1", "a_0_0", borrowed)[0]
+        assert plane.release_shm_resources(["a"]) == 1
+        assert not connector._local_buffers
+        assert not connector.allocator.free_blocks
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+@pytest.mark.parametrize("mooncake_plane", [6], indirect=True)
+def test_mooncake_release_matches_only_own_chunks(mooncake_plane):
+    plane, connector = mooncake_plane
+    for key in ("a@b_0_0", "a@b_0_12", "a@b_0_other_0_0", "a@b_1_0", "other_0_0"):
+        assert connector.put("0", "1", key, torch.ones(1))[0]
+    assert connector.put("1", "2", "a@b_0_0", torch.ones(1))[0]
+    assert plane.release_shm_resources(["a@b"]) == 2
+    assert set(connector._local_buffers) == {"a@b_0_other_0_0@0_1", "a@b_1_0@0_1", "other_0_0@0_1", "a@b_0_0@1_2"}
+
+
+@pytest.mark.parametrize("mooncake_plane", [2], indirect=True)
+@pytest.mark.parametrize("status", [0, -1, RuntimeError("write failed")])
+def test_mooncake_release_during_pull(mooncake_plane, pull_for_a, status):
+    plane, connector = mooncake_plane
+    started, finish = threading.Event(), threading.Event()
+
+    def write(*args):
+        started.set()
+        assert finish.wait(timeout=5)
+        if isinstance(status, Exception):
+            raise status
+        return status
+
+    connector.engine.batch_transfer_sync_write.side_effect = write
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert connector.put("0", "1", "a_0_1", torch.ones(1))[0]
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pull = executor.submit(connector._handle_pull_request, responses, "", b"id", pull_for_a)
+        try:
+            assert started.wait(timeout=5)
+            duplicate: Queue[tuple[bytes, bytes]] = Queue()
+            connector._handle_pull_request(duplicate, "", b"retry", pull_for_a)
+            assert duplicate.get_nowait()[1] == mooncake.TRANS_ERROR
+            assert connector.engine.batch_transfer_sync_write.call_count == 1
+            connector.cleanup("a_0_0", "0", "1")
+            assert plane.release_shm_resources(["a"]) == 1
+            assert connector.allocator.free_blocks == [(4096, 4096)]
+            assert connector.put("0", "1", "b_0_0", torch.ones(1))[0]
+        finally:
+            finish.set()
+        pull.result(timeout=5)
+    assert responses.get_nowait()[1] == (mooncake.TRANS_DONE if status == 0 else mooncake.TRANS_ERROR)
+    assert plane.release_shm_resources(["a"]) == 0
+    assert connector.allocator.free_blocks == ([(0, 4096)] if status == 0 else [])
+    assert "b_0_0@0_1" in connector._local_buffers
+
+
+@pytest.mark.parametrize("failure", [-1, RuntimeError("write failed")])
+def test_mooncake_retry_after_failed_pull_releases_once(mooncake_plane, pull_for_a, mocker, failure):
+    plane, connector = mooncake_plane
+    free = mocker.spy(connector.allocator, "free")
+    connector.engine.batch_transfer_sync_write.side_effect = [failure, 0]
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+
+    connector._handle_pull_request(responses, "", b"id", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_ERROR
+    assert plane.release_shm_resources(["a"]) == 0
+    free.assert_not_called()
+
+    connector._handle_pull_request(responses, "", b"retry", pull_for_a)
+    assert responses.get_nowait()[1] == mooncake.TRANS_DONE
+    assert plane.release_shm_resources(["a"]) == 0
+    assert not connector._local_buffers
+    free.assert_called_once_with(0, 4)
+
+
+@pytest.mark.parametrize("cleanup_first", ["ttl", "explicit"])
+def test_mooncake_cleanup_before_request_release(mooncake_plane, mocker, cleanup_first):
+    plane, connector = mooncake_plane
+    free = mocker.spy(connector.allocator, "free")
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert connector._unread_chunks
+
+    if cleanup_first == "ttl":
+        clock = mocker.patch.object(mooncake, "_time_mod")
+        clock.monotonic.return_value = time.monotonic() + connector.buffer_ttl_seconds + 1
+        connector._cleanup_stale_buffers()
+    else:
+        connector.cleanup("a_0_0", "0", "1")
+
+    assert not connector._unread_chunks
+    assert not connector._local_buffers
+    assert plane.release_shm_resources(["a"]) == 0
+    free.assert_called_once()
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+def test_mooncake_release_and_ttl_reclaim_once(mooncake_plane):
+    plane, connector = mooncake_plane
+    assert connector.put("0", "1", "a_0_0", torch.ones(1))[0]
+    connector.buffer_ttl_seconds = 1e-9
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        sweep = executor.submit(connector._cleanup_stale_buffers)
+        plane.release_shm_resources(["a"])
+        sweep.result(timeout=5)
+    assert plane.release_shm_resources(["a"]) == 0
+    assert connector.allocator.free_blocks == [(0, 4096)]
+
+
+@pytest.mark.parametrize("mooncake_plane", [2], indirect=True)
+def test_mooncake_duplicate_put_cannot_replace_active_source(mooncake_plane, pull_for_a):
+    plane, connector = mooncake_plane
+    data = torch.ones(1)
+    assert connector.put("0", "1", "a_0_0", data)[0]
+
+    duplicate = []
+
+    def write(*args):
+        duplicate.append(connector.put("0", "1", "a_0_0", data)[0])
+        return 0
+
+    connector.engine.batch_transfer_sync_write.side_effect = write
+    connector._handle_pull_request(Queue(), "", b"id", pull_for_a)
+    assert duplicate == [False]
+    assert plane.release_shm_resources(["a"]) == 0
+    assert connector.allocator.free_blocks == [(0, 8192)]
 
 
 def test_release_reclaims_segments_no_downstream_stage_consumed(plane):

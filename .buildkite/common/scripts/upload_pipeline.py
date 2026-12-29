@@ -704,6 +704,7 @@ def _process_test_steps(
     changed_files: list[str] | None,
     *,
     expand_mirror_hardwares: bool = True,
+    disable_fail_fast: bool = False,
 ) -> list[Any]:
     """Drop steps by ``source_file_dependencies`` when *changed_files* is set; always strip that field."""
     processed: list[Any] = []
@@ -726,6 +727,7 @@ def _process_test_steps(
                 nested,
                 changed_files,
                 expand_mirror_hardwares=expand_mirror_hardwares,
+                disable_fail_fast=disable_fail_fast,
             )
             if not kept_nested:
                 _log(f"omit empty group {_get_step_label(step)!r}")
@@ -736,6 +738,8 @@ def _process_test_steps(
             continue
 
         leaf = {key: value for key, value in step.items() if key != "source_file_dependencies"}
+        if disable_fail_fast:
+            leaf.pop("cancel_on_build_failing", None)
         # AMD nightly filtering uses this mode. It must not plan CUDA shards or
         # download timing artifacts; the CUDA uploader does that while rendering.
         if not expand_mirror_hardwares:
@@ -801,7 +805,13 @@ def _render_test_pipeline(
         changed_files,
         pipeline_path=pipeline_path,
     )
-    steps = _process_test_steps(steps, changed_files)
+    weekly_ready_e2e = (
+        e2e_only
+        and os.environ.get("WEEKLY") == "1"
+        and pipeline_path is not None
+        and pipeline_path.name == "test-ready.yml"
+    )
+    steps = _process_test_steps(steps, changed_files, disable_fail_fast=weekly_ready_e2e)
     return {**doc, "steps": steps}
 
 
