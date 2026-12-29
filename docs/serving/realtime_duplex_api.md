@@ -572,7 +572,10 @@ frontend receives a nonzero admission budget.
 Add `--duplex-capacity-routing` on Unix to route new duplex sessions to a
 frontend with available capacity. Both query-parameter autostart and an
 initial `session.update` work on `/v1/realtime?duplex=1`. The accepting
-frontend relays the session to its owner over a private Unix socket. During
+frontend serves local sessions directly. It relays frames over a private Unix
+socket only when another frontend owns the session. Both paths keep the
+client trace and the owner's close code and reason. If the remote owner
+disappears after admission, the client receives close code 1011. During
 startup, the relay prefers frontends that have finished warmup and returns a
 retryable error if none can admit. The option requires the in-process duplex
 backend and at least two API workers.

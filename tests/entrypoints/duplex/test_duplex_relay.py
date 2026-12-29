@@ -12,9 +12,11 @@ from functools import partial
 
 import pytest
 from fastapi import WebSocket
+from opentelemetry import trace
 from starlette.types import Message
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
+from websockets.frames import Frame, Opcode
 
 from tests.engine.duplex.test_session_manager import Harness, PlacementStagePort
 from tests.entrypoints.duplex.test_duplex_serving import FakeOmni, _handler
@@ -22,6 +24,7 @@ from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.session import manager as session_manager
 from vllm_omni.entrypoints.duplex import relay
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
+from vllm_omni.tracing import capture_trace_headers
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -33,6 +36,10 @@ class Owner:
         self.report = 1
         self.opens = 0
         self.ready = True
+        self.reachable = True
+        self.trace_headers = {}
+        self.gate = None
+        self.close = None
         self.suppress_reply = False
         self.started = asyncio.Event()
         self.released = asyncio.Event()
@@ -48,6 +55,7 @@ class Owner:
         if settings is None:
             settings = envelope.first_message(await websocket.receive_json()).session_payload
         self.opens += 1
+        self.trace_headers = capture_trace_headers()
         if settings["model"] == "invalid":
             await websocket.send_json(envelope.error_payload("invalid_session_config", "Invalid model"))
             return
@@ -57,12 +65,17 @@ class Owner:
         self.active += 1
         self.started.set()
         try:
+            if self.gate:
+                await self.gate.wait()
             if self.fail_after_open:
                 await websocket.close(code=1011)
                 return
             if self.suppress_reply:
                 await asyncio.Event().wait()
             await websocket.send_json({"type": "session.created", "owner": self.index})
+            if self.close:
+                await websocket.close(*self.close)
+                return
             while True:
                 frame = await websocket.receive()
                 if frame["type"] == "websocket.disconnect":
@@ -113,11 +126,21 @@ def topology(monkeypatch):
                 port = server.sockets[0].getsockname()[1]
                 paths.append(f"ws://127.0.0.1:{port}")
 
-            def dial(path, target):
-                return connect(path + target, compression=None, proxy=None)
+            def dial(path, target, *, headers=None):
+                assert path != paths[0], "The accepting worker should never connect to itself"
+                if not owners[1].reachable:
+                    raise OSError("owner unavailable")
+                return connect(path + target, compression=None, proxy=None, additional_headers=headers)
 
             monkeypatch.setattr(relay, "_connect", dial)
-            router = relay.DuplexRelay(paths, 0, admission_timeout=timeout)
+            router = relay.DuplexRelay(
+                paths,
+                0,
+                ready=lambda: owners[0].ready,
+                capacity=owners[0].capacity,
+                handle=owners[0].handle,
+                admission_timeout=timeout,
+            )
 
             @asynccontextmanager
             async def open_client(*, autostart=True, model="fake"):
@@ -169,25 +192,27 @@ async def test_two_opens_race_for_one_slot(topology):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("interrupt", ["timeout", "disconnect", "pipelined_disconnect", "owner_close"])
-async def test_interrupted_open_cleans_up_without_a_second_open(topology, interrupt):
+async def test_interrupted_open_cleans_up_without_a_second_open(topology, interrupt, index):
     async with topology(timeout=0.5 if interrupt == "timeout" else 2) as (owners, open_client):
-        owners[0].suppress_reply = True
-        owners[0].fail_after_open = interrupt == "owner_close"
+        owners[index].report = 2
+        owners[index].suppress_reply = True
+        owners[index].fail_after_open = interrupt == "owner_close"
         async with open_client() as client:
-            await asyncio.wait_for(owners[0].started.wait(), 3)
+            await asyncio.wait_for(owners[index].started.wait(), 3)
             if interrupt == "pipelined_disconnect":
                 client.send({"type": "input_audio_buffer.append", "audio": "AAAA"})
                 client.close()
-                await asyncio.wait_for(owners[0].released.wait(), 1)
+                await asyncio.wait_for(owners[index].released.wait(), 1)
             elif interrupt != "disconnect":
                 assert (await client.receive())["error"]["code"] == "timeout"
-        await asyncio.wait_for(owners[0].released.wait(), 3)
-        assert owners[0].active == 0
-        assert owners[1].opens == 0
-        owners[0].suppress_reply = owners[0].fail_after_open = False
+        await asyncio.wait_for(owners[index].released.wait(), 3)
+        assert owners[index].active == 0
+        assert owners[1 - index].opens == 0
+        owners[index].suppress_reply = owners[index].fail_after_open = False
         async with open_client() as next_client:
-            assert (await next_client.receive())["owner"] == 0
+            assert (await next_client.receive())["owner"] == index
 
 
 @pytest.mark.asyncio
@@ -298,3 +323,118 @@ async def test_routes_around_owner_with_cleanup_still_running(topology, monkeypa
             port.cleanup_gate.set()
             assert (await closing).ok
         assert harness.manager.free_session_slots == 1
+
+
+@pytest.mark.asyncio
+async def test_capacity_ranking_skips_full_local_owner(topology):
+    async with topology() as (owners, open_client):
+        owners[0].active = 1
+        owners[0].report = 0
+        async with open_client() as client:
+            assert (await client.receive())["owner"] == 1
+            assert [owner.opens for owner in owners] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_pending_open_breaks_capacity_tie(topology):
+    async with topology() as (owners, open_client):
+        owners[0].gate = asyncio.Event()
+        async with open_client() as first:
+            await asyncio.wait_for(owners[0].started.wait(), 1)
+            async with open_client() as second:
+                assert (await second.receive())["owner"] == 1
+                owners[0].gate.set()
+                assert (await first.receive())["owner"] == 0
+                assert [owner.opens for owner in owners] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_unreachable_owner_prevents_all_full_reply(topology):
+    async with topology() as (owners, open_client):
+        owners[0].active = 1
+        owners[1].reachable = False
+        async with open_client() as client:
+            assert (await client.receive())["error"]["code"] == "replica_unavailable"
+            assert owners[0].opens == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
+async def test_routed_disconnect_releases_handle_before_idle_timeout(topology, monkeypatch, index):
+    class RoutedOmni(FakeOmni):
+        async def open_session(self, config, *, wait_for_closing_slot=True):
+            return await super().open_session(config)
+
+    omni = RoutedOmni(resumable=False)
+    handler = _handler(omni, idle_timeout_s=300)
+    finished = asyncio.Event()
+
+    async def handle(owner, websocket, *, relay_refusal):
+        assert owner.index == index
+        try:
+            await handler.handle_realtime_session(websocket, relay_refusal=relay_refusal)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(Owner, "handle", handle)
+    async with topology() as (owners, open_client):
+        owners[index].report = 2
+        async with open_client(autostart=False) as client:
+            assert (await client.receive())["type"] == "session.created"
+            (session,) = omni.handles.values()
+            assert not session.closed
+        await asyncio.wait_for(finished.wait(), 1)
+        assert session.close_reasons == ["disconnect"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
+async def test_owner_inherits_ingress_trace(topology, index):
+    async with topology() as (owners, open_client):
+        owners[index].report = 2
+        span = trace.NonRecordingSpan(trace.SpanContext(123, 456, is_remote=False))
+        with trace.use_span(span):
+            async with open_client() as client:
+                assert (await client.receive())["owner"] == index
+                assert owners[index].trace_headers["traceparent"] == capture_trace_headers()["traceparent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("code, reason", [(1000, "idle_ttl_expired"), (1011, "owner failed")])
+async def test_client_receives_owner_close(topology, index, code, reason):
+    async with topology() as (owners, open_client):
+        owners[index].report = 2
+        owners[index].close = (code, reason)
+        async with open_client() as client:
+            assert (await client.receive())["owner"] == index
+            assert await asyncio.wait_for(client.outgoing.get(), 1) == {
+                "type": "websocket.close",
+                "code": code,
+                "reason": reason,
+            }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort, expected", [(True, 1011), (False, 1000)])
+async def test_remote_owner_missing_close_code(topology, monkeypatch, abort, expected):
+    original = relay.serve_relay_peer
+
+    async def peer(connection, **kwargs):
+        if connection.request.path == "/capacity":
+            return await original(connection, **kwargs)
+        await connection.recv()
+        await connection.send(json.dumps({"type": "session.created"}))
+        if abort:
+            connection.transport.abort()
+        else:
+            connection.transport.write(Frame(Opcode.CLOSE, b"").serialize(mask=False))
+            await connection.wait_closed()
+
+    monkeypatch.setattr(relay, "serve_relay_peer", peer)
+    async with topology() as (owners, open_client):
+        owners[0].report = 0
+        async with open_client() as client:
+            assert (await client.receive())["type"] == "session.created"
+            message = await asyncio.wait_for(client.outgoing.get(), 1)
+            assert message["type"] == "websocket.close" and message["code"] == expected
