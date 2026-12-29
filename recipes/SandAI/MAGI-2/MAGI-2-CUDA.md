@@ -19,6 +19,24 @@ on any GPU during the [three requests](#four-second-serving-measurements).
 We sampled once per second on B300 and every 200 ms on the other cards.
 Startup can use more memory.
 
+### Choose attention by input type
+
+The eight-GPU commands use Dense attention. Choose the backend below
+for a dedicated workload. For a service that handles both text and mixed
+references, keep Dense on H100, H200 and B200.
+
+| Eight GPUs | Text or first frame | Mixed references |
+| --- | --- | --- |
+| H100, H200, B200 | Sol-Attn | Dense |
+| RTX PRO 6000 | Sol-Attn | Sol-Attn |
+| B300 | Dense | Dense |
+
+We tested only Dense on B300. Sol-Attn approximates self-attention.
+Check output quality on your own prompts before switching. To enable it,
+install Sol-Attn 0.5.0 and CuTe DSL, then append
+`--diffusion-attention-config.per_role.self.backend SOL_ATTN` to the
+server command and restart. Leave `--fa-deterministic` off.
+
 ### Open the interactive recipe
 
 Select `sand-ai/MAGI-2` in [vLLM Recipes](https://recipes.vllm.ai/) or
@@ -117,7 +135,36 @@ inputs. On H100, H200 and B200 it reduced text latency, but mixed references
 finished faster with Dense. For example, B200 took 54.48 s with Dense and
 79.76 s with Sol-Attn for the mixed request.
 
-To reproduce the sparse runs, install Sol-Attn 0.5.0 and CuTe DSL.
-Append `--diffusion-attention-config.per_role.self.backend SOL_ATTN` to
-the launch command. Keep `--fa-deterministic` off. Look for
+After [enabling Sol-Attn](#choose-attention-by-input-type), look for
 `MAGI-2 approximate DiT self-attention enabled (sol_attention)` in the log.
+
+## GPU count and latency
+
+**The 1, 2 and 4 GPU measurements require a development build that can
+run multiple pairs of MoE heads per GPU with FlashInfer.** The eight-GPU
+profiles use Ulysses 8. Changing `--num-gpus` alone will not
+reproduce the smaller configurations.
+
+Each cell shows **end-to-end seconds / resident layers
+per GPU**. A layer count of 40 means all layers stay on the GPUs.
+Otherwise, the remaining layers load from host memory during denoising.
+
+| GPU | 1 GPU | 2 GPUs | 4 GPUs | 8 GPUs |
+| --- | ---: | ---: | ---: | ---: |
+| H100 | 281.26 / 0 | 161.98 / 3 | 104.01 / 8 | 51.35 / 8 |
+| H200 | 275.67 / 4 | 160.09 / 10 | 96.08 / 24 | 39.78–51.02 / 8 |
+| B200 | 184.50 / 8 | 120.03 / 20 | 83.04 / 40 | 25.07–25.40 / 40 |
+| B300 | 174.29 / 16 | 109.26 / 40 | 71.75 / 40 | 28.71–29.11 / 40 |
+| RTX PRO 6000 | 343.42 / 3 | 266.76 / 8 | 164.57 / 20 | 79.64 / 8 |
+
+For 1–4 GPUs we used Sol-Attn with FlashInfer FP8 on H100 and H200,
+and FlashInfer NVFP4 on B200, B300 and RTX PRO 6000. At eight GPUs we
+used the recommended expert formats and Sol-Attn for text, except on
+B300 where we used native BF16 with Dense attention.
+
+These separate MAGI-2-Dev text benchmarks generated four seconds at 1280×720, 25 fps,
+16 steps and seed 42. Timing starts at submission to a running server
+and includes polling and the local MP4 download. We measured the first
+full request on 1–4 GPUs and a request after a one-step warmup on eight
+GPUs. Ranges show two separate runs. The runs differ in
+warmup, precision and offload settings.

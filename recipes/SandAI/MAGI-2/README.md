@@ -18,6 +18,11 @@ For `sand-ai/MAGI-2-preview`, use the [Preview guides](../MAGI-2-preview/README.
 To generate a command, [open the interactive recipe](../../README.md#open-the-interactive-recipe).
 Select **Hardware**, keep the recommended **Variant** and choose **Text**.
 
+For NVIDIA, [choose attention by input type](MAGI-2-CUDA.md#choose-attention-by-input-type)
+before starting the server. If you have fewer than eight GPUs, check the
+[GPU count and latency table](MAGI-2-CUDA.md#gpu-count-and-latency) for
+the required FlashInfer support.
+
 ## Prepare the checkpoint
 
 Install the Hugging Face CLI on the host and download all five components.
