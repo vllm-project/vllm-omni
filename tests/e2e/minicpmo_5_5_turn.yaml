@@ -31,4 +31,14 @@ stages:
       max_tokens: 4096
       seed: 42
       detokenize: false
-      stop_token_ids: [1]
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 1
+        enforce_eager: true
+        compilation_config: null
+        speculative_config: null
+        async_scheduling: null
+        default_sampling_params:
+          stop_token_ids: [6561]
