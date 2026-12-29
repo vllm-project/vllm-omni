@@ -103,8 +103,10 @@ the playfield without losing time or points. **AI 视野** shows the last
 image sent to the model, including the fixed coordinate grid.
 
 Enable **用麦克风实时指挥** to speak a target. If you start without a target,
-the clock waits for one. Speak after the playfield appears and pause between
-commands. With the speech deployment, **听 MiniCPM-o 语音回应** enables a short
+the game clock waits for one. After any speech warmup, the browser skips
+idle frames until it detects speech or you choose a target. Speak after the
+playfield appears and pause between commands. With the speech deployment,
+**听 MiniCPM-o 语音回应** enables a short
 spoken confirmation after a successful command. An empty observation warms
 up speech before the clock starts. Speaking again interrupts the reply and
 blocks cuts from the previous frame as soon as a 100 ms block contains speech.

@@ -70,6 +70,10 @@ test('voice-only actions require a finished utterance and the correct tool', () 
     name: 'command', arguments: JSON.stringify({words, action: 'click', x: 620, y: 950}),
   }, 'VOICE');
   assert.deepEqual(spoken('向下移动'), {x: 620, y: 950, direction: 'down'});
+  assert.deepEqual(spoken('往下滑一下'), {x: 620, y: 950, direction: 'down'});
+  assert.equal(spoken('向左移一刀').direction, 'left');
+  assert.equal(spoken('等一下'), null);
+  assert.equal(spoken('下一个'), null);
   assert.equal(spoken('停一下'), 'pause');
   assert.equal(spoken('你好'), null);
   assert.equal(actionFor(click(), 'VOICE'), null);

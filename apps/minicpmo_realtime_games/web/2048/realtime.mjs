@@ -49,9 +49,10 @@ export function actionFor(call, mode) {
     if (typeof words !== 'string' || !words.trim()) return null;
     if (commandWords.pause.test(words)) return 'pause';
     if (action === 'click') {
-      const match = words.match(/左|右|上|下|\b(?:left|right|up|down)\b/i);
+      const match = words.trim().match(/^(?:请)?(?:你|帮我)?[向往朝]?([左右上下])(?=[移滑走挪吧。！!]|一[步下格点]|$)/)
+        || words.match(/\b(left|right|up|down)\b/i);
       if (!match || !validPoint(point)) return null;
-      const dir = match[0].toLowerCase();
+      const dir = match[1].toLowerCase();
       return {...point, direction: {左: 'left', 右: 'right', 上: 'up', 下: 'down'}[dir] || dir};
     }
     if (Object.keys(point).length || typeof action !== 'string' || !Object.hasOwn(commandWords, action)) return null;

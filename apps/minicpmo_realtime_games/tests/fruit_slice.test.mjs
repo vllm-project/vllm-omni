@@ -345,6 +345,26 @@ function voicePlayer() {
   return {p, sent, played, targets, command, audio, speak, quiet}
 }
 
+test('waiting for the first target sends no idle frames after speech warmup', () => {
+  const {p,sent,quiet,speak} = voicePlayer()
+  p.changeTask('')
+  p.warming = true
+  p.observe()
+  p.warming = false
+  for (let i = 0; i < 90; i++) {
+    quiet()
+    p.observe()
+  }
+  assert.equal(sent.length,1)
+  speak()
+  quiet()
+  quiet()
+  p.observe()
+  assert.equal(sent[1].audio_end_ms,2000)
+  assert.deepEqual(sent[1].video_frames,['确认口令'])
+  assert(Buffer.from(sent[1].audio,'base64').some(Boolean))
+})
+
 test('only the empty starting board can confirm in the same unit as speech', () => {
   for (const task of ['', '只切葡萄']) {
     const {p,sent,speak,quiet} = voicePlayer()

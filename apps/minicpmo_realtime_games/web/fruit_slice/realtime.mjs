@@ -159,6 +159,7 @@ export class RealtimePlayer {
       this.voiceUntil = 0
       this.onListening?.(false)
     }
+    if (!this.task && !this.voiceUntil && !this.warming) return
     this.speaking = this.voiceUntil > 0 && blocks.slice(-2).some(hasVoice)
     this.reply?.expire(this.seq)
     const goal = this.voiceUntil ? '确认口令' : this.task
