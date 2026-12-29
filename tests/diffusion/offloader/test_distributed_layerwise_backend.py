@@ -4528,20 +4528,34 @@ def test_mmap_staging_pack_restores_non_default_threads_on_failure(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("override", "expected_transform_threads", "expected_big_lanes", "expected_big_threads"),
+    (
+        "is_cuda",
+        "override",
+        "expected_transform_threads",
+        "expected_big_lanes",
+        "expected_big_threads",
+        "expected_pool_changes",
+    ),
     [
-        (None, 4, 2, 1),
-        ("8", 8, 1, 8),
+        (True, None, 4, 2, 1, [4, 1, 4, 1]),
+        (True, "8", 8, 1, 8, [8, 1]),
+        (False, None, 4, 1, 4, [4, 1]),
     ],
 )
 def test_mmap_staging_pack_preserves_cuda_pinned_copy_lanes(
-    monkeypatch, override, expected_transform_threads, expected_big_lanes, expected_big_threads
+    monkeypatch,
+    is_cuda,
+    override,
+    expected_transform_threads,
+    expected_big_lanes,
+    expected_big_threads,
+    expected_pool_changes,
 ):
     if override is None:
         monkeypatch.delenv("VLLM_OMNI_DLO_STAGING_THREADS", raising=False)
     else:
         monkeypatch.setenv("VLLM_OMNI_DLO_STAGING_THREADS", override)
-    monkeypatch.setattr(dist_backend_module.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(dist_backend_module.current_omni_platform, "is_cuda", lambda: is_cuda)
     monkeypatch.setattr(dist_backend_module.os, "sched_getaffinity", lambda _: range(16), raising=False)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 4)
@@ -4580,17 +4594,26 @@ def test_mmap_staging_pack_preserves_cuda_pinned_copy_lanes(
     slot = {torch.uint8: torch.zeros(small.numel() + big.numel(), dtype=torch.uint8)}
     saved = torch.get_num_threads()
     torch.set_num_threads(1)
+    orig_set_num_threads = torch.set_num_threads
+    pool_changes: list[int] = []
+
+    def spy_set_num_threads(n: int) -> None:
+        pool_changes.append(n)
+        orig_set_num_threads(n)
+
     try:
+        monkeypatch.setattr(torch, "set_num_threads", spy_set_num_threads)
         staged = DistributedLayerwiseOffloadHook._pack_mmap_sources(cpu_sources, metadata, slot)[torch.uint8]
         after = torch.get_num_threads()
     finally:
-        torch.set_num_threads(saved)
+        orig_set_num_threads(saved)
 
     assert transform_threads == [expected_transform_threads]
     assert copy_obs == [
         (small.nbytes, 1, expected_transform_threads),
         (big_nbytes, expected_big_lanes, expected_big_threads),
     ]
+    assert pool_changes == expected_pool_changes
     assert after == 1
     assert torch.equal(staged[: small.numel()], small.flip(0))
     assert int(staged[small.numel()]) == 7 and int(staged[-1]) == 7

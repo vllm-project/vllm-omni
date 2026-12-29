@@ -87,14 +87,9 @@ from .tensor_utils import (
 logger = init_logger(__name__)
 
 
-def _host_copy_lanes(nbytes: int) -> int:
-    """Bound large single-threaded staging copies by worker affinity and rank count."""
-    if (
-        nbytes < (256 << 20)
-        or torch.get_num_threads() != 1
-        or not hasattr(os, "sched_getaffinity")
-        or not current_omni_platform.is_cuda()
-    ):
+def _eligible_host_copy_lanes(nbytes: int) -> int:
+    """Return CUDA staging copy lane count independent of intra-op thread count."""
+    if nbytes < (256 << 20) or not hasattr(os, "sched_getaffinity") or not current_omni_platform.is_cuda():
         return 1
     try:
         cpus = len(os.sched_getaffinity(0))
@@ -102,6 +97,13 @@ def _host_copy_lanes(nbytes: int) -> int:
         return 1
     ranks = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     return max(1, min(4, cpus // ranks, nbytes // (128 << 20)))
+
+
+def _host_copy_lanes(nbytes: int) -> int:
+    """Bound large single-threaded staging copies by worker affinity and rank count."""
+    if torch.get_num_threads() != 1:
+        return 1
+    return _eligible_host_copy_lanes(nbytes)
 
 
 def _copy_mmap_tensor(dst: torch.Tensor, src: torch.Tensor) -> None:
@@ -798,18 +800,17 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         if (
                             not explicit
                             and previous == 1
-                            and flat.nbytes >= (256 << 20)
+                            and target > 1
                             and physical_storage.is_pinned()
-                            and torch.get_num_threads() != 1
+                            and _eligible_host_copy_lanes(flat.nbytes) > 1
                         ):
                             torch.set_num_threads(1)
                             try:
-                                if _host_copy_lanes(flat.nbytes) > 1:
-                                    _copy_mmap_tensor(physical_storage, flat)
-                                    continue
+                                _copy_mmap_tensor(physical_storage, flat)
                             finally:
                                 torch.set_num_threads(target)
-                        _copy_mmap_tensor(physical_storage, flat)
+                        else:
+                            _copy_mmap_tensor(physical_storage, flat)
                     else:
                         torch.as_strided(
                             physical_storage,
