@@ -654,13 +654,6 @@ hardware_overrides:
     extra_args: ["--host", "0.0.0.0"]
 
 hardware_notes:
-  h100_1x: &single_gpu_ram
-    title: "Single GPU · Plan for 1.5 TiB of host RAM"
-    body: "The worker stages about 864 GiB of BF16 experts before quantization. Allow room for buffers and offload. Check the memory limit of your container or job."
-  h200_1x: *single_gpu_ram
-  b200_1x: *single_gpu_ram
-  b300_1x: *single_gpu_ram
-  rtx_pro_6000: *single_gpu_ram
   ascend_950dt:
     title: "Ascend 950DT · BF16 routed experts"
     body: "Keep BF16 for this Magi2VideoPipeline launch. The linked NPU recipe targets builds with Magi2BasePipeline."
@@ -712,13 +705,11 @@ guide: |
   - **Eight GPUs, no layer offload.** Use BF16 on B300 with native MoE or
     B200 with FlashInfer. Start with Dense attention for mixed references.
   - **Two or four GPUs, no layer offload.** Use NVFP4 on two B300s or
-    four B200s. All 40 layers stay on the GPUs after loading. You still
-    need host RAM for the initial BF16 weights.
+    four B200s. All 40 layers stay on the GPUs after loading.
   - **Four GPUs with offload.** Use FP8 on H100 or H200, or NVFP4 on
     RTX PRO 6000. For a four-second text request, four RTX PRO 6000s
     took 165 seconds compared with 267 seconds on two.
-  - **One GPU.** Plan for 1.5 TiB of host RAM even with FP8 or NVFP4.
-    Check the job or container limit before downloading the weights.
+  - **One GPU.** Use FP8 on H100 or H200 and NVFP4 on Blackwell.
 
   **For 1, 2 or 4 GPUs**, install Sol-Attn 0.5.0 and use a vLLM-Omni
   build that supports multiple pairs of MoE heads per FlashInfer worker.
@@ -765,14 +756,9 @@ guide: |
   is missing, install `nvidia-cutlass-dsl`. If the FlashInfer API is missing,
   [install FlashInfer from source](https://docs.flashinfer.ai/installation.html#install-from-source).
 
-  **Host RAM.** FlashInfer stages about 864 GiB of BF16 expert weights
-  across the node before packing, even for quantized experts. With one
-  worker per GPU, that is 864, 432, 216 or 108 GiB per worker on 1, 2, 4
-  or 8 GPUs, respectively. Reserve additional RAM for buffers and offload.
-
-  In five single-GPU MAGI-2-Dev runs, Slurm reported peak resident memory
-  of 1,019–1,439 GiB for the server step. Three runs approached the
-  1,440 GiB job limit. The minimum RAM requirement may vary by workload.
+  **Host RAM.** The MAGI-2 loader stages about 864 GiB of BF16 expert
+  weights across the node before FlashInfer packs or quantizes them.
+  Reserve additional host memory for loading buffers and CPU offload.
 
   **Weights.** Download all five components in the install panel. Check the
   [checkpoint layout](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/README.md#prepare-the-checkpoint)
@@ -836,21 +822,18 @@ guide: |
   submission through MP4 download. Each MAGI-2-Dev run used Sol-Attn,
   1280×720, 25 fps, 16 steps and seed 42.
 
-  | GPUs | Expert precision | Layers offloaded | Host RAM allocated | First request |
-  | --- | --- | ---: | ---: | ---: |
-  | 2 × B300 | NVFP4 | 0 | 1,200 GiB | 109.26 s |
-  | 4 × B300 | NVFP4 | 0 | 1,200 GiB | 71.75 s |
-  | 2 × B200 | NVFP4 | 20 | 1,220 GiB | 120.03 s |
-  | 4 × B200 | NVFP4 | 0 | 1,440 GiB | 83.04 s |
-  | 2 × H100 | FP8 | 37 | 1,220 GiB | 161.98 s |
-  | 4 × H100 | FP8 | 32 | 1,440 GiB | 104.01 s |
-  | 2 × H200 | FP8 | 30 | 1,220 GiB | 160.09 s |
-  | 4 × H200 | FP8 | 16 | 1,220 GiB | 96.08 s |
-  | 2 × RTX PRO 6000 | NVFP4 | 32 | 1,440 GiB | 266.76 s |
-  | 4 × RTX PRO 6000 | NVFP4 | 20 | 1,440 GiB | 164.57 s |
-
-  Host RAM is the job allocation for the whole node. We did not measure
-  the minimum required for each configuration.
+  | GPUs | Expert precision | Layers offloaded | First request |
+  | --- | --- | ---: | ---: |
+  | 2 × B300 | NVFP4 | 0 | 109.26 s |
+  | 4 × B300 | NVFP4 | 0 | 71.75 s |
+  | 2 × B200 | NVFP4 | 20 | 120.03 s |
+  | 4 × B200 | NVFP4 | 0 | 83.04 s |
+  | 2 × H100 | FP8 | 37 | 161.98 s |
+  | 4 × H100 | FP8 | 32 | 104.01 s |
+  | 2 × H200 | FP8 | 30 | 160.09 s |
+  | 4 × H200 | FP8 | 16 | 96.08 s |
+  | 2 × RTX PRO 6000 | NVFP4 | 32 | 266.76 s |
+  | 4 × RTX PRO 6000 | NVFP4 | 20 | 164.57 s |
 
   ### Eight GPUs after warmup
 
