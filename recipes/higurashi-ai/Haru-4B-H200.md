@@ -31,7 +31,7 @@ step that produced it.
 | Endpoint | `ws://<host>:<port>/v1/realtime?duplex=1` (OpenAI Realtime events) |
 | Session start | `session.update` with `instructions` (the character card text) and optional `ref_audio` |
 | Voice reference | `ref_audio`: a `data:audio/...;base64,` URI (WAV, FLAC, OGG or MP3), one speaker, 3 s to 3 min of clean speech; silence is trimmed and the last 180 s are kept |
-| Audio in | `input_audio_buffer.append`, `pcm_f32le` at 24 kHz. The session forwards every complete 3200-sample frame in order and buffers any partial frame. |
+| Audio in | `input_audio_buffer.append`, `pcm_f32le` at 24 kHz. After the initial prompt frame, the session forwards every complete 3200-sample frame in order and buffers any partial frame. |
 | Audio out | one `response.output_audio.delta` per model frame: PCM16, 24 kHz, 3200 samples |
 | Text out | `response.output_audio_transcript.delta` on frames that carry text |
 | Frame alignment | the first complete input frame starts the session and returns model frame 0. Send 3200 silence samples before user audio, since the model discards that first input frame. |

@@ -79,7 +79,7 @@ def test_the_first_append_schedules_the_prompt_and_later_appends_one_frame() -> 
     assert "runtime_config" not in second.prompt["model_intermediate_buffer"]["duplex"]
 
 
-def test_two_200_ms_appends_forward_three_frames_in_order() -> None:
+def test_two_200_ms_appends_forward_three_frames_in_order_after_priming() -> None:
     plugin = _plugin()
     buffer = plugin.create_session_state().audio_buffer
     pcm = np.linspace(-0.5, 0.5, 3 * FRAME_SAMPLES, dtype="<f4")

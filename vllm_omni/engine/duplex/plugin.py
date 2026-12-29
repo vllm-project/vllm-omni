@@ -155,6 +155,11 @@ class PcmAppendReservation(ABC):
     @abstractmethod
     def rollback(self) -> None: ...
 
+    def discard_refused_input(self) -> int:
+        """Remove the input the client must resend and return its byte charge."""
+        self.commit()
+        return self.byte_count
+
 
 class PcmAppendBuffer(ABC):
     def joint_frame_bytes(self, frames: object) -> int:

@@ -20,7 +20,7 @@ from vllm_omni.model_executor.common.audio.pcm import (
 
 
 class FixedFramePcmAppendReservation(PcmAppendReservation):
-    __slots__ = ("_active", "_owner", "_raw", "operation_id", "payload")
+    __slots__ = ("_active", "_owner", "_raw", "_input_range", "operation_id", "payload")
 
     def __init__(
         self,
@@ -35,6 +35,7 @@ class FixedFramePcmAppendReservation(PcmAppendReservation):
         self.payload = payload
         self._raw = raw
         self._active = True
+        self._input_range: slice | None = None
 
     @property
     def active(self) -> bool:
@@ -49,6 +50,15 @@ class FixedFramePcmAppendReservation(PcmAppendReservation):
 
     def rollback(self) -> None:
         self._owner._rollback_reservation(self)
+
+    def discard_refused_input(self) -> int:
+        if not self.active:
+            return 0
+        if self._input_range is None:
+            return super().discard_refused_input()
+        self.rollback()
+        del self._owner._buffer[self._input_range]
+        return self._input_range.stop - self._input_range.start
 
 
 class FixedFramePcmAppendBuffer(PcmAppendBuffer):
@@ -110,10 +120,14 @@ class FixedFramePcmAppendBuffer(PcmAppendBuffer):
     ) -> FixedFramePcmAppendReservation | None:
         self._require_chunk_period(chunk_period_ms)
         self._require_available_operation_id(operation_id)
+        start = len(self._buffer)
         self._buffer.extend(self._decode_payload(payload))
         if not allow_emit or len(self._buffer) < self.frame_bytes:
             return None
-        return self._reserve_frame(payload, operation_id=operation_id, flush=False)
+        input_range = slice(start, len(self._buffer))
+        frame = self._reserve_frame(payload, operation_id=operation_id, flush=False)
+        frame._input_range = input_range
+        return frame
 
     def prepare_backlog(self, *, operation_id: str, chunk_period_ms: int) -> FixedFramePcmAppendReservation | None:
         if not self.has_ready_unit(chunk_period_ms=chunk_period_ms):

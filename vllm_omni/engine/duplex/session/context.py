@@ -172,6 +172,7 @@ class DuplexAppendTaskMeta:
     epoch: int
     final: bool
     response_bound: bool
+    rollback_queued_pcm: Callable[[], None] | None = None
 
 
 @dataclass
@@ -193,8 +194,9 @@ class DuplexSessionTasks:
         epoch: int,
         final: bool,
         response_bound: bool,
+        rollback_queued_pcm: Callable[[], None] | None = None,
     ) -> None:
-        self.append_tasks[task] = DuplexAppendTaskMeta(epoch, final, response_bound)
+        self.append_tasks[task] = DuplexAppendTaskMeta(epoch, final, response_bound, rollback_queued_pcm)
         task.add_done_callback(self._forget_append_task)
 
     def _forget_append_task(self, task: asyncio.Task[bool]) -> None:

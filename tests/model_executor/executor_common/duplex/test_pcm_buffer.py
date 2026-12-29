@@ -141,6 +141,11 @@ def test_backlog_reserves_only_complete_frames_and_restores_them_in_order() -> N
     buffer = _buffer()
     samples = np.arange(FRAME * 2 + 11)
     first = buffer.prepare_append(_pcm_payload(samples), operation_id="op-1", chunk_period_ms=PERIOD, allow_emit=True)
+    assert buffer.has_ready_unit(chunk_period_ms=PERIOD)
+    with pytest.raises(ValueError, match="duplicate active operation_id"):
+        buffer.prepare_backlog(operation_id="op-1", chunk_period_ms=PERIOD)
+    with pytest.raises(ValueError, match="chunk_period_ms"):
+        buffer.prepare_backlog(operation_id="op-2", chunk_period_ms=PERIOD + 1)
     second = buffer.prepare_backlog(operation_id="op-2", chunk_period_ms=PERIOD)
 
     assert first is not None and first.payload is not None
@@ -148,6 +153,7 @@ def test_backlog_reserves_only_complete_frames_and_restores_them_in_order() -> N
     np.testing.assert_equal(_decode(first.payload), samples[:FRAME])
     np.testing.assert_equal(_decode(second.payload), samples[FRAME : 2 * FRAME])
     assert second.byte_count == FRAME * 4
+    assert not buffer.has_ready_unit(chunk_period_ms=PERIOD)
     assert buffer.prepare_backlog(operation_id="op-3", chunk_period_ms=PERIOD) is None
     assert buffer.pending_byte_count == 44
 

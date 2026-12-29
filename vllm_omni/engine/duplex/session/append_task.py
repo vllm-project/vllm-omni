@@ -81,6 +81,7 @@ class AppendAttempt:
     unanswered_source_ids: tuple[int, ...] = ()
     capacity_refused: bool = False
     weight_sync_refused: bool = False
+    submitting: bool = False
     item_capacity_refusals: int = 0
     on_item_refusal: Callable[[AppendAttempt], None] | None = None
 
@@ -131,7 +132,9 @@ class AppendAttempt:
         drain cannot submit it a second time.
         """
         if self.pcm_reservation is not None:
-            if discard_pcm and self.pcm_reservation.active:
+            if discard_pcm and self.pcm_reservation.active and self.weight_sync_refused:
+                self.ctx.session.release_input_bytes(self.pcm_reservation.discard_refused_input())
+            elif discard_pcm and self.pcm_reservation.active:
                 self.pcm_reservation.commit()
                 self.ctx.session.release_input_bytes(self.pcm_reservation.byte_count)
             else:
@@ -190,6 +193,10 @@ class AppendAttempt:
             self.abandon(reason="append_cancelled", response_taken_over=taken_over)
             raise
 
+    def rollback_queued_pcm(self) -> None:
+        if not self.submitting and self.pcm_reservation is not None and self.pcm_reservation.active:
+            self.pcm_reservation.rollback()
+
     async def _run(self, predecessor: asyncio.Task[bool] | None) -> bool:
         if predecessor is not None:
             try:
@@ -219,6 +226,7 @@ class AppendAttempt:
             self.abandon(reason="input_cleared")
             # Called off, not failed: audio appended after the clear still runs.
             return True
+        self.submitting = True
         return await self._submit()
 
     async def _submit(self) -> bool:

@@ -1470,7 +1470,7 @@ class DuplexSessionRunner:
                     self._emit_error("bad_event", "Text append requires auto_response=true", event_id=command.event_id)
                     return
                 self._reset_failed_append_tail()
-                if not await self._submit_buffered_media():
+                if not await self._submit_buffered_media(self.tasks.append_tail):
                     return
                 session.mark_user_input_activity()
                 payload: dict[str, object] = {
@@ -1821,6 +1821,9 @@ class DuplexSessionRunner:
         new_epoch, old_playback = helpers.advance_barge_in_epoch(session)
         retired = True
         if new_epoch != old_epoch:
+            for task, meta in self.tasks.append_tasks.items():
+                if meta.epoch == old_epoch and not task.done() and meta.rollback_queued_pcm is not None:
+                    meta.rollback_queued_pcm()
             self.run.pending_interruptions = 0
             self.run.interrupted_through_turn = None
             self._resident_stage0_segments = 0
@@ -2526,17 +2529,17 @@ class DuplexSessionRunner:
         if pcm_reservation.byte_count == 0:
             session.release_input_bytes(input_bytes)
         append_payload = pcm_reservation.payload
-        await self._start_append(append_payload, final=False, pcm_reservation=pcm_reservation)
+        tail = await self._start_append(append_payload, final=False, pcm_reservation=pcm_reservation)
         if allow_emit:
             # Submit every eligible whole unit on either clock. Leaving a
             # complete unit buffered can block a text reply's continuation
             # after the client has stopped sending input.
-            await self._submit_buffered_media()
+            await self._submit_buffered_media(tail)
         await self._maybe_commit_vad_turn(vad_result)
 
-    async def _submit_buffered_media(self) -> bool:
+    async def _submit_buffered_media(self, tail: asyncio.Task[bool] | None) -> bool:
         """Queue complete buffered units in wire order, retaining partial PCM."""
-        while self._append_chain_healthy():
+        while self._append_chain_healthy(tail):
             backlog = self.model_state.audio_buffer.prepare_backlog(
                 operation_id=uuid.uuid4().hex, chunk_period_ms=self.session.capabilities.chunk_period_ms or 1000
             )
@@ -2545,14 +2548,13 @@ class DuplexSessionRunner:
             if backlog.payload is None:
                 backlog.rollback()
                 return True
-            await self._start_append(backlog.payload, final=False, pcm_reservation=backlog)
+            tail = await self._start_append(backlog.payload, final=False, pcm_reservation=backlog)
         return False
 
-    def _append_chain_healthy(self) -> bool:
+    def _append_chain_healthy(self, tail: asyncio.Task[bool] | None) -> bool:
         """Whether more of the buffered audio may be submitted: the session is open and no append in it failed."""
         if self.run.closing or self.session.state != DuplexSessionState.OPEN:
             return False
-        tail = self.tasks.append_tail
         if tail is None or not tail.done():
             return True
         return not tail.cancelled() and tail.exception() is None and tail.result() is not False
@@ -2809,6 +2811,7 @@ class DuplexSessionRunner:
             epoch=attempt.epoch,
             final=attempt.final,
             response_bound=attempt.owns_request,
+            rollback_queued_pcm=attempt.rollback_queued_pcm if attempt.pcm_reservation is not None else None,
         )
         task.add_done_callback(self._wake_memory)
         if self.tool_input.enabled and self.tool_input.started:
