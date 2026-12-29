@@ -37,7 +37,7 @@ metadata (3 cameras, `joint_position`, action horizon 50, action dim 32).
 These live under `stages[0].model_config` in `vllm_omni/deploy/pi0.yaml`:
 
 | Key | Default | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `chunk_size` | `50` | Action-chunk length (timesteps) the model predicts per inference. |
 | `num_inference_steps` | `10` | Flow-matching Euler denoising steps. |
 | `max_action_dim` | `32` | Action dimensionality (state/action are padded to this). |
@@ -48,9 +48,12 @@ These live under `stages[0].model_config` in `vllm_omni/deploy/pi0.yaml`:
 | `image_feature_keys` | 3 `observation.images.*` keys | Camera order the model attends to. |
 | `image_key_map` | `{}` | Map raw obs camera keys → `image_feature_keys` (empty = verbatim). |
 
-The `policy_server_config` block below them is the OpenPI handshake metadata
-advertised to the client; keep its `action_horizon` / `action_dim` /
-`image_resolution` in sync with the `model_config` values above. The e2e test
+The OpenPI handshake advertises `policy_server_config` to the client. If supplied,
+`action_horizon` must match `chunk_size` and `action_dim` must match `max_action_dim`.
+The advertised `image_resolution` and `max_cameras` must match the corresponding
+model settings. π0 rejects mismatches before loading weights.
+
+The e2e test
 `tests/e2e/online_serving/test_pi0_expansion.py::test_pi0_openpi_online` connects to a
 live server and asserts the advertised metadata matches these `pi0.yaml` values.
 

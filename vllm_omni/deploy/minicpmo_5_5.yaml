@@ -1,0 +1,305 @@
+profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,duplex}
+session_mode: ${modes.${profile}.session_mode}
+pipeline: ${modes.${profile}.pipeline}
+cuda_mps: ${modes.${profile}.cuda_mps}
+async_chunk: ${modes.${profile}.async_chunk}
+trust_remote_code: true
+enable_prefix_caching: false
+dtype: bfloat16
+
+duplex_session:
+  max_sessions: ${modes.${profile}.max_sessions}
+  collect_stats: ${modes.${profile}.collect_stats}
+  max_pending_output_bytes_per_session: 8388608
+
+connectors: ${modes.${profile}.connectors}
+stages: ${modes.${profile}.stages}
+
+thinker_defaults: &thinker
+  stage_id: 0
+  enable_flashinfer_autotune: true
+  max_num_batched_tokens: 8192
+  enforce_eager: false
+  async_scheduling: false
+  mamba_ssm_cache_dtype: float32
+  tensor_parallel_size: 1
+  mm_encoder_tp_mode: data
+  attention_config:
+    flash_attn_version: 3
+  devices: '0'
+  limit_mm_per_prompt:
+    image: 1
+    audio: 1
+  renderer_num_workers: 1
+
+talker_defaults: &talker
+  stage_id: 1
+  enforce_eager: false
+  max_num_batched_tokens: 8192
+  max_model_len: 4096
+  output_connectors:
+    to_stage_2: connector_of_shared_memory
+  async_scheduling: false
+  attention_backend: FLASH_ATTN
+  max_logprobs: 0
+  kv_cache_memory_bytes: 4294967296
+  speculative_config: &talker_spec
+    method: ngram
+    num_speculative_tokens: 24
+    prompt_lookup_min: 1
+    prompt_lookup_max: 1
+  compilation_config:
+    mode: 0
+    cudagraph_mode: FULL_DECODE_ONLY
+
+code2wav_defaults: &code2wav
+  stage_id: 2
+  enforce_eager: true
+  enable_chunked_prefill: false
+  max_num_batched_tokens: 65536
+  max_model_len: 65536
+  input_connectors:
+    from_stage_1: connector_of_shared_memory
+  default_sampling_params:
+    temperature: 0.0
+    top_p: 1.0
+    top_k: -1
+    max_tokens: 65536
+    detokenize: true
+
+transport_defaults: &transport
+  connector_get_sleep_s: 0.01
+  connector_get_max_wait_first_chunk: 3000
+  connector_get_max_wait: 300
+
+modes:
+  duplex:
+    session_mode: duplex
+    async_chunk: true
+    max_sessions: 32
+    collect_stats: true
+    pipeline: minicpmo_5_5_audio
+    cuda_mps: false
+    connectors:
+      connector_of_shared_memory:
+        name: SharedMemoryConnector
+        extra:
+          <<: *transport
+          codec_first_chunk_frames: 13
+          codec_chunk_frames: 25
+    stages:
+      - <<: *thinker
+        max_num_seqs: ${duplex_session.max_sessions}
+        max_model_len: 98304
+        gpu_memory_utilization: 0.91
+        compilation_config:
+          mode: 0
+          custom_ops: [all]
+          cudagraph_mode: FULL_DECODE_ONLY
+          cudagraph_capture_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32]
+        default_sampling_params: &duplex_sampling
+          temperature: 0.7
+          top_p: 0.8
+          top_k: 100
+          max_tokens: 20
+          repetition_penalty: 1.05
+          detokenize: true
+        additional_config:
+          minicpmo_duplex_split_prefill_decode: true
+          minicpmo_duplex_vision_graphs: true
+          minicpmo_duplex_prefill_graphs: true
+          minicpmo_duplex_sampling_graphs: true
+          minicpmo_duplex_early_cpu_preprocessing: true
+          minicpmo_duplex_max_prefill_admissions: 1
+        hf_overrides:
+          duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2]
+          duplex_overlap_encoders: true
+          duplex_incremental_fbank: true
+          duplex_audio_encoder_pinned_h2d: true
+          duplex_scaled_jpeg: true
+          duplex_cache_ref_audio: true
+          duplex_cache_silent_prefix: true
+      - <<: *talker
+        speculative_config:
+          <<: *talker_spec
+          num_speculative_tokens: 12
+        hf_overrides:
+          rope_parameters:
+            rope_type: default
+          text_config:
+            rope_parameters:
+              mrope_section: null
+          duplex_talker_nonterminal_graph: true
+          duplex_talker_unit_graph: false
+          duplex_talker_backbone_graph: true
+        max_num_seqs: ${duplex_session.max_sessions}
+        gpu_memory_utilization: 0.25
+        devices: '1'
+        default_sampling_params:
+          temperature: 0.8
+          top_p: 1.0
+          top_k: -1
+          repetition_penalty: 1.05
+          min_tokens: 0
+          max_tokens: 4096
+          seed: 42
+          detokenize: false
+          stop_token_ids: [1]
+      - <<: *code2wav
+        additional_config:
+          tts_silence_prefix: true
+          tts_first_flush_min: 8
+          tts_flow_steps: 10
+          tts_flow_fp16: true
+          tts_hift_fp16: true
+          tts_cache_setup: true
+          tts_causal_cuda_graphs: true
+          tts_warmup_variable_chunks: true
+        max_num_seqs: ${duplex_session.max_sessions}
+        gpu_memory_utilization: 0.58
+        devices: '1'
+
+  turn:
+    session_mode: turn
+    async_chunk: true
+    max_sessions: 32
+    collect_stats: true
+    pipeline: minicpmo_5_5_turn
+    cuda_mps: true
+    connectors:
+      connector_of_shared_memory:
+        name: SharedMemoryConnector
+        extra:
+          <<: *transport
+          codec_chunk_frames: 50
+          codec_left_context_frames: 3
+          enable_hift_graph: true
+          cfm_cross_bucket_merge: true
+          hift_graph_continuation_frames: [3, 43]
+          hift_graph_exact_batch_sizes: [1, 2]
+          enable_cfm_graph: true
+          cfm_fused_body: true
+          cfm_npu_cross_reference_batching: true
+          enable_code2wav_encoder_graph: true
+          code2wav_encoder_graph_rows: 8
+          code2wav_encoder_max_graphs: 26
+          code2wav_encoder_capture_after: 8
+          max_graph_batch: 32
+          micro_batch_size: 8
+          cfm_precapture_empty_cache: true
+          cfm_max_graphs: 32
+          cfm_graph_precapture_at_init: true
+          token2wav_n_timesteps: 10
+          token2wav_setup_cache_size: 16
+          flow_cache_suffix_frames: 50
+          hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
+          token2wav_cuda_fp16_reference_encoders: false
+          token2wav_spk_cpu_reference: false
+          token2wav_spk_cuda_graph: true
+          token2wav_s3_cuda_graph: true
+          token2wav_precapture_reference_tokenizer: true
+          token2wav_capture_reference_frontend: true
+          ref_setup_batch_size: 4
+          token2wav_float16: true
+          hift_cuda_fp16_convolutions: true
+          hift_cuda_channels_last_resblocks: true
+          token2wav_runtime_prompt_cache_size: 16
+          cfm_drop_upstream_att_buffer: true
+          flow_reference_max_codec_frames: 75
+          flow_cuda_relative_sdpa: true
+          token2wav_cfg_rate: 0.25
+          token2wav_ref_prefetch_max_waiters: 4
+    stages:
+      - <<: *thinker
+        max_num_seqs: 64
+        max_model_len: 4096
+        gpu_memory_utilization: 0.65
+        hf_overrides:
+          text_config:
+            architectures: [Qwen3_5MoeForCausalLM]
+        compilation_config:
+          mode: 0
+          custom_ops: [all]
+          cudagraph_mode: FULL_AND_PIECEWISE
+          prefill_cudagraph_capture_token_sizes: [64, 128, 160, 192, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280, 1536, 2048]
+          decode_cudagraph_capture_request_sizes: [1, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64]
+        default_sampling_params:
+          temperature: 0.0
+          top_p: 1.0
+          top_k: -1
+          max_tokens: 512
+          repetition_penalty: 1.0
+          detokenize: true
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 15
+          prompt_lookup_min: 1
+          prompt_lookup_max: 4
+      - <<: *talker
+        hf_overrides:
+          rope_parameters:
+            rope_type: default
+          text_config:
+            rope_parameters:
+              mrope_section: null
+        max_num_seqs: 64
+        gpu_memory_utilization: 0.15
+        devices: '0'
+        default_sampling_params:
+          temperature: 0.65
+          top_p: 1.0
+          top_k: -1
+          repetition_penalty: 1.05
+          min_tokens: 0
+          max_tokens: 4096
+          seed: 42
+          detokenize: false
+          stop_token_ids: [1]
+        additional_config:
+          ar_prefill_admission_min_batch: 4
+          ar_prefill_admission_max_wait_ms: 60
+          ar_prefill_admission_high_load:
+            min_running: 32
+            min_batch: 10
+            max_wait_ms: 90
+      - <<: *code2wav
+        additional_config:
+          generation_min_batch_size: auto
+          generation_max_wait_ms: 8
+          replica_routing_policy: reference
+        max_num_seqs: 64
+        gpu_memory_utilization: 0.4
+        devices: '1,1'
+        num_replicas: 2
+        env:
+          CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: '50'
+
+  thinker:
+    session_mode: duplex
+    pipeline: minicpmo_5_5_thinker_only
+    cuda_mps: false
+    async_chunk: false
+    max_sessions: 8
+    collect_stats: false
+    connectors: null
+    stages:
+      - stage_id: 0
+        max_num_seqs: ${duplex_session.max_sessions}
+        max_model_len: 98304
+        enable_flashinfer_autotune: false
+        max_num_batched_tokens: 8192
+        gpu_memory_utilization: 0.9
+        enforce_eager: true
+        compilation_config:
+          custom_ops: [all]
+        async_scheduling: false
+        mamba_ssm_cache_dtype: float32
+        tensor_parallel_size: 2
+        mm_encoder_tp_mode: data
+        attention_config:
+          flash_attn_version: 2
+        devices: "0,1"
+        limit_mm_per_prompt:
+          image: 1
+          audio: 1
+        default_sampling_params: *duplex_sampling

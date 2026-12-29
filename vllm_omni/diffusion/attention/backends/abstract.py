@@ -207,6 +207,21 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def get_mask_fallback_backend(cls, attention_spec: object | None = None) -> str | None:
+        """Name of the backend that serves this backend's masked and piecewise calls, or None.
+
+        Opt-in for a backend whose kernel takes no mask. The ``Attention`` layer then hands every
+        local call carrying an ``attn_mask`` or ``full_attn_spans`` to the named backend's
+        implementation, and keeps every other call on this backend. The named backend must
+        support both. A backend that declares one should also report the resulting capability
+        from ``supports_attention_mask`` / ``supports_piecewise_spans``, since models and parallel
+        strategies probe those to choose an attention path. The default, None, keeps the
+        selection contract: a mask-free backend raises at its first masked call.
+        """
+        del attention_spec
+        return None
+
+    @classmethod
     def supports_cross_kv_mask(cls, attention_spec: object | None = None) -> bool:
         """Whether a 2D mask excludes K/V only, including when Q and K have equal lengths."""
         del attention_spec
@@ -392,6 +407,9 @@ class AttentionMetadata:
     #   "valid_kv_length": int — contiguous valid K/V prefix length. Local
     #     backends may slice it directly; ring backends trim each circulated
     #     K/V block from the same global prefix.
+    #   "cached_prefix_kv": bool — K/V is a cached prefix followed by the
+    #     query's own tokens (seq_kv > seq_q), attended in full: self-attention,
+    #     not cross-attention. SAGE_ATTN_3 on XPU runs its kernel on such calls.
     #   "attention_mask_mode": "none" | "padding" | "arbitrary" — producer
     #     assertion used by capability planning. "none" means a present mask
     #     is semantically a no-op; absent means its contents are runtime-dependent.

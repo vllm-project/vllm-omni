@@ -92,6 +92,27 @@ def test_sp2_qkv_rejects_invalid_inputs_before_collectives(sp_size, tokens, dtyp
     assert attention.qkv.calls == 0
 
 
+@pytest.mark.parametrize("sp_size", [2, 4])
+def test_gathered_qkv_matches_full_projection_norm(monkeypatch, sp_size):
+    module = _load_module()
+    monkeypatch.setattr(module, "_ulysses_state", lambda: (sp_size, 0, None))
+    attention = module.LingBotSelfAttention(dim=2 * sp_size, num_heads=sp_size, eps=0.5)
+
+    qkv = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.bfloat16)
+    ops = SimpleNamespace(scaled_fp8_quant=lambda x, **kwargs: (x, torch.ones(1)))
+    monkeypatch.setattr("vllm._custom_ops", ops, raising=False)
+    monkeypatch.setattr(module, "_gather_sp2", lambda x, group, size: x)
+    monkeypatch.setattr(torch, "_scaled_mm", lambda *args, **kwargs: qkv)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda sums, group: sums.mul_(sp_size))
+    attention._sp2_weight = attention._sp2_scale = attention._sp2_bias = torch.empty(0)
+
+    rotary = (torch.ones(1, 1), torch.zeros(1, 1))
+    query, key, _ = attention._gathered_qkv(torch.zeros(1, 1, 2 * sp_size), rotary)
+    for actual, shard, norm in ((query, qkv[:, :2], attention.norm_q), (key, qkv[:, 2:4], attention.norm_k)):
+        expected = norm(shard.repeat(1, sp_size))[:, :2]
+        torch.testing.assert_close(actual.view_as(expected), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(("sp_size", "local_tokens"), [(2, 2340), (4, 1170)])
 def test_sp2_qkv_uses_global_rotary_tables_only_for_paged_inputs(monkeypatch, sp_size, local_tokens) -> None:
     module = _load_module()

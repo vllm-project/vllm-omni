@@ -597,6 +597,16 @@ def test_auxiliary_graphs_are_released_when_capture_fails(monkeypatch):
     assert released == [True]
 
 
+def test_gpu_workers_bind_the_matching_stage_runner():
+    from vllm_omni.worker.gpu_ar_worker import GPUARWorker
+    from vllm_omni.worker.gpu_generation_worker import GPUGenerationWorker
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
+
+    assert GPUARWorker.model_runner_cls is OmniARModelRunner
+    assert GPUGenerationWorker.model_runner_cls is OmniGenerationModelRunner
+
+
 @pytest.mark.parametrize(
     "runner_path", ["omni_ar_model_runner.OmniARModelRunner", "omni_generation_model_runner.OmniGenerationModelRunner"]
 )
@@ -609,7 +619,7 @@ def test_the_upstream_graph_profiler_is_callable_with_no_arguments(runner_path):
     import inspect
 
     module_name, class_name = runner_path.split(".")
-    runner_cls = getattr(importlib.import_module(f"vllm_omni.worker_v2.{module_name}"), class_name)
+    runner_cls = getattr(importlib.import_module(f"vllm_omni.worker.{module_name}"), class_name)
 
     signature = inspect.signature(runner_cls.profile_cudagraph_memory)
     required = [

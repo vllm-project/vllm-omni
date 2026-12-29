@@ -61,6 +61,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocketDisconnect
+from vllm.config.speech_to_text import SpeechToTextConfig
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -68,13 +69,15 @@ from vllm.entrypoints.serve.exception_handling.register import init_exception_ha
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
+from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingTranscription
 from vllm.exceptions import RetryableRequestError
+from vllm.model_executor import model_loader
 from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
-from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai import api_server, stores
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -96,6 +99,9 @@ class _FakeModels:
 
     async def init_static_loras(self):
         return None
+
+    def is_base_model(self, name: str) -> bool:
+        return any(model.name == name for model in self.base_model_paths)
 
 
 @pytest.fixture
@@ -265,7 +271,7 @@ async def test_omni_run_server_worker_forwards_client_config(
     monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
 
     async def fake_storage_start(*, on_expire) -> None:
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         return None
 
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", fake_storage_start)
@@ -452,6 +458,11 @@ _EXPECTED_ROUTER_ROUTES = {
     ("GET", "/v1/realtime/sessions/{session_id}/status"),
     ("GET", "/health"),
     ("GET", "/v1/models"),
+    ("POST", "/v1/images"),
+    ("GET", "/v1/images"),
+    ("GET", "/v1/images/{job_id}"),
+    ("GET", "/v1/images/{job_id}/content"),
+    ("DELETE", "/v1/images/{job_id}"),
     ("POST", "/v1/images/generations"),
     ("POST", "/v1/images/edits"),
     ("POST", "/v1/images/segmentations"),
@@ -840,7 +851,7 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         return None
 
     async def start_storage(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         events.append("storage_started")
 
     async def stop_storage():
@@ -889,7 +900,7 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         storage_start.assert_not_awaited()
         storage_stop.assert_not_awaited()
     else:
-        storage_start.assert_awaited_once_with(on_expire=api_server.VIDEO_STORE.remove_many)
+        storage_start.assert_awaited_once_with(on_expire=stores.JOB_STORE.remove_many)
         storage_stop.assert_awaited_once_with()
         assert events.index("storage_started") < events.index("storage_stopped") < events.index("engine_closed")
     if exit_path == "normal":
@@ -1038,7 +1049,7 @@ async def test_api_server_assembly_replaces_upstream_routes_and_mounts_omni_rout
         )
 
     async def fake_storage_start(*, on_expire):
-        assert on_expire == api_server.VIDEO_STORE.remove_many
+        assert on_expire == stores.JOB_STORE.remove_many
         captured["storage_started"] = True
 
     async def fake_storage_stop():
@@ -1692,8 +1703,6 @@ async def test_chat_completion_preprocessing_validation_returns_bad_request(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=None,
-        chat_template_content_format="auto",
     )
     setattr(app.state, state_key, handler)
     init_exception_handler(app)
@@ -2044,6 +2053,34 @@ async def test_multistage_app_state_key_snapshot(
         assert state.openai_serving_responses.args[2] is state.online_renderer
     else:
         assert state.openai_serving_responses is None
+
+
+def test_hy_simulmt_realtime_activates_from_app_startup(multistage_handler, monkeypatch):
+    engine = _FakeEngineClient(stage_configs=[object()], supported_tasks=("generate",))
+    engine.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["HYV3SpeechForCausalLM"]),
+        get_diff_sampling_param=dict,
+    )
+    model = SimpleNamespace(
+        supports_segment_timestamp=False,
+        get_speech_to_text_config=lambda config, task: SpeechToTextConfig(),
+        get_streaming_post_processor_cls=lambda: None,
+    )
+    monkeypatch.setattr(model_loader, "get_model_cls", lambda config: model)
+    monkeypatch.setattr(api_server, "OpenAIServingTranscription", OpenAIServingTranscription)
+    app = FastAPI()
+    args = _minimal_args()
+    asyncio.run(api_server.omni_init_app_state(engine, app.state, args))
+    assert isinstance(app.state.openai_serving_transcription, OpenAIServingTranscription)
+    assert app.state.openai_serving_translation is None
+    app.add_api_websocket_route("/v1/realtime", api_server.realtime_websocket)
+    try:
+        with TestClient(app) as client, client.websocket_connect(f"/v1/realtime?model={args.model}") as ws:
+            assert ws.receive_json()["type"] == "session.created"
+            ws.send_json({"type": "session.update", "session": {"translation": {"language": "en"}}})
+            assert ws.receive_json()["type"] == "session.updated"
+    finally:
+        app.state.openai_serving_transcription.shutdown()
 
 
 _CHAT_HANDLERS = {"openai_serving_chat", "openai_serving_chat_batch"}
