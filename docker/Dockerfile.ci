@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.19
 # Keep the digest-pinned v0.34.0 base for its Python 3.12 environment.
 # Replace the bundled vLLM with the pinned v0.36.0 wheel below.
 ARG VLLM_PRECOMPILED_WHEEL_COMMIT=770a0d5eab903ce8c34f7fd24334cb190dabae94
@@ -13,6 +14,19 @@ ARG VLLM_BASE_TAG=v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07
 
 FROM nvidia/cuda:13.2.1-base-ubuntu24.04@sha256:7be56e69d8ae7c3648b8fca009fa35980ecd9c6eefaafbff3ee8c224e0043eb5 AS cuda-compat
 
+FROM cuda-compat AS omni-wheel
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip
+WORKDIR /src
+COPY pyproject.toml setup.py README.md LICENSE ./
+COPY requirements/ requirements/
+COPY vllm_omni/ vllm_omni/
+COPY tools/check_wheel_package_data.py tools/
+RUN VLLM_OMNI_VERSION_OVERRIDE=0.0.0 VLLM_OMNI_TARGET_DEVICE=cuda \
+    python3 -m pip wheel --no-deps --wheel-dir dist . && \
+    python3 -m pip install --no-deps --no-compile --ignore-installed --root=/install dist/*.whl && \
+    python3 tools/check_wheel_package_data.py --source-root . --wheel dist/*.whl \
+        --installed-root "/install$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+
 # We use registry-based layer caching for the dependencies,
 # where the tag is determined based on the hash of the contents
 # of files like pyproject.toml, etc. The deps stage should have
@@ -26,18 +40,10 @@ ARG VLLM_PRECOMPILED_WHEEL_COMMIT
 ARG VLLM_VERSION
 ARG VLLM_CUDA_WHEEL_VARIANT
 ARG TORCH_BACKEND
-# Keep APP_DIR outside /workspace so k8s Buildkite workspace mounts cannot
-# shadow the editable install target (#5364). Docker WORKDIR creates /opt if
-# needed.
 ARG APP_DIR=/opt/vllm-omni
 WORKDIR ${APP_DIR}
 
 RUN ln -sf /usr/bin/python3 /usr/bin/python
-
-# Placeholder package tree so editable install can register APP_DIR.
-# The final stage COPY --link fills this directory with the real sources;
-# the editable .pth / egg-link keeps resolving imports there — no PYTHONPATH.
-RUN mkdir -p vllm_omni && touch vllm_omni/__init__.py
 
 # Install system dependencies
 RUN apt-get update && \
@@ -55,10 +61,8 @@ COPY tools/prepare_ci_telemetry.py tools/prepare_ci_telemetry.py
 COPY tools/gradio_pillow13/ tools/gradio_pillow13/
 # Scope the override to Omni; dependency source builds need their own versions.
 ENV VLLM_OMNI_VERSION_OVERRIDE=0.0.0
-# Editable install: deps + project metadata are cached in this layer, while
-# the package itself is linked to APP_DIR (populated later by COPY --link).
-# Do NOT use a non-editable install here — that copies an empty stub into
-# site-packages and breaks ``import vllm_omni.entrypoints``.
+RUN mkdir vllm_omni
+
 RUN python3 tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13
 # Select the commit-scoped vLLM wheel and the matching PyTorch packages.
 RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
@@ -69,7 +73,9 @@ RUN uv pip install --system -r requirements/cuda-runtime.txt --override requirem
     "nvidia-nccl-cu13==2.30.7" \
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl \
     "vllm==${VLLM_VERSION}" \
-    -e ".[dev]"
+    -r pyproject.toml --extra dev && \
+    rm -rf vllm_omni vllm_omni.egg-info && \
+    ln -s "$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/vllm_omni" vllm_omni
 # The v0.34 base carries FlashInfer 0.7.3 kernel wheels; match them to the
 # flashinfer-python installed above, as vLLM's own Dockerfile does.
 RUN flashinfer download-kernels
@@ -157,18 +163,10 @@ print(json.dumps({
 }))
 PY
 
-# The final stage just copies the working dir on top of the
-# dependencies image. This uses --link so that we can skip
-# the image pull in Buildkite when we have a cache hit.
-#
-# IMPORTANT: Do not make any modifications that depend on the
-# file system after the --link copy, otherwise we'd need to pull
-# the heavy base image to build it. Editable install above already
-# registered APP_DIR, so we must not re-pip-install after COPY.
 FROM deps
 ARG APP_DIR=/opt/vllm-omni
 WORKDIR ${APP_DIR}
-
-COPY --link . .
+COPY --link --exclude=vllm_omni . .
+COPY --link --from=omni-wheel /install/ /
 
 ENTRYPOINT []

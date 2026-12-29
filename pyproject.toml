@@ -219,6 +219,8 @@ include = ["vllm_omni*"]
     "deploy/*.md",
     "deploy/*.yaml",
     "diffusion/models/hy_nomas/camera_trajectories.json",
+    "diffusion/models/magi2/layers/musa/*.h",
+    "diffusion/models/vidu_s3/kernels/*.cu",
     "model_executor/models/aura_omni/duplex/*.pcm",
     "model_executor/models/covo_audio/speaker_prompt/*.npy",
     "model_executor/models/step_audio2/assets/*.wav",

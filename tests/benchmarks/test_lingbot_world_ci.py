@@ -391,11 +391,14 @@ def evaluator_repository(root: Path):
     (root / "requirements/video-quality-rocm.txt").write_text("example==1\n")
 
 
+@pytest.mark.parametrize("layout", ["checkout", "wheel", "unrelated"])
 @pytest.mark.parametrize("broken", [False, True])
-def test_source_import_preflight_uses_only_the_candidate(tmp_path, monkeypatch, broken):
+def test_source_import_preflight_uses_only_the_candidate(tmp_path, monkeypatch, broken, layout):
     from tests.e2e.accuracy.lingbot_world import prepare
 
-    package = tmp_path / "candidate" / "vllm_omni"
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    package = (candidate if layout == "checkout" else tmp_path / "site-packages") / "vllm_omni"
     cli = package / "entrypoints/cli"
     cli.mkdir(parents=True)
     (package / "__init__.py").write_text("")
@@ -403,9 +406,11 @@ def test_source_import_preflight_uses_only_the_candidate(tmp_path, monkeypatch, 
     model.mkdir(parents=True)
     (model / "pipeline.py").write_text("")
     (cli / "main.py").write_text("raise ImportError('removed runtime API')\n" if broken else "def main(): pass\n")
-    monkeypatch.setattr(prepare, "ROOT", tmp_path / "candidate")
-    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "candidate"))
-    if broken:
+    if layout == "wheel":
+        (candidate / "vllm_omni").symlink_to(package, target_is_directory=True)
+    monkeypatch.setattr(prepare, "ROOT", candidate)
+    monkeypatch.setenv("PYTHONPATH", str(package.parent))
+    if broken or layout == "unrelated":
         with pytest.raises(RegressionError, match="candidate serving import preflight failed"):
             prepare.verify_source_imports()
     else:

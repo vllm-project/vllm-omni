@@ -70,7 +70,7 @@ steps:
         source_file_dependencies: diffusion_model_test_h100
         commands:
           - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
-          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4,cudnn-bsa]'"
+          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt 'vllm-omni[fa4,cudnn-bsa]==0.0.0'"
           - >-
             python3 .buildkite/cuda/scripts/check_vllm_runtime.py --sm90-gpus 1 --require-callable
             flash_attn.cute.interface.flash_attn_func
@@ -86,7 +86,7 @@ steps:
         source_file_dependencies: diffusion_sparse_models
         commands:
           - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
-          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
+          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt 'vllm-omni[fa4]==0.0.0'"
           - >-
             python3 .buildkite/cuda/scripts/check_vllm_runtime.py --sm90-gpus 2 --require-callable
             flash_attn.cute.interface.flash_attn_func

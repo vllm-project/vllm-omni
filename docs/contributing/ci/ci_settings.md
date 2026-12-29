@@ -204,6 +204,12 @@ Canonical layout (prefer these paths for new changes):
 
     **Bootstrap:** [`cuda/pipeline.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/cuda/pipeline.yml) (hook upload) + [`cuda/bootstrap-upload-steps.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/cuda/bootstrap-upload-steps.yml) (child steps). Document 1 runs [`upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/scripts/upload_pipeline.py), which injects `if` by step `key` from skip-ci and uploads image build plus L2–L5 child pipeline upload steps (see [Diff-aware CI — Bootstrap skip](#bootstrap-skip)).
 
+    The CUDA image builds and installs the checkout's wheel with Ubuntu's system Python 3.12 and checks its runtime files. The test tree at `/opt/vllm-omni` links `vllm_omni/` to the installed package. Each CUDA job checks that imports and repository-relative paths resolve to the same installation.
+
+    Keep the wheel build separate from the CUDA dependencies. Both stages use the same Python paths. The final `COPY --link` steps let BuildKit reuse the cached CUDA layers without downloading them when only the source changes.
+
+    The [release pipeline](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/release/release-pipeline.yml) checks the installed standard and XPU wheels before uploading each to S3. The standard job also builds a wheel from `git archive HEAD` and compares the package file list with the release wheel.
+
     **Test YAML:** `cuda/test-ready.yml` (L2), `test-merge.yml` (L3), `test-nightly.yml` (L4), `test-weekly.yml` (L5). Each file starts with shared `env:` then `steps:`.
 
     | CI level | File | Typical trigger |
@@ -223,8 +229,6 @@ Canonical layout (prefer these paths for new changes):
     **Simple · CPU Coverage Test** is in `test-nightly.yml` and runs when `NIGHTLY=1`.
 
     On a release line (`main` or `release/vX.Y.Z`), `WEEKLY=1` makes the CUDA Ready and Merge uploaders pass `--e2e` to select the **E2E Test** group. For this weekly upload, Ready drops `cancel_on_build_failing` so its E2E jobs can finish even if another job fails. Failures still count toward the build result. Other Ready uploads and all Merge uploads keep their configured cancellation policy. The weekly run also enables per-model coverage in `run_cov_split.sh`.
-
-    **Wheel validation** runs on CPU for Python 3.11 and 3.12 when a PR changes a path listed under `wheel_validation` in `ci_source_file_dependencies.yml`. If the diff is unavailable, both jobs run. They compare wheels built from the checkout and a Git archive and check installed package data. Only the release pipeline uploads and publishes wheels.
 
     **Upload:** `upload_pipeline.py --upload` expands uploader-only keys before Buildkite upload.
 
@@ -746,7 +750,7 @@ CUDA **L2** (`.buildkite/cuda/test-ready.yml`) and **L3** (`.buildkite/cuda/test
 
 | Key | Purpose |
 | --- | ------- |
-| `source_file_dependencies` | Named preset (or list of presets) from [`ci_source_file_dependencies.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/ci_source_file_dependencies.yml). The uploader expands only that key; it does **not** scan `commands`. Keep a step or group when a changed file equals a listed prefix or starts with `prefix/`. Patterns containing `*` match from the repository root, with each `*` confined to one path component. Inline path-prefix lists are still accepted. |
+| `source_file_dependencies` | Named preset (or list of presets) from [`ci_source_file_dependencies.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/ci_source_file_dependencies.yml). The uploader expands only that key; it does **not** scan `commands`. If any changed file equals a listed prefix or starts with `prefix/`, keep the step (or group); otherwise omit it. Inline path-prefix lists are still accepted. |
 | `mirror_hardwares` | Expand to `agents` + `plugins` (+ optional `image`) from `ci_mirror_hardwares.yml`. |
 | `automatic_shard` | CUDA ready/merge directory sweep. The uploader strips the key and may set `parallelism` from that step's timing profile. With no usable timings it uses the smaller of `MAX_AUTOMATIC_SHARDS` and the files whose marks satisfy the command's `-m`. See [Automatic shard planning](#automatic-shard-planning). |
 
