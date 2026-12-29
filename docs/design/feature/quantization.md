@@ -247,20 +247,27 @@ Custom grouped projections and expert layers can opt in by implementing
 first and returns `None` for a skipped group. Standard `LinearBase` and
 `RoutedExperts` keep their existing dispatch and layouts.
 
-The hook receives a `GroupedMXWeightSpec`. The `mxfp4` and `w4a8_mxfp4`
-policies both select MXFP4 weights, with `act_quant="fp4"` and
-`act_quant="fp8"` respectively. Both support online and serialized
-weights. The `mxfp8` policy selects online MXFP8 weights and FP8
-activations. Each layer checks `(spec.method, spec.act_quant)` and
-raises `NotImplementedError` for unsupported combinations.
+The hook receives a `GroupedMXWeightSpec`. The method determines
+the pair of formats. `mxfp4` uses FP4 weights and FP4 activations.
+`mxfp8` uses FP8 weights and FP8 activations. Both support floating
+and serialized checkpoints. The layer checks which policies it supports.
 
 The layer owns sharding and passes a local
 `[N, K]` or `[groups, N, K]` matrix to `spec.prepare`. Each K shard must
 contain complete pairs of 32-element MX blocks. `spec.storage_shapes`
 returns the data and scale shapes for allocating checkpoint parameters.
-MXFP4 stores two values per byte, and both formats store one E8M0 scale
-byte per block in row order. Serialized MXFP4 data and scales bypass
-quantization. Execution, activation quantization and any runtime-specific
+MXFP4 stores two values per uint8 byte. MXFP8 stores one
+`float8_e4m3fn` value per element. Both formats use one uint8
+E8M0 scale per 32 inputs in row order.
+
+For online loading, pass BF16 or FP16 weights on Ascend 950 to
+`prepare(weight)` once per local shard. Offline conversion can reuse
+the same call before deployment. Save both returned tensors in logical
+row order. At load time, set `is_checkpoint_mxfp4_serialized` or
+`is_checkpoint_mxfp8_serialized` for the selected method and pass
+`prepare(weight, weight_scale)` the serialized tensors. This checks
+the stored dtypes, device and shapes without requantizing.
+Execution, activation quantization and any runtime-specific
 packing belong to the layer's backend.
 
 ## Platform and parallelism boundaries

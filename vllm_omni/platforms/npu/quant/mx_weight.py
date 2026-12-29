@@ -24,15 +24,23 @@ class GroupedMXWeightSpec:
     method: Literal["mxfp4", "mxfp8"]
     offline: bool = False
     scale_alg: int = 0
-    act_quant: Literal["fp4", "fp8"] = "fp8"
+
+    @property
+    def act_quant(self) -> Literal["fp4", "fp8"]:
+        return "fp4" if self.method == "mxfp4" else "fp8"
+
+    @property
+    def weight_dtype(self) -> torch.dtype:
+        return torch.uint8 if self.method == "mxfp4" else torch.float8_e4m3fn
+
+    @property
+    def pack_factor(self) -> int:
+        """Logical K elements per stored weight element."""
+        return 2 if self.method == "mxfp4" else 1
 
     def __post_init__(self) -> None:
         if self.method not in ("mxfp4", "mxfp8"):
             raise ValueError(f"Unsupported grouped MX method {self.method!r}")
-        if self.act_quant not in ("fp4", "fp8"):
-            raise ValueError(f"Unsupported grouped MX activation {self.act_quant!r}")
-        if self.method == "mxfp8" and self.offline:
-            raise NotImplementedError("Grouped MXFP8 supports online weights only")
         if not isinstance(self.offline, bool):
             raise ValueError("Grouped MX checkpoint serialization flag must be a boolean")
         if (
@@ -49,21 +57,23 @@ class GroupedMXWeightSpec:
                 f"Expected [N, K] or [groups, N, K] with positive dimensions and K divisible by 64, got {shape}"
             )
         *rows, k = shape
-        return (*rows, k // 2 if self.method == "mxfp4" else k), (*rows, k // 32)
+        return (*rows, k // self.pack_factor), (*rows, k // 32)
 
     @torch.no_grad()
     def prepare(
         self, weight: torch.Tensor, weight_scale: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Validate serialized MXFP4 bytes or quantize a floating shard once at load time."""
+        """Validate a serialized MX shard or quantize a floating shard once at load time."""
         if self.offline:
-            if weight.dtype != torch.uint8 or weight_scale is None or weight_scale.dtype != torch.uint8:
-                raise ValueError("Serialized MXFP4 requires packed uint8 weights and uint8 E8M0 scales")
+            if weight.dtype != self.weight_dtype:
+                raise ValueError(f"Serialized {self.method} weights require {self.weight_dtype}, got {weight.dtype}")
+            if weight_scale is None or weight_scale.dtype != torch.uint8:
+                raise ValueError("Serialized MX weights require uint8 E8M0 scales")
             if weight.ndim not in (2, 3):
-                raise ValueError("Serialized MXFP4 weights must be 2D or 3D")
-            _, scale_shape = self.storage_shapes((*weight.shape[:-1], weight.shape[-1] * 2))
+                raise ValueError("Serialized MX weights must be 2D or 3D")
+            _, scale_shape = self.storage_shapes((*weight.shape[:-1], weight.shape[-1] * self.pack_factor))
             if weight_scale.shape != scale_shape or weight_scale.device != weight.device:
-                raise ValueError(f"Expected MXFP4 scales of shape {scale_shape} on {weight.device}")
+                raise ValueError(f"Expected MX scales of shape {scale_shape} on {weight.device}")
             return weight.contiguous(), weight_scale.contiguous()
 
         if weight_scale is not None or weight.dtype not in (torch.bfloat16, torch.float16):

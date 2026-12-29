@@ -198,7 +198,7 @@ class DiffusionMXFP8Config(QuantizationConfig):
 
             return create_grouped(
                 prefix,
-                GroupedMXWeightSpec("mxfp8", offline=self.is_checkpoint_mxfp8_serialized, act_quant="fp8"),
+                GroupedMXWeightSpec("mxfp8", offline=self.is_checkpoint_mxfp8_serialized),
             )
         create_expert_quant_method = getattr(layer, "create_expert_quant_method", None)
         if create_expert_quant_method is not None and not self._skips_layer(prefix):

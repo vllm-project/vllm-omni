@@ -57,7 +57,7 @@ Reference: MindIE-SD W4A4MXFP4QuantLinear / W4A4MXFP4DualQuantLinear (mindiesd/q
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import regex as re
 import torch
@@ -143,14 +143,13 @@ def _validate_smooth_scale(scale: torch.Tensor) -> None:
 
 
 class DiffusionMXFP4Config(QuantizationConfig):
-    """MXFP4 quantization config for diffusion transformers.
+    """W4A4 MXFP4 quantization config for diffusion transformers.
 
     Supports both online (BF16 checkpoint → quantize at load time) and offline
     (pre-quantized MXFP4 checkpoint) modes, mirroring DiffusionMXFP8Config.
 
     MX (microscaling) format: groups of 32 K-dimension elements share one
-    float8_e8m0fnu exponent scale. Activations default to FP4. The FP8
-    policy is for NPU grouped layers that own their runtime implementation.
+    float8_e8m0fnu exponent scale. Weight and activation are float4_e2m1fn_x2.
     """
 
     def __init__(
@@ -187,18 +186,8 @@ class DiffusionMXFP4Config(QuantizationConfig):
         ):
             raise ValueError("native C7 requires floating weights, no scale-alg override and no W4A8 fallback")
         self.mxfp4_recipe = mxfp4_recipe
-        if act_quant not in ("fp4", "fp8"):
-            raise ValueError("act_quant must be 'fp4' or 'fp8'")
-        if act_quant == "fp8" and self._has_linear_only_options():
-            raise ValueError("Grouped MXFP4 W4A8 does not support C7, fallback policies or Smooth scales")
-        self.act_quant = cast(Literal["fp4", "fp8"], act_quant)
-
-    def _has_linear_only_options(self) -> bool:
-        return (
-            self.mxfp4_recipe != "default"
-            or bool(self.w4a8_fallback_steps or self.w4a8_fallback_layers)
-            or self.require_smooth_scale
-        )
+        if act_quant != "fp4":
+            raise ValueError("MXFP4 requires act_quant='fp4'")
 
     @classmethod
     def get_name(cls) -> QuantizationMethods:
@@ -258,8 +247,6 @@ class DiffusionMXFP4Config(QuantizationConfig):
         if isinstance(layer, LinearBase):
             if self._skips_layer(prefix):
                 return UnquantizedLinearMethod()
-            if self.act_quant == "fp8":
-                raise NotImplementedError("MXFP4 act_quant='fp8' requires a grouped layer on Ascend NPU")
             if self.mxfp4_recipe == "mxfp4_c7" and not current_omni_platform.is_npu():
                 raise NotImplementedError("native C7 execution requires Ascend NPU")
             if current_omni_platform.is_npu():
@@ -296,7 +283,12 @@ class DiffusionMXFP4Config(QuantizationConfig):
         create_grouped = getattr(layer, "create_grouped_quant_method", None)
         if create_grouped is None or self._skips_layer(prefix):
             return None
-        if self._has_linear_only_options():
+        if (
+            self.mxfp4_recipe != "default"
+            or self.w4a8_fallback_steps
+            or self.w4a8_fallback_layers
+            or self.require_smooth_scale
+        ):
             raise NotImplementedError("Grouped W4A4 does not support C7, fallback policies or Smooth scales")
         if not current_omni_platform.is_npu():
             raise NotImplementedError("Grouped MXFP4 requires Ascend NPU")
@@ -308,7 +300,6 @@ class DiffusionMXFP4Config(QuantizationConfig):
                 "mxfp4",
                 offline=self.is_checkpoint_mxfp4_serialized,
                 scale_alg=self.mxfp4_scale_alg,
-                act_quant=self.act_quant,
             ),
         )
 

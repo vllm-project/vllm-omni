@@ -151,16 +151,10 @@ def _build_mxfp8(**kw: Any) -> QuantizationConfig:
 
 
 def _build_mxfp4(**kw: Any) -> QuantizationConfig:
-    """Lazy import for the MXFP4 diffusion config."""
+    """Lazy import for W4A4 MXFP4 diffusion config (NPU only)."""
     from .mxfp4_config import DiffusionMXFP4Config
 
     return DiffusionMXFP4Config(**kw)
-
-
-def _build_w4a8_mxfp4(*, act_quant: str = "fp8", **kw: Any) -> QuantizationConfig:
-    if act_quant != "fp8":
-        raise ValueError("w4a8_mxfp4 requires act_quant='fp8'")
-    return _build_mxfp4(act_quant=act_quant, **kw)
 
 
 def _build_mxfp4_fake(**kw: Any) -> QuantizationConfig:
@@ -235,7 +229,6 @@ _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "bitsandbytes": _build_bitsandbytes,
     "mxfp8": _build_mxfp8,
     "mxfp4": _build_mxfp4,
-    "w4a8_mxfp4": _build_w4a8_mxfp4,
     "mxfp4_fake": _build_mxfp4_fake,
     "mxfp4_dualscale": _build_mxfp4_dualscale,
     "svdquant": _build_svdquant,
@@ -283,8 +276,6 @@ def _build_reverse_alias_map() -> dict[str, str]:
     result: dict[str, str] = {}
     for key, builder in _OVERRIDES.items():
         canonical = builder_to_first_key[builder]
-        if builder is _build_w4a8_mxfp4:
-            canonical = "mxfp4"
         result[key.lower().replace("-", "_")] = canonical
     return result
 
@@ -619,15 +610,6 @@ def resolve_quant_config_from_disk(
             f"active quantization config is {quant_config.get_name()!r}. "
             "Pass a matching --quantization flag or omit it for auto-detection."
         )
-
-    if active_method == "mxfp4" and hasattr(quant_config, "act_quant"):
-        activation = quant_config.act_quant
-        if _normalize_method_name(qc_method) == "w4a8_mxfp4":
-            qc_kwargs.setdefault("act_quant", "fp8")
-            if qc_kwargs["act_quant"] != "fp8":
-                raise ValueError("w4a8_mxfp4 requires act_quant='fp8'")
-        if qc_kwargs.setdefault("act_quant", activation) != activation:
-            raise ValueError("Checkpoint act_quant conflicts with the active MXFP4 configuration")
 
     if isinstance(disk_qc, str):
         return quant_config
