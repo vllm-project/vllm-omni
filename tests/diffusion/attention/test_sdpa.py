@@ -4,7 +4,6 @@
 import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
-from vllm.platforms.interface import DeviceCapability
 
 import vllm_omni.diffusion.attention.backends.sdpa as sdpa_backend
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
@@ -209,47 +208,34 @@ def test_packed_flash_attention_matches_each_request_alone(monkeypatch, padded):
         "padding",
         "no_mask",
         "switch_off",
-        "rocm",
-        "old_gpu",
-        "float32",
         "causal",
         "gqa",
-        "cross_kv_mask",
         "unlabelled_mask",
     ],
 )
 def test_sdpa_packs_only_padded_self_attention_with_the_switch_on(monkeypatch, mocker, case):
-    monkeypatch.setitem(vars(sdpa_backend.envs), "VLLM_BATCH_INVARIANT", case != "switch_off")
-    monkeypatch.setattr(torch.version, "hip", "7.0" if case == "rocm" else None)
-    capability = DeviceCapability(7 if case == "old_gpu" else 8, 0)
-    mocker.patch.object(type(current_omni_platform), "get_device_capability", return_value=capability)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", case != "switch_off")
     packed = mocker.patch.object(sdpa_backend, "_packed_flash_attention", side_effect=lambda query, *_: query)
     mocker.patch.object(sdpa_backend, "_sdpa_attention", side_effect=lambda query, *_: query)
     impl = SDPAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5, causal=case == "causal")
 
     with FakeTensorMode():
-        dtype = torch.float32 if case == "float32" else torch.bfloat16
-        query = torch.empty(2, 6, 2, 8, dtype=dtype, device="cuda")
+        query = torch.empty(2, 6, 2, 8, dtype=torch.bfloat16, device="cuda")
         key = query[:, :, :1] if case == "gqa" else query
         mask = torch.ones(2, 6, dtype=torch.bool, device="cuda")
         metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "padding"})
         if case == "no_mask":
             metadata = None
-        elif case == "cross_kv_mask":
-            metadata.cross_kv_rows_validated = True
         elif case == "unlabelled_mask":
             metadata = AttentionMetadata(attn_mask=mask)
-        if case == "rocm":
-            impl.forward_hip(query, key, key, metadata)
-        else:
-            impl.forward_cuda(query, key, key, metadata)
+        impl.forward_cuda(query, key, key, metadata)
 
     assert packed.called is (case in ("padding", "no_mask"))
 
 
 @pytest.mark.parametrize("enabled,path", [(False, "sdpa_equal_heads"), (True, "sdpa_unverified")])
 def test_sdpa_contract_does_not_cover_the_batch_invariant_path(monkeypatch, enabled, path):
-    monkeypatch.setitem(vars(sdpa_backend.envs), "VLLM_BATCH_INVARIANT", enabled)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
     impl = SDPAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5)
     with FakeTensorMode():
         query = torch.empty(2, 6, 2, 8, dtype=torch.bfloat16, device="cuda")

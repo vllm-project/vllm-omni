@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-import vllm.envs as envs
 from torch.library import Library
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -16,6 +15,7 @@ from vllm.triton_utils import HAS_TRITON as _HAS_TRITON
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_omni.diffusion.batch_invariance import is_batch_invariant
 from vllm_omni.diffusion.layers.custom_op import CustomOp
 from vllm_omni.diffusion.layers.norm import LayerNorm
 
@@ -327,7 +327,7 @@ class AdaLayerNorm(CustomOp):
         scale: torch.Tensor,
         shift: torch.Tensor,
     ) -> torch.Tensor:
-        if envs.VLLM_BATCH_INVARIANT and not self.elementwise_affine and torch.compiler.is_compiling():
+        if is_batch_invariant() and not self.elementwise_affine and torch.compiler.is_compiling():
             return torch.ops.vllm_omni.ada_layer_norm(x, scale, shift, self.eps)
         if _adaln_fused_forward is None:
             return self.forward_native(x, scale, shift)

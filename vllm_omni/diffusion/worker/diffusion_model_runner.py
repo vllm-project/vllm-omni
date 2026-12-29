@@ -20,7 +20,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
-import vllm.envs as envs
 from torch.profiler import record_function
 from vllm.config import LoadConfig, VllmConfig
 from vllm.logger import init_logger
@@ -373,9 +372,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         """Compile a transformer attribute on the pipeline with torch.compile.
 
         A transformer may expose an ``inductor_compile_options`` dict to add
-        Inductor options; options set here take precedence. ``VLLM_BATCH_INVARIANT``
-        is passed per compile, because the Inductor config that vLLM sets in
-        ``init_device`` is thread-local and requests can run on another thread.
+        Inductor options; options set here take precedence.
         """
         model = getattr(self.pipeline, attr_name, None)
         if model is None:
@@ -399,8 +396,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         model_options = getattr(model, "inductor_compile_options", None)
         if model_options:
             compile_kwargs["options"] = {**model_options, **compile_kwargs.get("options", {})}
-        if envs.VLLM_BATCH_INVARIANT:
-            compile_kwargs["options"] = {**compile_kwargs.get("options", {}), "batch_invariant": True}
 
         compile_granularity = self.od_config.diffusion_compile_granularity
         compile_dynamic = self.od_config.diffusion_compile_dynamic

@@ -5,7 +5,6 @@ from contextlib import nullcontext
 from typing import Literal
 
 import torch
-import vllm.envs as envs
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.logger import init_logger
 
@@ -25,6 +24,7 @@ from vllm_omni.diffusion.attention.capabilities import (
     ParallelStrategy,
 )
 from vllm_omni.diffusion.attention.contracts import MethodCapabilities
+from vllm_omni.diffusion.batch_invariance import is_batch_invariant
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -260,9 +260,6 @@ class SDPAImpl(AttentionImpl):
     ) -> None:
         self.causal = causal
         self.softmax_scale = softmax_scale
-        self._packs_requests = (
-            envs.VLLM_BATCH_INVARIANT and torch.version.hip is None and current_omni_platform.has_device_capability(80)
-        )
         if backend_kwargs:
             logger.warning("SDPAImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
 
@@ -277,7 +274,7 @@ class SDPAImpl(AttentionImpl):
         unverified = ExecutionPathResult.unmigrated("SDPA", context, path="sdpa_unverified")
         if (
             context.platform != "cuda"
-            or envs.VLLM_BATCH_INVARIANT
+            or is_batch_invariant()
             or not query.is_cuda
             or torch.is_autocast_enabled("cuda")
             or self.causal
@@ -380,28 +377,13 @@ class SDPAImpl(AttentionImpl):
         # Normalize mask before permuting q/k/v.
         # _maybe_reshape_attn_mask expects sequence length on dim=1.
         attention_mask = None
+        is_padding = False
         if attn_metadata:
             attention_mask = _maybe_reshape_attn_mask(query, key, attn_metadata.attn_mask, mask_mode=mask_mode)
+            is_padding = attn_metadata.extra.get("attention_mask_mode") == "padding"
 
-        use_packed_flash = (
-            self._packs_requests
-            and query.is_cuda
-            and query.dtype in (torch.bfloat16, torch.float16)
-            and query.shape == key.shape == value.shape
-            and query.shape[-1] % 8 == 0
-            and not self.causal
-            and (
-                attention_mask is None
-                or (
-                    attn_metadata is not None
-                    and attn_metadata.extra.get("attention_mask_mode") == "padding"
-                    and not attn_metadata.cross_kv_rows_validated
-                    and attention_mask.dtype == torch.bool
-                    and attention_mask.shape == (query.shape[0], 1, 1, query.shape[1])
-                )
-            )
-        )
-        if use_packed_flash:
+        can_pack = attention_mask is None or is_padding
+        if is_batch_invariant() and can_pack and query.shape == key.shape and not self.causal:
             valid = None if attention_mask is None else attention_mask.flatten(1)
             return _packed_flash_attention(query, key, value, valid, self.softmax_scale)
         query, key, value = (x.permute(0, 2, 1, 3) for x in (query, key, value))

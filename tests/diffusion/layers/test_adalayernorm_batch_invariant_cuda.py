@@ -4,7 +4,6 @@
 
 import pytest
 import torch
-from vllm import envs
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
@@ -15,7 +14,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_compiled_rows_do_not_depend_on_the_first_batch(monkeypatch):
     """Inductor picks a kernel layout from the shapes of the first call, and layouts round differently."""
-    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", True)
     norm = AdaLayerNorm(3072).to("cuda", torch.bfloat16)
     generator = torch.Generator(device="cuda").manual_seed(0)
     x, scale, shift = (

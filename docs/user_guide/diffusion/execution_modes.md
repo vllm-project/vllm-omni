@@ -84,24 +84,26 @@ VLLM_BATCH_INVARIANT=1 vllm serve Qwen/Qwen-Image --omni \
   --diffusion-attention-backend TORCH_SDPA
 ```
 
-The switch needs a CUDA GPU with compute capability 8.0 or newer and the
-`TORCH_SDPA` backend, and is tested on an A100.
-It installs vLLM's batch-invariant operators in the diffusion worker, computes
+It works for the Qwen-Image text-to-image pipeline with:
+
+- bf16 without quantization
+- one CUDA GPU with compute capability 8.0 or newer (tested on an A100)
+- the `TORCH_SDPA` attention backend, without attention schedules
+- request mode, without `cache_backend`
+- eager execution or regional `torch.compile` with dynamic shapes (the default)
+
+Otherwise, the diffusion worker logs a warning that names what is missing, and the
+outputs can depend on the batch. Several images per prompt are not covered either.
+
+The switch installs vLLM's batch-invariant operators in the diffusion worker, computes
 attention over each request's own tokens, and keeps the QK-norm, RoPE, and layer
-norm kernels independent of the batch size. The Qwen-Image text-to-image pipeline
-also encodes prompts and decodes images one at a time.
+norm kernels independent of the batch size. The pipeline also encodes prompts and
+decodes images one at a time.
 [CFG batching](parallelism/cfg_parallel.md#cfg-batching-on-one-cfg-rank) is
 optional: it makes single requests and small batches of Qwen-Image faster, uses
 more memory, and gives the same output.
-Eager and compiled execution still round differently from each other.
-
-Other pipelines, other attention backends, attention schedules, cache
-acceleration (one skip decision covers the whole batch), step execution,
-quantized weights, data types other than bf16, compiling the whole transformer
-(`--diffusion-compile-granularity full`), several images per prompt, and
-multi-GPU execution are not covered. The switch still replaces their operators,
-which can be slower or lack a data type, but their outputs can depend on the
-batch.
+Eager and compiled execution still round differently from each other. The operators
+apply to the whole process, so use a separate process for any other model or setting.
 
 ## Step Execution
 

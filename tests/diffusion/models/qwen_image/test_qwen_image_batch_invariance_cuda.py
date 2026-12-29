@@ -9,9 +9,9 @@ import pytest
 import torch
 import torch.multiprocessing as mp
 from vllm.config import set_current_vllm_config
-from vllm.model_executor.determinism.batch_invariant import init_batch_invariance
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.batch_invariance import init_batch_invariance
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -64,10 +64,14 @@ def _denoise(pipeline, prompts, latents, rows):
 
 def _worker(_rank, path):
     current_omni_platform.set_device(torch.device("cuda", 0))
-    init_batch_invariance()
     od_config = OmniDiffusionConfig.from_kwargs(
-        dtype=torch.bfloat16, diffusion_attention_config={"default": "TORCH_SDPA"}, linear_backend="TORCH"
+        model_class_name="QwenImagePipeline",
+        num_gpus=1,
+        dtype=torch.bfloat16,
+        diffusion_attention_config={"default": "TORCH_SDPA"},
+        linear_backend="TORCH",
     )
+    init_batch_invariance(od_config)
     vllm_config = create_diffusion_vllm_config(torch.device("cuda"), od_config)
     init_distributed_environment(world_size=1, rank=0, local_rank=0, distributed_init_method=f"file://{path}")
     initialize_model_parallel()
@@ -79,7 +83,7 @@ def _worker(_rank, path):
                 parameter.normal_(mean=0.0, std=0.02, generator=generator)
         prompts = torch.randn(4, 16, 3584, generator=generator, device="cuda").bfloat16()
         latents = torch.randn(4, 256, 64, generator=generator, device="cuda").bfloat16()
-        pipeline = _Pipeline(regionally_compile(model, dynamic=True, options={"batch_invariant": True}))
+        pipeline = _Pipeline(regionally_compile(model, dynamic=True, options=model.inductor_compile_options))
         with torch.inference_mode(), set_forward_context(vllm_config=vllm_config, omni_diffusion_config=od_config):
             batch = _denoise(pipeline, prompts, latents, [0, 1, 2, 3])
             assert torch.isfinite(batch).all()

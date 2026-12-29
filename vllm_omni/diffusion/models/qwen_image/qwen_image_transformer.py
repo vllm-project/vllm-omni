@@ -30,6 +30,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.diffusion.batch_invariance import is_batch_invariant
 from vllm_omni.quantization.component_config import safe_quant_config
 
 if TYPE_CHECKING:
@@ -82,7 +83,6 @@ from vllm_omni.diffusion.mixfusion.plan import (
     MixFusionRoot,
     PerRequestOutput,
 )
-from vllm_omni.diffusion.offloader.tensor_utils import is_dtensor
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -95,7 +95,7 @@ _FUSED_MIN_TOKENS = 2048
 
 
 def _fused_min_tokens() -> int:
-    return fused_qk_norm_rope_min_tokens(_FUSED_MIN_TOKENS)
+    return 0 if is_batch_invariant() else fused_qk_norm_rope_min_tokens(_FUSED_MIN_TOKENS)
 
 
 def _packed_qk_norm_rope_table(
@@ -1081,7 +1081,7 @@ class QwenImageCrossAttention(nn.Module):
                         )
                     )
                 joint_mask = torch.cat(mask_list, dim=1) if len(mask_list) > 1 else mask_list[0]
-                extra = {"attention_mask_mode": "padding"} if envs.VLLM_BATCH_INVARIANT else {}
+                extra = {"attention_mask_mode": "padding"} if is_batch_invariant() else {}
                 attn_metadata = AttentionMetadata(attn_mask=joint_mask, extra=extra)
 
             joint_hidden_states = self.attn(joint_query, joint_key, joint_value, attn_metadata)
@@ -1590,22 +1590,20 @@ class QwenImageTransformer2DModel(CachedTransformer):
         # This ensures modulate_index dimensions align with hidden_states after sharding
         # Only active when zero_cond_t=True (image editing models)
         self.modulate_index_prepare = ModulateIndexPrepare(zero_cond_t=zero_cond_t)
+        self.inductor_compile_options = {"batch_invariant": True} if is_batch_invariant() else {}
 
     def precompute_modulation(self, timesteps: torch.Tensor) -> torch.Tensor | None:
         """Image and text modulation of every block, ``[num_steps, num_blocks, 12 * dim]``.
 
         Batch-invariant kernels give a row the same bits at any row count, so one
         launch per layer serves the whole schedule. ``None`` if the modulation
-        depends on more than the timestep, if Cache-DiT runs all blocks as one, or if
-        the weights are offloaded or sharded, because hooks load those only during a
-        forward pass.
+        depends on more than the timestep, or if the weights are offloaded, because
+        hooks load those only during a forward pass.
         """
-        if getattr(self, "_is_cached", False):
-            return None
-        if self.zero_cond_t or self.guidance_embeds or self.time_text_embed.use_additional_t_cond:
+        if self.zero_cond_t or self.guidance_embeds:
             return None
         weights = [p for b in self.transformer_blocks for mod in (b.img_mod, b.txt_mod) for p in mod.parameters()]
-        if any(is_dtensor(p) or p.device != timesteps.device or p.numel() == 0 for p in weights):
+        if any(p.device != timesteps.device or p.numel() == 0 for p in weights):
             return None
         temb = self.time_text_embed(timesteps, timesteps)
         blocks = self.transformer_blocks

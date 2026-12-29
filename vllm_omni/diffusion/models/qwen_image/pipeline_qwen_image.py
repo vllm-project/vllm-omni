@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 import torch
 import torch.distributed
-import vllm.envs as envs
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
@@ -24,6 +23,7 @@ from torch import nn
 from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2Tokenizer
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.batch_invariance import is_batch_invariant
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
@@ -265,6 +265,7 @@ class QwenImagePipeline(
     QwenImageLoraLoaderMixin,
 ):
     supports_request_batch = True
+    supports_batch_invariance = True
     supports_cfg_batching = True
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -412,7 +413,7 @@ class QwenImagePipeline(
             prefetch_list=qwen_subfolders,
             local_files_only=local_files_only,
         ).to(enc_vae_device)
-        if envs.VLLM_BATCH_INVARIANT:
+        if is_batch_invariant():
             od_config.vae_use_slicing = self.vae.use_slicing = True
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImageTransformer2DModel)
         self.transformer = QwenImageTransformer2DModel(
@@ -549,7 +550,7 @@ class QwenImagePipeline(
             baseline_attention_mask=template_tokens.attention_mask,
             error_context="after applying the Qwen prompt template",
         )
-        if envs.VLLM_BATCH_INVARIANT:
+        if is_batch_invariant():
             encoded = {}
             for text, input_ids, attention_mask in zip(
                 txt, txt_tokens.input_ids, txt_tokens.attention_mask, strict=True
@@ -1187,7 +1188,12 @@ class QwenImagePipeline(
 
 
 class QwenImageDMD2Pipeline(DMD2PipelineMixin, QwenImagePipeline):
-    """QwenImage pipeline for FastGen DMD2-distilled models."""
+    """QwenImage pipeline for FastGen DMD2-distilled models.
+
+    Not batch-invariant: its SDE solver draws one noise tensor for the whole batch.
+    """
+
+    supports_batch_invariance = False
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__(od_config=od_config, prefix=prefix)

@@ -9,7 +9,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from torch import nn
-from vllm import envs
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -142,7 +141,7 @@ def test_pipeline_dit_follows_loader_cpu_without_override(monkeypatch):
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_pipeline_slices_the_vae_when_batch_invariant(monkeypatch, enabled):
-    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", enabled)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
     pipe = _run_pipeline_init(monkeypatch, enable_cpu_offload=False, loader_device="cuda")
     assert pipe.od_config.vae_use_slicing is enabled
     assert getattr(pipe.vae, "use_slicing", False) is enabled

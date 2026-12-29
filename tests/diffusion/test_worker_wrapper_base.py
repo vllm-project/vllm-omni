@@ -909,44 +909,24 @@ def test_worker_rendezvous_preserves_local_device_rank(
     assert os.environ["RANK"] == str(rank)
 
 
-@pytest.mark.parametrize("enabled,is_cuda", [(False, True), (True, False), (True, True)])
-def test_worker_installs_batch_invariance_before_distributed_init(monkeypatch, mocker, enabled, is_cuda):
-    """The operators go in before NCCL starts, and the combined cuDNN TF32 flag stays readable."""
+def test_worker_installs_batch_invariance_before_the_model_is_built(monkeypatch, mocker):
+    """The transformer reads the switch in ``__init__``."""
     from vllm_omni.diffusion.worker import diffusion_worker as worker_module
 
     class InitDoneError(Exception):
         pass
 
-    events = []
-
-    def _install():
-        events.append("batch invariance")
-        torch.backends.cudnn.conv.fp32_precision = "ieee"
-        torch.backends.cudnn.rnn.fp32_precision = "ieee"
-
-    def _create_config(*_args):
-        events.append("config")
-        raise InitDoneError
-
     worker = object.__new__(DiffusionWorker)
     worker.rank = worker.local_rank = 0
     worker.distributed_init_method = "tcp://127.0.0.1:1"
     worker.od_config = SimpleNamespace(num_gpus=1)
-    platform = mocker.Mock()
-    platform.is_cuda.return_value = is_cuda
     for key in ("LOCAL_RANK", "RANK", "WORLD_SIZE"):
         monkeypatch.setenv(key, "0")
-    monkeypatch.setitem(vars(worker_module.envs), "VLLM_BATCH_INVARIANT", enabled)
-    monkeypatch.setattr(worker_module, "current_omni_platform", platform)
-    monkeypatch.setattr(worker_module, "init_batch_invariance", _install)
-    monkeypatch.setattr(worker_module, "create_diffusion_vllm_config", _create_config)
+    mocker.patch.object(worker_module, "current_omni_platform")
+    install = mocker.patch.object(worker_module, "init_batch_invariance")
+    mocker.patch.object(worker_module, "create_diffusion_vllm_config", side_effect=InitDoneError)
 
-    allow_tf32 = torch.backends.cudnn.allow_tf32
-    try:
-        with pytest.raises(InitDoneError):
-            worker.init_device()
-        installed = enabled and is_cuda
-        assert events == (["batch invariance"] if installed else []) + ["config"]
-        assert torch.backends.cudnn.allow_tf32 is (False if installed else allow_tf32)
-    finally:
-        torch.backends.cudnn.allow_tf32 = allow_tf32
+    with pytest.raises(InitDoneError):
+        worker.init_device()
+
+    install.assert_called_once_with(worker.od_config)

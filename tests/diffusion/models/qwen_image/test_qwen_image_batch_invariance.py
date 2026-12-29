@@ -13,9 +13,8 @@ from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.utils import default_unquantized_gemm
 
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
-from vllm_omni.diffusion.cache.cachedit import backend as cache_dit
 from vllm_omni.diffusion.config import set_current_diffusion_config
-from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, DiffusionCacheConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.models.qwen_image import qwen_image_transformer as qwen
 from vllm_omni.diffusion.models.qwen_image.cfg_parallel import QwenImageCFGParallelMixin
@@ -28,7 +27,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_each_prompt_is_encoded_once_at_its_own_length_when_enabled(monkeypatch, enabled):
-    monkeypatch.setitem(vars(qwen.envs), "VLLM_BATCH_INVARIANT", enabled)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
     seen = []
 
     class _Tokens(SimpleNamespace):
@@ -69,13 +68,13 @@ def test_fused_rope_does_not_depend_on_the_batch_size_when_enabled(monkeypatch, 
     monkeypatch.delenv("VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS", raising=False)
     vid_freqs, txt_freqs = torch.ones(1024, 4, dtype=torch.complex64), torch.ones(13, 4, dtype=torch.complex64)
 
-    monkeypatch.setitem(vars(qwen.envs), "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", False)
     paths = [qwen._packed_qk_norm_rope_table(vid_freqs, txt_freqs, batch, torch.bfloat16) for batch in (1, 4)]
     assert paths == [None, "fused"]
 
     if override is not None:
         monkeypatch.setenv("VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS", override)
-    monkeypatch.setitem(vars(qwen.envs), "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", True)
     paths = [qwen._packed_qk_norm_rope_table(vid_freqs, txt_freqs, batch, torch.bfloat16) for batch in (1, 4)]
     assert paths == ["fused", "fused"]
 
@@ -120,7 +119,7 @@ def tiny_transformer(monkeypatch):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_transformer_marks_its_joint_mask_as_padding_when_enabled(tiny_transformer, monkeypatch, enabled):
     """The attention backend packs a request's own tokens only when it knows the mask is padding."""
-    monkeypatch.setitem(vars(qwen.envs), "VLLM_BATCH_INVARIANT", enabled)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
     model, config = tiny_transformer
     seen = []
 
@@ -144,9 +143,8 @@ def test_transformer_marks_its_joint_mask_as_padding_when_enabled(tiny_transform
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("image_latents", [None, torch.ones(2, 16, 64)], ids=["text-to-image", "image-editing"])
-def test_modulation_of_all_steps_is_computed_once_when_enabled(tiny_transformer, monkeypatch, enabled, image_latents):
-    monkeypatch.setitem(vars(qwen.envs), "VLLM_BATCH_INVARIANT", enabled)
+def test_modulation_of_all_steps_is_computed_once_when_enabled(tiny_transformer, monkeypatch, enabled):
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
     monkeypatch.setattr(SDPAImpl, "forward", lambda _self, query, *_args: query)
     model, config = tiny_transformer
     launches, outputs = [], []
@@ -176,14 +174,13 @@ def test_modulation_of_all_steps_is_computed_once_when_enabled(tiny_transformer,
             negative_prompt_embeds=None,
             negative_prompt_embeds_mask=None,
             latents=torch.randn(2, 16, 64),
-            img_shapes=[[(1, 4, 4)] * (1 if image_latents is None else 2)] * 2,
+            img_shapes=[[(1, 4, 4)]] * 2,
             txt_seq_lens=[3, 3],
             negative_txt_seq_lens=None,
             timesteps=torch.tensor([900.0, 500.0, 100.0]),
             do_true_cfg=False,
             guidance=None,
             true_cfg_scale=1.0,
-            image_latents=image_latents,
         )
 
     assert launches == ([3, 2, 2, 2] if enabled else [2] * 6)
@@ -197,22 +194,6 @@ def test_offloaded_blocks_compute_their_own_modulation(tiny_transformer):
         assert model.precompute_modulation(timesteps).shape == (2, 2, 12 * 32)
         clear_tensor_storage(model.transformer_blocks[0].img_mod.parameters())
         assert model.precompute_modulation(timesteps) is None
-
-
-def test_blocks_cached_by_cache_dit_compute_their_own_modulation(tiny_transformer, monkeypatch):
-    """Cache-DiT runs all blocks as one, so an index into the precomputed rows would be wrong."""
-    monkeypatch.setattr(cache_dit, "_cfg_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(cache_dit, "resolve_has_separate_cfg", lambda _value: False)
-    model, _config = tiny_transformer
-
-    class QwenImagePipeline(torch.nn.Module):
-        _dit_modules = ["transformer"]
-        transformer = model
-
-    with torch.no_grad():
-        assert model.precompute_modulation(torch.tensor([0.5])) is not None
-        cache_dit.CacheDiTBackend(DiffusionCacheConfig()).enable(QwenImagePipeline())
-        assert model.precompute_modulation(torch.tensor([0.5])) is None
 
 
 @pytest.mark.parametrize("ring_degree", [1, 2])
@@ -242,14 +223,9 @@ def test_cfg_batching_pads_prompts_only_if_the_padding_is_masked(ring_degree, le
         assert merged[0]["encoder_hidden_states"].shape == (2, max(lengths), 8)
 
 
-@pytest.mark.parametrize(
-    "owner,attribute",
-    [("", "zero_cond_t"), ("", "guidance_embeds"), ("time_text_embed", "use_additional_t_cond")],
-)
-def test_modulation_that_needs_more_than_the_timestep_is_not_precomputed(
-    tiny_transformer, monkeypatch, owner, attribute
-):
+@pytest.mark.parametrize("attribute", ["zero_cond_t", "guidance_embeds"])
+def test_modulation_that_needs_more_than_the_timestep_is_not_precomputed(tiny_transformer, monkeypatch, attribute):
     model, _config = tiny_transformer
-    monkeypatch.setattr(model.get_submodule(owner), attribute, True)
+    monkeypatch.setattr(model, attribute, True)
     with torch.no_grad():
         assert model.precompute_modulation(torch.tensor([0.5])) is None

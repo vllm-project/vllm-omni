@@ -5,7 +5,6 @@
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounter
-from vllm import envs
 
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -24,7 +23,7 @@ pytestmark = [
 )
 def test_sdpa_row_is_bit_identical_alone_and_in_a_batch(monkeypatch, seq_len, num_heads, padding):
     """Cover Qwen-Image with padded prompts, and shapes whose flash kernel rounds rows by batch size."""
-    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", True)
     impl = SDPAImpl(num_heads=num_heads, head_size=128, softmax_scale=128**-0.5)
     generator = torch.Generator(device="cuda").manual_seed(0)
     shape = (3, 4, seq_len, num_heads, 128)
@@ -43,7 +42,7 @@ def test_sdpa_row_is_bit_identical_alone_and_in_a_batch(monkeypatch, seq_len, nu
 
 def test_sdpa_compiles_once_for_every_batch_size(monkeypatch):
     """A graph per batch size would reach Dynamo's recompile limit, after which blocks run uncompiled."""
-    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", True)
     torch.compiler.reset()
     impl = SDPAImpl(num_heads=4, head_size=64, softmax_scale=64**-0.5)
     counter = CompileCounter()

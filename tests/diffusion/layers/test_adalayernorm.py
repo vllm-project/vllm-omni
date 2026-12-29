@@ -4,7 +4,6 @@
 
 import pytest
 import torch
-from vllm import envs
 from vllm.utils.network_utils import get_file_store_init_method
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -241,7 +240,7 @@ def test_adalayernorm_continuous_matches_diffusers():
 def test_adalayernorm_op_compiles_for_a_transposed_input_when_batch_invariant(monkeypatch):
     from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 
-    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     norm = AdaLayerNorm(8)
     x = torch.randn(2, 8, 5, device=device).transpose(1, 2)
