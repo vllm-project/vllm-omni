@@ -761,6 +761,37 @@ def test_vidu_affine_non_a2_skips_triton(name, monkeypatch):
     assert vidu_s3.try_rms_norm_affine(x, None) is None
 
 
+@pytest.mark.parametrize("device", [_ASCEND[0]], indirect=True)
+@pytest.mark.parametrize("name", ["Ascend910_9391", "Ascend950", "Ascend910B4-1"])
+def test_vidu_affine_fallback_outputs(device, name, monkeypatch):
+    import torch_npu
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import fused
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    x, residual = torch.randn(2, 25, 4096, device=device, dtype=torch.bfloat16).unbind()
+    gate, scale = torch.randn(2, 4096, device=device).unbind()
+    norm = RMSNorm(4096, affine=False)
+    updated = residual + norm(x) * gate.bfloat16()
+    expected = updated, norm(updated) * scale.bfloat16()
+    video = fused.refiner_affine(x, gate, residual)
+    refiner = video, fused.refiner_affine(video, scale)
+
+    monkeypatch.setattr(torch_npu.npu, "get_device_name", lambda *_: name)
+
+    def unavailable():
+        if not name.startswith("Ascend910B"):
+            pytest.fail("unexpected Triton probe")
+        return False
+
+    monkeypatch.setattr(vidu_s3, "_has_ascend_triton", unavailable)
+    actual = fused.backbone_affine_pair(norm, x, gate.bfloat16(), residual, scale.bfloat16())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual = fused.refiner_affine_pair(x, gate, residual, scale, prefer_fused=True)
+    torch.testing.assert_close(actual, refiner, rtol=0, atol=0)
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize(
     ("available", "backends", "expected"),
@@ -810,7 +841,7 @@ def test_vidu_a2_affine_launch_and_parity(device, kind, monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
     from vllm_omni.platforms.npu.models import vidu_s3
 
-    if not vidu_s3._is_910b(device):
+    if not torch.npu.get_device_name(device).startswith("Ascend910B"):
         pytest.skip("Requires Ascend 910B")
     assert vidu_s3._has_ascend_triton(), "The A2 fusion test requires Triton-Ascend"
     from vllm_omni.platforms.npu.models import vidu_s3_rms_norm
