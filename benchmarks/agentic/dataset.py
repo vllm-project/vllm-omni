@@ -36,6 +36,7 @@ import random
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from benchmarks.agentic.scorers import SCORERS
 from benchmarks.agentic.steps import SUBTYPES, Step, Trajectory  # noqa: F401  (SUBTYPES: built-in sample names)
 
 DEFAULT_SIZE = (1024, 1024)
@@ -232,8 +233,6 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
     What can be imported is decided by what can be scored, which the caller
     passes in (default: every registered scorer).
     """
-    from benchmarks.agentic.bench import SCORERS
-
     if known is None:
         known = set(SCORERS)
     skipped: dict[str, int] = {}
@@ -284,30 +283,25 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                 skip("duplicate id")
                 continue
             seen.add(rid)
+            try:
+                numbers = {k: int(rec[k]) for k in ("step", "task_steps", "source_from_step") if rec.get(k)}
+            except (TypeError, ValueError):
+                skip("non-integer step, task_steps or source_from_step")
+                continue
             w, h, aspect = shape_of(rec)
             meta = {k: v for k, v in rec.items() if k not in RESERVED}
-            # An agent making several calls toward one deliverable is one task.
-            # Keeping that link is what lets the report say whether the book was
-            # finished, not just how many of its pages scored well.
             if rec.get("task"):
                 meta["task"] = str(rec["task"])
-                meta["step"] = int(rec.get("step") or 0)
-                # How many calls the trajectory made in all, including any this
-                # run cannot score. Without it a task that lost a step to a
-                # missing scorer would be reported as if it had been measured
-                # whole, which is the one way trajectory results can flatter a
-                # model: the dropped step might be the one that broke it.
-                if rec.get("task_steps"):
-                    meta["task_steps"] = int(rec["task_steps"])
-            # An edit needs the image it edits. The path is resolved relative to
-            # the dataset file, so an export and its images move together and
-            # neither is copied into this repository.
+                meta["step"] = numbers.get("step", 0)
+                # All calls the task made, including any this run cannot score,
+                # so a task missing a step is reported partial, not delivered.
+                if "task_steps" in numbers:
+                    meta["task_steps"] = numbers["task_steps"]
+            # Paths resolve relative to the dataset file; nothing is copied.
             if rec.get("source_image"):
                 meta["source_image"] = str(_resolve(path, rec["source_image"]))
-            elif rec.get("source_from_step"):
-                # An agent refining its own output: the source does not exist
-                # until the earlier step has run, so the runner resolves it.
-                meta["source_from_step"] = int(rec["source_from_step"])
+            elif "source_from_step" in numbers:
+                meta["source_from_step"] = numbers["source_from_step"]
             if rec.get("keep_mask"):
                 meta["keep_mask"] = str(_resolve(path, rec["keep_mask"]))
             steps.append(

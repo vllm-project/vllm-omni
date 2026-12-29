@@ -87,9 +87,6 @@ def draw_product(
     edge = _darker(c)
     line = max(2, w // 200)
     white = (245, 245, 240)
-    # Every product carries a pattern. Preservation is a correlation, which a
-    # flat-coloured product leaves with nothing to correlate: a model that
-    # keeps a plain mug but renders it with photographic shading scored 0.
     if product == "mug":
         d.rounded_rectangle(xy(0.38, 0.42, 0.58, 0.72), radius=w * 0.03, fill=c, outline=edge, width=line)
         _checker(d, xy, (0.38, 0.52, 0.58, 0.60), white)

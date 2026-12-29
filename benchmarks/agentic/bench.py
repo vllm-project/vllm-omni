@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import math
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -30,13 +31,8 @@ from PIL import Image
 
 from benchmarks.accuracy.common import VllmOmniImageClient, ensure_dir, save_image, write_json
 from benchmarks.agentic import dataset
-from benchmarks.agentic.scorers import coloring, photo_edit
+from benchmarks.agentic.scorers import SCORERS
 from benchmarks.agentic.steps import SUBTYPES, Step, Trajectory
-
-# category -> (image, Step) -> a score exposing .passed, .checks and the
-# measurements behind them. Adding a category is one module plus one entry here
-# and one in SUBTYPES; nothing else in this file names a category.
-SCORERS = {"coloring_page": coloring.score, "photo_edit": photo_edit.score}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -99,7 +95,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-# Fields the client sets itself; a --gen-param with one of these would be ignored.
 NAMED_FIELDS = {"model", "prompt", "size", "n", "num_inference_steps", "guidance_scale", "seed", "response_format"}
 
 
@@ -144,27 +139,22 @@ def run_one(
     produced: dict[int, Path] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    # An instance carrying a source image is an edit: it goes to the edit API
-    # and its scorer compares against that image.
     src_path = step.meta.get("source_image")
     if not src_path and step.meta.get("source_from_step"):
-        # This step edits what an earlier step in the same trajectory produced.
         prior = (produced or {}).get(step.meta["source_from_step"])
         if prior is None:
             return {
                 "id": step.id,
                 "subtype": step.subtype,
                 "ok": False,
-                # The earlier step failed, so this one never had an input. That
-                # is a trajectory outcome, not a model failure.
                 "error": f"source step {step.meta['source_from_step']} produced nothing",
                 "latency_s": 0.0,
                 "passed": False,
                 "meta": step.meta,
             }
         src_path = str(prior)
-    source = Image.open(src_path).convert("RGB") if src_path else None
     try:
+        source = Image.open(src_path).convert("RGB") if src_path else None
         if source is not None:
             image = client.generate_image_edit(
                 model=args.model,
@@ -202,9 +192,6 @@ def run_one(
     latency = time.perf_counter() - t0
     save_image(out / "images" / f"{step.id}.png", image)
     if src_path and not step.meta.get("source_image"):
-        # Resolved above from an earlier step's output. Record it so the scorer
-        # compares against the image this edit was actually given, and so the
-        # result says which one that was.
         step.meta = {**step.meta, "source_image": src_path}
     try:
         score = SCORERS[step.subtype](image, step)
@@ -607,6 +594,17 @@ def breakdowns(ok: list[dict[str, Any]], max_values: int = 8) -> dict[str, dict[
     return out
 
 
+def _revision() -> str | None:
+    """The benchmark's git commit, when run from a checkout."""
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None
+
+
 def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Namespace) -> dict[str, Any]:
     by_sub: dict[str, Any] = {}
     for sub in sorted({r["subtype"] for r in results}):
@@ -645,6 +643,13 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
         # belongs to those settings, not to the model.
         "gen_param": dict(getattr(args, "gen_param", {}) or {}),
         "concurrency": args.concurrency,
+        # Enough to recompute cost and to re-run: what was asked, on what.
+        "base_url": getattr(args, "base_url", None),
+        "datasets": list(getattr(args, "dataset", []) or []),
+        "budget": getattr(args, "budget", None),
+        "num_gpus": getattr(args, "num_gpus", None),
+        "gpu_hour_price": getattr(args, "gpu_hour_price", None),
+        "benchmark_revision": _revision(),
         "subtypes": by_sub,
         # The headline when the dataset carries trajectories; image acceptance
         # below it is the diagnostic, not the verdict.

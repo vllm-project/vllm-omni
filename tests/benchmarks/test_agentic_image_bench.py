@@ -1093,3 +1093,74 @@ def test_a_trajectory_past_the_deadline_does_not_start(tmp_path):
     traj = dataset.load("coloring_page", n=1).trajectories[0]
     args = types.SimpleNamespace(deadline=time.perf_counter() - 1)
     assert bench.run_trajectory(traj, _FakeClient(), args, tmp_path) == []
+
+
+def test_an_unreadable_source_fails_its_row_and_the_run_still_reports(tmp_path, monkeypatch):
+    """A source that exists but cannot be decoded passed --check-dataset, then aborted the run."""
+    import benchmarks.agentic.bench as bench
+
+    (tmp_path / "broken.png").write_bytes(b"not an image")
+    data = write_jsonl(tmp_path, [{"id": "a", "category": "photo_edit", "prompt": "x", "source_image": "broken.png"}])
+    monkeypatch.setattr(bench, "VllmOmniImageClient", _FakeClient)
+    out_dir = tmp_path / "out"
+    assert (
+        main(["--base-url", "http://fake", "--model", "m", "--dataset", str(data), "--output-dir", str(out_dir)]) == 0
+    )
+    (run,) = out_dir.iterdir()
+    (row,) = json.loads((run / "results.json").read_text())["results"]
+    assert row["ok"] is False and row["passed"] is False
+
+
+def test_non_integer_step_fields_are_a_counted_skip(tmp_path):
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "a", "category": "coloring_page", "prompt": "x", "task": "t", "step": "first"},
+            {"id": "b", "category": "coloring_page", "prompt": "x", "task": "t", "step": 2},
+        ],
+    )
+    ds = dataset.from_jsonl(p)
+    assert [s.id for s in ds.steps] == ["b"]
+    assert ds.skipped == {"non-integer step, task_steps or source_from_step": 1}
+
+
+def test_extra_generation_fields_reach_the_server_and_named_ones_win(monkeypatch):
+    """`extra` is shared with the other accuracy benchmarks: it must add fields, never replace named ones."""
+    import benchmarks.accuracy.common as common
+
+    sent = {}
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [{"b64_json": common.pil_to_base64(Image.new("RGB", (8, 8)))}]}
+
+    def post(url, json=None, data=None, **kwargs):
+        sent["json"], sent["data"] = json, data
+        return Response()
+
+    monkeypatch.setattr(common.requests, "post", post)
+    client = common.VllmOmniImageClient("http://x")
+    extra = {"true_cfg_scale": 4.0, "num_inference_steps": 99}
+    client.generate_text_to_image(model="m", prompt="p", width=8, height=8, num_inference_steps=6, extra=extra)
+    assert sent["json"]["true_cfg_scale"] == 4.0 and sent["json"]["num_inference_steps"] == 6
+    client.generate_image_edit(
+        model="m", prompt="p", images=Image.new("RGB", (8, 8)), width=8, height=8, num_inference_steps=6, extra=extra
+    )
+    assert sent["data"]["true_cfg_scale"] == "4.0" and sent["data"]["num_inference_steps"] == "6"
+
+
+def test_summary_records_what_cost_is_computed_from():
+    class Args:
+        model, seed, num_inference_steps, concurrency = "m", 0, 6, 2
+        gpu_hour_price, num_gpus, dataset, budget, base_url = 2.0, 4, ["photo_edit"], None, "http://x"
+
+    rows = [{"id": "a", "subtype": "photo_edit", "ok": True, "passed": True, "latency_s": 1.0, "digest": "d",
+             "score": {"checks": {"edit_applied": True}}, "meta": {}}]  # fmt: skip
+    s = summarize(rows, 3600.0, Args)
+    assert (s["num_gpus"], s["gpu_hour_price"], s["datasets"]) == (4, 2.0, ["photo_edit"])
+    assert "benchmark_revision" in s

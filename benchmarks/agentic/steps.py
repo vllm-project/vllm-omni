@@ -219,14 +219,6 @@ LIGHTS = [
     "dusk, with a pink and purple sky",
 ]
 
-# Three rounds of an agent refining its own image. Each names what to change
-# and what must stay, as agents do; the product never moves, so one keep box
-# holds for every round.
-#
-# The source is a flat illustration, so every round asks to keep that style.
-# Asking for a photorealistic result as well contradicts "keep the product
-# exactly as it is": a model that obeys re-renders the product with shading,
-# and the preservation check cannot tell that apart from redrawing it.
 EDIT_ROUNDS = [
     (
         "background",

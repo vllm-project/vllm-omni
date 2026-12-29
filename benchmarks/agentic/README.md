@@ -55,7 +55,7 @@ Run from the repository root. The benchmark needs `numpy`, `pillow`, `scipy` and
 vllm serve MiniMaxAI/MiniMax-H3-Image --omni --port 8000 \
   --num-gpus 2 --tensor-parallel-size 2 --usp 1 --text-encoder-tp-size 2
 
-# Editing only; CFG-parallel x Ulysses on 4 GPUs runs it ~2.7x faster than on 1
+# Editing only; the 4-GPU configuration measured below (CFG-parallel 2 x Ulysses 2)
 vllm serve Qwen/Qwen-Image-Edit --omni --port 8001 \
   --num-gpus 4 --cfg-parallel-size 2 --ulysses-degree 2
 ```
@@ -166,12 +166,15 @@ compare model + settings + GPUs, not serving efficiency:
 | | MiniMax-H3-Image (2 GPUs) | Qwen-Image-Edit (4 GPUs) |
 | --- | --- | --- |
 | Tasks delivered | 100% | 100% |
-| `preserved`, median | 0.98: edits in place | 0.78: keeps the product, re-composes the scene |
+| `preserved`, round 1 median | 0.98: edits in place | 0.18: keeps the product, re-composes the scene |
+| Image quality by round 3 (by eye) | visible noise | faint speckle |
 | Throughput | 22.8 images/min | 4.6 images/min |
 | Cost per accepted image | $0.0029 | $0.029 |
 
-Both pass every check here; the difference shows in `preserved`, in throughput, and in the
-images themselves.
+Both pass every check here, so the difference shows only in `preserved`, in throughput and in the
+images: the checks do not see the round-3 noise. `preserved` is most telling in round 1; later
+rounds compare against the previous round's output with the original mask, so they measure
+round-to-round stability rather than the product itself.
 
 ### 6. Run your own workload
 

@@ -16,8 +16,6 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-# Luminance cut-offs on 0..255. Anti-aliased line edges fall between them, which
-# is why shading is measured only away from the lines (see _shading_fraction).
 INK_MAX = 96
 PAPER_MIN = 200
 REGION_SPLIT = 128

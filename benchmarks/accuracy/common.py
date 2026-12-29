@@ -132,7 +132,6 @@ class VllmOmniImageClient:
             payload["seed"] = seed
         if output_compression is not None:
             payload["output_compression"] = output_compression
-        # See generate_image_edit: model-specific fields, named arguments win.
         for key, value in (extra or {}).items():
             payload.setdefault(key, value)
 
@@ -187,8 +186,6 @@ class VllmOmniImageClient:
             data["sys_type"] = sys_type
         if system_prompt is not None:
             data["system_prompt"] = system_prompt
-        # Model-specific fields this signature does not name (e.g.
-        # ``true_cfg_scale``); named arguments above win.
         for key, value in (extra or {}).items():
             data.setdefault(key, str(value))
 
