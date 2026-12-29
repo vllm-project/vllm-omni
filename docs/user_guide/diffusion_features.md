@@ -124,6 +124,38 @@ Memory optimization methods help reduce GPU memory usage, enabling inference on 
 | **[Quantization](quantization/overview.md)** | Reduces transformer stages from BF16 to FP8/INT8/etc. | Limited VRAM, minimal accuracy loss    |
 | **[VAE Parallelism](diffusion/parallelism/vae_parallelism.md)** | Distributes VAE decode work across GPUs | High-resolution generation with reduced VAE memory peak |
 
+#### Release idle memory at the end of a diffusion stage
+
+When a DiT stage shares devices with a separate VAE decoder stage, idle
+memory in the DiT workers' allocator caches can leave too little memory for
+decoding. To release unused blocks, set `additional_config.empty_cache_before_stage_end`
+on the DiT stage. For example, if stage 1 runs the DiT, add the setting to
+its existing deploy configuration:
+
+```yaml
+stages:
+  - stage_id: 1
+    additional_config:
+      empty_cache_before_stage_end: true
+```
+
+You can also enable it at launch with `--stage-overrides`. If you already
+use this argument, add the key to the DiT stage's `additional_config`.
+
+```bash
+vllm serve "$MODEL" --omni --deploy-config "$DEPLOY_CONFIG" \
+  --stage-overrides '{"1":{"additional_config":{"empty_cache_before_stage_end":true}}}'
+```
+
+The option defaults to `false`. Each worker independently attempts to
+release idle blocks before handing off a successful batch. In stepwise
+execution, the worker does this for each completed request, even when
+several finish in the same step. A runtime error during cache release logs
+a warning and the worker continues the handoff.
+
+The next request may spend more time allocating memory. If denoising and
+decoding run in the same stage, the release happens after decoding.
+
 ### Extensions
 
 Extension methods add specialized capabilities to diffusion models beyond standard inference.
@@ -193,6 +225,7 @@ The following tables show which models support each feature:
 | **Nextstep_1(T2I)**      |     ❓     |     ❓      |           ❌           |       ✅        |         ✅         |          ❌          |   ❌    |             ✅             |          ❌           |       ❌        |        ❌         |
 | **OmniGen2**             |     ❌     |     ✅      |           ✅           |       ❌        |         ✅         |          ❌          |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
 | **Ovis-Image**           |     ❌     |     ✅      |           ❌           |       ✅        |         ❌         |          ❌          |   ❌    |             ✅             |          ❌           |       ❌        |        ❌         |
+| **P-Image-OSS**          |     ❌     |     ❌      |           ❓           |       ❌        |         ❓         |          ❌          |   ❌    |             ❓             |          ❌           |       ❓        |        ❌         |
 | **Qwen-Image**           |     ✅     |     ✅      |           ✅           |       ✅        |         ✅         |          ❌          |   ✅    |             ✅             |      ✅ (decode)      |       ✅        |        ✅         |
 | **Qwen-Image-2512**      |     ✅     |     ✅      |           ✅           |       ✅        |         ✅         |          ❌          |   ✅    |             ✅             |      ✅ (decode)      |       ✅        |        ✅         |
 | **Qwen-Image-Edit**      |     ✅     |     ✅      |           ✅           |       ✅        |         ✅         |          ❌          |   ✅    |             ✅             |      ✅ (decode)      |       ❌        |        ❌         |
@@ -227,7 +260,7 @@ The following tables show which models support each feature:
 | Model                        | ⚡TeaCache | ⚡Cache-DiT | 🔀SP (Ulysses & Ring) | 🔀CFG-Parallel | 🔀Tensor-Parallel | Pipeline-Parallel | 🔀HSDP | 💾CPU Offload (Layerwise) | 💾VAE-Patch-Parallel | 💾Quantization | 🔄Step Execution |
 |------------------------------|:---------:|:----------:|:---------------------:|:--------------:|:-----------------:|:-----------------:|:------:|:-------------------------:|:--------------------:|:--------------:|:----------------:|
 | **Wan2.2**                   |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ✅         |   ✅    |             ✅             |  ✅ (encode/decode)   |       ❌        |        ❌         |
-| **Vidu S3 (Mini/Pro)**      |     ❌     |     ❌      | ✅ (Mini, Ulysses only) |       ❌        | ✅ (Pro, TP4)      |         ❌         |   ❌    |             ❌             |  ✅ (Mini, encode/decode)   |       ❌        | ✅ (AR Diffusion) |
+| **Vidu S3 (Mini/Pro)**      |     ❌     |     ❌      | ✅ (Mini, Ulysses only) |       ❌        | ✅ (Pro, TP4)      |         ❌         |   ❌    |             ❌             |  ✅ (Mini, encode/decode)   | ✅ (A5 MXFP8) | ✅ (AR Diffusion) |
 | **ABot-World**               |     ❌     |     ❌      |           ❌           |       ❌        |         ✅         |         ❌         |   ❌    |             ❓             |          ❌           |       ❌        |   ✅ (one request) |
 | **ABot-World 0.5 Iris**      |     ❌     |     ❌      |           ❌           |       ❌        |         ❓         |         ❌         |   ❌    |             ❓             |          ❌           |       ❌        |   ✅ (one request) |
 | **Praxis-1**                 |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
@@ -249,6 +282,7 @@ The following tables show which models support each feature:
 | **MiniMax-H3** ([FastH3 single-card guide](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/FastH3%20RefOmni%20Single%20Card.md)) | ✅ (FL2VA) | ✅ | ✅ | ❌ | ✅ (DiT/TE) | ❌ | ✅ | ✅ | ✅ (tile) | ✅ (DiT) | ❌ |
 | **[Regenerate IC](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md)** | ❌ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ | ❌ (DiT) | ❓ | ❌ | ❌ |
 | **PAN 2 T2V I2V**            |     ❌     |     ✅      | ✅ (Ulysses only)<sup>6</sup> |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❓        |        ❌         |
+| **[MAGI-2](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md)** · [MUSA](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) · [950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-950DT.md) · [910B](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-910B.md) | ❌ | ✅ (1 request) | ✅ (Ulysses, Ring or AllGather-KV) | ❌ | ✅ (DiT/TE) | ❌ | ✅ (see HSDP limits) | ✅ (rank-local DLO) | ✅ (Turbo decode) | ✅ (routed experts) | ✅ (1 request) |
 | **MAGI-2 Preview**           |     ❌     |     ✅      |      ✅ (Ulysses)       |    ✅ (2-way)   |         ✅         |         ❌         |   ✅    | ✅ (1-GPU/LW; DLO DP-AG/SP no-AG) |       ✅ (tile)       |       ❌        |        ❌         |
 | **SANA-WM**                  |     ❌     |     ❌      |          ❌<sup>5</sup> |       ✅        |         ✅         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
 | **[Hy-Nomas](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md)** (Diffusers-format weights) | ❌ | ❌ | ✅ (Ulysses only) | ❌ | ❌ | ❌ | ❌ | ✅ (module only) | ❌ | ✅ (PixelUMM FP8 only) | ❌ |
@@ -278,14 +312,17 @@ The following tables show which models support each feature:
 > distributed layerwise offload combine with all three; HSDP does not reduce memory
 > together with distributed layerwise offload, so use one or the other.
 >
-> 7\. Vidu S3 supports one topology per variant: Mini uses Ulysses only
-> (`ulysses_degree` 1, 2, 4 or 8, no ring or allgather), Pro uses TP4 over four
-> GPUs, and any other parallel axis is rejected at construction. Multi-GPU Mini
-> shards VAE encode and decode spatially when `vae_patch_parallel_size` equals
-> `ulysses_degree`; Pro always shards its VAE over its four TP ranks and requires
-> `vae_patch_parallel_size` to stay at 1. Both variants
-> ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization
-> column is ❌: vLLM-Omni's online quantization knobs do not apply. The realtime
+> 7\. Vidu S3 Mini uses Ulysses only (`ulysses_degree` 1, 2, 4 or 8, no ring
+> or allgather). Pro uses TP4 across four devices. On Ascend, MindIE-SD can
+> distribute Pro experts with static EP4 over those same four ranks while
+> attention stays on TP4. When Mini runs on multiple devices, it shards VAE
+> encoding and decoding spatially if `vae_patch_parallel_size` equals
+> `ulysses_degree`. Pro always shards its VAE over its four TP ranks and requires
+> `vae_patch_parallel_size` to stay at 1. Both variants default to pre-quantized
+> backbones (Mini INT8 W8A8, Pro W4A8). On Ascend A5, the backbone and refiner
+> independently support online MXFP8. See
+> the [950DT recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-NPU-950DT.md#online-mxfp8-quantization)
+> for component settings and MindIE-SD expert placement. The realtime
 > profiles run one active session with AR-Diffusion paged KV and stream each
 > generated window through `/v1/realtime/video`. See the
 > [B200 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-B200.md),
@@ -297,9 +334,19 @@ The following tables show which models support each feature:
 > profiles still need real-weight validation with standard diffusion TP. See the
 > [H200 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/inclusionAI/Invoker-Render-H200.md).
 
-> **Step execution note:** Helios supports single-request step execution only;
-> use `max_num_seqs=1`.
-**Frame Interpolation Support**
+> Helios and MAGI-2 require `max_num_seqs=1` for step execution.
+
+> On MUSA, MAGI-2 loads BF16, W8A8-FP8 (Block-128) and W4A16 (INT4, group size 128) checkpoints.
+> For W4A16, use the BF16 command with DiT TP1, rank-local offload and `magi2_dlo_cache_gib=0`.
+> Each rank unpacks its weights to BF16 on the host and keeps the router in FP32. See the
+> [MUSA recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md).
+
+> MAGI-2 can select [RainFusion](diffusion/attention_backends/rainfusion.md)
+> through `--diffusion-attention-config` for BF16 sparse attention on A2/A3 or
+> mixed-precision attention on Ascend 950. The default path is unchanged.
+> See the 910B and 950DT recipes under `recipes/SandAI/` for device requirements.
+
+#### Frame Interpolation Support
 
 - **Supported**: Wan2.2 text-to-video, image-to-video, and TI2V pipelines; SANA-Video-2B native text-to-video and image-to-video pipelines
 - **Not supported**: Wan2.1-VACE, LTX-2, LTX-2.3, LTX-2.5, Helios, HunyuanVideo-1.5, DreamID-Omni, SANA-WM, Invoker-Render; SANA-Video-2B Diffusers-adapter text-to-video and image-to-video pipelines
@@ -336,7 +383,7 @@ LongCat-AudioDiT2 uses eager FP32 on A3 for non-streaming speech synthesis and v
 | **💾VAE Patch Parallel** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | | | | |
 | **💾FP8 Quant** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❓ | ❓ | ✅ | ✅ | ✅ | | | |
 | **🔧LoRA Inference** | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | ❓ | | |
-| **🔄Step Execution** | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ❓ | ❓ | ✅ | ❓ | ✅ | ✅ | ✅ | |
+| **🔄Step Execution** | ❌ | MAGI-2 only | ✅ | ✅ | ✅ | ✅ | ❓ | ❓ | ✅ | ❓ | ✅ | ✅ | ✅ | |
 
 !!! info
 
@@ -349,7 +396,11 @@ LongCat-AudioDiT2 uses eager FP32 on A3 for non-streaming speech synthesis and v
        Multi-device Distributed Layerwise Offload has a separate topology and
        compatibility matrix in the [Distributed Layerwise Offloading guide](diffusion/offloader/distributed_layerwise_offload.md).
     5. The compatibility matrix uses FP8 as the representative quantization method.
-    6. Step Execution is not compatible with any diffusion cache backend. LoRA is supported, but each scheduled batch activates a single (possibly composed) adapter: a request may stack multiple LoRAs into one composed adapter, while requests with different `lora_request` combinations or `lora_scale` values are kept in separate batches.
+    6. MAGI-2 can use Cache-DiT in single-request step execution.
+       Other step pipelines require diffusion cache backends to be disabled.
+       For LoRA, each scheduled batch activates a single adapter, which may
+       combine multiple LoRAs. Requests with different `lora_request` combinations
+       or `lora_scale` values run in separate batches.
     7. Cache-DiT rejects CFG parallelism combined with sequence or tensor parallelism in the same run: `cfg_parallel_size > 1` with `sequence_parallel_size > 1` or `tensor_parallel_size > 1` raises an error. Disable Cache-DiT or set `sequence_parallel_size=1` and `tensor_parallel_size=1`. See the [Cache-DiT guide](diffusion/cache_acceleration/cache_dit.md#parallelism-compatibility).
 
 ## Multi-Thread Weight Loading

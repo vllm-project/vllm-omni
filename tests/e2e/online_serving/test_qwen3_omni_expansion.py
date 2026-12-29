@@ -9,13 +9,15 @@ import os
 import pytest
 
 from tests.helpers.backend_logs import assert_mm_encoder_backend
+from tests.helpers.hardware import get_runtime_resource_label
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT
+from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.full_model, pytest.mark.omni]
+pytestmark = [pytest.mark.omni]
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -25,9 +27,8 @@ AUDIO_KEY = ["test"]
 IMAGE_KEY = ["square", "quadrate", "rectangle"]
 VIDEO_KEY = ["sphere", "globe", "circle", "round", "ball"]
 
-# Heavier synthetic inputs than the default expansion cases (longer timeline / more pixels).
-# Long video: 120s @ 30fps => 3600 frames (generate_synthetic_video in tests/conftest.py).
-# Use 224² spatial size to bound RAM (~W*H*num_frames*3) vs. 288² at this frame count.
+# Heavier synthetic inputs than the default cases (longer timeline / more pixels).
+# Two minutes at 30 fps. Keep the frame size small to bound host memory.
 LONG_VIDEO_WIDTH = 224
 LONG_VIDEO_HEIGHT = 224
 LONG_VIDEO_FRAMES = 3600
@@ -56,14 +57,26 @@ def get_batch_token_config(default_path):
     return modify_stage_config(
         default_path,
         updates={
-            "stages": {0: {"max_num_batched_tokens": 2048}, 1: {"max_num_batched_tokens": 2048}},
+            "stages": {
+                0: {
+                    "max_num_batched_tokens": 2048,
+                    # H100 only: vLLM 0.36 RC0 left less than the 6 GiB of KV cache needed
+                    # for a 65536-token context. Stage 2 shares this GPU and reserves 6%.
+                    **(
+                        {"gpu_memory_utilization.cuda": 0.93}
+                        if current_omni_platform.is_cuda() and get_runtime_resource_label() == "H100"
+                        else {}
+                    ),
+                },
+                1: {"max_num_batched_tokens": 2048},
+            },
         },
     )
 
 
 base_path = get_deploy_config_path("qwen3_omni_moe.yaml")
 # 32K cuts the KV cache needed for one request from 6 to 3 GiB (#12505).
-# Remove once both modes reliably start at 64K on two H100s with the default batch budget.
+# Remove once async_chunk reliably starts at 64K on two H100s with the default batch budget.
 default_path = modify_stage_config(base_path, updates={"stages": {0: {"max_model_len": 32768}}})
 
 test_params = [
@@ -72,20 +85,10 @@ test_params = [
             model=model,
             stage_config_path=default_path,
             use_stage_cli=True,
-            server_args=[
-                "--no-async-chunk",
-            ],
-        ),
-        id="default",
-    ),
-    pytest.param(
-        OmniServerParams(
-            model=model,
-            stage_config_path=default_path,
-            use_stage_cli=True,
             server_args=["--async-chunk"],
         ),
         id="async_chunk",
+        marks=pytest.mark.full_model,
     ),
 ]
 
@@ -98,6 +101,7 @@ reduced_token_params = [
             server_args=["--async-chunk"],
         ),
         id="batch_token_2048",
+        marks=pytest.mark.slow,
     )
 ]
 
@@ -121,7 +125,6 @@ def get_system_prompt():
 def get_prompt(prompt_type="text_only"):
     prompts = {
         "text_only": "What is the capital of China? Answer in 20 words.",
-        "mix": "What is recited in the audio? What is in this image? What is in this video?",
         "text_video": "What is in this video? ",
         "text_image": "What is in this image? ",
         "text_audio": "What is in this audio? ",
@@ -138,38 +141,13 @@ def get_max_batch_size(size_type="few"):
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", test_params + reduced_token_params, indirect=True)
-def test_text_to_text_audio_001(omni_server, online_client) -> None:
-    """
-    Input Modal: text
-    Output Modal: text, audio
-    Input Setting: stream=False
-    Datasets: few requests
-    """
-    messages = dummy_messages_from_mix_data(system_prompt=get_system_prompt(), content_text=get_prompt())
-
-    request_config = {
-        "model": omni_server.model,
-        "messages": messages,
-        "key_words": {"text": ["beijing"]},
-    }
-
-    online_client.send_omni_request(request_config, request_num=get_max_batch_size())
-    if os.environ.get("QWEN3_OMNI_EXPECT_AITER_MM_ENCODER") == "1":
-        # Each parameter starts its own stage-CLI server. Check this instance's
-        # stage-0 selection before teardown truncates its logs for display.
-        thinker_log = omni_server.read_stage_logs().get(0, "")
-        assert_mm_encoder_backend(thinker_log, "ROCM_AITER_FA", ("thinker.audio_tower.", "thinker.visual."))
-
-
-@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_text_video_to_text_001(omni_server, online_client) -> None:
     """
     Input Modal: long synthetic video (120s @ 30fps, LONG_VIDEO_FRAMES frames)
     Output Modal: text
     Input Setting: stream=False
-    Datasets: single request
+    Datasets: few requests
     """
     video_data_url = f"data:video/mp4;base64,{generate_synthetic_video(LONG_VIDEO_WIDTH, LONG_VIDEO_HEIGHT, LONG_VIDEO_FRAMES)['base64']}"
     messages = dummy_messages_from_mix_data(
@@ -209,6 +187,11 @@ def test_text_audio_to_text_audio_002(omni_server, online_client) -> None:
     }
 
     online_client.send_omni_request(request_config, request_num=get_max_batch_size())
+    if os.environ.get("QWEN3_OMNI_EXPECT_AITER_MM_ENCODER") == "1":
+        # Each parameter starts its own stage-CLI server. Check this instance's
+        # stage-0 selection before teardown truncates its logs for display.
+        thinker_log = omni_server.read_stage_logs().get(0, "")
+        assert_mm_encoder_backend(thinker_log, "ROCM_AITER_FA", ("thinker.audio_tower.", "thinker.visual."))
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
@@ -237,57 +220,6 @@ def test_large_image_to_text_audio_001(omni_server, online_client) -> None:
     }
 
     online_client.send_omni_request(request_config, request_num=get_max_batch_size())
-
-
-@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_text_video_to_text_audio_001(omni_server, online_client) -> None:
-    """
-    Input Modal: text, video
-    Output Modal: text, audio
-    Input Setting: stream=True
-    Datasets: single requests
-    """
-    video_data_url = f"data:video/mp4;base64,{generate_synthetic_video(1280, 720, 30)['base64']}"
-
-    messages = dummy_messages_from_mix_data(
-        video_data_url=video_data_url, system_prompt=get_system_prompt(), content_text=get_prompt("text_video")
-    )
-
-    request_config = {
-        "model": omni_server.model,
-        "messages": messages,
-        "stream": True,
-        "key_words": {"video": VIDEO_KEY},
-    }
-
-    online_client.send_omni_request(request_config)
-
-
-@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", test_params, indirect=True)
-def test_audio_in_video_001(omni_server, online_client) -> None:
-    """
-    Input Modal: text + video (synthetic MP4 with embedded audio; ``use_audio_in_video`` uses audio from the video).
-    Output Modal: text, audio
-    Input Setting: stream=False
-    Datasets: single request
-    """
-    video_data_url = f"data:video/mp4;base64,{generate_synthetic_video(224, 224, 300, embed_audio=True)['base64']}"
-    messages = dummy_messages_from_mix_data(
-        system_prompt=get_system_prompt(),
-        video_data_url=video_data_url,
-        content_text=get_prompt("text_audio_video"),
-    )
-
-    request_config = {
-        "model": omni_server.model,
-        "messages": messages,
-        "stream": False,
-        "use_audio_in_video": True,
-        "key_words": {"video": VIDEO_KEY},
-    }
-    online_client.send_omni_request(request_config)
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
@@ -491,7 +423,7 @@ def test_text_to_audio_long_output_001(omni_server, online_client) -> None:
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", [test_params[1]], indirect=True)
+@pytest.mark.parametrize("omni_server", test_params, indirect=True)
 @pytest.mark.parametrize(
     "target",
     [

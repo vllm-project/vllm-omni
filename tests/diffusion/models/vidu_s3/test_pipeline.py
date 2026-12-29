@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import threading
 import wave
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -142,6 +144,171 @@ def _config_for(
 @pytest.fixture
 def od_config(tmp_path):
     return _config_for(tmp_path, "avatar-mini")
+
+
+def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    od_config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}})
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    assert pipeline.backbone_quant_config.get_name() == "mxfp8"
+    assert pipeline.checkpoint.backbone.parts[-2:] == ("backbone", "bf16")
+    assert pipeline.checkpoint.refiner.name == "quantized"
+
+    od_config.model_config["backbone_precision"] = "int8"
+    with pytest.raises(ValueError, match="backbone_precision"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize("variant", ["avatar-mini", "editing-pro"])
+@pytest.mark.parametrize("backbone", [False, True])
+def test_online_refiner_is_independent(tmp_path, monkeypatch, variant, backbone):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
+    from vllm_omni.quantization import build_quant_config
+
+    tp = 4 if variant.endswith("-pro") else 1
+    cfg = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=tp))
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    spec = {"refiner": {"method": "mxfp8"}}
+    if backbone:
+        spec["transformer"] = {"method": "mxfp8"}
+    cfg.quantization_config = build_quant_config(spec)
+    pipe = ViduS3Pipeline(od_config=cfg)
+    assert (pipe.backbone_quant_config is not None) == backbone
+    assert pipe.checkpoint.backbone.name == ("bf16" if backbone else "quantized")
+    assert pipe.checkpoint.refiner.name == "quantized"
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=None))
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    monkeypatch.setattr(dense_refiner, "ViduS3DenseRefiner", lambda **kwargs: kwargs)
+    kwargs = pipe.load_refiner()
+    assert kwargs["gemm_backend"] == "int8"
+    assert kwargs["quant_config"].get_name() == "mxfp8"
+
+
+@pytest.mark.parametrize(
+    ("component", "attr"), [("transformer", "backbone_quant_config"), ("refiner", "refiner_quant_config")]
+)
+def test_online_projection_overrides(od_config, monkeypatch, component, attr):
+    from vllm_omni.diffusion.models.vidu_s3 import layers
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    monkeypatch.setattr(layers, "ViduOnlineLinear", lambda *args, **kwargs: SimpleNamespace(**kwargs))
+    prefix = f"{component}.vidu_blocks.0.self_attention"
+    od_config.quantization_config = build_quant_config(
+        {component: {"method": "mxfp8"}, f"{prefix}.x_qkv": None, f"{component}.vidu_blocks.1": None}
+    )
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    projections = layers.ViduProjections(getattr(pipeline, attr), prefix=component)
+
+    def config_for(index, name):
+        attention = projections.child(f"vidu_blocks.{index}.self_attention")
+        return attention.linear(name, torch.nn.Linear, 128, 128, dtype=torch.bfloat16).quant_config
+
+    assert config_for(0, "x_qkv") is None
+    assert config_for(0, "x_proj").get_name() == "mxfp8"
+    assert config_for(1, "x_qkv") is None
+    assert config_for(10, "x_qkv").get_name() == "mxfp8"
+    projections.check_overrides()
+
+
+def test_online_refiner_child_does_not_inherit_global_default(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config, resolve_component_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    prefix = "refiner.vidu_blocks.0.x_mlp"
+    od_config.quantization_config = build_quant_config(
+        {"default": {"method": "mxfp8"}, f"{prefix}.linear_fc1": "mxfp8"}
+    )
+    refiner = ViduS3Pipeline(od_config=od_config).refiner_quant_config
+    assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc1").get_name() == "mxfp8"
+    assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc2") is None
+
+
+@pytest.mark.parametrize("key", ["backbone", "vae", "trans"])
+def test_online_rejects_unknown_component(od_config, key):
+    from vllm_omni.quantization import build_quant_config
+
+    od_config.quantization_config = build_quant_config({key: {"method": "mxfp8"}})
+    with pytest.raises(ValueError, match=key):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_online_rejects_unmatched_refiner_prefix():
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.quantization import build_quant_config
+
+    config = build_quant_config({"refiner.vidu_blocks.1": {"method": "mxfp8"}})
+    with pytest.raises(ValueError, match="refiner.vidu_blocks.1"):
+        ViduProjections(config, prefix="refiner").check_overrides(["vidu_blocks.10.x_mlp.linear_fc1"])
+
+
+@pytest.mark.parametrize(
+    "a5,spec,error",
+    [
+        (False, "mxfp8", "Ascend A5"),
+        (True, "fp8", "online MXFP8"),
+        (True, {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True}, "online MXFP8"),
+    ],
+)
+def test_online_direct_construction_guards(monkeypatch, a5, spec, error):
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear, ViduS3MoEBackbone
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    config = build_quant_config(spec)
+    with pytest.raises(ValueError, match=error):
+        ViduS3MoEBackbone(quant_config=config, device="cpu")
+    with pytest.raises(ValueError, match=error):
+        ViduProjections(config).grouped("linear_fc1", GroupedBF16Linear, 2, 64, 64)
+
+
+def test_online_rejects_serialized_child(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    child = "transformer.vidu_blocks.0.self_attention.x_qkv"
+    od_config.quantization_config = build_quant_config(
+        {"transformer": "mxfp8", child: {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True}}
+    )
+    with pytest.raises(ValueError, match="x_qkv"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_online_refiner_requires_explicit_config(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    for spec in (
+        {"method": "mxfp8"},
+        {"default": {"method": "mxfp8"}},
+        {"transformer": {"method": "mxfp8"}},
+        {"refiner": None, "transformer": {"method": "mxfp8"}},
+    ):
+        od_config.quantization_config = build_quant_config(spec)
+        assert ViduS3Pipeline(od_config=od_config).refiner_quant_config is None
+
+
+@pytest.mark.parametrize(
+    "a5,serialized,precision,message",
+    [
+        (False, False, "int8", "Ascend A5"),
+        (True, True, "int8", "online MXFP8"),
+        (True, False, "bf16", "refiner_precision"),
+    ],
+)
+def test_online_refiner_requires_int8_source(od_config, monkeypatch, a5, serialized, precision, message):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    od_config.model_config["refiner_precision"] = precision
+    od_config.quantization_config = build_quant_config(
+        {"refiner": {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": serialized}}
+    )
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=od_config)
 
 
 class _Group:
@@ -342,7 +509,6 @@ def test_pipeline_rejects_a_task_type_that_does_not_match_the_variant(tmp_path):
 @pytest.mark.parametrize(
     ("variant", "parallel", "message"),
     [
-        # Pro shards over the TP group, so the world must be exactly those 4 ranks.
         ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=1, ulysses_degree=4), "tensor_parallel_size=4"),
         ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=4, ulysses_degree=2), "tensor_parallel_size=4"),
         # Mini shards over the Ulysses group, so no other axis may take ranks.
@@ -404,6 +570,127 @@ def test_pipeline_rejects_parallel_layouts(tmp_path, variant, parallel, message)
 )
 def test_pipeline_accepts_supported_parallel_layouts(tmp_path, variant, parallel):
     ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+
+
+@pytest.mark.parametrize(
+    "backend,installed,error,message",
+    [
+        ("vllm_ascend", False, ValueError, "pre-routed local weights"),
+        ("mindiesd", False, ImportError, "GELU"),
+        ("mindiesd", True, RuntimeError, "GELU"),
+    ],
+)
+def test_pro_fused_moe_fails_before_checkpoint_access(tmp_path, monkeypatch, backend, installed, error, message):
+    config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["moe_backend"] = "fused"
+    with patch.dict(sys.modules, {"vllm_ascend.platform": SimpleNamespace(NPUPlatform=object)}):
+        from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+
+    runtime = SimpleNamespace(additional_config={"fused_moe": {"backend": backend}})
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: runtime)
+    legacy = SimpleNamespace(fused_moe=lambda hidden_states: None)
+    monkeypatch.setitem(sys.modules, "mindiesd", legacy if installed else None)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", NPUOmniPlatform)
+    resolve = Mock(side_effect=AssertionError("unexpected checkpoint access"))
+    monkeypatch.setattr(pipeline_vidu_s3, "resolve_model_root", resolve)
+    with pytest.raises(error, match=message):
+        ViduS3Pipeline(od_config=config)
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("variant", ["avatar-pro", "editing-pro"])
+@pytest.mark.parametrize(
+    "mode,backend,expected",
+    [("tp", None, False), ("tp", "fused", True), ("ep", None, True), ("ep", "fused", True)],
+)
+def test_pro_moe_keeps_tp4_attention(tmp_path, monkeypatch, variant, mode, backend, expected):
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["moe_parallel_mode"] = mode
+    validate = Mock()
+    monkeypatch.setattr(type(pipeline_vidu_s3.current_omni_platform), "validate_diffusion_moe_local_weights", validate)
+    if not expected:
+        monkeypatch.setitem(sys.modules, "mindiesd", None)
+    if backend is not None:
+        config.model_config["moe_backend"] = backend
+    pipeline = ViduS3Pipeline(od_config=config)
+    group = object()
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(device_group=group))
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", lambda **kwargs: kwargs)
+    kwargs = pipeline.load_backbone()
+    assert kwargs["tp_group"] is group
+    assert kwargs["moe_parallel_mode"] == mode
+    assert kwargs["moe_backend"] == ("fused" if expected else "native")
+    assert "attention_ulysses" not in kwargs
+    assert pipeline.text_encoder_sharded
+    if expected:
+        validate.assert_called_once_with(activation="gelu_no_mul")
+        assert pipeline.checkpoint.backbone_precision == "bf16"
+    else:
+        validate.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["tp", "ep"])
+@pytest.mark.parametrize("a5", [False, True], ids=["a2", "a5"])
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
+def test_pro_moe_precision_by_device(tmp_path, monkeypatch, mode, a5, mxfp8):
+    from vllm_omni.quantization import build_quant_config, resolve_component_quant_config
+
+    config = _config_for(tmp_path, "editing-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update(moe_backend="fused", moe_parallel_mode=mode)
+    monkeypatch.setattr(type(pipeline_vidu_s3.current_omni_platform), "validate_diffusion_moe_local_weights", Mock())
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: a5)
+    if mxfp8:
+        excluded = "transformer.vidu_blocks.1.x_mlp.experts"
+        config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}, excluded: None})
+        if not a5:
+            with pytest.raises(ValueError, match="Ascend A5"):
+                ViduS3Pipeline(od_config=config)
+            return
+
+    pipe = ViduS3Pipeline(od_config=config)
+    assert pipe.checkpoint.backbone_precision == "bf16"
+    assert (pipe.backbone_quant_config is not None) == mxfp8
+    if mxfp8:
+        assert resolve_component_quant_config(pipe.backbone_quant_config, f"{excluded}.linear_fc1") is None
+        enabled = resolve_component_quant_config(
+            pipe.backbone_quant_config, "transformer.vidu_blocks.1.c_mlp.linear_fc1"
+        )
+        assert enabled.get_name() == "mxfp8"
+    assert pipe.moe_backend == "fused"
+    assert pipe.moe_parallel_mode == mode
+
+
+@pytest.mark.parametrize(
+    "variant,settings,error",
+    [
+        ("avatar-mini", {}, "only supported by Pro"),
+        ("avatar-pro", {"moe_backend": "unknown"}, "moe_backend"),
+        ("avatar-pro", {"moe_parallel_mode": "ep", "moe_backend": "native"}, "EP requires"),
+        ("editing-pro", {"backbone_precision": "w4a8"}, "requires backbone_precision"),
+    ],
+)
+def test_pro_moe_rejects_incompatible_backend(tmp_path, variant, settings, error):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update({"moe_backend": "fused", **settings})
+    with pytest.raises(ValueError, match=error):
+        ViduS3Pipeline(od_config=config)
+
+
+@pytest.mark.parametrize(
+    ("variant", "mode", "precision", "error"),
+    [
+        ("avatar-mini", "ep", "bf16", "only supported by Pro"),
+        ("editing-pro", "ep", "w4a8", "requires backbone_precision"),
+        ("avatar-pro", "invalid", "bf16", "moe_parallel_mode"),
+    ],
+)
+def test_pro_ep_rejects_incompatible_config(tmp_path, variant, mode, precision, error):
+    config = _config_for(tmp_path, variant, DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config.update(moe_parallel_mode=mode, backbone_precision=precision)
+    with pytest.raises(ValueError, match=error):
+        ViduS3Pipeline(od_config=config)
 
 
 # ---------------------------------------------------------------------------
@@ -1489,22 +1776,20 @@ def test_vidu_s3_npu_uses_shared_attention_and_accepts_attention_config(tmp_path
     from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseAttention
     from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
+    from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
 
-    class _FakeNpuPlatform(_FakePlatform):
+    class _FakeNpuPlatform(OmniPlatform):
+        _omni_enum = OmniPlatformEnum.NPU
         device_type = "npu"
 
-        def __init__(self) -> None:
-            super().__init__(npu=True)
-
-        def get_platform_name(self) -> str:
-            return "npu"
-
-        def is_out_of_tree(self) -> bool:
-            return False
-
-        def resolve_diffusion_attn_backend(
-            self, selected_backend, head_size, allow_trtllm_default=True, *, method="dense", implementation="auto"
+        @classmethod
+        def get_diffusion_attn_backend_cls(
+            cls,
+            selected_backend: str | None,
+            head_size: int,
+            allow_trtllm_default: bool = False,
         ) -> str:
+            del head_size, allow_trtllm_default
             name = (selected_backend or "TORCH_SDPA").upper()
             return DiffusionAttentionBackendEnum[name].get_path()
 
@@ -1594,6 +1879,8 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.variant = "mini"
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
+    pipe.backbone_quant_config = None
+    pipe.refiner_quant_config = None
     pipe.stage_residency = "auto"
     pipe.expert_int8_weights = False
     pipe.fp8_linear = "off"
@@ -1634,6 +1921,8 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.load_backbone()
     pipe.load_refiner()
     pipe.variant = "pro"
+    pipe.moe_parallel_mode = "tp"
+    pipe.moe_backend = "native"
     pipe.load_backbone()
     assert seen == [od_config, od_config, od_config]
 
@@ -2313,6 +2602,7 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
     pipe.variant = variant
     pipe.task = "avatar"
     pipe.device = torch.device("cuda")
+    pipe.refiner_quant_config = None
     pipe.fp8_linear = "off"
     pipe.sm90_int8_kernel = False
     pipe.refiner_cuda_graph = False
@@ -3606,6 +3896,232 @@ def test_vidu_s3_mini_ulysses8_short_caption_and_kv_spec(tmp_path, monkeypatch) 
         assert torch.equal(cond.caption.value, ref_cond.caption.value[:, rank : rank + 1])
         assert ref_cap.shape == caption.shape
         assert ref_audio.shape == audio.shape
+
+
+@pytest.mark.parametrize(("rank", "parts", "expected"), [(0, 4, 0), (1, 4, 1), (0, 3, [0, 0, 0, 1]), (2, 3, 1)])
+def test_avatar_selector_preserves_audio_and_handles_split_boundary(monkeypatch, rank, parts, expected):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
+
+    monkeypatch.setattr(ref.dist, "get_world_size", lambda group: parts)
+    monkeypatch.setattr(ref.dist, "get_rank", lambda group: rank)
+    monkeypatch.setattr(ref, "video_rotary", lambda *a, **kw: "video")
+    monkeypatch.setattr(ref, "temporal_rotary", lambda *a, **kw: "audio")
+    model = SimpleNamespace(
+        task="avatar",
+        patch_embed=[SimpleNamespace(out_features=128)],
+        num_heads=1,
+        cp_group=object(),
+        rope_interpolate_factor=1,
+    )
+    selector, video, audio = ref.ViduS3DenseRefiner.prepare_positions(
+        model, torch.empty(1, 1, 4, 1, 3), torch.empty(1, 2, 3)
+    )
+    assert (selector.tolist() if isinstance(selector, torch.Tensor) else selector) == expected
+    assert (video, audio) == ("video", "audio")
+
+
+@pytest.mark.parametrize("scalar", [0, 1])
+def test_avatar_selector_block_output_bytes(scalar):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
+
+    block = ref.RefinerBlock.__new__(ref.RefinerBlock)
+    torch.nn.Module.__init__(block)
+    block.x_modulation = torch.linspace(-0.75, 1.25, 2 * 4 * 128).view(2, 4, 128)
+    block.self_attention = lambda video, audio, *_: (video, audio)
+    block.x_mlp = torch.nn.Identity()
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(17)
+        final = ref.FinalLayer(128, 16)
+    final.scale = torch.linspace(0.25, 1.25, 2 * 128).view(2, 128)
+    model = SimpleNamespace(vidu_blocks=[block], final_layer=final)
+    video = torch.linspace(-2, 2, 7 * 128, dtype=torch.bfloat16).view(1, 7, 128)
+    indices = torch.full((video.size(1),), scalar, dtype=torch.long)
+    reference = ref.ViduS3DenseRefiner._forward_blocks(model, video, None, indices, None, None)
+    actual = ref.ViduS3DenseRefiner._forward_blocks(model, video, None, scalar, None, None)
+    assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+
+
+def _load_avatar_npu_vae(monkeypatch, tmp_path, opt_in, decode, encode, vae):
+    codec = torch.nn.Module()
+    codec.vae = vae
+    monkeypatch.setattr(pipeline_vidu_s3, "ViduS3VideoCodec", lambda *args, **kwargs: codec)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    pipe = SimpleNamespace(
+        device=SimpleNamespace(type="npu"),
+        variant="mini",
+        task="avatar",
+        model_root=tmp_path,
+        wan_vae_path=lambda: tmp_path,
+        enable_vae_fast_path=opt_in is not False,
+        od_config=SimpleNamespace(
+            vae_fast_path=decode,
+            vae_encode_fast_path=encode,
+            model_config={} if opt_in is None else {"enable_vae_fast_path": opt_in},
+            parallel_config=SimpleNamespace(vae_patch_parallel_size=1),
+        ),
+    )
+    assert ViduS3Pipeline.load_vae(pipe) is codec
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "decode", "encode"),
+    [
+        (None, "channels_last", "channels_last"),
+        (False, "channels_last", "channels_last"),
+        (True, "off", "off"),
+        (True, "off", "channels_last"),
+        (True, "channels_last", "off"),
+        (True, "channels_last", "lossless"),
+        (True, "lossless", "channels_last"),
+        (True, "channels_last", "channels_last"),
+    ],
+)
+def test_avatar_npu_vae_explicit_opt_in_and_component_switches(monkeypatch, tmp_path, opt_in, decode, encode):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards, install
+
+    vae = _tiny_vidu_wan_vae()
+    _load_avatar_npu_vae(monkeypatch, tmp_path, opt_in, decode, encode, vae)
+    for component, attr, level in (
+        (vae.encoder, install.ENCODER_REPORT_ATTR, encode),
+        (vae.decoder, install.REPORT_ATTR, decode),
+    ):
+        report = getattr(vae, attr, None)
+        if opt_in is not True or level == "off":
+            assert report is None and "forward" not in vars(component.conv_in)
+            continue
+        assert report is not None
+        assert report.installed and report.level == level and not report.channels_last
+        assert component.conv_in.weight.is_contiguous()
+        cfg = getattr(component.conv_in, forwards.CFG_ATTR)
+        assert cfg.single_frame_conv2d == (component is vae.encoder and level == "channels_last")
+        assert cfg.implicit_spatial_padding == (component is vae.decoder and level == "channels_last")
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_avatar_vae_convolutions_preserve_temporal_context(monkeypatch, tmp_path, cached):
+    from unittest.mock import Mock
+
+    vae = _tiny_vidu_wan_vae(dtype=torch.float32)
+    _load_avatar_npu_vae(monkeypatch, tmp_path, True, "channels_last", "channels_last", vae)
+    conv2d = Mock(wraps=torch.nn.functional.conv2d)
+    monkeypatch.setattr(torch.nn.functional, "conv2d", conv2d)
+    for conv in (vae.encoder.conv_in, vae.decoder.conv_in):
+        for frames in (1, 3):
+            x = torch.randn(1, conv.in_channels, frames, 6, 7)
+            cache = torch.randn(1, conv.in_channels, 2, 6, 7) if cached else None
+            expected = type(conv).forward(conv, x, cache)
+            conv2d.reset_mock()
+            actual = conv(x, cache)
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            assert conv2d.call_count == int(conv is vae.encoder.conv_in and not cached and frames == 1)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_avatar_npu_vae_conv_out_preserves_verified_padding(monkeypatch, tmp_path, cached):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards
+
+    vae = _tiny_vidu_wan_vae(dtype=torch.float32)
+    _load_avatar_npu_vae(monkeypatch, tmp_path, True, "channels_last", "off", vae)
+    conv = vae.decoder.conv_out
+    cfg = getattr(conv, forwards.CFG_ATTR)
+    assert cfg.verify_spatial_padding and not cfg.implicit_spatial_padding
+    assert getattr(vae.decoder.conv_in, forwards.CFG_ATTR).implicit_spatial_padding
+    x = torch.randn(1, conv.in_channels, 1, 6, 7)
+    cache = torch.randn(1, conv.in_channels, 2, 6, 7) if cached else None
+    expected = type(conv).forward(conv, x, cache)
+    torch.testing.assert_close(conv(x, cache), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("component", ["encoder", "decoder"])
+def test_avatar_npu_vae_rollback_is_component_local(tmp_path, monkeypatch, component):
+    from collections.abc import Callable
+
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards, install
+
+    vae = _tiny_vidu_wan_vae()
+    target = getattr(vae, component)
+    conv = target.conv_in
+    set_attr: Callable[..., None] = type(conv).__setattr__
+    attempts = []
+
+    def fail_binding(module, name, value):
+        if module is conv and name == forwards.CFG_ATTR:
+            attempts.append(name)
+            raise RuntimeError("failed to install convolution")
+        set_attr(module, name, value)
+
+    monkeypatch.setattr(type(conv), "__setattr__", fail_binding)
+    _load_avatar_npu_vae(monkeypatch, tmp_path, True, "channels_last", "channels_last", vae)
+    assert attempts == [forwards.CFG_ATTR]
+    assert install.is_installed(vae) == (component == "encoder")
+    assert install.is_encoder_installed(vae) == (component == "decoder")
+    for module in (target, conv):
+        assert "forward" not in vars(module) and forwards.CFG_ATTR not in vars(module)
+
+
+def test_avatar_npu_vae_default_disabled_and_warns_for_unsupported_variant(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    mini_dir = tmp_path / "mini"
+    mini_dir.mkdir()
+    mini_cfg = _config_for(mini_dir, "avatar-mini")
+    mini_cfg.vae_fast_path = "channels_last"
+    mini_cfg.vae_encode_fast_path = "channels_last"
+    with caplog.at_level("WARNING"):
+        mini_pipe = ViduS3Pipeline(od_config=mini_cfg)
+    assert mini_pipe.enable_vae_fast_path is False
+    assert "enable_vae_fast_path is False" in caplog.text
+
+    caplog.clear()
+    edit_dir = tmp_path / "edit"
+    edit_dir.mkdir()
+    edit_cfg = _config_for(edit_dir, "editing-mini")
+    edit_cfg.model_config["enable_vae_fast_path"] = True
+    edit_pipe = ViduS3Pipeline(od_config=edit_cfg)
+    edit_pipe.device = _DeviceDouble("npu", 0)
+    codec = torch.nn.Module()
+    codec.vae = _tiny_vidu_wan_vae()
+    monkeypatch.setattr(edit_pipe, "wan_vae_path", lambda: edit_dir)
+    monkeypatch.setattr(pipeline_vidu_s3, "ViduS3VideoCodec", lambda *args, **kwargs: codec)
+    with caplog.at_level("WARNING"):
+        ViduS3Pipeline.load_vae(edit_pipe)
+    assert "only supported for avatar-mini" in caplog.text
+    assert not getattr(codec.vae, "_vllm_omni_wan_npu_fast_path", False)
+
+
+def test_avatar_npu_vae_registered_provider_takes_precedence(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion import vae_fast_path as registry
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import is_encoder_installed, is_installed
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.model_config["enable_vae_fast_path"] = True
+    config.vae_fast_path = "channels_last"
+    config.vae_encode_fast_path = "lossless"
+    pipe = ViduS3Pipeline(od_config=config)
+    pipe.device = _DeviceDouble("npu", 0)
+    codec = torch.nn.Module()
+    codec.vae = _tiny_vidu_wan_vae()
+    monkeypatch.setattr(pipe, "wan_vae_path", lambda: tmp_path)
+    monkeypatch.setattr(pipeline_vidu_s3, "ViduS3VideoCodec", lambda *args, **kwargs: codec)
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    install = Mock(return_value=SimpleNamespace(installed=True, reason=None))
+    provider = SimpleNamespace(
+        name="vidu_test_npu",
+        matches=lambda vae: vae is codec.vae,
+        supported=lambda ctx: ctx.platform.is_npu(),
+        install=install,
+    )
+    registry.register_vae_fast_path(provider)
+    try:
+        assert pipe.load_vae() is codec
+    finally:
+        registry.unregister_vae_fast_path(provider.name)
+    assert [call.args[1:3] for call in install.call_args_list] == [
+        ("decoder", "channels_last"),
+        ("encoder", "lossless"),
+    ]
+    assert not is_installed(codec.vae) and not is_encoder_installed(codec.vae)
 
 
 def _tiny_vidu_wan_vae(*, dtype: torch.dtype = torch.bfloat16):

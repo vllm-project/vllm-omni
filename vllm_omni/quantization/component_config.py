@@ -105,14 +105,15 @@ class ComponentQuantizationConfig(QuantizationConfig):
         self._sorted_prefixes = sorted(self._components.keys(), key=len, reverse=True)
 
     def resolve(self, prefix: str) -> QuantizationConfig | None:
-        """Find the config for a given layer prefix (longest-prefix match).
+        """Match the longest complete, dot-delimited component path.
 
         Note: vLLM may remap quantization prefixes vs model definition
         prefixes (e.g. via WeightsMapper). If prefixes don't match after
         remapping, layers may fall through to the default config.
         """
         for comp_prefix in self._sorted_prefixes:
-            if prefix.startswith(comp_prefix):
+            dotted = comp_prefix if comp_prefix.endswith(".") else f"{comp_prefix}."
+            if prefix == comp_prefix or prefix.startswith(dotted):
                 return self._components[comp_prefix]
         return self._default
 

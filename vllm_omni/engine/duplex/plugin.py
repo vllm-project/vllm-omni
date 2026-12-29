@@ -219,6 +219,12 @@ class PcmAppendBuffer(ABC):
         """
         return None
 
+    def retained_audio_prefix(
+        self, retained: dict[str, object], terminal: dict[str, object], *, has_prefixes: bool
+    ) -> dict[str, object] | None:
+        """Return a separate prefix if merging PCM would lose model-specific unit boundaries."""
+        return None
+
     def retains_separate_vision_units(self) -> bool:
         """Whether an already-committed camera unit must stay ahead of the next commit.
 
@@ -341,10 +347,6 @@ class DefaultDuplexModelSessionState(DuplexModelSessionState):
     silence_deadline_monotonic: float | None = None
     # Listen-only units peeled off a commit that had to wait for the active
     # response. Promotion submits these before the retained terminal payload.
-    # Parallel to the payloads: bytes still charged against the session until
-    # that prefix is submitted or the retained turn is discarded. A moved
-    # retained payload contributes 0 here; its charge stays on
-    # ``committed_audio_reserved_bytes``.
     commit_prefix_payloads: list[dict[str, object]] = field(default_factory=list)
     commit_prefix_reserved_bytes: list[int] = field(default_factory=list)
 
@@ -410,6 +412,7 @@ class DuplexDataPlaneContext:
     modalities: tuple[str, ...] = ()
     # Producer turn captured at interception, when available (Stage0).
     model_turn_id: int | None = None
+    projects_intermediate: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -679,6 +682,12 @@ class DuplexModelPlugin(ABC):
     def input_stage_id(self, payload: object) -> int:
         """Select the entry stage for one append before reserving its request."""
         return 0
+
+    def split_committed_audio(
+        self, payload: dict[str, object], runtime_config: Mapping[str, object]
+    ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
+        """Split buffered audio into decode prefixes and a terminal unit, in wire order."""
+        return (), payload
 
     def split_transcription_input(self, payload: object) -> tuple[object, dict[str, object] | None]:
         """Separate the next ASR-only input from a batched response input.
