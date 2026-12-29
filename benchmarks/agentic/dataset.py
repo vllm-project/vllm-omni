@@ -266,6 +266,10 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                 continue
             # A file the run would open later is checked now, so a wrong path
             # is a counted skip here rather than a crash halfway through.
+            bad_type = [key for key in ("source_image", "keep_mask") if rec.get(key) and not isinstance(rec[key], str)]
+            if bad_type:
+                skip(f"{bad_type[0]} is not a path")
+                continue
             missing = [
                 key for key in ("source_image", "keep_mask") if rec.get(key) and not _resolve(path, rec[key]).exists()
             ]

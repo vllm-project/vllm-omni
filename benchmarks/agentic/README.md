@@ -82,7 +82,7 @@ python benchmarks/agentic/run_agentic_bench.py \
 Without `--dataset`, both built-in samples load (synthetic, deterministic, no prompt repeated):
 
 - `coloring_page`: 27 coloring books of 3–4 pages, 101 generations.
-- `photo_edit`: 34 drawn product photos, each edited three times in a row (replace the
+- `photo_edit`: 34 product photos (6 drawn products in different colours), each edited three times in a row (replace the
   background, add an object, change the time of day), 102 edits.
 
 A model that only generates takes `--dataset coloring_page`; one that only edits,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import subprocess
 import sys
@@ -104,7 +105,11 @@ def _split_param(item: str, parser: argparse.ArgumentParser) -> tuple[str, str]:
         parser.error(f"--gen-param expects KEY=VALUE, got {item!r}")
     if key.strip() in NAMED_FIELDS:
         parser.error(f"--gen-param {key.strip()} is set by its own flag; use that instead")
-    return key.strip(), value
+    try:
+        parsed = json.loads(value)  # 4.0 -> 4.0, true -> True; anything else stays text
+    except ValueError:
+        parsed = value
+    return key.strip(), parsed
 
 
 def run_trajectory(
@@ -358,10 +363,7 @@ def dimension_preview(runs: list[Trajectory], max_values: int = 8) -> dict[str, 
         elif len(per_image) > max_values:
             verdict[key] = f"no: {len(per_image)} values, too many to read"
         elif not tasks_ok and images_ok:
-            verdict[key] = (
-                f"images only: {len(per_task)} values across {len(uniform)} whole trajectories, "
-                "so delivery cannot be split by it"
-            )
+            verdict[key] = "images only: it varies within a task, so delivery cannot be split by it"
         else:
             verdict[key] = f"no: {len(per_image)} values over {len(steps)} steps identifies them rather than grouping"
     return verdict
@@ -644,7 +646,6 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
         "gen_param": dict(getattr(args, "gen_param", {}) or {}),
         "concurrency": args.concurrency,
         # Enough to recompute cost and to re-run: what was asked, on what.
-        "base_url": getattr(args, "base_url", None),
         "datasets": list(getattr(args, "dataset", []) or []),
         "budget": getattr(args, "budget", None),
         "num_gpus": getattr(args, "num_gpus", None),

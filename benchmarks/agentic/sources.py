@@ -11,7 +11,7 @@ product and nothing else.
 from __future__ import annotations
 
 import hashlib
-import tempfile
+import os
 from pathlib import Path
 
 import numpy as np
@@ -47,7 +47,7 @@ BOXES = {
 }
 
 BACKGROUND = ((238, 236, 232), (212, 208, 202))  # plain studio sweep, top to bottom
-SOURCE_DIR = Path(tempfile.gettempdir()) / "vllm_omni_agentic_sources"
+SOURCE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vllm-omni" / "agentic_sources"
 
 
 def _darker(c: tuple[int, int, int], f: float = 0.6) -> tuple[int, int, int]:

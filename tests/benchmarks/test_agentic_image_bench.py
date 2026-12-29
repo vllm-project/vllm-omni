@@ -1164,3 +1164,19 @@ def test_summary_records_what_cost_is_computed_from():
     s = summarize(rows, 3600.0, Args)
     assert (s["num_gpus"], s["gpu_hour_price"], s["datasets"]) == (4, 2.0, ["photo_edit"])
     assert "benchmark_revision" in s
+
+
+def test_a_non_string_path_is_a_counted_skip(tmp_path):
+    p = write_jsonl(tmp_path, [{"id": "a", "category": "photo_edit", "prompt": "x", "source_image": 123}])
+    ds = dataset.from_jsonl(p)
+    assert ds.steps == [] and ds.skipped == {"source_image is not a path": 1}
+
+
+def test_gen_param_values_keep_their_json_type_and_the_summary_has_no_endpoint():
+    from benchmarks.agentic.bench import parse_args
+
+    args = parse_args(["--base-url", "http://10.0.0.1:8000", "--model", "m", "--gen-param", "true_cfg_scale=4.0",
+                       "--gen-param", "negative_prompt= "])  # fmt: skip
+    assert args.gen_param == {"true_cfg_scale": 4.0, "negative_prompt": " "}
+    args.dataset_size, args.deadline = 0, None
+    assert "base_url" not in summarize([], 1.0, args)
