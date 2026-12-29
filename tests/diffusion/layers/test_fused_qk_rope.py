@@ -125,3 +125,35 @@ def test_fused_qk_rope_custom_op_has_fullgraph_fake():
 
     assert torch.equal(actual[0], expected[0])
     assert torch.equal(actual[1], expected[1])
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
+def test_fused_qk_rope_large_offsets_int64():
+    from vllm_omni.diffusion.layers.fused_qk_rope import fused_qk_rope
+
+    torch.accelerator.empty_cache()
+    free_bytes, _ = torch.accelerator.get_memory_info()
+    if free_bytes < 16 * 1024**3:
+        pytest.skip("Large fused_qk_rope offset test requires at least 16 GiB free VRAM")
+
+    # (524289, 1, 32, 128) has 2,147,487,744 > 2^31 - 1 elements; token 524288 * stride(1)=4096 == 2^31.
+    batch, sequence, heads, head_dim = 524289, 1, 32, 128
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    with torch.inference_mode():
+        q = torch.ones((batch, sequence, heads, head_dim), device="cuda", dtype=torch.bfloat16)
+        q[:1] = torch.randn((1, sequence, heads, head_dim), device="cuda", dtype=torch.bfloat16, generator=generator)
+        q[-1:] = torch.randn((1, sequence, heads, head_dim), device="cuda", dtype=torch.bfloat16, generator=generator)
+        cos = torch.randn((sequence, head_dim), device="cuda", dtype=torch.float32, generator=generator)
+        sin = torch.randn((sequence, head_dim), device="cuda", dtype=torch.float32, generator=generator)
+
+        actual_q, actual_k = fused_qk_rope(q, q, cos, sin)
+        torch.accelerator.synchronize()
+
+        expected_first_q, expected_first_k = _reference(q[:1], q[:1], cos, sin)
+        expected_last_q, expected_last_k = _reference(q[-1:], q[-1:], cos, sin)
+        assert torch.equal(actual_q[:1], expected_first_q)
+        assert torch.equal(actual_k[:1], expected_first_k)
+        assert torch.equal(actual_q[-1:], expected_last_q)
+        assert torch.equal(actual_k[-1:], expected_last_k)

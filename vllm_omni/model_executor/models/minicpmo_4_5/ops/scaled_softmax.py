@@ -25,7 +25,7 @@ libdevice = tl.extra.cuda.libdevice
 # more tiles and are slower per call.
 @triton.jit(do_not_specialize=["N", "ROWS"])
 def _scaled_softmax_kernel(X, Y, N, ROWS, SCALE: tl.constexpr, BLOCK: tl.constexpr):
-    rows = tl.program_id(0) * 4 + tl.arange(0, 4)
+    rows = tl.program_id(0).to(tl.int64) * 4 + tl.arange(0, 4)
     lane = tl.arange(0, 32)
     xs = ()
     local_max = tl.full((4, 32), -float("inf"), tl.float32)

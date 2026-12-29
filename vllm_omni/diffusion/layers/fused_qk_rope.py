@@ -73,8 +73,8 @@ if HAS_TRITON:
         head_dim: tl.constexpr,
         heads_per_program: tl.constexpr,
     ):
-        token = tl.program_id(0)
-        group = tl.program_id(1)
+        token = tl.program_id(0).to(tl.int64)
+        group = tl.program_id(1).to(tl.int64)
         is_key = tl.program_id(2) == 1
         heads = group * heads_per_program + tl.arange(0, heads_per_program)
         dims = tl.arange(0, head_dim)
