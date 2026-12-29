@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 
-def main() -> None:
+def main(*, sm90_gpus: int = 0, required_callables: Sequence[str] = ()) -> None:
     root = Path(__file__).resolve().parents[3]
     dockerfile = root / "docker" / "Dockerfile.ci"
     text = dockerfile.read_text()
@@ -51,12 +53,22 @@ def main() -> None:
     # different native binaries. Both identities must match this CI cycle.
     assert vllm.__version__ == expected_version, f"Expected vLLM version {expected_version}, got {vllm.__version__}"
     assert torch.cuda.is_available(), "vLLM runtime check requires a GPU worker"
+    if sm90_gpus:
+        count = torch.accelerator.device_count()
+        assert count >= sm90_gpus, f"Expected at least {sm90_gpus} GPUs, got {count}"
+        for index in range(sm90_gpus):
+            capability = torch.cuda.get_device_capability(index)
+            assert capability == (9, 0), f"Expected SM90 on GPU {index}, got {capability}"
     actual_cudnn = torch.backends.cudnn.version()
     assert actual_cudnn == expected_cudnn, f"Expected cuDNN {expected_cudnn}, got {actual_cudnn}"
     # Python dependency metadata cannot detect a retained connector wheel's
     # Torch ABI mismatch. Import it on the GPU worker before running models.
     for module in ("flashinfer", "vllm._C_stable_libtorch", "lmcache.cuda_ops"):
         importlib.import_module(module)
+    for path in required_callables:
+        module, name = path.rsplit(".", 1)
+        op = getattr(importlib.import_module(module), name)
+        assert callable(op), f"Expected {path} to be callable"
     print(
         f"Verified vLLM CUDA runtime: vllm={vllm.__version__} "
         f"commit={expected_commit} torch={torch.__version__} "
@@ -65,4 +77,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sm90-gpus", type=int, choices=(1, 2), default=0)
+    parser.add_argument("--require-callable", nargs="+", default=())
+    args = parser.parse_args()
+    main(sm90_gpus=args.sm90_gpus, required_callables=args.require_callable)

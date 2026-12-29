@@ -1043,16 +1043,13 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         return cleanup_prefix(f"{external_req_id}_{self._stage_id}_")
 
     def release_shm_resources(self, request_ids: list[str]) -> int:
-        """Release unread payloads these requests left unconsumed; return the count.
+        """Reclaim unconsumed publications for these requests and return their count.
 
-        Connectors that support prefix cleanup release keys named
-        ``{external_req_id}_{stage_id}_{chunk_id}``; backends without prefix
-        cleanup are unchanged and contribute 0 here. Safe only once every stage
-        has finished with the request: a consumer that stopped early (or never
-        ran, e.g. a text-only request's Talker) never releases what this stage
-        put. The orchestrator drives this, and can do so before this stage's
-        terminal put lands, so a request still live here is reclaimed when its
-        terminal delivery is cleaned up.
+        Safe only once every stage has finished with the request: a consumer
+        that stopped early (or never ran, e.g. a text-only request's Talker)
+        never consumes what this stage put. The orchestrator drives this, and
+        can do so before this stage's terminal put lands, so a request still
+        live here is reclaimed when its terminal delivery is cleaned up.
         """
         connector = getattr(self, "_omni_connector", None)
         if not callable(getattr(connector, "cleanup_prefix", None)):

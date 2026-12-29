@@ -83,6 +83,12 @@ Zero and missing values have different meanings. Valid zero-duration queue obser
 
 #### Path 3: Audio modality metrics (`vllm_omni:audio_*`)
 
+Stage diagnostics count one audio frame per sample time, across all
+channels. A single sample-major waveform such as MAGI-2 stereo may
+provide `metadata.audio.num_frames`. The counter uses it only when the
+two-dimensional waveform has that many rows. Other layouts and lists of
+audio chunks retain the last-axis convention.
+
 `OmniModalityMetrics` registers seven audio families with `{model_name, stage, replica}` (plus an extra `threshold_ms` / `reason` label on the two extra-cardinality Counters). Three observation sites:
 
 - `observe_modality_at_finalize(...)` — called from `omni_base._process_single_result` inside the existing `e2e_done` finalize guard. For `output_type == "audio"` it emits `audio_frames_total`, `audio_duration_s`, `audio_rtf` (or `audio_skipped_requests_total{reason="no_audio_data"}` when no audio was produced). Sample rate is resolved from `engine_outputs.multimodal_output` via `definitions.resolve_audio_sample_rate(...)` (fallback chain mirrors `serving_chat.py`'s audio response path).

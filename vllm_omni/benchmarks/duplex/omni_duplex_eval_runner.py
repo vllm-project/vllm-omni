@@ -16,7 +16,7 @@ import hashlib
 import json
 import math
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +57,7 @@ from .omni_duplex_eval_media import (
     read_soundtrack_pcm16,
     video_duration,
 )
+from .playout import Playout
 
 #: MiniCPM-o's native duplex system prompt, the historical default.
 DEFAULT_INSTRUCTIONS = "Streaming Omni Conversation."
@@ -146,6 +147,7 @@ class GenerateSampleResult:
     audio_sample_rate: int = 24_000
     error: str = ""
     generated: bool = True
+    playout: Playout | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,7 @@ class PreparedSample:
     ref_audio: str | None = field(repr=False)
     ref_audio_sha256: str | None
     mix: str = MIX_QUESTION
+    capture_playout: bool = False
 
 
 def prepare_sample(
@@ -1193,6 +1196,11 @@ async def generate_sample(
             defer_artifacts=defer_artifacts,
             additional_headers=additional_headers,
         )
+    if prepared.capture_playout:
+        if pace != "realtime" or input_clock or unit_receipts:
+            raise ValueError("Playout capture requires realtime pacing without input clock or unit receipts")
+        if not server_turns:
+            unit_ms = 20
     # Short instruction audio must not cut off the clip's remaining frames.
     # Pad before adding VAD silence or reserving a residual unit for commit.
     video_bytes = math.ceil(prepared.duration * PCM16_SAMPLE_RATE) * PCM16_BYTES_PER_SAMPLE
@@ -1233,7 +1241,10 @@ async def generate_sample(
         # Use the deployment default; a text-only deployment rejects audio.
         modalities=None,
     ) as client:
-        frame_transport = select_frame_transport(_session_capabilities(client))
+        capabilities = _session_capabilities(client)
+        if prepared.capture_playout:
+            Playout.require_audio(capabilities)
+        frame_transport = select_frame_transport(capabilities)
         if input_clock:
             from vllm_omni.clients.duplex import chunk_period_ms
 
@@ -1268,11 +1279,19 @@ async def generate_sample(
             if frame_transport == FRAME_TRANSPORT_IMAGE_ITEMS
             else None
         )
-        ack_task = asyncio.create_task(_ack_playback(client))
         if not realtime:
             input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+        stream_start = time.monotonic()
+        playout = Playout(stream_start) if prepared.capture_playout else None
+
+        async def acknowledge() -> None:
+            if playout is None:
+                await client.acknowledge_playback()
+            elif _session_capabilities(client).get("supports_playback_ack") is True:
+                await playout.acknowledge(client)
+
+        ack_task = asyncio.create_task(_ack_playback(acknowledge))
         try:
-            stream_start = time.monotonic()
             # The input rides the session socket: bound it over the clip's own
             # duration plus slack, so a server that stopped reading is recorded
             # as ``input_timeout`` instead of pinning the sample until the
@@ -1403,7 +1422,7 @@ async def generate_sample(
             ack_task.cancel()
             await _bounded_ack_join(ack_task)
         try:
-            ack_probe = asyncio.ensure_future(client.acknowledge_playback())
+            ack_probe = asyncio.ensure_future(acknowledge())
             ack_probe.add_done_callback(_consume_task_exception)
             await asyncio.wait_for(asyncio.shield(ack_probe), timeout=_FINAL_ACK_TIMEOUT_S)
         except TimeoutError as exc:
@@ -1497,6 +1516,8 @@ async def generate_sample(
             at_limit = (
                 status == "incomplete" and isinstance(details, dict) and details.get("reason") == "continuation_limit"
             )
+            if at_limit and prepared.capture_playout:
+                meta["continuation_limit"] = True
             if status not in {"completed", "cancelled"} and not at_limit:
                 errors.append(f"Response did not complete: {response}")
     # A turn may be created while closing the continuous session. Record this
@@ -1533,8 +1554,11 @@ async def generate_sample(
         meta["input_clock" if input_clock else "unit_receipts"] = True
     if server_stats := _session_stats_diagnostics(session_stats):
         session_metrics["server_stats"] = server_stats
+    if playout is not None and not errors:
+        playout.ingest(collector)
     result = GenerateSampleResult(
         output=output,
+        playout=playout,
         request_metrics=[_with_sample_identity(metric, sample) for metric in bundle.request_metrics],
         session_metrics=session_metrics,
         timed_sentences=timed,
@@ -1675,7 +1699,7 @@ async def _generate_live_sample(
     return result
 
 
-async def _ack_playback(client: RealtimeDuplexClient) -> None:
+async def _ack_playback(acknowledge: Callable[[], Awaitable[None]]) -> None:
     while True:
         await asyncio.sleep(0.25)
-        await client.acknowledge_playback()
+        await acknowledge()
