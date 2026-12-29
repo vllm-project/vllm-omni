@@ -444,7 +444,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         logger.debug("All workers are ready")
 
-        return processes, result_handles
+        return cast(list[mp.Process], processes), result_handles
 
     @property
     def is_dead(self) -> bool:
@@ -733,7 +733,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         if isinstance(result, AsyncDiffusionOutput) and result.kind == AsyncOutputKind.COMPUTE_DONE:
             # Propagate async_output_id to per-request RunnerOutputs so the
             # engine waits in step_streaming() instead of blocking here.
-            batch_id = result.async_output_id
+            batch_id = cast(str, result.async_output_id)
             per_req_map: dict[str, str] = {}
             runner_outputs: list[RunnerOutput] = []
             for new_req in scheduler_output.scheduled_new_reqs:
@@ -1168,9 +1168,9 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 for fut in self._rpc_futures.values():
                     if not fut.done():
                         try_set_exception(fut, RuntimeError("Executor shut down"))
-                for fut in self._output_futures.values():
-                    if not fut.done():
-                        try_set_exception(fut, RuntimeError("Executor shut down"))
+                for output_fut in self._output_futures.values():
+                    if not output_fut.done():
+                        try_set_exception(output_fut, RuntimeError("Executor shut down"))
                 self._rpc_futures.clear()
                 self._output_futures.clear()
                 self._batch_split_map.clear()

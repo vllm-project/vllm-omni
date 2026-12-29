@@ -7,7 +7,7 @@ import logging
 import os
 from dataclasses import asdict, is_dataclass
 from multiprocessing import shared_memory as _shm
-from typing import Any
+from typing import Any, cast
 
 from vllm_omni.config.yaml_util import to_dict as _omega_to_dict
 from vllm_omni.platforms import current_omni_platform
@@ -47,7 +47,9 @@ def resolve_stage_physical_devices(
 
     device_list = _parse_device_list(devices)
     env_var = current_omni_platform.device_control_env_var
-    visible_devices = os.environ.get(env_var) if visible_baseline is _LIVE_DEVICE_ENV else visible_baseline
+    visible_devices = (
+        os.environ.get(env_var) if visible_baseline is _LIVE_DEVICE_ENV else cast("str | None", visible_baseline)
+    )
     if visible_devices is not None:
         visible_device_list = _parse_device_list(visible_devices)
         device_list = _map_device_list(stage_id, device_list, visible_device_list)
