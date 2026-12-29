@@ -40,10 +40,11 @@ pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
   --run-level full_model
 ```
 
-The CUDA nightly stages `minicpmo-utils==2.0.2` in a temporary directory.
-The pinned vLLM 0.36.0 lacks the 5.5 model, so the job applies the MiniCPM
-model files from [vLLM #76852](https://github.com/vllm-project/vllm/pull/76852)
-to a private copy of vLLM. It skips this step when the image includes the model.
+The CUDA CI image prepares `minicpmo-utils==2.0.2` under `/opt/minicpmo-5-5`.
+For vLLM 0.36.0 it also adds the MiniCPM model files from
+[vLLM #76852](https://github.com/vllm-project/vllm/pull/76852) there.
+Only the 5.5 jobs use this directory on `PYTHONPATH`, so 4.5 keeps its own
+Step-Audio2 implementation.
 
 The 5.5 job checks response completion, required performance metrics and
 judging coverage. It records the correction rate and performance measurements

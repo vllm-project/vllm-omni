@@ -159,8 +159,9 @@ steps:
       - label: "Omni · MiniCPM-o 5.5 Test"
         source_file_dependencies: omni_minicpmo_5_5_function
         timeout_in_minutes: 90
+        env:
+          PYTHONPATH: /opt/minicpmo-5-5
         commands:
-          - . .buildkite/cuda/scripts/setup_minicpmo_5_5.sh
           - pytest -sv tests/e2e/offline_inference/test_minicpmo_5_5.py tests/e2e/online_serving/test_minicpmo_5_5.py -m 'advanced_model and cuda' --run-level advanced_model
         mirror_hardwares: h100_2
 
@@ -169,8 +170,9 @@ steps:
         timeout_in_minutes: 60
         artifact_paths:
           - tests/e2e/online_serving/results/minicpmo_5_5_duplex/**/*.json
+        env:
+          PYTHONPATH: /opt/minicpmo-5-5
         commands:
-          - . .buildkite/cuda/scripts/setup_minicpmo_5_5.sh
           - mkdir -p tests/e2e/online_serving/results
           - pytest -sv tests/e2e/online_serving/test_minicpmo_5_5_duplex.py -m 'advanced_model and cuda' --run-level advanced_model --basetemp=tests/e2e/online_serving/results/minicpmo_5_5_duplex
         mirror_hardwares: h100_2

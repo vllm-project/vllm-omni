@@ -348,7 +348,7 @@ x-minicpmo-5-5: &minicpmo_5_5
   - *omni_runtime
   - *minicpmo_shared
   - *test_infrastructure
-  - .buildkite/cuda/scripts/setup_minicpmo_5_5.sh
+  - docker/Dockerfile.ci
   - vllm_omni/model_executor/models/minicpmo_5_5/
   - vllm_omni/model_executor/stage_input_processors/minicpmo_5_5.py
   - vllm_omni/deploy/minicpmo_5_5.yaml

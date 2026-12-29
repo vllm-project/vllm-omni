@@ -798,12 +798,21 @@ def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
-        ".buildkite/cuda/scripts/setup_minicpmo_5_5.sh",
+        "docker/Dockerfile.ci",
     ):
         assert selected(source) == turn_jobs | {duplex_job}
     assert selected("tests/e2e/minicpmo_5_5_turn.yaml") == turn_jobs
     assert selected("tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
     assert not selected("vllm_omni/deploy/minicpmo_4_5.yaml")
+
+
+@pytest.mark.parametrize("lane", ["ready", "merge", "nightly"])
+def test_minicpmo_5_5_dependencies_are_job_local(lane):
+    pipeline = yaml.safe_load(Path(f".buildkite/cuda/test-{lane}.yml").read_text())
+    steps = _leaf_steps(pipeline["steps"])
+    jobs = {step["label"] for step in steps if "MiniCPM-o 5.5 " in step.get("label", "")}
+    assert jobs
+    assert {step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"} == jobs
 
 
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
