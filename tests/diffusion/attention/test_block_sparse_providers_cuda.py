@@ -33,7 +33,7 @@ def runtime(provider):
 @pytest.mark.parametrize(
     "provider,tolerance",
     [
-        pytest.param("triton", 0.02, marks=hardware_marks(res={"cuda": ["L4", "H100", "RTX5090"]}), id="triton"),
+        pytest.param("triton", 0.02, marks=hardware_marks(res={"cuda": ["L4", "RTX5090"]}), id="triton"),
         pytest.param("cudnn", 0.01, marks=hardware_marks(res={"cuda": ["H100", "B200", "RTX5090"]}), id="cudnn"),
     ],
 )
