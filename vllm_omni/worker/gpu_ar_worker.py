@@ -9,7 +9,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import current_stream, set_random_seed
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker.gpu_worker import init_worker_distributed_environment
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -20,9 +20,9 @@ from vllm_omni.worker.base import OmniGPUWorkerBase
 from vllm_omni.worker.memory_utils import request_memory_tolerant
 from vllm_omni.worker.mixins import OmniWorkerMixin
 from vllm_omni.worker.moe_prefill_warmup import warm_up_moe_prefill_kernels
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 from vllm_omni.worker.sampler_warmup import register_top_k_top_p_warmup
 from vllm_omni.worker.triton_attention_warmup import warm_up_triton_attention_prefill
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 logger = init_logger(__name__)
 
@@ -35,6 +35,21 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
     """
 
     model_runner_cls = OmniARModelRunner
+
+    def extend_kv_cache(self, num_blocks: int) -> None:
+        from vllm_omni.distributed.kv_transfer.mooncake.config import is_omni_mooncake_connector
+
+        mooncake = is_omni_mooncake_connector(self.vllm_config.kv_transfer_config)
+        cache = self.model_runner.omni_prefix_cache
+        if mooncake and cache is not None and num_blocks > cache.num_blocks:
+            raise ValueError(
+                f"extensible KV cache has {num_blocks} blocks; the Mooncake local prefix pool has {cache.num_blocks}"
+            )
+        super().extend_kv_cache(num_blocks)
+        if mooncake and self.model_runner.omni_prefix_cache is not None:
+            from vllm_omni.worker.mooncake_capture import bind_mooncake_prefix_cache
+
+            bind_mooncake_prefix_cache(self.model_runner)
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
@@ -93,6 +108,9 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
             visible_device_index = current_platform.logical_device_id_to_visible_device_id(self.local_rank)
             self.device = current_omni_platform.get_torch_device(visible_device_index)
             torch.accelerator.set_device_index(self.device)
+            # Move to the dedicated per-process stream before any work, so streams
+            # cached later (e.g. main_stream) are the one the model runs on.
+            current_stream()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -117,15 +135,21 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
 
             # take current memory snapshot
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
-            self.requested_memory = sharing_memory_request(
+            if self.cache_config.enable_extensible_kv_cache:
+                # Upstream GPUWorker reads this back in
+                # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
+                # here so the attribute always exists when the cache is enabled.
+                self.init_free_memory = current_platform.free_device_memory(self.device)
+            requested_memory = sharing_memory_request(
                 sharing_budget,
                 role="provider",
                 rank=self.rank,
                 kv_cache_bytes=self.cache_config.kv_cache_memory_bytes,
                 free_bytes=init_snapshot.free_memory,
             )
-            if self.requested_memory is None:
-                self.requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            if requested_memory is None:
+                requested_memory = request_memory_tolerant(init_snapshot, self.cache_config)
+            self.requested_memory = requested_memory
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug("worker requested memory: %sGiB", format_gib(self.requested_memory))
         else:

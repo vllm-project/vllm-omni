@@ -7,6 +7,7 @@ The engine returns synthetic actions; these tests do not load model weights or
 measure policy quality. Observation builders are shared with the GPU E2E tests.
 """
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from tests.helpers.client import (
     build_openpi_droid_observation,
 )
 from tests.helpers.runtime import pi0_make_dummy_obs
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.entrypoints.openpi.connection import RobotRealtimeConnection, _pack, _unpack
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.outputs import OmniRequestOutput
@@ -116,6 +118,7 @@ def test_model_observations_through_openpi(model, invalid_horizon):
 
     with TestClient(app) as client, client.websocket_connect("/v1/realtime/robot/openpi") as websocket:
         assert _unpack(websocket.receive_bytes()) == policy_config
+        engine_session_id = None
         for index, observation in enumerate(observations):
             websocket.send_bytes(_pack({**observation, "seed": 42}))
             response = _unpack(websocket.receive_bytes())
@@ -127,7 +130,45 @@ def test_model_observations_through_openpi(model, invalid_horizon):
             params = engine.calls[index]["sampling_params_list"][0]
             _assert_observation_equal(params.extra_args["robot_obs"], observation)
             assert params.seed == 42
-            assert params.extra_args["session_id"] == observation["session_id"]
+            session_id = params.extra_args["session_id"]
+            namespace, separator, raw_id = session_id.partition(":")
+            assert namespace and separator
+            assert raw_id == observation["session_id"]
+            if index == 0:
+                engine_session_id = session_id
+            assert session_id == engine_session_id
             assert params.extra_args["reset"] is (index == 0)
         websocket.send_bytes(_pack({"endpoint": "reset"}))
         assert _unpack(websocket.receive_bytes()) == {"status": "reset successful"}
+
+
+def _infer_dreamzero_bare_actions(shape):
+    observations, _, policy_config = _model_case("dreamzero")
+
+    class BareActionsEngine:
+        def get_diffusion_od_config(self):
+            return OmniDiffusionConfig(model_config={"policy_server_config": policy_config})
+
+        async def generate(self, prompt, request_id, sampling_params_list):
+            yield OmniRequestOutput.from_diffusion(
+                request_id=request_id,
+                images=[],
+                multimodal_output={"actions": np.zeros(shape, dtype=np.float32)},
+            )
+
+    serving = ServingRealtimeRobotOpenPI(engine_client=BareActionsEngine())
+    return asyncio.run(serving.infer(dict(observations[0]), session_id="contract-dreamzero", reset=True))
+
+
+def test_dreamzero_handshake_accepts_its_chunk_without_metadata():
+    assert np.asarray(_infer_dreamzero_bare_actions((24, 8))).shape == (24, 8)
+
+
+@pytest.mark.parametrize(
+    ("shape", "message"),
+    [((23, 8), "declared horizon 24"), ((24, 32), "declared action_dim 8")],
+    ids=["short", "padded"],
+)
+def test_dreamzero_handshake_rejects_wrong_chunk_without_metadata(shape, message):
+    with pytest.raises(ValueError, match=message):
+        _infer_dreamzero_bare_actions(shape)

@@ -109,6 +109,7 @@ def test_talker_first_frame_graphs_are_budgeted_released_and_recaptured(monkeypa
     worker.parallel_config = SimpleNamespace(data_parallel_index=0)
     worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=True, kv_cache_memory_bytes=None)
     worker.init_snapshot = SimpleNamespace(free_memory=1000)
+    worker.init_free_memory = 1000
     worker.requested_memory = 1000
     worker.profiler = MagicMock()
     worker._kv_cache_config = object()
@@ -150,33 +151,61 @@ def test_weight_reload_after_warmup_recaptures_at_once(enable):
 
 @torch.inference_mode()
 def test_kernel_weight_reload_refreshes_snake_and_releases_old_graphs():
+    from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeCode2WavConfig
     from vllm.model_executor.model_loader.reload.inplace import reload_weights
 
-    from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
+    from vllm_omni.model_executor.models.qwen3_omni.codec_stream import CodecStream
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_code2wav import Qwen3OmniMoeCode2Wav
 
-    codec = object.__new__(Qwen3OmniMoeCode2Wav)
-    torch.nn.Module.__init__(codec)
-    codec.snake = SnakeBeta(1)
+    config = Qwen3OmniMoeCode2WavConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=1,
+        num_quantizers=2,
+        codebook_size=16,
+        sliding_window=6,
+        decoder_dim=16,
+        upsample_rates=[3],
+        upsampling_ratios=[2],
+    )
+    config._attn_implementation = "sdpa"
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config, quantization=None, enforce_eager=True),
+        lora_config=None,
+        load_config=None,
+    )
+    codec = Qwen3OmniMoeCode2Wav(vllm_config=vllm_config).eval()
     codec.precompute_snake_caches()
     codec._cudagraph_enabled = True
     codec._cudagraph_wrapper = object()
     codec._streaming_batch_sizes = {50: [1, 2]}
     model = _model()
+    model.vllm_config = vllm_config
     model.code2wav = codec
     model._code2wav_warmup_done = True
-    model.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(quantization=None, enforce_eager=True), lora_config=None, load_config=None
-    )
-    x = torch.ones(1, 1, 1)
-    before = codec.snake(x)
-    reload_weights(model.vllm_config, model, [("code2wav.snake.alpha", torch.ones(1))], None, False)
+    stream = model.codec_stream = CodecStream(1, 4, 5)
+    codes = torch.arange(8).reshape(1, 2, 4)
+    slot = torch.tensor([0])
+    before = stream.decode(codec, codes, slot, slot, True)
+    stream.owners["old"] = (stream.free.pop(), 1, 4)
+    stream.graphs[True, 1] = MagicMock()
+
+    name, alpha = next((k, v) for k, v in codec.named_parameters() if k.endswith(".alpha"))
+    new_alpha = torch.ones_like(alpha)
+    reference = Qwen3OmniMoeCode2Wav(vllm_config=vllm_config).eval()
+    reference.load_state_dict(codec.state_dict())
+    reference.get_parameter(name).copy_(new_alpha)
+    reference.precompute_snake_caches()
+    reload_weights(model.vllm_config, model, [("code2wav." + name, new_alpha)], None, False)
 
     assert not codec._cudagraph_enabled and codec._cudagraph_wrapper is None
     assert not codec._streaming_batch_sizes
-    after = codec.snake(x)
+    assert not stream.graphs and not stream.tables and not stream.owners and stream.free == [0]
+    after = stream.decode(codec, codes, slot, slot, True)
     assert not torch.equal(before, after)
-    torch.testing.assert_close(after, x + torch.sin(x * codec.snake.alpha.exp()).square())
+    torch.testing.assert_close(after, reference(codes), rtol=1e-4, atol=1e-5)
 
 
 def test_npu_captures_while_loading(enable, platform):

@@ -16,7 +16,7 @@ from tests.e2e.online_serving.helpers.joyai_vl_interaction import joyai_server_p
 from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.clients.duplex import DuplexClient, EventCollector, ReconnectPolicy, SessionConfig
 
-pytestmark = [pytest.mark.advanced_model, pytest.mark.full_model, pytest.mark.omni]
+pytestmark = [pytest.mark.advanced_model, pytest.mark.slow, pytest.mark.omni]
 
 
 async def run_observations(url, model, output_dir, *, expect_streaming=False, instruction_pcm=b""):

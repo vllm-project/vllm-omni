@@ -52,7 +52,6 @@ def _make_update_sched(scheduler_cls) -> MagicMock:
     sched.grammar_compile_error_reqs = {}
     sched.requests = {}
     sched.perf_metrics = None
-    sched.chunk_transfer_adapter = None
     sched.defer_block_free = True
     sched.defer_async_loads = False
     sched.processed_step_seq = 0
@@ -70,6 +69,9 @@ def _empty_frame(*, total_num_scheduled_tokens: int):
     model_runner_output.sampled_token_ids = []
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -169,10 +171,9 @@ def _make_fast_path_sched(*, defer_block_free: bool) -> tuple[MagicMock, Request
     sched.kv_holding_waiting = []
     sched.deferred_waiting = set()
     sched.policy = SchedulingPolicy.FCFS
-    sched.chunk_transfer_adapter = None
     sched.scheduler_config = MagicMock(enable_chunked_prefill=True)
     sched.num_lookahead_tokens = 0
-    sched.log_stats = False
+    sched.collect_stats = False
     sched.kv_cache_config = MagicMock(kv_cache_groups=[])
     sched.use_v2_model_runner = False
     sched.needs_kv_cache_zeroing = False

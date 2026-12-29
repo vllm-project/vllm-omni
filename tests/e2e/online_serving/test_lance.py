@@ -44,10 +44,11 @@ _VISION_BLOCK = f"{VISION_START}{VIDEO_PAD}{VISION_END}"
 
 # Lance is single-stage diffusion — no deploy YAML.  Pass the engine
 # knobs that used to live in ``vllm_omni/deploy/lance.yaml`` via CLI
-# flags so ``create_default_diffusion`` builds the stage config.
+# flags so ``create_default_diffusion`` builds the stage config. The
+# pipeline itself resolves by model name (``resolve_omni_config`` falls
+# back to registry model matching): no ``--pipeline`` CLI flag exists,
+# and the word would only abbreviate argparse's ``--pipeline-parallel-size``.
 _LANCE_SERVE_ARGS = [
-    "--pipeline",
-    "lance",
     "--max-num-batched-tokens",
     "32768",
     "--max-num-seqs",

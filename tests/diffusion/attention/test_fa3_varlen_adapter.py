@@ -183,6 +183,7 @@ def test_malformed_lse_results_are_rejected(monkeypatch, result):
         fa.flash_attn_3_varlen(q, k, v, **kwargs, return_softmax_lse=True)
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.parametrize(
     "device_kind",
     [

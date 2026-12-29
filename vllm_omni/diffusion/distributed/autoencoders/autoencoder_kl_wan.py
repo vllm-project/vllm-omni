@@ -357,15 +357,37 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
         *,
         on_chunk: DecodedChunkConsumer | None = None,
         return_dict: bool = True,
+        keep_cache: bool = False,
+        first_chunk: bool = True,
     ):
-        """Decode the non-tiled temporal path, optionally streaming chunks."""
+        """Decode the non-tiled temporal path, optionally streaming chunks.
+
+        ``keep_cache=True`` lets one video be decoded across several calls:
+        the decoder's causal ``_feat_map`` is neither cleared before nor after
+        the call, so each call continues from the previous one. The caller
+        owns the cache: call ``clear_cache()`` before the first call and after
+        the last, and pass ``first_chunk=False`` on every call but the first so
+        the temporal upsampler trims the leading frame only once.
+
+        Use this module-cache path for one clip at a time, including Vidu S3's
+        sequential windows. Session callers sharing a VAE use
+        ``WanStreamingDecoder`` with a separate caller-owned cache per stream.
+        """
         spatial = getattr(self, "_vllm_omni_wan_spatial_shard_installed", False)
         produce_output = True
         if spatial:
             dst = self._vllm_omni_wan_spatial_shard_dst
             group = self._vllm_omni_wan_spatial_shard_group
             produce_output = dst is None or dist.get_rank(group=group) == dst
-        if on_chunk is None and produce_output and is_installed(self) and not torch.is_grad_enabled():
+        # Fast path is incompatible with keep_cache: decode_frames always calls
+        # clear_cache() internally and uses first_chunk=index==0 unconditionally.
+        if (
+            not keep_cache
+            and on_chunk is None
+            and produce_output
+            and is_installed(self)
+            and not torch.is_grad_enabled()
+        ):
             try:
                 out = decode_frames(self, z)
             finally:
@@ -374,26 +396,20 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 return (out,)
             return DecoderOutput(sample=out)
 
-        self.clear_cache()
+        if not keep_cache:
+            self.clear_cache()
         callback_error: BaseException | None = None
         try:
             x = self.post_quant_conv(z)
             decoded_chunks: list[torch.Tensor] = []
             for i in range(z.shape[2]):
                 self._conv_idx = [0]
-                if i == 0:
-                    chunk = self.decoder(
-                        x[:, :, i : i + 1, :, :],
-                        feat_cache=self._feat_map,
-                        feat_idx=self._conv_idx,
-                        first_chunk=True,
-                    )
-                else:
-                    chunk = self.decoder(
-                        x[:, :, i : i + 1, :, :],
-                        feat_cache=self._feat_map,
-                        feat_idx=self._conv_idx,
-                    )
+                chunk = self.decoder(
+                    x[:, :, i : i + 1, :, :],
+                    feat_cache=self._feat_map,
+                    feat_idx=self._conv_idx,
+                    first_chunk=(first_chunk and i == 0),
+                )
 
                 # The permanent spatial wrapper returns a 1D placeholder on
                 # non-owner ranks, including below the tiling threshold. Keep
@@ -432,7 +448,8 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 return (out,)
             return DecoderOutput(sample=out)
         finally:
-            self.clear_cache()
+            if not keep_cache:
+                self.clear_cache()
 
     @staticmethod
     def _discard_decoded_chunk(_chunk: torch.Tensor) -> None:

@@ -71,7 +71,7 @@ def _preempt_terminal_forward(monkeypatch):
     scheduler, request, _ = _cancellable(monkeypatch)
     scheduler._free_request_blocks = lambda req: None
     scheduler._inflight_prefills = set()
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.reset_preempted_req_ids = set()
     request.num_preemptions = 0
     _step(scheduler, request, [], [12])
@@ -135,7 +135,7 @@ def test_stale_output_commits_the_final_token_after_preemption(monkeypatch):
     scheduler, request, _ = _cancellable(monkeypatch)
     scheduler._free_request_blocks = lambda req: None
     scheduler._inflight_prefills = set()
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     scheduler.reset_preempted_req_ids = set()
     request.num_preemptions = 0
     # The decode step that samples the final token is in flight when the request is preempted.
@@ -164,7 +164,7 @@ def test_negative_in_flight_count_is_logged(monkeypatch):
     scheduler, request, _ = _cancellable(monkeypatch)
     scheduler._free_request_blocks = lambda req: None
     scheduler._inflight_prefills = set()
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     warnings = []
     monkeypatch.setattr(ar_sched_mod.logger, "warning", lambda *args, **kwargs: warnings.append(args))
     _step(scheduler, request, [], [12])

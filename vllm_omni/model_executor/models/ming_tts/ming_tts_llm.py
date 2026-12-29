@@ -5,14 +5,14 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.bailing_moe import BailingMoeModel
-from vllm.model_executor.models.qwen2 import Qwen2Model
+from vllm.model_executor.models.qwen3 import Qwen3Model, use_qwen2_attention
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
@@ -53,9 +53,6 @@ from .patch_emission import (
     _resolve_runtime_int,
     _validate_ming_decode_window,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -101,7 +98,8 @@ class MingLLMModel(nn.Module):
             llm_vllm_config = vllm_config.with_hf_config(llm_config)
             self.model = BailingMoeModel(vllm_config=llm_vllm_config, prefix=maybe_prefix(prefix, "model"))
         else:
-            self.model = Qwen2Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+            use_qwen2_attention(vllm_config.model_config.hf_config.get_text_config())
+            self.model = Qwen3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         self.linear_proj_audio = Aggregator(
             in_channels=self.ming_config.latent_dim,
             llm_input_dim=self.ming_config.llm_hidden_size,
@@ -162,7 +160,7 @@ class MingLLMModel(nn.Module):
         )
         request_infos = _normalize_request_infos(runtime_information)
         self._validate_decode_window(request_infos)
-        # Positional call: Qwen2Model names the 2nd arg ``positions`` while
+        # Positional call: Qwen3Model names the 2nd arg ``positions`` while
         # BailingMoeModel names it ``position_ids`` — both share the signature
         # (input_ids, positions, intermediate_tensors, inputs_embeds).
         backbone_out = self.model(
@@ -402,7 +400,7 @@ class MingLLMModel(nn.Module):
             self._request_generators.pop(request_id, None)
             self._pending_postprocess_updates.pop(request_id, None)
 
-    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata) -> torch.Tensor | None:
+    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: object) -> torch.Tensor | None:
         del sampling_metadata
         if self._last_text_mode:
             return (

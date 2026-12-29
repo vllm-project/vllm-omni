@@ -21,12 +21,12 @@ from vllm_omni.model_executor.models.yue2.runtime import Yue2ForCausalLM, Yue2Sc
 from vllm_omni.model_executor.models.yue2.yue2 import CODEC_OFFSET, MUSIC_END
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.request import OmniRequest
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
-from vllm_omni.worker_v2.staged_writes import StagedWrites
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.mtp_model_state import MTPState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.staged_writes import StagedWrites
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -176,6 +176,9 @@ def test_waiting_semantic_cfg_pair_releases_its_old_abc_slot(mocker, monkeypatch
     runner.model = mocker.Mock(spec=Yue2ForCausalLM)
     runner.model_state = object.__new__(Yue2ModelState)
     runner.model_state.model = runner.model
+    # Upstream DefaultModelState.add_request reads mm_prefix_ranges (None is
+    # the disabled-feature default; only mm-prefix-LM models build a dict).
+    runner.model_state.mm_prefix_ranges = None
     runner.model_state.intermediate_buffer = OmniIntermediateBuffer(4)
     runner.model_state._mtp_state = mocker.Mock(spec=MTPState)
     runner.model_state.rope_state = runner.model_state.prompt_embeds_state = None

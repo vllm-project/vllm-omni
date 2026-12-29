@@ -397,6 +397,7 @@ class HunyuanImage3Pipeline(
     _dit_modules: ClassVar[list[str]] = ["model"]
     _encoder_modules: ClassVar[list[str]] = ["vision_model"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    vae_autocast_dtype: ClassVar[torch.dtype] = torch.float16
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -1188,7 +1189,7 @@ class HunyuanImage3Pipeline(
         if image.ndim != 5:
             raise ValueError(f"Expected image tensor with 3/4/5 dims, got shape {tuple(image.shape)}.")
 
-        with torch.autocast(device_type=self.model.device.type, dtype=torch.float16, enabled=True):
+        with torch.autocast(device_type=self.model.device.type, dtype=self.vae_autocast_dtype, enabled=True):
             vae_encode_result = self.vae.encode(image)
             if isinstance(vae_encode_result, torch.Tensor):
                 latents = vae_encode_result
@@ -2525,7 +2526,13 @@ class HunyuanImage3Pipeline(
         sigma = None
         if get_forward_context().attention_sigma_schedule:
             sigma = denoise_sigma(state.step_index, scheduler.sigmas)
-        return request_denoise_progress(state.step_index, state.total_steps, timestep, sigma=sigma)
+        return request_denoise_progress(
+            state.step_index,
+            state.total_steps,
+            timestep,
+            sigma=sigma,
+            attention_schedule_trace=state.attention_schedule_trace,
+        )
 
     def step_scheduler(
         self,
@@ -2569,7 +2576,7 @@ class HunyuanImage3Pipeline(
         if hasattr(self.vae, "ffactor_temporal"):
             latents = latents.unsqueeze(2)
 
-        with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=True):
+        with torch.autocast(device_type=self.device.type, dtype=self.vae_autocast_dtype, enabled=True):
             image = self.vae.decode(latents, return_dict=False, generator=generator)[0]
         if hasattr(self.vae, "ffactor_temporal"):
             assert image.shape[2] == 1, "image should have shape [B, C, T, H, W] and T should be 1"
