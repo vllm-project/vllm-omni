@@ -8,7 +8,6 @@ from contextlib import contextmanager
 import torch
 import torch.distributed as dist
 
-from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -28,20 +27,11 @@ def sync_stage_errors(
     *,
     fatal_collective_error: type[BaseException] | None = None,
 ) -> Iterator[None]:
-    """Agree on local-stage failures before entering the next collective.
-
-    Every rank raises the same class: a non-retryable error takes precedence
-    over a rejected request, which takes precedence over OOM. A rejected
-    request (``OmniClientError``) stays a client error on every rank.
-    """
+    """Agree on local-stage failures before entering the next collective."""
     status = 0
     message = ""
-    client_error: OmniClientError | None = None
     try:
         yield
-    except OmniClientError as error:
-        status = 2
-        client_error = error
     except Exception as error:
         if isinstance(error, torch.OutOfMemoryError) or (
             isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
@@ -49,7 +39,8 @@ def sync_stage_errors(
             status = 1
             message = str(error)
         else:
-            status = 3
+            # A non-retryable error takes precedence over OOM on another rank.
+            status = 2
             message = f"{type(error).__name__}: {error}"
 
     status_tensor.fill_(status)
@@ -60,13 +51,9 @@ def sync_stage_errors(
         if fatal_collective_error is not None:
             raise fatal_collective_error(f"{stage} error synchronization failed") from error
         raise
-    if global_status == 3:
-        detail = message if status == 3 else "another rank failed"
-        raise RuntimeError(f"{stage} failed: {detail}")
     if global_status == 2:
-        if client_error is not None:
-            raise client_error
-        raise OmniClientError(f"{stage} failed: another rank rejected the request")
+        detail = message if status == 2 else "another rank failed"
+        raise RuntimeError(f"{stage} failed: {detail}")
     if global_status == 1:
         detail = message if status == 1 else "another rank ran out of memory"
         raise torch.OutOfMemoryError(f"{stage} failed: {detail}")

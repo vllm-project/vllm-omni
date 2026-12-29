@@ -353,31 +353,30 @@ class ViduS3VideoCodec(nn.Module):
         """
         group = self.stage_decode_group if self.stage_decode_group is not None else self.group
         size = 1 if group is None else dist.get_world_size(group)
-        z_scaled = self.from_latent(z)
-
         if size == 1:
-            return self.decode_local(z_scaled)
+            return self.decode_local(self.from_latent(z))
 
-        rank = dist.get_rank(group)
-        axis = -2 if z_scaled.size(-2) >= z_scaled.size(-1) else -1
-        total = z_scaled.size(axis)
-        halo = 4
-        if size >= 3 and total - 2 * halo >= size:
-            base, rem = divmod(total - 2 * halo, size)
-            widths = [base] * size
-            widths[0] += halo
-            widths[-1] += halo
-            for i in range(rem):
-                widths[1 + i % (size - 2)] += 1
-        else:
-            base, rem = divmod(total, size)
-            widths = [base + int(i < rem) for i in range(size)]
-        start = sum(widths[:rank])
-        left = max(0, start - halo)
-        end = min(total, start + widths[rank] + halo)
-        local = z_scaled.narrow(axis, left, end - left)
         guard = nullcontext if transport_guard is None else transport_guard
         with guard():
+            z_scaled = self.from_latent(z)
+            rank = dist.get_rank(group)
+            axis = -2 if z_scaled.size(-2) >= z_scaled.size(-1) else -1
+            total = z_scaled.size(axis)
+            halo = 4
+            if size >= 3 and total - 2 * halo >= size:
+                base, rem = divmod(total - 2 * halo, size)
+                widths = [base] * size
+                widths[0] += halo
+                widths[-1] += halo
+                for i in range(rem):
+                    widths[1 + i % (size - 2)] += 1
+            else:
+                base, rem = divmod(total, size)
+                widths = [base + int(i < rem) for i in range(size)]
+            start = sum(widths[:rank])
+            left = max(0, start - halo)
+            end = min(total, start + widths[rank] + halo)
+            local = z_scaled.narrow(axis, left, end - left)
             pixels = (
                 self.decode_local(local, cast_float=False)
                 if self.stage_decode_group is not None

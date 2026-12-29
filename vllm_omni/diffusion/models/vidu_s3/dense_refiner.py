@@ -188,15 +188,29 @@ class ViduS3DenseRefiner(nn.Module):
     def infer(self, request: ViduS3AvatarRefinerRequest | ViduS3EditingRefinerRequest) -> Tensor:
         avatar = self.task == "avatar"
         video = request.video_latent
+        prepared = request.upscaled_latent if isinstance(request, ViduS3AvatarRefinerRequest) else None
         channels = self.patch_embed[0].in_features
-        if video.ndim != 5 or video.shape[:2] != (1, channels):
-            raise ValueError(f"video_latent must have shape [1,{channels},T,h,w]")
-        frames, height, width = video.shape[2:]
         previous = self.previous_lr
-        first = previous is None
+        first = self.next_start == 0
         start, seed = request.latent_start, request.seed
         if start != self.next_start:
             raise ValueError(f"Expected latent_start={self.next_start}, got {start!r}")
+        if video is None:
+            if not avatar or prepared is None:
+                raise ValueError("video_latent may be omitted only for staged Avatar refinement with upscaled_latent")
+            if (
+                prepared.ndim != 5
+                or prepared.shape[:2] != (1, channels)
+                or prepared.shape[3] % 2
+                or prepared.shape[4] % 2
+            ):
+                raise ValueError(f"upscaled_latent must have shape [1,{channels},T,2*h,2*w]")
+            frames = prepared.shape[2] - int(not first)
+            height, width = prepared.shape[3] // 2, prepared.shape[4] // 2
+        else:
+            if video.ndim != 5 or video.shape[:2] != (1, channels):
+                raise ValueError(f"video_latent must have shape [1,{channels},T,h,w]")
+            frames, height, width = video.shape[2:]
         if avatar:
             body = frames - int(first)
             if not 1 <= body <= 3:
@@ -222,14 +236,17 @@ class ViduS3DenseRefiner(nn.Module):
             dac = dac.to(self.device, self.dtype)
             audio = dac if self.dac_tail is None else torch.cat((self.dac_tail, dac), dim=-1)
 
-        video = video.to(self.device, torch.float32)
-        prepared = request.upscaled_latent if isinstance(request, ViduS3AvatarRefinerRequest) else None
+        if video is not None:
+            video = video.to(self.device, torch.float32)
         first_new = start + int(avatar and first)
         noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
             if prepared is None:
                 if self.upscaler is None:
                     raise ValueError("Staged Avatar refinement requires an upscaled latent")
+                assert video is not None
+                if not first and previous is None:
+                    raise ValueError("Local upscaling requires previous_lr from the prior window")
                 window = video if previous is None else torch.cat((previous, video), dim=2)
                 state = self.upscaler(window)
             else:
@@ -255,7 +272,8 @@ class ViduS3DenseRefiner(nn.Module):
                 frame.copy_(0.5 * frame + 0.5 * noise)
             velocity = self.forward_with_positions(state, audio, self.prepare_positions(state, audio))
             new.sub_(0.5 * velocity[:, :, prefix:])
-        self.previous_lr = video[:, :, -1:].clone()
+        if self.upscaler is not None and video is not None:
+            self.previous_lr = video[:, :, -1:].clone()
         self.dac_tail = None if dac is None else dac[..., -2:].clone()
         self.next_start = start + frames
         return state if avatar and first else new
