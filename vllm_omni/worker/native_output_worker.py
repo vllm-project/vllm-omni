@@ -92,7 +92,11 @@ class NativeOutputWorker:
     @staticmethod
     def _materialize(output: AsyncModelRunnerOutput, plane: Any) -> Any:
         result = output.get_output()
-        plane.publish_output(result)
+        publish_inline = getattr(plane, "publish_output_inline", None)
+        if callable(publish_inline):
+            publish_inline(result)
+        else:
+            plane.publish_output(result)
         return result
 
     def submit(self, output: AsyncModelRunnerOutput, plane: Any) -> NativeAsyncOutput:

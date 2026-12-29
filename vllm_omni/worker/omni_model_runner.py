@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -71,6 +71,8 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _model_state_patch_lock = threading.RLock()
+_NP_INT64_MIN = np.iinfo(np.int64).min
+_NP_INT64_MAX = np.iinfo(np.int64).max
 
 
 def _runner_assisted_batch_descriptor(
@@ -331,6 +333,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             super().__init__(*args, **kwargs)
         self._validate_parallel_support()
         self._hidden_state_req_ids = set()
+        self._resumable_append_cache: dict[
+            str, tuple[int, int, tuple[Any, ...], list[int], tuple[list[int], ...], tuple[Any, Any]]
+        ] = {}
+        self._resumable_computed_highwater: dict[str, int] = {}
+        self._same_step_resumed_req_ids: set[str] = set()
+        self._same_step_resumed_matches: dict[
+            str, tuple[int, int, tuple[Any, ...], list[int], tuple[list[int], ...], tuple[Any, Any]]
+        ] = {}
         self._omni_data_plane = (
             OmniRunnerDataPlane(self.vllm_config, self.model_config)
             if uses_native_mrv2_data_plane(self.model_config)
@@ -348,16 +358,402 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 "Omni Model Runner V2 does not support prefill context parallelism; set prefill_context_parallel_size=1"
             )
 
-    @staged_writes.runner_context
-    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+    @staticmethod
+    def _resumable_sampling_signature(sp: Any) -> tuple[Any, ...] | None:
+        if sp is None:
+            return None
+        stop_ids = getattr(sp, "all_stop_token_ids", getattr(sp, "stop_token_ids", None))
+        if getattr(sp, "logits_processors", None):
+            return None
+        if getattr(sp, "extra_args", None):
+            return None
+        if getattr(sp, "logprobs", None) is not None or getattr(sp, "prompt_logprobs", None) is not None:
+            return None
+        if getattr(sp, "logprob_token_ids", None) or getattr(sp, "prompt_logprob_token_ids", None) is not None:
+            return None
+        if getattr(sp, "logit_bias", None) or getattr(sp, "bad_words_token_ids", None):
+            return None
+        if getattr(sp, "seed", None) is not None and getattr(sp, "temperature", 0.0) != 0.0:
+            return None
+        if (
+            getattr(sp, "thinking_token_budget", None) is not None
+            or getattr(sp, "structured_outputs", None) is not None
+        ):
+            return None
+        allowed = getattr(sp, "allowed_token_ids", None)
+        return (
+            getattr(sp, "temperature", None),
+            getattr(sp, "top_p", None),
+            getattr(sp, "top_k", None),
+            getattr(sp, "min_p", None),
+            getattr(sp, "repetition_penalty", None),
+            getattr(sp, "frequency_penalty", None),
+            getattr(sp, "presence_penalty", None),
+            getattr(sp, "seed", None),
+            getattr(sp, "max_tokens", None),
+            tuple(sorted(stop_ids)) if isinstance(stop_ids, set) else tuple(stop_ids or ()),
+            getattr(sp, "ignore_eos", None),
+            getattr(sp, "min_tokens", None),
+            tuple(sorted(allowed)) if isinstance(allowed, set) else tuple(allowed) if allowed else None,
+            getattr(sp, "output_kind", None),
+        )
+
+    def _can_use_resumable_append_fast_path(self, static_staged_writes: bool) -> bool:
+        if not static_staged_writes:
+            return False
+        model_state = getattr(self, "model_state", None)
+        if not isinstance(model_state, OmniModelState):
+            return False
+        sampler = getattr(self, "sampler", None)
+        if getattr(sampler, "trace_replay_state", None) is not None:
+            return False
+        if (
+            getattr(self, "adaptive_verification", None) is not None
+            or getattr(self, "speculator", None) is not None
+            or getattr(self, "pooling_runner", None) is not None
+            or getattr(self.req_states, "num_speculative_steps", 0) != 0
+            or getattr(getattr(self, "vllm_config", None), "kv_transfer_config", None) is not None
+            or callable(getattr(self.model, "apply_text_input_update", None))
+            or getattr(model_state, "prefix_caching", False)
+            or getattr(model_state, "prompt_embeds_state", None) is not None
+            or getattr(model_state, "_has_mtp", False)
+            or getattr(self.model, "uses_canvas_positions_for_duplex", False) is not True
+            or getattr(self, "pp_handler", None) is not None
+            or self.block_tables.redirect_writes_to_null_block
+            or not getattr(self, "is_last_pp_rank", True)
+        ):
+            return False
+        return True
+
+    def _resumable_duplex_identity(self, req: Any) -> tuple[Any, Any] | None:
+        """Limit prefix reuse to stable, uninterrupted native duplex sessions."""
+        if (
+            not getattr(req, "resumable", False)
+            or req.lora_request is not None
+            or req.mm_features
+            or getattr(req, "prompt_embeds", None) is not None
+            or getattr(req, "additional_information", None) is not None
+            or not self.model_state._is_duplex_data_plane_request(req)
+        ):
+            return None
+        duplex = req.model_intermediate_buffer["duplex"]
+        payload = duplex.get("payload")
+        window = duplex.get("stage0_window")
+        if (
+            not isinstance(payload, dict)
+            or payload.get("duplex_interruption") is True
+            or payload.get("interruption") is True
+            or duplex.get("stage0_reanchor") is not None
+            or (
+                isinstance(window, dict)
+                and (
+                    window.get("replace")
+                    or window.get("tail_rollback") is not None
+                    or window.get("replay_cut") is not None
+                )
+            )
+        ):
+            return None
+        return duplex.get("session_id"), duplex.get("epoch")
+
+    def _static_staged_writes_enabled(self) -> bool:
+        sampler = getattr(self, "sampler", None)
+        return (type(sampler) is Sampler or getattr(sampler, "omni_static_staged_writes", False)) and [
+            type(p) for p in getattr(sampler, "logits_processors", ())
+        ] == [LogitBiasState, PenaltiesState, BadWordsState]
+
+    def _matches_resumable_append_cache(
+        self, new_req_data: Any, *, pop_on_mismatch: bool = False
+    ) -> tuple[int, int, tuple[Any, ...], list[int], tuple[list[int], ...], tuple[Any, Any]] | None:
+        """Check whether ``new_req_data`` strictly extends its live cached resumable prefix."""
+        cache = getattr(self, "_resumable_append_cache", None)
+        if not cache:
+            return None
+        req_id = new_req_data.req_id
+        cached = cache.get(req_id)
+        if cached is None:
+            return None
+        cached_idx, prev_prefill_len, prev_sp_sig, prev_tokens, prev_blocks, identity = cached
+        req_index = self.req_states.req_id_to_index.get(req_id)
+        sampling_params = new_req_data.sampling_params
+        if (
+            req_index != cached_idx
+            or self._resumable_duplex_identity(new_req_data) != identity
+            or self._resumable_sampling_signature(sampling_params) != prev_sp_sig
+        ):
+            if pop_on_mismatch:
+                cache.pop(req_id, None)
+            return None
+        all_token_ids = new_req_data.prefill_token_ids
+        prompt_len = int(new_req_data.prompt_len)
+        prefill_len = len(all_token_ids)
+        num_computed = int(new_req_data.num_computed_tokens)
+        highwater = getattr(self, "_resumable_computed_highwater", None)
+        min_computed = int(self.req_states.num_computed_tokens_np[req_index])
+        if highwater:
+            min_computed = max(min_computed, int(highwater.get(req_id, 0)))
+        if (
+            prev_prefill_len <= 0
+            or prefill_len != prompt_len
+            or self.req_states.prefill_len.np[req_index] != prev_prefill_len
+            or not prev_prefill_len <= num_computed < prefill_len
+            or num_computed < min_computed
+            or all_token_ids[:prev_prefill_len] != prev_tokens
+        ):
+            if pop_on_mismatch:
+                cache.pop(req_id, None)
+                if highwater is not None:
+                    highwater.pop(req_id, None)
+            return None
+        return cached
+
+    def _same_step_resumable_preempted_ids(
+        self,
+        scheduler_output: SchedulerOutput,
+        preempted: set[str],
+        finished: set[str],
+        release_req_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> set[str]:
+        """Return leading parked duplex req_ids being resumed in-place in the same step.
+
+        When a duplex Stage-0 session parks at the end of a LISTEN unit and its
+        next chunk arrives before the next step, the scheduler lists ``req_id``
+        in both ``preempted_req_ids`` and ``scheduled_new_reqs``. Skipping the
+        redundant slot teardown lets ``add_requests`` update only the suffix in
+        place while preserving exact slot-cap safety (net slot delta = 0) and
+        full teardown for real KV preemptions or truly parked requests.
+        """
+        if not preempted or not scheduler_output.scheduled_new_reqs:
+            return set()
+        if getattr(scheduler_output, "total_num_scheduled_tokens", 0) <= 0:
+            return set()
+        if not getattr(self, "_resumable_append_cache", None):
+            return set()
+        checkpoint_ops = getattr(scheduler_output, "omni_checkpoint_ops", None)
+        if checkpoint_ops and any(op.op != "save" for op in checkpoint_ops):
+            return set()
+        if not self._can_use_resumable_append_fast_path(self._static_staged_writes_enabled()):
+            return set()
+        excluded = finished | release_req_ids if release_req_ids else finished
+        candidates = preempted - excluded
+        if not candidates:
+            return set()
+        reused: set[str] = set()
+        matches: dict[str, tuple[int, int, tuple[Any, ...], list[int], tuple[list[int], ...], tuple[Any, Any]]] = {}
+        for req in scheduler_output.scheduled_new_reqs:
+            if req.req_id in excluded:
+                break
+            matched = self._matches_resumable_append_cache(req)
+            if matched is None:
+                # add_requests() stops in-place reuse at the first non-resumable
+                # request and hands the remaining slice to super().add_requests(),
+                # which allocates fresh slots and requires prior teardown.
+                break
+            if req.req_id in candidates:
+                reused.add(req.req_id)
+                matches[req.req_id] = matched
+        self._same_step_resumed_matches = matches
+        return reused
+
+    def _teardown_same_step_resumed(
+        self,
+        scheduler_output: SchedulerOutput,
+        fallback_reqs: Sequence[Any] | None = None,
+        *,
+        pending_ids: set[str] | None = None,
+    ) -> None:
+        """Defensively tear down any same-step resumed slots before stock admission or on error."""
+        pending = getattr(self, "_same_step_resumed_req_ids", None)
+        if not pending:
+            return
+        if pending_ids is not None:
+            stale = pending & pending_ids
+        elif fallback_reqs:
+            stale = pending & {req.req_id for req in fallback_reqs}
+        else:
+            return
+        if not stale:
+            return
+        pending.difference_update(stale)
+        matches = getattr(self, "_same_step_resumed_matches", None)
+        if matches:
+            for req_id in stale:
+                matches.pop(req_id, None)
+        suspend_state = getattr(self.model_state, "on_request_preempted", None)
+        if callable(suspend_state):
+            for req_id in stale:
+                idx = self.req_states.req_id_to_index.get(req_id)
+                if idx is not None:
+                    suspend_state(req_id, idx)
+        cache = getattr(self, "_resumable_append_cache", None)
+        highwater = getattr(self, "_resumable_computed_highwater", None)
+        if cache is not None:
+            for req_id in stale:
+                cache.pop(req_id, None)
+                if highwater is not None:
+                    highwater.pop(req_id, None)
+        for req_id in stale:
+            idx = self.req_states.req_id_to_index.get(req_id)
+            if idx is not None:
+                self.model_state.remove_request(idx)
+        super().finish_requests(replace(scheduler_output, finished_req_ids=set(), preempted_req_ids=stale))
+
+    def _try_resumable_append_in_place(self, new_req_data: Any) -> bool:
+        """Validate the full prefix on CPU, then stage only changed token and block suffixes."""
+        req_id = new_req_data.req_id
+        matches = getattr(self, "_same_step_resumed_matches", None)
+        cached = matches.pop(req_id, None) if matches else None
+        if cached is not None:
+            # Sanitization in _prepare_request_admission can only alter out-of-vocab stop_token_ids.
+            if self._resumable_sampling_signature(new_req_data.sampling_params) != cached[2]:
+                cached = None
+        if cached is None:
+            cached = self._matches_resumable_append_cache(new_req_data, pop_on_mismatch=True)
+        if cached is None:
+            return False
+        cache = self._resumable_append_cache
+        req_index, prev_prefill_len, prev_sp_sig, prev_tokens, prev_blocks, identity = cached
+        sampling_params = new_req_data.sampling_params
+        all_token_ids = new_req_data.prefill_token_ids
+        prompt_len = int(new_req_data.prompt_len)
+        prefill_len = len(all_token_ids)
+        num_computed = int(new_req_data.num_computed_tokens)
+
+        self.model_state.remove_request(req_id)
+        self.draft_tokens_handler.discard(req_id)
+        self.req_states.max_seq_len[req_index] = prompt_len + sampling_params.max_tokens
+        self.req_states.prompt_len.np[req_index] = prompt_len
+        self.req_states.prefill_len.np[req_index] = prefill_len
+        self.req_states.total_len.stage_write_elem(req_index, prefill_len)
+        delta_tokens = all_token_ids[prev_prefill_len:]
+        self.req_states.all_token_ids.stage_write(req_index, prev_prefill_len, delta_tokens)
+        prev_tokens.extend(delta_tokens)
+        self.req_states.num_computed_prefill_tokens[req_index] = num_computed
+        self.req_states.num_computed_tokens_np[req_index] = num_computed
+        self.req_states.num_computed_tokens.stage_write_elem(req_index, num_computed)
+
+        self.model_state.add_request(req_index, new_req_data)
+        delta = self.model_state.get_mrope_position_delta(req_index)
+        if delta is not None:
+            self.kv_connector.record_mrope_position_delta(req_id, delta)
+
+        # Delta-append block IDs when the existing block prefix is unchanged.
+        new_block_ids = new_req_data.block_ids
+        num_groups = self.block_tables.num_kv_cache_groups
+        counts = self.block_tables.num_blocks.np
+        if len(new_block_ids) == num_groups == len(prev_blocks) and all(
+            counts[g, req_index] >= len(old) and new_block_ids[g][: len(old)] == old
+            for g, old in enumerate(prev_blocks)
+        ):
+            # Decode may have appended blocks beyond the last verified prefix.
+            suffixes = tuple(group[len(old) :] for group, old in zip(new_block_ids, prev_blocks, strict=True))
+            for g, old in enumerate(prev_blocks):
+                counts[g, req_index] = len(old)
+            if any(suffixes):
+                self.block_tables.append_block_ids(req_index, suffixes, overwrite=False)
+                for old, suffix in zip(prev_blocks, suffixes, strict=True):
+                    old.extend(suffix)
+        else:
+            self.block_tables.append_block_ids(req_index, new_block_ids, overwrite=True)
+            prev_blocks = tuple(list(g) for g in new_block_ids)
+
+        # Admission refreshes unseeded RNG, prompt-relative stop masks and penalty counts.
+        assert self.sampler is not None and self.prompt_logprobs_worker is not None
+        if not (
+            getattr(self, "_in_resumable_add_requests", False)
+            and self._try_skip_resumable_sampler_admission(req_index, prompt_len, sampling_params)
+        ):
+            self._resumable_sampler_full_dirty = True
+            self.sampler.add_request(req_index, sampling_params)
+            self.prompt_logprobs_worker.remove_request(req_id)
+            self.prompt_logprobs_worker.add_request(req_id, req_index, sampling_params)
+        cache[req_id] = (req_index, prefill_len, prev_sp_sig, prev_tokens, prev_blocks, identity)
+        return True
+
+    def _try_skip_resumable_sampler_admission(
+        self,
+        req_index: int,
+        prompt_len: int,
+        sampling_params: Any,
+    ) -> bool:
+        """Reuse unchanged sampler and prompt-logprobs slot state on a resumable append."""
+        sampler = self.sampler
+        base = sampler
+        while hasattr(base, "base_sampler"):
+            base = base.base_sampler
+        if type(base) is not Sampler or base.trace_replay_state is not None:
+            return False
+        if getattr(sampling_params, "min_tokens", 0) != 0:
+            return False
+        if base.penalties_state.use_penalty[req_index]:
+            return False
+        sampler_add = getattr(type(sampler), "add_request", None)
+        if sampler is not base and sampler_add not in (None, Sampler.add_request):
+            duplex_sampler = getattr(self.model, "_mrv2_duplex_sampler", None)
+            if sampler is not duplex_sampler:
+                return False
+        if sampling_params.seed is None:
+            base.sampling_states.seeds.np[req_index] = np.random.randint(_NP_INT64_MIN, _NP_INT64_MAX)
+            self._resumable_sampler_seeds_dirty = True
+        logit_bias = base.logits_processors[0]
+        if isinstance(logit_bias, LogitBiasState):
+            logit_bias.min_lens.np[req_index] = prompt_len
+            if logit_bias.num_stop_token_ids.np[req_index] > 0:
+                self._resumable_sampler_min_lens_dirty = True
+        duplex_sampler = getattr(self.model, "_mrv2_duplex_sampler", None)
+        mark_duplex_slot = getattr(duplex_sampler, "mark_native_duplex_slot", None)
+        if callable(mark_duplex_slot):
+            mark_duplex_slot(req_index, False)
+        return True
+
+    def _record_resumable_append_cache(self, new_reqs: Sequence[Any]) -> None:
+        cache = getattr(self, "_resumable_append_cache", None)
+        highwater = getattr(self, "_resumable_computed_highwater", None)
+        if cache is None:
+            cache = self._resumable_append_cache = {}
+        if highwater is None:
+            highwater = self._resumable_computed_highwater = {}
+        for new_req_data in new_reqs:
+            req_id = new_req_data.req_id
+            identity = self._resumable_duplex_identity(new_req_data)
+            if identity is None:
+                cache.pop(req_id, None)
+                highwater.pop(req_id, None)
+                continue
+            req_index = self.req_states.req_id_to_index.get(req_id)
+            sp_sig = self._resumable_sampling_signature(new_req_data.sampling_params)
+            if req_index is None or sp_sig is None or not new_req_data.prefill_token_ids:
+                cache.pop(req_id, None)
+                highwater.pop(req_id, None)
+                continue
+            cache[req_id] = (
+                req_index,
+                len(new_req_data.prefill_token_ids),
+                sp_sig,
+                list(new_req_data.prefill_token_ids),
+                tuple(list(g) for g in new_req_data.block_ids),
+                identity,
+            )
+            highwater[req_id] = max(
+                int(new_req_data.num_computed_tokens),
+                int(self.req_states.num_computed_tokens_np[req_index]),
+            )
+
+    def _remove_request(self, req_id: str) -> bool:
+        cache = getattr(self, "_resumable_append_cache", None)
+        if cache is not None:
+            cache.pop(req_id, None)
+        highwater = getattr(self, "_resumable_computed_highwater", None)
+        if highwater is not None:
+            highwater.pop(req_id, None)
+        return super()._remove_request(req_id)
+
+    def _prepare_request_admission(self, scheduler_output: SchedulerOutput) -> tuple[bool, bool] | None:
         # The upstream Sampler stages static parameters only in add_request.
         # With no new requests, its UVA snapshots remain valid and immutable.
         # Keep the upstream path for custom/speculative samplers, whose staged
         # writes may have a different lifecycle.
-        sampler = getattr(self, "sampler", None)
-        static_staged_writes = (type(sampler) is Sampler or getattr(sampler, "omni_static_staged_writes", False)) and [
-            type(p) for p in getattr(sampler, "logits_processors", ())
-        ] == [LogitBiasState, PenaltiesState, BadWordsState]
+        static_staged_writes = self._static_staged_writes_enabled()
         hidden_state_req_ids = self._hidden_state_req_ids
         if hidden_state_req_ids is None:
             # object.__new__-constructed runners (unit-test doubles) skip __init__.
@@ -366,8 +762,17 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             if getattr(request_data, "return_hidden_states", False):
                 hidden_state_req_ids.add(request_data.req_id)
         hidden_state_req_ids.difference_update(scheduler_output.finished_req_ids)
+        cache = getattr(self, "_resumable_append_cache", None)
+        checkpoint_ops = getattr(scheduler_output, "omni_checkpoint_ops", None)
+        has_non_save_checkpoint_ops = False
+        if checkpoint_ops:
+            for op in checkpoint_ops:
+                if op.op != "save":
+                    has_non_save_checkpoint_ops = True
+                    if cache:
+                        cache.pop(op.request_id, None)
         if not scheduler_output.scheduled_new_reqs and static_staged_writes:
-            return
+            return None
         if self._mm_rng_state is not None:
             for request_data in scheduler_output.scheduled_new_reqs:
                 self._mm_rng_state.add_request(request_data.req_id, request_data.mm_features)
@@ -386,8 +791,76 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     )
         # Custom processors may read request tokens in apply_staged_writes;
         # preserve upstream's request-state flush before their callback.
-        with self._staged_writes.deferred() if static_staged_writes else nullcontext():
-            super().add_requests(scheduler_output)
+        # Post-forward "save" checkpoints only snapshot GPU state after forward
+        # and do not mutate admission state; only non-save ops (e.g. restore)
+        # force stock admission.
+        can_fast = not has_non_save_checkpoint_ops and self._can_use_resumable_append_fast_path(static_staged_writes)
+        return static_staged_writes, can_fast
+
+    @staged_writes.runner_context
+    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        try:
+            admission = self._prepare_request_admission(scheduler_output)
+            if admission is None:
+                return
+            static_staged_writes, can_fast = admission
+            with self._staged_writes.deferred() if static_staged_writes else nullcontext():
+                if can_fast and scheduler_output.scheduled_new_reqs:
+                    # Keep sampler RNG draws in scheduler order. Stock admission flushes
+                    # all staged rows once, including any successful leading appends.
+                    new_reqs = scheduler_output.scheduled_new_reqs
+                    # Retain reused IDs until the entire staged batch commits:
+                    # a later row or the final flush can still fail.
+                    self._in_resumable_add_requests = True
+                    self._resumable_sampler_full_dirty = False
+                    self._resumable_sampler_seeds_dirty = False
+                    self._resumable_sampler_min_lens_dirty = False
+                    try:
+                        for i, req in enumerate(new_reqs):
+                            if not self._try_resumable_append_in_place(req):
+                                remaining = new_reqs[i:]
+                                self._teardown_same_step_resumed(scheduler_output, remaining)
+                                super().add_requests(
+                                    replace(scheduler_output, scheduled_new_reqs=remaining) if i else scheduler_output
+                                )
+                                self._record_resumable_append_cache(remaining)
+                                break
+                        else:
+                            self.req_states.apply_staged_writes()
+                            self.model_state.apply_staged_writes()
+                            assert self.sampler is not None
+                            if self._resumable_sampler_full_dirty:
+                                self.sampler.apply_staged_writes()
+                            elif self._resumable_sampler_seeds_dirty or self._resumable_sampler_min_lens_dirty:
+                                base = self.sampler
+                                while hasattr(base, "base_sampler"):
+                                    base = base.base_sampler
+                                if self._resumable_sampler_seeds_dirty:
+                                    base.sampling_states.seeds.copy_to_uva()
+                                if self._resumable_sampler_min_lens_dirty:
+                                    logit_bias = base.logits_processors[0]
+                                    if isinstance(logit_bias, LogitBiasState):
+                                        logit_bias.min_lens.copy_to_uva()
+                    finally:
+                        self._in_resumable_add_requests = False
+                        self._resumable_sampler_full_dirty = False
+                        self._resumable_sampler_seeds_dirty = False
+                        self._resumable_sampler_min_lens_dirty = False
+                else:
+                    self._teardown_same_step_resumed(scheduler_output, scheduler_output.scheduled_new_reqs)
+                    super().add_requests(scheduler_output)
+        except BaseException:
+            pending_same_step = getattr(self, "_same_step_resumed_req_ids", None)
+            if pending_same_step:
+                self._teardown_same_step_resumed(scheduler_output, pending_ids=set(pending_same_step))
+            raise
+        finally:
+            pending_same_step = getattr(self, "_same_step_resumed_req_ids", None)
+            if pending_same_step:
+                pending_same_step.clear()
+            matches = getattr(self, "_same_step_resumed_matches", None)
+            if matches:
+                matches.clear()
 
         apply_update = getattr(self.model, "apply_text_input_update", None)
         if callable(apply_update):
@@ -398,6 +871,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     apply_update(self.model_state.intermediate_buffer.buffers[req_idx], payload, replace=True)
 
     def shutdown(self) -> None:
+        cache = getattr(self, "_resumable_append_cache", None)
+        if cache is not None:
+            cache.clear()
+        pending_same_step = getattr(self, "_same_step_resumed_req_ids", None)
+        if pending_same_step:
+            pending_same_step.clear()
         if self._mm_rng_state is not None:
             self._mm_rng_state.clear()
         # Every owner must release its resources even if an earlier drain fails.
@@ -733,6 +1212,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             # Model-owned graphs must be recorded during the real capture.
             return result
 
+        capture_duplex = getattr(self.model, "capture_duplex_graphs", None)
+        if callable(capture_duplex):
+            free_before = torch.accelerator.get_memory_info(self.device)[0] if self.device.type == "cuda" else 0
+            capture_duplex()
+            if self.device.type == "cuda":
+                result += max(0, free_before - torch.accelerator.get_memory_info(self.device)[0])
         capture_first_frame = getattr(self.model, "capture_first_frame_graphs", None)
         if callable(capture_first_frame):
             capture_first_frame()
@@ -740,6 +1225,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if callable(capture_stream):
             sizes = [int(s) for s in self.model_state._get_mtp_capture_sizes()]
             capture_stream(sorted(set(sizes + [1])))
+        if self._kstep_frames > 1 and self.device.type == "cuda" and torch.version.hip is None:
+            from vllm_omni.worker.talker_cuda_graph import precapture_talker_kstep_graphs
+
+            free_before = torch.accelerator.get_memory_info(self.device)[0]
+            if precapture_talker_kstep_graphs(self):
+                result += max(0, free_before - torch.accelerator.get_memory_info(self.device)[0])
         return result
 
     def _capture_mtp_graphs(self, profile_only: bool) -> int:
@@ -1005,6 +1496,26 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         finally:
             narrow.restore()
 
+    def _try_run_talker_prefill_graph(
+        self,
+        model_inputs: dict[str, Any],
+        input_batch: InputBatch,
+    ) -> torch.Tensor | None:
+        from vllm.forward_context import get_forward_context
+
+        from vllm_omni.worker.talker_cuda_graph import run_cuda_talker_prefill_graph
+
+        return run_cuda_talker_prefill_graph(
+            forward_context=get_forward_context(),
+            model=self.model,
+            positions=model_inputs.get("positions"),
+            inputs_embeds=model_inputs.get("inputs_embeds"),
+            intermediate_tensors=model_inputs.get("intermediate_tensors"),
+            num_reqs=int(input_batch.num_reqs),
+            num_tokens=int(input_batch.num_tokens),
+            graph_owner=self,
+        )
+
     def _set_lora_inputs(self, input_batch: InputBatch) -> None:
         """Activate the step's adapters: one adapter id per scheduled token and one per logits row."""
         lora_inputs = self.lora_state.make_lora_inputs(
@@ -1123,6 +1634,21 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
         if not dummy_run:
             assert batch_req_state is not None
+            resumable_cache = getattr(self, "_resumable_append_cache", None)
+            if resumable_cache:
+                highwater = getattr(self, "_resumable_computed_highwater", None)
+                if highwater is None:
+                    highwater = self._resumable_computed_highwater = {}
+                for req_id, req_idx, n_sched in zip(
+                    batch_req_state.req_ids,
+                    batch_req_state.idx_mapping_np,
+                    batch_req_state.num_scheduled_tokens,
+                    strict=True,
+                ):
+                    if req_id in resumable_cache:
+                        next_end = int(self.req_states.num_computed_tokens_np[req_idx]) + int(n_sched)
+                        if next_end > highwater.get(req_id, 0):
+                            highwater[req_id] = next_end
             input_batch = self.prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
             if runner_assisted_request is not None:
                 # Preserve the uniform decode bound. Mixed graphs instead
@@ -1242,13 +1768,27 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
             expected_frames = self._kstep_frames
             if expected_frames and not any(is_warmup_request(req_id) for req_id in input_batch.req_ids):
-                cast(SupportsMRv2MultiFrameDecode, self.model).flush_cuda_kstep_feedback()
+                flush_for_reqs = getattr(self.model, "flush_cuda_kstep_feedback_for_requests", None)
+                if callable(flush_for_reqs):
+                    buffers = model_inputs.get("model_intermediate_buffer")
+                    if isinstance(buffers, list) and len(buffers) == len(input_batch.req_ids):
+                        flush_ids = [
+                            str(info.get("req_id") or info.get("request_id") or rid) if isinstance(info, dict) else rid
+                            for info, rid in zip(buffers, input_batch.req_ids, strict=True)
+                        ]
+                    else:
+                        flush_ids = input_batch.req_ids
+                    flush_for_reqs(flush_ids)
+                else:
+                    cast(SupportsMRv2MultiFrameDecode, self.model).flush_cuda_kstep_feedback()
                 kstep_extra = self._build_kstep_model_kwargs_extra(model_inputs, input_batch)
             if kstep_extra and scheduler_output.scheduled_spec_decode_tokens:
                 kstep_frames = talker_multiframe.applies(self.model, kstep_extra)
-                if kstep_frames != expected_frames:
+                scheduled_widths = {len(v) + 1 for v in scheduler_output.scheduled_spec_decode_tokens.values()}
+                expected_step_frames = next(iter(scheduled_widths)) if len(scheduled_widths) == 1 else expected_frames
+                if kstep_frames != expected_step_frames or kstep_frames > expected_frames:
                     raise RuntimeError(
-                        f"MiniCPM-o scheduled {expected_frames}-frame Talker drafts "
+                        f"MiniCPM-o scheduled {expected_step_frames}-frame Talker drafts "
                         "without an executable multi-frame decode batch"
                     )
 
@@ -1313,6 +1853,23 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     self.kv_connector.pre_forward(scheduler_output)
                     if kstep_frames > 1:
                         model_output = self._run_kstep_model_forward(model_inputs, kstep_frames, kstep_extra)
+                    elif (
+                        self._kstep_frames > 1
+                        and kstep_frames == 0
+                        and not dummy_run
+                        and not is_profile
+                        and not self.use_aux_hidden_state_outputs
+                        and not self.lora_config
+                        and getattr(self, "_talker_prefill_graph_cache", None)
+                        and (
+                            prefill_output := self._try_run_talker_prefill_graph(
+                                model_inputs,
+                                input_batch,
+                            )
+                        )
+                        is not None
+                    ):
+                        model_output = prefill_output
                     elif batch_desc.cg_mode == CUDAGraphMode.PIECEWISE:
                         assert self.cudagraph_manager is not None
                         model_output = self.cudagraph_manager.run_pw_graph(
@@ -1431,6 +1988,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     # ------------------------------------------------------------------
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
+        self._same_step_resumed_req_ids = set()
+        self._same_step_resumed_matches = {}
         lifecycle_hook = getattr(type(self.model_state), "get_request_lifecycle", None)
         lifecycle = lifecycle_hook(self.model_state, scheduler_output) if lifecycle_hook is not None else None
         if lifecycle is not None and lifecycle.reset_req_ids:
@@ -1460,18 +2019,36 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if finished and callable(finish_state):
             finish_state(finished)
         preempted = scheduler_output.preempted_req_ids
+        release_req_ids = lifecycle.release_req_ids if lifecycle is not None else frozenset()
+        same_step_resumed = (
+            self._same_step_resumable_preempted_ids(scheduler_output, preempted, finished, release_req_ids)
+            if preempted
+            else set()
+        )
+        effective_preempted = preempted - same_step_resumed if same_step_resumed else preempted
         suspend_state = getattr(self.model_state, "on_request_preempted", None)
-        if preempted and callable(suspend_state):
-            for req_id in preempted - finished:
+        if effective_preempted and callable(suspend_state):
+            for req_id in effective_preempted - finished:
                 idx = self.req_states.req_id_to_index.get(req_id)
                 if idx is not None:
                     suspend_state(req_id, idx)
-        all_done = finished | preempted if preempted else finished
+        all_done = finished | effective_preempted if effective_preempted else finished
+        cache = getattr(self, "_resumable_append_cache", None)
+        highwater = getattr(self, "_resumable_computed_highwater", None)
+        if cache is not None:
+            for req_id in all_done:
+                cache.pop(req_id, None)
+                if highwater is not None:
+                    highwater.pop(req_id, None)
         for req_id in all_done:
             idx = self.req_states.req_id_to_index.get(req_id)
             if idx is not None:
                 self.model_state.remove_request(idx)
-        super().finish_requests(scheduler_output)
+        super_output = (
+            replace(scheduler_output, preempted_req_ids=effective_preempted) if same_step_resumed else scheduler_output
+        )
+        super().finish_requests(super_output)
         if lifecycle is not None:
             for req_id in sorted(lifecycle.release_req_ids - all_done):
                 self._remove_request(req_id)
+        self._same_step_resumed_req_ids = same_step_resumed

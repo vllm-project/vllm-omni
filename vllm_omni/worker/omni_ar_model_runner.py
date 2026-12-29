@@ -14,7 +14,8 @@ Extends ``OmniGPUModelRunner`` with:
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Callable, Iterator
+from collections import UserList
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -22,6 +23,7 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+from torch.utils._pytree import tree_flatten, tree_map_only, tree_unflatten
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     get_ep_all2all_manager,
@@ -37,14 +39,20 @@ from vllm.v1.worker.workspace import use_workspace_lane
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.data_entry_keys import (
+    _DTYPE_TO_NAME,
+    _IMMUTABLE_CPU_TENSORS,
+    _NESTED_KEYS,
     SHARED_SINGLETON_PAYLOAD_KEYS,
     OmniPayload,
+    _engine_payload_classes,
+    _serialize_tensor_entry,
     flatten_payload,
 )
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
 from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async_output
+from vllm_omni.engine import AdditionalInformationPayload
 from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDecode
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
@@ -60,6 +68,7 @@ from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 _ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT = 64
+_IMMUTABLE_POOLER_SCALARS = (int, float, bool, str, bytes, type(None))
 _SPARSE_AUDIO_PROTOCOL_KEYS = frozenset({"meta.req_id", "meta.sparse_audio"})
 _PREPROCESS_FAILURE_FALLBACK = "Model preprocess failed for this request"
 # Per-request last-layer hidden states for opted-in requests ride the
@@ -70,12 +79,24 @@ _PREPROCESS_FAILURE_FALLBACK = "Model preprocess failed for this request"
 TEACHER_HIDDEN_STATES_KEY = "teacher_hidden_states"
 
 
-def _copy_mm_to_snapshot_slot(value: Any, slot: dict[tuple[Any, ...], torch.Tensor], path: tuple[Any, ...] = ()) -> Any:
+def _copy_mm_to_snapshot_slot(
+    value: Any,
+    slot: dict[tuple[Any, ...], torch.Tensor],
+    path: tuple[Any, ...] = (),
+    *,
+    cuda_only: bool = False,
+) -> Any:
     if not path and isinstance(value, dict):
-        packed = pack_output_snapshot(value, slot, max_buckets=_ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT)
+        packed = pack_output_snapshot(
+            value, slot, max_buckets=_ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT, cuda_only=cuda_only
+        )
         if packed is not None:
             return packed
     if isinstance(value, torch.Tensor):
+        if cuda_only and value.device.type == "cpu":
+            return value.detach() if value.requires_grad else value
+        if value.layout != torch.strided or value.is_quantized:
+            return value.detach().clone()
         bucket_key = path + (tuple(value.shape), value.dtype, value.device)
         cached = slot.get(bucket_key)
         if cached is None:
@@ -83,24 +104,55 @@ def _copy_mm_to_snapshot_slot(value: Any, slot: dict[tuple[Any, ...], torch.Tens
                 return value.detach().clone()
             cached = torch.empty_like(value)
             slot[bucket_key] = cached
-        cached.copy_(value)
+        cached.copy_(value.detach())
         return cached
-    if isinstance(value, dict):
-        return {key: _copy_mm_to_snapshot_slot(item, slot, path + (key,)) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_copy_mm_to_snapshot_slot(item, slot, path + (index,)) for index, item in enumerate(value)]
+    if isinstance(value, Mapping):
+        return {
+            key: _copy_mm_to_snapshot_slot(item, slot, path + (key,), cuda_only=cuda_only)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, UserList)):
+        return [
+            _copy_mm_to_snapshot_slot(item, slot, path + (index,), cuda_only=cuda_only)
+            for index, item in enumerate(value)
+        ]
     if isinstance(value, tuple):
-        return tuple(_copy_mm_to_snapshot_slot(item, slot, path + (index,)) for index, item in enumerate(value))
+        return tuple(
+            _copy_mm_to_snapshot_slot(item, slot, path + (index,), cuda_only=cuda_only)
+            for index, item in enumerate(value)
+        )
+    if type(value) not in _IMMUTABLE_POOLER_SCALARS:
+        leaves, spec = tree_flatten(value)
+        if not spec.is_leaf():
+            return tree_unflatten(
+                [
+                    _copy_mm_to_snapshot_slot(item, slot, path + (i,), cuda_only=cuda_only)
+                    for i, item in enumerate(leaves)
+                ],
+                spec,
+            )
     return value
 
 
-def _has_cuda_tensor(value: Any) -> bool:
+def _has_device_tensor(value: Any) -> bool:
+    """Detect leaves needing a device snapshot, including registered pytrees."""
     if isinstance(value, torch.Tensor):
-        return value.device.type == "cuda"
+        return value.device.type != "cpu"
     if isinstance(value, dict):
-        return any(_has_cuda_tensor(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_has_cuda_tensor(item) for item in value)
+        items = value.values()
+    elif isinstance(value, (list, tuple, UserList)):
+        items = value
+    elif type(value) in _IMMUTABLE_POOLER_SCALARS:
+        return False
+    elif isinstance(value, Mapping):
+        items = value.values()
+    else:
+        items, spec = tree_flatten(value)
+        if spec.is_leaf():
+            return False
+    for item in items:
+        if _has_device_tensor(item):
+            return True
     return False
 
 
@@ -339,6 +391,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 flush_pending_metadata(state.input_batch.req_ids)
         if not dummy_run and isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput)):
             output = self._finalize_runner_output(output, idle=not scheduler_output.total_num_scheduled_tokens)
+        elif not dummy_run and not is_profile and state is not None and state is not previous_state:
+            # Only a new forward owns this work. Keep it local to this call:
+            # failed/idle forwards may never be followed by sample_tokens().
+            buffers = getattr(scheduler_output, "duplex_lookahead_buffers", None)
+            if buffers:
+                run_lookahead = getattr(self.model, "run_duplex_shadow_lookahead", None)
+                if callable(run_lookahead):
+                    run_lookahead(buffers)
         return output
 
     @torch.inference_mode()
@@ -630,6 +690,31 @@ class OmniARModelRunner(OmniGPUModelRunner):
             finalize_multimodal = frame_hook(input_batch)
         taker_fn = getattr(self.kv_connector, "transfer_results_taker", None)
         take_kv_transfer_results = taker_fn() if callable(taker_fn) else None
+        preserves_owned_snapshot = (
+            finalize_multimodal is None or getattr(finalize_multimodal, "_preserves_owned_snapshot", False) is True
+        )
+        partition_async_payload = async_chunk and stage_sends_async_output(self.model_config)
+        read_only_immutable_inter_stage = (
+            async_chunk
+            and preserves_owned_snapshot
+            and finalize_pooler_payload is None
+            and getattr(self.model_config, "pooling_output_decoder", None) is None
+        )
+        preserialize_pooler_output = (
+            read_only_immutable_inter_stage
+            and not partition_async_payload
+            and not client_output_keys
+            and engine_output_type != "text"
+            and streaming_audio is None
+            and prefix_cache_rewrite is None
+            and mooncake_rewrite is None
+            and draft_inputs is None
+            and self.speculative_config is None
+            and not (
+                getattr(self, "_omni_data_plane", None) is not None
+                and bool(getattr(self._omni_data_plane, "_can_send", False))
+            )
+        )
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
@@ -645,7 +730,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # Connector senders drop the orchestrator pooler. Stage 0 still
             # partitions latent off the client channel and publishes it once
             # through pooling_output for llm2tts.
-            partition_async_payload=async_chunk and stage_sends_async_output(self.model_config),
+            partition_async_payload=partition_async_payload,
+            read_only_immutable_inter_stage=read_only_immutable_inter_stage,
+            preserialize_pooler_output=preserialize_pooler_output,
             defer_full_payload_d2h=defer_full_payload_d2h,
             client_output_keys=client_output_keys,
             finalize_output=finalize_output,
@@ -885,6 +972,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return slices or None
 
     def _retain_multimodal_outputs(self, outputs: dict[str, Any]) -> dict[str, Any]:
+        self._last_multimodal_snapshot_slot = None
         if not bool(getattr(self.model_config, "async_chunk", False)) or not outputs:
             return outputs
         if getattr(self.model, "mm_outputs_fresh_per_step", False):
@@ -896,17 +984,22 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # the output copy stream. Repacking it would add a second GPU copy.
         if isinstance(outputs, PackedOutputSnapshot):
             return outputs
+        cpu_immutable = getattr(self.model, "mm_cpu_outputs_immutable", False)
+        if callable(cpu_immutable):
+            cpu_immutable = cpu_immutable(outputs)
+        has_device = _has_device_tensor(outputs)
+        if cpu_immutable and not has_device:
+            return outputs
         slot_index = self._async_mm_snapshot_cursor
         if self._async_mm_snapshot_pending[slot_index]:
             raise RuntimeError("Async multimodal snapshot ring exhausted before sample_tokens().")
         event = self._async_mm_snapshot_events[slot_index]
         if event is not None:
             self.main_stream.wait_event(event)
-        if _has_cuda_tensor(outputs):
-            with torch.cuda.stream(self.main_stream):
-                snapshot = _copy_mm_to_snapshot_slot(outputs, self._async_mm_snapshot_slots[slot_index])
-        else:
-            snapshot = _copy_mm_to_snapshot_slot(outputs, self._async_mm_snapshot_slots[slot_index])
+        with self.main_stream if has_device else nullcontext():
+            snapshot = _copy_mm_to_snapshot_slot(
+                outputs, self._async_mm_snapshot_slots[slot_index], cuda_only=cpu_immutable
+            )
         self._async_mm_snapshot_pending[slot_index] = True
         self._last_multimodal_snapshot_slot = slot_index
         self._async_mm_snapshot_cursor = (slot_index + 1) % len(self._async_mm_snapshot_slots)
@@ -987,7 +1080,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
         engine_output_type: str = "audio",
         finalize_pooler_payload: Any | None = None,
         client_output_keys: tuple[str, ...] = (),
-    ) -> tuple[list[dict[str, Any] | None] | None, list[dict[str, Any] | None] | None]:
+        *,
+        owned_snapshot: bool = False,
+        read_only_inter_stage: bool = False,
+        read_only_immutable_inter_stage: bool = False,
+        preserialize_inter_stage: bool = False,
+    ) -> tuple[list[Any | None] | None, list[dict[str, Any] | None] | None]:
         """Build async-chunk payloads without materializing hidden on CPU.
 
         ``client_output_keys`` are model-declared flattened keys copied onto
@@ -996,6 +1094,25 @@ class OmniARModelRunner(OmniGPUModelRunner):
         """
         if not mm_outputs:
             return None, None
+
+        if finalize_pooler_payload is None:
+            fused = _build_async_chunk_outputs_fused(
+                mm_outputs,
+                query_start_loc_np,
+                num_scheduled_tokens,
+                num_reqs,
+                total_tokens,
+                padded_total_tokens,
+                req_ids,
+                engine_output_type,
+                client_output_keys,
+                owned_snapshot=owned_snapshot,
+                read_only_inter_stage=read_only_inter_stage,
+                read_only_immutable_inter_stage=read_only_immutable_inter_stage,
+                preserialize_inter_stage=preserialize_inter_stage,
+            )
+            if fused is not None:
+                return fused
 
         rows = _iter_pooler_payloads(
             mm_outputs,
@@ -1006,6 +1123,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             padded_total_tokens,
             req_ids,
             engine_output_type,
+            owned_snapshot=owned_snapshot,
         )
         inter_stage_list: list[dict[str, Any] | None] = []
         client_mm_list: list[dict[str, Any] | None] = []
@@ -1098,17 +1216,22 @@ def _async_copy_tensor(
     *,
     copy_stream: torch.cuda.Stream | None = None,
     pin_memory: bool | None = None,
+    preserve_immutable: bool = False,
 ) -> torch.Tensor:
+    if preserve_immutable and id(x) in _IMMUTABLE_CPU_TENSORS:
+        return x
     x = x.detach()
     if x.device.type == "cpu":
         return x.clone()
+    if x.layout != torch.strided or x.is_quantized:
+        return x.cpu()
     if pin_memory is None:
         pin_memory = PIN_MEMORY
     cpu = torch.empty_like(x, device="cpu", pin_memory=pin_memory)
     cpu.copy_(x, non_blocking=pin_memory)
     if pin_memory:
         if copy_stream is None:
-            copy_stream = torch.cuda.current_stream()
+            copy_stream = torch.accelerator.current_stream(x.device)
         x.record_stream(copy_stream)
     return cpu
 
@@ -1118,26 +1241,31 @@ def _async_copy_mm_value(
     *,
     copy_stream: torch.cuda.Stream | None = None,
     pin_memory: bool | None = None,
+    preserve_immutable: bool = False,
 ) -> Any:
     if isinstance(value, torch.Tensor):
         return _async_copy_tensor(
             value,
             copy_stream=copy_stream,
             pin_memory=pin_memory,
+            preserve_immutable=preserve_immutable,
         )
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         return {
             key: _async_copy_mm_value(
                 val,
                 copy_stream=copy_stream,
                 pin_memory=pin_memory,
+                preserve_immutable=preserve_immutable,
             )
             for key, val in value.items()
         }
-    if isinstance(value, list):
+    if isinstance(value, (list, UserList)):
         if len(value) > 1 and isinstance(value[0], torch.Tensor) and value[0].device.type == "cpu":
             first = value[0]
             if all(val is first for val in value):
+                if preserve_immutable and id(first) in _IMMUTABLE_CPU_TENSORS:
+                    return list(value)
                 # One shared per-step host tensor (e.g. every request's sample
                 # rate): one copy serves all entries.
                 return [_async_copy_tensor(first)] * len(value)
@@ -1146,6 +1274,7 @@ def _async_copy_mm_value(
                 val,
                 copy_stream=copy_stream,
                 pin_memory=pin_memory,
+                preserve_immutable=preserve_immutable,
             )
             for val in value
         ]
@@ -1155,9 +1284,25 @@ def _async_copy_mm_value(
                 val,
                 copy_stream=copy_stream,
                 pin_memory=pin_memory,
+                preserve_immutable=preserve_immutable,
             )
             for val in value
         )
+    if type(value) not in _IMMUTABLE_POOLER_SCALARS:
+        leaves, spec = tree_flatten(value)
+        if not spec.is_leaf():
+            return tree_unflatten(
+                [
+                    _async_copy_mm_value(
+                        item,
+                        copy_stream=copy_stream,
+                        pin_memory=pin_memory,
+                        preserve_immutable=preserve_immutable,
+                    )
+                    for item in leaves
+                ],
+                spec,
+            )
     return value
 
 
@@ -1166,6 +1311,7 @@ def _async_copy_mm(
     *,
     copy_stream: torch.cuda.Stream | None = None,
     pin_memory: bool | None = None,
+    preserve_immutable: bool = False,
 ) -> dict[str, Any]:
     """Non-blocking D2H copy of multimodal output tensors."""
     if not mm_outputs:
@@ -1174,13 +1320,16 @@ def _async_copy_mm(
         if mm_outputs.producer_event is not None:
             mm_outputs.producer_event.wait(copy_stream)
         return mm_outputs.copy_to_cpu(
-            lambda tensor: _async_copy_tensor(tensor, copy_stream=copy_stream, pin_memory=pin_memory)
+            lambda tensor: _async_copy_tensor(tensor, copy_stream=copy_stream, pin_memory=pin_memory),
+            own_borrowed_cpu=True,
+            preserve_immutable=preserve_immutable,
         )
     return {
         key: _async_copy_mm_value(
             value,
             copy_stream=copy_stream,
             pin_memory=pin_memory,
+            preserve_immutable=preserve_immutable,
         )
         for key, value in mm_outputs.items()
     }
@@ -1225,7 +1374,9 @@ class _OwnedTensorTracker:
         return True
 
     def claim(self, tensor: torch.Tensor, *, source_id: int | None = None) -> torch.Tensor:
-        """Return ``tensor`` if unaliased, otherwise an owned clone."""
+        """Clone model constants and aliased tensors before giving a request writable storage."""
+        if id(tensor) in _IMMUTABLE_CPU_TENSORS:
+            return tensor.clone()
         numel = tensor.numel()
         if numel == 0:
             key = id(tensor) if source_id is None else source_id
@@ -1301,6 +1452,257 @@ def _filter_aligned_pooler_lists(
                 continue
         filtered[key] = value
     return filtered
+
+
+def _build_async_chunk_outputs_fused(
+    mm_outputs: dict[str, Any],
+    query_start_loc_np: np.ndarray,
+    num_output_rows: np.ndarray,
+    num_reqs: int,
+    total_tokens: int,
+    padded_total_tokens: int | None,
+    req_ids: list[str] | None,
+    engine_output_type: str,
+    client_output_keys: tuple[str, ...],
+    *,
+    owned_snapshot: bool,
+    read_only_inter_stage: bool,
+    read_only_immutable_inter_stage: bool = False,
+    preserialize_inter_stage: bool = False,
+) -> tuple[list[Any | None] | None, list[dict[str, Any] | None] | None] | None:
+    """Batch-precompiled flatten + slice + partition for async-chunk outputs.
+
+    Avoids per-request ``flatten_payload`` / ``partition_flat_payload`` / recursive
+    ``_slice_pooler_value`` traversal when nested containers are batch-level dicts.
+    Returns ``None`` to fall back to the generic path if any nested key holds a
+    per-request dict list.
+    """
+    # A row-local dict only becomes flattenable after selecting its list entry.
+    if any(key in _NESTED_KEYS and not isinstance(value, dict) for key, value in mm_outputs.items()):
+        return None
+    hidden = mm_outputs.get("hidden_states")
+    if isinstance(hidden, dict) and "layers" in hidden and not isinstance(hidden["layers"], dict):
+        return None
+    sparse_index = resolve_sparse_mm_routing(engine_output_type=engine_output_type, multimodal_outputs=mm_outputs)
+    expected = num_reqs if sparse_index is None else len(sparse_index)
+    if not expected or not num_reqs:
+        return None, None
+    suppress_hidden_audio_fallback = engine_output_type == "audio" and (
+        sparse_index is not None or any(key in _AUDIO_PAYLOAD_KEYS for key in mm_outputs)
+    )
+    fields = _filter_aligned_pooler_lists(mm_outputs, expected, sparse=sparse_index is not None)
+    if not fields:
+        return None, None
+
+    flat = flatten_payload(fields)
+    inter_fields, client_fields = partition_flat_payload(flat, client_output_keys)
+    has_any_inter = bool(inter_fields)
+    has_any_client = bool(client_fields)
+    # Broadcast singletons have no request-local ownership even in a packed snapshot.
+    disjoint_singletons = owned_snapshot and SHARED_SINGLETON_PAYLOAD_KEYS.isdisjoint(flat)
+    read_only_inter_stage = read_only_inter_stage and disjoint_singletons
+    read_only_immutable_inter_stage = read_only_immutable_inter_stage and disjoint_singletons
+    if (
+        preserialize_inter_stage
+        and disjoint_singletons
+        and sparse_index is None
+        and not client_output_keys
+        and not has_any_client
+        and not suppress_hidden_audio_fallback
+    ):
+        if not has_any_inter:
+            return None, None
+        entry_cls, payload_cls = _engine_payload_classes()
+        immutable = _IMMUTABLE_CPU_TENSORS
+        pre_specs: list[tuple[str, Any, int]] = []
+        for flat_key, value in flat.items():
+            if flat_key not in inter_fields:
+                continue
+            kind = 2
+            spec_val: Any = value
+            if type(value) is list and len(value) == expected:
+                first = value[0]
+                first_t = type(first)
+                if first_t in _IMMUTABLE_POOLER_SCALARS and all(
+                    type(item) in _IMMUTABLE_POOLER_SCALARS for item in value
+                ):
+                    kind = 0
+                elif first_t is torch.Tensor and all(type(item) is torch.Tensor for item in value):
+                    first_const = immutable.get(id(first))
+                    if first_const is not None and all(item is first for item in value):
+                        kind = 4
+                        spec_val = (first_const.data, first_const.shape, first_const.dtype)
+                    elif first_const is not None and all(id(item) in immutable for item in value):
+                        kind = 3
+                    else:
+                        kind = 1
+            elif (
+                type(value) is torch.Tensor
+                and value.device.type == "cpu"
+                and value.layout == torch.strided
+                and value.dtype in _DTYPE_TO_NAME
+                and value.ndim >= 2
+                and value.shape[0] in (total_tokens, padded_total_tokens)
+                and value.is_contiguous()
+                and not value.requires_grad
+                and not value.is_neg()
+                and value.numel() > 1
+            ):
+                kind = 5
+                spec_val = (
+                    memoryview(value.reshape(-1).view(torch.uint8).numpy()),
+                    value.numel() // value.shape[0] * value.element_size(),
+                    list(value.shape[1:]),
+                    _DTYPE_TO_NAME[value.dtype],
+                    value.shape[0],
+                )
+            pre_specs.append((flat_key, spec_val, kind))
+        preser_list: list[Any | None] = []
+        for i in range(num_reqs):
+            start = int(query_start_loc_np[i])
+            end = start + int(num_output_rows[i])
+            entries: dict[str, Any] = {}
+            for flat_key, spec_val, kind in pre_specs:
+                if kind == 4:
+                    c_data, c_shape, c_dtype = spec_val
+                    entries[flat_key] = entry_cls(
+                        tensor_data=c_data,
+                        tensor_shape=list(c_shape),
+                        tensor_dtype=c_dtype,
+                    )
+                elif kind == 0:
+                    val = spec_val[i]
+                    if val is not None:
+                        entries[flat_key] = entry_cls(scalar_data=val)
+                elif kind == 3:
+                    constant = immutable[id(spec_val[i])]
+                    entries[flat_key] = entry_cls(
+                        tensor_data=constant.data,
+                        tensor_shape=list(constant.shape),
+                        tensor_dtype=constant.dtype,
+                    )
+                elif kind == 1:
+                    entries[flat_key] = _serialize_tensor_entry(spec_val[i], entry_cls)
+                elif kind == 5:
+                    raw_mv, row_bytes, tail_shape, dtype_name, max_rows = spec_val
+                    c_start, c_end, _ = slice(start, end).indices(max_rows)
+                    n_rows = max(0, c_end - c_start)
+                    entries[flat_key] = entry_cls(
+                        tensor_data=bytes(raw_mv[c_start * row_bytes : c_end * row_bytes]) if n_rows else b"",
+                        tensor_shape=[n_rows, *tail_shape],
+                        tensor_dtype=dtype_name,
+                    )
+                else:
+                    sliced = _slice_pooler_value(
+                        spec_val,
+                        req_index=i,
+                        start=start,
+                        end=end,
+                        total_tokens=total_tokens,
+                        padded_total_tokens=padded_total_tokens,
+                        owned_snapshot=False,
+                        owned_tensors=None,
+                    )
+                    if isinstance(sliced, torch.Tensor):
+                        entries[flat_key] = _serialize_tensor_entry(sliced, entry_cls)
+                    elif isinstance(sliced, list):
+                        entries[flat_key] = entry_cls(list_data=sliced)
+                    elif sliced is not None:
+                        entries[flat_key] = entry_cls(scalar_data=sliced)
+            if not entries:
+                # A present dictionary of None values still triggers scheduler
+                # emission and pooling completion before wire serialization.
+                return None
+            preser_list.append(payload_cls(entries=entries))
+        return preser_list, None
+    flat_specs: list[tuple[str, Any, bool, bool, bool, int]] = []
+    needs_tracker = has_any_client
+    for flat_key, value in flat.items():
+        to_inter, to_client = flat_key in inter_fields, flat_key in client_fields
+        is_audio = flat_key in _AUDIO_PAYLOAD_KEYS
+        kind = 2
+        if type(value) is list and len(value) == expected:
+            first_t = type(value[0])
+            if first_t in _IMMUTABLE_POOLER_SCALARS and all(type(item) in _IMMUTABLE_POOLER_SCALARS for item in value):
+                kind = 0
+            elif first_t is torch.Tensor and all(type(item) is torch.Tensor for item in value):
+                if not to_client and (
+                    read_only_inter_stage
+                    or (read_only_immutable_inter_stage and all(id(item) in _IMMUTABLE_CPU_TENSORS for item in value))
+                ):
+                    kind = 3
+                else:
+                    kind = 1
+        if kind in (1, 2) and not read_only_inter_stage:
+            needs_tracker = True
+        flat_specs.append((flat_key, value, to_inter, to_client, is_audio, kind))
+
+    owned_tensors = _OwnedTensorTracker() if (owned_snapshot and num_reqs > 1 and needs_tracker) else None
+    inter_stage_list: list[dict[str, Any] | None] = [None] * num_reqs
+    client_mm_list: list[dict[str, Any] | None] = [None] * num_reqs
+    any_inter = False
+    any_client = False
+
+    for i in range(num_reqs):
+        if sparse_index is None:
+            list_idx = i
+        elif req_ids is None or i >= len(req_ids) or req_ids[i] not in sparse_index:
+            continue
+        else:
+            list_idx = sparse_index[req_ids[i]]
+        start = int(query_start_loc_np[i])
+        end = start + int(num_output_rows[i])
+        inter_d: dict[str, Any] | None = {} if has_any_inter else None
+        client_d: dict[str, Any] | None = {} if has_any_client else None
+        has_audio_payload = False
+        for flat_key, value, to_inter, to_client, is_audio, kind in flat_specs:
+            if kind == 0 or kind == 3:
+                sliced = value[list_idx]
+            elif kind == 1:
+                tensor = value[list_idx]
+                if (
+                    read_only_inter_stage or (read_only_immutable_inter_stage and id(tensor) in _IMMUTABLE_CPU_TENSORS)
+                ) and not to_client:
+                    sliced = tensor
+                elif owned_tensors is not None:
+                    sliced = owned_tensors.claim(tensor)
+                elif owned_snapshot and id(tensor) not in _IMMUTABLE_CPU_TENSORS:
+                    sliced = tensor
+                else:
+                    sliced = tensor.clone()
+            else:
+                sliced = _slice_pooler_value(
+                    value,
+                    req_index=list_idx,
+                    start=start,
+                    end=end,
+                    total_tokens=total_tokens,
+                    padded_total_tokens=padded_total_tokens,
+                    owned_snapshot=owned_snapshot,
+                    owned_tensors=owned_tensors,
+                )
+            if suppress_hidden_audio_fallback and is_audio:
+                if isinstance(sliced, torch.Tensor):
+                    has_audio_payload = True
+                elif sliced is None:
+                    continue
+            if to_inter and inter_d is not None:
+                inter_d[flat_key] = sliced
+            if to_client and client_d is not None:
+                client_d[flat_key] = sliced
+        if suppress_hidden_audio_fallback and not has_audio_payload:
+            if inter_d is not None:
+                inter_d.pop("hidden", None)
+            if client_d is not None:
+                client_d.pop("hidden", None)
+        if inter_d:
+            inter_stage_list[i] = inter_d
+            any_inter = True
+        if client_d:
+            client_mm_list[i] = client_d
+            any_client = True
+
+    return (inter_stage_list if any_inter else None), (client_mm_list if any_client else None)
 
 
 def _iter_pooler_payloads(
@@ -1383,17 +1785,30 @@ def _slice_pooler_value(
     owned_tensors: _OwnedTensorTracker | None = None,
 ) -> Any:
     """Slice a validated batch value, preserving local axes inside request lists."""
+    vtype = type(value)
+    if vtype in _IMMUTABLE_POOLER_SCALARS:
+        return value
     if isinstance(value, list) and req_index is not None:
         # Only the outer list has a batch axis. Its items have local axes
         # even when their lengths happen to match the token or batch count.
         value = value[req_index]
         req_index = None
+        vtype = type(value)
+        if vtype in _IMMUTABLE_POOLER_SCALARS:
+            return value
     if isinstance(value, torch.Tensor):
         if req_index is not None and value.ndim and value.shape[0] in (total_tokens, padded_total_tokens):
-            sliced = value[start:end].contiguous()
+            sliced = value[start:end]
+            if id(value) in _IMMUTABLE_CPU_TENSORS:
+                return sliced.clone()
+            if not sliced.is_contiguous():
+                sliced = sliced.contiguous()
             return owned_tensors.claim(sliced) if owned_tensors is not None else sliced
         if owned_snapshot and req_index is None:
-            return owned_tensors.claim(value) if owned_tensors is not None else value
+            if owned_tensors is not None:
+                return owned_tensors.claim(value)
+            if id(value) not in _IMMUTABLE_CPU_TENSORS:
+                return value
         return value.clone()
     if isinstance(value, dict):
         return {
@@ -1410,6 +1825,13 @@ def _slice_pooler_value(
             for key, item in value.items()
         }
     if isinstance(value, list):
+        if vtype is list:
+            if not value:
+                return []
+            if type(value[0]) in _IMMUTABLE_POOLER_SCALARS and all(
+                type(item) in _IMMUTABLE_POOLER_SCALARS for item in value
+            ):
+                return list(value)
         return [
             _slice_pooler_value(
                 item,
@@ -1424,6 +1846,13 @@ def _slice_pooler_value(
             for item in value
         ]
     if isinstance(value, tuple):
+        if vtype is tuple:
+            if not value:
+                return ()
+            if type(value[0]) in _IMMUTABLE_POOLER_SCALARS and all(
+                type(item) in _IMMUTABLE_POOLER_SCALARS for item in value
+            ):
+                return value
         return tuple(
             _slice_pooler_value(
                 item,
@@ -1437,7 +1866,9 @@ def _slice_pooler_value(
             )
             for item in value
         )
-    return value
+    # D2H also traverses registered pytrees (e.g. deque). An opaque row
+    # container can reach a dict or scalar_data with borrowed leaves intact.
+    return tree_map_only(torch.Tensor, lambda tensor: tensor.clone(), value)
 
 
 def _merge_hidden_state_payloads(model_runner_output: Any, payloads: dict[str, torch.Tensor]) -> None:
@@ -1526,6 +1957,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         async_chunk: bool = False,
         engine_output_type: str = "audio",
         partition_async_payload: bool | None = None,
+        read_only_immutable_inter_stage: bool = False,
+        preserialize_pooler_output: bool = False,
         defer_full_payload_d2h: bool = False,
         client_output_keys: tuple[str, ...] = (),
         finalize_output: Any | None = None,
@@ -1554,6 +1987,23 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self._partition_async_payload = (
             self._async_chunk if partition_async_payload is None else bool(partition_async_payload)
         )
+        self._owns_mm_snapshot = (
+            finalize_multimodal is None or getattr(finalize_multimodal, "_preserves_owned_snapshot", False) is True
+        ) and finalize_pooler_payload is None
+        self._preserialize_pooler_output = (
+            bool(preserialize_pooler_output)
+            and self._async_chunk
+            and not self._partition_async_payload
+            and not client_output_keys
+            and engine_output_type != "text"
+            and streaming_audio is None
+            and self._owns_mm_snapshot
+        )
+        self._read_only_immutable_inter_stage = bool(read_only_immutable_inter_stage)
+        preserve_immutable = self._preserialize_pooler_output and self._read_only_immutable_inter_stage
+        # Only packed D2H slabs give us separate views for repeated tensor-list entries.
+        # Ordinary snapshots can repeat a single host copy across multiple requests.
+        self._packed_async_rows = isinstance(multimodal_outputs, PackedOutputSnapshot) and not extra_multimodal_outputs
         self._defer_full_payload_d2h = bool(defer_full_payload_d2h)
         self._client_output_keys = client_output_keys
         self._finalize_output = finalize_output
@@ -1693,6 +2143,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                         multimodal_outputs,
                         copy_stream=copy_stream,
                         pin_memory=pin_memory,
+                        preserve_immutable=preserve_immutable,
                     )
                 if extra_multimodal_outputs:
                     # Produced after sampling on the producer stream; copy only
@@ -1705,6 +2156,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                             extra_outputs,
                             copy_stream=copy_stream,
                             pin_memory=pin_memory,
+                            preserve_immutable=preserve_immutable,
                         ),
                     )
             elif self._need_pooler and self._defer_full_payload_d2h:
@@ -1799,14 +2251,16 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         ):
             if self._finalize_multimodal is not None:
                 self._mm_snapshot = self._finalize_multimodal(self._mm_snapshot, num_sampled_tokens)
-            pooler_inter: list[dict[str, Any] | None] | None
+            pooler_inter: list[Any | None] | None
             pooler_client: list[dict[str, Any] | None] | None
             if isinstance(self._mm_snapshot, RequestOutputSnapshot):
                 pooler_inter, pooler_client = self._mm_snapshot.inter_stage, self._mm_snapshot.client
-                if len(pooler_inter) != self._num_reqs or (
+                if (pooler_inter is not None and len(pooler_inter) != self._num_reqs) or (
                     pooler_client is not None and len(pooler_client) != self._num_reqs
                 ):
                     raise ValueError("Model-owned output snapshot does not match the request batch")
+                if self._preserialize_pooler_output and pooler_inter is not None:
+                    pooler_inter = [_async_copy_mm_value(row) for row in pooler_inter]
             elif self._streaming_audio is None:
                 # In-stage PCM already owns its request partition. Building
                 # generic code payloads here would immediately discard them.
@@ -1821,6 +2275,12 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     self._engine_output_type,
                     self._finalize_pooler_payload,
                     self._client_output_keys,
+                    owned_snapshot=self._owns_mm_snapshot,
+                    read_only_inter_stage=self._partition_async_payload and self._packed_async_rows,
+                    read_only_immutable_inter_stage=(
+                        self._preserialize_pooler_output and self._read_only_immutable_inter_stage
+                    ),
+                    preserialize_inter_stage=self._preserialize_pooler_output,
                 )
             if self._streaming_audio is not None:
                 pooler_inter, pooler_client = None, self._streaming_audio.get_output()
@@ -1838,7 +2298,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             # Copying that payload onto multimodal_output as well makes the
             # output processor accumulate every latent row twice.
             self.model_runner_output.pooler_output = None if self._partition_async_payload else pooler_inter
-            self.model_runner_output.inter_stage_outputs = pooler_inter
+            serialized = pooler_inter and isinstance(pooler_inter[0], AdditionalInformationPayload)
+            self.model_runner_output.inter_stage_outputs = None if serialized else pooler_inter
             self.model_runner_output.multimodal_outputs = (
                 [copy_payload(p) if p else {} for p in pooler_client] if pooler_client else None
             )

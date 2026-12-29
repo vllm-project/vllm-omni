@@ -64,9 +64,9 @@ def payload_sample_count(payload: object) -> int | None:
     audio = payload_audio(payload)
     try:
         raw = (
-            decode_pcm_f32le_bytes(audio)
+            decode_pcm_f32le_bytes(audio, check_finite=False)
             if isinstance(audio, (bytes, bytearray, memoryview))
-            else decode_pcm_f32le_base64(audio)
+            else decode_pcm_f32le_base64(audio, check_finite=False)
         )
     except ValueError:
         return None

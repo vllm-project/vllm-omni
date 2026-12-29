@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
@@ -38,7 +39,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_omni.model_executor.models.interfaces import requires_request_sample_eligibility
 from vllm_omni.model_executor.models.output_templates import OmniOutput, OwnedBatchTensor
-from vllm_omni.utils.device_copy import index_to_device
+from vllm_omni.utils.device_copy import get_canvas_pinned_buffer, index_to_device, to_device_nonblocking
 from vllm_omni.worker.model_states.intermediate_buffer import (
     OmniIntermediateBuffer,
 )
@@ -124,6 +125,9 @@ class OmniModelState(DefaultModelState):
     _decode_preprocess_is_identity = False
     _has_mtp = False
     preprocess_keeps_mm_inputs = False
+    _mm_inputs_embeds_refreshed_key: (
+        tuple[InputBatch, torch.Tensor, int, int | None, torch.Tensor, int | None] | None
+    ) = None
     _supports_prefill_token_mask = False
     _forward_metadata_names: frozenset[str] | None = None
     _preprocess_error: tuple[torch.Tensor, dict[str, str]] | None = None
@@ -175,6 +179,7 @@ class OmniModelState(DefaultModelState):
         # in a thread pool) from overwriting each other's patch.
         from vllm.v1.worker.gpu.model_states import default as _default_mod
 
+        self._canvas_pos_pinned = get_canvas_pinned_buffer(device)
         with _rope_patch_lock:
             orig_get_rope = _default_mod.get_rope_state
             _default_mod.get_rope_state = _make_safe_get_rope(orig_get_rope)
@@ -294,9 +299,11 @@ class OmniModelState(DefaultModelState):
         return self._preprocess_error
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
+        self._mm_inputs_embeds_refreshed_key = None
         self._mtp_state.finish_audio(req_ids)
 
     def on_request_preempted(self, req_id: str, req_index: int) -> None:
+        self._mm_inputs_embeds_refreshed_key = None
         self._mtp_state.suspend_audio(req_id, req_index)
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
@@ -351,8 +358,38 @@ class OmniModelState(DefaultModelState):
     # Request lifecycle
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_duplex_data_plane_request(new_req_data: NewRequestData) -> bool:
+        buf = getattr(new_req_data, "model_intermediate_buffer", None)
+        duplex = buf.get("duplex") if isinstance(buf, dict) else None
+        return (
+            isinstance(duplex, dict) and duplex.get("data_plane") is True and not is_warmup_request(new_req_data.req_id)
+        )
+
+    def _super_add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        if getattr(self.model, "precomputed_mrope_decode", False) is True:
+        self._mm_inputs_embeds_refreshed_key = None
+        is_duplex_dp = self._is_duplex_data_plane_request(new_req_data)
+        skip_rope_init = (
+            is_duplex_dp
+            and self.rope_state is not None
+            and getattr(self.model, "uses_canvas_positions_for_duplex", False) is True
+            and not new_req_data.mm_features
+            and self.vllm_config.kv_transfer_config is None
+        )
+        if skip_rope_init:
+            # Keep the Mamba and prompt-embedding admission hooks in the MRO.
+            # run_preprocess supplies Canvas positions or a sequential error slice.
+            rope_state = self.rope_state
+            self.rope_state = None
+            try:
+                self._super_add_request(req_index, new_req_data)
+            finally:
+                self.rope_state = rope_state
+            rope_state.prefill_delta.np[req_index] = 0
+        elif getattr(self.model, "precomputed_mrope_decode", False) is True:
             from vllm_omni.worker.model_states.precomputed_rope import use_request_target_size
 
             rope_req = new_req_data
@@ -361,10 +398,14 @@ class OmniModelState(DefaultModelState):
                 # Replayed output tokens already have positions in the original decode grid.
                 rope_req = replace(new_req_data, prefill_token_ids=prompt)
             with use_request_target_size(new_req_data.sampling_params):
-                super().add_request(req_index, rope_req)
+                self._super_add_request(req_index, rope_req)
         else:
-            super().add_request(req_index, new_req_data)
+            self._super_add_request(req_index, new_req_data)
         self.intermediate_buffer.add_request(req_index, new_req_data)
+        duplex_sampler = getattr(self.model, "_mrv2_duplex_sampler", None)
+        mark_duplex_slot = getattr(duplex_sampler, "mark_native_duplex_slot", None)
+        if callable(mark_duplex_slot):
+            mark_duplex_slot(req_index, is_duplex_dp)
         self._mtp_state.resume_audio(new_req_data.req_id, req_index)
         self._initialize_upstream_warmup_buffer(req_index, new_req_data.req_id)
 
@@ -395,9 +436,14 @@ class OmniModelState(DefaultModelState):
         return self.intermediate_buffer.req_id_to_index.get(req_index_or_id)
 
     def remove_request(self, req_index_or_id: int | str) -> None:
+        self._mm_inputs_embeds_refreshed_key = None
         req_index = self._resolve_req_index(req_index_or_id)
         if req_index is None:
             return
+        duplex_sampler = getattr(self.model, "_mrv2_duplex_sampler", None)
+        mark_duplex_slot = getattr(duplex_sampler, "mark_native_duplex_slot", None)
+        if callable(mark_duplex_slot):
+            mark_duplex_slot(req_index, False)
         req_id = self.intermediate_buffer.buffers[req_index].get("req_id")
         if req_id is not None:
             self._mtp_state.release_request(req_id, req_index)
@@ -475,7 +521,11 @@ class OmniModelState(DefaultModelState):
         mask = np.zeros(input_batch.num_tokens, dtype=np.bool_)
         for start, count in zip(starts[:-1], num_prefill):
             mask[start : start + count] = True
-        return torch.from_numpy(mask).to(device=input_batch.input_ids.device)
+        return to_device_nonblocking(torch.from_numpy(mask), input_batch.input_ids.device)
+
+    def dummy_inputs_embeds(self, num_tokens: int, input_ids: torch.Tensor | None = None) -> torch.Tensor:
+        self._mm_inputs_embeds_refreshed_key = None
+        return super().dummy_inputs_embeds(num_tokens, input_ids)
 
     def prepare_inputs_embeds(
         self,
@@ -483,13 +533,53 @@ class OmniModelState(DefaultModelState):
         input_batch: InputBatch,
         req_states: RequestState,
     ) -> torch.Tensor:
+        self._mm_inputs_embeds_refreshed_key = None
+        if not self.supports_mm_inputs or self.mm_pruner is not None or input_batch.num_tokens == 0:
+            return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
+
+        # Only elide the stock gather for known-empty rows. Missing rows must
+        # still go through vLLM's prefill/decode checks.
+        needs_boundaries = getattr(self.model, "supports_embed_input_ids_query_start_loc", False)
+        if (
+            not needs_boundaries
+            and not scheduled_encoder_inputs
+            and not self._supports_prefill_token_mask
+            and getattr(self.execute_mm_encoder, "__func__", None) is DefaultModelState.execute_mm_encoder
+            and getattr(self.gather_mm_embeddings, "__func__", None) is DefaultModelState.gather_mm_embeddings
+            and type(self.encoder_runner) is EncoderRunner
+            and self.encoder_runner.encoder_cache is self.encoder_cache
+            and all(
+                type(features := self.encoder_cache.mm_features.get(req_id)) is list and not features
+                for req_id in input_batch.req_ids
+            )
+        ):
+            # Keep the model's MM kwargs and inference mode. A fresh pageable
+            # mask avoids both pinned allocation stalls and cross-step aliases.
+            mask = torch.zeros(input_batch.num_tokens, dtype=torch.bool, device="cpu")
+            ids = input_batch.input_ids
+            inputs_embeds = self.encoder_runner.get_inputs_embeds(ids[: input_batch.num_tokens], [], mask)
+            result = inputs_embeds[: input_batch.num_tokens_after_padding]
+            if self.prompt_embeds_state is not None:
+                self.prompt_embeds_state.apply(input_batch, req_states.num_computed_tokens.gpu, inputs_embeds)
+            elif (
+                self.preprocess_keeps_mm_inputs
+                and getattr(self.model, "mrv2_reuse_empty_mm_embeddings", False) is True
+                and inputs_embeds is self._static_inputs_embeds
+                and ids.ndim == 1
+                and ids.shape[0] >= input_batch.num_tokens
+            ):
+                self._mm_inputs_embeds_refreshed_key = (
+                    input_batch,
+                    ids,
+                    int(input_batch.num_tokens),
+                    None if ids.is_inference() else ids._version,
+                    inputs_embeds,
+                    None if inputs_embeds.is_inference() else inputs_embeds._version,
+                )
+            return result
         # Models that rearrange multimodal prompts per request (CosyVoice3)
         # need per-request token boundaries via query_start_loc.
-        if (
-            not self.supports_mm_inputs
-            or self.mm_pruner is not None
-            or not getattr(self.model, "supports_embed_input_ids_query_start_loc", False)
-        ):
+        if not needs_boundaries:
             return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
         self.execute_mm_encoder(scheduled_encoder_inputs)
         mm_embeds, is_mm_embed = self.gather_mm_embeddings(input_batch)
@@ -546,6 +636,7 @@ class OmniModelState(DefaultModelState):
         return base
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        self._mm_inputs_embeds_refreshed_key = None
         base = super().prepare_dummy_inputs(num_reqs, num_tokens)
         dummy_buffer: list[dict[str, Any]] = [{} for _ in range(num_reqs)]
         if num_reqs > 0:
@@ -571,7 +662,7 @@ class OmniModelState(DefaultModelState):
         values = getattr(field, "np", field)
         try:
             return int(values[req_idx])
-        except Exception:
+        except (IndexError, KeyError, TypeError, ValueError):
             return None
 
     @staticmethod
@@ -584,7 +675,7 @@ class OmniModelState(DefaultModelState):
                 if len(values) == getattr(input_batch, "num_reqs", len(values)):
                     return int(values[batch_idx])
                 return int(values[req_idx])
-            except Exception:
+            except (IndexError, KeyError, TypeError, ValueError):
                 continue
         return None
 
@@ -599,7 +690,7 @@ class OmniModelState(DefaultModelState):
     ) -> list[torch.Tensor]:
         """Move compatible variable-length rows with one device transfer."""
         lengths = [int(tensor.shape[0]) for tensor in tensors]
-        staged = torch.cat(tensors, dim=0).to(device=device, non_blocking=True)
+        staged = to_device_nonblocking(torch.cat(tensors, dim=0), device)
         return list(staged.split(lengths, dim=0))
 
     def _stage_batched_preprocess_inputs(
@@ -715,6 +806,22 @@ class OmniModelState(DefaultModelState):
         remaining = [(i, req_indices[i]) for i in np.flatnonzero(~is_settled).tolist()]
         return settled_rows, remaining
 
+    def _skip_static_embed_refresh(self, input_batch: InputBatch) -> bool:
+        """Skip dummy token embedding refresh when the model overwrites all rows."""
+        if (
+            self._has_mtp
+            or self._decode_preprocess_is_identity
+            or not bool(getattr(self.model, "mrv2_preprocess_overwrites_embeds", False))
+            or input_batch.num_reqs <= 0
+        ):
+            return False
+        buffers = self.intermediate_buffer.buffers
+        req_indices = np.asarray(input_batch.idx_mapping_np[: input_batch.num_reqs]).tolist()
+        return bool(req_indices) and all(
+            bool(buf := buffers[req_idx]) and "req_id" in buf and not is_warmup_request(buf["req_id"])
+            for req_idx in req_indices
+        )
+
     def run_preprocess(
         self,
         input_batch: InputBatch,
@@ -728,6 +835,8 @@ class OmniModelState(DefaultModelState):
         in-place. Decode rows consume cached frame embeddings; MTP itself runs
         after token sampling through post_sample.
         """
+        mm_refresh = self._mm_inputs_embeds_refreshed_key
+        self._mm_inputs_embeds_refreshed_key = None
         self._preprocess_error = None
         if not self.has_preprocess:
             return
@@ -737,13 +846,16 @@ class OmniModelState(DefaultModelState):
             input_ids = input_batch.input_ids
 
         embeds = model_inputs.get("inputs_embeds")
+        embeds_refreshed = False
         if embeds is None:
             embeds = self.model.embed_input_ids(input_batch.input_ids[: input_batch.num_tokens])
             model_inputs["inputs_embeds"] = embeds
+            embeds_refreshed = input_ids is input_batch.input_ids
         elif (
             not self.preprocess_keeps_mm_inputs
             and self._static_inputs_embeds is not None
             and embeds.data_ptr() == self._static_inputs_embeds.data_ptr()
+            and not self._skip_static_embed_refresh(input_batch)
         ):
             # FULL graph replay requires a stable inputs_embeds address. Refresh
             # the active rows from the current token ids before model-specific
@@ -752,6 +864,35 @@ class OmniModelState(DefaultModelState):
             num_active_tokens = int(getattr(input_batch, "num_tokens", input_ids.shape[0]))
             token_embeds = self.model.embed_input_ids(input_ids[:num_active_tokens])
             embeds[:num_active_tokens].copy_(token_embeds)
+            embeds_refreshed = True
+
+        elif mm_refresh is not None and self.preprocess_keeps_mm_inputs and self.prompt_embeds_state is None:
+            batch, ids, count, ids_version, static, embeds_version = mm_refresh
+            if (
+                batch is input_batch
+                and ids is input_batch.input_ids
+                and count == input_batch.num_tokens
+                and static is self._static_inputs_embeds
+                and embeds.ndim == 2
+                and embeds.shape[0] >= count
+                and embeds.shape[1] == static.shape[1]
+                and embeds.dtype == static.dtype
+                and embeds.stride() == static.stride()
+                and embeds.data_ptr() == static.data_ptr()
+                and input_ids.ndim == 1
+                and input_ids.shape[0] >= count
+                and input_ids.dtype == ids.dtype
+                and input_ids.stride() == ids.stride()
+                and input_ids.data_ptr() == ids.data_ptr()
+            ):
+                if ids_version is None:
+                    # Inference tensors lack a mutation counter. Refresh once for the whole batch.
+                    mask = torch.zeros(count, dtype=torch.bool, device="cpu")
+                    embeds_refreshed = self.encoder_runner.get_inputs_embeds(input_ids[:count], [], mask) is static
+                else:
+                    embeds_refreshed = ids._version == ids_version and (
+                        embeds_version is None or static._version == embeds_version
+                    )
 
         gpu_keys: set[str] = getattr(self.model, "gpu_resident_buffer_keys", set())
         decode_mtp_rows: list[tuple[int, int]] = []
@@ -832,6 +973,10 @@ class OmniModelState(DefaultModelState):
                 if prompt_len is not None and num_computed_tokens is not None
                 else n_tok > 1
             )
+            # Only this step can certify the contents of the embedding buffer.
+            info.pop("_omni_embeds_refreshed", None)
+            if embeds_refreshed and prompt_len is not None and num_computed_tokens is not None and not is_prefill:
+                info["_omni_embeds_refreshed"] = True
             preprocess_entries.append((i, req_idx, start, n_tok, info, is_prefill))
 
         if self._has_mtp:
@@ -854,6 +999,7 @@ class OmniModelState(DefaultModelState):
         prefill_updates_owned = bool(getattr(self.model, "preprocess_prefill_updates_owned", False))
         # Rows the model preprocesses for the whole batch at once skip the per-request preprocess.
         batched_indices: set[int] = set()
+        canvas_updates: list[tuple[int, int, torch.Tensor]] = []
         preprocess_prefill_rows = getattr(self.model, "preprocess_prefill_rows_mrv2", None)
         prefill_entries = [entry for entry in preprocess_entries if entry[5]]
         if callable(preprocess_prefill_rows) and prefill_entries:
@@ -869,6 +1015,10 @@ class OmniModelState(DefaultModelState):
                 )
             for entry, updates in zip(prefill_entries, prefill_results, strict=True):
                 if updates is not None:
+                    if (canvas_pos := updates.pop("canvas_positions", None)) is not None:
+                        if canvas_pos.shape != (3, entry[3]):
+                            raise ValueError("Canvas positions must cover exactly the scheduled request slice")
+                        canvas_updates.append((entry[2], entry[3], canvas_pos))
                     self.intermediate_buffer.update(entry[1], updates, gpu_keys, owned=prefill_updates_owned)
                     batched_indices.add(entry[0])
 
@@ -945,17 +1095,25 @@ class OmniModelState(DefaultModelState):
                 else:
                     embeds.index_copy_(0, batch_offsets, reshaped_embeds)
 
-            self._write_batched_gpu_preprocess_updates(
-                [entry[1] for entry in decode_entries],
-                updates_by_req,
-                gpu_keys,
-            )
+            if gpu_keys:
+                self._write_batched_gpu_preprocess_updates(
+                    [entry[1] for entry, upd in zip(decode_entries, updates_by_req, strict=True) if upd is not None],
+                    [upd for upd in updates_by_req if upd is not None],
+                    gpu_keys,
+                )
             for entry, updates in zip(decode_entries, updates_by_req, strict=True):
+                if updates is None:
+                    continue
                 i, req_idx, start, _, _, _ = entry
+                if (canvas_pos := updates.pop("canvas_positions", None)) is not None:
+                    if canvas_pos.shape != (3, 1):
+                        raise ValueError("Canvas positions must cover exactly the scheduled request slice")
+                    canvas_updates.append((start, 1, canvas_pos))
                 if self._has_mtp:
                     decode_mtp_rows.append((i, start))
                 batched_indices.add(i)
-                self.intermediate_buffer.update(req_idx, updates, gpu_keys)
+                if updates:
+                    self.intermediate_buffer.update(req_idx, updates, gpu_keys)
             if batch_text_step is not None and self._has_mtp:
                 text_step_batches.append(batch_text_step.reshape(batch_size, -1))
 
@@ -975,6 +1133,15 @@ class OmniModelState(DefaultModelState):
                 self._preprocess_error[0][i] = True
                 self._preprocess_error[1][input_batch.req_ids[i]] = str(error)
                 logger.error("Request %s failed during prefill: %s", input_batch.req_ids[i], error)
+                if (
+                    getattr(self.model, "uses_canvas_positions_for_duplex", False) is True
+                    and self.vllm_config.kv_transfer_config is None
+                    and not info.get("mm_features")
+                    and (positions := model_inputs.get("positions")) is not None
+                ):
+                    # Failed rows still run forward. Never use an earlier slot
+                    # occupant's prefill table when no Canvas was produced.
+                    positions[..., start : start + n_tok].copy_(input_batch.positions[start : start + n_tok])
 
             # Write back in-place
             seg = min(n_tok, new_ids.shape[0])
@@ -982,6 +1149,11 @@ class OmniModelState(DefaultModelState):
                 input_ids[start : start + seg] = new_ids[:seg]
             if self._preprocess_result_needs_writeback(emb_slice, new_emb):
                 embeds[start : start + seg] = new_emb[:seg]
+
+            if (canvas_pos := updates.pop("canvas_positions", None)) is not None:
+                if canvas_pos.shape != (3, seg):
+                    raise ValueError("Canvas positions must cover exactly the scheduled request slice")
+                canvas_updates.append((start, seg, canvas_pos))
 
             # Existing model hooks return (past hidden, text contribution).
             # Current-step MTP only needs the text contribution here.
@@ -998,6 +1170,52 @@ class OmniModelState(DefaultModelState):
             prepare_positions(
                 model_inputs["positions"], model_inputs["model_intermediate_buffer"], model_inputs["seq_token_counts"]
             )
+        if canvas_updates:
+            positions = model_inputs.get("positions")
+            if positions is not None:
+                if len(canvas_updates) > 1:
+                    canvas_updates.sort(key=lambda u: u[0])
+                groups: list[list[tuple[int, int, torch.Tensor]]] = [[canvas_updates[0]]]
+                for update in canvas_updates[1:]:
+                    prev_start, prev_len, prev_block = groups[-1][-1]
+                    if update[0] < prev_start + prev_len:
+                        raise ValueError("Canvas request slices must not overlap")
+                    if update[0] == prev_start + prev_len and update[2].device == prev_block.device:
+                        groups[-1].append(update)
+                    else:
+                        groups.append([update])
+                cpu_groups: list[tuple[torch.Tensor, list[torch.Tensor], int]] = []
+                other_groups: list[tuple[torch.Tensor, list[torch.Tensor]]] = []
+                total_cpu_width = 0
+                for group in groups:
+                    start = group[0][0]
+                    width = sum(seg for _, seg, _ in group)
+                    target = positions[..., start : start + width]
+                    if start < 0 or target.shape != (3, width):
+                        raise ValueError("Canvas positions must cover exactly the scheduled request slice")
+                    blocks = [block for _, _, block in group]
+                    if blocks[0].device.type == "cpu" and positions.device.type == "cuda":
+                        cpu_groups.append((target, blocks, width))
+                        total_cpu_width += width
+                    else:
+                        other_groups.append((target, blocks))
+                if cpu_groups:
+                    with self._canvas_pos_pinned.stage(
+                        (3 * total_cpu_width,), positions.dtype, positions.device, min_elements=24576
+                    ) as flat_host:
+                        offset = 0
+                        for target, blocks, width in cpu_groups:
+                            n_elems = 3 * width
+                            host_slice = flat_host[offset : offset + n_elems].view(3, width)
+                            if len(blocks) == 1:
+                                host_slice.copy_(blocks[0])
+                            else:
+                                torch.cat(blocks, dim=1, out=host_slice)
+                            target.copy_(host_slice, non_blocking=True)
+                            offset += n_elems
+                for target, blocks in other_groups:
+                    merged = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=1)
+                    target.copy_(merged, non_blocking=merged.device != positions.device)
 
         if self._has_mtp:
             settled_check = getattr(self.model, "eager_decode_settled", None)

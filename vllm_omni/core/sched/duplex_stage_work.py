@@ -51,14 +51,18 @@ def parse_perf_chunk(value: object) -> tuple[int, int] | None:
 
 def perf_chunk_from_buffer(buffer: object) -> tuple[int, int] | None:
     """Read the chunk id from a ``model_intermediate_buffer`` duplex envelope or connector meta."""
-    if not isinstance(buffer, Mapping):
+    if type(buffer) is not dict and not isinstance(buffer, Mapping):
         return None
     duplex = buffer.get("duplex")
-    chunk = parse_perf_chunk(duplex.get(PERF_CHUNK_KEY)) if isinstance(duplex, Mapping) else None
-    if chunk is not None:
-        return chunk
+    if type(duplex) is dict or (duplex is not None and isinstance(duplex, Mapping)):
+        value = duplex.get(PERF_CHUNK_KEY)
+        if value is not None and (chunk := parse_perf_chunk(value)) is not None:
+            return chunk
     meta = buffer.get("meta")
-    return parse_perf_chunk(meta.get("duplex_perf_chunk")) if isinstance(meta, Mapping) else None
+    if type(meta) is dict or (meta is not None and isinstance(meta, Mapping)):
+        value = meta.get("duplex_perf_chunk")
+        return parse_perf_chunk(value) if value is not None else None
+    return None
 
 
 @dataclass
@@ -95,7 +99,8 @@ def request_perf_chunk(request: Request) -> tuple[int, int] | None:
     chunk = getattr(request, _REQUEST_CHUNK_ATTR, None)
     if isinstance(chunk, tuple):
         return chunk
-    return perf_chunk_from_buffer(getattr(request, "model_intermediate_buffer", None))
+    buf = getattr(request, "model_intermediate_buffer", None)
+    return perf_chunk_from_buffer(buf) if buf is not None else None
 
 
 class DuplexStageWorkRecorder:
@@ -110,12 +115,18 @@ class DuplexStageWorkRecorder:
         if not self._active:
             # Fast path while stats are off: a measured request first shows up as
             # a new request whose envelope has a chunk id, or through an update.
-            new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None) or ()
-            if not _perf_chunk_seen and not any(
-                (request := requests.get(data.req_id)) is not None and request_perf_chunk(request) is not None
-                for data in new_reqs
-            ):
-                return
+            if not _perf_chunk_seen:
+                new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
+                if not new_reqs:
+                    return
+                found = False
+                for data in new_reqs:
+                    request = requests.get(data.req_id)
+                    if request is not None and request_perf_chunk(request) is not None:
+                        found = True
+                        break
+                if not found:
+                    return
             self._active = True
         scheduled = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
         entries = {}

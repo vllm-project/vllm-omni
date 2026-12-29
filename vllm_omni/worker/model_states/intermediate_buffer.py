@@ -130,8 +130,15 @@ class OmniIntermediateBuffer:
                 top_level.add(key)
         return top_level, nested
 
+    _PASSTHROUGH_VALUE_TYPES = (int, float, bool, str, bytes, dict, type(None))
+    _PASSTHROUGH_VALUE_TYPE_SET = frozenset(_PASSTHROUGH_VALUE_TYPES)
+
     @staticmethod
     def _store_value(dest: dict[Any, Any], key: Any, value: Any, gpu_keys: set[Any], owned: bool = False) -> None:
+        vtype = type(value)
+        if vtype in OmniIntermediateBuffer._PASSTHROUGH_VALUE_TYPES:
+            dest[key] = value
+            return
         if isinstance(value, torch.Tensor):
             if key in gpu_keys:
                 # An owned value is never written by its producer again: keep it, no snapshot.
@@ -139,6 +146,16 @@ class OmniIntermediateBuffer:
             else:
                 dest[key] = value.detach().cpu().contiguous()
         elif isinstance(value, list):
+            try:
+                passthrough = not value or OmniIntermediateBuffer._PASSTHROUGH_VALUE_TYPE_SET.issuperset(
+                    map(type, value)
+                )
+            except TypeError:
+                # Classes with unhashable metaclasses are still valid payloads.
+                passthrough = False
+            if passthrough:
+                dest[key] = list(value)
+                return
             dest[key] = [
                 (
                     item.detach().clone()

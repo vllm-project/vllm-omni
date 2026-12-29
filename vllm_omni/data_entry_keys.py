@@ -12,8 +12,11 @@ Categories under ``OmniPayload``:
 
 from __future__ import annotations
 
+import struct
+import threading
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypedDict
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 import msgspec
 import numpy as np
@@ -50,39 +53,68 @@ ASYNC_CHUNK_PREWARM_NS = "_async_chunk_prewarm"
 JOYAI_FINISH_ON_NEXT_STOP_KEY = "joyai_finish_on_next_stop"
 
 
+@lru_cache(maxsize=32)
+def _flag_names(key: str) -> tuple[str, str]:
+    return f"meta.{key}", f"_{key}"
+
+
+def _flag_is_truthy(value: object, *, request_attr: bool = False) -> bool:
+    if value is None or type(value) is bool:
+        return value is True
+    # A non-scalar payload is not a flag and has no unambiguous truth value.
+    if isinstance(value, np.ndarray) and value.size != 1:
+        return False
+    if isinstance(value, torch.Tensor):
+        if value.numel() != 1 or value.device.type != "cpu":
+            return False
+    # Private request attributes historically use Python truthiness. Payloads
+    # require an explicit true or numeric one.
+    return bool(value) if request_attr else bool(value == 1)
+
+
 def payload_flag_is_set(info: object, key: str) -> bool:
     """True when ``key`` is set on nested ``meta``, dotted ``meta.key``, or top-level.
 
     EngineCore may keep a plain dict or an ``AdditionalInformationPayload`` after
     serialize_payload / to_struct.
     """
-    dotted = f"meta.{key}"
-
-    def _truthy(value: object) -> bool:
-        return value is True or value == 1
-
-    if isinstance(info, dict):
+    if info is None:
+        return False
+    dotted, _ = _flag_names(key)
+    if type(info) is dict or isinstance(info, dict):
         meta = info.get("meta")
-        if isinstance(meta, dict) and _truthy(meta.get(key)):
+        if meta is not None and isinstance(meta, dict):
+            mval = meta.get(key)
+            if mval is not None and _flag_is_truthy(mval):
+                return True
+        val = info.get(key)
+        if val is not None and _flag_is_truthy(val):
             return True
-        return _truthy(info.get(key)) or _truthy(info.get(dotted))
+        dval = info.get(dotted)
+        return dval is not None and _flag_is_truthy(dval)
     entries = getattr(info, "entries", None)
     if not isinstance(entries, dict):
         return False
     for lookup in (dotted, key):
         entry = entries.get(lookup)
-        if entry is not None and _truthy(getattr(entry, "scalar_data", None)):
-            return True
+        if entry is not None:
+            sval = getattr(entry, "scalar_data", None)
+            if sval is not None and _flag_is_truthy(sval):
+                return True
     return False
 
 
 def request_flag_is_set(request: object, key: str) -> bool:
     """True when ``_{key}`` is on the request or ``key`` is in its serialized info."""
-    if bool(getattr(request, f"_{key}", False)):
+    _, attr = _flag_names(key)
+    value = getattr(request, attr, False)
+    if value is not False and value is not None and _flag_is_truthy(value, request_attr=True):
         return True
-    return payload_flag_is_set(getattr(request, "additional_information", None), key) or payload_flag_is_set(
-        getattr(request, "model_intermediate_buffer", None), key
-    )
+    add_info = getattr(request, "additional_information", None)
+    if add_info is not None and payload_flag_is_set(add_info, key):
+        return True
+    buf = getattr(request, "model_intermediate_buffer", None)
+    return buf is not None and payload_flag_is_set(buf, key)
 
 
 if TYPE_CHECKING:
@@ -439,6 +471,30 @@ _DTYPE_TO_NAME: dict[torch.dtype, str] = {
     torch.uint8: "uint8",
     torch.bool: "bool",
 }
+_NAME_TO_DTYPE: dict[str, torch.dtype] = {name: dt for dt, name in _DTYPE_TO_NAME.items()}
+_SCALAR_PACK_FMT: dict[torch.dtype, tuple[str, int]] = {
+    torch.int64: ("=q", 8),
+    torch.int32: ("=i", 4),
+    torch.int16: ("=h", 2),
+    torch.int8: ("=b", 1),
+    torch.uint8: ("=B", 1),
+}
+_SCALAR_PACK_STRUCT = {dt: struct.Struct(fmt) for dt, (fmt, _) in _SCALAR_PACK_FMT.items()}
+_ENTRY_CLS: Any = None
+_PAYLOAD_CLS: Any = None
+
+
+def _engine_payload_classes() -> tuple[Any, Any]:
+    global _ENTRY_CLS, _PAYLOAD_CLS
+    if _ENTRY_CLS is None or _PAYLOAD_CLS is None:
+        from vllm_omni.engine import (
+            AdditionalInformationEntry,
+            AdditionalInformationPayload,
+        )
+
+        _ENTRY_CLS = AdditionalInformationEntry
+        _PAYLOAD_CLS = AdditionalInformationPayload
+    return _ENTRY_CLS, _PAYLOAD_CLS
 
 
 def _dtype_to_name(dtype: torch.dtype) -> str:
@@ -495,30 +551,119 @@ def unflatten_payload(flat: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _serialize_tensor(t: torch.Tensor) -> AdditionalInformationEntry:
-    from vllm_omni.engine import AdditionalInformationEntry
+class _TensorConstant(NamedTuple):
+    tensor: torch.Tensor
+    scalar: int | None
+    data: bytes
+    shape: tuple[int, ...]
+    dtype: str
 
-    t_cpu = t.detach().to("cpu").contiguous()
-    return AdditionalInformationEntry(
-        tensor_data=t_cpu.flatten().view(torch.uint8).numpy().tobytes(),
-        tensor_shape=list(t_cpu.shape),
-        tensor_dtype=_dtype_to_name(t_cpu.dtype),
+
+_IMMUTABLE_REGISTRY_LIMIT = 2048
+_IMMUTABLE_CPU_TENSORS: dict[int, _TensorConstant] = {}
+_REGISTRY_LOCK = threading.Lock()
+
+
+def register_immutable_cpu_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Register a model-owned empty or token constant. Its owner must never mutate or alias it.
+
+    Other tensors, including views, retain ordinary snapshot and serialization semantics.
+    """
+    if (
+        type(tensor) is not torch.Tensor
+        or tensor.device.type != "cpu"
+        or tensor.layout != torch.strided
+        or tensor.requires_grad
+        or tensor._base is not None
+        or not tensor.is_contiguous()
+        or tensor.storage_offset()
+        or tensor.untyped_storage().nbytes() != tensor.nbytes
+    ):
+        return tensor
+    if tensor.numel() == 0:
+        scalar, data = None, b""
+    elif tensor.dtype == torch.int64 and tensor.numel() == 1:
+        scalar = int(tensor.item())
+        data = _SCALAR_PACK_STRUCT[torch.int64].pack(scalar)
+    else:
+        return tensor
+    constant = _TensorConstant(tensor, scalar, data, tuple(tensor.shape), _dtype_to_name(tensor.dtype))
+    with _REGISTRY_LOCK:
+        if len(_IMMUTABLE_CPU_TENSORS) < _IMMUTABLE_REGISTRY_LIMIT:
+            _IMMUTABLE_CPU_TENSORS.setdefault(id(tensor), constant)
+    return tensor
+
+
+def _serialize_tensor_entry(t: torch.Tensor, entry_cls: Any) -> AdditionalInformationEntry:
+    constant = _IMMUTABLE_CPU_TENSORS.get(id(t))
+    if constant is not None:
+        return entry_cls(tensor_data=constant.data, tensor_shape=list(constant.shape), tensor_dtype=constant.dtype)
+    dtype = t.dtype
+    shape = list(t.shape)
+    dtype_name = _DTYPE_TO_NAME.get(dtype) or _dtype_to_name(dtype)
+    numel = t.numel()
+    if numel == 0:
+        return entry_cls(
+            tensor_data=b"",
+            tensor_shape=shape,
+            tensor_dtype=dtype_name,
+        )
+    if numel == 1 and t.device.type == "cpu":
+        pack_spec = _SCALAR_PACK_STRUCT.get(dtype)
+        if pack_spec is not None:
+            return entry_cls(
+                tensor_data=pack_spec.pack(t.item()),
+                tensor_shape=shape,
+                tensor_dtype=dtype_name,
+            )
+    t_cpu = t.detach() if t.requires_grad else t
+    if t_cpu.device.type != "cpu":
+        t_cpu = t_cpu.to("cpu")
+    if not t_cpu.is_contiguous():
+        t_cpu = t_cpu.contiguous()
+    flat = t_cpu.reshape(-1)
+    if flat.stride(0) != 1:
+        # A one-element slice can be contiguous with a non-unit stride.
+        flat = flat.clone(memory_format=torch.contiguous_format)
+    return entry_cls(
+        tensor_data=flat.view(torch.uint8).numpy().tobytes(),
+        tensor_shape=shape,
+        tensor_dtype=dtype_name,
     )
+
+
+def _serialize_tensor(t: torch.Tensor) -> AdditionalInformationEntry:
+    entry_cls = _ENTRY_CLS
+    if entry_cls is None:
+        entry_cls, _ = _engine_payload_classes()
+    return _serialize_tensor_entry(t, entry_cls)
 
 
 def _deserialize_tensor(entry: AdditionalInformationEntry) -> torch.Tensor:
     dtype_name = entry.tensor_dtype or "float32"
-    dtype = getattr(torch, dtype_name, None)
-    if not isinstance(dtype, torch.dtype):
-        raise ValueError(f"Unsupported tensor dtype: {dtype_name}")
+    dtype = _NAME_TO_DTYPE.get(dtype_name)
+    if dtype is None:
+        resolved = getattr(torch, dtype_name, None)
+        if not isinstance(resolved, torch.dtype):
+            raise ValueError(f"Unsupported tensor dtype: {dtype_name}")
+        dtype = resolved
 
-    if entry.tensor_shape is None:
+    shape = entry.tensor_shape
+    if shape is None:
         raise ValueError("Tensor shape is required")
-    if not entry.tensor_data:
-        return torch.empty(0, dtype=dtype).reshape(entry.tensor_shape)
+    raw = entry.tensor_data
+    if not raw:
+        return torch.empty(0, dtype=dtype, device="cpu").reshape(shape)
 
-    data = torch.frombuffer(bytearray(entry.tensor_data), dtype=torch.uint8)
-    return data.view(dtype).reshape(entry.tensor_shape)
+    pack_spec = _SCALAR_PACK_STRUCT.get(dtype)
+    if pack_spec is not None and len(raw) == pack_spec.size:
+        if len(shape) == 1 and shape[0] == 1:
+            return torch.tensor(pack_spec.unpack(raw), dtype=dtype, device="cpu")
+        if not shape:
+            return torch.tensor(pack_spec.unpack(raw)[0], dtype=dtype, device="cpu")
+
+    data = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+    return data.view(dtype).reshape(shape)
 
 
 def serialize_payload(
@@ -526,26 +671,92 @@ def serialize_payload(
 ) -> AdditionalInformationPayload | None:
     """Serialize an ``OmniPayload`` for EngineCore transport.
 
-    Uses :func:`flatten_payload` to produce dotted keys, then converts
-    each value to an ``AdditionalInformationEntry``.
+    Resolve dotted-key collisions before encoding or omitting None. The first
+    occurrence determines the position and the last determines the value.
     """
-    from vllm_omni.engine import (
-        AdditionalInformationEntry,
-        AdditionalInformationPayload,
-    )
-
-    flat = flatten_payload(payload)
+    if not payload:
+        return None
+    entry_cls, payload_cls = _engine_payload_classes()
+    flat = payload if _NESTED_KEYS.isdisjoint(payload) else flatten_payload(payload)
     entries: dict[str, AdditionalInformationEntry] = {}
+    immutable = _IMMUTABLE_CPU_TENSORS
 
     for key, value in flat.items():
-        if isinstance(value, torch.Tensor):
-            entries[key] = _serialize_tensor(value)
+        if type(value) is torch.Tensor:
+            constant = immutable.get(id(value))
+            if constant is not None:
+                entries[key] = entry_cls(
+                    tensor_data=constant.data,
+                    tensor_shape=list(constant.shape),
+                    tensor_dtype=constant.dtype,
+                )
+            else:
+                entries[key] = _serialize_tensor_entry(value, entry_cls)
+        elif isinstance(value, torch.Tensor):
+            entries[key] = _serialize_tensor_entry(value, entry_cls)
         elif isinstance(value, list):
-            entries[key] = AdditionalInformationEntry(list_data=value)
+            entries[key] = entry_cls(list_data=value)
         elif value is not None:
-            entries[key] = AdditionalInformationEntry(scalar_data=value)
+            entries[key] = entry_cls(scalar_data=value)
 
-    return AdditionalInformationPayload(entries=entries) if entries else None
+    return payload_cls(entries=entries) if entries else None
+
+
+@lru_cache(maxsize=_IMMUTABLE_REGISTRY_LIMIT)
+def _token_id_template(raw: bytes, scalar: bool) -> torch.Tensor:
+    """Keep the template private. Each decoded payload owns a writable copy."""
+    value = _SCALAR_PACK_STRUCT[torch.int64].unpack(raw)
+    return torch.tensor(value[0] if scalar else value, dtype=torch.int64, device="cpu")
+
+
+def _deserialize_payload_entries(
+    wire: AdditionalInformationPayload,
+) -> dict[str, Any]:
+    """Deserialize an ``AdditionalInformationPayload`` directly into a flat dict."""
+    flat: dict[str, Any] = {}
+
+    for key, entry in wire.entries.items():
+        if entry.tensor_data is not None:
+            if (
+                key.startswith("meta.")
+                and key.endswith("_token_id")
+                and entry.tensor_dtype in ("int64", "long")
+                and len(entry.tensor_data) == 8
+                and (entry.tensor_shape == [1] or entry.tensor_shape == [])
+            ):
+                flat[key] = _token_id_template(bytes(entry.tensor_data), not entry.tensor_shape).clone()
+            else:
+                flat[key] = _deserialize_tensor(entry)
+        elif entry.list_data is not None:
+            flat[key] = entry.list_data
+        elif entry.scalar_data is not None:
+            flat[key] = entry.scalar_data
+
+    return flat
+
+
+def deserialize_payload_flat(wire: AdditionalInformationPayload) -> dict[str, Any]:
+    """Match the stage pool's nested decode and flatten, including legacy dotted keys."""
+    flat = _deserialize_payload_entries(wire)
+    seen: set[str] = set()
+    previous = None
+    for key in flat:
+        if "." not in key:
+            if key in _NESTED_KEYS:
+                break
+            previous = None
+            continue
+        prefix, _, qualifier = key.partition(".")
+        if prefix not in _NESTED_KEYS or (prefix == "hidden_states" and qualifier.startswith("layer")):
+            break
+        if prefix != previous:
+            if prefix in seen:
+                break
+            seen.add(prefix)
+            previous = prefix
+    else:
+        return flat
+    return flatten_payload(unflatten_payload(flat))
 
 
 def deserialize_payload(
@@ -556,17 +767,7 @@ def deserialize_payload(
     Decodes entries to tensors/lists, then uses :func:`unflatten_payload`
     to reconstruct the nested structure.
     """
-    flat: dict[str, Any] = {}
-
-    for key, entry in wire.entries.items():
-        if entry.tensor_data is not None:
-            flat[key] = _deserialize_tensor(entry)
-        elif entry.list_data is not None:
-            flat[key] = entry.list_data
-        elif entry.scalar_data is not None:
-            flat[key] = entry.scalar_data
-
-    return unflatten_payload(flat)  # type: ignore[return-value]
+    return unflatten_payload(_deserialize_payload_entries(wire))  # type: ignore[return-value]
 
 
 def returns_stage_payload(tags: Mapping[str, object] | AdditionalInformationPayload | None) -> bool:

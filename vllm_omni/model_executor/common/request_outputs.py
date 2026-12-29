@@ -11,10 +11,32 @@ vocabulary lives here.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
+
+_NON_INT_CONTAINER_TYPES = (list, tuple, dict, set, frozenset)
+_CACHED_TORCH_TENSOR_CLS: type | None = None
+
+
+def _torch_tensor_cls() -> type | None:
+    global _CACHED_TORCH_TENSOR_CLS
+    cls = _CACHED_TORCH_TENSOR_CLS
+    if cls is not None:
+        return cls
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None
+    cls = getattr(torch_mod, "Tensor", None)
+    if isinstance(cls, type):
+        _CACHED_TORCH_TENSOR_CLS = cls
+        return cls
+    return None
 
 
 def unwrap_request_output(output: object) -> tuple[object, object | None]:
@@ -41,37 +63,98 @@ def multimodal_output(output: object, completion: object | None = None) -> dict[
     return {}
 
 
+def _is_plain_tensor(value: object) -> TypeGuard[torch.Tensor]:
+    return type(value) is _torch_tensor_cls()
+
+
 def coerce_int(value: object) -> int | None:
-    """``int(value)`` for scalars, one-element tensors/arrays and numeric strings; ``None`` otherwise."""
-    detach = getattr(value, "detach", None)
-    if callable(detach):
+    """Convert scalars or the first tensor/array element to int, returning None on conversion failure."""
+    if value is None:
+        return None
+    vtype = type(value)
+    if vtype is int:
+        return value
+    if vtype is bool:
+        return int(value)
+    if vtype in _NON_INT_CONTAINER_TYPES:
+        return None
+    if _is_plain_tensor(value):
+        constants = getattr(sys.modules.get("vllm_omni.data_entry_keys"), "_IMMUTABLE_CPU_TENSORS", None)
+        if constants is not None and (constant := constants.get(id(value))) is not None:
+            return constant.scalar
         try:
-            flat = detach().cpu().reshape(-1)
-            if flat.numel() == 0:
+            numel = value.numel()
+            if numel == 0:
                 return None
-            value = flat[0].item()
-        except (RuntimeError, TypeError, ValueError, IndexError):
+            raw = value.item() if numel == 1 else value[(0,) * value.ndim].item()
+            return raw if type(raw) is int else int(raw)
+        except (AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
             return None
-    elif isinstance(value, np.ndarray):
+    if vtype is float:
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if vtype is str:
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    if isinstance(value, np.ndarray):
         if value.size == 0:
             return None
-        value = value.reshape(-1)[0].item()
+        value = value.item(0) if type(value) is np.ndarray else value.reshape(-1)[0].item()
+    else:
+        detach = getattr(value, "detach", None)
+        if callable(detach):
+            try:
+                t = detach()
+                if _is_plain_tensor(t):
+                    numel = t.numel()
+                    if numel == 0:
+                        return None
+                    value = t.item() if numel == 1 else t[(0,) * t.ndim].item()
+                else:
+                    flat = t.cpu().reshape(-1)
+                    if flat.numel() == 0:
+                        return None
+                    value = flat[0].item()
+            except (AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
+                return None
     try:
         return int(cast(Any, value))  # Any: duck-typed scalar (int/float/str/tensor item)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def coerce_int_list(value: object) -> list[int]:
     if value is None:
         return []
-    if hasattr(value, "detach"):
-        try:
-            value = value.detach().cpu().reshape(-1).tolist()
-        except (RuntimeError, TypeError, ValueError):
+    vtype = type(value)
+    if vtype is list or vtype is tuple:
+        if not value:
             return []
-    elif isinstance(value, np.ndarray):
+        if all(type(item) is int for item in value):
+            return list(value)
+        return [token_id for item in value if (token_id := coerce_int(item)) is not None]
+    if isinstance(value, np.ndarray):
+        if value.size == 0:
+            return []
+        if type(value) is np.ndarray and value.dtype.kind in "iu":
+            return value.reshape(-1).tolist()
         value = value.reshape(-1).tolist()
+    elif hasattr(value, "detach"):
+        try:
+            t = value.detach().cpu().reshape(-1)
+            raw = t.tolist()
+            if _is_plain_tensor(t):
+                import torch
+
+                if t.dtype in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+                    return raw
+            value = raw
+        except (AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
+            return []
     if not isinstance(value, (list, tuple)):
         return []
     return [token_id for item in value if (token_id := coerce_int(item)) is not None]

@@ -122,6 +122,18 @@ class OmniRenderer:
                         value=value,
                     )
 
+    def _resolve_content_format(self, params):
+        renderer = cast(BaseRenderer, self)
+        # MiniCPM-o 5.5 expects HF to expand structured media; pass placeholders
+        # already inserted by vLLM through its string path without patching vLLM.
+        if (
+            getattr(params, "chat_template", None) is None
+            and getattr(params, "chat_template_content_format", None) == "auto"
+            and renderer.model_config.architecture in ("MiniCPMO5_5", "MiniCPMO55OmniForConditionalGeneration")
+        ):
+            return "string"
+        return super()._resolve_content_format(params)  # type: ignore[misc]
+
     def _process_singleton(self, prompt, *, skip_mm_cache: bool = False, tok_params=None):
         renderer = cast(BaseRenderer, self)
         self._validate_video_processor_kwargs(prompt)

@@ -31,6 +31,7 @@ from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm_omni.core.sched.dtps_scheduler import _DEFAULT_DIT_LOAD_THRESHOLD, DTPSScheduler
 from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer, set_request_perf_chunk
 from vllm_omni.core.sched.fast_allocate import install_decode_allocate_fast_path
+from vllm_omni.core.sched.hybrid_checkpoint import ORDERED_CONTROL_BARRIER_KEY
 from vllm_omni.core.sched.omni_scheduler_mixin import (
     OmniSchedulerMixin,
     _request_finishes_on_next_stop,
@@ -67,10 +68,25 @@ _TEXT_INPUT_WAIT_TIMEOUT_SECONDS = 10.0
 _ENCODER_DEFER_SECONDS = 0.040
 
 
+def _is_duplex_interruption(buffer: object) -> bool:
+    """Recognize ordered checkpoint barriers and native duplex rollback controls."""
+    if type(buffer) is not dict and not isinstance(buffer, dict):
+        return False
+    if buffer.get(ORDERED_CONTROL_BARRIER_KEY) is True:
+        return True
+    duplex = buffer.get("duplex")
+    if duplex is None or (type(duplex) is not dict and not isinstance(duplex, dict)):
+        return False
+    payload = duplex.get("payload")
+    return (type(payload) is dict or isinstance(payload, dict)) and payload.get("duplex_interruption") is True
+
+
 def _segment_generation_of(request: Request) -> int | None:
     """Scheduler segment identity for this poll, if the request carries one."""
     raw = getattr(request, "_omni_segment_generation", None)
-    if isinstance(raw, bool) or not isinstance(raw, int):
+    if type(raw) is int:
+        return raw
+    if raw is None or isinstance(raw, bool) or not isinstance(raw, int):
         return None
     return raw
 
@@ -356,6 +372,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
+        self._tts_early_first_packet_tokens = int(extra.get("tts_early_first_packet_tokens", 0) or 0)
         self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
@@ -376,8 +393,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if ckpt_coord is not None and request.request_id in self.requests:
             existing = self.requests[request.request_id]
             req_buf = getattr(request, "model_intermediate_buffer", None)
-            from vllm_omni.core.sched.hybrid_checkpoint import ORDERED_CONTROL_BARRIER_KEY
-
             is_incoming_interruption = isinstance(req_buf, dict) and req_buf.get(ORDERED_CONTROL_BARRIER_KEY) is True
             if is_incoming_interruption:
                 existing._queued_interruption_barriers = (
@@ -678,6 +693,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if type(self._decode_burst) is not int or self._decode_burst < 0:
             raise ValueError("ar_decode_burst must be a non-negative integer")
         self._decode_steps = 0
+        self._resumable_decode_burst_coalesce = extra.get("ar_resumable_decode_burst_coalesce") is True
+        self._duplex_shadow_lookahead = False
+        if extra.get("duplex_shadow_lookahead") is True:
+            parallel = self.vllm_config.parallel_config
+            self._duplex_shadow_lookahead = parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
         self._max_prefill_rows = int(extra.get("ar_max_prefill_rows_per_step", 0) or 0)
         if self._max_prefill_rows < 0:
             raise ValueError("ar_max_prefill_rows_per_step must be >= 0")
@@ -727,6 +747,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._last_talker_refill_deferred = False
         refill = extra.get("coalesce_kstep_refill", extra.get("minicpmo_talker_refill_coalesce"))
         self._talker_refill_coalesce = refill is True
+        coalesce_prefill_only = extra.get("generation_coalesce_prefill_only", False)
+        if not isinstance(coalesce_prefill_only, bool):
+            raise ValueError("generation_coalesce_prefill_only must be a boolean")
+        self._generation_coalesce_prefill_only = coalesce_prefill_only
         if "generation_min_batch_size" not in extra and "ar_default_generation_min_batch_size" in extra:
             target = int(extra["ar_default_generation_min_batch_size"])
             if target > self.max_num_running_reqs or self._generation_coalescing_incompatibility(extra):
@@ -773,6 +797,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if not ready_ids or self._generation_batch_ready(ready_ids):
             self._generation_batch_deadline = None
             return False
+        if getattr(self, "_generation_coalesce_prefill_only", False) and any(
+            request.num_computed_tokens >= request.num_prompt_tokens
+            and request.num_tokens_with_spec + request.num_output_placeholders > request.num_computed_tokens
+            for request in self.running
+        ):
+            self._generation_batch_deadline = None
+            return False
         now = time.monotonic()
         if self._generation_batch_deadline is None:
             self._generation_batch_deadline = now + max_wait
@@ -798,6 +829,113 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return False
         oldest = min(request.arrival_time for request in self.waiting)
         return time.time() - oldest < max_wait_s
+
+    def _should_coalesce_resumable_decode_burst(self) -> bool:
+        """Let pure-decode rows finish their unit before admitting resumable prefills."""
+        if not getattr(self, "_resumable_decode_burst_coalesce", False):
+            # The existing row-limited admission policy owns self._decode_steps.
+            return False
+        if (
+            self._pause_state != PauseState.UNPAUSED
+            or self.policy != SchedulingPolicy.FCFS
+            or self._decode_steps >= self._decode_burst
+            or not self.running
+            or self.waiting
+            or getattr(self, "async_kv_waiting", None)
+            # Do not restart generation coalescing's deadline on the admission step.
+            or getattr(self, "_generation_batch_deadline", None) is not None
+        ):
+            self._decode_steps = 0
+            return False
+        # Moving a stochastic row to another batch changes which draws it
+        # receives from the shared generator, even for identical logits.
+        for req in self.running:
+            if (
+                req.status != RequestStatus.RUNNING
+                or req.sampling_params is None
+                or req.sampling_params.temperature != 0
+                or req.num_computed_tokens < req.num_prompt_tokens
+                or req.num_computed_tokens >= req.num_tokens_with_spec + req.num_output_placeholders
+                or getattr(req, "next_decode_eligible_step", 0) > self.current_step + 1
+                or getattr(req, "_is_interruption_barrier", False)
+                or getattr(req, "_queued_interruption_barriers", 0)
+                or _is_duplex_interruption(getattr(req, "model_intermediate_buffer", None))
+            ):
+                self._decode_steps = 0
+                return False
+        has_append = False
+        for req in self.kv_holding_waiting:
+            if (
+                req.status not in (RequestStatus.WAITING, RequestStatus.WAITING_FOR_STREAMING_REQ)
+                or not req.resumable
+                or req.sampling_params is None
+                or req.sampling_params.temperature != 0
+                or getattr(req, "_is_interruption_barrier", False)
+                or getattr(req, "_queued_interruption_barriers", 0)
+                or _is_duplex_interruption(getattr(req, "model_intermediate_buffer", None))
+            ):
+                self._decode_steps = 0
+                return False
+            if req.status == RequestStatus.WAITING:
+                has_append = True
+        if not has_append:
+            self._decode_steps = 0
+            return False
+        self._decode_steps += 1
+        return True
+
+    def _collect_duplex_shadow_lookahead(self, scheduler_output: SchedulerOutput) -> list[dict[str, object]] | None:
+        """Peek (never pop) next-queued duplex append envelopes for GPU-shadow CPU lookahead."""
+        if not getattr(self, "_duplex_shadow_lookahead", False):
+            return None
+        if getattr(scheduler_output, "total_num_scheduled_tokens", 0) < 64:
+            return None
+        num_sched = getattr(scheduler_output, "num_scheduled_tokens", None)
+        if not isinstance(num_sched, dict) or not num_sched:
+            return None
+        limit = min(64, self.max_num_running_reqs)
+        lookahead: list[dict[str, object]] = []
+        seen_sessions: set[str] = set()
+
+        def _try_add(buf: object) -> None:
+            if not isinstance(buf, dict) or _is_duplex_interruption(buf):
+                return
+            duplex = buf.get("duplex")
+            if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
+                return
+            sid = str(duplex.get("session_id") or "")
+            if not sid or sid in seen_sessions:
+                return
+            seen_sessions.add(sid)
+            lookahead.append(duplex)
+
+        for req_id, tokens in num_sched.items():
+            if tokens <= 0:
+                continue
+            req = self.requests.get(req_id)
+            if req is None or req.status != RequestStatus.RUNNING or not req.resumable:
+                continue
+            sq = req.streaming_queue
+            if (
+                sq
+                and not getattr(req, "_is_interruption_barrier", False)
+                and not getattr(req, "_queued_interruption_barriers", 0)
+                and not _is_duplex_interruption(getattr(req, "model_intermediate_buffer", None))
+            ):
+                _try_add(getattr(sq[0], "model_intermediate_buffer", None))
+                if len(lookahead) >= limit:
+                    return lookahead
+        for req in self.kv_holding_waiting:
+            if (
+                req.status == RequestStatus.WAITING
+                and req.resumable
+                and not getattr(req, "_is_interruption_barrier", False)
+                and not getattr(req, "_queued_interruption_barriers", 0)
+            ):
+                _try_add(getattr(req, "model_intermediate_buffer", None))
+                if len(lookahead) >= limit:
+                    return lookahead
+        return lookahead or None
 
     def _should_coalesce_talker_refill(self) -> bool:
         """Give a near-full K-step batch one decode step to free more slots."""
@@ -963,42 +1101,61 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         running = getattr(self, "running", None)
         if not running:
             return
-        lens = sorted({len(getattr(req, "spec_token_ids", ()) or ()) for req in running})
-        # A 0 in the set is a prefill chunk's buffer (legitimately empty),
-        # but a {0, num_spec} *mix* is itself uneven: the next schedule()
-        # books a width-1 row for the empty buffer next to a 1+num_spec row
-        # for the full one, so any multi-value set goes.
-        if lens == [num_spec]:
+        runnable = [req for req in running if self._request_is_runnable(req)]
+        target_spec = num_spec
+        early_k = int(getattr(self, "_tts_early_first_packet_tokens", 0) or 0)
+        if runnable and len(runnable) <= 2 and early_k > 1 and early_k - 1 < num_spec:
+            all_first_onset = True
+            for req in runnable:
+                prompt_len = (
+                    len(req.prompt_token_ids)
+                    if getattr(req, "prompt_token_ids", None) is not None
+                    else int(getattr(req, "num_prompt_tokens", -1))
+                )
+                if int(getattr(req, "num_computed_tokens", 0) or 0) != prompt_len:
+                    all_first_onset = False
+                    break
+                meta = None
+                for attr in ("model_intermediate_buffer", "additional_information"):
+                    raw = getattr(req, attr, None)
+                    if raw is None:
+                        continue
+                    info = raw if isinstance(raw, Mapping) else deserialize_additional_information(raw)
+                    if isinstance(info, Mapping) and isinstance(info.get("meta"), Mapping):
+                        meta = info["meta"]
+                        break
+                if not isinstance(meta, Mapping) or not meta.get("unit_aligned") or not meta.get("turn_start"):
+                    all_first_onset = False
+                    break
+            if all_first_onset:
+                target_spec = early_k - 1
+                logger.info_once(
+                    "[kstep] early first-packet onset active: target_spec=%d (K=%d)",
+                    target_spec,
+                    target_spec + 1,
+                )
+        lens = sorted({len(getattr(req, "spec_token_ids", ()) or ()) for req in runnable})
+        if not runnable or lens == [target_spec]:
             return
-        # Mixed widths would force the next step onto a single-frame span,
-        # wasting stage 1's K-position reservation and halving wide-batch
-        # throughput. Fill the short buffers to ``num_spec`` so consecutive
-        # steps all run the multi-frame loop. The uniform all-empty set is
-        # filled for the same reason: the step after a bare proposer pass has
-        # no drafts at all, and leaving it at width 1 would keep the K-step
-        # disarmed until something else re-arms it (measured wide-batch
-        # collapse: 16-row batches ran single-frame for entire runs).
         filled = 0
         max_model_len = getattr(self, "max_model_len", None)
-        for req in running:
+        for req in runnable:
             have = len(getattr(req, "spec_token_ids", ()) or ())
-            if have >= num_spec:
+            if have == target_spec:
                 continue
-            # Never book spec slots past the context limit: upstream's
-            # pad_spec_decode applies the same check before widening a row.
             if max_model_len is not None:
                 num_tokens = len(getattr(req, "all_token_ids", ()) or ())
-                if num_tokens + num_spec > max_model_len:
+                if num_tokens + target_spec > max_model_len:
                     continue
-            req.spec_token_ids = [CONTINUE_TOKEN_ID] * num_spec
+            req.spec_token_ids = [CONTINUE_TOKEN_ID] * target_spec
             filled += 1
         if filled:
             logger.debug(
-                "[kstep] padded %d short draft buffers %s to num_spec=%d across %d running requests",
+                "[kstep] adjusted %d draft buffers %s to target_spec=%d across %d runnable requests",
                 filled,
                 lens,
-                num_spec,
-                len(running),
+                target_spec,
+                len(runnable),
             )
 
     @staticmethod
@@ -1316,15 +1473,34 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     def _seeded_isolation_plan(self) -> tuple[bool, bool]:
         """Whether to defer admission and/or admit only a waiting seeded request."""
         parked_running = self._parked_running_requests()
+        running = self.running
+        has_running = bool(running) or bool(parked_running)
+        seeded_running = False
+        for r in running:
+            if request_is_seeded(getattr(r, "sampling_params", None)):
+                seeded_running = True
+                break
+        if not seeded_running:
+            for r in parked_running:
+                if request_is_seeded(getattr(r, "sampling_params", None)):
+                    seeded_running = True
+                    break
+        if seeded_running:
+            return True, False
+        seeded_waiting = False
+        for r in self.waiting:
+            if request_is_seeded(getattr(r, "sampling_params", None)) and self._request_is_runnable(r):
+                seeded_waiting = True
+                break
+        if not seeded_waiting:
+            for r in self.kv_holding_waiting:
+                if request_is_seeded(getattr(r, "sampling_params", None)) and self._request_is_runnable(r):
+                    seeded_waiting = True
+                    break
         return isolation_plan(
-            has_running=bool(self.running) or bool(parked_running),
-            seeded_running=any(
-                request_is_seeded(getattr(r, "sampling_params", None)) for r in (*self.running, *parked_running)
-            ),
-            seeded_waiting=any(
-                request_is_seeded(getattr(r, "sampling_params", None)) and self._request_is_runnable(r)
-                for r in (*self.waiting, *self.kv_holding_waiting)
-            ),
+            has_running=has_running,
+            seeded_running=False,
+            seeded_waiting=seeded_waiting,
         )
 
     def _promote_seeded_request(self, queues: tuple[str, ...] = ("kv_holding", "waiting")) -> tuple[str, object] | None:
@@ -1543,7 +1719,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         original_wait_queues = None
         if prefill_admission_deferred is None:
             prefill_admission_deferred = self._should_defer_waiting_admission()
-        deferred = seeded_defer or coalesce_talker_refill or prefill_admission_deferred
+        resumable_decode_burst = (
+            not (
+                seeded_defer
+                or coalesce_talker_refill
+                or prefill_admission_deferred
+                or solo_queue is not None
+                or drain_kv
+            )
+            and self._should_coalesce_resumable_decode_burst()
+        )
+        deferred = seeded_defer or coalesce_talker_refill or prefill_admission_deferred or resumable_decode_burst
         if deferred or solo_queue is not None or drain_kv:
             original_wait_queues = self.waiting, self.kv_holding_waiting
             if deferred:
@@ -1599,7 +1785,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             occupied = len(self.running) + parked_streaming_sessions
             prioritize_turns = getattr(self, "_prioritize_streaming_turns", False)
             running = len(self.running)
-            burst = prioritize_turns and running > 0 and self._decode_burst > 0
+            burst = (
+                prioritize_turns
+                and running > 0
+                and self._decode_burst > 0
+                and not getattr(self, "_resumable_decode_burst_coalesce", False)
+            )
             if burst and self._decode_steps < self._decode_burst and self._prefer_decode(running):
                 self._decode_steps += 1
                 allowance = 0
@@ -1801,6 +1992,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             omni_output.duplex_carry_ops = window_ops
         if checkpoint_ops:
             omni_output.omni_checkpoint_ops = checkpoint_ops
+        lookahead = self._collect_duplex_shadow_lookahead(scheduler_output)
+        if lookahead:
+            omni_output.duplex_lookahead_buffers = lookahead
         return omni_output
 
     def update_from_output(
@@ -1925,12 +2119,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # row index from req_ids like the pin's scheduler does.
         req_indices = {req_id: i for i, req_id in enumerate(model_runner_output.req_ids)}
         window_policy = getattr(self, "_window_policy", None)
+        native_resumable_sched = bool(getattr(self, "_native_resumable", False))
+        is_mm_encoder_only = bool(getattr(self, "is_mm_encoder_only", False))
+        request_errors_map = getattr(model_runner_output, "request_errors", None)
+        invalid_logits_req_ids = getattr(model_runner_output, "invalid_logits_req_ids", ())
+        requests_map = self.requests
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             if num_tokens_scheduled <= 0:
                 # A zero-token schedule entry used to die on the bare assert
                 # below with no context. Report which request and in what state
                 # first; the assert still fires.
-                _r = self.requests.get(req_id)
+                _r = requests_map.get(req_id)
                 _spec = scheduler_output.scheduled_spec_decode_tokens.get(req_id)
                 logger.error(
                     "SCHED0 zero-token schedule: req=%s n=%s spec_tokens=%s status=%s "
@@ -1945,7 +2144,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     dict(list(num_scheduled_tokens.items())[:8]),
                 )
             assert num_tokens_scheduled > 0
-            request = self.requests.get(req_id)
+            request = requests_map.get(req_id)
             if request is not None:
                 # Settle the in-flight tokens counted in schedule().
                 # Must happen before the skips below — failed-KV-load and
@@ -2000,7 +2199,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # domains must consume the old frame before new output passes.
                 request.async_tokens_to_discard = max(0, stale_async_tokens - len(generated_token_ids))
 
-            native_resumable_output = getattr(self, "_native_resumable", False) and getattr(
+            native_resumable_output = native_resumable_sched and getattr(
                 request, "_omni_native_resumable_sender", request.resumable
             )
             if native_resumable_output:
@@ -2028,8 +2227,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
             status_before_stop = request.status
             sampling_validation_failed = False
-            model_error = (getattr(model_runner_output, "request_errors", None) or {}).get(req_id)
-            if model_error is None and req_id in getattr(model_runner_output, "invalid_logits_req_ids", ()):
+            model_error = request_errors_map.get(req_id) if request_errors_map else None
+            if model_error is None and invalid_logits_req_ids and req_id in invalid_logits_req_ids:
                 model_error = "Sampling received a row with no finite logits"
             if model_error is not None:
                 request.status = RequestStatus.FINISHED_ERROR
@@ -2238,16 +2437,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if request.status != RequestStatus.FINISHED_ERROR:
                     request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
-            elif (
-                # Upstream parity: an encoder-only instance publishes
-                # embeddings instead of sampling, so it stops as soon as the
-                # whole prompt is consumed. Encoder inputs are never scheduled
-                # past a multi-modal item the encoder cache could not admit, so
-                # a consumed prompt also means every item in it was encoded.
-                # getattr: upstream Scheduler.__init__ sets is_mm_encoder_only,
-                # but SimpleNamespace/__new__ unit-test stubs may not carry it.
-                getattr(self, "is_mm_encoder_only", False) and request.num_computed_tokens >= request.num_prompt_tokens
-            ):
+            elif is_mm_encoder_only and request.num_computed_tokens >= request.num_prompt_tokens:
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
@@ -2844,19 +3034,25 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         return not ends_at_stage_zero or returns_stage_payload(getattr(request, "additional_information", None))
 
     def _minicpmo45_output_cache_trims(self) -> bool:
-        """Whether the stage-0 output prefix cache drops rows it counts as delivered.
-
-        The worker runs it only with enable_prefix_caching (the same CacheConfig
-        field as enable_caching) and the model's caches_turn_outputs opt-in
-        (stage_prefix_cache_config, worker/prefix_cache.py). Its delivery
-        watermark advances when a step is scheduled, so it also counts rows of
-        an output the scheduler drops.
-        """
-        from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
-
-        return bool(getattr(getattr(self, "kv_cache_manager", None), "enable_caching", False)) and caches_turn_outputs(
-            getattr(self, "vllm_config", None)
+        """Whether the stage-0 output prefix cache drops rows it counts as delivered."""
+        kv_cache_manager = getattr(self, "kv_cache_manager", None)
+        vllm_config = getattr(self, "vllm_config", None)
+        model_config = getattr(vllm_config, "model_config", None)
+        signature = (
+            id(kv_cache_manager),
+            bool(getattr(kv_cache_manager, "enable_caching", False)),
+            id(vllm_config),
+            getattr(model_config, "model_stage", None),
+            getattr(model_config, "session_mode", None),
+            getattr(vllm_config, "speculative_config", None) is None,
         )
+        cached = getattr(self, "_minicpmo45_output_cache_trims_cache", None)
+        if not isinstance(cached, tuple) or cached[0] != signature:
+            from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
+
+            value = bool(getattr(kv_cache_manager, "enable_caching", False)) and caches_turn_outputs(vllm_config)
+            cached = self._minicpmo45_output_cache_trims_cache = (signature, value)
+        return cached[1]
 
     def _hold_minicpmo45_terminal_steps(self) -> list[tuple[Request, int]]:
         """Keep terminal forwards draft-free and never schedule one twice.
