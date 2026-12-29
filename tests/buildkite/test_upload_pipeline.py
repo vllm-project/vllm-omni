@@ -775,6 +775,37 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert "pytest-stderr" in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("lane", "turn_jobs", "duplex_job"),
+    [
+        ("ready", {"Offline Test", "Online Test", "Perf Test"}, "Duplex E2E Test"),
+        ("merge", {"Test"}, "Duplex Test"),
+    ],
+)
+def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
+    pipeline = Path(f".buildkite/cuda/test-{lane}.yml")
+    doc = yaml.safe_load(pipeline.read_text())
+    prefix = "Omni · MiniCPM-o 5.5 "
+
+    def selected(source):
+        filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
+        return {
+            step["label"].removeprefix(prefix)
+            for step in _leaf_steps(filtered["steps"])
+            if step.get("label", "").startswith(prefix)
+        }
+
+    for source in (
+        "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
+        ".buildkite/cuda/scripts/setup_minicpmo_5_5.sh",
+    ):
+        assert selected(source) == turn_jobs | {duplex_job}
+    assert selected("tests/e2e/minicpmo_5_5_turn.yaml") == turn_jobs
+    assert selected("tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
+    assert not selected("vllm_omni/deploy/minicpmo_4_5.yaml")
+
+
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     sources = (
         "vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py",

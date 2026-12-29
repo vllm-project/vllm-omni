@@ -1142,10 +1142,16 @@ def test_realtime_duplex_demo_response_required_uses_deterministic_sampling():
             session_id=None,
             validation_mode="response-required",
             temperature=None,
+            session_extra_body={"force_listen_count": 5, "ls_speak_threshold": 0.0},
         )
     )
 
     assert event["session"]["temperature"] == 0.0
+    assert event["session"]["extra_body"] == {
+        "auto_response": True,
+        "force_listen_count": 5,
+        "ls_speak_threshold": 0.0,
+    }
 
 
 def test_realtime_duplex_demo_model_policy_preserves_default_sampling():
@@ -1163,6 +1169,7 @@ def test_realtime_duplex_demo_model_policy_preserves_default_sampling():
     )
 
     assert "temperature" not in event["session"]
+    assert event["session"]["extra_body"] == {"auto_response": True, "force_listen_count": 0}
 
 
 def test_realtime_duplex_demo_resolves_explicit_turn_durations():

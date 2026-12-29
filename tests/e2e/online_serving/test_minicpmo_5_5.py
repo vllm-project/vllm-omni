@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Online MiniCPM-o 5.5 turn inference on two H100s."""
+
+from pathlib import Path
+
+import pytest
+
+from tests.helpers.mark import hardware_test
+from tests.helpers.runtime import OmniServerParams
+
+pytestmark = pytest.mark.omni
+
+_SERVER = OmniServerParams(
+    model="openbmb/MiniCPM-o-5_5",
+    stage_config_path=str(Path(__file__).resolve().parents[1] / "minicpmo_5_5_turn.yaml"),
+    server_args=["--trust-remote-code"],
+    stage_init_timeout=1800,
+    init_timeout=1800,
+)
+
+
+@pytest.mark.core_model
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
+def test_text_to_text(omni_server, openai_client) -> None:
+    openai_client.send_omni_request(
+        {
+            "model": omni_server.model,
+            "messages": [{"role": "user", "content": "What is the capital of China? Reply in English."}],
+            "modalities": ["text"],
+            "stream": False,
+            "key_words": {"text": ["Beijing"]},
+            "extra_body": {"max_tokens": 64, "chat_template_kwargs": {"enable_thinking": False}},
+        }
+    )
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
+def test_streaming_speech(omni_server, openai_client) -> None:
+    responses = openai_client.send_omni_request(
+        {
+            "model": omni_server.model,
+            "messages": [{"role": "user", "content": "Say exactly: The sun is shining brightly today."}],
+            "modalities": ["text", "audio"],
+            "stream": True,
+            "extra_body": {
+                "max_tokens": 64,
+                "chat_template_kwargs": {"enable_thinking": False, "use_tts_template": True},
+            },
+        }
+    )
+    assert responses[0].audio_bytes

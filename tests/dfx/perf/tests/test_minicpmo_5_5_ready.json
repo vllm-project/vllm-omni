@@ -1,0 +1,41 @@
+[
+  {
+    "test_name": "test_minicpmo_5_5_ready",
+    "description": "Seed-TTS turn serving on two H100s. Match the 4.5 Ready prompt counts and concurrency. Record 5.5 metrics until hardware baselines are available.",
+    "mark": [
+      {"hardware_marks": {"res": {"cuda": "H100"}, "num_cards": 2}},
+      "core_model",
+      "omni"
+    ],
+    "server_params": {
+      "model": "openbmb/MiniCPM-o-5_5",
+      "extra_cli_args": [
+        "--deploy-config", "tests/e2e/minicpmo_5_5_turn.yaml",
+        "--trust-remote-code",
+        "--stage-init-timeout", "1800",
+        "--init-timeout", "1800"
+      ]
+    },
+    "benchmark_params": [
+      {
+        "dataset_name": "seed-tts",
+        "dataset_path": "zhaochenyang20/seed-tts-eval",
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "num_prompts": [10, 80, 160],
+        "max_concurrency": [1, 8, 16],
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "seed_tts_locale": "en",
+        "omni_fail_fast_on_timeout": true,
+        "extra_body": {
+          "modalities": ["text", "audio"],
+          "chat_template_kwargs": {"enable_thinking": false, "use_tts_template": true}
+        },
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "baseline": {}
+      }
+    ]
+  }
+]

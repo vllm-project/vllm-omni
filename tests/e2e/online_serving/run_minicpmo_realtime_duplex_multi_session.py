@@ -537,6 +537,7 @@ def _demo_args(
         first_turn_transcript=f"session {index} input",
         omit_transcript_hints=True,
         validation_mode=validation_mode,
+        session_extra_body=getattr(args, "session_extra_body", {}),
         temperature=args.temperature,
         scenario=getattr(args, "scenario", "sequential"),
         silence_ms=getattr(args, "silence_ms", 500),

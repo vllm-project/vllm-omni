@@ -636,6 +636,7 @@ def _session_update_event(args: DemoArgs) -> dict[str, object]:
         "extra_body": {
             "auto_response": True,
             "force_listen_count": 0,
+            **getattr(args, "session_extra_body", {}),
         },
     }
     temperature = getattr(args, "temperature", None)

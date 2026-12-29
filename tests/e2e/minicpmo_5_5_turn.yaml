@@ -1,0 +1,34 @@
+base_config: ../../vllm_omni/deploy/minicpmo_5_5_audio.yaml
+pipeline: minicpmo_5_5_turn
+session_mode: turn
+connectors:
+  connector_of_shared_memory:
+    extra:
+      codec_chunk_frames: 50
+      codec_left_context_frames: 3
+      token2wav_n_timesteps: 10
+      token2wav_cfg_rate: 0.25
+stages:
+  - stage_id: 0
+    max_model_len: 4096
+    hf_overrides:
+      text_config:
+        architectures: [Qwen3_5MoeForCausalLM]
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 512
+      repetition_penalty: 1.0
+      detokenize: true
+  - stage_id: 1
+    default_sampling_params:
+      temperature: 0.65
+      top_p: 1.0
+      top_k: -1
+      repetition_penalty: 1.05
+      min_tokens: 0
+      max_tokens: 4096
+      seed: 42
+      detokenize: false
+      stop_token_ids: [1]

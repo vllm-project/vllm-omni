@@ -273,6 +273,21 @@ steps:
       - pytest -sv tests/entrypoints/ -m 'core_model and cuda' --run-level 'core_model' --deselect tests/entrypoints/test_async_omni.py::test_diffusion_generate_request_id
     mirror_hardwares: l4_1
 
+  - group: ":card_index_dividers: Performance Test"
+    depends_on: upload-ready-pipeline
+    steps:
+      - label: "Omni · MiniCPM-o 5.5 Perf Test"
+        cancel_on_build_failing: true
+        source_file_dependencies: [omni_minicpmo_5_5_perf, ci_cuda, omni_gpu_workers]
+        timeout_in_minutes: 90
+        artifact_paths:
+          - tests/dfx/perf/results/*.json
+        commands:
+          - . .buildkite/cuda/scripts/setup_minicpmo_5_5.sh
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_5_5_ready.json -m 'core_model and cuda'
+        mirror_hardwares: h100_2
+
   - group: ":card_index_dividers: E2E Test"
     depends_on: upload-ready-pipeline
     steps:
@@ -358,6 +373,36 @@ steps:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json -m 'core_model and cuda'
         mirror_hardwares: h100_1
+
+      - label: "Omni · MiniCPM-o 5.5 Offline Test"
+        cancel_on_build_failing: true
+        source_file_dependencies: omni_minicpmo_5_5_function
+        timeout_in_minutes: 45
+        commands:
+          - . .buildkite/cuda/scripts/setup_minicpmo_5_5.sh
+          - pytest -sv tests/e2e/offline_inference/test_minicpmo_5_5.py -m 'core_model and cuda' --run-level core_model
+        mirror_hardwares: h100_2
+
+      - label: "Omni · MiniCPM-o 5.5 Online Test"
+        cancel_on_build_failing: true
+        source_file_dependencies: omni_minicpmo_5_5_function
+        timeout_in_minutes: 45
+        commands:
+          - . .buildkite/cuda/scripts/setup_minicpmo_5_5.sh
+          - pytest -sv tests/e2e/online_serving/test_minicpmo_5_5.py -m 'core_model and cuda' --run-level core_model
+        mirror_hardwares: h100_2
+
+      - label: "Omni · MiniCPM-o 5.5 Duplex E2E Test"
+        cancel_on_build_failing: true
+        source_file_dependencies: omni_minicpmo_5_5_duplex_function
+        timeout_in_minutes: 60
+        artifact_paths:
+          - tests/e2e/online_serving/results/minicpmo_5_5_duplex/**/*.json
+        commands:
+          - . .buildkite/cuda/scripts/setup_minicpmo_5_5.sh
+          - mkdir -p tests/e2e/online_serving/results
+          - pytest -sv tests/e2e/online_serving/test_minicpmo_5_5_duplex.py -m 'core_model and cuda' --run-level advanced_model --basetemp=tests/e2e/online_serving/results/minicpmo_5_5_duplex
+        mirror_hardwares: h100_2
 
       - label: "TTS · Qwen3-TTS CustomVoice E2E Test"
         cancel_on_build_failing: true
