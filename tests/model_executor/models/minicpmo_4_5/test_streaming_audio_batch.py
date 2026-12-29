@@ -25,6 +25,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     supports_colocated_npu_duplex_preparation,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+    MiniCPMO45Stage0DuplexRuntime,
     _MiniCPMO45AudioEncodeRequest,
     _MiniCPMO45Stage0SessionState,
 )
@@ -195,6 +196,14 @@ def _ascend_audio_runtime(mocker, soc, *, colocated=True, requested=None):
 
 
 @pytest.mark.cpu
+def test_native_audio_cache_without_stage_model(mocker):
+    runtime = object.__new__(MiniCPMO45Stage0DuplexRuntime)
+    probe = mocker.patch("vllm_omni.platforms.npu.ascend_warmup_patch._probe_soc_name")
+    assert runtime._use_native_audio_cache is False
+    probe.assert_not_called()
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize(
     ("soc", "colocated", "requested", "route"),
     [
@@ -202,18 +211,23 @@ def _ascend_audio_runtime(mocker, soc, *, colocated=True, requested=None):
         ("Ascend910B1", True, True, "native"),
         ("Ascend910B1", True, False, "single"),
         ("Ascend910_9382", True, None, "native"),
+        ("ascend910_9382", True, None, "native"),
+        (" Ascend910_9382-rev1 ", True, None, "native"),
         ("Ascend910_9382", True, True, "native"),
         ("Ascend910_9382", True, False, "single"),
         ("Ascend910_9382", False, None, "single"),
         ("Ascend910_9382", False, True, "generic"),
+        ("Ascend910_9362", True, None, "single"),
+        ("Ascend910_9362", True, True, "generic"),
+        ("Ascend910C", True, None, "single"),
+        ("", True, None, "single"),
         ("Ascend910B2", True, None, "single"),
         ("Ascend910B2", True, True, "generic"),
     ],
 )
 def test_stage0_ascend_audio_batching(mocker, soc, colocated, requested, route):
     runtime = _ascend_audio_runtime(mocker, soc, colocated=colocated, requested=requested)
-    if soc == "Ascend910_9382":
-        assert not runtime._colocated_npu_duplex
+    assert runtime._colocated_npu_duplex is (soc == "Ascend910B1")
     batch = mocker.patch.object(runtime.thinker, "get_audio_embedding_streaming_batch")
     encoder = runtime._batched_audio_encoder()
     if route == "native":
@@ -227,12 +241,20 @@ def test_stage0_ascend_audio_batching(mocker, soc, colocated, requested, route):
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize(("dtype", "attention"), [(torch.float32, "sdpa"), (torch.bfloat16, "eager")])
-def test_stage0_9382_native_batch_requires_bf16_sdpa(mocker, dtype, attention):
+@pytest.mark.parametrize(
+    ("device", "dtype", "attention"),
+    [("npu", torch.float32, "sdpa"), ("npu", torch.bfloat16, "eager"), ("cpu", torch.bfloat16, "sdpa")],
+)
+def test_stage0_9382_native_batch_requires_bf16_sdpa(mocker, device, dtype, attention):
     runtime = _ascend_audio_runtime(mocker, "Ascend910_9382")
+    runtime.thinker.apm.conv1.weight.device.type = device
     runtime.thinker.apm.conv1.weight.dtype = dtype
     runtime.thinker.apm.config._attn_implementation = attention
-    assert runtime._batched_audio_encoder() is None
+    info = mocker.patch("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0.logger.info")
+    for _ in range(2):
+        assert runtime._batched_audio_encoder() is None
+    info.assert_called_once()
+    assert "Encoding per session" in info.call_args.args[0]
 
 
 @pytest.mark.cpu
