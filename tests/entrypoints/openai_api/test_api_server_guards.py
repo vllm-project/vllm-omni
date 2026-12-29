@@ -45,7 +45,7 @@ import json
 import logging
 import signal
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -820,6 +820,41 @@ async def _serve_assembled_app(
     return app
 
 
+_WORKER_EXIT_TIMEOUT_S = 10.0
+_TASK_CLEANUP_TIMEOUT_S = 2.0
+
+
+@asynccontextmanager
+async def _worker_watchdog(
+    worker: asyncio.Task[None],
+    *,
+    extra_tasks: Callable[[], Sequence[asyncio.Task[None] | None]] | None = None,
+    timeout: float = _WORKER_EXIT_TIMEOUT_S,
+    cleanup_timeout: float = _TASK_CLEANUP_TIMEOUT_S,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    async def await_worker() -> None:
+        done, pending = await asyncio.wait({worker}, timeout=timeout)
+        assert worker in done, f"worker task still pending after {timeout:.2f}s: {pending}"
+        await worker
+
+    try:
+        yield await_worker
+    finally:
+        tasks = [
+            task
+            for task in dict.fromkeys((worker, *(extra_tasks() if extra_tasks is not None else ())))
+            if task is not None
+        ]
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending, timeout=cleanup_timeout)
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                task.exception()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_path", ["normal", "app_init", "config", "http_start", "http_run", "cancelled"])
 async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mocker, exit_path):
@@ -827,6 +862,8 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     http_running = asyncio.Event()
     sock = _FakeSocket()
     close_socket = mocker.spy(sock, "close")
+    worker: asyncio.Task[None] | None = None
+    http_task: asyncio.Task[None] | None = None
 
     @asynccontextmanager
     async def build_engine(*_args, **_kwargs):
@@ -853,6 +890,7 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         events.append("storage_stopped")
 
     async def serve_http(_app, **_kwargs):
+        nonlocal http_task
         if exit_path == "http_start":
             raise RuntimeError("http_start failed")
 
@@ -861,10 +899,13 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
             if exit_path == "http_run":
                 raise RuntimeError("http_run failed")
             if exit_path == "cancelled":
+                assert worker is not None
+                asyncio.get_running_loop().call_soon(worker.cancel)
                 await asyncio.Future()
             events.append("http_finished")
 
-        return asyncio.create_task(run_http())
+        http_task = asyncio.create_task(run_http())
+        return http_task
 
     storage_start = mocker.AsyncMock(side_effect=start_storage)
     storage_stop = mocker.AsyncMock(side_effect=stop_storage)
@@ -877,16 +918,17 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
     monkeypatch.setattr(api_server, "serve_http", serve_http)
 
     worker = asyncio.create_task(api_server.omni_run_server_worker("127.0.0.1:8000", sock, _minimal_args()))
-    if exit_path == "normal":
-        await asyncio.wait_for(worker, timeout=2)
-    elif exit_path == "cancelled":
-        await asyncio.wait_for(http_running.wait(), timeout=2)
-        worker.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await worker
-    else:
-        with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
-            await asyncio.wait_for(worker, timeout=2)
+    async with _worker_watchdog(worker, extra_tasks=lambda: (http_task,)) as await_worker:
+        if exit_path == "normal":
+            await await_worker()
+        elif exit_path == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await await_worker()
+            assert http_running.is_set()
+            assert http_task is not None and http_task.cancelled()
+        else:
+            with pytest.raises(RuntimeError, match=f"{exit_path} failed"):
+                await await_worker()
 
     close_socket.assert_called_once_with()
     assert sock.closed
@@ -900,6 +942,60 @@ async def test_server_worker_closes_storage_and_socket_on_exit(monkeypatch, mock
         assert events.index("storage_started") < events.index("storage_stopped") < events.index("engine_closed")
     if exit_path == "normal":
         assert events.index("http_finished") < events.index("storage_stopped")
+
+
+@pytest.mark.asyncio
+async def test_server_worker_watchdog_reports_pending_worker_within_deadline():
+    worker_started = asyncio.Event()
+    http_started = asyncio.Event()
+    cancel_started = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def hung_worker() -> None:
+        worker_started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancel_started.set()
+            await release_cancel.wait()
+            raise
+
+    async def independent_http() -> None:
+        http_started.set()
+        await asyncio.Future()
+
+    worker = asyncio.create_task(hung_worker())
+    http_task = asyncio.create_task(independent_http())
+    watchdog_timeout = 0.05
+    cleanup_timeout = 0.05
+    loop = asyncio.get_running_loop()
+
+    try:
+        await asyncio.gather(worker_started.wait(), http_started.wait())
+        start = loop.time()
+        with pytest.raises(AssertionError, match="worker task still pending"):
+            async with _worker_watchdog(
+                worker,
+                extra_tasks=lambda: (http_task,),
+                timeout=watchdog_timeout,
+                cleanup_timeout=cleanup_timeout,
+            ) as await_worker:
+                await await_worker()
+
+        elapsed = loop.time() - start
+        assert elapsed < _TASK_CLEANUP_TIMEOUT_S
+        assert cancel_started.is_set()
+        assert not worker.done()
+        assert http_task.cancelled()
+    finally:
+        release_cancel.set()
+        if not cancel_started.is_set() and not worker.done():
+            worker.cancel()
+        if not http_task.done():
+            http_task.cancel()
+        await asyncio.gather(worker, http_task, return_exceptions=True)
+
+    assert worker.cancelled()
 
 
 def _marker(name: str):
