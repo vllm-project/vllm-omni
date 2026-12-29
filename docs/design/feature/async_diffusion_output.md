@@ -119,7 +119,8 @@ the previous video; the engine must not force that storage to be released.
    postprocessing for the Python GIL. After each read, the pump waits up to
    5 ms for a notification before rechecking shared memory. This handles
    coalesced notifications for consecutive `COMPUTE_DONE` and `OUTPUT_READY`
-   messages. An empty queue returns to the normal one-second idle wait.
+   messages. A timeout or a dequeue error restores the one-second idle
+   timeout for the next read.
 
 4. **collective_rpc() two-path dispatch** (`multiproc_executor.py`):
    - **Path 1**: `execute_model` / `execute_model_batch` → generates `rpc_id`, registers Future, waits for pump to deliver `compute_done`

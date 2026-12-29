@@ -161,17 +161,21 @@ class TestResultPumpDispatch:
     """Test _result_pump message routing (running the real pump in a thread)."""
 
     @pytest.mark.parametrize("local_reader", [True, False])
-    def test_pump_waits_for_notifications_and_rechecks_after_a_burst(self, local_reader):
+    @pytest.mark.parametrize("dequeue_error", [TimeoutError, RuntimeError])
+    def test_pump_waits_for_notifications_and_rechecks_after_a_burst(
+        self, local_reader: bool, dequeue_error: type[Exception]
+    ) -> None:
         executor = _make_executor()
         spin = SimpleNamespace(busy_loop_s=1.0) if local_reader else None
-        waits = []
+        waits: list[float] = []
 
-        def dequeue(timeout):
+        def dequeue(timeout: float) -> int:
             waits.append(timeout)
             if len(waits) <= 2:
                 return len(waits)
-            if len(waits) == 4:
-                executor._pump_stop.set()
+            if len(waits) == 3:
+                raise dequeue_error
+            executor._pump_stop.set()
             raise TimeoutError
 
         reader = SimpleNamespace(_spin_condition=spin, dequeue=dequeue)
@@ -180,8 +184,7 @@ class TestResultPumpDispatch:
         assert [executor._sync_result_buffer.get_nowait() for _ in range(2)] == [1, 2]
         if spin is not None:
             assert spin.busy_loop_s == 0
-            assert waits[0] == waits[3] == 1.0
-            assert 0 < waits[1] == waits[2] < 0.01
+            assert waits == [1.0, 0.005, 0.005, 1.0]
         else:
             assert waits == [1.0] * 4
 

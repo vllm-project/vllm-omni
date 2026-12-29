@@ -955,6 +955,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     break
                 continue
             except Exception:
+                timeout = _RESULT_PUMP_IDLE_TIMEOUT_S
                 logger.exception("Result pump dequeue failed")
                 if self._is_failed:
                     break
