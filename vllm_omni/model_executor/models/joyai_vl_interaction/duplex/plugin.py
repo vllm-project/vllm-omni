@@ -227,6 +227,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             max_tools=1,
             required_input_modalities=frozenset(),
             optional_input_modalities=frozenset({"video", "audio"} if self.asr_stage_id is not None else {"video"}),
+            drops_vad_silence_with_video=False,
             supports_independent_io_streams=True,
             supports_realtime_endpoint=True,
             supports_multi_session=max_sessions > 1,

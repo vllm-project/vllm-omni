@@ -5,7 +5,7 @@
 This script uses AsyncOmni (the async orchestrator) to run offline inference
 with async_chunk semantics: downstream stages (Talker, Code2Wav) start
 *before* upstream stages finish, consuming chunks as they arrive via
-the in-worker OmniChunkTransferAdapter / connector.
+the MRv2 runner data plane and its connector.
 
 Compared to the synchronous ``end2end.py`` (which uses ``Omni``), this
 entry point achieves true stage-level concurrency -- stage-1/2 are

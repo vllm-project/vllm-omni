@@ -73,6 +73,9 @@ reduce memory fragmentation as batch sizes change. The duplex and single-H200
 profiles inherit this setting. It replaces the same shell variable in each stage.
 To use custom allocator options, edit the `env` entries under `platforms.cuda.stages`.
 
+For a three-NPU launch and a speech round trip, see the
+[Qwen3-Omni recipe for Ascend A5 (950DT)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Qwen/Qwen3-Omni-NPU-950DT.md).
+
 The bundled NPU Thinker sets `HCCL_OP_EXPANSION_MODE: AIV` in its stage `env`.
 The duplex profile inherits this setting. It takes precedence over the shell environment
 for the Thinker at any tensor parallel size. To use another mode, change the value in
@@ -213,6 +216,13 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --omni-master-address 127.0.0.1 \
     --omni-master-port 26000
 ```
+
+With the default async chunk configuration, the headless Talker reports each
+decode step so the API server can track token counts, time to first token and
+inter-token latency. Each process reads its own flags. To disable these
+statistics and skip routine Talker step reports, add `--disable-log-stats`
+to both the Stage 0 and Stage 1 commands. The Talker still sends completion
+and control messages.
 
 #### 3. Stage 2 (Code2Wav)
 
@@ -466,8 +476,8 @@ DFlash runs on the Thinker. Talker and Code2Wav use their ordinary execution
 paths. Native MRv2 resumable speech uses the standard Qwen3-Omni pipeline
 with `async_chunk: true`, `async_scheduling: false` on AR stages, Thinker
 prefix caching disabled, and `pipeline_parallel_size: 1`. The
-`qwen3_omni_moe_resumable` pipeline provides scheduler-managed chunk transfer
-with MRv2. Model Runner V1 has been removed.
+`qwen3_omni_moe_resumable` pipeline key selects the same MRv2 transport and
+segment handling.
 
 For DFlash speech, set stage 0 `enforce_eager: true` and
 `speculative_config.enforce_eager: true` for eager target and drafter execution.
@@ -486,6 +496,40 @@ when testing the full dataset. The `max_num_batched_tokens` setting controls
 prefill chunk size, while `max_model_len` bounds each request's total context.
 A ready stage input exceeding that stage's context limit ends with a
 request-local error containing the prompt length and configured limit.
+
+### Optional Ascend graph sizing for DFlash
+
+The default NPU profile uses PIECEWISE with framework-selected graph sizes.
+Enabling DFlash alone preserves those defaults. To try the measured TP2
+configuration with four draft tokens and 32 sequences, save this separate
+deployment overlay and replace both paths. Repeat `cudagraph_mode` because
+the overlay replaces the entire `compilation_config` mapping.
+
+```yaml
+base_config: /path/to/qwen3_omni_moe.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        max_num_seqs: 32
+        async_scheduling: false
+        speculative_config:
+          method: dflash
+          model: /path/to/dflash-draft
+          num_speculative_tokens: 4
+        compilation_config:
+          cudagraph_mode: PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+```
+
+vLLM applies explicit graph sizes independently of speculation. To disable
+DFlash and restore framework sizing, remove the entire overlay. Removing
+only `speculative_config` leaves the explicit sizes active. To keep DFlash
+with framework sizing, omit the `compilation_config` override.
+
+Check output repeatability and first-audio latency on your workload.
+This list improved C32 throughput in our tests but reduced throughput at
+C1 and C8 and sometimes increased C16 first-audio latency.
 
 ## Other Thinker speculation with async_chunk
 
@@ -519,6 +563,8 @@ to use other methods.
     --8<-- "examples/online_serving/qwen3_omni/run_gradio_demo.sh"
     ``````
 
-DFlash currently supports turn-mode requests only. Qwen3-Omni initialization
-rejects `session_mode=duplex` with DFlash before loading Thinker weights; use
-turn mode or disable DFlash for a duplex deployment.
+For duplex DFlash, configure the drafter on the Thinker only. Use staged
+MRv2 with `session_mode: duplex`, `async_chunk: true`, Thinker
+`async_scheduling: false` and `pipeline_parallel_size: 1`. Each committed
+utterance starts a fresh Thinker request. The Talker consumes the first
+sampled token once and then receives the verified continuation.

@@ -76,8 +76,8 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 from vllm_omni.utils.seeded_exponential import fill_exponential_rows, fill_exponential_steps
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.omni_sampler import OmniSampler
+from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 
@@ -148,9 +148,7 @@ def _native_duplex_chunk_budget(meta: Mapping[str, Any] | None) -> tuple[int, in
     """Return ``(max_tokens, min_tokens)`` for one native-duplex Talker request."""
     turn_start = isinstance(meta, Mapping) and bool(meta.get("turn_start"))
     turn_end = isinstance(meta, Mapping) and bool(meta.get("turn_end"))
-    if isinstance(meta, Mapping) and meta.get(SPEECH_FLUSH_KEY):
-        # A delegated unit flushes one last Venus codec chunk, without the
-        # extended MiniCPM sentence-end drain or a new text condition.
+    if isinstance(meta, Mapping) and (meta.get(SPEECH_FLUSH_KEY) or (turn_end and meta.get("unit_aligned"))):
         return _DUPLEX_CODEC_TOKENS_PER_CHUNK, 0
     if turn_end:
         # The turn-end chunk drains the text the Talker still owes: no floor
@@ -235,7 +233,9 @@ _CODEC_CLASS_QUIET = 2
 
 def _turn_end_drain_kind(native_duplex: bool, meta: Mapping[str, Any] | None) -> int:
     """How the condition described by ``meta`` may stop (see ``_DRAIN_*``)."""
-    if not native_duplex or not isinstance(meta, Mapping) or not meta.get("turn_end") or meta.get(SPEECH_FLUSH_KEY):
+    if not native_duplex or not isinstance(meta, Mapping) or not meta.get("turn_end"):
+        return _DRAIN_NONE
+    if meta.get(SPEECH_FLUSH_KEY) or meta.get("unit_aligned"):
         return _DRAIN_NONE
     return _DRAIN_UNTIL_SILENT if meta.get("turn_text_ends_sentence") else _DRAIN_BOUNDARY_MASK
 
@@ -1150,9 +1150,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed = logits if logits.dtype == torch.float32 else logits.float()
             sampler.sampling_states.apply_temperature(processed, expanded, idx_np)
             sampler.sampling_states.apply_min_p(processed, expanded, idx_np)
-        top_k, top_p, has_topp_only_rows = sampler.sampling_states.get_top_k_top_p(
-            expanded, idx_np, processed.shape[-1]
-        )
+        top_k, top_p = sampler.sampling_states.get_top_k_top_p(expanded, idx_np)
         temperature = sampler.sampling_states.temperature.gpu.index_select(0, expanded.long())
         # One logit row per request here, so expanded_idx_mapping equals the
         # host-side idx_mapping_np and the slot ids need no device read.
@@ -1177,7 +1175,6 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed,
             top_k=top_k,
             top_p=top_p,
-            has_topp_only_rows=has_topp_only_rows,
             temperature=temperature,
             # The host copy is the source of temperature.gpu. Only add_request
             # writes it, before this step's apply_staged_writes, and the next
@@ -1766,6 +1763,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if is_prefill or first_call:
             live = info_dict.get("minicpmo_live")
             live_budget: tuple[int, int] | None = None
+            unit_aligned = False
             if isinstance(live, Mapping):
                 # /v1/live/sessions: one unit's condition and codec budget per
                 # handoff (stage_input_processors llm2tts).
@@ -1800,21 +1798,23 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 native_duplex = bool(info_dict.get("native_duplex", False))
                 meta = info_dict.get("meta")
                 speech_flush = native_duplex and isinstance(meta, Mapping) and bool(meta.get(SPEECH_FLUSH_KEY))
-                empty_condition = (token_ids.numel() == 0 or hidden_states.numel() == 0) and not speech_flush
+                unit_aligned = native_duplex and isinstance(meta, Mapping) and bool(meta.get("unit_aligned"))
+                empty = token_ids.numel() == 0 or hidden_states.numel() == 0
+                empty_condition = empty and not (speech_flush or unit_aligned)
                 if empty_condition:
                     logger.warning_once(
                         "MiniCPM-o Talker received an empty condition (request %s); this request produces no audio.",
                         info_dict.get("request_id"),
                     )
                 drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
-                if speech_flush:
+                if speech_flush or (unit_aligned and empty):
                     full_embeds = self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
                 else:
                     full_embeds = self._build_condition_embeddings(
                         token_ids,
                         hidden_states,
                         native_duplex=native_duplex,
-                        close_text=drain_kind == _DRAIN_UNTIL_SILENT,
+                        close_text=(unit_aligned and bool(meta.get("turn_end"))) or drain_kind == _DRAIN_UNTIL_SILENT,
                     )
             if native_duplex:
                 full_embeds = self._build_streaming_recompute_embeddings(
@@ -1825,7 +1825,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 )
             retained_codes: list[int] = []
             condition_seq = meta.get("streaming_condition_seq") if isinstance(meta, Mapping) else None
-            if native_duplex and isinstance(condition_seq, int) and not isinstance(condition_seq, bool):
+            if (
+                native_duplex
+                and not unit_aligned
+                and isinstance(condition_seq, int)
+                and not isinstance(condition_seq, bool)
+            ):
                 condition_state = self._request_condition_states.get(request_id)
                 base_recent_codes = (
                     condition_state.get("base_recent_codes") if isinstance(condition_state, dict) else None
@@ -2698,9 +2703,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             ):
                 return None
             if native_valid_counts is not None:
-                # During a continuation every sampled stop ID is masked up to
-                # the floor. The only possible stop in this block is therefore
-                # the known condition ceiling, whose final token does not emit.
                 step = _codec_int_param(state, "step", 0)
                 ceiling = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
                 floor = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
@@ -2708,18 +2710,26 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 if (
                     state.get("finished")
                     or step + 1 >= ceiling
-                    or min(step + frames, ceiling) > floor
                     or meta.get(SPEECH_FLUSH_KEY)
                     or meta.get(TEXT_WITHOUT_AUDIO_KEY)
-                    or _native_duplex_row_meta(info)[-1]
                 ):
                     return None
-                native_valid_counts.append(min(frames, ceiling - step - 1))
+                turn_end = _native_duplex_row_meta(info)[-1]
+                if turn_end or min(step + frames, ceiling) > floor:
+                    if (
+                        not meta.get("unit_aligned")
+                        or getattr(self.config, "duplex_talker_unit_graph", False) is not True
+                    ):
+                        return None
+                    native_valid_counts.append(None)
+                else:
+                    native_valid_counts.append(min(frames, ceiling - step - 1))
             states.append(state)
             request_ids.append(request_id)
         if native_valid_counts:
-            logger.info_once("MiniCPM-o native duplex Talker admitted a fixed-width nonterminal codec block")
-            if min(native_valid_counts) < frames:
+            if None in native_valid_counts:
+                logger.info_once("MiniCPM-o native duplex Talker admitted a variable-length codec block")
+            elif min(native_valid_counts) < frames:
                 logger.info_once("MiniCPM-o native duplex Talker admitted a block ending at its condition ceiling")
         key = (len(infos), int(frames), hidden.device, hidden.dtype)
         cache = getattr(self, "_cuda_kstep_workspaces", None)
@@ -2852,8 +2862,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     def commit_cuda_kstep(self, hidden: torch.Tensor) -> OmniOutput:
         """Return fixed-width device deltas and defer packed host bookkeeping.
 
-        ``codec_frame_valid`` identifies emitted frames. The next host-state
-        reader synchronizes the pinned copy before updating counters and RNG.
+        ``codec_frame_valid`` identifies emitted frames. For fixed-width
+        blocks the next host-state reader commits counters and RNG.
         """
         workspace, infos, states, request_ids = self._cuda_kstep_binding
         self._cuda_kstep_request_bank.scatter(workspace, self._cuda_kstep_bank_indices)
@@ -2876,7 +2886,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 device_budgets.pop(request_id, None)
         frames = workspace.tokens.shape[0]
         packed = torch.stack((workspace.tokens, workspace.emits.long(), workspace.stops.long()), dim=-1)
-        if packed.is_cuda:
+        native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
+        variable = native_valid_counts is not None and None in native_valid_counts
+        if packed.is_cuda and not variable:
             if getattr(self, "_cuda_kstep_pending", None) is not None:
                 # Every host-state reader flushes first, so this only fires
                 # when a step somehow skipped them; apply before overwriting.
@@ -2897,11 +2909,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 getattr(self, "_cuda_kstep_rng_increment", 0),
             )
         else:
-            # CPU tensors only occur in unit tests; keep the bookkeeping
-            # synchronous so the read-after-commit contract holds there.
+            host = packed.tolist()
+            if variable:
+                native_valid_counts = [sum(emit for _, emit, _ in row) for row in zip(*host, strict=True)]
             _apply_cuda_kstep_host_frames(
                 self,
-                packed.tolist(),
+                host,
                 frames,
                 states,
                 request_ids,
@@ -2916,7 +2929,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         valids = list(emits.unbind())
         finished_flags = list(workspace.finished.clone().split(1))
         last_codes = workspace.last_tokens.clone().split(1)
-        native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
@@ -2930,8 +2942,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # Prefill seeds ``codes`` on the host. Trim before transferring
             # the retained window to the device that emits ``delta``.
             old_codes = old_codes.reshape(-1)[-HISTORY_WINDOW:].to(delta.device, non_blocking=True)
-            # For a native continuation the emitted prefix length is known before
-            # replay. Padded tokens must not seed a later condition's penalty.
             current = delta if native_valid_counts is None else delta[: native_valid_counts[row]]
             current = current.reshape(-1)
             state["codes"] = torch.cat((old_codes, current))[-HISTORY_WINDOW:]

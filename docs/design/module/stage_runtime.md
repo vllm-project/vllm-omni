@@ -87,6 +87,11 @@ attach locally after readiness and take ownership of the engine resources;
 there is no additional API subprocess. Diffusion and remote attachment retain
 their backend-specific initialization.
 
+Before starting any replicas, the single-frontend local runtime checks the
+resolved LLM stage plans. The colocated launcher starts one EngineCore per
+replica, so it requires `data_parallel_size=1`. Independent stage replicas
+use `num_replicas`. Distributed launches use a separate initialization hook.
+
 For local multi-API serving, the parent runtime owns and launches each stage
 engine once. It supplies a distinct input/output channel for every API
 frontend and stage replica; frontend workers attach clients to those engines
