@@ -17,7 +17,7 @@ implementation contract; it is not, by itself, a general support claim.
 
 ### Runtime and stage execution
 
-- [Full-Duplex Runtime (MiniCPM-o 4.5)](fullduplex.md)
+- [Full-Duplex Runtime (MiniCPM-o 4.5 and 5.5)](fullduplex.md)
 - [Full-Duplex Runtime (PersonaPlex)](fullduplex-personaplex.md)
 - [Full-Duplex Runtime (AURA_v2)](aura_v2_duplex.md)
 - [Disaggregated Inference](feature/disaggregated_inference.md)

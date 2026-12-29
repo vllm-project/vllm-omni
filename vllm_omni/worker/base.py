@@ -24,6 +24,7 @@ from vllm_omni.diffusion.data import (
     OmniSleepTask,
     OmniWakeTask,
 )
+from vllm_omni.errors import WeightUpdateConflictError
 from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
 from vllm_omni.platforms import current_omni_platform
 
@@ -103,7 +104,7 @@ class OmniGPUWorkerBase(GPUWorker):
     """
 
     use_v2_model_runner = True
-    _weight_update_id: str | None
+    _weight_update_id: str | None = None
 
     requested_memory: int
     # Set by profile_in_quiescent_window, consumed by the next profiling.
@@ -264,38 +265,46 @@ class OmniGPUWorkerBase(GPUWorker):
                     )
             raise
 
-    def abort_weight_update(self, update_id: str | None = None) -> bool:
-        """Abort an active merged-LoRA update session without committing."""
+    def finish_weight_update_with_id(self, update_id: str) -> None:
+        """Validate ownership before touching the worker's active session."""
+        if not isinstance(update_id, str) or not update_id.strip():
+            raise ValueError("update_id must be a non-empty string")
+        active = getattr(self, "_weight_update_id", None)
+        if not getattr(self, "_weight_update_active", False) or active != update_id:
+            raise WeightUpdateConflictError("Weight update_id does not match the active session on this worker")
+        self.finish_weight_update()
+
+    def abort_weight_update(self, update_id: str | None = None) -> bool | None:
+        """Return False on ID conflict, True for untouched weights, None if uncertain."""
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
         if not getattr(self, "_weight_update_active", False):
-            return False
-        if update_id is not None and getattr(self, "_weight_update_id", None) != update_id:
+            return None
+        if getattr(self, "_weight_update_id", None) != update_id:
             return False
         self._weight_update_active = False
         self._weight_update_id = None
         engine = getattr(self, "weight_transfer_engine", None)
-        if isinstance(engine, MergedLoRAIPCWeightTransferEngine):
-            engine.abort_weight_update()
-        elif engine is not None:
-            try:
+        live_weights_untouched = False
+        try:
+            if isinstance(engine, MergedLoRAIPCWeightTransferEngine):
+                live_weights_untouched = engine.abort_weight_update() is True
+            elif engine is not None:
                 engine.reset_weight_update_target()
-            except Exception:
-                logger.warning(
-                    "Failed to reset weight update target during abort_weight_update.",
-                    exc_info=True,
-                )
+        except Exception:
+            logger.warning("Failed to abort weight update.", exc_info=True)
         kv_loan = getattr(self, "_weight_update_kv_cache_loan", None)
         if kv_loan is not None and callable(getattr(kv_loan, "close", None)):
             try:
                 kv_loan.close()
             except Exception:
+                live_weights_untouched = False
                 logger.warning(
                     "Failed to close KV cache loan during abort_weight_update.",
                     exc_info=True,
                 )
         self._maybe_restore_incomplete_after_non_mutating_abort()
-        return True
+        return True if live_weights_untouched else None
 
     def remove_lora(self, lora_id: int) -> bool:
         """Restore the dense base for a merged policy, or remove a runtime adapter.

@@ -230,13 +230,13 @@ ownership of their variables. Common groups include:
 - accelerator libraries such as NCCL, FlashInfer, MindIE, MORI, and quack.
 
 Consult the owning project's documentation for accepted values and support.
-`HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, and `OPENAI_API_KEY` are explicitly marked
-for redaction in the reviewed inventory. Never print their values in environment
-collection, examples, bug reports, or logs.
+The inventory marks `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `OPENAI_API_KEY`,
+`VLLM_API_KEY`, and `FDB_EXAMINER_API_KEY` for redaction. Never print their
+values in environment collection, examples, bug reports, or logs.
 
 ## Model-specific variables
 
-The inventory includes 140 variables read by a single model or pipeline family. They are
+The inventory includes 142 variables read by a single model or pipeline family. They are
 not listed as public usage options here because doing so would turn implementation
 escape hatches into an accidental compatibility contract.
 
@@ -245,7 +245,7 @@ Every audited model-specific name has a migration disposition in the
 
 | Disposition | Count | Required outcome |
 | --- | ---: | --- |
-| Promote | 102 | Move a stable setting into typed stage or model configuration. |
+| Promote | 104 | Move a stable setting into typed stage or model configuration. |
 | Request scope | 5 | Move request-varying behavior into a declared request-option schema. |
 | External | 6 | Retain only when a supported third-party library owns the contract. |
 | Internalize | 16 | Keep a debug or diagnostic switch out of public documentation and configuration. |
@@ -278,7 +278,7 @@ typed configuration field takes precedence.
 
 ## Benchmark and internal variables
 
-The reviewed inventory marks 20 benchmark variables as transitional while
+The reviewed inventory marks benchmark-specific variables as transitional while
 benchmark configuration moves to CLI/request schemas in
 [issue #5376](https://github.com/vllm-project/vllm-omni/issues/5376). They are not
 part of the serving/runtime contract.

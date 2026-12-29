@@ -1119,6 +1119,7 @@ def register_custom_dit_enablers() -> None:
             "Krea2Pipeline": enable_cache_for_krea2,
             "Kandinsky6TI2VAPipeline": enable_cache_for_kandinsky6,
             "Magi2Pipeline": enable_cache_for_magi2,
+            "Magi2VideoPipeline": enable_cache_for_magi2,
             "MammothModa2DiTPipeline": enable_cache_for_mammothmoda2,
             "SenseNovaU1Pipeline": enable_cache_for_sensenova_u1,
         }

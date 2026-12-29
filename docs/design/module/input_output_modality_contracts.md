@@ -151,8 +151,7 @@ A runner-side `SchedulingMetadataAdapter` owns model-specific lookup and
 normalization and produces the prompt updates; runner transport adds the
 terminal-input signal. Configured adapters apply to non-async full-payload
 receive. Native MRV2 async receive uses the built-in adapter and the same
-typed updates; other async-chunk paths remain owned by
-`OmniChunkTransferAdapter`.
+typed updates for every streaming edge.
 
 ## Candidate invariants
 
