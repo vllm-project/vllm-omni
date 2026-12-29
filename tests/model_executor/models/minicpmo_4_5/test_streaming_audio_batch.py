@@ -19,6 +19,10 @@ from transformers.models.whisper.modeling_whisper import WhisperConfig
 from tests.helpers.mark import hardware_test
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.model_executor.models.minicpmo_4_5 import streaming_audio_encoder
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
     _MiniCPMO45AudioEncodeRequest,
     _MiniCPMO45Stage0SessionState,
@@ -172,6 +176,38 @@ def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -
                     torch.testing.assert_close((actual.keys, actual.values), (original.keys, original.values))
                 current[index] = cache
     assert concatenations and set(concatenations) == {2}
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("requested", "soc", "colocated", "native"),
+    [
+        (None, "Ascend910_9382", True, False),
+        (False, "Ascend910_9382", True, False),
+        (True, "Ascend910_9382", False, False),
+        (True, "Ascend910B2", True, False),
+        (True, "Ascend910_9382", True, True),
+    ],
+)
+def test_native_audio_batching_opt_in(mocker, requested, soc, colocated, native):
+    runtime = stage0_vision_runtime()
+    runtime._colocated_npu_duplex = False
+    runtime._audio_graph_attempted = True
+    placement = {COLOCATED_NPU_DUPLEX_PLACEMENT_KEY: MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU}
+    runtime.stage_model.vllm_config = mocker.Mock(additional_config=placement if colocated else {})
+    runtime.thinker.config = mocker.Mock(duplex_audio_encoder_batching=requested)
+    mocker.patch("vllm_omni.platforms.npu.ascend_warmup_patch._probe_soc_name", return_value=soc)
+    # Model an encoder that can batch only when it receives the native cache.
+    runtime.thinker.supports_streaming_audio_batch = lambda *, native_cache=False: native_cache
+    batch = runtime.thinker.get_audio_embedding_streaming_batch = mocker.Mock()
+
+    encoder = runtime._batched_audio_encoder()
+    if native:
+        assert encoder is not None
+        encoder([])
+        batch.assert_called_once_with([], native_cache=True)
+    else:
+        assert encoder is None
 
 
 @pytest.mark.cpu

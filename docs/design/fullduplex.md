@@ -58,6 +58,14 @@ Stage 0 `additional_config` and disabled by default.
 The Thinker always owns the language KV cache for combined prefill and decode.
 Talker and Code2Wav remain downstream stages.
 
+On Ascend910_9382, set `duplex_audio_encoder_batching: true` under Stage 0
+`engine_extras.hf_overrides` to pair compatible one-second audio units already
+scheduled together. This requires all three MRv2 stages on one NPU and a BF16
+Whisper encoder using SDPA. Each session keeps its own KV cache and runs
+attention at its actual history length. Unpaired units run individually.
+Leaving the flag unset preserves the default. The 910B1 vision and prefill
+optimizations remain disabled on 9382.
+
 #### Independent encoder engines
 
 Stage 0 supports two ways to place a native encoder engine on a CUDA host.
