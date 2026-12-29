@@ -302,3 +302,57 @@ def test_runtime_skips_unreachable_operator_daemon(controls, mps_runtime):
     assert mps_runtime._mps_environment("0", config) == {}
     assert config["cuda_mps"] is False
     assert controls.call_count == 1
+
+
+def test_mps_skips_exclusive_gpu_but_keeps_shared_gpu_and_operator_pipe(monkeypatch):
+    monkeypatch.delenv("CUDA_MPS_PIPE_DIRECTORY", raising=False)
+    runtime = StageRuntime.__new__(StageRuntime)
+    runtime._parallel_stage_init = False
+    runtime._init_visible_devices_baseline = "0,1"
+
+    def _rep(stage_id: int, devices: str, env: dict[str, str] | None = None):
+        stage_cfg_rt = {"cuda_mps": True, "devices": devices}
+        launch_rt = {"cuda_mps": True, "devices": devices}
+        if env is not None:
+            stage_cfg_rt["env"] = dict(env)
+            launch_rt["env"] = dict(env)
+        return SimpleNamespace(
+            metadata=SimpleNamespace(stage_id=stage_id, stage_type="llm", runtime_cfg=launch_rt),
+            stage_cfg=SimpleNamespace(runtime=stage_cfg_rt),
+            launch_mode="local",
+        )
+
+    r0 = _rep(0, "0")  # exclusive GPU 0 -> should skip private MPS
+    r1 = _rep(1, "1")  # shared GPU 1 -> keep MPS
+    r2 = _rep(2, "1")  # shared GPU 1 -> keep MPS
+    runtime._validate_mps_topology(
+        [SimpleNamespace(replicas=[r0]), SimpleNamespace(replicas=[r1]), SimpleNamespace(replicas=[r2])]
+    )
+    assert r0.metadata.runtime_cfg["cuda_mps"] is False
+    assert r0.stage_cfg.runtime["cuda_mps"] is False
+    assert r1.metadata.runtime_cfg["cuda_mps"] is True
+    assert r2.metadata.runtime_cfg["cuda_mps"] is True
+
+    # Operator-managed pipe on exclusive GPU must remain enabled (external sharing).
+    r_op = _rep(0, "0", env={"CUDA_MPS_PIPE_DIRECTORY": "/operator/mps"})
+    runtime._validate_mps_topology([SimpleNamespace(replicas=[r_op])])
+    assert r_op.metadata.runtime_cfg["cuda_mps"] is True
+
+
+def test_mps_keeps_enabled_replica_when_same_gpu_has_mps_disabled_replica():
+    runtime = StageRuntime.__new__(StageRuntime)
+    runtime._parallel_stage_init = False
+    runtime._init_visible_devices_baseline = "0"
+
+    def _rep(stage_id: int, enabled: bool):
+        cfg = {"cuda_mps": enabled, "devices": "0"}
+        return SimpleNamespace(
+            metadata=SimpleNamespace(stage_id=stage_id, stage_type="llm", runtime_cfg=dict(cfg)),
+            stage_cfg=SimpleNamespace(runtime=cfg),
+            launch_mode="local",
+        )
+
+    disabled = _rep(0, False)
+    enabled = _rep(1, True)
+    runtime._validate_mps_topology([SimpleNamespace(replicas=[disabled]), SimpleNamespace(replicas=[enabled])])
+    assert enabled.metadata.runtime_cfg["cuda_mps"] is True

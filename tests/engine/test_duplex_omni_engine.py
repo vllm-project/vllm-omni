@@ -34,7 +34,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _OrchestratorPlugin:
-    """Satisfies ``configure_async_chunk`` without a full duplex plugin."""
+    """Record the startup calls made before the orchestrator takes ownership."""
+
+    def __init__(self) -> None:
+        self.warmed: list[object] = []
+
+    def warm_startup(self, model_config: object) -> None:
+        self.warmed.append(model_config)
 
     def configure_async_chunk(self, *, enabled: bool) -> None:
         del enabled
@@ -284,6 +290,7 @@ def test_orchestrator_receives_real_frontend_identity_and_exposes_warmup_budget(
     )
 
     def create(**kwargs):
+        assert engine.plugin.warmed == [kwargs["model_config"]]
         received.update(kwargs)
         return orchestrator
 
@@ -354,6 +361,7 @@ def test_duplex_runtime_uses_tokenizer_owner_model_config(monkeypatch):
     )
 
     def create(**kwargs):
+        assert engine.plugin.warmed == [configs[1]]
         received.update(kwargs)
         return orchestrator
 
@@ -467,3 +475,34 @@ async def test_async_wrappers_run_the_blocking_calls_off_the_event_loop() -> Non
     engine.rpc_client.execute = execute
     await engine.touch_session_async("sid", activity="heartbeat")
     assert seen == [False]
+
+
+@pytest.mark.asyncio
+async def test_uninitialized_async_control_is_a_typed_engine_error() -> None:
+    engine = _engine(None)
+    engine._correlated_rpc_client = None
+    with pytest.raises(DuplexSessionError, match="not initialized") as excinfo:
+        await engine.resume_session_async("sid", expected_lease_generation=1)
+    assert excinfo.value.code == "engine_error"
+    assert excinfo.value.session_id == "sid"
+
+
+@pytest.mark.asyncio
+async def test_closed_janus_request_queue_raises_typed_async_engine_error() -> None:
+    import janus
+
+    from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
+
+    engine = _engine(None)
+    requests = janus.Queue()
+    client = CorrelatedRpcClient(requests.sync_q, queue.Queue())
+    engine._correlated_rpc_client = client
+    requests.close()
+    try:
+        with pytest.raises(DuplexSessionError) as excinfo:
+            await engine.close_session_async("sid", timeout=1)
+        assert excinfo.value.code == "engine_error"
+        assert excinfo.value.session_id == "sid"
+    finally:
+        client.close()
+        await requests.wait_closed()

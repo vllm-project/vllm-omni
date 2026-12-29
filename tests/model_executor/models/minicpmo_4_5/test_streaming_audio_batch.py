@@ -618,3 +618,32 @@ def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
 
     assert gc_states == [True, True, True, False]
     assert gc_after
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("attn_impl", ["sdpa", "eager"])
+def test_uniform_zero_past_batched_attention_matches_sequential(attn_impl: str) -> None:
+    thinker = _thinker()
+    thinker.apm.config._attn_implementation = attn_impl
+    chunks = [
+        StreamingAudioChunk(
+            torch.randn((1, N_MELS, 22), generator=torch.Generator().manual_seed(500 + i)),
+            None,
+            prefix_extra_frames=0,
+            suffix_extra_frames=2,
+            feature_length=22,
+        )
+        for i in range(4)
+    ]
+    ref_outputs = []
+    ref_caches = []
+    for chunk in chunks:
+        outs, caches = thinker.get_audio_embedding_streaming_batch([chunk])
+        ref_outputs.append(outs[0])
+        ref_caches.append(caches[0])
+
+    bat_outputs, bat_caches = thinker.get_audio_embedding_streaming_batch(chunks)
+    for got_out, ref_out, got_c, ref_c in zip(bat_outputs, ref_outputs, bat_caches, ref_caches, strict=True):
+        torch.testing.assert_close(got_out, ref_out, rtol=1e-5, atol=1e-5)
+        assert got_c.length == ref_c.length
+        torch.testing.assert_close(got_c.history(got_c.length), ref_c.history(ref_c.length), rtol=1e-5, atol=1e-5)

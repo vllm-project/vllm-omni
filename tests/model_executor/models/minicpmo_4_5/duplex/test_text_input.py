@@ -273,19 +273,23 @@ def test_prefill_keeps_client_text_and_server_result_tokens_in_order(input_ids, 
 def test_overlapped_audio_append_joins_before_first_consumer(fail):
     from contextlib import nullcontext
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+        MiniCPMO45Stage0DuplexRuntime,
+        _MiniCPMO45AudioEncodeRequest,
+    )
 
     events = []
     side = nullcontext()
     owner = SimpleNamespace(wait_stream=lambda stream: events.append(("join", stream)))
     embed = SimpleNamespace(record_stream=lambda stream: events.append(("record", stream)))
     state = SimpleNamespace(audio_past_key_values=None)
-    first, second = (SimpleNamespace(state=state, unit=name) for name in ("first", "second"))
+    first, second = (_MiniCPMO45AudioEncodeRequest({"unit": name}, state) for name in ("first", "second"))
 
     def prepare(request, *, native_cache):
         assert not native_cache
-        events.append(("prepare", request.unit))
-        return SimpleNamespace(features=torch.zeros(1), unit=request.unit)
+        unit = request.batch_feature["unit"]
+        events.append(("prepare", unit))
+        return SimpleNamespace(features=torch.zeros(1), unit=unit)
 
     def encode(chunks):
         events.append(("encode", chunks[0].unit))

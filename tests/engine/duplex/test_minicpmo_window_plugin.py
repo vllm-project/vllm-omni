@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import asyncio
 import base64
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -284,3 +286,146 @@ def test_final_exact_chunk_append_reserves_one_unit_not_two(seq):
         return len(prompt["prompt_token_ids"])
 
     assert _budget(seq=seq, final=True) == _budget(seq=seq, final=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [True, False])
+async def test_inline_reference_cancellation_is_session_local(monkeypatch, cancel_first):
+    _stub_tokenizer(monkeypatch)
+    plugin = _plugin()
+    started, release = asyncio.Event(), asyncio.Event()
+    uri = "data:audio/wav;base64,YWJj"
+    calls = 0
+
+    async def resolve(ref, *, model_config):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return np.ones(16, dtype=np.float32), 16000
+
+    monkeypatch.setattr(module, "resolve_ref_audio", resolve)
+
+    async def prepare():
+        return await plugin.prepare_runtime_config(DuplexSessionConfig(ref_audio=uri), model_config=None)
+
+    first = asyncio.create_task(prepare())
+    await asyncio.wait_for(started.wait(), timeout=5)
+    second = asyncio.create_task(prepare())
+    await asyncio.sleep(0)
+    cancelled, survivor = (first, second) if cancel_first else (second, first)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    release.set()
+    result = await asyncio.wait_for(survivor, timeout=5)
+    assert not plugin._data_ref_audio_inflight
+    result["duplex_window_suffix_token_ids"].append(-123)
+    result["duplex_boundary_token_ids"].clear()
+    other = await prepare()
+    assert other["ref_audio_data"] == result["ref_audio_data"]
+    assert -123 not in other["duplex_window_suffix_token_ids"]
+    assert other["duplex_boundary_token_ids"]
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_reference_retry_and_mutable_uri_bypass(monkeypatch):
+    _stub_tokenizer(monkeypatch)
+    plugin = _plugin()
+    calls = []
+    inline = "data:audio/wav;base64,YWJj"
+
+    async def resolve(ref, *, model_config):
+        calls.append(ref)
+        if len(calls) == 1:
+            await asyncio.sleep(0)
+            raise ValueError("decode failed")
+        return np.full(16, len(calls), dtype=np.float32), 16000
+
+    monkeypatch.setattr(module, "resolve_ref_audio", resolve)
+
+    async def prepare(uri):
+        return await plugin.prepare_runtime_config(DuplexSessionConfig(ref_audio=uri), model_config=None)
+
+    errors = await asyncio.gather(prepare(inline), prepare(inline), return_exceptions=True)
+    assert all(isinstance(error, ValueError) for error in errors)
+    assert not plugin._data_ref_audio_inflight and not plugin._data_ref_audio_cache
+    await prepare(inline)
+    for uri in ("http://example.org/a.wav", "file:///a.wav"):
+        first, second = await asyncio.gather(prepare(uri), prepare(uri))
+        assert first["ref_audio_data"] != second["ref_audio_data"]
+    assert list(plugin._data_ref_audio_cache) == [inline]
+    assert len(calls) == 6
+
+
+def test_vision_tile_cache_handles_preserved_mtime_and_transient_read_failure(tmp_path, monkeypatch):
+    from transformers.image_processing_base import ImageProcessingMixin
+
+    config = SimpleNamespace(model=str(tmp_path))
+    path = tmp_path / "preprocessor_config.json"
+    path.write_text('{"scale_resolution":448}')
+    original = path.stat()
+    with monkeypatch.context() as patch:
+
+        def unavailable(*args, **kwargs):
+            raise OSError("temporary read error")
+
+        patch.setattr(ImageProcessingMixin, "get_image_processor_dict", unavailable)
+        assert module._model_vision_tile_pixels(config) is None
+    assert module._model_vision_tile_pixels(config) == 448**2
+    replacement = tmp_path / "new.json"
+    replacement.write_text('{"scale_resolution":336}')
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    replacement.replace(path)
+    assert module._model_vision_tile_pixels(config) == 336**2
+
+
+@pytest.mark.asyncio
+async def test_inline_reference_released_when_last_waiter_cancels(monkeypatch):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def resolve(ref, *, model_config):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(module, "resolve_ref_audio", resolve)
+    plugin = _plugin()
+    uri = "data:audio/wav;base64,YWJj"
+    task = asyncio.create_task(plugin.prepare_runtime_config(DuplexSessionConfig(ref_audio=uri), model_config=None))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(stopped.wait(), timeout=5)
+    assert not plugin._data_ref_audio_inflight and not plugin._data_ref_audio_cache
+
+
+@pytest.mark.asyncio
+async def test_inline_reference_context_follows_tokenizer_and_instructions(monkeypatch):
+    _stub_tokenizer(monkeypatch)
+    plugin = _plugin()
+    uri = "data:audio/wav;base64,YWJj"
+
+    async def resolve(ref, *, model_config):
+        return np.ones(16, dtype=np.float32), 16000
+
+    monkeypatch.setattr(module, "resolve_ref_audio", resolve)
+
+    async def prepare(instructions):
+        config = DuplexSessionConfig(ref_audio=uri, instructions=instructions)
+        return await plugin.prepare_runtime_config(config, model_config=None)
+
+    original = await prepare("a")
+    other = await prepare("abcd")
+    assert original["duplex_first_append_context_tokens"] != other["duplex_first_append_context_tokens"]
+    _stub_tokenizer(monkeypatch)
+    plugin._tokenizers.clear()
+    updated = await plugin._tokenizer_for(None)
+    updated.all_special_ids = [123456]
+    replaced = await prepare("a")
+    assert 123456 in replaced["duplex_window_special_token_ids"]
+    assert 123456 not in original["duplex_window_special_token_ids"]

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 
 import httpx
 import pytest
@@ -28,6 +30,42 @@ def process_omni(monkeypatch):
     omni = DuplexOmni("fake", duplex_engine_backend_as_process=True, init_timeout=30)
     yield omni
     omni.shutdown()
+
+
+def test_launcher_shutdown_from_executor_then_aclose(process_omni):
+    """Exercise the launcher's abort path with a live uvloop transport."""
+    import uvloop
+
+    async def run():
+        handle = await process_omni.open_session()
+        engine = process_omni.engine
+        await asyncio.get_running_loop().run_in_executor(None, process_omni.shutdown, 0.0)
+        await process_omni.aclose()
+        assert handle.closed and not process_omni.sessions
+        assert engine._process.exitcode == 0
+        assert engine._socket.fileno() == -1
+        assert engine._channel.writer.is_closing()
+        assert all(task.done() for task in engine._tasks)
+        assert not process_omni._weak_finalizer.alive
+
+    uvloop.run(run(), debug=True)
+
+
+@pytest.mark.asyncio
+async def test_spawned_worker_sigterm_runs_runtime_shutdown(monkeypatch, tmp_path):
+    monkeypatch.setattr("vllm_omni.entrypoints.duplex_omni._ProcessWorkerRuntime", fake_factory)
+    marker = tmp_path / "shutdown"
+    omni = DuplexOmni("fake", duplex_engine_backend_as_process=True, shutdown_path=str(marker))
+    try:
+        await omni.check_health()
+        worker = omni.engine._process
+        assert os.getsid(worker.pid) == worker.pid
+        os.kill(worker.pid, signal.SIGTERM)
+        await asyncio.to_thread(worker.join, 15)
+        assert worker.exitcode == 0
+        assert marker.read_text() == "closed"
+    finally:
+        await omni.aclose()
 
 
 @pytest.mark.asyncio

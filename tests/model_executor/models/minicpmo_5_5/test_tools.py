@@ -169,3 +169,21 @@ def test_two_calls_in_listen_unit_published_once_and_no_private_text(lookup_prot
     assert results[-1]["is_listen"]
     assert "private" not in str(results)
     assert not list(plugin.data_plane.project_output(output))
+
+
+def test_final_stage0_is_listen_in_tool_mode():
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    protocol = SimpleNamespace(stop=7, listen=1, spoken_end=5, turn_end=4)
+    plugin.data_plane.streams["req1"] = ToolStream(protocol, {})
+
+    listen_out = SimpleNamespace(
+        request_id="req1",
+        outputs=[SimpleNamespace(token_ids=[2, 8, 5, 6, 9, 7, 1, 5, 6, 9, 7])],
+    )
+    assert plugin.data_plane.final_stage0_is_listen(listen_out) is True
+
+    speak_out = SimpleNamespace(
+        request_id="req1",
+        outputs=[SimpleNamespace(token_ids=[1, 5, 6, 9, 7, 2, 8, 5, 6, 9, 7])],
+    )
+    assert plugin.data_plane.final_stage0_is_listen(speak_out) is False

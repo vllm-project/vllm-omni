@@ -19,6 +19,8 @@ def test_cpu_copy_records_source_lifetime_only_while_async(mocker, pin_memory):
     source = mocker.Mock(spec=torch.Tensor)
     source.detach.return_value = source
     source.device = torch.device("cuda")
+    source.layout = torch.strided
+    source.is_quantized = False
     destination = mocker.Mock(spec=torch.Tensor)
     mocker.patch.object(torch, "empty_like", return_value=destination)
     stream = _FakeStream()

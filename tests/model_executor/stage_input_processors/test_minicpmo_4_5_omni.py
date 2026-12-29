@@ -1556,3 +1556,144 @@ def test_resolve_talker_streaming_prompt_config_ignores_non_tts_stage_and_unknow
         max_model_len=768,
     )
     assert _resolve_talker_streaming_prompt_config(smaller_model_len) == (768, 1, True)
+
+
+def test_native_duplex_empty_prefill_ledger_still_closes_terminator_only_unit():
+    source, _ = _native_source(prompt_ids=[101, 102], output_ids=[9308], row_ids=[])
+    info = _native_handoff(source)
+    assert info["ids"]["tts"] == []
+    assert unpack_handoff_tensor(info["hidden_states"]["tts"]).shape == (0, 4)
+    assert info["meta"]["segment_end"] is True
+
+
+def test_native_duplex_listen_only_skips_ref_audio_decode_and_talker_omits_bulky_configs(monkeypatch) -> None:
+    import base64
+
+    import numpy as np
+
+    from vllm_omni.model_executor.stage_input_processors import minicpmo_4_5_omni as stage_proc
+
+    wav = np.linspace(-0.25, 0.25, 16, dtype=np.float32)
+    ref_b64 = base64.b64encode(wav.tobytes()).decode("ascii")
+    decode_calls = 0
+    orig_extract = stage_proc._extract_native_runtime_ref_audio
+
+    def counting_extract(meta):
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_extract(meta)
+
+    monkeypatch.setattr(stage_proc, "_extract_native_runtime_ref_audio", counting_extract)
+    stage_proc._NATIVE_REF_AUDIO_PACK_CACHE.clear()
+
+    bridge = {
+        "duplex": {
+            "session_id": "sid-ref-elide",
+            "epoch": 2,
+            "model_turn_id": 5,
+            "session_config": {"ref_audio": "data:audio/wav;base64,AAA", "instructions": "Hi"},
+            "runtime_config": {"ref_audio_data": ref_b64, "ref_audio_sample_rate_hz": 16000},
+        }
+    }
+    ctx = StreamingInputState(bridge_states=bridge)
+
+    # Silent/listen-only unit must short-circuit BEFORE decoding ref_audio.
+    listen_src, _ = _native_source(prompt_ids=[101, 102], output_ids=[9303], row_ids=[101, 102, 9303])
+    assert llm2tts([listen_src], prompt=[{}], _streaming_context=ctx) == []
+    assert decode_calls == 0
+
+    # First speech unit decodes once, caches packed bytes, and omits bulky configs from Talker duplex metadata.
+    speak_src1, _ = _native_source(prompt_ids=[101, 102], output_ids=[9304, 21, 9308], row_ids=[101, 102, 9304, 21])
+    info1 = llm2tts([speak_src1], prompt=[{}], _streaming_context=ctx)[0]["model_intermediate_buffer"]
+    assert decode_calls == 1
+    assert "session_config" not in info1["duplex"]
+    assert "runtime_config" not in info1["duplex"]
+    assert info1["duplex"]["epoch"] == 2
+    assert info1["duplex"]["turn_id"] == 5
+    assert info1["meta"]["ref_audio_sr"] == 16000
+    assert torch.equal(torch.as_tensor(unpack_handoff_tensor(info1["codes"]["ref"])), torch.from_numpy(wav))
+
+    # Second speech unit hits the packed-bytes LRU cache (zero extra base64 decode / serialize).
+    speak_src2, _ = _native_source(
+        prompt_ids=[101, 102], output_ids=[9304, 21, 9308, 9304, 22, 9308], row_ids=[101, 102, 9304, 21, 9308, 9304, 22]
+    )
+    info2 = llm2tts([speak_src2], prompt=[{}], _streaming_context=ctx)[0]["model_intermediate_buffer"]
+    assert decode_calls == 1
+    assert info2["codes"]["ref"] == info1["codes"]["ref"]
+    assert info2["meta"]["ref_audio_sr"] == 16000
+
+
+def test_build_duplex_data_plane_prompt_elides_redundant_ref_audio() -> None:
+    from vllm_omni.engine.duplex.contracts import DuplexFence
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import build_duplex_data_plane_prompt
+
+    session_cfg = {
+        "instructions": "Speak clearly.",
+        "ref_audio": "data:audio/wav;base64,HUGE",
+        "tts_ref_audio": "data:audio/wav;base64,HUGE2",
+        "stage_sampling_params": ("sp0", "sp1", "sp2"),
+        "extra_body": {"force_listen_count": 1, "ref_audio": "data:audio/wav;base64,HUGE3"},
+    }
+    runtime_cfg = {
+        "ref_audio_data": "AAAA",
+        "duplex_first_append_context_tokens": 64,
+        "duplex_scheduler_token_id": 7,
+    }
+    fence = DuplexFence("sid-lean", epoch=0, turn_id=0)
+
+    # seq == 1 keeps runtime ref_audio_data for Stage 0 context init, but strips raw session ref_audio & stage_sampling_params.
+    p1 = build_duplex_data_plane_prompt(
+        request_id="req-1",
+        fence=fence,
+        session_config=session_cfg,
+        runtime_config=runtime_cfg,
+        seq=1,
+        turn_seq=1,
+        payload={"type": "audio", "is_speech": False},
+        final=False,
+    )
+    d1 = p1["model_intermediate_buffer"]["duplex"]
+    assert d1["runtime_config"]["ref_audio_data"] == "AAAA"
+    assert "ref_audio" not in d1["session_config"]
+    assert "tts_ref_audio" not in d1["session_config"]
+    assert "stage_sampling_params" not in d1["session_config"]
+    assert "ref_audio" not in d1["session_config"]["extra_body"]
+    assert d1["session_config"]["instructions"] == "Speak clearly."
+    assert d1["session_config"]["extra_body"]["force_listen_count"] == 1
+    # Caller dicts must remain unmutated.
+    assert "ref_audio" in session_cfg
+    assert "ref_audio" in session_cfg["extra_body"]
+    assert "ref_audio_data" in runtime_cfg
+
+    # seq > 1 also omits runtime ref_audio_data (already embedded on Stage 0 during seq == 1).
+    p2 = build_duplex_data_plane_prompt(
+        request_id="req-1",
+        fence=fence,
+        session_config=session_cfg,
+        runtime_config=runtime_cfg,
+        seq=2,
+        turn_seq=2,
+        payload={"type": "audio", "is_speech": False},
+        final=False,
+    )
+    d2 = p2["model_intermediate_buffer"]["duplex"]
+    assert "ref_audio_data" not in d2["runtime_config"]
+    assert "ref_audio" not in d2["session_config"]
+    assert "ref_audio_data" in runtime_cfg
+
+
+def test_duplex_token_metadata_rejects_nonfinite_and_keeps_snapshot_precedence() -> None:
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import (
+        _coerce_int,
+        _coerce_token_id_list,
+        _special_token_ids_from_mm_output,
+    )
+
+    assert _coerce_int([[(torch.tensor([[8, 3], [4, 2]]).T,)]]) == 8
+    assert _coerce_int(torch.tensor([])) is None
+    assert _coerce_token_id_list([1, float("inf")]) is None
+    assert _coerce_token_id_list(torch.tensor([True, False])) == [1, 0]
+    metadata = {"special_token_ids": {"listen": 1}, "meta": {"listen": 2}, "meta.listen": float("inf")}
+    assert _special_token_ids_from_mm_output(metadata) == {"listen": 2}
+    metadata["meta.listen"] = [[3, 4]]
+    assert _special_token_ids_from_mm_output(metadata) == {"listen": 3}

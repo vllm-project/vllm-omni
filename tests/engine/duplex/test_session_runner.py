@@ -651,10 +651,19 @@ def listen_output(request_id: str) -> SimpleNamespace:
     )
 
 
+def submitted_pcm(payload: dict[str, object]) -> bytes:
+    """Live MiniCPM appends can be raw PCM while queued backlog and commits use base64."""
+    audio = payload["audio"]
+    if isinstance(audio, bytes):
+        return audio
+    assert isinstance(audio, str)
+    return base64.b64decode(audio, validate=True)
+
+
 def _is_silence_unit(submission: DuplexStageSubmission) -> bool:
     """A continuation unit: the only append whose audio is all zeros."""
     payload = submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]
-    return set(base64.b64decode(payload["audio"])) == {0}
+    return set(submitted_pcm(payload)) == {0}
 
 
 def types(events: Sequence[DuplexEvent]) -> list[str]:
@@ -966,8 +975,12 @@ async def test_commands_for_a_closed_session_are_answered_with_unknown_session()
 
 
 @pytest.mark.asyncio
-async def test_append_plans_and_submits_one_model_unit_in_wire_order() -> None:
-    h = await open_harness()
+@pytest.mark.parametrize("raw", [True, False])
+async def test_append_plans_and_submits_one_model_unit_in_wire_order(raw: bool) -> None:
+    plugin = AbortOnCancelPlugin(_fake_encode_audio)
+    if not raw:
+        plugin.accepts_raw_audio_bytes = False
+    h = await open_harness(plugin=plugin)
     try:
         events = await h.run(append_audio())
         assert types(events) == ["input_audio_buffer.speech_started"]
@@ -981,7 +994,8 @@ async def test_append_plans_and_submits_one_model_unit_in_wire_order() -> None:
         assert (duplex["epoch"], duplex["seq"], duplex["turn_id"], duplex["turn_seq"]) == (0, 1, 0, 1)
         assert duplex["final"] is False
         assert "incarnation" not in duplex
-        assert len(base64.b64decode(duplex["payload"]["audio"])) == 16000 * 4
+        expected = pcm_f32(16000)
+        assert duplex["payload"]["audio"] == (expected if raw else base64.b64encode(expected).decode("ascii"))
         assert duplex["payload"]["is_speech"] is True
         assert h.session.input_seq == 1
         assert h.session.stage_request_submitted(0, first.context.request_id)
@@ -1625,7 +1639,7 @@ async def test_auto_response_commit_releases_residual_audio_before_the_next_turn
             assert len(h.port.submissions) == (turn + 1) * 2
             streaming_append = h.port.submissions[-2].prompt["model_intermediate_buffer"]["duplex"]
             assert streaming_append["final"] is False
-            assert base64.b64decode(streaming_append["payload"]["audio"]) == pcm_f32(16000, value=value)
+            assert streaming_append["payload"]["audio"] == pcm_f32(16000, value=value)
             final_append = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
             assert final_append["final"] is True
             assert base64.b64decode(final_append["payload"]["audio"]) == (

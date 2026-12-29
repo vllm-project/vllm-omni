@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """``duplex_incremental_fbank`` is bitwise equal to the remote ``StreamingMelProcessorExact`` (skipped without it)."""
 
+import copy
 import importlib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -100,3 +101,62 @@ def test_digital_silence_across_floor_switch_and_speech_onset(remote) -> None:
             assert inc._ifb_valid == 0
         else:
             assert inc._ifb_valid > 0
+
+
+def test_reused_samples_reset_and_hop_shifts_are_bitwise_equal(remote) -> None:
+    inc = _mel(remote, incremental=True)
+    audio = np.random.default_rng(845).normal(0, 0.1, 180000).astype(np.float32)
+    for start, stop in (
+        (0, 400),
+        (0, 17057),
+        (0, 48480),
+        (0, 80118),
+        (0, 150012),
+        (16000, 155756),  # 100 hops
+        (16160, 160000),  # one hop
+        (16167, 180000),  # unaligned
+    ):
+        inc.buffer, inc.left_samples_dropped = audio[start:stop].copy(), start
+        assert torch.equal(inc._extract_full(), remote.StreamingMelProcessorExact._extract_full(inc))
+    # Same length and right edge, different earlier samples.
+    inc.buffer[:7000] = 0
+    assert torch.equal(inc._extract_full(), remote.StreamingMelProcessorExact._extract_full(inc))
+    inc.reset()
+    assert inc._ifb_valid == 0 and inc._ifb_guard is None
+    inc.buffer = audio[:48480]
+    assert torch.equal(inc._extract_full(), remote.StreamingMelProcessorExact._extract_full(inc))
+
+
+def test_incremental_fbank_inference_mode_to_worker_thread_parity(remote) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    rng = np.random.default_rng(123)
+    chunks = [(0.1 * rng.standard_normal(_SR)).astype(np.float32) for _ in range(4)]
+    ref, inc = _mel(remote, incremental=False), _mel(remote, incremental=True)
+    with torch.inference_mode():
+        for chunk in chunks[:2]:
+            expected, _ = ref.process(chunk)
+            got, _ = inc.process(chunk)
+            assert torch.equal(got, expected)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for chunk in chunks[2:]:
+            expected, _ = ref.process(chunk)
+            got, _ = pool.submit(inc.process, chunk).result()
+            assert torch.equal(got, expected)
+
+
+def test_incremental_fbank_copies_do_not_share_mutable_caches(remote) -> None:
+    inc = _mel(remote, incremental=True)
+    audio = np.random.default_rng(456).normal(0, 0.1, 80_000).astype(np.float32)
+    inc.buffer = audio[:48_000].copy()
+    inc.left_samples_dropped = 0
+    inc._extract_full()
+
+    copied = copy.copy(inc)
+    copied.buffer = audio[16_000:64_000].copy()
+    copied.left_samples_dropped = 16_000
+    assert torch.equal(copied._extract_full(), remote.StreamingMelProcessorExact._extract_full(copied))
+
+    inc.buffer = audio[:64_000].copy()
+    inc.left_samples_dropped = 0
+    assert torch.equal(inc._extract_full(), remote.StreamingMelProcessorExact._extract_full(inc))

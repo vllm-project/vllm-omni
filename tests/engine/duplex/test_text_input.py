@@ -20,6 +20,7 @@ from tests.engine.duplex.test_session_runner import (
     listen_output,
     open_harness,
     stage_stats,
+    submitted_pcm,
     tts_output,
     types,
 )
@@ -189,7 +190,7 @@ async def test_unforced_text_continues_after_an_empty_model_unit(buffered_sample
             tail = append_audio(samples=16000 - buffered_samples, value=0.1)
             await h.run(tail)
             payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-            assert base64.b64decode(payload["audio"]) == append_audio(samples=buffered_samples).audio + tail.audio
+            assert payload["audio"] == append_audio(samples=buffered_samples).audio + tail.audio
             assert h.session.pending_input_bytes == 0
     finally:
         await close_harness(h)
@@ -239,7 +240,7 @@ async def test_thinker_only_unforced_text_continues_past_partial_pcm(first_unit)
         tail = append_audio(samples=8000, value=0.1)
         await h.run(tail)
         payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-        assert base64.b64decode(payload["audio"]) == append_audio(samples=8000).audio + tail.audio
+        assert payload["audio"] == append_audio(samples=8000).audio + tail.audio
         assert h.session.pending_input_bytes == 0
     finally:
         await close_harness(h)
@@ -295,7 +296,7 @@ async def test_text_drains_complete_buffered_audio_and_finishes_without_more_inp
         await h.run(commands.AppendText(text="Answer now."))
         inputs = [s.prompt["model_intermediate_buffer"]["duplex"]["payload"] for s in h.port.submissions]
         assert [p["type"] for p in inputs] == ["audio", "audio", "audio", "text"]
-        assert b"".join(base64.b64decode(p["audio"]) for p in inputs[:-1]) == audio.audio[: 48000 * 4]
+        assert b"".join(submitted_pcm(p) for p in inputs[:-1]) == audio.audio[: 48000 * 4]
         assert all(p["force_listen"] is True for p in inputs[:-1])
         assert h.session.pending_input_bytes == partial_samples * 4
         response_id = h.session.active_response_id
@@ -315,7 +316,7 @@ async def test_text_drains_complete_buffered_audio_and_finishes_without_more_inp
             tail = append_audio(samples=16000 - partial_samples, value=0.1)
             await h.run(tail)
             payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-            assert base64.b64decode(payload["audio"]) == audio.audio[48000 * 4 :] + tail.audio
+            assert payload["audio"] == audio.audio[48000 * 4 :] + tail.audio
             assert h.session.pending_input_bytes == 0
     finally:
         await close_harness(h)
@@ -339,7 +340,7 @@ async def test_text_reply_drains_later_complete_audio_without_more_client_input(
             await h.deliver_and_settle(_text_output(h.stage0_request_id()), stage_id=0, model_turn_id=0)
         inputs = [s.prompt["model_intermediate_buffer"]["duplex"]["payload"] for s in h.port.submissions]
         assert [p["type"] for p in inputs] == ["text", "audio", "audio"]
-        assert b"".join(base64.b64decode(p["audio"]) for p in inputs[1:]) == audio.audio[: 32000 * 4]
+        assert b"".join(submitted_pcm(p) for p in inputs[1:]) == audio.audio[: 32000 * 4]
         assert all(p["force_listen"] is True for p in inputs[1:])
         assert h.session.pending_input_bytes == partial_samples * 4
         # No client input follows until this reply has completed.
@@ -361,7 +362,7 @@ async def test_text_reply_drains_later_complete_audio_without_more_client_input(
             tail = append_audio(samples=16000 - partial_samples, value=0.1)
             await h.run(tail)
             payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-            assert base64.b64decode(payload["audio"]) == audio.audio[32000 * 4 :] + tail.audio
+            assert payload["audio"] == audio.audio[32000 * 4 :] + tail.audio
             assert h.session.pending_input_bytes == 0
     finally:
         await close_harness(h)
@@ -531,7 +532,7 @@ async def test_empty_text_unit_opens_its_own_response_during_talker_overlap(prev
         tail = append_audio(samples=8000, value=0.1)
         await h.run(tail)
         payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-        assert base64.b64decode(payload["audio"]) == append_audio(samples=8000).audio + tail.audio
+        assert payload["audio"] == append_audio(samples=8000).audio + tail.audio
     finally:
         await close_harness(h)
 

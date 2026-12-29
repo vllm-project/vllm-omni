@@ -157,10 +157,10 @@ def test_decoder_graph_replay_keeps_previous_frame_hidden_and_checks_bound_view(
     assert owner.forward(None, positions, inputs) is None
 
 
-@pytest.mark.parametrize(("max_num_seqs", "limit"), [(4, 4), (16, 16), (256, 16)])
+@pytest.mark.parametrize(("max_num_seqs", "limit"), [(4, 4), (16, 16), (32, 32), (256, 32)])
 def test_decoder_graph_cache_reuses_resident_views_and_bounds_new_entries(monkeypatch, max_num_seqs, limit):
     owner = talker_backbone.NativeTalkerGraphs(max_num_seqs)
-    cache = torch.zeros(16, 1, 1, 4)
+    cache = torch.zeros(limit, 1, 1, 4)
     layer = SimpleNamespace(attn_backend=talker_backbone.FlashAttentionBackend, kv_cache=cache)
     context = SimpleNamespace(no_compile_layers={"attn": layer}, attn_metadata=None)
     monkeypatch.setattr(talker_backbone, "get_forward_context", lambda: context)

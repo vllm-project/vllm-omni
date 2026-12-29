@@ -1998,7 +1998,8 @@ def test_minicpmo_stage0_session_context_includes_resolved_ref_audio():
     runtime._require_special_token_ids = lambda: None
     runtime._decode_ref_audio_from_session_config = lambda _config: np.array([0.1, -0.1], dtype=np.float32)
     runtime._encode_text = lambda text: token_map[text]
-    runtime._embed_token = lambda token_id: torch.full((1, 2), float(token_id))
+    embedding = torch.nn.Embedding.from_pretrained(torch.arange(6, dtype=torch.float32)[:, None].repeat(1, 2))
+    runtime.stage_model.get_input_embeddings = lambda: embedding
     runtime._stage_ref_audio_embeddings = lambda ref_audio, state=None: torch.tensor([[10.0, 11.0], [12.0, 13.0]])
 
     state = _MiniCPMO45Stage0SessionState(session_id="sid-ref")
@@ -2006,6 +2007,7 @@ def test_minicpmo_stage0_session_context_includes_resolved_ref_audio():
 
     assert state.context_token_ids == [1, 2, 3, 151683, 151683, 4, 5]
     assert len(state.context_embeds) == 6
+    assert torch.cat(state.context_embeds).tolist() == [[1, 1], [2, 2], [3, 3], [10, 11], [12, 13], [4, 4], [5, 5]]
 
 
 def _native_duplex_model_with_state():

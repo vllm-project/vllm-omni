@@ -61,9 +61,13 @@ def test_multimodal_output_takes_the_first_non_empty_mapping_as_a_copy() -> None
         ([1], None),
         (torch.tensor([7]), 7),
         (torch.tensor(9), 9),
+        (torch.tensor([[12, 13], [14, 15]]).t(), 12),
         (torch.tensor([], dtype=torch.long), None),
         (np.array([5], dtype=np.int32), 5),
+        (np.array([[21, 22], [23, 24]], dtype=np.int32).T, 21),
         (np.array([], dtype=np.int32), None),
+        (float("nan"), None),
+        (float("inf"), None),
     ],
 )
 def test_coerce_int_handles_scalars_strings_tensors_and_arrays(value: object, expected: int | None) -> None:
@@ -74,6 +78,12 @@ def test_coerce_int_list_flattens_tensors_and_drops_non_integers() -> None:
     assert coerce_int_list(torch.tensor([[1, 2], [3, 4]])) == [1, 2, 3, 4]
     assert coerce_int_list(np.array([5, 6])) == [5, 6]
     assert coerce_int_list([1, "2", "x", None, torch.tensor(3)]) == [1, 2, 3]
+    src = [10, 20, 30]
+    copied = coerce_int_list(src)
+    assert copied == src and copied is not src
+    assert coerce_int_list((4, 5)) == [4, 5]
+    booleans = coerce_int_list([True, False])
+    assert booleans == [1, 0] and all(type(x) is int for x in booleans)
     assert coerce_int_list(None) == []
     assert coerce_int_list("12") == []
 
@@ -137,3 +147,28 @@ def test_slice_audio_delta_keeps_tensors_as_contiguous_tensors() -> None:
 )
 def test_sample_rate_hz_falls_back_to_the_default(multimodal: dict, expected: int) -> None:
     assert sample_rate_hz(multimodal, default=24000) == expected
+
+
+def test_coercion_keeps_cpu_reshape_duck_protocol_and_handles_nonfinite_items() -> None:
+    from vllm_omni.engine.orchestrator import OrchestratorBase
+
+    class Duck:
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return torch.tensor([[4, 5], [6, 7]])
+
+    for scalar, sequence in (
+        (coerce_int, coerce_int_list),
+        (OrchestratorBase._coerce_int, OrchestratorBase._coerce_int_list),
+    ):
+        assert scalar(Duck()) == 4
+        assert sequence(Duck()) == [4, 5, 6, 7]
+        assert scalar(torch.tensor(float("inf"))) is None
+        assert sequence([True, float("nan"), float("-inf"), "2"]) == [1, 2]
+        assert all(type(item) is int for item in sequence(torch.tensor([True, False])))
+    assert coerce_int(np.array([[None]], dtype=object)) is None
+    assert coerce_int(np.array([5], dtype=object)) == 5
+    assert coerce_int(np.ma.array([99, 8], mask=[True, False])) == 0
+    assert coerce_int_list(np.array([True, False])) == [1, 0]

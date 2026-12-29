@@ -1020,6 +1020,18 @@ def test_apply_realtime_update_rejects_ref_audio_change():
     assert excinfo.value.code == "ref_audio_update_unsupported"
     assert config.ref_audio is None
 
+    config = DuplexSessionConfig(model="m", extra_body={"ref_audio": "old"})
+    with pytest.raises(DuplexConfigError) as excinfo:
+        config.apply_realtime_update({"extra_body": {"ref_audio": "new"}})
+
+    assert excinfo.value.code == "ref_audio_update_unsupported"
+    assert config.extra_body["ref_audio"] == "old"
+
+    with pytest.raises(DuplexConfigError) as excinfo:
+        config.apply_realtime_update({"extra_body": {"tts_ref_audio_path": "/tmp/voice.wav"}})
+
+    assert excinfo.value.code == "unsupported_ref_audio_path"
+
 
 def test_apply_realtime_update_rejects_tool_result_timeout_change():
     config = DuplexSessionConfig(model="served-model", extra_body={"tool_result_timeout_s": 5.0})

@@ -2614,25 +2614,30 @@ def test_get_processor_request_state_synchronizes_with_deferred_cleanup():
     assert list(plane._ming3_chunk_state) == ["other"]
 
     errors: list[BaseException] = []
-    stop = threading.Event()
+    # Race registration against cleanup in every round. An unbounded cleanup
+    # loop can repeatedly reacquire the unfair lock and starve registration.
+    rounds = 200
+    start_round = threading.Barrier(2, timeout=5)
 
     def register_worker():
         try:
-            for i in range(200):
+            for i in range(rounds):
+                start_round.wait()
                 state = plane.get_processor_request_state(f"_dyn_state_{i}")
                 state["ext-key"] = i
         except BaseException as exc:
             errors.append(exc)
-        finally:
-            stop.set()
+            start_round.abort()
 
     def cleanup_worker():
         try:
-            while not stop.is_set():
+            for _ in range(rounds):
+                start_round.wait()
                 with plane._lock:
                     plane._clear_send_state_key("ext-key")
         except BaseException as exc:
             errors.append(exc)
+            start_round.abort()
 
     t_reg = threading.Thread(target=register_worker)
     t_clean = threading.Thread(target=cleanup_worker)
@@ -2646,7 +2651,7 @@ def test_get_processor_request_state_synchronizes_with_deferred_cleanup():
     assert errors == []
     with plane._lock:
         plane._clear_send_state_key("ext-key")
-    for i in range(200):
+    for i in range(rounds):
         assert "ext-key" not in getattr(plane, f"_dyn_state_{i}")
 
 
