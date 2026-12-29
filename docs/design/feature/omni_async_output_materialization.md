@@ -58,12 +58,16 @@ Adaptive verification can redistribute drafts on device. The CPU schedule is
 an upper bound and CPU offsets can reflect a different split. The runner saves
 the device offsets with the rejection counts before reusing the input buffers.
 `OmniAsyncOutput` reads that snapshot after the copy event for both full
-payloads and async chunks.
+payloads and async chunks. Output hooks that ignore `request_token_spans`
+can package conditioning without reading compacted offsets back to the host
+before sampling.
 
 The same spans apply to hidden states, batch-flat token tensors and request
 lists of token deltas such as `codes.mel`, `hidden_states.latent` and the
-latent position ledger. A request-local `codes.audio` tensor carries token
-rows when paired with a token-aligned `meta.codec_frame_valid` vector.
+latent position ledger, including tensors nested in a request's list.
+A request-local `codes.audio` tensor carries token rows when paired with a
+token-aligned `meta.codec_frame_valid` vector. The vector can come from a
+list inside `meta` or from the request's own metadata dictionary.
 Without that ledger it can be a cumulative snapshot whose consumer reads
 only the new tail. Preserve that history, static conditioning and client
 media even when their lengths equal the query width. Full-payload stages

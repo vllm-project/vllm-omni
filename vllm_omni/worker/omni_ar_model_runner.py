@@ -1518,6 +1518,7 @@ def _slice_pooler_value(
                 owned_snapshot=owned_snapshot,
                 owned_tensors=owned_tensors,
                 scheduled_tokens=scheduled_tokens,
+                request_scoped=request_scoped,
                 audio_deltas=audio_deltas,
                 field_path=field_path,
             )

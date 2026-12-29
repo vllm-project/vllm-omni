@@ -2760,7 +2760,7 @@ def test_async_output_trims_request_scoped_lists_and_preserves_static_axes(
     )
     mm_outputs = {
         "codes": {"mel": [mel_r0, mel_r1], "audio": [mel_r0, mel_r1], "ref": [ref_codes, ref_codes]},
-        "hidden_states": {"latent": [lat_r0, lat_r1]},
+        "hidden_states": {"latent": [lat_r0, lat_r1], "layers": {"0": [[lat_r0], [lat_r1]]}},
         "meta": meta_payload,
         "model_outputs": [quad_audio, quad_audio],
     }
@@ -2785,10 +2785,13 @@ def test_async_output_trims_request_scoped_lists_and_preserves_static_axes(
     inter = output.inter_stage_outputs
     assert inter is not None and inter[0] is not None and inter[1] is not None
     torch.testing.assert_close(inter[0]["codes.audio"], mel_r0[:2])
+    torch.testing.assert_close(inter[1]["codes.audio"], mel_r1)
     torch.testing.assert_close(inter[0]["codes.mel"], mel_r0[:2])
     torch.testing.assert_close(inter[1]["codes.mel"], mel_r1)
     torch.testing.assert_close(inter[0]["hidden_states.latent"], lat_r0[:2])
     torch.testing.assert_close(inter[1]["hidden_states.latent"], lat_r1)
+    torch.testing.assert_close(inter[0]["hidden_states.layer_0"][0], lat_r0[:2])
+    torch.testing.assert_close(inter[1]["hidden_states.layer_0"][0], lat_r1)
     torch.testing.assert_close(inter[0]["meta.codec_frame_valid"], valid_r0[:2])
     torch.testing.assert_close(inter[1]["meta.codec_frame_valid"], valid_r1)
     torch.testing.assert_close(inter[0]["codes.ref"], ref_codes)

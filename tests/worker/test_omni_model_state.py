@@ -2231,7 +2231,9 @@ def test_compacted_speculative_decode_skips_span_read_when_hook_ignores_spans(mo
 
     span_spy = mocker.spy(state, "_request_token_spans")
     hidden = torch.zeros(4, 2)
-    text_hidden, mm_out = state.postprocess_model_output(hidden, batch, SimpleNamespace())
+    with patch.object(torch.Tensor, "cpu", autospec=True) as cpu:
+        text_hidden, mm_out = state.postprocess_model_output(hidden, batch, SimpleNamespace())
+        cpu.assert_not_called()
     assert text_hidden is hidden
     assert mm_out == {}
     span_spy.assert_not_called()
