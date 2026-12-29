@@ -315,16 +315,15 @@ def test_ce_auto_tolerates_missing_runtime(monkeypatch):
     assert not attention_parallel._copy_engine_ready()
 
 
-@pytest.mark.parametrize(("device", "expected_dtype"), [("cpu", torch.float32), ("meta", torch.bfloat16)])
-def test_regional_ring_attention_only_upcasts_query_on_cpu(monkeypatch, device, expected_dtype):
+@pytest.mark.parametrize(("preserve", "expected_dtype"), [(False, torch.float32), (True, torch.bfloat16)])
+def test_regional_ring_attention_query_dtype_follows_fused_eligibility(monkeypatch, preserve, expected_dtype):
     from vllm_omni.diffusion.distributed import comm as dist_comm
 
     class _FakeRingComm:
         def __init__(self, _group):
-            self._next = None
+            pass
 
         def send_recv(self, tensor):
-            self._next = tensor
             return tensor
 
         def commit(self):
@@ -334,6 +333,7 @@ def test_regional_ring_attention_only_upcasts_query_on_cpu(monkeypatch, device, 
             pass
 
     monkeypatch.setattr(dist_comm, "RingComm", _FakeRingComm)
+    monkeypatch.setattr(attention_parallel, "_preserve_ring_query_dtype", lambda _q, _k: preserve)
     seen_dtypes: list[torch.dtype] = []
 
     def record_block(q, k, v):
@@ -341,10 +341,10 @@ def test_regional_ring_attention_only_upcasts_query_on_cpu(monkeypatch, device, 
         assert k.dtype == torch.bfloat16 and v.dtype == torch.bfloat16
         return torch.empty_like(q), torch.empty((q.shape[1], q.shape[0]), device=q.device, dtype=torch.float32)
 
-    q = torch.empty((4, 8, 16), device=device, dtype=torch.bfloat16)
-    k = torch.empty((4, 1, 16), device=device, dtype=torch.bfloat16)
-    v = torch.empty((4, 1, 16), device=device, dtype=torch.bfloat16)
-    sinks = torch.empty((8,), device=device, dtype=torch.float32)
+    q = torch.empty((4, 8, 16), device="cpu", dtype=torch.bfloat16)
+    k = torch.empty((4, 1, 16), device="cpu", dtype=torch.bfloat16)
+    v = torch.empty((4, 1, 16), device="cpu", dtype=torch.bfloat16)
+    sinks = torch.empty((8,), device="cpu", dtype=torch.float32)
     outer = Magi2ParallelGroup(object(), 2, 0)
     layout = BaseParallel(outer, Magi2ParallelGroup(None, 1, 0), outer=outer, ring=True)
 
@@ -352,3 +352,9 @@ def test_regional_ring_attention_only_upcasts_query_on_cpu(monkeypatch, device, 
     assert seen_dtypes == [expected_dtype, expected_dtype]
     assert out.dtype == torch.bfloat16
     assert out.shape == q.shape
+
+
+def test_preserve_ring_query_dtype_returns_false_on_cpu():
+    q = torch.empty((32, 8, 128), device="cpu", dtype=torch.bfloat16)
+    k = torch.empty((32, 1, 128), device="cpu", dtype=torch.bfloat16)
+    assert not attention_parallel._preserve_ring_query_dtype(q, k)
