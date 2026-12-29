@@ -2,8 +2,8 @@
 
 Use an H200-class GPU with enough free memory for about 57 GiB of model weights
 plus KV cache, encoder activations and runtime overhead. Use Python 3.12 and
-install vLLM-Omni from the candidate commit with vLLM 0.35.0. Record the candidate
-commit, CUDA driver, GPU, package versions and server logs with the outputs.
+record the vLLM-Omni commit, CUDA driver, GPU, package versions and server logs
+with the outputs.
 
 This recipe compares the batch path with the
 [pinned SGLang reference](https://github.com/sgl-project/sglang-omni/tree/b9a4ef4367e8d896cea10eed74acccd4f7afa485),
@@ -11,10 +11,16 @@ which preserves the checkpoint's block attention. Run the two servers
 sequentially in separate Python environments on the same GPU. Both should use
 the same local model snapshot and a 64-token greedy budget.
 
-From the candidate vLLM-Omni checkout, install the server. Use `.[dev]`
-instead of `.` to install the dependencies for the optional CPU suite.
+For a new run, follow the [CUDA source installation guide](../../docs/getting_started/installation/gpu/cuda.inc.md)
+in your vLLM-Omni checkout to install the vLLM version supported by that revision.
+Install vLLM-Omni with `python -m pip install -e .` or use `-e '.[dev]'` for the CPU suite.
+
+The [reported BF16 run](https://github.com/vllm-project/vllm-omni/pull/12827#issuecomment-8147038553)
+used vLLM-Omni `c929ee237f1a89c53055279541e5667a381b327f` with vLLM 0.35.0.
+To reproduce that run, use this revision and vLLM version together.
 
 ```bash
+git switch --detach c929ee237f1a89c53055279541e5667a381b327f
 python -m pip install 'vllm==0.35.0' -e .
 ```
 
