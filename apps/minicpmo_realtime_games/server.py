@@ -26,8 +26,10 @@ async def relay(source: Socket, target: Socket, reference: str | None = None) ->
                 event = None
             if isinstance(event, dict) and event.get("type") == "session.update":
                 if isinstance(event.get("session"), dict):
-                    event["session"]["ref_audio"] = reference
-                    data = json.dumps(event)
+                    modalities = event["session"].get("modalities")
+                    if isinstance(modalities, list) and "audio" in modalities:
+                        event["session"]["ref_audio"] = reference
+                        data = json.dumps(event)
                     reference = None
         await target.send_str(data)
 

@@ -61,7 +61,6 @@ test('voice-only actions require a finished utterance and the correct tool', () 
   assert.equal(config.extra_body.clock, 'input');
   assert.equal(config.extra_body.slot_protocol, true);
   assert.deepEqual(config.tools.map(t => t.name), ['click']);
-  assert.deepEqual(sessionConfig({mic: true}).tools.map(t => t.name), ['click', 'command']);
   const voice = (words, action) => ({name: 'command', arguments: JSON.stringify({words, action})});
   assert.equal(actionFor(voice('暂停游戏', 'pause'), 'VOICE'), 'pause');
   assert.equal(actionFor(voice('停下来', 'click'), 'VOICE'), 'pause');
@@ -296,24 +295,38 @@ test('a missing end event cannot keep the board in spoken reply mode', () => {
   }
 });
 
-test('stalled automatic play can reconnect after a spoken turn without dropping queued sound or input', () => {
+test('session renewal waits for the spoken turn and queued sound or input', () => {
   const {player, command, finish} = voiceSession();
   try {
-    assert.equal(player.closeIfNeeded(false, 0, 2), false);
+    player.sequence = 63;
     player.observe('VOICE', 'voice');
     command('spoken');
     finish();
     player.receive({type: 'response.output_audio.delta', response_id: 'r', delta: 'AAAA'});
-    assert.equal(player.closeIfNeeded(false, 0, 2), false);
+    assert.equal(player.closeIfNeeded(false, 0), false);
     player.receive({type: 'response.output_audio.done', response_id: 'r'});
     player.config.playback.sources = new Set(['playing']);
-    assert.equal(player.closeIfNeeded(false, 0, 2), false);
+    assert.equal(player.closeIfNeeded(false, 0), false);
     player.config.playback.sources.clear();
-    assert.equal(player.closeIfNeeded(true, 0, 2), false);
-    assert.equal(player.closeIfNeeded(false, 1, 2), false);
-    assert.equal(player.closeIfNeeded(false, 0, 1), false);
-    assert.equal(player.closeIfNeeded(false, 0, 2), true);
+    assert.equal(player.closeIfNeeded(true, 0), false);
+    assert.equal(player.closeIfNeeded(false, 1), false);
+    assert.equal(player.closeIfNeeded(false, 0), true);
   } finally {
     player.close();
   }
+});
+
+test('speech sessions expose only command, retain typed coordinates and reject bare clicks', () => {
+  for (const playback of [null, {}]) {
+    const cfg = sessionConfig({mic: true, playback});
+    assert.deepEqual(cfg.tools.map(t => t.name), ['command']);
+    assert.deepEqual(cfg.tools[0].parameters.required, ['words', 'action']);
+    assert.equal(cfg.tools[0].parameters.properties.x.type, 'integer');
+    assert.equal(cfg.tools[0].parameters.properties.y.type, 'integer');
+    assert.equal(actionFor(click(), 'VOICE'), null);
+    assert.deepEqual(cfg.modalities, playback ? ['text', 'audio'] : ['text']);
+  }
+  const auto = sessionConfig({mic: false});
+  assert.deepEqual(auto.tools.map(t => t.name), ['click']);
+  assert.deepEqual(auto.modalities, ['text']);
 });

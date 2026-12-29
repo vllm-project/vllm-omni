@@ -111,7 +111,10 @@ function snapshot(mode) {
   if (mode !== 'AUTO') {
     pen.fillStyle = '#162533';
     pen.font = 'bold 32px sans-serif';
-    pen.fillText(mode, rect.width / 2, rect.width / 2);
+    pen.fillText(mode, rect.width / 2, rect.width / 2 - 23);
+    pen.font = 'bold 22px sans-serif';
+    pen.fillText(mode === 'VOICE' ? 'Call command now' : 'Wait for voice', rect.width / 2, rect.width / 2 + 25);
+    if (mode === 'LISTEN') return canvas.toDataURL('image/jpeg', .9).split(',')[1];
   }
   for (const el of surface.querySelectorAll('.slot, .tile, button[data-dir]')) {
     const button = el.dataset.dir;
@@ -250,12 +253,12 @@ function handleAction(action, mode) {
 const utterance = new Utterance(
   () => {
     audio.length = 0;
-    if (playback && !auto && player?.sequence) {
+    if (player?.sequence) {
       player.close();
       player = null;
     } else player?.invalidate();
     status('正在听…');
-    if (!auto || !playback) audio.push({mode: 'LISTEN'});
+    audio.push({mode: 'LISTEN'});
     pump();
   },
   (pcm, final, trailingSilence) => {
@@ -289,15 +292,21 @@ function pump() {
     return;
   }
   if (opening) return;
-  if (player && player.config.mic !== !!mic) {
+  const pendingVoice = player?.config.mic && player.pending;
+  const voiceTurn = !!mic && (!auto || utterance.active || audio.length > 0 || !!pendingVoice || !!player?.reply?.active);
+  if (player && player.config.mic !== voiceTurn) {
+    if (playback?.sources.size) {
+      timer = setTimeout(pump, 60);
+      return;
+    }
     player.close();
     player = null;
   }
   if (player?.pending) return;
-  if (player?.closeIfNeeded(utterance.active, audio.length, auto ? misses : 0)) player = null;
+  if (player?.closeIfNeeded(utterance.active, audio.length)) player = null;
   if (!player) {
     if (!utterance.active) status('正在连接模型…');
-    player = new Player({...config, playback, mic: !!mic}, {
+    player = new Player({...config, playback: voiceTurn ? playback : null, mic: voiceTurn}, {
       ready() {
         if (utterance.active) status('正在听…');
         else if (audio.length) status('正在识别口令…');

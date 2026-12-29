@@ -32,7 +32,10 @@ window.WebSocket = class {
   deliver(event) { this.onmessage?.({data:JSON.stringify(event)}); }
   send(data) {
     const e = JSON.parse(data);
-    if (e.type === 'session.update') this.deliver({type:'session.updated'});
+    if (e.type === 'session.update') {
+      if (e.session.tools) this.tools = e.session.tools.map(tool => tool.name);
+      this.deliver({type:'session.updated'});
+    }
     if (e.type === 'input_audio_buffer.append') this.frame = e.audio_end_ms / 1000;
     if (e.item) this.result = JSON.parse(e.item.output);
   }
@@ -102,4 +105,60 @@ async def test_mouse_control(width: int, height: int, scale: int) -> None:
         await page.clock.run_for(50)
         assert await page.inner_text("#score") == "10"
         assert await page.evaluate("clicks.at(-1)") == [round(width / 2), int((height - 1) * y / 1000 + 0.5)]
+        await browser.close()
+
+
+async def test_spoken_commands_and_automatic_clicks_use_separate_sessions() -> None:
+    async with TestServer(create_app(model_port=0)) as server, playwright.async_playwright() as driver:
+        executable = os.environ.get("CHROME_BIN", driver.chromium.executable_path)
+        if not Path(executable).is_file():
+            pytest.skip("Install Chromium or set CHROME_BIN")
+        browser = await driver.chromium.launch(executable_path=executable)
+        page = await browser.new_page()
+        await page.add_init_script(REALTIME)
+        await page.route("**/api/model-status", lambda route: route.fulfill(json={"state": "ready", "speech": False}))
+        await page.route(
+            "**/microphone.mjs",
+            lambda route: route.fulfill(
+                content_type="text/javascript",
+                body="""
+                export {hasVoice} from './microphone.mjs?original';
+                export class Microphone {
+                  async open(push) {
+                    window.speak = () => {
+                      push(new Int16Array(1600).fill(1200));
+                      push(new Int16Array(4800));
+                    };
+                  }
+                  close() {}
+                }
+                """,
+            ),
+        )
+        await page.goto(str(server.make_url("/2048/")))
+        await page.click("#voice")
+        await page.wait_for_function("window.socket?.tools")
+        for action, words in [("auto", "你自己玩吧"), ("pause", "暂停游戏")]:
+            await page.evaluate("speak()")
+            await page.wait_for_function("socket.frame === 1 && socket.tools[0] === 'command'")
+            assert await page.evaluate("socket.tools") == ["command"]
+            await page.evaluate("socket.finish()")
+            assert await page.evaluate("socket.frame") == 2
+            await page.evaluate(
+                """args => {
+                  socket.deliver({type:'response.function_call_arguments.done', name:'command',
+                    arguments: JSON.stringify(args), call_id:'one'});
+                  socket.finish();
+                }""",
+                {"words": words, "action": action},
+            )
+            if action == "auto":
+                await page.wait_for_function("socket.frame === 1 && socket.tools[0] === 'click'")
+                assert await page.evaluate("socket.tools") == ["click"]
+                assert await page.evaluate("socket.click(110, 950, 'one').ok")
+                await page.evaluate("window.previous = socket")
+        assert await page.get_attribute("#auto", "aria-pressed") == "false"
+        assert await page.get_attribute("#voice", "aria-pressed") == "true"
+        await page.evaluate("previous.click(880, 950, 'stale')")
+        assert await page.inner_text("#turns") == "1"
         await browser.close()

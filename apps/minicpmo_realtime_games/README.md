@@ -85,8 +85,8 @@ GAME_AUDIO=1 bash apps/minicpmo_realtime_games/run.sh gpu run --gpus 2 --
 
 **Use an existing backend.** Run only the web server with
 `--model-port PORT` to reach a local duplex server. For speech, also pass
-`--ref-audio /path/to/ref.wav`. The proxy attaches the WAV to the first
-session update, including for muted clients. The launcher uses `WEB_PORT`
+`--ref-audio /path/to/ref.wav`. The proxy attaches the WAV only when the first
+session update requests audio output. The launcher uses `WEB_PORT`
 (default 7865), `MODEL_PORT` (default 18755) and model alias `minicpmo-5.5`.
 To use another alias, enter it in **模型连接设置** in Fruit Slice or open
 `/2048/?model=ALIAS`. Fruit Slice also allows a custom WebSocket URL.
@@ -174,12 +174,12 @@ pause and speed remain voice controls. The game
 allows one action per observation and invalidates pending actions on manual
 takeover. A command returned while listening is held until the next unit.
 If it contains only trailing silence, the command runs once. More speech or
-manual input cancels it. Outside automatic play, spoken mode starts a fresh
-session for the next utterance to keep the previous reply from influencing
-short direction commands. It also reconnects if automatic play stalls after
-a reply or the session reaches 64 observations. This leaves room for tool
-calls and replies in the model context. It waits for the current observation,
-speech and queued audio to finish, then continues from the same board.
+manual input cancels it. Each utterance gets a session with only the
+`command` tool. The listening image hides the direction buttons until the
+player finishes speaking. Automatic play uses a separate session with
+only the `click` tool. It resumes on the same board after any spoken
+reply finishes playing. After 64 observations the client renews the
+session to leave room for tool calls and replies.
 
 ## What the browser sends
 

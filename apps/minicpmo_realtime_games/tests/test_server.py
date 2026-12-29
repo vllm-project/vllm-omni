@@ -47,7 +47,8 @@ async def test_proxy_rejects_cross_origin() -> None:
 
 
 @pytest.mark.parametrize("speech", [False, True])
-async def test_realtime_proxy(tmp_path: Path, speech: bool) -> None:
+@pytest.mark.parametrize("modalities", [["text"], ["text", "audio"]])
+async def test_realtime_proxy(tmp_path: Path, speech: bool, modalities: list[str]) -> None:
     async def health(request: web.Request) -> web.Response:
         return web.Response()
 
@@ -72,11 +73,11 @@ async def test_realtime_proxy(tmp_path: Path, speech: bool) -> None:
             origin = str(client.make_url("/").origin())
             async with client.ws_connect("/v1/realtime?model=test&duplex=0&extra=1", origin=origin) as ws:
                 assert await ws.receive_json() == {"model": "test", "duplex": "1", "autostart": "0"}
-                update = {"type": "session.update", "session": {"modalities": ["text"]}}
+                update = {"type": "session.update", "session": {"modalities": modalities}}
                 await ws.send_json(update)
                 first = await ws.receive_json()
-                expected: dict[str, object] = {"modalities": ["text"]}
-                if speech:
+                expected: dict[str, object] = {"modalities": modalities}
+                if speech and "audio" in modalities:
                     expected["ref_audio"] = "data:audio/wav;base64,d2F2"
                 assert first["session"] == expected
                 await ws.send_json(update)
