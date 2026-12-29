@@ -296,6 +296,9 @@ class OmniStreamingVideoOutputHandler:
                 self._active_live_sessions += 1
                 live_session_admitted = True
 
+                # Bounded by the control loop, which stops reading while too many replies wait.
+                response_queue = asyncio.Queue()
+
                 def report_failed_update(event_id: str, message: str) -> None:
                     interaction_event_ids.discard(event_id)
                     response_queue.put_nowait(
@@ -773,6 +776,11 @@ class OmniStreamingVideoOutputHandler:
                     return
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
+                if live is not None and response_queue.qsize() >= _MAX_CONTROL_RESPONSE_QUEUE_SIZE:
+                    # Every live input message has a reply, so a burst waits here for the client to take them.
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(response_queue.join(), timeout=poll_timeout)
+                    continue
                 try:
                     raw = await receive_text_with_timeout(websocket, poll_timeout)
                 except (WebSocketDisconnect, KeyError) as exc:

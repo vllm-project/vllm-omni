@@ -163,6 +163,7 @@ class LiveInput(ABC):
 
     def abort_rollout(self) -> None:
         """Signal the running rollout to stop immediately without advancing session state yet."""
+        self._require_open_input()
         if self._rollout is not None:
             self._rollout.ended.set()
 

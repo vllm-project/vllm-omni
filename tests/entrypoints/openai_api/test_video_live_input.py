@@ -6,7 +6,9 @@
 import asyncio
 import base64
 import io
+import time
 from collections import deque
+from contextlib import contextmanager
 
 import av
 import numpy as np
@@ -27,8 +29,12 @@ from vllm_omni.diffusion.models.vidu_s3.live_input import (
     ViduS3AvatarInput,
     ViduS3EditingInput,
 )
-from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
+from vllm_omni.entrypoints.openai.serving_video_output_stream import (
+    _MAX_CONTROL_RESPONSE_QUEUE_SIZE,
+    OmniStreamingVideoOutputHandler,
+)
 from vllm_omni.entrypoints.openai.video.live_input import live_input_class
+from vllm_omni.entrypoints.websocket import WebSocketTransport
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -222,21 +228,47 @@ class _Session:
         self.ws.portal.call(self.engine.render.set)
 
 
-def _app(engine, live_input) -> FastAPI:
+def _app(engine, live_input, stall_timeout: float = 5) -> FastAPI:
     app = FastAPI()
     handler = OmniStreamingVideoOutputHandler(
         engine_client=engine,
         model_name="m",
         stage_configs=engine.stage_configs,
-        stall_timeout=5,
+        stall_timeout=stall_timeout,
         live_input_class=live_input,
     )
 
+    app.state.open_sessions = 0
+
     @app.websocket("/v1/realtime/video")
     async def endpoint(websocket: WebSocket):
-        await handler.handle_session(websocket)
+        app.state.open_sessions += 1
+        try:
+            await handler.handle_session(websocket)
+        finally:
+            app.state.open_sessions -= 1
 
     return app
+
+
+@contextmanager
+def _connect(client: TestClient):
+    """Open a session, and on leaving wait for the server to end it.
+
+    The test client cancels a handler that is still running when it exits, and
+    a handler interrupted during its own cleanup makes the test fail.
+    """
+    state = client.app.state
+    others = state.open_sessions
+
+    async def session_ended() -> None:
+        while state.open_sessions > others:
+            await asyncio.sleep(0.001)
+
+    with client.websocket_connect("/v1/realtime/video") as ws:
+        yield ws
+        ws.close()
+        ws.portal.call(asyncio.wait_for, session_ended(), 5)
 
 
 def _start(ws, image: bytes | None = None, **fields) -> dict:
@@ -252,7 +284,7 @@ def avatar():
     engine = _Engine("avatar")
     with (
         TestClient(_app(engine, ViduS3AvatarInput)) as client,
-        client.websocket_connect("/v1/realtime/video") as ws,
+        _connect(client) as ws,
     ):
         assert _start(ws, _image(1))["input"]["unit_samples"] == UNIT
         yield _Session(ws, engine)
@@ -264,7 +296,7 @@ def editing():
     engine = _Engine("editing")
     with (
         TestClient(_app(engine, ViduS3EditingInput)) as client,
-        client.websocket_connect("/v1/realtime/video") as ws,
+        _connect(client) as ws,
     ):
         assert _start(ws, _image(1))["input"]["unit_frames"] == 4
         yield _Session(ws, engine)
@@ -320,6 +352,63 @@ def test_finish_renders_everything_buffered_before_the_session_ends(avatar):
     assert done["type"] == "session.done" and not done["stopped"]
     assert len(avatar.chunks) == 5
     assert not avatar.engine.running
+
+
+def test_cancel_after_finish_is_refused_and_the_buffered_input_still_renders(avatar):
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(1)
+    avatar.hold_rendering()
+    avatar.send("append", _pcm(1, 4 * UNIT))
+    avatar.send("finish")
+    late = avatar.send("cancel")
+    assert late["code"] == "input_rejected" and "finished" in late["message"]
+    avatar.render()
+    done = avatar.reply()
+    assert done["type"] == "session.done" and not done["stopped"]
+    assert len(avatar.chunks) == 5
+
+
+def test_a_burst_of_messages_waits_for_the_replies_instead_of_ending_the_session(avatar, monkeypatch):
+    send_json = WebSocketTransport.send_json
+
+    async def slow_send_json(self, payload, **kwargs):
+        await asyncio.sleep(0.001)
+        await send_json(self, payload, **kwargs)
+
+    monkeypatch.setattr(WebSocketTransport, "send_json", slow_send_json)
+    avatar.hold_rendering()
+    count = 3 * _MAX_CONTROL_RESPONSE_QUEUE_SIZE
+    for index in range(count):
+        avatar.ws.send_json({"type": "session.input.clear", "event_id": f"c{index}"})
+    assert [avatar.reply()["event_id"] for _ in range(count)] == [f"c{index}" for index in range(count)]
+    avatar.render()
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(1)
+
+
+def test_a_client_that_takes_no_replies_is_ended_by_the_stall_timeout(monkeypatch):
+    engine = _Engine("avatar")
+    client_reads = asyncio.Event()
+    send_json = WebSocketTransport.send_json
+
+    async def blocked_send_json(self, payload, **kwargs):
+        if payload["type"] == "session.input.cleared":
+            await client_reads.wait()
+        await send_json(self, payload, **kwargs)
+
+    monkeypatch.setattr(WebSocketTransport, "send_json", blocked_send_json)
+    with (
+        TestClient(_app(engine, ViduS3AvatarInput, stall_timeout=0.5)) as client,
+        _connect(client) as ws,
+    ):
+        assert _start(ws, _image(1))["type"] == "video.start"
+        for _ in range(3 * _MAX_CONTROL_RESPONSE_QUEUE_SIZE):
+            ws.send_json({"type": "session.input.clear"})
+        deadline = time.monotonic() + 5
+        while engine.running or not engine.aborted:
+            assert time.monotonic() < deadline, "the stalled session still holds the engine"
+            time.sleep(0.02)
+        ws.portal.call(client_reads.set)
 
 
 def test_finish_without_input_ends_the_session(avatar):
@@ -413,7 +502,7 @@ def test_a_unit_the_engine_rejects_ends_the_session(avatar):
 )
 def test_start_is_refused_before_generation(live_input, fields, message):
     engine = _Engine("avatar")
-    with TestClient(_app(engine, live_input)) as client, client.websocket_connect("/v1/realtime/video") as ws:
+    with TestClient(_app(engine, live_input)) as client, _connect(client) as ws:
         error = _start(ws, **fields)
     assert error["type"] == "error" and message in error["message"]
     assert not engine.openings
@@ -453,7 +542,7 @@ def test_a_smaller_portrait_is_not_upscaled_to_a_large_opening_portrait():
     engine = _Engine("avatar")
     with (
         TestClient(_app(engine, ViduS3AvatarInput)) as client,
-        client.websocket_connect("/v1/realtime/video") as ws,
+        _connect(client) as ws,
     ):
         assert _start(ws, _image(1, size=(1200, 1600)))["type"] == "video.start"
         session = _Session(ws, engine)
@@ -481,13 +570,13 @@ def test_paused_avatar_stream_flushes_low_latency_fragments_before_finish(avatar
 def test_concurrent_live_session_is_rejected_with_server_busy_and_cannot_hijack_cancel():
     engine = _Engine("avatar")
     with TestClient(_app(engine, ViduS3AvatarInput)) as client:
-        with client.websocket_connect("/v1/realtime/video") as ws1:
+        with _connect(client) as ws1:
             assert _start(ws1, _image(1))["type"] == "video.start"
             session1 = _Session(ws1, engine)
             session1.send("append", _pcm(1))
             session1.wait_for_chunks(1)
 
-            with client.websocket_connect("/v1/realtime/video") as ws2:
+            with _connect(client) as ws2:
                 busy = _start(ws2, _image(2))
                 assert busy["type"] == "error" and busy["code"] == "server_busy"
 
@@ -497,7 +586,7 @@ def test_concurrent_live_session_is_rejected_with_server_busy_and_cannot_hijack_
             session1.send("finish")
             assert session1.reply()["type"] == "session.done"
 
-        with client.websocket_connect("/v1/realtime/video") as ws3:
+        with _connect(client) as ws3:
             assert _start(ws3, _image(4))["type"] == "video.start"
 
 
@@ -640,7 +729,7 @@ def test_editing_waits_for_a_reference_sent_after_the_start():
     engine = _Engine("editing")
     with (
         TestClient(_app(engine, ViduS3EditingInput)) as client,
-        client.websocket_connect("/v1/realtime/video") as ws,
+        _connect(client) as ws,
     ):
         _start(ws)
         session = _Session(ws, engine)
@@ -661,7 +750,7 @@ def test_editing_accepts_two_references_in_session_start_and_pipelines_on_lifecy
     ]
     with (
         TestClient(_app(engine, ViduS3EditingInput)) as client,
-        client.websocket_connect("/v1/realtime/video") as ws,
+        _connect(client) as ws,
     ):
         ws.send_json(
             {
