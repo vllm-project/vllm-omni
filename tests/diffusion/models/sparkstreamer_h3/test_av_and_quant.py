@@ -28,6 +28,26 @@ from vllm_omni.diffusion.models.sparkstreamer_h3.quantization import QATMixedCon
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pacing", [{"streaming_pacing": {"max_lead_ms": 1000}}, {"streaming_buffer_seconds": 1.0}])
+async def test_ar_rejects_pacing_before_delayed_eos(pacing):
+    from vllm_omni.diffusion.models.sparkstreamer_h3.pipeline import SparkStreamerH3Pipeline
+    from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
+    from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
+
+    request = VideoGenerationRequest(prompt="hi", num_frames=22, **pacing)
+    handler = OmniStreamingVideoOutputHandler(SimpleNamespace())
+    prompt, sampling, _ = await handler._build_prompt_and_sampling_params(request)
+    assert sampling.num_frames == 22
+    assert sampling.streaming_buffer_seconds == 1.0
+    pipe = object.__new__(SparkStreamerH3Pipeline)
+    pipe._ar_state = SimpleNamespace(session_id="short")
+    pipe._stage_spec = SimpleNamespace(sampler="sgf")
+    state = SimpleNamespace(prompt=prompt, sampling=sampling)
+    with pytest.raises(ValueError, match=next(iter(pacing))):
+        pipe.prepare_encode(state)
+
+
 def test_plan_matches_native_chunk_assignment():
     plan = av.SparkARAVPlan.build(10, lag_latents=12)
     assert plan.num_latents == 271 == av.audio_latents_for_chunks(10, lag_latents=12)
@@ -212,6 +232,81 @@ def test_resolve_quant_and_adaln_bf16_routing():
     assert config.quantizes_prefix("transformer_blocks.0.ff.net.2") is True
 
 
+def test_async_decode_futures_drained_before_session_close_on_error(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline as pipeline_mod
+
+    events: list[str] = []
+    decode_started = threading.Event()
+    release_decode = threading.Event()
+
+    pipe = object.__new__(pipeline_mod.SparkStreamerH3Pipeline)
+    pipe._rank = 0
+    pipe._vae_tile_parallel = False
+    pipe._vae_tiles_pipeline = False
+    pipe._decode_async = True
+    pipe._vae_two_phase = False
+    pipe._stage_spec = pipeline_mod.STAGES["5"]
+    pipe._ar_state = None
+    pipe.transformer = SimpleNamespace(blocks=[])
+    pipe.height = 768
+    pipe.width = 1344
+    pipe._av = False
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        pipe._decode_pool = lambda: pool
+
+        def _fake_on_decode_stream(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        def _fake_decode(session, chunk, *, final=False, index=0):
+            decode_started.set()
+            release_decode.wait(timeout=5.0)
+            events.append("decode_finished")
+            return torch.zeros(1)
+
+        pipe._on_decode_stream = _fake_on_decode_stream
+        pipe._decode = _fake_decode
+
+        def _fake_generate(session):
+            if session.next_chunk == 0:
+                return torch.zeros((1, 24, 5, 2, 2))
+            assert decode_started.wait(timeout=5.0)
+            threading.Timer(0.05, release_decode.set).start()
+            raise RuntimeError("mid-rollout boom")
+
+        pipe._generate = _fake_generate
+        pipe.close_ar_diffusion_session = lambda sid: events.append(f"session_closed:{sid}")
+
+        fake_inputs = SimpleNamespace(
+            output_type="pt",
+            camera=SimpleNamespace(geometry=SimpleNamespace(rollout_latents=10, decode_latents=10, decoded_frames=10)),
+            fps=24.0,
+            history_mode="self",
+            history=None,
+        )
+        fake_session = SimpleNamespace(next_chunk=0, fast=None, av_plan=None, audio_out=[])
+        pipe._session = lambda sid, inp: fake_session
+        monkeypatch.setattr(pipeline_mod, "parse_request", lambda *a, **kw: fake_inputs)
+        monkeypatch.setattr(pipeline_mod.fastpath, "ENABLED", False)
+
+        fake_req = SimpleNamespace(
+            num_reqs=1,
+            prompts=[{"prompt": "hi"}],
+            sampling_params=SimpleNamespace(extra_args={"sparkstreamer_session_id": "s-err"}),
+            request_id="s-err",
+        )
+        with pytest.raises(RuntimeError, match="mid-rollout boom"):
+            pipe.forward(fake_req)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert events == ["decode_finished", "session_closed:s-err"]
+
+
 def test_writer_hook_respects_writing_contextvar():
     from vllm_omni.diffusion.models.sparkstreamer_h3.checkpoint import _writer_hook, writing
 
@@ -250,6 +345,72 @@ def test_writing_context_propagates_to_attention_and_transformer():
         assert attention.is_writing() is True
         assert av.is_writing() is True
     assert attention.is_writing() is False
+
+
+def test_prefix_mlp_cache_isolated_across_consecutive_ar_requests(monkeypatch):
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline as pipeline_mod
+
+    class _ScaleMLP(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * 2.0
+
+    block = SimpleNamespace(mlp=_ScaleMLP())
+    transformer = SimpleNamespace(blocks=[block])
+    monkeypatch.setattr(attention, "_ENABLED", True)
+    status = attention.install_prefix_mlp_cache(transformer)
+    assert status == {"enabled": True, "blocks": 1}
+
+    pipe = object.__new__(pipeline_mod.SparkStreamerH3Pipeline)
+    pipe.transformer = transformer
+    pipe._sessions = {}
+    pipe._ar_state = None
+    pipe._stage_spec = pipeline_mod.STAGES["5"]
+    pipe.height = 768
+    pipe.width = 1344
+    pipe.device = torch.device("cpu")
+
+    def _run_prefix_mlp(prefix_val: float) -> torch.Tensor:
+        x = torch.cat([torch.full((4, 8), prefix_val), torch.full((6, 8), 0.5)], dim=0)
+        attention.set_active_prefix_rows(4)
+        try:
+            return block.mlp(x)
+        finally:
+            attention.set_active_prefix_rows(0)
+
+    out1 = _run_prefix_mlp(1.0)
+    assert torch.allclose(out1[:4], torch.full((4, 8), 2.0))
+
+    pipe.close_ar_diffusion_session("ar-req-1")
+    out2 = _run_prefix_mlp(7.0)
+    assert torch.allclose(out2[:4], torch.full((4, 8), 14.0))
+
+    pipe.reset_ar_diffusion_session("ar-req-2")
+    out3 = _run_prefix_mlp(9.0)
+    assert torch.allclose(out3[:4], torch.full((4, 8), 18.0))
+
+    fake_inputs = SimpleNamespace(camera=SimpleNamespace(geometry=SimpleNamespace(rollout_latents=10)))
+    fake_session = SimpleNamespace(next_chunk=0)
+    pipe._ar_state = SimpleNamespace(session_id="ar-req-4")
+    pipe._sessions["ar-req-4"] = fake_session
+    pipe._session = lambda sid, inp: fake_session
+    pipe._initial_noise = lambda sess: torch.zeros((1, 24, 5, 2, 2))
+    monkeypatch.setattr(pipeline_mod, "parse_request", lambda *a, **kw: fake_inputs)
+    state = SimpleNamespace(
+        prompt={"prompt": "hi"},
+        sampling=SimpleNamespace(),
+        extra={},
+        total_chunks=0,
+        chunk_index=0,
+        step_index=0,
+        chunk_num_steps=0,
+        timesteps=None,
+        request_denoise_completed=False,
+        latents=None,
+        step_in_chunk=0,
+    )
+    pipe.prepare_encode(state)
+    out4 = _run_prefix_mlp(11.0)
+    assert torch.allclose(out4[:4], torch.full((4, 8), 22.0))
 
 
 def test_host_window_waits_for_previous_copy_before_reusing_slot():

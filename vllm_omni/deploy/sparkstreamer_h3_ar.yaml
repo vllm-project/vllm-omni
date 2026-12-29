@@ -1,0 +1,28 @@
+pipeline: sparkstreamer_h3
+async_chunk: false
+distributed_executor_backend: mp
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    devices: "0,1,2,3"
+    max_num_seqs: 1
+    enforce_eager: true
+    model_class_name: SparkStreamerH3Pipeline
+    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    step_execution: true
+    streaming_output: true
+    ulysses_degree: 4
+    default_sampling_params:
+      height: 768
+      width: 1344
+      num_frames: 158
+      num_inference_steps: 4
+      guidance_scale: 1.0
+      fps: 24
+      output_type: pil
+    model_config:
+      ar_diffusion_height: 768
+      ar_diffusion_width: 1344
+      ar_diffusion_kv_config:
+        gpu_memory_fraction: 0.6

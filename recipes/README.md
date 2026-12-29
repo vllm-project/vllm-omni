@@ -80,6 +80,7 @@ the local URL printed in the terminal.
 | -------- | ------ | ---------- |
 | [ACE-Music-V1-Flash](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACE-Music/ACE-Music-V1-Flash-CUDA.md) | Streaming text-to-music | 1x 96 GB-class NVIDIA GPU (configuration target) |
 | [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
+| [`AlibabaResearch/SparkStreamer-H3.md`](./AlibabaResearch/SparkStreamer-H3.md) | Chunk-causal 4-step streaming audio-video generation (MiniMax-H3 + RoLA + MXFP8 QAT) | 4x H200 / 4x RTX 5090 / 1x 32GB GPU |
 | [`AURA/AURA_v2-H200.md`](./AURA/AURA_v2-H200.md) | Full-duplex speech + video assistant (Realtime, tool calls) | 1x or 2x H200 141GB |
 | [`Baidu/ERNIE-Image.md`](./Baidu/ERNIE-Image.md) | Text-to-image online serving (ERNIE-Image 8B) | 1x or 2x RTX 4090 24GB |
 | [`Bagel/BAGEL-7B-MoT.md`](./Bagel/BAGEL-7B-MoT.md) | Text-to-image with shared online/offline examples | 1x A100 80GB / 2x CUDA GPUs |

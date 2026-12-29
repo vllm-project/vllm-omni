@@ -6,9 +6,22 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+from vllm_omni.config import config_factory as factory_module
+from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.stage_config import (
+    PipelineConfig,
+    StageExecutionType,
+    load_deploy_config,
+    merge_pipeline_deploy,
+)
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.models.sparkstreamer_h3 import attention, quantization, rola, runtime
 from vllm_omni.diffusion.models.sparkstreamer_h3.config import (
     SparkStreamerConfig,
@@ -18,8 +31,88 @@ from vllm_omni.diffusion.models.sparkstreamer_h3.config import (
     resolve_vae_two_phase,
 )
 from vllm_omni.diffusion.models.sparkstreamer_h3.ops import block_sparse as rola_sparse_exact
+from vllm_omni.diffusion.registry import _DIFFUSION_MODELS, _NO_CACHE_ACCELERATION
+from vllm_omni.quantization.factory import SUPPORTED_QUANTIZATION_METHODS, build_quant_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_DEPLOY = _REPO_ROOT / "vllm_omni" / "deploy" / "sparkstreamer_h3.yaml"
+_DEPLOY_AR = _REPO_ROOT / "vllm_omni" / "deploy" / "sparkstreamer_h3_ar.yaml"
+
+
+@pytest.mark.parametrize(
+    "model", ["SparkStreamer/SparkStreamer-H3", "/models/SparkStreamer-H3", "/models/sparkstreamer_h3"]
+)
+def test_name_discovery_selects_sparkstreamer_topology_without_hf_metadata(monkeypatch, model):
+    monkeypatch.setattr(StageConfigFactory, "get_hf_config", classmethod(lambda cls, **kwargs: None))
+    monkeypatch.setattr(factory_module, "get_hf_file_to_dict", lambda *args, **kwargs: None)
+    assert StageConfigFactory._try_infer_model_type(model, trust_remote_code=False) == "sparkstreamer_h3"
+
+
+def test_builtin_registration_and_metadata_isolation():
+    assert _DIFFUSION_MODELS["SparkStreamerH3Pipeline"] == (
+        "sparkstreamer_h3",
+        "pipeline",
+        "SparkStreamerH3Pipeline",
+    )
+    metadata = get_diffusion_model_metadata("SparkStreamerH3Pipeline")
+    assert metadata.supports_multimodal_inputs
+    assert metadata.max_multimodal_image_inputs == 1
+    assert metadata.final_output_type == "video"
+    assert not metadata.supports_mixed_reference_inputs
+    assert not metadata.supports_latent_mask_editing
+    assert "SparkStreamerH3Pipeline" in _NO_CACHE_ACCELERATION
+
+
+def test_deploy_yamls_merge_with_registered_pipeline():
+    topology = OMNI_PIPELINES["sparkstreamer_h3"]
+    assert isinstance(topology, PipelineConfig)
+    assert topology.default_deploy_config_name is None
+
+    deploy = load_deploy_config(str(_DEPLOY))
+    stages = merge_pipeline_deploy(topology, deploy)
+    assert len(stages) == 1
+    assert topology.stages[0].execution_type is StageExecutionType.DIFFUSION
+    assert topology.stages[0].final_output_type == "video"
+    stage = stages[0]
+    assert stage.yaml_engine_args["max_num_seqs"] == 1
+    assert stage.yaml_engine_args["model_class_name"] == "SparkStreamerH3Pipeline"
+    assert stage.yaml_engine_args.get("step_execution", False) is False
+
+    deploy_ar = load_deploy_config(str(_DEPLOY_AR))
+    stages_ar = merge_pipeline_deploy(topology, deploy_ar)
+    assert len(stages_ar) == 1
+    stage_ar = stages_ar[0]
+    assert stage_ar.yaml_engine_args["model_class_name"] == "SparkStreamerH3Pipeline"
+    assert stage_ar.yaml_engine_args["step_execution"] is True
+    assert stage_ar.yaml_engine_args["engine_backend"].endswith("ar_diffusion.engine.ARDiffusionEngine")
+
+
+def test_quantization_factory_registers_sparkstreamer_qat_methods():
+    assert "sparkstreamer_qat" in SUPPORTED_QUANTIZATION_METHODS
+    assert "sparkstreamer_qat_noop" in SUPPORTED_QUANTIZATION_METHODS
+    qat = build_quant_config("sparkstreamer_qat")
+    noop = build_quant_config("sparkstreamer_qat_noop")
+    assert qat is not None
+    assert noop is not None
+    assert qat.get_name() == "sparkstreamer_qat"
+    assert noop.get_name() == "sparkstreamer_qat_noop"
+
+
+def test_sparkstreamer_qat_resolves_in_fresh_subprocess_without_importing_model():
+    code = (
+        "import sys; "
+        "from vllm_omni.diffusion.data import OmniDiffusionConfig; "
+        "assert 'vllm_omni.diffusion.models.sparkstreamer_h3' not in sys.modules; "
+        "cfg = OmniDiffusionConfig("
+        "model_class_name='SparkStreamerH3Pipeline', "
+        "quantization_config='sparkstreamer_qat'); "
+        "assert cfg.quantization_config is not None; "
+        "assert cfg.quantization_config.get_name() == 'sparkstreamer_qat'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 def test_model_config_defaults_and_single_card_preset_do_not_mutate_environ():
