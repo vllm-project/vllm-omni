@@ -745,8 +745,9 @@ using `input_audio_buffer.processed`. It sends whole, padded units and drives
 model progress explicitly. Keep the clock and packet size fixed across runs.
 
 The CUDA MiniCPM-o Omni-DuplexEval nightly
-(`tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json`) uses
-`minicpmo_5_5_audio.yaml` on two GPUs and a VL judge on a third GPU.
+(`tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json`) uses the
+[default duplex profile](../../serving/realtime_duplex_api.md#minicpm-o-55)
+from `minicpmo_5_5.yaml` on two GPUs and a VL judge on a third GPU.
 The NPU and AMD nightlies keep 4.5. Both versions collect duplex session statistics,
 measure 15 samples at concurrency 1 without judging, then replay the same
 120 `PR_correction` IDs as Qwen3-Omni at concurrency 8 with the `question` mix.

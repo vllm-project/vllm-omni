@@ -12,15 +12,12 @@
     "server_params": {
       "model": "openbmb/MiniCPM-o-5_5",
       "extra_cli_args": [
-        "--deploy-config",
-        "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "--trust-remote-code",
         "--stage-init-timeout",
         "1800",
         "--init-timeout",
         "1800"
-      ],
-      "update": {"duplex_session.collect_stats": true}
+      ]
     },
     "judge_server_params": {
       "model": "Qwen/Qwen2.5-VL-7B-Instruct",

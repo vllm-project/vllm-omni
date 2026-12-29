@@ -1246,8 +1246,6 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert params["duplex_eval_evaluate"]
     assert "duplex_eval_score_floor_hardware" not in params
     if config["server_params"]["model"] == "openbmb/MiniCPM-o-5_5":
-        assert config["server_params"]["extra_cli_args"][1] == "vllm_omni/deploy/minicpmo_5_5_audio.yaml"
-        assert config["server_params"]["update"] == {"duplex_session.collect_stats": True}
         assert config["mark"][0]["hardware_marks"] == {"res": {"cuda": ["H100", "B200"]}, "num_cards": 3}
         assert config["judge_server_params"]["device_index"] == "2"
     else:
@@ -1325,6 +1323,10 @@ def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(
     assert c1.id.endswith("-c1_perf")
     assert c8.id.endswith("-omni-duplex-eval")
     assert c1.values[0] == c8.values[0]
+    if config["server_params"]["model"] == "openbmb/MiniCPM-o-5_5":
+        _, _, deploy_path, stage_overrides, extra_args, _ = c1.values[0]
+        assert deploy_path is None and stage_overrides is None
+        assert run_benchmark._cli_flag_names(extra_args).isdisjoint({"--deploy-config", "--stage-overrides"})
     assert (c1.values[1][1], c8.values[1][1]) == (0, 1)
     # Duration-quantile PR_correction cohort from Omni-DuplexEval snapshot
     # de63329f76daa5e0c604363ef6a2c383dfba45f6, in C8 replay order.
@@ -3196,15 +3198,13 @@ def test_minicpmo_omniinteract_records_ia_qtf1_without_floor():
     assert_result(result, params, count)
 
 
+@pytest.mark.parametrize("dataset", ["omniinteract", "omni_duplex_eval"])
 @pytest.mark.parametrize("equals_syntax", [False, True])
 @pytest.mark.parametrize(
-    "dataset, config_prefix, pipeline_name",
+    "config_prefix, pipeline_name",
     [
-        ("omniinteract", "test_qwen3_omni_duplex", "qwen3"),
-        ("omni_duplex_eval", "test_qwen3_omni_duplex", "qwen3"),
-        ("omniinteract", "test_minicpmo_4_5", "minicpm"),
-        ("omni_duplex_eval", "test_minicpmo_4_5", "minicpm"),
-        ("omni_duplex_eval", "test_minicpmo_5_5", "minicpm55"),
+        ("test_qwen3_omni_duplex", "qwen3"),
+        ("test_minicpmo_4_5", "minicpm"),
     ],
 )
 def test_duplex_inline_deploy_updates_reach_runtime(monkeypatch, dataset, equals_syntax, config_prefix, pipeline_name):
@@ -3214,8 +3214,6 @@ def test_duplex_inline_deploy_updates_reach_runtime(monkeypatch, dataset, equals
 
     if pipeline_name == "qwen3":
         from vllm_omni.model_executor.models.qwen3_omni.pipeline import QWEN3_OMNI_PIPELINE as PIPELINE
-    elif pipeline_name == "minicpm55":
-        from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO_5_5_AUDIO_PIPELINE as PIPELINE
     else:
         from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE as PIPELINE
 
@@ -3248,9 +3246,6 @@ def test_duplex_inline_deploy_updates_reach_runtime(monkeypatch, dataset, equals
         assert all(stage.yaml_engine_args["duplex_max_sessions"] == 8 for stage in stages)
         assert deploy.duplex_session.collect_stats is True
         assert deploy.duplex_session.max_sessions == 8
-        if pipeline_name == "minicpm55":
-            assert deploy.stages[0].tensor_parallel_size == 2
-            assert [stage.devices for stage in deploy.stages] == ["0,1", "0", "1"]
         if pipeline_name == "qwen3":
             assert [stage.yaml_engine_args["enable_prefix_caching"] for stage in stages] == [True, False, False]
             assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)

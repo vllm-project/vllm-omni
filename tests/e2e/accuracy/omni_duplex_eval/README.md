@@ -26,8 +26,10 @@ soundtrack IDs** (30 RTD + 36 PR) and their calibrated floors. Callers that set
 
 For CUDA, use the [5.5 speech prerequisites](../../../../recipes/OpenBMB/MiniCPM-o-5_5-H100.md#checkpoint-and-software)
 and ensure the worker can access `openbmb/MiniCPM-o-5_5`. Run from the repository root
-with three visible GPUs. The TP2 speech profile uses the first two GPUs and
-the judge uses the third.
+with three visible GPUs. Leave `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset so
+the server discovers the [default duplex profile](../../../../vllm_omni/deploy/minicpmo_5_5.yaml).
+The Thinker needs more than 80 GB on GPU 0. The Talker and vocoder share
+GPU 1, and the judge runs on GPU 2. The default profile enables session statistics.
 
 ```bash
 export BENCHMARK_DIR=tests/dfx/perf/results
