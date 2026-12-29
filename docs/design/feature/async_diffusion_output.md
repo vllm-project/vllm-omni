@@ -109,10 +109,13 @@ the previous video; the engine must not force that storage to be released.
    - Runs `pack_diffusion_output_shm()` on a side CUDA stream
    - Enqueues `OUTPUT_READY` to `result_mq` when packing completes
 
-3. **ResultPumpThread** (`multiproc_executor.py`): Sole reader of `result_mq` in request-mode. Dispatches messages:
+3. **ResultPumpThread** (`multiproc_executor.py`): One thread per worker result queue (`DiffusionResultPump-{rank}`), each the sole reader of its queue in request-mode. Dispatches messages:
    - `COMPUTE_DONE` / `RPC_RESULT` → resolves `_rpc_futures[rpc_id]`
    - `OUTPUT_READY` → resolves `_output_futures[async_output_id]` (with batch split via `_batch_split_map`)
+   - `CHUNK_READY` → caches the chunk for `wait_output_ready()` and notifies the chunk handler
    - Non-async messages → `_sync_result_buffer` for other RPCs
+
+   Because each pump is its queue's only reader, dispatch is fault contained: each message is routed inside a `try`, so a failure costs that message rather than every later result from that rank. A message that cannot be routed (an `OUTPUT_READY` without an `async_output_id`, or an `RPC_RESULT` / `COMPUTE_DONE` without an `rpc_id`) is logged and dropped instead of disappearing silently; an unroutable `OUTPUT_READY` is still unpacked so its shared-memory segments are unlinked. Batch splitting resolves each request separately, so one corrupt per-request result does not leave its siblings hanging until their own timeout. If a pump thread dies anyway, `check_health()` reports it as `EngineDeadError`, the same as a dead worker process; pumps stopped by `shutdown()` are not reported.
 
 4. **collective_rpc() two-path dispatch** (`multiproc_executor.py`):
    - **Path 1**: `execute_model` / `execute_model_batch` → generates `rpc_id`, registers Future, waits for pump to deliver `compute_done`
