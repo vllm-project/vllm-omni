@@ -725,16 +725,17 @@ guide: |
   Check this before choosing a smaller node. Builds limited to Ulysses 8
   require eight GPUs for FlashInfer.
 
-  Each cell shows **expert precision · resident layers per GPU** (out of 40).
+  Select a cell to open its launch command. Each cell shows
+  **expert precision · resident layers per GPU** (out of 40).
   GPU names link to the eight-GPU guides.
 
   | GPU | 1 GPU | 2 GPUs | 4 GPUs | 8 GPUs |
   | --- | --- | --- | --- | --- |
-  | [H100 80 GB](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H100.md#start-a-server) | FP8 · 0 | FP8 · 3 | FP8 · 8 | FP8 · 8 |
-  | [H200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H200.md#start-a-server) | FP8 · 4 | FP8 · 10 | FP8 · 24 | FP8 · 8 |
-  | [RTX PRO 6000](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#start-a-server) | NVFP4 · 3 | NVFP4 · 8 | NVFP4 · 20 | NVFP4 · 8 |
-  | [B200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B200.md#start-a-server) | NVFP4 · 8 | NVFP4 · 20 | NVFP4 · 40 | BF16 · 40 |
-  | [B300](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving) | NVFP4 · 16 | NVFP4 · 40 | NVFP4 · 40 | BF16 · 40 |
+  | [H100 80 GB](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H100.md#start-a-server) | [FP8 · 0](?hardware=h100_1x&variant=fp8#recipe-builder) | [FP8 · 3](?hardware=h100_2x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h100_4x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h100&variant=fp8#recipe-builder) |
+  | [H200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H200.md#start-a-server) | [FP8 · 4](?hardware=h200_1x&variant=fp8#recipe-builder) | [FP8 · 10](?hardware=h200_2x&variant=fp8#recipe-builder) | [FP8 · 24](?hardware=h200_4x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h200&variant=fp8#recipe-builder) |
+  | [RTX PRO 6000](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#start-a-server) | [NVFP4 · 3](?hardware=rtx_pro_6000&variant=nvfp4#recipe-builder) | [NVFP4 · 8](?hardware=rtx_pro_6000_2x&variant=nvfp4#recipe-builder) | [NVFP4 · 20](?hardware=rtx_pro_6000_4x&variant=nvfp4#recipe-builder) | [NVFP4 · 8](?hardware=rtx_pro_6000_8x&variant=nvfp4#recipe-builder) |
+  | [B200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B200.md#start-a-server) | [NVFP4 · 8](?hardware=b200_1x&variant=nvfp4#recipe-builder) | [NVFP4 · 20](?hardware=b200_2x&variant=nvfp4#recipe-builder) | [NVFP4 · 40](?hardware=b200_4x&variant=nvfp4#recipe-builder) | [BF16 · 40](?hardware=b200&variant=default#recipe-builder) |
+  | [B300](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving) | [NVFP4 · 16](?hardware=b300_1x&variant=nvfp4#recipe-builder) | [NVFP4 · 40](?hardware=b300_2x&variant=nvfp4#recipe-builder) | [NVFP4 · 40](?hardware=b300_4x&variant=nvfp4#recipe-builder) | [BF16 · 40](?hardware=b300&variant=default#recipe-builder) |
 
   All configurations use FlashInfer except eight B300s, which use native
   BF16. With fewer than 40 resident layers, the server loads the remaining
