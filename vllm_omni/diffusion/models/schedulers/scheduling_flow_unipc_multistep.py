@@ -392,9 +392,7 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
             x_t = self.solver_p.step(model_output, s0, x).prev_sample
             return x_t
 
-        # UniPC coefficients are scalars: keep them on the CPU (self.sigmas lives there) so the
-        # step issues no device<->host copy or sync; 0-dim CPU tensors and floats enter the
-        # sample math as kernel scalars.
+        # Scalar coefficients stay on the CPU with self.sigmas: no per-step device copy or sync.
         sigma_t, sigma_s0 = (
             self.sigmas[self.step_index + 1],
             self.sigmas[self.step_index],
@@ -526,9 +524,7 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
         x_t = this_sample
         model_t = this_model_output
 
-        # UniPC coefficients are scalars: keep them on the CPU (self.sigmas lives there) so the
-        # step issues no device<->host copy or sync; 0-dim CPU tensors and floats enter the
-        # sample math as kernel scalars.
+        # Scalar coefficients stay on the CPU with self.sigmas: no per-step device copy or sync.
         sigma_t, sigma_s0 = (
             self.sigmas[self.step_index],
             self.sigmas[self.step_index - 1],

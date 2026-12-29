@@ -93,8 +93,7 @@ def test_step_coefficients_ignore_the_default_device(solver_order: int, predict_
 @pytest.mark.parametrize("predict_x0", [True, False])
 def test_cpu_steps_keep_dtype_and_stay_finite(dtype: torch.dtype, solver_order: int, predict_x0: bool) -> None:
     scheduler = FlowUniPCMultistepScheduler(solver_order=solver_order, predict_x0=predict_x0)
-    # With predict_x0=False the final step targets sigma=0, where lambda = log(alpha) - log(sigma)
-    # is infinite and the update is NaN (same on main); check every step before it instead.
+    # predict_x0=False: the final step to sigma=0 is NaN (log(0)), also on main; skip it.
     out = _run(scheduler, steps=12, device="cpu", dtype=dtype, skip_last=not predict_x0)
     assert out.dtype == dtype
     assert torch.isfinite(out).all()
