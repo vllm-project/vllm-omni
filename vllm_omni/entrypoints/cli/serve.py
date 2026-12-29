@@ -1720,6 +1720,7 @@ def run_headless(args: TrackingNamespace) -> None:
     from vllm.version import __version__ as VLLM_VERSION
 
     from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.distributed.omni_connectors.utils.config import get_stage_connector_role, stage_sends_async_output
     from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
     from vllm_omni.engine.stage_engine_startup import (
         get_headless_replica_devices,
@@ -1900,14 +1901,18 @@ def run_headless(args: TrackingNamespace) -> None:
         executor.start_worker_monitor(inline=True)
         return
 
-    log_stats = bool(args.log_stats)
-    if args.disable_log_stats:
-        log_stats = False
+    model_config = vllm_config.model_config
+    middle_stage = (
+        getattr(model_config, "async_chunk", False)
+        and not getattr(model_config, "final_output", False)
+        and get_stage_connector_role(model_config) == "receiver"
+        and stage_sends_async_output(model_config)
+    )
 
     launch_headless_llm_replicas(
         vllm_config=vllm_config,
         executor_class=executor_class,
-        log_stats=log_stats,
+        log_stats=not args.disable_log_stats and (args.log_stats or middle_stage),
         omni_master_address=omni_master_address,
         omni_master_port=omni_master_port,
         stage_id=stage_id,

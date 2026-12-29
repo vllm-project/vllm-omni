@@ -36,7 +36,7 @@ def test_rows_map_to_batch_positions_and_copy_once():
 @pytest.mark.parametrize("with_first_audio", [False, True])
 def test_partitioned_copy_matches_runner_partition_of_generic_rows(with_first_audio):
     from vllm_omni.model_executor.output_snapshot import RequestOutputSnapshot
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
     codes = torch.arange(6, dtype=torch.long).reshape(2, 3)
     flags = torch.tensor([False, False, True, False]) if with_first_audio else None

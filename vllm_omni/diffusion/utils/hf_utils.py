@@ -24,6 +24,14 @@ _MAGI2_REQUIRED_FILES = (
     "turbo_vae/checkpoint.ckpt",
 )
 
+# The released MAGI-2 keeps its transformer under ``base/``; the local
+# checkpoint directory also holds the text encoder and the codecs.
+_MAGI2_VIDEO_MODEL_ID = "sand-ai/MAGI-2"
+_MAGI2_VIDEO_REQUIRED_FILES = (
+    "base/model.safetensors.index.json",
+    "turbo_vae/model.safetensors",
+)
+
 # Stability ships SA3 in its own format: ``model_config.json`` + weights, with
 # no Diffusers index and no root ``config.json``.
 _STABLE_AUDIO_3_MODEL_IDS = frozenset(
@@ -68,18 +76,31 @@ def _looks_like_bagel(model_name: str, *, revision: str | None = None) -> bool:
         return False
 
 
-def _looks_like_magi2(model_name: str) -> bool:
-    """Detect the official Hub ID or a complete local Preview checkpoint."""
+def _looks_like_magi2_checkpoint(model_name: str, model_id: str, required_files: tuple[str, ...]) -> bool:
     normalized = str(model_name).strip().rstrip("/")
     hub_prefix = "https://huggingface.co/"
     if normalized.lower().startswith(hub_prefix):
         normalized = normalized[len(hub_prefix) :]
         normalized = normalized.split("/tree/", 1)[0]
-    if normalized.lower() == _MAGI2_MODEL_ID.lower():
+    if normalized.lower() == model_id.lower():
         return True
     return os.path.isdir(normalized) and all(
-        os.path.isfile(os.path.join(normalized, *relative.split("/"))) for relative in _MAGI2_REQUIRED_FILES
+        os.path.isfile(os.path.join(normalized, *relative.split("/"))) for relative in required_files
     )
+
+
+def _looks_like_magi2(model_name: str) -> bool:
+    """Detect the official Hub ID or a complete local Preview checkpoint."""
+    return _looks_like_magi2_checkpoint(model_name, _MAGI2_MODEL_ID, _MAGI2_REQUIRED_FILES)
+
+
+def _looks_like_magi2_video(model_name: str) -> bool:
+    """Detect the released MAGI-2 by its Hub ID or by the transformer and decoder of a local checkpoint.
+
+    The pipeline reports whichever of the separately downloaded text encoder
+    and codecs a local directory still lacks.
+    """
+    return _looks_like_magi2_checkpoint(model_name, _MAGI2_VIDEO_MODEL_ID, _MAGI2_VIDEO_REQUIRED_FILES)
 
 
 def _looks_like_stable_audio_3(model_name: str) -> bool:
@@ -151,6 +172,8 @@ def resolve_native_diffusion_model_class(model_name: str) -> str | None:
         return "KyutaiAuraPipeline"  # the pipeline explains a checkpoint that is not supported yet
     if _looks_like_magi2(model_name):
         return "Magi2Pipeline"
+    if _looks_like_magi2_video(model_name):
+        return "Magi2VideoPipeline"
     if _looks_like_stable_audio_3(model_name):
         return "StableAudio3Pipeline"
     if resolve_checkpoint(model_name) is not None:
