@@ -108,13 +108,12 @@ function snapshot(mode) {
   pen.fillRect(0, 0, rect.width, rect.height);
   pen.textAlign = 'center';
   pen.textBaseline = 'middle';
-  if (mode !== 'AUTO') {
+  if (mode === 'VOICE') {
     pen.fillStyle = '#162533';
     pen.font = 'bold 32px sans-serif';
     pen.fillText(mode, rect.width / 2, rect.width / 2 - 23);
     pen.font = 'bold 22px sans-serif';
-    pen.fillText(mode === 'VOICE' ? 'Call command now' : 'Wait for voice', rect.width / 2, rect.width / 2 + 25);
-    if (mode === 'LISTEN') return canvas.toDataURL('image/jpeg', .9).split(',')[1];
+    pen.fillText('Call command now', rect.width / 2, rect.width / 2 + 25);
   }
   for (const el of surface.querySelectorAll('.slot, .tile, button[data-dir]')) {
     const button = el.dataset.dir;
@@ -128,7 +127,7 @@ function snapshot(mode) {
     pen.roundRect(x, y, box.width, box.height, 9);
     pen.fill();
     pen.fillStyle = css.color;
-    if (el.disabled) continue;
+    if (el.disabled && mode === 'AUTO') continue;
     if (button) {
       const center = [cx / rect.width, cy / rect.height].map(v => Math.round(v * 1000));
       pen.font = 'bold 22px sans-serif';
@@ -190,6 +189,12 @@ function stop(message = idle, error = false) {
   status(message, error);
 }
 
+function blockedMove(direction) {
+  const message = '向' + labels[direction] + '无法移动，换个方向试试。';
+  status(message);
+  return {ok: false, error: 'no_change', message};
+}
+
 function move(direction, source) {
   if (!$('result').hidden) return false;
   const button = document.querySelector('[data-dir="' + direction + '"]');
@@ -197,7 +202,7 @@ function move(direction, source) {
   setTimeout(() => button.classList.remove('pressed'), 140);
   const result = play(game, direction);
   if (!result) {
-    status('向' + labels[direction] + '无法移动，换个方向试试。');
+    blockedMove(direction);
     return false;
   }
   previous = game;
@@ -228,12 +233,17 @@ function handleAction(action, mode) {
   if (typeof action === 'object') {
     if (mode === 'VOICE') auto = false;
     const {x, y, direction} = action;
+    if (direction && document.querySelector('[data-dir="' + direction + '"]').disabled) {
+      return blockedMove(direction);
+    }
     const result = clickAt(surface, {x, y}, target => {
       const button = target.closest('button[data-dir]:enabled');
       return button && (!direction || direction === button.dataset.dir);
     });
     misses = result.ok ? 0 : misses + 1;
-    if (result.error === 'miss') status('未点中方向按钮。');
+    if (result.error === 'miss') {
+      status(direction ? '听到“向' + labels[direction] + '”，但未点中对应按钮。' : '未点中方向按钮。');
+    }
     if (auto) {
       result.next = result.ok ? '下一张图是新棋盘，立刻调用 click 继续。' : '这次没有移动，立刻点击其他方向。';
     }
@@ -258,12 +268,12 @@ const utterance = new Utterance(
       player = null;
     } else player?.invalidate();
     status('正在听…');
-    audio.push({mode: 'LISTEN'});
     pump();
   },
-  (pcm, final, trailingSilence) => {
+  (pcm, final) => {
     if (audio.length >= 5) return stop('语音积压，请检查连接后重试。', true);
-    audio.push({pcm, trailingSilence, mode: final ? 'VOICE' : 'LISTEN'});
+    if (final && !player?.sequence && !audio.length) audio.push({mode: 'LISTEN'});
+    audio.push({pcm, mode: final ? 'VOICE' : 'LISTEN'});
     if (final) status('正在识别口令…');
     pump();
   },
@@ -325,7 +335,7 @@ function pump() {
   if (!player.ready) return;
   if (audio.length) {
     const unit = audio.shift();
-    player.observe(unit.mode, snapshot(unit.mode), unit);
+    player.observe(unit.mode, unit.mode === 'VOICE' ? snapshot('VOICE') : null, unit);
   } else if (player.reply?.active && !utterance.active) {
     player.observe('REPLY');
   } else if (auto && !utterance.active) {

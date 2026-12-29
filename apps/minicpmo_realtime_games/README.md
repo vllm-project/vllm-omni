@@ -154,7 +154,7 @@ or press Esc to stop AI play and close the microphone.
 
 Select **开启语音** to allow microphone access, including when the AI is
 already playing. **AI 接管** alone leaves the microphone off. Check the
-level meter and speak one command at a time. Try “向左移动” (left),
+level meter and speak one command at a time. Try “向上” (up), “向左移动” (left),
 “你自己玩吧” (play automatically), “再快一点” (faster), “慢一点” (slower) or
 “暂停游戏” (pause). A voice pause leaves the microphone open for the next
 command. With the speech deployment, the game requests a short spoken
@@ -164,19 +164,25 @@ Noise and recognition errors can cause missed or incorrect moves.
 
 During automatic play the browser renders a compact view of the displayed
 tiles and four direction buttons from their on-page positions. The page
-disables directions that cannot change the board. In the model view these
+disables directions that cannot change the board. In the automatic play view these
 buttons are grey and only enabled buttons show their center coordinates.
 The model still chooses and clicks a button. The client never substitutes
-another direction. Speech replaces the tiles with a listening or command prompt.
-For a spoken direction the model supplies coordinates in `command` and the
-client checks that the button there matches the transcript. Automatic play,
-pause and speed remain voice controls. The game
-allows one action per observation and invalidates pending actions on manual
-takeover. A command returned while listening is held until the next unit.
-If it contains only trailing silence, the command runs once. More speech or
-manual input cancels it. Each utterance gets a session with only the
-`command` tool. The listening image hides the direction buttons until the
-player finishes speaking. Automatic play uses a separate session with
+another direction.
+
+For speech, the browser sends audio without an image while the player
+is talking. It holds the last second until the player continues speaking
+or pauses for 300 ms. This keeps a short command such as “向上” in the
+same observation as the command image, even when the audio fills a whole
+second. A single-unit command gets a silent lead-in. The image shows all
+four direction labels and coordinates so the model can also identify a
+blocked direction. The page reports that the move is unavailable and
+leaves the board unchanged in that case.
+
+Each utterance gets a session with only the `command` tool. The browser
+ignores calls during listening. It also rejects lists of examples separated
+by “、” as movement or takeover commands. A direction must match the transcript
+and the button at the model's coordinates. Manual takeover invalidates
+pending actions. Automatic play uses a separate session with
 only the `click` tool. It resumes on the same board after any spoken
 reply finishes playing. After 64 observations the client renews the
 session to leave room for tool calls and replies.

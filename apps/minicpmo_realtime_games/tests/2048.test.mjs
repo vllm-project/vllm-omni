@@ -240,37 +240,59 @@ test('only speech-enabled sessions ask for audio and only a voice action opens a
   }
 });
 
-test('an early command only executes after a silent tail, never after more speech or manual input', () => {
-  for (const next of ['quiet', 'speech', 'manual']) {
-    const {player, actions, command, finish, sent} = voiceSession();
-    try {
-      player.observe('LISTEN', 'frame');
-      command('early');
-      finish();
-      assert.deepEqual(actions, []);
-      if (next === 'manual') player.invalidate();
-      player.observe('VOICE', 'voice', {trailingSilence: next !== 'speech'});
-      assert.deepEqual(actions, next === 'quiet' ? [{x: 375, y: 950, direction: 'up'}] : []);
-      assert.equal(sent.filter(e => e.item?.call_id === 'early').length, 1);
-    } finally {
-      player.close();
-    }
+test('listening never moves the board before the final voice observation', () => {
+  const {player, actions, command, finish, sent} = voiceSession();
+  try {
+    player.observe('LISTEN', 'frame');
+    command('early');
+    finish();
+    assert.deepEqual(actions, []);
+    assert.equal(sent.filter(e => e.item?.call_id === 'early').length, 1);
+    player.observe('VOICE', 'voice');
+    command('final');
+    finish();
+    assert.deepEqual(actions, [{x: 375, y: 950, direction: 'up'}]);
+  } finally {
+    player.close();
   }
 });
 
-test('a quiet final block is distinguished from a final block containing new speech', () => {
-  for (const samples of [10, 11]) {
+test('short commands keep their last speech in VOICE across a one-second boundary', () => {
+  for (const count of [5, 6, 7, 8, 9, 18, 19]) {
     const units = [];
-    const mic = new Utterance(() => {}, (_, final, quiet) => units.push([final, quiet]));
-    mic.push(new Int16Array(1600 * samples).fill(210));
-    mic.push(new Int16Array(4800));
-    assert.deepEqual(units, [[false, false], [true, samples === 10]]);
+    const mic = new Utterance(() => {}, (pcm, final) => units.push({pcm, final}));
+    mic.push(new Int16Array(3200));
+    for (let i = 1; i <= count; i++) mic.push(new Int16Array(1600).fill(200 + i));
+    mic.push(new Int16Array(3200));
+    assert.ok(units.every(unit => !unit.final));
+    mic.push(new Int16Array(1600));
+    assert.equal(units.length, Math.ceil((count + 2) / 10));
+    assert.ok(units.at(-1).final);
+    const frames = units.flatMap(({pcm}) => Array.from({length: 10}, (_, i) => pcm[i * 1600]));
+    assert.deepEqual(frames.slice(0, 2), [0, 0]);
+    assert.deepEqual(frames.slice(2, count + 2), Array.from({length: count}, (_, i) => 201 + i));
+    assert.ok(frames.slice(count + 2).every(value => !value));
+    assert.equal(mic.active, false);
   }
+});
+
+test('a short pause across a unit boundary preserves the next syllable', () => {
+  const units = [];
+  const mic = new Utterance(() => {}, (pcm, final) => units.push({pcm, final}));
+  mic.push(new Int16Array(16000).fill(480));
+  mic.push(new Int16Array(3200));
+  mic.push(new Int16Array(1600).fill(600));
+  mic.push(new Int16Array(4800));
+  assert.deepEqual(units.map(unit => unit.final), [false, true]);
+  assert.equal(units[0].pcm.at(-1), 480);
+  assert.equal(units[1].pcm[3199], 0);
+  assert.equal(units[1].pcm[3200], 600);
 });
 
 test('unrelated transcripts cannot move the board or start automatic play', () => {
   const parse = (words, action) => actionFor({name: 'command', arguments: JSON.stringify({words, action})}, 'VOICE');
   assert.equal(parse('你好今天天气怎么样', 'auto'), null);
+  assert.equal(parse('你自己玩吧、交给你了', 'auto'), null);
   assert.equal(parse('你最近心情怎么样', 'left'), null);
   assert.equal(parse('向上移动', 'down'), null);
   assert.equal(parse('请你慢一点', 'slower'), 'slower');

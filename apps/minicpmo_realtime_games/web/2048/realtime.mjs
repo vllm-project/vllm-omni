@@ -31,9 +31,9 @@ export function sessionConfig({model, playback, mic = false}) {
     instructions: mic
       ? '你正在实时玩2048。用户用中文指挥你，每次说一条口令。严格按最新的画面执行。'
         + (playback ? '收到 command 工具结果后，用中文简短确认一次执行结果，不要解说棋盘，不要重复。' : '只调用工具，不要说话。')
-        + '看到 LISTEN 等待用户说完。看到 VOICE 立即调用一次 command 记录刚听到的口令，words 填原话。'
+        + '看到 VOICE 立即调用一次 command 记录刚听到的口令，words 填原话。'
         + '“你自己玩吧、交给你了、自动玩、你来接管”填 auto，“停、停下来、暂停游戏、我来”填 pause，“快一点”填 faster，“慢一点”填 slower。'
-        + '只有指定上下左右方向时才填 click，并填写对应方向按钮上标出的 x、y 两个整数。'
+        + '“向上、向下、向左、向右”等方向指令填 click，同时填对应按钮上的 x 和 y。没有听到上述口令时保持沉默，禁止猜测。'
       : '你正在实时玩2048。每张 AUTO 图都必须立刻调用一次 click，连续操作，不要等待。'
         + '看棋盘选择能移动或合并的方向，点击底部对应按钮。只能点击最下方印有 x 和 y 的白色方向按钮，不要点击棋盘中的数字或灰色按钮。读取按钮上的 x 和 y 两个整数，作为 click 的两个参数。每一帧只调用一次 click。'
         + '工具返回后立即观察下一张图并再次点击，无法移动时换一个方向。'
@@ -53,6 +53,7 @@ export function actionFor(call, mode) {
     const {words, action, ...point} = JSON.parse(call.arguments);
     if (typeof words !== 'string' || !words.trim()) return null;
     if (commandWords.pause.test(words)) return 'pause';
+    if (words.includes('、')) return null;
     if (action === 'click') {
       const match = words.trim().match(/^(?:请)?(?:你|帮我)?[向往朝]?([左右上下])(?=[移滑走挪吧。！!]|一[步下格点]|$)/)
         || words.match(/\b(left|right|up|down)\b/i);
@@ -100,29 +101,14 @@ export class Player {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(event));
   }
 
-  observe(mode, frame, {pcm, retry = false, trailingSilence = false} = {}) {
+  observe(mode, frame, {pcm, retry = false} = {}) {
     if (!this.ready || this.pending) return;
-    if (this.early && mode === 'VOICE' && trailingSilence) {
-      const {call, action} = this.early;
-      this.early = null;
-      this.execute(call, action, mode);
-      this.handlers.done(null);
-      return;
-    }
-    this.discardEarly();
     this.pending = {mode, retry, valid: true};
     this.watchdog();
     this.send(observation(++this.sequence, frame, pcm));
   }
 
-  discardEarly() {
-    if (!this.early) return;
-    this.send(toolResult(this.early.call, {ok: false, error: 'still_speaking'}));
-    this.early = null;
-  }
-
   invalidate() {
-    this.discardEarly();
     this.reply?.interrupt(this.sequence);
     if (this.pending) this.pending.valid = false;
   }
@@ -155,21 +141,15 @@ export class Player {
     const call = nextCall(event, this.seen);
     if (!call) return;
     const pending = this.pending;
-    const listening = pending?.mode === 'LISTEN';
-    const action = pending?.valid && actionFor(call, listening ? 'VOICE' : pending.mode);
+    const action = pending?.valid && actionFor(call, pending.mode);
     if (!action) {
       this.send(toolResult(call, {ok: false, error: 'wait_for_next_frame'}));
       return;
     }
     pending.valid = false;
-    if (listening) this.early = {call, action};
-    else this.execute(call, action, pending.mode);
-  }
-
-  execute(call, action, mode) {
-    const output = this.handlers.action(action, mode);
+    const output = this.handlers.action(action, pending.mode);
     this.send(toolResult(call, output));
-    if (mode === 'VOICE') this.reply?.start(this.sequence);
+    if (pending.mode === 'VOICE') this.reply?.start(this.sequence);
   }
 
   fail(reason) {

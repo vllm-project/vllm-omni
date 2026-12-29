@@ -36,7 +36,10 @@ window.WebSocket = class {
       if (e.session.tools) this.tools = e.session.tools.map(tool => tool.name);
       this.deliver({type:'session.updated'});
     }
-    if (e.type === 'input_audio_buffer.append') this.frame = e.audio_end_ms / 1000;
+    if (e.type === 'input_audio_buffer.append') {
+      this.frame = e.audio_end_ms / 1000;
+      this.input = e;
+    }
     if (e.item) this.result = JSON.parse(e.item.output);
   }
   click(x, y, call_id) {
@@ -126,7 +129,8 @@ async def test_spoken_commands_and_automatic_clicks_use_separate_sessions() -> N
                 export class Microphone {
                   async open(push) {
                     window.speak = () => {
-                      push(new Int16Array(1600).fill(1200));
+                      push(new Int16Array(3200));
+                      push(new Int16Array(12800).fill(1200));
                       push(new Int16Array(4800));
                     };
                   }
@@ -138,20 +142,33 @@ async def test_spoken_commands_and_automatic_clicks_use_separate_sessions() -> N
         await page.goto(str(server.make_url("/2048/")))
         await page.click("#voice")
         await page.wait_for_function("window.socket?.tools")
-        for action, words in [("auto", "你自己玩吧"), ("pause", "暂停游戏")]:
+
+        async def say(words: str, action: str, x: int | None = None) -> None:
+            point = {"x": x, "y": 950} if x is not None else {}
             await page.evaluate("speak()")
             await page.wait_for_function("socket.frame === 1 && socket.tools[0] === 'command'")
             assert await page.evaluate("socket.tools") == ["command"]
+            assert await page.evaluate("!socket.input.video_frames")
             await page.evaluate("socket.finish()")
             assert await page.evaluate("socket.frame") == 2
+            assert await page.evaluate("socket.input.video_frames.length === 1")
+            assert (
+                await page.evaluate(
+                    "new Int16Array(Uint8Array.from(atob(socket.input.audio), c => c.charCodeAt(0)).buffer).at(-1)"
+                )
+                == 1200
+            )
             await page.evaluate(
                 """args => {
                   socket.deliver({type:'response.function_call_arguments.done', name:'command',
                     arguments: JSON.stringify(args), call_id:'one'});
                   socket.finish();
                 }""",
-                {"words": words, "action": action},
+                {"words": words, "action": action, **point},
             )
+
+        for action, words in [("auto", "你自己玩吧"), ("pause", "暂停游戏")]:
+            await say(words, action)
             if action == "auto":
                 await page.wait_for_function("socket.frame === 1 && socket.tools[0] === 'click'")
                 assert await page.evaluate("socket.tools") == ["click"]
@@ -161,4 +178,17 @@ async def test_spoken_commands_and_automatic_clicks_use_separate_sessions() -> N
         assert await page.get_attribute("#voice", "aria-pressed") == "true"
         await page.evaluate("previous.click(880, 950, 'stale')")
         assert await page.inner_text("#turns") == "1"
+
+        assert await page.is_disabled('[data-dir="down"]')
+        await say("向下", "click", x=630)
+        assert await page.evaluate("socket.result.error") == "no_change"
+        assert "向下无法移动" in await page.inner_text("#status")
+        assert await page.evaluate("clicks.length") == 1
+        await say("向上", "click", x=630)
+        assert await page.evaluate("socket.result.error") == "miss"
+        assert await page.inner_text("#turns") == "1"
+        await say("向上", "click", x=370)
+        assert await page.evaluate("socket.result.ok")
+        assert await page.inner_text("#turns") == "2"
+        assert "按口令向上移动" in await page.inner_text("#status")
         await browser.close()

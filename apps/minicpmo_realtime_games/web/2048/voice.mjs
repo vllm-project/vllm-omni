@@ -40,13 +40,14 @@ export class Utterance {
       }
       this.quiet = loud ? 0 : this.quiet + 1;
       const final = this.quiet >= 3;
-      if (this.audio.length === 10 || final) {
+      if (final || (loud && this.audio.length > 10)) {
         const pcm = new Int16Array(16000);
-        this.audio.forEach((frame, index) => pcm.set(frame, index * 1600));
-        const trailingSilence = final && this.quiet >= this.audio.length;
-        this.audio = [];
-        if (final) this.active = false;
-        this.onUnit(pcm, final, trailingSilence);
+        this.audio.splice(0, 10).forEach((frame, index) => pcm.set(frame, index * 1600));
+        if (final) {
+          this.audio = [];
+          this.active = false;
+        }
+        this.onUnit(pcm, final);
       }
     }
   }
