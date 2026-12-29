@@ -1223,12 +1223,37 @@ def _use_mhc_kernels(s: torch.Tensor) -> bool:
 
 
 _XPU_MHC_ROWS = 16384
+_NPU_MHC_CHUNK_ROWS = 1024
 
 
 def _mhc_slices(s: torch.Tensor) -> list[slice]:
     """Bound the FP32 copies of the streams on XPU, where TP keeps every row on each card."""
     step = _XPU_MHC_ROWS if s.device.type == "xpu" else max(1, s.shape[0])
     return [slice(start, start + step) for start in range(0, s.shape[0], step)]
+
+
+def _project_mhc_chunked(
+    streams: torch.Tensor,
+    proj: Magi2GroupedLinear,
+    sizes: list[int],
+    max_rows: int = _NPU_MHC_CHUNK_ROWS,
+) -> torch.Tensor:
+    rows = streams.shape[0]
+    out_dim = proj.weight.shape[0] // proj.num_modality
+    seg_sizes = [rows] if proj.num_modality == 1 else list(sizes)
+    if len(seg_sizes) != proj.num_modality or any(n < 0 for n in seg_sizes) or sum(seg_sizes) != rows:
+        raise ValueError("modality slice sizes must be non-negative and sum to row count")
+    out = streams.new_empty((rows, out_dim), dtype=torch.float32)
+    w_grouped = proj.weight.reshape(proj.num_modality, out_dim, streams.shape[1])
+    start = 0
+    for mod_idx, seg_len in enumerate(seg_sizes):
+        w_m = w_grouped[mod_idx]
+        for off in range(0, seg_len, max_rows):
+            cur = min(max_rows, seg_len - off)
+            part = slice(start + off, start + off + cur)
+            out[part] = F.linear(rms_norm(streams[part], None, [], 1e-6, torch.float32), w_m)
+        start += seg_len
+    return out
 
 
 class Magi2HyperConnection(nn.Module):
@@ -1282,14 +1307,22 @@ class Magi2HyperConnection(nn.Module):
             h = logits * torch.rsqrt(mean + 1e-6)[:, None] + self.bias
         else:
             streams = s.flatten(1)
-            if len(slices := _mhc_slices(s)) == 1:
-                x = rms_norm(streams, None, [], 1e-6, torch.float32)
+            if (
+                _use_npu_kernels(s)
+                and self.proj.tp_group.world_size == 1
+                and self.proj.weight.dtype == torch.float32
+                and s.shape[0] > _NPU_MHC_CHUNK_ROWS
+            ):
+                h = _project_mhc_chunked(streams, self.proj, ctx.sizes) + self.bias
             else:
-                x = torch.empty_like(streams, dtype=torch.float32)
-                for part in slices:
-                    x[part] = rms_norm(streams[part], None, [], 1e-6, torch.float32)
-            h = self.proj(x, ctx.sizes) + self.bias
-            del x
+                if len(slices := _mhc_slices(s)) == 1:
+                    x = rms_norm(streams, None, [], 1e-6, torch.float32)
+                else:
+                    x = torch.empty_like(streams, dtype=torch.float32)
+                    for part in slices:
+                        x[part] = rms_norm(streams[part], None, [], 1e-6, torch.float32)
+                h = self.proj(x, ctx.sizes) + self.bias
+                del x
         pre, post, res = h.split([n, n, n * n], dim=-1)
         weights = torch.sigmoid(pre).to(s.dtype)
         if fused:
@@ -1297,9 +1330,14 @@ class Magi2HyperConnection(nn.Module):
             mixed = mhc_pre_mix(s, weights)
         else:
             m = self._sinkhorn(res, s.dtype, use_npu=use_npu)
-            mixed = torch.empty_like(s[:, 0])
-            for part in _mhc_slices(s):
-                mixed[part] = torch.einsum("tn,tnc->tc", weights[part].float(), s[part].float()).to(s.dtype)
+            if use_npu:
+                from .layers.npu import mhc_kernels as npu_mhc
+
+                mixed = npu_mhc.mhc_pre_mix(s, weights)
+            else:
+                mixed = torch.empty_like(s[:, 0])
+                for part in _mhc_slices(s):
+                    mixed[part] = torch.einsum("tn,tnc->tc", weights[part].float(), s[part].float()).to(s.dtype)
         return (2 * torch.sigmoid(post)).to(s.dtype), m, mixed
 
     def _sinkhorn(self, res: torch.Tensor, dtype: torch.dtype, *, use_npu: bool) -> torch.Tensor:

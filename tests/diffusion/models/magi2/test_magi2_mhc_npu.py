@@ -60,7 +60,7 @@ def test_mhc_default_dispatch_and_parity(monkeypatch, modalities):
     if modalities == 1:
         assert hits == ["mhc_pre", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"]
     else:
-        assert hits == ["mhc_sinkhorn", "mhc_post_mix"]
+        assert hits == ["mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"]
     for value, target in zip((*actual, result), (*ref, expected), strict=True):
         assert value.dtype == target.dtype == torch.bfloat16 and value.shape == target.shape
         assert torch.isfinite(value).all()
@@ -97,7 +97,8 @@ def test_mhc_sinkhorn_dispatch(monkeypatch, modalities, eps, iterations, fused_s
         patch.object(torch_npu, "npu_mhc_sinkhorn", wraps=torch_npu.npu_mhc_sinkhorn) as sinkhorn,
     ):
         _, actual, _ = layer.pre(s, ctx)
-    assert pre.call_count == mix.call_count == int(modalities == 1)
+    assert pre.call_count == int(modalities == 1)
+    assert mix.call_count == 1
     if fused_sinkhorn:
         sinkhorn.assert_called_once_with(ANY, eps=eps, num_iters=iterations, out_flag=0)
         torch.testing.assert_close(actual, expected)
@@ -208,6 +209,7 @@ def test_mhc_token_limits(monkeypatch, rows, supported):
         (1, "mhc_sinkhorn", NotImplementedError),
         (1, "mhc_pre_mix", NotImplementedError),
         (3, "mhc_sinkhorn", NotImplementedError),
+        (3, "mhc_pre_mix", NotImplementedError),
         (3, "mhc_sinkhorn", RuntimeError),
         (3, "mhc_sinkhorn", TypeError),
     ],
@@ -271,3 +273,48 @@ def test_base_mhc_axes():
     mixed = mhc_kernels.mhc_post_mix(s, torch.zeros_like(s[:, 0]).contiguous(), gate, cycle)
     assert mixed is not None
     torch.testing.assert_close(mixed, s.roll(1, 1), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_mhc_multimodal_chunked_projection_parity_and_bounded_memory(monkeypatch):
+    from vllm_omni.diffusion.models.magi2 import modeling as model
+    from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
+
+    rows = 4096
+    sizes = [2048, 0, 2048]
+    layer = model.Magi2HyperConnection(model.Magi2Config(), 3).npu()
+    layer.proj.weight.normal_(0, 0.006)
+    layer.bias.normal_()
+    s = torch.randn(rows, 4, 6144, device="npu", dtype=torch.bfloat16)
+    modality = torch.repeat_interleave(torch.arange(3), torch.tensor(sizes))
+    ctx = model.ForwardContext(modality, rows, [rows])
+    assert ctx.sizes == sizes
+
+    ref_streams = s.flatten(1)
+    ref_x = model.rms_norm(ref_streams, None, [], 1e-6, torch.float32)
+    ref_h = layer.proj(ref_x, sizes) + layer.bias
+    del ref_x
+    ref_pre, ref_post, ref_res = ref_h.split([4, 4, 16], dim=-1)
+    ref_w = torch.sigmoid(ref_pre).to(s.dtype)
+    ref_m = layer._sinkhorn(ref_res, s.dtype, use_npu=False)
+    ref_mixed = torch.einsum("tn,tnc->tc", ref_w.float(), s.float()).to(s.dtype)
+    ref = ((2 * torch.sigmoid(ref_post)).to(s.dtype), ref_m, ref_mixed)
+
+    hits = []
+    orig_mix = mhc_kernels.mhc_pre_mix
+    monkeypatch.setattr(mhc_kernels, "mhc_pre_mix", lambda *a: (hits.append("mhc_pre_mix"), orig_mix(*a))[1])
+    monkeypatch.delenv("MAGI2_MHC_FUSION")
+
+    torch.accelerator.synchronize()
+    base_mem = torch.accelerator.memory_allocated()
+    torch.accelerator.reset_peak_memory_stats()
+    actual = layer.pre(s, ctx)
+    torch.accelerator.synchronize()
+    peak_delta = torch.accelerator.max_memory_allocated() - base_mem
+
+    assert hits == ["mhc_pre_mix"]
+    assert peak_delta < (256 << 20)
+    for value, target in zip(actual, ref, strict=True):
+        assert value.dtype == target.dtype == torch.bfloat16 and value.shape == target.shape
+        assert torch.isfinite(value).all()
+        assert (value.float() - target.float()).norm() / target.float().norm().clamp_min(1e-8) < 1e-3
