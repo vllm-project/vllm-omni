@@ -174,19 +174,39 @@ def test_mhc_post_residual_special_values(device_name, out_dtype):
     post_logits, residual_logits, ap, bp, ar, br = args
     residual_logits[0] = 0.0
     residual_logits[1] = -0.0
-    residual_logits[2] = 5e-45  # smallest fp32 subnormal
-    residual_logits[3] = 80.0  # exp overflow boundary after the amax shift
+    residual_logits[2] = 5e-45
+    residual_logits[3] = 80.0
     residual_logits[4] = -100.0
     residual_logits[5] = 3.4e38
     special = [float("nan"), float("inf"), float("-inf"), 0.0, -0.0, 1e-40, 1e30, -1e30]
     for i, value in enumerate(special):
         residual_logits[8 + i, i % 4, (i * 3) % 4] = value
-    br[0, 0] = float("inf")
-    br[1, 1] = float("nan")
 
-    fused_post, fused_residual = _fused(args, out_dtype)
+    spy, launches = _launch_spy()
+    with spy:
+        fused_post, fused_residual = _fused(args, out_dtype)
+    torch.accelerator.synchronize()
+    assert len(launches) == 1
     ref_post, ref_residual = _reference(args, out_dtype)
-    # NaN payloads: compare bit patterns, not value equality.
+    assert torch.equal(_bits(fused_post), _bits(ref_post))
+    assert torch.equal(_bits(fused_residual), _bits(ref_residual))
+    assert not mhc._FAILED_MHC_KERNELS
+
+
+@pytest.mark.parametrize("device_name", CUDA_DEVICES)
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("bias_value", [float("inf"), float("nan")])
+def test_mhc_post_residual_bias_special_values(device_name, out_dtype, bias_value):
+    dev = _device(device_name)
+    args = _make_inputs(64, 7, dev)
+    args[5][1, 1] = bias_value
+
+    spy, launches = _launch_spy()
+    with spy:
+        fused_post, fused_residual = _fused(args, out_dtype)
+    torch.accelerator.synchronize()
+    assert len(launches) == 1
+    ref_post, ref_residual = _reference(args, out_dtype)
     assert torch.equal(_bits(fused_post), _bits(ref_post))
     assert torch.equal(_bits(fused_residual), _bits(ref_residual))
     assert not mhc._FAILED_MHC_KERNELS
