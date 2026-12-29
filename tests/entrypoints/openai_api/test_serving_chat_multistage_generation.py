@@ -392,7 +392,8 @@ def test_build_multistage_generation_inputs_multi_image_emits_n_img_placeholders
         )
 
 
-def test_build_multistage_generation_inputs_tokenizer_path_emits_prompt_token_ids(serving_chat):
+@pytest.mark.parametrize("model_arch, extra_body", [("HunyuanImage3Pipeline", {}), (None, {"bot_task": "think"})])
+def test_build_multistage_generation_inputs_tokenizer_path_emits_prompt_token_ids(serving_chat, model_arch, extra_body):
     """When a tokenizer is provided, the helper must emit HF byte-for-byte
     prompt_token_ids and forward use_system_prompt to the engine prompt.
 
@@ -434,7 +435,7 @@ def test_build_multistage_generation_inputs_tokenizer_path_emits_prompt_token_id
     engine = SimpleNamespace(
         stage_configs=[
             SimpleNamespace(stage_type="llm", is_comprehension=True),
-            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False, model_arch=model_arch),
         ],
         default_sampling_params_list=[
             SamplingParams(temperature=0.0),
@@ -451,7 +452,7 @@ def test_build_multistage_generation_inputs_tokenizer_path_emits_prompt_token_id
             serving_chat,
             engine=engine,
             prompt="edit me",
-            extra_body={"bot_task": "think"},
+            extra_body=extra_body,
             reference_images=images[:n],
             gen_params=OmniDiffusionSamplingParams(),
             tokenizer=tok,
@@ -685,7 +686,7 @@ def test_build_multistage_generation_inputs_no_stop_token_ids_without_size(servi
     This still assigns stop_token_ids, but the set is the ratio range,
     not the terminator.
 
-    Without bot_task at all, ar_stop_token_ids stays None and
+    Without a registered AR builder or explicit HunyuanImage3 options,
     stop_token_ids is not set on any stage.
     """
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat

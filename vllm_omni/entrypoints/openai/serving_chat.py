@@ -57,6 +57,7 @@ from vllm_omni.metrics.modality import (
 )
 from vllm_omni.model_extras import (
     build_text_to_image_prompt,
+    get_ar_input_builder,
     get_ar_max_tokens_builder,
     get_extra_body_params,
     get_extra_output_params,
@@ -3669,71 +3670,32 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 prompt = model_t2i_prompt["prompt"]
                 ar_prompt_info = model_t2i_prompt.get("additional_information")
 
-        prompt_token_ids: list[int] | None = None
-        system_prompt_type: str | None = None
-        build_kwargs: dict[str, Any] = {}
-        ar_stop_token_ids: list[int] | None = None
+        has_ar_options = bot_task is not None or use_system_prompt is not None or custom_system_prompt is not None
+        ar_builder = get_ar_input_builder(model_class_name) if reference_images or has_ar_options else None
+        if ar_builder is None and has_ar_options:
+            from vllm_omni.model_extras.hunyuan_image3 import build_ar_stage_inputs
 
-        if bot_task is not None or use_system_prompt is not None or custom_system_prompt is not None:
-            from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
-                build_prompt,
-                build_prompt_tokens,
-                resolve_stop_token_ids,
-            )
-
-            build_kwargs = {
-                "task": "it2i" if reference_images else "t2i",
-                "sys_type": use_system_prompt,
-                "custom_system_prompt": custom_system_prompt,
-                "num_images": len(reference_images) if reference_images else 1,
-            }
-
-            if bot_task is not None:
-                build_kwargs["bot_task"] = bot_task
-            elif "bot_task" in extra_body:
-                # Explicit None from the caller is plain-mode; omitted lets
-                # each task fall back to its default trigger.
-                build_kwargs["bot_task"] = extra_body["bot_task"]
-            if tokenizer is not None:
-                # Feed segment-tokenized prompt_token_ids so AR matches HF
-                # apply_chat_template byte-for-byte (engine BPE would merge
-                # across template boundaries, e.g. "。\n\n" -> single id).
-                result = build_prompt_tokens(prompt, tokenizer, **build_kwargs)
-                prompt_token_ids = result.token_ids
-                system_prompt_type = result.system_prompt_type
-            else:
-                prompt = build_prompt(prompt, **build_kwargs)
-            if reference_images and len(reference_images) == 1:
-                engine_prompt_data = {"image": reference_images[0]}
-                modalities = ["image"]
-
-            ar_task = "it2i" if reference_images else "t2i"
-            # ar_image_size: None -> need_ratio=True (AR predicts ratio);
-            # explicit size -> need_ratio=False (AR stops at terminator).
-            ar_image_size: str | None = None
-            if height is not None and width is not None:
-                ar_image_size = f"{width}x{height}"
-            # Reuse build_kwargs's own (possibly-omitted) "bot_task" entry rather
-            # than the raw outer `bot_task` variable: build_prompt_tokens/build_prompt
-            # above default an omitted bot_task per-task (e.g. "think" for t2i), and
-            # resolve_stop_token_ids must normalize from that same omitted-or-not
-            # starting point to agree on which stop tokens apply -- passing the raw
-            # `bot_task` (still None when omitted) made the two calls disagree.
-            ar_stop_kwargs: dict[str, Any] = {}
-            if "bot_task" in build_kwargs:
-                ar_stop_kwargs["bot_task"] = build_kwargs["bot_task"]
-            ar_stop_token_ids = resolve_stop_token_ids(
-                task=ar_task,
-                tokenizer=tokenizer,
-                image_size=ar_image_size,
-                **ar_stop_kwargs,
-            )
+            ar_builder = build_ar_stage_inputs
 
         engine_prompt: OmniTextPrompt = OmniTextPrompt(prompt=prompt)
-        if prompt_token_ids is not None:
-            engine_prompt["prompt_token_ids"] = prompt_token_ids
-        if system_prompt_type is not None:
-            engine_prompt["use_system_prompt"] = system_prompt_type
+        ar_inputs = None
+        if ar_builder is not None:
+            ar_inputs = ar_builder(
+                prompt=prompt,
+                tokenizer=tokenizer,
+                extra_body={**extra_body, "use_system_prompt": use_system_prompt},
+                num_images=len(reference_images),
+                height=height,
+                width=width,
+            )
+            if ar_inputs.prompt_token_ids is not None:
+                engine_prompt["prompt_token_ids"] = ar_inputs.prompt_token_ids
+                engine_prompt["use_system_prompt"] = ar_inputs.use_system_prompt
+            elif ar_inputs.prompt is not None:
+                engine_prompt["prompt"] = ar_inputs.prompt
+            modalities = ar_inputs.modalities
+            if len(reference_images) == 1:
+                engine_prompt_data = {"image": reference_images[0]}
         # DiT's get_system_prompt(use_system_prompt, "image", system_prompt) reads
         # this; omitting it makes sys_type=custom yield an empty DiT prefix.
         if custom_system_prompt is not None:
@@ -3773,10 +3735,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             stage_type = get_stage_type(stage_cfg)
             default_stage_params = sampling_params_list[idx]
 
-            # AR stop tokens: use stage_type=="llm" instead of comprehension_idx
-            # (None for DictConfig where is_comprehension is nested in engine_args).
-            if stage_type == "llm" and ar_stop_token_ids is not None:
-                setattr(default_stage_params, "stop_token_ids", ar_stop_token_ids)
+            if ar_inputs is not None and idx in ar_inputs.stage_indices and stage_type == "llm":
+                setattr(default_stage_params, "stop_token_ids", ar_inputs.stop_token_ids)
 
             # A prompt-grid budget (below) is request-specific; the builder
             # cap later in this iteration only applies when it did not fire.

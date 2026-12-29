@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -85,15 +85,9 @@ def build_ar_stage_inputs(
 ) -> ARStageInputs:
     """Resolve HunyuanImage-3.0 AR-stage inputs declaratively.
 
-    Invoked generically by the shared task examples (``text_to_image`` /
-    ``image_to_image`` / ``x_to_text``) whenever the model declares an
-    ``ar_input_builder``. All model-specific knobs (``bot_task`` /
-    ``use_system_prompt`` / ``system_prompt``) arrive via ``extra_body``, so
-    the example itself stays model-agnostic. The heavy lifting is delegated to
-    :func:`build_ar_prompt_inputs`. The OpenAI server's ``serving_chat.py``
-    does not go through this seam -- it independently calls the same
-    underlying ``build_prompt``/``build_prompt_tokens``/``resolve_stop_token_ids``
-    primitives (see that function's docstring for the resulting divergence risk).
+    The shared task examples and the OpenAI multistage image handler pass
+    model-specific options through ``extra_body``. Both use
+    :func:`build_ar_prompt_inputs` to keep the prompt and stop tokens in sync.
     """
     from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import (
         build_ar_prompt_inputs,
@@ -168,7 +162,7 @@ HUNYUAN_IMAGE3_EXTRA_BODY_PARAMS = frozenset(
 )
 # Text outputs for i2t/t2t are surfaced through the standard AR text path;
 # no diffusion custom-output params are declared.
-HUNYUAN_IMAGE3_EXTRA_OUTPUT_PARAMS = frozenset()
+HUNYUAN_IMAGE3_EXTRA_OUTPUT_PARAMS: frozenset[str] = frozenset()
 # HunyuanImage3 runs an AR stage before DiT; its extra_args must be initialised
 # so bot_task / use_system_prompt reach the AR input path.
 HUNYUAN_IMAGE3_INIT_EXTRA_ARGS_FOR_NON_DIFFUSION_STAGES = True
