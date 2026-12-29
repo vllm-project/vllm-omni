@@ -1315,7 +1315,7 @@ def test_reload_uses_replacement_pipeline_kv_window():
     spec = lingbot_like_spec()
     runner = make_runner(CapablePipeline(spec))
     assert (runner.kv_cache.spec.window_chunks, runner.kv_cache.spec.sink_chunks) == (5, 1)
-    runner.close_weight_stack()
+    runner.close_weight_runtime()
 
     runner.pipeline = CapablePipeline(replace(spec, window_frames=6, sink_frames=0))
     runner._preallocate_kv_cache(available_bytes=1 << 28)

@@ -11,8 +11,8 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler as GpuSampler
 
 from vllm_omni.transformers_utils.configs.chatterbox import START_SPEECH_TOKEN, STOP_SPEECH_TOKEN
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.omni_sampler import OmniSampler
+from vllm_omni.worker.warmup import is_warmup_request
 
 # Request ID -> (pair key, role, weight). The model owns registration/cleanup.
 CFGPairRegistry = MutableMapping[str, tuple[str, str, float]]

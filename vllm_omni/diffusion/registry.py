@@ -12,8 +12,9 @@ from vllm.model_executor.models.registry import _LazyRegisteredModel, _ModelRegi
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from vllm_omni.diffusion.config import set_current_diffusion_config
-from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_diffusers_adapter
+from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_diffusers_adapter, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl import DistributedAutoencoderKL_base
+from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeMixin
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig, get_sp_plan_from_model
 from vllm_omni.diffusion.forward_context import get_forward_context
@@ -166,6 +167,11 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3_image",
         "MiniMaxH3ImagePipeline",
     ),
+    "PH3ImageModularPipeline": (
+        "p_image_oss",
+        "pipeline_p_image_oss",
+        "PImageOSSPipeline",
+    ),
     "AuKPipeline": (
         "auk",
         "pipeline_auk",
@@ -210,6 +216,11 @@ _DIFFUSION_MODELS = {
         "taomate_h3",
         "pipeline",
         "TaoMateH3Pipeline",
+    ),
+    "TaoMateR1Pipeline": (
+        "taomate_r1",
+        "pipeline",
+        "TaoMateR1Pipeline",
     ),
     "InvokerRenderPipeline": ("invoker_render", "pipeline", "InvokerRenderPipeline"),
     "ABotWorldCausalPipeline": (
@@ -442,6 +453,11 @@ _DIFFUSION_MODELS = {
         "pipeline_magi2",
         "Magi2Pipeline",
     ),
+    "Magi2VideoPipeline": (
+        "magi2",
+        "pipeline",
+        "Magi2VideoPipeline",
+    ),
     "KyutaiAuraPipeline": (
         "kyutai_aura",
         "pipeline_kyutai_aura",
@@ -625,6 +641,8 @@ _NO_CACHE_ACCELERATION = {
     "Cosmos3NanoSimBimanualPipeline",
     "Cosmos3NanoSimTransferPipeline",
     "TaoMateH3Pipeline",
+    "TaoMateR1Pipeline",
+    "PH3ImageModularPipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
     "MiniMaxH3ImagePipeline",
     "CausVidWanPipeline",
@@ -633,8 +651,10 @@ _NO_CACHE_ACCELERATION = {
     "PhysisLTXPipeline",
     "ABotWorldCausalPipeline",
     # Qwen-Image 2.1's transformer carries its own prefix KV cache (keyed by CFG
-    # branch) across denoising steps, which conflicts with cache_dit / tea_cache
-    # step-skipping hooks.
+    # branch) across denoising steps.  Cache-DiT is allowed through the run
+    # pipeline's explicit supports_cache_dit opt-in (the KV cache is preserved
+    # across skipped blocks); TeaCache and other step-skipping backends remain
+    # disabled.
     "QwenImage21Pipeline",
     # Four-step causal student with a paged KV ring; step-skipping caches do not apply.
     "Cosmos3NanoSimAutoPipeline",
@@ -691,6 +711,16 @@ def initialize_model(
         vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
         vae_mode = od_config.parallel_config.vae_parallel_mode
         is_distributed_vae = hasattr(model, "vae") and isinstance(model.vae, DistributedVaeMixin)
+        if (
+            vae_pp_size > 1
+            and vae_mode in ("spatial_shard_height", "spatial_shard_width")
+            and isinstance(getattr(model, "vae", None), DistributedAutoencoderKLQwenImage)
+            and uses_rank_local_dp_concurrency(od_config)
+        ):
+            raise ValueError(
+                "Qwen multi-rank spatial VAE decode requires every rank to process the same request. "
+                "With rank-local DP concurrency, shards would come from different requests."
+            )
         if vae_mode == "batch" and not isinstance(getattr(model, "vae", None), DistributedAutoencoderKL_base):
             raise ValueError(
                 "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
@@ -878,6 +908,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "MiniMaxH3ModularPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3DecoderPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ImagePipeline": "get_minimax_h3_image_post_process_func",
+    "PH3ImageModularPipeline": "get_p_image_oss_post_process_func",
     "AuKPipeline": "get_auk_post_process_func",
     "StableAudioPipeline": "get_stable_audio_post_process_func",
     "StableAudio3Pipeline": "get_stable_audio_3_post_process_func",
@@ -887,6 +918,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "WanI2VDMD2Pipeline": "get_wan22_i2v_post_process_func",
     "LingBotWorldCausalDMDPipeline": "get_lingbot_world_post_process_func",
     "TaoMateH3Pipeline": "get_taomate_h3_post_process_func",
+    "TaoMateR1Pipeline": "get_taomate_r1_post_process_func",
     "ABotWorldCausalPipeline": "get_abot_world_post_process_func",
     "LongCatImagePipeline": "get_longcat_image_post_process_func",
     "LongCatVideoAvatarPipeline": "get_longcat_video_avatar_post_process_func",
@@ -918,6 +950,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "SanaVideoPipeline": "get_sana_video_post_process_func",
     "SanaImageToVideoPipeline": "get_sana_video_i2v_post_process_func",
     "Magi2Pipeline": "get_magi2_post_process_func",
+    "Magi2VideoPipeline": "get_magi2_video_post_process_func",
     "KyutaiAuraPipeline": "get_kyutai_aura_post_process_func",
     "SeedVR2Pipeline": "get_seedvr2_post_process_func",
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
@@ -980,6 +1013,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "InvokerRenderPipeline": "get_invoker_render_pre_process_func",
     "OmniGen2Pipeline": "get_omnigen2_pre_process_func",
     "HeliosPipeline": "get_helios_pre_process_func",
+    "Magi2VideoPipeline": "get_magi2_video_pre_process_func",
     "HeliosPyramidPipeline": "get_helios_pre_process_func",
     "HunyuanVideo15ImageToVideoPipeline": "get_hunyuan_video_15_i2v_pre_process_func",
     "LingBotVideoPipeline": "get_lingbot_video_pre_process_func",
@@ -996,6 +1030,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",
     "PAN2ModularPipeline": "get_pan2_pre_process_func",
+    "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",
+    "MiniMaxH3ModularPipeline": "get_minimax_h3_pre_process_func",
 }
 
 

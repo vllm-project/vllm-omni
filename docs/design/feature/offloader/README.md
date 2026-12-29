@@ -102,19 +102,28 @@ the same independent roots.
 
 `retain_resident_storage` lets a qualified pipeline keep resident-core device
 backing after its denoise scope ends. It defaults to false and requires
-independent CPU staging plus positive DiT residency. Parameter bindings still
+positive DiT residency. A pipeline can declare independent CPU staging or
+explicitly immutable whole blocks with rank-local DLO. Parameter bindings still
 become placeholders outside the scope. Disable restores CPU bindings and
 releases the retained backing before weights can change.
+
+A model may declare explicit `streamed_dit_indices` for an immutable stack.
+The ring follows the order of these blocks. The intervening blocks stay
+resident. A separate `mmap_cache_bytes` budget bounds additional pinned
+copies of whole blocks per worker. See the
+[transfer and ownership rules](distributed_layerwise_offload.md#immutable-whole-blocks).
 
 Two component-agnostic declaration fields govern where a component's offloaded
 blocks live between GPU residency windows. `one_shot_component_paths` marks a
 component that runs one forward per prompt, so its weights only need to be
 streamed once in order; `component_backing` maps a component path to a
 `BackingKind` (`PINNED`, `CHECKPOINT_MMAP`, or the reserved `DISK`). The
-resolver intersects the declaration with the user configuration and the
-parallel / quantization constraints, and any disk-streaming backing a resolver
-cannot serve fails closed to `PINNED` with a `fallback_reason` before a backend
-touches the mmap path.
+resolver intersects the declaration with the parallel constraints it can see —
+HSDP, the reserved `DISK` backing, and a multi-rank AllGather encoder — and any
+disk-streaming backing it cannot serve fails closed to `PINNED` with a
+`backing_fallback_reason` before a backend touches the mmap path. TP greater
+than one and online quantization are loader-side preflights instead: the loader
+drops the mmap plan and keeps the ordinary loader.
 
 The loader's host-weight plan expresses one runtime tensor per binding as either
 a single checkpoint entry (`TensorBinding`, optionally with a rank-local layout

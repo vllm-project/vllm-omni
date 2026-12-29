@@ -263,9 +263,12 @@ class UlyssesParallelAttention:
         use_sync: bool,
         ulysses_a2a_permute: bool = False,
         ce_overlap_chunks: int = 0,
+        strict_pure: bool = False,
+        ce_overlap_chunk_sizes: tuple[int, ...] | None = None,
     ) -> None:
         self._sp_group = sp_group
         self.ce_overlap_chunks = int(ce_overlap_chunks)
+        self.ce_overlap_chunk_sizes = ce_overlap_chunk_sizes
         self._ulysses_pg = sp_group.ulysses_group
         self._scatter_idx = scatter_idx
         self._gather_idx = gather_idx
@@ -277,6 +280,11 @@ class UlyssesParallelAttention:
         # the packed QKV exchange (on CUDA the two already exclude each other through
         # the copy-engine requirement).
         self._packed_qkv = not ulysses_a2a_permute and self.ce_overlap_chunks == 0 and envs.VLLM_OMNI_PACKED_QKV
+        self.qkv_head_partitions = (
+            sp_group.ulysses_world_size * max(1, self.ce_overlap_chunks)
+            if strict_pure and ce_overlap_chunk_sizes is None and not (ulysses_a2a_permute or self._packed_qkv)
+            else 1
+        )
         if ulysses_a2a_permute:
             from vllm_omni.diffusion.distributed.a2a_permute import (
                 ensure_a2a_permute_available,
@@ -300,6 +308,18 @@ class UlyssesParallelAttention:
     @property
     def name(self) -> str:
         return "ulysses"
+
+    def _exchange_head_partitions(self, x: torch.Tensor) -> torch.Tensor:
+        """Send rank-major QKV directly, rejoining split groups only for the standard fallback."""
+        world_size = self._sp_group.ulysses_world_size
+        if x.shape[0] != world_size:
+            by_rank = x.unflatten(0, (world_size, self.ce_overlap_chunks))
+            x = by_rank.transpose(1, 2).flatten(2, 3)
+        received = torch.empty_like(x)
+        dist.all_to_all_single(received, x, group=self._ulysses_pg)
+        if self._use_sync:
+            current_omni_platform.synchronize()
+        return received.flatten(0, 1).unsqueeze(0)
 
     def pre_attention(
         self,
@@ -593,6 +613,15 @@ class UlyssesParallelAttention:
                     use_sync=self._use_sync,
                     padded_head_cnt=padded_query_head_cnt,
                 )
+        elif attn_metadata is not None and attn_metadata.extra.get("qkv_head_partitions", 1) > 1:
+            partitions = attn_metadata.extra.pop("qkv_head_partitions")
+            if partitions != self.qkv_head_partitions or any(
+                t.shape[0] != partitions or not t.is_contiguous() for t in (query, key, value)
+            ):
+                raise ValueError("Expected contiguous Q/K/V grouped by Ulysses destination rank")
+            query = self._exchange_head_partitions(query)
+            key = self._exchange_head_partitions(key)
+            value = self._exchange_head_partitions(value)
         else:
             # Strict mode: fail fast with actionable errors for head divisibility.
             for name, t in (("query", query), ("key", key), ("value", value)):

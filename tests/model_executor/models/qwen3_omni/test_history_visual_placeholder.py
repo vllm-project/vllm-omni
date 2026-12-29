@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("merged", [False, True])
 async def test_materializing_assistant_placeholder_keeps_valid_visual_memory(merged):
-    owner = runtime(recent_messages=2, visual_chunk_images=1, visual_mid_group=2)
+    owner = runtime(recent_messages=2, max_images_per_summary=1, visual_summaries_per_merge=2)
     state = owner.create_state()
     session = DuplexEngineSession(session_id="camera-playback", config=DuplexSessionConfig(model="test"))
     session.register_history_item("early-camera", image_message())
@@ -38,7 +38,7 @@ async def test_materializing_assistant_placeholder_keeps_valid_visual_memory(mer
     session.register_history_item("pending-reply", {"role": "assistant", "content": "played reply"})
     snapshot = session.history_snapshot()
     session.context_ledger.refresh(snapshot)
-    assert all(session.context_ledger.valid(node) for node in nodes.values())
+    assert all(session.context_ledger.valid(note.node_id) for note in nodes.values())
     sync_history(state, session.history, session=session)
     assert {item.source for item in state.visual.inputs} == source_ids
     assert state.visual.nodes == nodes
@@ -48,7 +48,7 @@ async def test_materializing_assistant_placeholder_keeps_valid_visual_memory(mer
 
 @pytest.mark.asyncio
 async def test_placeholder_shift_rejects_inflight_labels_without_losing_published_memory():
-    owner = runtime(recent_messages=2, visual_chunk_images=1)
+    owner = runtime(recent_messages=2, max_images_per_summary=1)
     state = owner.create_state()
     session = DuplexEngineSession(session_id="inflight-camera", config=DuplexSessionConfig(model="test"))
     session.register_history_item("early", image_message())

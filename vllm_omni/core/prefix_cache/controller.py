@@ -358,11 +358,6 @@ class WriteTask:
             out.append((k, slots, host))
         return out
 
-    def clear_tensors(self) -> None:
-        """Drop the device freeze. Host is unchanged (staging wait / fail)."""
-        with self.lock:
-            self._clear_tensors()
-
     def _clear_tensors(self) -> None:
         for chunk in self.chunks:
             chunk.tensors = {}

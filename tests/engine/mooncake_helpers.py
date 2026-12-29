@@ -40,7 +40,7 @@ class AuditedGPUARWorker(GPUARWorker):
     def init_device(self):
         import vllm_omni.model_executor.stage_input_processors.qwen3_omni as qwen_handoff
         from vllm_omni.distributed.kv_transfer.mooncake.connector import OmniMooncakeStoreConnector
-        from vllm_omni.worker_v2.prefix_cache import MRv2PrefixCacheMixin
+        from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
 
         directory = Path(os.environ[AUDIT_ENV])
         capture_step = OmniMooncakeStoreConnector.capture_step

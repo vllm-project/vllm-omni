@@ -22,12 +22,15 @@ repos:
         name: Check security (private keys)
       - id: debug-statements
       - id: end-of-file-fixer
-        # Preserve the checksum of the unmodified third-party ABCJS bundle.
-        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$
+        # Preserve the checksums of the unmodified third-party ABCJS bundle
+        # and MAGI-2 prompt templates.
+        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$|^\.agents/skills/magi2-prompt-writing/references/(t2v|i2v)\.md$
       - id: mixed-line-ending
         args: ["--fix=lf"]
       - id: trailing-whitespace
         args: ["--markdown-linebreak-ext=md"]
+        # Preserve the checksums of the unmodified MAGI-2 prompt templates.
+        exclude: ^\.agents/skills/magi2-prompt-writing/references/(t2v|i2v)\.md$
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.14.10

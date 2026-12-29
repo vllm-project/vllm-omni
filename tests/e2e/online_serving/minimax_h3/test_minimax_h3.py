@@ -70,14 +70,17 @@ def omni_server(request: pytest.FixtureRequest, run_level: str):
                     "tile",
                     "--vae-use-tiling",
                     *(
-                        ["--enable-distributed-layerwise-offload", "--dlo-no-use-allgather"]
+                        [
+                            "--enable-distributed-layerwise-offload",
+                            "--dlo-no-use-allgather",
+                            "--diffusion-attention-backend",
+                            "TORCH_SDPA",
+                        ]
                         if current_omni_platform.is_npu()
                         else ["--enable-cpu-offload"]
                     ),
                     "--stage-overrides",
                     '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
-                    "--diffusion-attention-backend",
-                    "TORCH_SDPA" if current_omni_platform.is_npu() else "FLASH_ATTN",
                     "--additional-config",
                     json.dumps({"latent_upscaler_path": UPSCALER, "latent_upscaler_dtype": "bf16"}),
                 ],
