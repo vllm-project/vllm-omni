@@ -2066,14 +2066,16 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     )
                     if chunk_np.ndim > 1:
                         chunk_np = chunk_np.squeeze()
-                    if cumulative_audio and not isinstance(audio_val, list):
-                        total_samples = chunk_np.shape[-1]
-                        chunk_np = chunk_np[..., emitted_samples:]
-                        emitted_samples = total_samples
                     if int(np.size(chunk_np)) == 0:
                         # Sparse steps may carry empty audio and an empty ``sr``
                         # tensor. They are not the first audio chunk.
                         continue
+                    if cumulative_audio and not isinstance(audio_val, list):
+                        total_samples = chunk_np.shape[-1]
+                        chunk_np = chunk_np[..., emitted_samples:]
+                        emitted_samples = max(emitted_samples, total_samples)
+                        if int(np.size(chunk_np)) == 0:
+                            continue
                     if source_sample_rate is None:
                         if response_format == "wav" and reported_sample_rate is None:
                             raise ValueError("First audio output must include sample rate metadata for WAV streaming")
