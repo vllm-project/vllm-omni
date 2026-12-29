@@ -117,13 +117,13 @@ def edit_pipeline(mocker):
     pipe.vae.config.batch_norm_eps = 0.0
     pipe.encode_prompt = mocker.Mock(return_value=(torch.zeros(1, 1, 1), None))
     pipe.predict_noise_maybe_with_cfg = mocker.Mock()
-    pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
     return pipe
 
 
 @pytest.mark.parametrize(("inpaint", "width"), [(True, 64), (True, 128), (False, 64)])
 def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint, width):
     pipe = edit_pipeline
+    pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
     latent_width = width // pipe.vae_scale_factor
     pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, latent_width)
     pipe.predict_noise_maybe_with_cfg.return_value = torch.zeros(2, 4 * (width // 16), 8)
@@ -146,6 +146,32 @@ def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint, width):
     if inpaint:
         expected[..., latent_width // 2 :] = 1
     torch.testing.assert_close(output, expected)
+
+
+def test_inpaint_uses_initial_noise_outside_mask(edit_pipeline):
+    pipe = edit_pipeline
+    pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, 8)
+    pipe.predict_noise_maybe_with_cfg.return_value = torch.full((1, 16, 8), -2.0)
+    mask = Image.new("L", (64, 64))
+    mask.paste(255, (0, 0, 32, 64))
+    req = OmniDiffusionRequest(
+        prompt={"prompt": "paint", "multi_modal_data": {"image": Image.new("RGB", mask.size), "mask_image": mask}},
+        sampling_params=OmniDiffusionSamplingParams(
+            height=64, width=64, num_inference_steps=2, latents=torch.zeros(1, 8, 4, 4), output_type="latent"
+        ),
+        request_id="inpaint",
+    )
+
+    output = pipe.forward(DiffusionRequestBatch([req])).output
+
+    second_input = pipe.predict_noise_maybe_with_cfg.call_args_list[1].kwargs["positive_kwargs"]["hidden_states"]
+    expected_grid = torch.ones(1, 4, 4, 8)
+    expected_grid[:, :, 2:] = 0.5
+    torch.testing.assert_close(second_input[:, :16], expected_grid.flatten(1, 2))
+
+    expected_output = torch.ones(1, 2, 8, 8)
+    expected_output[..., :4] = 2.0
+    torch.testing.assert_close(output, expected_output)
 
 
 @pytest.mark.parametrize("with_reference", [False, True])
