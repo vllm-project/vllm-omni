@@ -73,6 +73,9 @@ reduce memory fragmentation as batch sizes change. The duplex and single-H200
 profiles inherit this setting. It replaces the same shell variable in each stage.
 To use custom allocator options, edit the `env` entries under `platforms.cuda.stages`.
 
+For a three-NPU launch and a speech round trip, see the
+[Qwen3-Omni recipe for Ascend A5 (950DT)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Qwen/Qwen3-Omni-NPU-950DT.md).
+
 The bundled NPU Thinker sets `HCCL_OP_EXPANSION_MODE: AIV` in its stage `env`.
 The duplex profile inherits this setting. It takes precedence over the shell environment
 for the Thinker at any tensor parallel size. To use another mode, change the value in
@@ -213,6 +216,13 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --omni-master-address 127.0.0.1 \
     --omni-master-port 26000
 ```
+
+With the default async chunk configuration, the headless Talker reports each
+decode step so the API server can track token counts, time to first token and
+inter-token latency. Each process reads its own flags. To disable these
+statistics and skip routine Talker step reports, add `--disable-log-stats`
+to both the Stage 0 and Stage 1 commands. The Talker still sends completion
+and control messages.
 
 #### 3. Stage 2 (Code2Wav)
 

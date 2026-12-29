@@ -230,9 +230,9 @@ ownership of their variables. Common groups include:
 - accelerator libraries such as NCCL, FlashInfer, MindIE, MORI, and quack.
 
 Consult the owning project's documentation for accepted values and support.
-`HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, and `OPENAI_API_KEY` are explicitly marked
-for redaction in the reviewed inventory. Never print their values in environment
-collection, examples, bug reports, or logs.
+The inventory marks `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `OPENAI_API_KEY`,
+`VLLM_API_KEY`, and `FDB_EXAMINER_API_KEY` for redaction. Never print their
+values in environment collection, examples, bug reports, or logs.
 
 ## Model-specific variables
 
@@ -278,7 +278,7 @@ typed configuration field takes precedence.
 
 ## Benchmark and internal variables
 
-The reviewed inventory marks 20 benchmark variables as transitional while
+The reviewed inventory marks benchmark-specific variables as transitional while
 benchmark configuration moves to CLI/request schemas in
 [issue #5376](https://github.com/vllm-project/vllm-omni/issues/5376). They are not
 part of the serving/runtime contract.
