@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.models.magi2.layers.cuda import turbo_vae_norm
 from vllm_omni.diffusion.models.magi2.layers.cuda.turbo_vae_norm import (
     _MIN_CHUNK_PIXELS,
     _pixel_chunk_lengths,
@@ -119,14 +120,31 @@ def test_turbo_norm_pixel_chunk_planner_invariants():
 
 
 @hardware_test(res=_CUDA, num_cards=1)
-@pytest.mark.parametrize("shape", [(1, 128, 1, 16, 16), (1, 128, 1, 10, 26)])
-@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize(
+    ("shape", "transposed", "expected_chunk_calls"),
+    [
+        ((1, 128, 2, 16, 16), False, 1),
+        ((1, 128, 2, 16, 16), True, 2),
+        ((1, 128, 2, 10, 26), False, 0),
+        ((1, 128, 2, 10, 26), True, 0),
+    ],
+)
 @torch.inference_mode()
-def test_turbo_norm_tiny_cap_parity_and_fallback(shape, transposed):
+def test_turbo_norm_tiny_cap_parity_and_fallback(monkeypatch, shape, transposed, expected_chunk_calls):
     data = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
     x = data.transpose(1, 2).contiguous().transpose(1, 2) if transposed else data
+    assert x.is_contiguous() is (not transposed)
     norm = _RMSNorm(1e-8)
     expected = norm(x, nn.SiLU())
+    calls = []
+    orig = turbo_vae_norm._run_pixel_chunked
+
+    def spy(*args):
+        calls.append(len(args[3]))
+        return orig(*args)
+
+    monkeypatch.setattr(turbo_vae_norm, "_run_pixel_chunked", spy)
     actual = try_rmsnorm_activation(x, norm.eps, nn.SiLU(), max_squares_bytes=64 << 10)
+    assert len(calls) == expected_chunk_calls
     assert actual is not None and actual.stride() == expected.stride()
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
