@@ -397,6 +397,9 @@ def merge_audio_payloads(first: dict[str, object], second: dict[str, object]) ->
     merged = dict(second)
     merged["audio"] = base64.b64encode(first_raw + second_raw).decode("ascii")
     merged["sample_rate_hz"] = first_rate
+    first_units, second_units = first.get("unit_pcm_bytes"), merged.pop("unit_pcm_bytes", None)
+    if isinstance(first_units, list) and isinstance(second_units, list):
+        merged["unit_pcm_bytes"] = first_units + second_units
     merged.pop("committed_audio_segments", None)
     segments = []
     for source, raw in ((first, first_raw), (second, second_raw)):

@@ -9,12 +9,9 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
+    plan_kv_cache,
 )
-from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
-    resolve_kv_cache_block_sizes,
-)
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -59,7 +56,7 @@ def build_native_kv_cache_configs(
     """
 
     # 0.29 sizes every KVCacheTensor region from the resolved physical layout,
-    # so it must be pinned before get_kv_cache_configs.  Idempotent, so callers
+    # so it must be pinned before plan_kv_cache.  Idempotent, so callers
     # that already resolved it (the control plane) are unaffected.
     layout = resolve_diffusion_kv_cache_layout(
         vllm_config,
@@ -73,13 +70,15 @@ def build_native_kv_cache_configs(
     # from those groups before the configs are built.
     global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
     vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)
-    worker_configs = get_kv_cache_configs(
+    # Upstream plans the Scheduler config alongside the per-worker configs and
+    # returns it first; Omni keeps its own (worker_configs, scheduler_config)
+    # return order below.
+    scheduler_config, worker_configs = plan_kv_cache(
         vllm_config,
         layer_configs,
         available_memory,
         global_kv_cache_groups,
     )
-    scheduler_config = generate_scheduler_kv_cache_config(worker_configs)
     # Workers only receive a KVCacheConfig, so the resolved layout travels on it
     # and is adopted into each worker's own CacheConfig before allocation.
     for config in (*worker_configs, scheduler_config):

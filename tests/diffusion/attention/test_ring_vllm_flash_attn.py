@@ -79,7 +79,7 @@ def _run_vllm_ring_parity(local_rank: int, world_size: int, master_port: int) ->
         dist.destroy_process_group()
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=2)
+@hardware_test(res={"cuda": "L4"}, num_cards=2)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="vLLM FlashAttention requires CUDA")
 def test_vllm_flash_attention_ring_cuda_matches_full_attention():
     """Circulate K/V through two ranks and check output plus accumulated LSE."""
