@@ -15,20 +15,10 @@ meta:
     b200: default
     b300: default
     rtx_pro_6000_8x: nvfp4
-    h100_1x: fp8
-    h100_2x: fp8
     h100_4x: fp8
-    h200_1x: fp8
-    h200_2x: fp8
     h200_4x: fp8
-    b200_1x: nvfp4
-    b200_2x: nvfp4
     b200_4x: nvfp4
-    b300_1x: nvfp4
-    b300_2x: nvfp4
     b300_4x: nvfp4
-    rtx_pro_6000: nvfp4
-    rtx_pro_6000_2x: nvfp4
     rtx_pro_6000_4x: nvfp4
   supported_variants:
     h100: &hopper [default, fp8, mxfp8]
@@ -36,20 +26,10 @@ meta:
     b200: &blackwell [default, fp8, mxfp8, nvfp4]
     b300: *blackwell
     rtx_pro_6000_8x: *blackwell
-    h100_1x: [fp8]
-    h100_2x: [fp8]
     h100_4x: [fp8]
-    h200_1x: [fp8]
-    h200_2x: [fp8]
     h200_4x: [fp8]
-    b200_1x: [nvfp4]
-    b200_2x: [nvfp4]
     b200_4x: [nvfp4]
-    b300_1x: [nvfp4]
-    b300_2x: [nvfp4]
     b300_4x: [nvfp4]
-    rtx_pro_6000: [nvfp4]
-    rtx_pro_6000_2x: [default, nvfp4]
     rtx_pro_6000_4x: [default, nvfp4]
     gb200: &native [default]
     gb300: *native
@@ -65,26 +45,16 @@ meta:
     b300: verified
     ascend_910b: supported
     ascend_950dt: supported
-    h100_1x: supported
-    h100_2x: supported
     h100_4x: supported
-    h200_1x: supported
-    h200_2x: supported
     h200_4x: supported
-    b200_1x: supported
-    b200_2x: supported
     b200_4x: supported
-    b300_1x: supported
-    b300_2x: supported
     b300_4x: supported
-    rtx_pro_6000: supported
     h100: verified
     h200: verified
     b200: verified
     gb200: supported
     gb300: supported
     rtx_pro_5000_4x: supported
-    rtx_pro_6000_2x: supported
     rtx_pro_6000_4x: supported
     rtx_pro_6000_8x: verified
     mi300x: supported
@@ -312,7 +282,6 @@ variants:
       - gb200
       - gb300
       - rtx_pro_5000_4x
-      - rtx_pro_6000_2x
       - rtx_pro_6000_4x
       - rtx_pro_6000_8x
       - mi300x
@@ -365,21 +334,6 @@ variants:
       gb300: *stream_four
       rtx_pro_5000_4x: *stream_four
       rtx_pro_6000_4x: *stream_four
-      rtx_pro_6000_2x:
-        vram_minimum_gb: 192
-        extra_args:
-          - "--num-gpus"
-          - "2"
-          - "--ulysses-degree"
-          - "2"
-          - "--text-encoder-tp-size"
-          - "2"
-          - "--vae-patch-parallel-size"
-          - "2"
-          - "--enable-distributed-layerwise-offload"
-          - "--dlo-no-use-allgather"
-          - "--dlo-resident-layers"
-          - "0"
       ascend_950dt:
         vram_minimum_gb: 768
         extra_env:
@@ -431,11 +385,7 @@ variants:
       - b200
       - b300
       - rtx_pro_6000_8x
-      - h100_1x
-      - h100_2x
       - h100_4x
-      - h200_1x
-      - h200_2x
       - h200_4x
     extra_args:
       - "--diffusion-quantization-config"
@@ -460,32 +410,12 @@ variants:
         extra_env: *dlo_env
         extra_args: *dlo_args
       rtx_pro_6000_8x: *cuda_dlo
-      h100_1x:
-        vram_minimum_gb: 80
-        extra_env: &small_node
+      h100_4x:
+        vram_minimum_gb: 320
+        extra_env: &four_gpu_env
           VLLM_WORKER_MULTIPROC_METHOD: "spawn"
           VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "3600"
           PYTORCH_ALLOC_CONF: "pinned_use_cuda_host_register:True,pinned_num_register_threads:4"
-        extra_args: [
-          "--num-gpus", "1", "--ulysses-degree", "1", "--text-encoder-tp-size", "1",
-          "--vae-patch-parallel-size", "1",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "0",
-          "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
-      h100_2x:
-        vram_minimum_gb: 160
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "2", "--ulysses-degree", "2", "--text-encoder-tp-size", "2",
-          "--vae-patch-parallel-size", "2",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "3",
-          "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
-      h100_4x:
-        vram_minimum_gb: 320
-        extra_env: *small_node
         extra_args: [
           "--num-gpus", "4", "--ulysses-degree", "4", "--text-encoder-tp-size", "4",
           "--vae-patch-parallel-size", "4",
@@ -493,29 +423,9 @@ variants:
           "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "8",
           "--init-timeout", "3200", "--stage-init-timeout", "2800"
         ]
-      h200_1x:
-        vram_minimum_gb: 141
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "1", "--ulysses-degree", "1", "--text-encoder-tp-size", "1",
-          "--vae-patch-parallel-size", "1",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "4",
-          "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
-      h200_2x:
-        vram_minimum_gb: 282
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "2", "--ulysses-degree", "2", "--text-encoder-tp-size", "2",
-          "--vae-patch-parallel-size", "2",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather",
-          "--dlo-resident-layers", "10", "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
       h200_4x:
         vram_minimum_gb: 564
-        extra_env: *small_node
+        extra_env: *four_gpu_env
         extra_args: [
           "--num-gpus", "4", "--ulysses-degree", "4", "--text-encoder-tp-size", "4",
           "--vae-patch-parallel-size", "4",
@@ -546,14 +456,8 @@ variants:
       - b200
       - b300
       - rtx_pro_6000_8x
-      - b200_1x
-      - b200_2x
       - b200_4x
-      - b300_1x
-      - b300_2x
       - b300_4x
-      - rtx_pro_6000
-      - rtx_pro_6000_2x
       - rtx_pro_6000_4x
     extra_args:
       - "--diffusion-quantization-config"
@@ -561,86 +465,27 @@ variants:
     hardware_overrides:
       nvidia: *cuda_container
       rtx_pro_6000_8x: *cuda_dlo
-      b200_1x:
-        vram_minimum_gb: 180
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "1", "--ulysses-degree", "1", "--text-encoder-tp-size", "1",
-          "--vae-patch-parallel-size", "1",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "8",
-          "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
-      b200_2x:
-        vram_minimum_gb: 360
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "2", "--ulysses-degree", "2", "--text-encoder-tp-size", "2",
-          "--vae-patch-parallel-size", "2",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather",
-          "--dlo-resident-layers", "20", "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
       b200_4x:
         vram_minimum_gb: 720
-        extra_env: *small_node
+        extra_env: *four_gpu_env
         extra_args: [
           "--num-gpus", "4", "--ulysses-degree", "4", "--text-encoder-tp-size", "4",
           "--vae-patch-parallel-size", "4",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN", "--init-timeout", "3200",
-          "--stage-init-timeout", "2800"
-        ]
-      b300_1x:
-        vram_minimum_gb: 268
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "1", "--ulysses-degree", "1", "--text-encoder-tp-size", "1",
-          "--vae-patch-parallel-size", "1",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather",
-          "--dlo-resident-layers", "16", "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
-      b300_2x:
-        vram_minimum_gb: 536
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "2", "--ulysses-degree", "2", "--text-encoder-tp-size", "2",
-          "--vae-patch-parallel-size", "2",
           "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN", "--init-timeout", "3200",
           "--stage-init-timeout", "2800"
         ]
       b300_4x:
         vram_minimum_gb: 1072
-        extra_env: *small_node
+        extra_env: *four_gpu_env
         extra_args: [
           "--num-gpus", "4", "--ulysses-degree", "4", "--text-encoder-tp-size", "4",
           "--vae-patch-parallel-size", "4",
           "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN", "--init-timeout", "3200",
           "--stage-init-timeout", "2800"
         ]
-      rtx_pro_6000:
-        vram_minimum_gb: 96
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "1", "--ulysses-degree", "1", "--text-encoder-tp-size", "1",
-          "--vae-patch-parallel-size", "1",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "3",
-          "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
-      rtx_pro_6000_2x:
-        vram_minimum_gb: 192
-        extra_env: *small_node
-        extra_args: [
-          "--num-gpus", "2", "--ulysses-degree", "2", "--text-encoder-tp-size", "2",
-          "--vae-patch-parallel-size", "2",
-          "--diffusion-attention-config.per_role.self.backend", "SOL_ATTN",
-          "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "8",
-          "--init-timeout", "3200", "--stage-init-timeout", "2800"
-        ]
       rtx_pro_6000_4x:
         vram_minimum_gb: 384
-        extra_env: *small_node
+        extra_env: *four_gpu_env
         extra_args: [
           "--num-gpus", "4", "--ulysses-degree", "4", "--text-encoder-tp-size", "4",
           "--vae-patch-parallel-size", "4",
@@ -662,7 +507,7 @@ hardware_notes:
       label: "BF16 offload for Magi2BasePipeline"
   rtx_pro_6000_8x:
     title: "RTX PRO 6000 · NVFP4 with eight resident layers"
-    body: "Start with NVFP4 and Dense attention. In a four-second MAGI-2-Dev first-frame run, Sol-Attn reduced server time from 145.56 s to 84.33 s."
+    body: "Use NVFP4 with Sol-Attn for text-to-video on eight RTX PRO 6000 GPUs."
     link:
       href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#four-second-requests-on-eight-gpus
       label: "Measured server times and Sol-Attn setup"
@@ -672,19 +517,19 @@ notes:
     when:
       hardware: [b300]
       variants: [default]
-    body: "On eight B300 GPUs, MAGI-2-Dev generated a four-second clip in 34.34 s from text and 57.11 s with mixed references."
+    body: "Use native BF16 with Dense attention to keep all 40 layers on eight B300 GPUs."
   - title: "B200 · Dense or Sol-Attn?"
     when:
       hardware: [b200]
-    body: "With resident BF16 experts, Sol-Attn reduced text generation from 31.72 s to 25.12 s in a four-second MAGI-2-Dev run. Use Dense for mixed references (54.48 s versus 79.76 s)."
+    body: "Use Sol-Attn for text-to-video and Dense attention for mixed references."
   - title: "Hopper · FP8 offload"
     when:
       hardware: [h100, h200]
       variants: [fp8]
-    body: "Start with FP8 and keep layer offload enabled. In four-second MAGI-2-Dev text runs, Sol-Attn saved about 11 seconds on both GPUs. Choose Dense for a service that also handles mixed references."
-  - title: "One, two or four GPUs"
+    body: "Keep eight layers resident with FP8. Use Sol-Attn for text-to-video and Dense attention for mixed references."
+  - title: "Four GPUs · FlashInfer and Sol-Attn"
     when:
-      hardware: [h100_1x, h100_2x, h100_4x, h200_1x, h200_2x, h200_4x, b200_1x, b200_2x, b200_4x, b300_1x, b300_2x, b300_4x, rtx_pro_6000, rtx_pro_6000_2x, rtx_pro_6000_4x]
+      hardware: [h100_4x, h200_4x, b200_4x, b300_4x, rtx_pro_6000_4x]
       variants: [fp8, nvfp4]
     body: "Use a build that supports multiple pairs of MoE heads per rank. Install Sol-Attn 0.5.0 and CuTe DSL."
   - title: "FlashInfer requirements"
@@ -700,37 +545,25 @@ notes:
 guide: |
   ## Recommended setup
 
-  Choose **Hardware** and **GPU count** above, then select the recommended variant.
+  Choose **four GPUs** for a smaller node. With NVFP4, four B200s or B300s
+  keep all 40 layers on the GPUs. For **eight GPUs**, use BF16 on B200 or
+  B300 to keep all layers resident without quantizing the experts.
 
-  - **Eight GPUs, no layer offload.** Use BF16 on B300 with native MoE or
-    B200 with FlashInfer. Start with Dense attention for mixed references.
-  - **Two or four GPUs, no layer offload.** Use NVFP4 on two B300s or
-    four B200s. All 40 layers stay on the GPUs after loading.
-  - **Four GPUs with offload.** Use FP8 on H100 or H200, or NVFP4 on
-    RTX PRO 6000. For a four-second text request, four RTX PRO 6000s
-    took 165 seconds compared with 267 seconds on two.
-  - **One GPU.** Use FP8 on H100 or H200 and NVFP4 on Blackwell.
+  Select a cell to open the launch command. Each cell shows **expert
+  precision · resident layers per GPU** out of 40. The server loads the
+  remaining layers from host memory at each denoising step.
 
-  **For 1, 2 or 4 GPUs**, install Sol-Attn 0.5.0 and use a vLLM-Omni
-  build that supports multiple pairs of MoE heads per FlashInfer worker.
-  Check this before choosing a smaller node. Builds limited to Ulysses 8
-  require eight GPUs for FlashInfer.
+  | GPU | 4 GPUs | 8 GPUs |
+  | --- | --- | --- |
+  | [H100 80 GB](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H100.md#start-a-server) | [FP8 · 8](?hardware=h100_4x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h100&variant=fp8#recipe-builder) |
+  | [H200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H200.md#start-a-server) | [FP8 · 24](?hardware=h200_4x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h200&variant=fp8#recipe-builder) |
+  | [RTX PRO 6000](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#start-a-server) | [NVFP4 · 20](?hardware=rtx_pro_6000_4x&variant=nvfp4#recipe-builder) | [NVFP4 · 8](?hardware=rtx_pro_6000_8x&variant=nvfp4#recipe-builder) |
+  | [B200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B200.md#start-a-server) | [NVFP4 · 40](?hardware=b200_4x&variant=nvfp4#recipe-builder) | [BF16 · 40](?hardware=b200&variant=default#recipe-builder) |
+  | [B300](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving) | [NVFP4 · 40](?hardware=b300_4x&variant=nvfp4#recipe-builder) | [BF16 · 40](?hardware=b300&variant=default#recipe-builder) |
 
-  Select a cell to open its launch command. Each cell shows
-  **expert precision · resident layers per GPU** (out of 40).
-  GPU names link to the eight-GPU guides.
-
-  | GPU | 1 GPU | 2 GPUs | 4 GPUs | 8 GPUs |
-  | --- | --- | --- | --- | --- |
-  | [H100 80 GB](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H100.md#start-a-server) | [FP8 · 0](?hardware=h100_1x&variant=fp8#recipe-builder) | [FP8 · 3](?hardware=h100_2x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h100_4x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h100&variant=fp8#recipe-builder) |
-  | [H200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H200.md#start-a-server) | [FP8 · 4](?hardware=h200_1x&variant=fp8#recipe-builder) | [FP8 · 10](?hardware=h200_2x&variant=fp8#recipe-builder) | [FP8 · 24](?hardware=h200_4x&variant=fp8#recipe-builder) | [FP8 · 8](?hardware=h200&variant=fp8#recipe-builder) |
-  | [RTX PRO 6000](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#start-a-server) | [NVFP4 · 3](?hardware=rtx_pro_6000&variant=nvfp4#recipe-builder) | [NVFP4 · 8](?hardware=rtx_pro_6000_2x&variant=nvfp4#recipe-builder) | [NVFP4 · 20](?hardware=rtx_pro_6000_4x&variant=nvfp4#recipe-builder) | [NVFP4 · 8](?hardware=rtx_pro_6000_8x&variant=nvfp4#recipe-builder) |
-  | [B200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B200.md#start-a-server) | [NVFP4 · 8](?hardware=b200_1x&variant=nvfp4#recipe-builder) | [NVFP4 · 20](?hardware=b200_2x&variant=nvfp4#recipe-builder) | [NVFP4 · 40](?hardware=b200_4x&variant=nvfp4#recipe-builder) | [BF16 · 40](?hardware=b200&variant=default#recipe-builder) |
-  | [B300](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving) | [NVFP4 · 16](?hardware=b300_1x&variant=nvfp4#recipe-builder) | [NVFP4 · 40](?hardware=b300_2x&variant=nvfp4#recipe-builder) | [NVFP4 · 40](?hardware=b300_4x&variant=nvfp4#recipe-builder) | [BF16 · 40](?hardware=b300&variant=default#recipe-builder) |
-
-  All configurations use FlashInfer except eight B300s, which use native
-  BF16. With fewer than 40 resident layers, the server loads the remaining
-  layers from host memory at each denoising step.
+  All ten setups use FlashInfer except eight B300s, which use native BF16.
+  The four-GPU commands require Sol-Attn 0.5.0 and a vLLM-Omni build that
+  supports two pairs of MoE heads per FlashInfer worker (Ulysses 4).
 
   ## Prerequisites
 
@@ -816,48 +649,32 @@ guide: |
 
   ## How long does a four-second video take?
 
-  ### Two and four GPUs
+  Best observed **Text** times on MAGI-2-Dev, from request submission
+  through MP4 download. Each run used 1280×720, 25 fps, 16 steps and seed 42.
+  Server startup is excluded.
 
-  We timed the first **Text** request after the server was ready, from
-  submission through MP4 download. Each MAGI-2-Dev run used Sol-Attn,
-  1280×720, 25 fps, 16 steps and seed 42.
+  | GPU | 4 GPUs · first request | 8 GPUs · after warmup |
+  | --- | ---: | ---: |
+  | H100 80 GB | 104.01 s | 51.35 s |
+  | H200 | 96.08 s | 39.78 s |
+  | RTX PRO 6000 | 164.57 s | 79.64 s |
+  | B200 | 83.04 s | 25.07 s |
+  | B300 | 71.75 s | 28.71 s |
 
-  | GPUs | Expert precision | Layers offloaded | First request |
-  | --- | --- | ---: | ---: |
-  | 2 × B300 | NVFP4 | 0 | 109.26 s |
-  | 4 × B300 | NVFP4 | 0 | 71.75 s |
-  | 2 × B200 | NVFP4 | 20 | 120.03 s |
-  | 4 × B200 | NVFP4 | 0 | 83.04 s |
-  | 2 × H100 | FP8 | 37 | 161.98 s |
-  | 4 × H100 | FP8 | 32 | 104.01 s |
-  | 2 × H200 | FP8 | 30 | 160.09 s |
-  | 4 × H200 | FP8 | 16 | 96.08 s |
-  | 2 × RTX PRO 6000 | NVFP4 | 32 | 266.76 s |
-  | 4 × RTX PRO 6000 | NVFP4 | 20 | 164.57 s |
+  The four-GPU runs used the first request after startup. The eight-GPU
+  runs followed a one-step warmup, so these times cannot establish scaling
+  from four to eight GPUs.
 
-  ### Eight GPUs after warmup
-
-  Each pair in the table shows **Dense → Sol-Attn** in seconds.
-  We tested only Dense on B300.
-
-  | Eight GPUs | Text (s) | First frame (s) | Mixed references (s) |
-  | --- | ---: | ---: | ---: |
-  | H100 | 62.04 → **51.08** | 62.39 → **58.56** | **99.63** → 109.24 |
-  | H200 | 62.30 → **50.73** | 63.06 → **58.23** | **99.42** → 107.22 |
-  | RTX PRO 6000 | 128.97 → **79.32** | 145.56 → **84.33** | 229.60 → **180.46** |
-  | B200 | 31.72 → **25.12** | 32.10 → **30.68** | **54.48** → 79.76 |
-  | B300 (Dense only) | 34.34 | 35.08 | 57.11 |
-
-  We ran each example once after a one-step warmup on eight GPUs using
-  **MAGI-2-Dev**. Each request used 1280×720, 25 fps, 16 steps and seed 42.
-  The times include generating and saving the MP4. They exclude server
-  startup, warmup and download time.
+  We used Sol-Attn except on eight B300s, which used Dense attention.
+  To reproduce the eight-GPU Sol-Attn runs, install Sol-Attn 0.5.0 and add
+  `--diffusion-attention-config.per_role.self.backend SOL_ATTN` to the
+  launch command.
 
   ## Other hardware
 
   | Other hardware | Starting configuration and coverage |
   | --- | --- |
-  | GB200 NVL4, GB300 NVL4, four RTX PRO 5000 or two or four RTX PRO 6000 | Native BF16 with all 40 layers offloaded. |
+  | GB200 NVL4, GB300 NVL4, four RTX PRO 5000 or four RTX PRO 6000 | Native BF16 with all 40 layers offloaded. |
   | MI300X, MI325X, MI350X, MI355X | Use a compatible ROCm build. The MI300X profile enables offload. The other profiles start with resident BF16. |
   | Ascend 910B and [950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#hardware) | The TP8/VPP8 commands still need end-to-end testing. Earlier runs used TP4/VPP4 on 910B2 and text TP1 with one decoder on 950DT. |
   | Ascend 950PR | The eight-device BF16 profile uses offload with unpinned host staging. |
