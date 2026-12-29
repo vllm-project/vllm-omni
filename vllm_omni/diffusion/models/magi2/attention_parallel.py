@@ -198,7 +198,7 @@ def _regional_attention(
 
         comm = RingComm(outer.group)
         query = q[:local]
-        if not query.is_cuda:
+        if query.device.type == "cpu":
             query = query.float()
         combined = total_lse = None
         for step in range(outer.world_size):
