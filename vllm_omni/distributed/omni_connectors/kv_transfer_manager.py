@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unified OmniConnector and KV cache transfer management."""
 
 import enum
 import json
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import asdict, dataclass
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 import torch
 from vllm.logger import init_logger
@@ -42,9 +42,12 @@ from .utils.kv_utils import (
 )
 from .utils.serialization import OmniSerializer
 
+if TYPE_CHECKING:
+    from .connectors.base import OmniConnectorBase
+
 logger = init_logger(__name__)
 
-LayerKV = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+LayerKV: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
 class KVPrefetchConsumeError(RuntimeError):
@@ -293,7 +296,9 @@ class KVCacheTransferData:
         return layer_idx
 
     @staticmethod
-    def _populate_caches(header: dict[str, Any], get_tensor: callable) -> dict[str, Any]:
+    def _populate_caches(
+        header: dict[str, Any], get_tensor: Callable[[dict[str, Any]], torch.Tensor]
+    ) -> dict[str, Any]:
         """Shared deserialization loop for both CPU and GPU paths."""
         num_layers = header["nl"]
         key_cache: list[torch.Tensor | None] = [None] * num_layers
@@ -361,7 +366,7 @@ class OmniKVTransferManager:
 
     def __init__(self, config: OmniKVCacheConfig, *, async_prefetch: bool = False):
         self.config = config
-        self._connector = None
+        self._connector: OmniConnectorBase | Literal[False] | None = None
 
         # Pre-calculate send stages (from_stage, to_stage)
         self.send_stages = (
@@ -369,7 +374,7 @@ class OmniKVTransferManager:
         )
 
         # Pre-calculate receive stages (from_stage, to_stage)
-        recv_from = config.from_stage
+        recv_from: str | int | None = config.from_stage
         if config.engine_input_source:
             recv_from = config.engine_input_source[0]
         elif isinstance(config.stage_id, int):
@@ -415,7 +420,7 @@ class OmniKVTransferManager:
         )
 
         self._prefetch_futures: dict[str, Any] = {}
-        self._bg_copy_stream: current_omni_platform.Stream | None = None
+        self._bg_copy_stream: torch.Stream | None = None
 
         self._topo_config: _TransferTopoConfig | None = None
 
@@ -491,6 +496,10 @@ class OmniKVTransferManager:
     def from_od_config(cls, config: Any) -> "OmniKVTransferManager":
         """Create from model or OmniDiffusion config."""
         omni_kv = getattr(config, "omni_kv_config", None)
+        if isinstance(omni_kv, dict) and omni_kv.get("stage_id") is None:
+            connector = omni_kv.get("connector_config")
+            if isinstance(connector, dict) and connector.get("type") == "SharedMemoryConnector":
+                omni_kv = {**omni_kv, "stage_id": getattr(config, "stage_id", None)}
         has_companion = getattr(config, "cfg_kv_collect_func", None) is not None
         async_prefetch = cls._resolve_async_prefetch(omni_kv, has_companion=has_companion)
         return cls._create(omni_kv, async_prefetch=async_prefetch)
@@ -536,6 +545,8 @@ class OmniKVTransferManager:
             if cfg and (c_type := cfg.get("type")):
                 try:
                     c_extra = {k: v for k, v in cfg.items() if k != "type"}
+                    if c_type == "SharedMemoryConnector" and self.config.stage_id is not None:
+                        c_extra.setdefault("stage_id", self.config.stage_id)
                     if c_type in TRANSFER_ENGINE_CONNECTOR_NAMES:
                         base_port = expand_env_int(c_extra.get("zmq_port", 50051), "zmq_port")
                         c_extra["from_stage"] = (
@@ -684,7 +695,7 @@ class OmniKVTransferManager:
         )
 
     def _resolve_sender_info(
-        self, sender_info: dict[str, Any], sender_stage_id: str | int | None = None
+        self, sender_info: dict[Any, Any] | None, sender_stage_id: str | int | None = None
     ) -> dict[str, Any] | None:
         if not sender_info:
             return None
@@ -1284,7 +1295,7 @@ class OmniKVTransferManager:
             logger.debug("Skip KV prefetch for %s: stub has no kv_sender_info", rid)
             return
         try:
-            self._prefetch_futures[rid] = self._prefetch_executor.submit(
+            self._prefetch_futures[rid] = cast(ThreadPoolExecutor, self._prefetch_executor).submit(
                 self._prefetch_payload, rid, sender_info, target_device
             )
         except Exception:
@@ -1301,12 +1312,11 @@ class OmniKVTransferManager:
         Raises on failure (payload may be consumed → no sync retry).
         """
         try:
-            on_device = target_device is not None and target_device.type != "cpu"
-            if on_device:
+            if target_device is not None and target_device.type != "cpu":
                 # bg thread doesn't inherit the main thread's current device.
                 torch.accelerator.set_device_index(target_device.index)
                 if self._bg_copy_stream is None:
-                    assert self._prefetch_executor._max_workers == 1
+                    assert cast(ThreadPoolExecutor, self._prefetch_executor)._max_workers == 1
                     self._bg_copy_stream = current_omni_platform.Stream()
                 with current_omni_platform.stream(self._bg_copy_stream):
                     data, size = self.receive_kv_cache_for_request(
@@ -1528,16 +1538,17 @@ class OmniKVTransferManager:
                     ordered_payloads = [received_payloads[key][0] for key, _ in recv_key_pairs]
                     total_size = sum(received_payloads[key][1] for key, _ in recv_key_pairs)
 
+                    payload: dict[str, Any] | None
                     if len(ordered_payloads) == 1:
-                        data = ordered_payloads[0]
+                        payload = ordered_payloads[0]
                     else:
-                        data = merge_received_rank_shards(ordered_payloads, merger=self.kv_payload_merger)
-                    data = slice_received_rank_shard(data, topo, slicer=self.kv_payload_slicer)
+                        payload = merge_received_rank_shards(ordered_payloads, merger=self.kv_payload_merger)
+                    payload = slice_received_rank_shard(payload, topo, slicer=self.kv_payload_slicer)
 
                     needs_clone = bool(deferred_memory)
                     try:
-                        if isinstance(data, dict) and "layer_blocks" in data:
-                            layer_blocks = data["layer_blocks"]
+                        if isinstance(payload, dict) and "layer_blocks" in payload:
+                            layer_blocks = payload["layer_blocks"]
                             cache_lists = [
                                 layer_blocks.get("key_cache", []),
                                 layer_blocks.get("value_cache", []),
@@ -1564,7 +1575,7 @@ class OmniKVTransferManager:
                         elapsed,
                         link_ms,
                     )
-                    return data, total_size
+                    return payload, total_size
 
                 if time.time() - start_time > timeout:
                     logger.error(f"Timeout waiting for KV cache for request {request_id} after {timeout}s")
@@ -1743,7 +1754,7 @@ class OmniKVTransferManager:
         if primary is None:
             return None
 
-        key_cache = _move_to_device(getattr(primary, "key_cache", []) or [], device)
+        key_cache = cast(Iterable[object], _move_to_device(getattr(primary, "key_cache", []) or [], device))
         value_cache = _move_to_device(getattr(primary, "value_cache", []) or [], device)
         if not any(isinstance(t, torch.Tensor) for t in key_cache):
             return None

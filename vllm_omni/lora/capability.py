@@ -417,6 +417,7 @@ _NON_LLM_STAGE = "non-LLM audio/codec/encoder stage without merged-LoRA linear a
 
 DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     # Migrated to SupportsMergedLoRA
+    "Magi2VideoPipeline": _SUPPORTED,
     "QwenImagePipeline": _SUPPORTED,
     "QwenImageDMD2Pipeline": _SUPPORTED,
     "HunyuanImage3ForCausalMM": _SUPPORTED,
@@ -424,8 +425,12 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "TaoMateH3Pipeline": _runtime_only(
         "uses diffusion_lora_fixed_adapter, diffusion_lora_scale_in_epilogue, and custom loader"
     ),
+    "TaoMateR1Pipeline": _runtime_only(
+        "pins the cold and warm banks through diffusion_lora_fixed_banks and uses the TaoMate-H3 loader"
+    ),
     "Flux3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and binding validator"),
     "MiniMaxH3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
+    "RegenerateH3Pipeline": _runtime_only("uses fixed, load-time IC/HyperFlow/Sharp adapter fusion"),
     "MiniMaxH3ModularPipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
     "BagelPipeline": _runtime_only("uses layer-level _create_omni_lora_layer factory; pending spec migration"),
     # Structural / declaration defects named in RFC #10444 §2.3 & §4
@@ -486,6 +491,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "HyNomasModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "HyNomasPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "InternVLAA1Pipeline": _not_capable("VLA action pipeline; no merged-LoRA contract"),
+    "InvokerRenderPipeline": _not_capable("rejects LoRA requests and has no merged-LoRA adapter mapping"),
     "Kandinsky6TI2VAPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "Krea2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "KyutaiAuraPipeline": _not_capable(
@@ -502,6 +508,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "LancePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LingBotWorldCausalDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "LongCatAudioDiT": _not_capable("external LongCat runtime has no merged-LoRA contract"),
     "LongCatImageEditPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "LongCatVideoAvatarPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -518,6 +525,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "OmniVoicePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OvisImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PAN2ModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "PH3ImageModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisH3Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisLTXPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -568,6 +576,10 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     ),
     "MiniCPMO45OmniTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MiniCPMO45Code2Wav": _not_capable(_NON_LLM_STAGE),
+    "MiniCPMO55OmniForConditionalGeneration": _not_capable(
+        "merged LoRA weight loading has not been validated for the MiniCPM-o 5.5 duplex Thinker"
+    ),
+    "MiniCPMO55Code2Wav": _not_capable(_NON_LLM_STAGE),
     # Qwen3-Omni / Qwen2.5-Omni non-thinker stages
     "Qwen3OmniMoeTalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "Qwen3OmniMoeCode2Wav": _not_capable(_NON_LLM_STAGE),
@@ -626,9 +638,6 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "IndexTTS25TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "IndexTTS2S2MelDecoder": _not_capable(_NON_LLM_STAGE),
     "IndexTTS2TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
-    "KimiAudioARStage": _not_capable(_PENDING_AR_MAPPING),
-    "KimiAudioDecoder": _not_capable(_NON_LLM_STAGE),
-    "KimiAudioForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "LayaDecisionModel": _not_capable(_NON_LLM_STAGE),
     "Lfm3AudioForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "Lfm3OmniCode2Wav": _not_capable(_NON_LLM_STAGE),
@@ -658,6 +667,7 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "MingLLMModel": _not_capable(_PENDING_AR_MAPPING),
     "MingTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MiniMaxH3Encoder": _not_capable(_NON_LLM_STAGE),
+    "MiniMaxH3StandaloneEncoder": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3AcousticForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MisoTTSForCausalLM": _not_capable(_PENDING_AR_MAPPING),

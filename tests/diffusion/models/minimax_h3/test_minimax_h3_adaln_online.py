@@ -343,6 +343,7 @@ def test_hwr_warm_hit_initializes_pdd_heads_without_ordinary_sources(tmp_path, m
     class _Rank1Pipeline(torch.nn.Module):
         def __init__(self):
             super().__init__()
+            self.device = torch.device("cpu")
             self._online_adaln = True
             self.model_root = tmp_path
             self.pdd_heads_path = pdd_path
