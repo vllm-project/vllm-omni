@@ -107,7 +107,7 @@ Choose one of the following commands. Both use the same BF16 checkpoint.
 
 ```bash
 cd "/path/to/vllm-omni"
-export MODEL_PATH="/path/to/MAGI-2-Dev"
+export MODEL_PATH="/path/to/MAGI-2"
 
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 VLLM_TARGET_DEVICE=npu \
@@ -148,7 +148,7 @@ the QKV and output projections. Keep `--dtype bfloat16`. RainFusion uses
 
 ```bash
 cd "/path/to/vllm-omni"
-export MODEL_PATH="/path/to/MAGI-2-Dev"
+export MODEL_PATH="/path/to/MAGI-2"
 
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 VLLM_TARGET_DEVICE=npu \

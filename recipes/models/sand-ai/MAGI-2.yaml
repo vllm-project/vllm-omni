@@ -5,7 +5,7 @@ meta:
   provider: "SandAI"
   description: "Generate video with synchronized stereo audio from text, a first frame or ordered references. Edit video and audio with masks using MAGI-2 in vLLM-Omni."
   date_added: "2026-12-26"
-  date_updated: "2026-12-28"
+  date_updated: "2026-12-29"
   tasks: [omni]
   related_recipes: []
   default_hardware: b300
@@ -444,7 +444,7 @@ hardware_notes:
       label: "BF16 offload for Magi2BasePipeline"
   rtx_pro_6000_8x:
     title: "RTX PRO 6000 · NVFP4 with eight resident layers"
-    body: "Start with NVFP4 and Dense attention. In a four-second MAGI-2-Dev first-frame run, Sol-Attn reduced server time from 145.56 s to 84.33 s."
+    body: "Start with NVFP4 and Dense attention. In a four-second MAGI-2 first-frame run, Sol-Attn reduced server time from 145.56 s to 84.33 s."
     link:
       href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#four-second-requests-on-eight-gpus
       label: "Measured server times and Sol-Attn setup"
@@ -454,15 +454,15 @@ notes:
     when:
       hardware: [b300]
       variants: [default]
-    body: "On eight B300 GPUs, MAGI-2-Dev generated a four-second clip in 34.34 s from text and 57.11 s with mixed references."
+    body: "On eight B300 GPUs, MAGI-2 generated a four-second clip in 34.34 s from text and 57.11 s with mixed references."
   - title: "B200 · Dense or Sol-Attn?"
     when:
       hardware: [b200]
-    body: "With resident BF16 experts, Sol-Attn reduced text generation from 31.72 s to 25.12 s in a four-second MAGI-2-Dev run. Use Dense for mixed references (54.48 s versus 79.76 s)."
+    body: "With resident BF16 experts, Sol-Attn reduced text generation from 31.72 s to 25.12 s in a four-second MAGI-2 run. Use Dense for mixed references (54.48 s versus 79.76 s)."
   - title: "H100 and H200 · FP8 with eight resident layers"
     when:
       hardware: [h100, h200]
-    body: "Start with FP8 and keep layer offload enabled. In four-second MAGI-2-Dev text runs, Sol-Attn saved about 11 seconds on both GPUs. Choose Dense for a service that also handles mixed references."
+    body: "Start with FP8 and keep layer offload enabled. In four-second MAGI-2 text runs, Sol-Attn saved about 11 seconds on both GPUs. Choose Dense for a service that also handles mixed references."
   - title: "FlashInfer requirements"
     when:
       variants: [fp8, mxfp8, nvfp4]
@@ -581,7 +581,7 @@ guide: |
   | B300 (Dense only) | 34.34 | 35.08 | 57.11 |
 
   We ran each example once after a one-step warmup on eight GPUs using
-  **MAGI-2-Dev**. Each request used 1280×720, 25 fps, 16 steps and seed 42.
+  [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2). Each request used 1280×720, 25 fps, 16 steps and seed 42.
   The times include generating and saving the MP4. They exclude server
   startup, warmup and download time.
 
