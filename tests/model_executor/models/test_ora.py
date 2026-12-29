@@ -166,6 +166,32 @@ def test_prompt_lists_cameras_state_then_instruction(checkpoint_dir):
     assert content.endswith(";Uncap the pen.")
 
 
+def test_build_prompt_opens_an_action_turn(checkpoint_dir):
+    io = OraPolicyIO(checkpoint_dir)
+    calls = []
+
+    def apply_chat_template(messages, **kwargs):
+        calls.append((messages, kwargs))
+        return "rendered"
+
+    tokenizer = SimpleNamespace(apply_chat_template=apply_chat_template)
+    state = np.zeros(20, dtype=np.float32)
+    images = ["base", "left", "right"]
+    prompt = io.build_prompt(tokenizer, images, state, "Uncap the pen.")
+    assert prompt == {"prompt": "rendered", "multi_modal_data": {"image": images}}
+    ((messages, kwargs),) = calls
+    assert messages == io.build_messages(state, "Uncap the pen.")
+    assert kwargs == {
+        "tokenize": False,
+        "add_generation_prompt": True,
+        "enable_thinking": True,
+        "is_action_generation": True,
+    }
+    for wrong in (images[:2], [*images, "extra"]):
+        with pytest.raises(ValueError, match="3 images"):
+            io.build_prompt(tokenizer, wrong, state, "Uncap the pen.")
+
+
 def test_action_logits_processor_masks_only_opted_in_rows(checkpoint_dir):
     vocab = ACTION_OFFSET + 4096 + 8
     req_states = LogitsProcRequestState(
@@ -182,6 +208,8 @@ def test_action_logits_processor_masks_only_opted_in_rows(checkpoint_dir):
     )
     assert processor.add_request(1, SamplingParams(max_tokens=5, extra_args={ACTION_TURN_ARG: True}))
     assert not processor.add_request(3, SamplingParams())
+    with pytest.raises(ValueError, match="max_tokens=5"):
+        processor.add_request(2, SamplingParams(max_tokens=16, extra_args={ACTION_TURN_ARG: True}))
     processor.apply_staged_writes()
     logits = torch.randn(2, vocab)
     original = logits.clone()

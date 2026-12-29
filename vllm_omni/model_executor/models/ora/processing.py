@@ -11,11 +11,24 @@ from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image
+from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
 from .action_decoder import OraActionDecoder
-from .action_logits import ACTION_TURN_TOKENS, action_token_window
 
 CAMERA_KEYS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+ACTION_TURN_TOKENS = 5
+
+
+def action_token_window(model: str | Path, revision: str | None = None) -> tuple[int, int]:
+    """``[start, end)`` of the action token ids, from a local checkpoint or a Hub repo id."""
+    config = get_hf_file_to_dict("action_config.json", model, revision)
+    if config is None:
+        raise ValueError(f"{model} has no action_config.json; it is not an Ora checkpoint")
+    if config["action_tokenizer"]["expected_n_tokens"] != ACTION_TURN_TOKENS:
+        raise ValueError(f"Ora action turns are {ACTION_TURN_TOKENS} tokens; {model} declares another length")
+    layout = config["token_layout"]
+    start = layout["action_token_offset"]
+    return start, start + layout["action_token_count"]
 
 
 class OraPolicyIO:
