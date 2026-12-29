@@ -28,13 +28,19 @@ This folder provides a unified CLI script for image-to-video generation using vL
 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v` | 480 x 832 | 121 | 50 | 6.0 | Around 100 GiB at default settings; the example enables `--enable-cpu-offload` + VAE tiling/slicing to fit an 80 GiB card |
 | `Lightricks/LTX-2` | 512 x 768 | 121 | 40 | video 3.0 / audio 7.0 | Memory use depends on frame count and tensor parallelism |
 | `sand-ai/MAGI-2-preview` | 512 x 896 | 125 | 100 | Model-fixed | Native four-GPU TP/SP; resident SP4 default; DLO available |
+| [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) | 720 x 1280 | 250 | 16 | Model-fixed | Eight B300s with a resident transformer |
 | `Efficient-Large-Model/SANA-Video_2B_480p_diffusers` | 480 x 832 | 81 | 50 | 6.0 | Native `SanaImageToVideoPipeline`; Wan VAE |
 | `Efficient-Large-Model/SANA-Video_2B_720p_diffusers` | 704 x 1280 | 81 | 50 | 6.0 | Native `SanaImageToVideoPipeline`; LTX-2 Video VAE |
 | `kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers` | 480 x 864 | 125 | 50 | 5.0 | ~75 GiB reserved (H100, CPU offload); public Hub repo |
 
+MAGI-2 defaults to 720p and 25 fps. Use
+`--fps 12.5 --extra-body '{"resolution":"540p"}'` for 896×512 at 12.5 fps.
+See the [MAGI-2 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#offline-generation)
+for first-frame and mixed-reference examples with stereo audio.
+
 MAGI-2 native Preview setup, four-GPU topology and DLO choices, I2VA commands,
 and eight-GPU validation status are documented in the
-[`MAGI-2 Preview L20X recipe`](../../../recipes/SandAI/MAGI-2-preview-L20X.md).
+[`MAGI-2 Preview L20X recipe`](../../../recipes/SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md).
 
 !!! info
     Peak VRAM: based on basic single-card usage, batch size = 1, without any acceleration/optimization features. Some model weights cannot fit into one card with 80 GiB VRAM, which may need to use CPU offloading.
@@ -146,7 +152,7 @@ python image_to_video.py \
 | `--boundary-ratio` | float | `0.875` | Boundary split ratio for two-stage MoE models |
 | `--flow-shift` | float | `5.0` | Scheduler flow shift (5.0 for 720p, 12.0 for 480p) |
 | `--sample-solver` | str | `unipc` | Wan2.2 sampling solver (`unipc` or `euler` for Lightning/Distill) |
-| `--fps` | int | `None` | Frames per second for the saved MP4 |
+| `--fps` | float | `None` | Frames per second for the saved MP4. MAGI-2 also uses this rate for generation. |
 | `--frame-rate` | float | `None` | Generation frame rate for pipelines that require it (e.g., LTX2) |
 | `--output` | str | `i2v_output.mp4` | Path to save the generated video |
 | `--vae-use-slicing` | flag | off | Enable VAE slicing for memory optimization |
@@ -365,8 +371,6 @@ Key arguments:
 - `--use-hsdp`: Enable Hybrid Sharded Data Parallel to shard model weights across GPUs.
 - `--hsdp-shard-size`: Number of GPUs to shard model weights across within each replica group. -1 (default) auto-calculates as world_size / replicate_size.
 - `--hsdp-replicate-size`: Number of replica groups for HSDP. Each replica holds a full sharded copy. Default 1 means pure sharding (no replication).
-
-
 
 > ℹ️ If you encounter OOM errors, try using `--vae-use-slicing` and `--vae-use-tiling` to reduce memory usage.
 

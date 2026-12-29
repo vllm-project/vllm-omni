@@ -300,6 +300,7 @@ def test_native_text_tpot_only_accepts_positive_finished_metric(
     monkeypatch.setattr(VLLMOutputProcessor, "_update_stats_from_finished", lambda *args, **kwargs: None)
     processor = object.__new__(MultimodalOutputProcessor)
     processor._native_text_metrics_by_request = {"r": {"vllm_tpot_ms": 19.0}}
+    processor.lora_states = LoRARequestStates()
     state = _make_state(RequestOutputKind.DELTA)
     iteration_stats = MagicMock()
     iteration_stats.finished_requests = [
@@ -1704,6 +1705,7 @@ def _abort_processor_with_parent(child_ids: list[str]):
     processor.parent_requests = {}
     processor._native_text_metrics_by_request = {}
     processor.lora_states = SimpleNamespace(request_finished=lambda *_args, **_kwargs: None)
+    processor.admission_stats = None
     parent = SimpleNamespace(request_id="parent", child_requests=set(child_ids))
     processor.parent_requests["parent"] = parent
     for child_id in child_ids:

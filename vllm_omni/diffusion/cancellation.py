@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Cooperative cancellation for local, full-forward diffusion workers.
+"""Cooperative cancellation for diffusion requests and scheduler ticks.
 
 The engine owns each signal until the worker has returned. Unlike an executor
 RPC, writing the signal does not wait behind the forward being cancelled.
@@ -121,7 +121,7 @@ class RayRequestCancellationRegistry:
 
 class _CancellationFlag(Protocol):
     @property
-    def buf(self) -> object: ...
+    def buf(self) -> memoryview | _ByteFlag: ...
 
     def close(self) -> None: ...
 

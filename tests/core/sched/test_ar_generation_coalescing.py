@@ -574,9 +574,19 @@ def test_real_upstream_empty_step_preserves_tokens_and_emits_finished_ids(monkey
     s.defer_block_free = False
     s.connector = s.aux_output_connector = s.ec_connector = None
     s.needs_kv_cache_zeroing = False
+    # Encoder-only multimodal stages admit external encoder cache hits after
+    # local compute is exhausted (upstream f6731bff0); this generate stage is
+    # not encoder-only, which is what Scheduler.__init__ derives from the model.
+    s.is_mm_encoder_only = False
+    # Cross-DP prefill hold (upstream 5fc22b6b6): None is what Scheduler.__init__
+    # leaves when scheduler_config.enable_prefill_hold is off.
+    s.prefill_hold = None
     cache = mocker.Mock(spec=KVCacheManager)
     cache.take_boundary_state_offloads.return_value = {}
     cache.take_kv_cache_block_copies.return_value = ([], [])
+    # Detached Mamba prefill checkpoints (upstream 436f5d674); the real manager
+    # returns empty containers when no Mamba group has a pending checkpoint.
+    cache.take_mamba_prefill_checkpoints.return_value = ({}, [])
     cache.take_new_block_ids.return_value = []
     s.kv_cache_manager = cache
     encoder = mocker.Mock(spec=EncoderCacheManager)

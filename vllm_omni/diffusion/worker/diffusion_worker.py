@@ -275,12 +275,12 @@ def _force_cutlass_fp8_linear_kernel(quant_config: object | None) -> Iterator[No
         from vllm.platforms import current_platform
 
         if current_platform.is_cuda() and current_platform.has_device_capability(89):
-            from vllm.model_executor.kernels.linear import CutlassFP8ScaledMMLinearKernel
+            from vllm.model_executor.kernels.linear.fp8 import CutlassFp8LinearKernel
 
             original_init_fp8_linear_kernel = vllm_modelopt.init_fp8_linear_kernel
 
             def init_fp8_linear_kernel_with_cutlass(*args: Any, **kwargs: Any) -> Any:
-                kwargs.setdefault("force_kernel", CutlassFP8ScaledMMLinearKernel)
+                kwargs.setdefault("force_kernel", CutlassFp8LinearKernel)
                 return original_init_fp8_linear_kernel(*args, **kwargs)
 
             vllm_modelopt.init_fp8_linear_kernel = init_fp8_linear_kernel_with_cutlass
@@ -1663,6 +1663,9 @@ class DiffusionWorker:
         Args:
             level: Sleep level. Level 1 offloads weights, level 2 also saves buffers.
         """
+        backend = getattr(getattr(self, "model_runner", None), "offload_backend", None)
+        if getattr(backend, "retains_resident_storage", False) is True:
+            raise ValueError("Cannot sleep while DLO retains resident layers")
         progress = getattr(getattr(self, "model_runner", None), "_kv_receive_progress", None)
         if progress is not None and progress.submitted:
             raise RuntimeError("Cannot sleep with live native KV prefetch reservations; finish requests first")
