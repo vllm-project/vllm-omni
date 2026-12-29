@@ -61,7 +61,7 @@ class Yue2ModelState(OmniModelState):
     _paged_layers: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     _kv_ready_events: list[torch.cuda.Event] | None = None
 
-    def after_execute_model(self, output: SchedulerOutput, caches: dict[str, torch.Tensor]) -> None:
+    def post_execute_model(self, output: SchedulerOutput, caches: dict[str, torch.Tensor]) -> None:
         """Bind pages after AR writes and submit completed semantic sequences for synthesis."""
         if not isinstance(output, Yue2SchedulerOutput):
             return

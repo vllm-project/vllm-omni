@@ -338,9 +338,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
             if callable(flush_pending_metadata):
                 flush_pending_metadata(state.input_batch.req_ids)
         if not dummy_run and not is_profile:
-            after_execute_model = getattr(type(self.model_state), "after_execute_model", None)
-            if after_execute_model is not None:
-                after_execute_model(self.model_state, scheduler_output, self.kv_caches_by_layer)
+            post_execute_model = getattr(type(self.model_state), "post_execute_model", None)
+            if post_execute_model is not None:
+                post_execute_model(self.model_state, scheduler_output, self.kv_caches_by_layer)
         if not dummy_run and isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput)):
             output = self._finalize_runner_output(output, idle=not scheduler_output.total_num_scheduled_tokens)
         return output

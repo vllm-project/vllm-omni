@@ -41,7 +41,7 @@ def test_unused_ar_binding_is_retired_when_private_synthesis_starts(state, mocke
     request = mocker.Mock(first_chunk_kv=None, finished=False)
     state.model._states = {"song": request}
     state.model.acoustic_retired = set()
-    state.after_execute_model(output, {})
+    state.post_execute_model(output, {})
     assert state.model.acoustic_retired == {"song"}
     state.model.submit_acoustic.assert_called_once_with(request, [CODEC_OFFSET], False)
 
@@ -303,7 +303,7 @@ def test_idle_execution_polls_audio_without_a_sampling_step(state, mocker, dummy
     runner.execute_model_state = None
     if not dummy:
         runner.kv_caches_by_layer = {"layer": torch.empty(0)}
-    after_execute = mocker.spy(Yue2ModelState, "after_execute_model")
+    post_execute = mocker.spy(Yue2ModelState, "post_execute_model")
 
     def poll_audio(*, report_progress):
         assert torch.is_inference_mode_enabled() and report_progress
@@ -318,9 +318,9 @@ def test_idle_execution_polls_audio_without_a_sampling_step(state, mocker, dummy
     if dummy:
         assert result is output
         runner.model.poll_audio.assert_not_called()
-        after_execute.assert_not_called()
+        post_execute.assert_not_called()
     else:
-        after_execute.assert_called_once_with(state, schedule, runner.kv_caches_by_layer)
+        post_execute.assert_called_once_with(state, schedule, runner.kv_caches_by_layer)
         assert result.acoustic_ready["song"]["audio"].shape == (2, 8)
 
 
@@ -361,7 +361,7 @@ def test_paged_handoff_falls_back_when_cuda_flash_attention_is_unavailable(monke
         acoustic_tails={"song": ([1, 2], False)},
     )
 
-    state.after_execute_model(output, {"layer": mocker.Mock(is_cuda=True)})
+    state.post_execute_model(output, {"layer": mocker.Mock(is_cuda=True)})
     assert song.first_chunk_kv is None
     assert state.model.acoustic_retired == {"song"}
     state.model.submit_acoustic.assert_called_once_with(song, [1, 2], False)
