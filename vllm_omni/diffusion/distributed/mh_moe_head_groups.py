@@ -767,7 +767,7 @@ def enable_cross_card_experts(od_config: Any, model: nn.Module) -> None:
     layout = get_head_group_layout()
     processes = get_head_group_processes()
     if layout is None or processes is None:
-        return  # prepare_cross_card_context fell back to the native path
+        return
     overlap_layers = getattr(od_config, "mh_moe_prefetch_overlap_layers", 0)
     GatherScheduler(layout, processes, overlap_layers=overlap_layers).install(model)
 

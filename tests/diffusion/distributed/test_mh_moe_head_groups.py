@@ -118,7 +118,7 @@ def test_resolve_layout_invalid(kwargs: dict, reason: str) -> None:
 def test_resolve_layout_invalid_error_lists_valid_values() -> None:
     """Error message must list valid candidates for quick remediation."""
     with pytest.raises(ValueError) as exc_info:
-        mhg.resolve_layout(12, 256, 8, 3)  # 3 doesn't divide 8
+        mhg.resolve_layout(12, 256, 8, 3)
     msg = str(exc_info.value)
     assert "Valid values" in msg
     assert "4" in msg and "2" in msg and "1" in msg
@@ -174,7 +174,7 @@ def test_prepare_falls_back_when_p_equals_one() -> None:
     mhg._moe_ep_group = None
     mhg._head_group_processes = None
     mhg.prepare_cross_card_context(_mock_od_config(8), 8, 256)
-    assert mhg.get_head_group_layout() is None  # context not set → native path
+    assert mhg.get_head_group_layout() is None
 
 
 def test_prepare_rejects_tp_greater_than_one() -> None:
@@ -304,8 +304,8 @@ def test_layout_g1_8_cards() -> None:
     layout = mhg.resolve_layout(12, 256, 8, 1)
     assert layout.heads_per_group == 12
     assert layout.cards_per_group == 8
-    assert layout.exchange_group_ranks(0) == (0,)  # single-member exchange groups
-    assert layout.gather_group_ranks(0) == tuple(range(8))  # all in 1 gather group
+    assert layout.exchange_group_ranks(0) == (0,)
+    assert layout.gather_group_ranks(0) == tuple(range(8))
 
 
 def test_layout_8_heads_8_cards_all_valid_g() -> None:
@@ -314,7 +314,7 @@ def test_layout_8_heads_8_cards_all_valid_g() -> None:
         layout = mhg.resolve_layout(8, 256, 8, G)
         assert layout.cards_per_group == expected_p
         assert layout.heads_per_group == expected_h
-        assert layout.experts_per_card == 256  # always H*E/W regardless of G
+        assert layout.experts_per_card == 256
 
 
 def test_gather_slot_state_machine() -> None:
@@ -438,7 +438,7 @@ def _make_scheduler(monkeypatch: pytest.MonkeyPatch) -> mhg.GatherScheduler:
 
 
 def test_scheduler_rejects_native_degenerate_layout() -> None:
-    layout = mhg.resolve_layout(4, 2, 4, 4)  # P=1
+    layout = mhg.resolve_layout(4, 2, 4, 4)
     with pytest.raises(ValueError, match="cards_per_group"):
         mhg.GatherScheduler(layout, mhg.HeadGroupProcesses(None, None))
 

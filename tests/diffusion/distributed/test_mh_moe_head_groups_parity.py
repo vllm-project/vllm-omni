@@ -30,7 +30,7 @@ from vllm_omni.platforms import current_omni_platform
 
 _WORLD_SIZE = 4
 _NUM_MOE_HEADS = 4
-_EXPERTS_PER_HEAD = 3  # unsharded rows 6, rows per card 3: the cut crosses head 1.
+_EXPERTS_PER_HEAD = 3
 _HEAD_DIM = 3
 _EXPERT_DIM = 5
 _TOKENS = 8
