@@ -60,9 +60,9 @@ def validate_qwen3_omni_speculative_stages(
         )
     if talker_spec_val is not None and talker_stage is not None:
         method = (
-            talker_spec_val.get("method")
+            talker_spec_val.get("custom_method") or talker_spec_val.get("method")
             if isinstance(talker_spec_val, Mapping)
-            else getattr(talker_spec_val, "method", None)
+            else getattr(talker_spec_val, "custom_method", None) or getattr(talker_spec_val, "method", None)
         )
         if method == "qwen3_omni_talker_ngram":
             yaml_extras = getattr(talker_stage, "yaml_extras", None)

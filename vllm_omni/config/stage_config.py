@@ -1618,7 +1618,11 @@ def resolve_stage_speculative_request_validators(
             continue
         speculator_cfg = getattr(spec_cfg, "speculator_config", None)
         if speculator_cfg is None:
-            method = spec_cfg.get("method") if isinstance(spec_cfg, Mapping) else getattr(spec_cfg, "method", None)
+            method = (
+                spec_cfg.get("custom_method") or spec_cfg.get("method")
+                if isinstance(spec_cfg, Mapping)
+                else getattr(spec_cfg, "custom_method", None) or getattr(spec_cfg, "method", None)
+            )
             if isinstance(method, str) and method:
                 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
                     get_custom_speculator_config_class,

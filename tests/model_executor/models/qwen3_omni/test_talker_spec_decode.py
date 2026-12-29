@@ -73,7 +73,8 @@ class _FakeTalkerConfig:
 
 @dataclass
 class _FakeSpecConfig:
-    method: str = QWEN3_OMNI_TALKER_SPEC_METHOD
+    method: str | None = QWEN3_OMNI_TALKER_SPEC_METHOD
+    custom_method: str | None = None
     num_speculative_tokens: int = 3
     prompt_lookup_min: int | None = 1
     prompt_lookup_max: int | None = 3
@@ -1550,6 +1551,57 @@ def test_t10b_talker_spec_deploy_yaml_merges_and_validates(platform: str | None)
     bad_stage1.default_sampling_params["temperature"] = 0.9
     with pytest.raises(ValueError, match="temperature=0.0"):
         merge_pipeline_deploy(QWEN3_OMNI_PIPELINE, bad_deploy)
+
+
+def test_t10b_real_speculative_config_from_yaml_constructs_talker_speculator():
+    from vllm.config import SpeculativeConfig
+
+    import vllm_omni.engine.arg_utils  # noqa: F401 - registers custom speculator config
+
+    deploy_path = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy" / "qwen3_omni_moe_talker_spec.yaml"
+    stages = merge_pipeline_deploy(QWEN3_OMNI_PIPELINE, load_deploy_config(deploy_path))
+    talker = next(stage for stage in stages if stage.model_stage == "talker")
+    spec_dict = dict(talker.yaml_engine_args["speculative_config"])
+
+    real_spec_cfg = SpeculativeConfig(**spec_dict)
+    assert getattr(real_spec_cfg, "custom_method", None) == QWEN3_OMNI_TALKER_SPEC_METHOD
+    assert real_spec_cfg.method is None
+    vllm_cfg = _FakeVllmConfig(
+        model_config=_FakeModelConfig(
+            async_chunk=bool(talker.yaml_engine_args["async_chunk"]),
+            session_mode=talker.session_mode,
+            subtalker_sampling_params=talker.yaml_engine_args["subtalker_sampling_params"],
+            stage_connector_config=talker.yaml_engine_args.get("stage_connector_config"),
+        ),
+        scheduler_config=_FakeSchedulerConfig(async_scheduling=bool(talker.yaml_engine_args["async_scheduling"])),
+        cache_config=_FakeCacheConfig(enable_prefix_caching=bool(talker.yaml_engine_args["enable_prefix_caching"])),
+        speculative_config=real_spec_cfg,
+    )
+    speculator = Qwen3OmniTalkerSpeculator(vllm_cfg, torch.device("cpu"))
+    assert isinstance(speculator, Qwen3OmniTalkerSpeculator)
+    assert speculator.vllm_config is vllm_cfg
+    assert resolve_stage_speculative_request_validators(stage_vllm_configs=[vllm_cfg]) == (
+        validate_talker_spec_request,
+    )
+
+    # Also verify custom_method-only shape directly on _FakeSpecConfig.
+    custom_only_cfg = _FakeVllmConfig(
+        speculative_config=_FakeSpecConfig(method=None, custom_method=QWEN3_OMNI_TALKER_SPEC_METHOD)
+    )
+    speculator_custom = Qwen3OmniTalkerSpeculator(custom_only_cfg, torch.device("cpu"))
+    assert isinstance(speculator_custom, Qwen3OmniTalkerSpeculator)
+    assert resolve_stage_speculative_request_validators(stage_vllm_configs=[custom_only_cfg]) == (
+        validate_talker_spec_request,
+    )
+
+    for bad_method, bad_custom, expected_msg in [
+        ("mtp", None, "method='mtp'"),
+        ("ngram", None, "Unsupported Qwen3-Omni Talker"),
+        (None, "unknown_custom_method", "Unsupported Qwen3-Omni Talker"),
+    ]:
+        bad_cfg = _FakeVllmConfig(speculative_config=_FakeSpecConfig(method=bad_method, custom_method=bad_custom))
+        with pytest.raises(ValueError, match=expected_msg):
+            Qwen3OmniTalkerSpeculator(bad_cfg, torch.device("cpu"))
 
 
 def test_t10c_real_draft_tokens_handler_mixed_placeholder_negative_one_batch():

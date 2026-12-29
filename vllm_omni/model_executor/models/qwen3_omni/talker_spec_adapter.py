@@ -227,7 +227,7 @@ def validate_talker_spec_stage_config(vllm_config: VllmConfig) -> None:
     spec_config = getattr(vllm_config, "speculative_config", None)
     if spec_config is None:
         return
-    method = getattr(spec_config, "method", None)
+    method = getattr(spec_config, "custom_method", None) or getattr(spec_config, "method", None)
     if method == "mtp":
         raise ValueError(
             "Qwen3-Omni Talker speculative decoding must not use method='mtp'; "
