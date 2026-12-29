@@ -10,6 +10,9 @@ from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
 
 MODEL = "BreezeBlue/Breeze-TTS-2"
+REFERENCE_TEXT = (
+    "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you."
+)
 
 pytestmark = [
     pytest.mark.slow,
@@ -96,7 +99,7 @@ def test_reference_cloning_and_direction(omni_server, online_client, run_level, 
             "input": "Please read this sentence clearly and naturally.",
             "instructions": "Keep the reference voice. Speak gently and calmly.",
             "ref_audio": get_asset_path("qwen3_tts/clone_2.wav", as_data_url=True),
-            "ref_text": "Okay. Yeah. I resent you. I love you. I respect you. But you know what? You blew it! And thanks to you.",
+            "ref_text": REFERENCE_TEXT,
             "task_type": "Base",
             "extra_params": {"guidance_scale": guidance_scale},
             "transcript_language": "en",
@@ -106,4 +109,37 @@ def test_reference_cloning_and_direction(omni_server, online_client, run_level, 
             "seed": 42,
             "max_new_tokens": 8 if run_level == "core_model" else 250,
         }
+    )
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+def test_uploaded_voice_is_reused_until_deleted(omni_server, online_client, run_level) -> None:
+    voice = "breeze_e2e_voice"
+    recording = get_asset_path("qwen3_tts/clone_2.wav")
+    speech = {"model": omni_server.model, "voice": voice}
+    online_client.send_audio_voices_create_http_request(
+        {
+            "files": {"audio_sample": (recording.name, recording.read_bytes(), "audio/wav")},
+            "data": {"name": voice, "consent": "breeze-e2e-test", "ref_text": REFERENCE_TEXT},
+        }
+    )
+    try:
+        for text in ("The first sentence uses the uploaded voice.", "The second sentence uses the same voice again."):
+            online_client.send_audio_speech_request(
+                {
+                    **speech,
+                    "input": text,
+                    "transcript_language": "en",
+                    "transcript_escalation_model": "large-v3",
+                    "response_format": "wav",
+                    "sample_rate": 24000,
+                    "min_audio_bytes": 24000,
+                    "seed": 42,
+                    "max_new_tokens": 8 if run_level == "core_model" else 250,
+                }
+            )
+    finally:
+        online_client.send_audio_voices_delete_http_request({"name": voice})
+    online_client.send_audio_speech_http_request(
+        {"json": {**speech, "input": "This voice is gone."}}, err_code=400, err_message="Unknown voice"
     )

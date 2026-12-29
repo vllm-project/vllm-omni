@@ -2,10 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU contracts for Breeze's decode-only embedding preprocessing."""
 
+from dataclasses import dataclass
+
 import pytest
 import torch
 
 from tests.model_executor.models.breeze_tts_2_helpers import _decode_info, _embedding_talker
+from vllm_omni.model_executor.models.breeze_tts_2 import modeling_breeze
+from vllm_omni.model_executor.models.breeze_tts_2.reference_encoder import BreezeReferenceEncoder
+from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import BreezeTextEncoderGraph
+from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -89,3 +95,73 @@ def test_decode_batch_rejects_invalid_request_state(invalid):
         info["_omni_is_prefill"] = True
     with pytest.raises(ValueError, match="Breeze decode"):
         model.preprocess_decode_batch(input_ids=ids, req_infos=[info])
+
+
+@dataclass
+class _CodecConfig:
+    codebook_eos_token_id: int
+
+
+def _clone_info(request_id, *, voice=None, created_at=1, reference_ids=(1, 2), target_ids=(3,)):
+    conditioning = {
+        "role": "cond",
+        "guidance_scale": 1.0,
+        "target_ids": list(target_ids),
+        "reference_ids": list(reference_ids),
+        "reference_frames": 2,
+    }
+    if voice is not None:
+        conditioning.update(voice_name=voice, voice_created_at=created_at)
+    return {
+        "global_request_id": [request_id],
+        "breeze_prompt": conditioning,
+        "reference_waveform": torch.ones(3840),
+    }
+
+
+@pytest.fixture
+def cloning_talker(mocker):
+    model = _embedding_talker(torch.float32)
+    model.config = _CodecConfig(codebook_eos_token_id=0)
+    graph = mocker.Mock(spec=BreezeTextEncoderGraph)
+    graph.run_batch.side_effect = lambda prompts: [ids.float()[:, None].expand(-1, 8) for ids in prompts]
+    model._text_graphs = {(batch, 32): graph for batch in range(1, 9)}
+    encoder = mocker.Mock(spec=BreezeReferenceEncoder)
+    encoder.encode_batch.side_effect = lambda waves, frames: [
+        torch.ones(count, 16, dtype=torch.long) for count in frames
+    ]
+    object.__setattr__(model, "reference_encoder", encoder)
+    mocker.patch.object(modeling_breeze, "get_speaker_cache", return_value=SpeakerEmbeddingCache(max_bytes=1 << 20))
+    return model, encoder.encode_batch
+
+
+def _prefill(model, *infos):
+    buffers = {info["global_request_id"][0]: info for info in infos}
+    model.preprocess_batch(req_ids=list(buffers), model_intermediate_buffer=buffers, device=torch.device("cpu"))
+    return [info["breeze_prepared"]["embeds"] for info in infos]
+
+
+def test_uploaded_voice_is_encoded_once_and_matches_an_inline_reference(cloning_talker):
+    model, encode = cloning_talker
+    (inline,) = _prefill(model, _clone_info("inline"))
+    first, second = _prefill(model, _clone_info("a", voice="clara"), _clone_info("b", voice="clara"))
+    assert encode.call_count == 2 and len(encode.call_args.args[0]) == 1
+    (later,) = _prefill(model, _clone_info("c", voice="clara"))
+    assert encode.call_count == 2
+    for embeds in (first, second, later):
+        torch.testing.assert_close(embeds, inline, rtol=0, atol=0)
+
+
+def test_replaced_upload_or_transcript_is_encoded_again(cloning_talker):
+    model, encode = cloning_talker
+    _prefill(model, _clone_info("a", voice="clara"))
+    _prefill(model, _clone_info("b", voice="clara", created_at=2))
+    _prefill(model, _clone_info("c", voice="clara", created_at=2, reference_ids=(4, 5, 6)))
+    assert encode.call_count == 3
+
+
+def test_inline_references_are_not_cached(cloning_talker):
+    model, encode = cloning_talker
+    _prefill(model, _clone_info("a"))
+    _prefill(model, _clone_info("b"))
+    assert encode.call_count == 2

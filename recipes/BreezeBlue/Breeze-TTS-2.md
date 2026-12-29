@@ -50,6 +50,9 @@ curl --fail http://127.0.0.1:8091/v1/audio/speech \
 
 The `voice` field selects a speaker tag, such as `S0` or `[S0]`; omitting it
 uses `[S0]`. These are checkpoint prompt tags, not a catalog of named voices.
+Any other name must be an uploaded voice; unknown names, including lowercase
+tags and voice names from other models, are rejected. A speaker tag always wins
+over an upload with the same name.
 Omitting `instructions` uses `Speak clearly and naturally.`. An explicitly
 empty instruction remains empty. Vocal-event tokens, including `(laughs)`
 and `[笑]`, are passed to the checkpoint unchanged.
@@ -73,6 +76,33 @@ format, duration and local-file access restrictions apply.
   "seed": 42
 }
 ```
+
+To reuse one recording, upload it once with its transcript, then send its name
+as `voice`:
+
+```bash
+curl --fail http://127.0.0.1:8091/v1/audio/voices \
+  -F audio_sample=@reference.wav \
+  -F name=clara \
+  -F consent=consent-record-id \
+  -F "ref_text=Exact transcript of the recording."
+
+curl --fail http://127.0.0.1:8091/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "BreezeBlue/Breeze-TTS-2", "input": "Hello again.", "voice": "clara"}' \
+  --output speech.wav
+```
+
+The API server keeps the voice's 24 kHz recording, and stage 0 its encoded
+transcript and audio, in their speaker caches in host memory. Later requests
+skip decoding, resampling and reference encoding. `speaker_max_bytes` in
+`speech_cache` limits the API server's cache. A different `ref_text` is encoded
+again. Inline `ref_audio` is encoded for every request.
+
+After a voice is deleted or uploaded again, no new request can use the old
+recording. Its 24 kHz copy is dropped at once, but the decoded original in the
+API server's resolve cache and the encoded reference in stage 0 stay in memory
+until they are evicted or the server restarts.
 
 Use `guidance_scale: 1.0` with the default instruction for ordinary cloning.
 Reference audio plus a delivery instruction and CFG provides Voice Direction.
@@ -241,7 +271,7 @@ Defaults now use a 2048-token context and temperature 0.9; set temperature
 to zero explicitly when comparing greedy generation with the earlier runtime.
 
 The supported execution scope is one CUDA GPU, TP=1, PP=1 and unquantized
-released weights. Named voices, speaker embeddings, dual CFG and multiple
+released weights. Built-in named voices, speaker embeddings, dual CFG and multiple
 reference recordings are not supported. The original public fast runtime
 also does not expose dual CFG.
 
