@@ -308,8 +308,10 @@ Because the default NPU profile sets `codec_graph_batch_sizes: []` under
 inheriting `qwen3_omni_moe.yaml` should also specify `codec_graph_batch_sizes`
 (for example `[2, 4, 8]`) in that same `extra` mapping to capture batched
 incremental graphs instead of serializing multi-row batches at batch size 1;
-windowed fallback graphs remain captured alongside incremental graphs on
-stage 2. The default NPU deployment keeps `codec_chunk_ramp` and windowed
+leaving it empty also causes `plan_code2wav_graph_shapes()` to capture up to
+all 32 windowed fallback graphs (up to 30 rows at 50 frames), adding HBM
+pressure on shared device 2. Windowed fallback graphs remain captured
+alongside incremental graphs on stage 2. The default NPU deployment keeps `codec_chunk_ramp` and windowed
 decoding unchanged. During warmup, NPU `CodecStream` prepares the Code2Wav
 ACLNN runtime, captures per-batch `NPUGraph` pairs for first and steady chunks
 on a dedicated capture stream and graph pool, clears dummy warmup state
