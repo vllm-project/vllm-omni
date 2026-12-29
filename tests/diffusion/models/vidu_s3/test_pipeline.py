@@ -852,6 +852,7 @@ def test_ascend_avatar_refine_window_collective_failure_raises_distributed_error
         if failure_stage == "refiner"
         else torch.zeros(1, 16, 2, 2, 2)
     )
+
     def fake_decode(_lat, *, transport_guard=None):
         if failure_stage == "decode":
             guard = transport_guard() if transport_guard is not None else nullcontext()
