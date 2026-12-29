@@ -74,6 +74,7 @@ def _make_state(max_num_reqs=4, has_preprocess=False, has_postprocess=False, hav
     model.get_mtp_sampling_overrides = None
     model.get_mtp_seed = lambda params: (getattr(params, "extra_args", None) or {}).get("test_seed")
     model.preprocess_batch_mrv2 = None
+    model.prepare_positions_mrv2 = None
     model.preprocess_prefill_rows_mrv2 = None
     model.preprocess_prefill_updates_owned = False
     model.preprocess_decode_batch_mrv2 = None
@@ -2131,3 +2132,79 @@ def test_non_npu_eager_mtp_keeps_per_step_generators_with_uniform_buffer(monkeyp
         mtp_state._mtp_forward(order, torch.tensor([101, 202]), torch.zeros(2, 3), torch.zeros(2, 3), torch.zeros(2, 3))
     mtp_state._prepare_mtp_sample_uniforms.assert_not_called()
     torch.testing.assert_close(mtp_state._mtp_sample_uniforms, torch.full((2, 2, 4), 0.25))
+
+
+def test_positions_updated_before_graph_replay_and_padding_untouched():
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import apply_canvas_positions
+
+    state = _make_state(has_preprocess=True)
+    _fill_buffers(state, "first", "second")
+    state.model.prepare_positions_mrv2 = apply_canvas_positions
+    block = torch.tensor([[11], [12], [13]])
+    positions = torch.full((3, 4), -1)
+    batch = _DummyInputBatch([1, 0], num_computed_tokens_cpu=[8, 4])
+    buffers = state.intermediate_buffer.gather(batch)
+    inputs = {
+        "input_ids": torch.tensor([1, 2]),
+        "inputs_embeds": torch.zeros(2, 4),
+        "positions": positions,
+        "seq_token_counts": [1, 1],
+        "model_intermediate_buffer": buffers,
+    }
+
+    def preprocess(ids, embeds, **info):
+        return ids, embeds, {"canvas_positions": block + (5 if info["req_id"] == "second" else 0)}
+
+    state.model.preprocess = preprocess
+    for offset in (0, 1):
+        block.add_(offset)
+        state.run_preprocess(batch, inputs, SimpleNamespace(prompt_len=np.array([4, 8]), num_computed_tokens=None))
+        assert inputs["positions"].data_ptr() == positions.data_ptr()
+        torch.testing.assert_close(positions[:, :2], torch.cat([block + 5, block], dim=1))
+        assert (positions[:, 2:] == -1).all()
+        assert all("canvas_positions" not in row for row in buffers)
+
+
+def test_positions_updated_after_preprocess_batch_mrv2_on_mixed_batch():
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import apply_canvas_positions
+
+    state = _make_state(has_preprocess=True)
+    _fill_buffers(state, "first", "second")
+    state.model.prepare_positions_mrv2 = apply_canvas_positions
+    batched_reqs: list[str] = []
+
+    def preprocess_batch(*, req_infos, device):
+        for info in req_infos:
+            batched_reqs.append(info["req_id"])
+            info["batched"] = True
+
+    state.model.preprocess_batch_mrv2 = preprocess_batch
+    positions = torch.full((3, 5), -1)
+    batch = _DummyInputBatch([1, 0], num_computed_tokens_cpu=[2, 4])
+    batch.num_scheduled_tokens = [2, 1]
+    batch.query_start_loc_np = [0, 2]
+    buffers = state.intermediate_buffer.gather(batch)
+    inputs = {
+        "input_ids": torch.tensor([1, 2, 3]),
+        "inputs_embeds": torch.zeros(3, 4),
+        "positions": positions,
+        "seq_token_counts": [2, 1],
+        "model_intermediate_buffer": buffers,
+    }
+    prefill_pos = torch.tensor([[10, 11], [20, 21], [30, 31]])
+    decode_pos = torch.tensor([[40], [50], [60]])
+
+    def preprocess(ids, embeds, **info):
+        if info["req_id"] == "second":
+            assert info.get("batched") is True
+            return ids, embeds, {"canvas_positions": prefill_pos}
+        assert "batched" not in info
+        return ids, embeds, {"canvas_positions": decode_pos}
+
+    state.model.preprocess = preprocess
+    state.run_preprocess(batch, inputs, SimpleNamespace(prompt_len=np.array([4, 8]), num_computed_tokens=None))
+    assert batched_reqs == ["second"]
+    assert inputs["positions"].data_ptr() == positions.data_ptr()
+    torch.testing.assert_close(positions[:, :3], torch.cat([prefill_pos, decode_pos], dim=1))
+    assert (positions[:, 3:] == -1).all()
+    assert all("canvas_positions" not in row for row in buffers)

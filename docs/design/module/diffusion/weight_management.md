@@ -27,7 +27,54 @@ last_reviewed: 2026-12-15
 The `vllm_omni/diffusion/weight_management/` package owns the unified startup
 transaction, replica-wide coordination, implementation selector, error hierarchy,
 and shared interfaces for the unified Loader, Host Weight Manager, and Offloader
-(RFC #9536 / RFC #9874).
+(RFC #9536, startup RFC #9874 and loader RFC #9875).
+
+## Structure construction and checkpoint reads
+
+`StructureContext` is a process-wide, single-use context. Entering it installs
+parameter registration and module transfer hooks. Registered parameters retain
+their identity, ties and attributes on the meta device. Buffers remain real.
+Constructors can still allocate temporary tensors before registration.
+The unified loader rejects vLLM `SharedWeightParameter` before registration,
+including on meta. Its separately stored partitions are invisible to the
+catalog and writer. Use the legacy backend for models requiring this container.
+Nested constructors must reuse the outer context. Enter after worker creation.
+Do not hold a context across fork. On platforms with `os.register_at_fork`,
+the child restores inherited hooks and starts without an active context or
+trusted reader scope.
+
+`seal()` restores module hooks while keeping the checkpoint read guard active.
+Previously captured module methods follow the current construction phase.
+Retained readers, handles and slices use the active startup’s trust scope.
+Readers may inspect safetensors headers. Only a thread inside `trap.trusted()`
+may read checkpoint payloads through the guarded APIs. Call `check_violations()`
+at phase boundaries to catch reads even when a constructor swallowed the
+original exception. `close()` restores hooks, releases the context and returns
+up to 64 recent blocked reads (API, caller location, thread ID and status).
+Allowed calls are not logged. Cleanup preserves the original exception.
+
+An import can bind a reader during module creation and change it during
+execution. The guard tracks the final reader, preserves unrelated assignments
+and deletions, and hands off execution to the active guard if a new startup
+begins while the module is being created.
+
+Outside a context the guard does not restrict reads. Inside it, the guarded
+APIs and their module-level aliases include the following.
+
+- `torch.load`, `torch.serialization.load` and, during construction, real
+  tensors passed to `nn.Module.load_state_dict`.
+- `safetensors.torch.load` and `load_file`. Both `safetensors.safe_open`
+  and `safetensors.torch.safe_open` permit `keys`, `metadata`, `offset_keys`
+  and slice shape/dtype inspection. `get_tensor`, `get_tensors` and indexing
+  the result of `get_slice` require trust.
+- `from_pretrained` on Transformers `PreTrainedModel` and `_BaseAutoModelClass`,
+  Diffusers `ModelMixin` and `DiffusionPipeline`, and `from_single_file` on
+  `FromOriginalModelMixin`, including subclass overrides.
+
+The guard cannot prevent arbitrary file I/O.
+
+See `tests/diffusion/weight_management/loader/test_context.py`,
+`test_context_gpu.py` and `test_trap.py` for lifecycle and read enforcement.
 
 ## Backend selection and runtime ownership
 
@@ -39,6 +86,47 @@ A successful unified startup returns a `WeightRuntime`. The runner owns it
 until `close_weight_runtime()` releases the model, catalog and offload runtime.
 Startup errors derive from `WeightManagementError` and use the
 `[weight-management]` prefix. The existing rendezvous keys are unchanged.
+
+## Component ownership and tensor manifests
+
+`declare_components()` describes component roots on a pipeline. In the absence
+of declarations, `build_catalog()` uses the pipeline's discovery methods and
+conventional module attributes. It walks parameters and buffers, carves nested
+roots out of their parents, and groups aliases of the same tensor. A rank with
+no local tensors for a component omits that component from its entries.
+
+Tensor sources follow object identity across aliases. Quantization must cover
+all bindings of a replaced tensor. Repeated blocks and fixed adapter targets
+belong to their declaring component after carving. An explicit LoRA scan
+root can span multiple owners without taking ownership of their weights.
+
+Call `require_complete()` before allocation to reject missing or ambiguous
+owners and incompatible dtypes together. `catalog(pipeline)` retrieves the
+registered catalog. In unified mode, component and repeated-block queries
+use that catalog. In legacy mode they evaluate the caller's original callback.
+The registry uses weak keys so its lifetime follows the pipeline. Pipelines
+must support weak references, as standard `nn.Module` instances do.
+A catalog is a snapshot. Call `invalidate_catalog(pipeline)` before structural
+edits outside planned loading, then rebuild it. Each `build_catalog()` retires
+the previous snapshot before validation, preserving component declarations.
+A retired catalog cannot produce a new expected manifest.
+
+Aliases require the same tensor object. Distinct views sharing storage have
+separate records. All source paths for an object must agree on its binding.
+Quantization outputs must name the canonical replacement module. An FP8 weight
+and its FP32 scale can coexist. `require_complete()` checks reported dtype
+violations, without requiring a uniform component or tensor-kind dtype.
+Layout digests sort entries by canonical name and use the qualified PyTorch
+dtype spelling, such as `torch.float8_e4m3fn`.
+
+`expected_manifest()` describes the layout before allocation. A strided
+tensor's storage span includes gaps and is zero for an empty dimension.
+Write groups describe which tensors must be written together. Digests compare
+metadata without reading tensor payloads. A `FinalManifest` also carries live
+tensor references and cannot be serialized.
+
+See `tests/diffusion/weight_management/loader/test_catalog.py`,
+`test_query_api.py` and `test_manifest.py` for ownership, lookup and layout cases.
 
 ## Candidate invariants
 

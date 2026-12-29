@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +17,8 @@ from vllm.benchmarks.datasets import SampleRequest
 from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput, RequestFuncOutput
 
 from vllm_omni.benchmarks.duplex.full_duplex_bench_dataset import (
+    FDB_V10_ANNOTATIONS,
+    FDB_V10_SUBSET_TASKS,
     FullDuplexBenchInput,
     FullDuplexBenchSample,
     discover_full_duplex_bench,
@@ -38,6 +42,7 @@ logger = logging.getLogger(__name__)
 class FullDuplexBenchSampleRequest(SampleRequest):
     sample: DuplexSample | None = None
     source_id: str = ""
+    export_eval: bool = False
     version: str = ""
     subset: str = ""
     variant: str = ""
@@ -99,6 +104,7 @@ def get_full_duplex_bench_samples(args: argparse.Namespace) -> list[SampleReques
                     sample=runner_sample,
                     source_id=source.id,
                     version=source.version,
+                    export_eval=getattr(args, "fdb_export_eval", False),
                     subset=source.subset,
                     variant=audio.variant,
                     input_audio=audio.path,
@@ -126,6 +132,7 @@ def prepare_full_duplex_bench_sample(request: FullDuplexBenchSampleRequest) -> P
     reference = request.ref_audio
     return PreparedSample(
         pcm=pcm,
+        capture_playout=request.export_eval,
         frames=(),
         duration=len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE),
         ref_audio=reference.data_url if reference is not None else None,
@@ -163,11 +170,13 @@ def finalize_full_duplex_bench(
     ]
     if not rows:
         return None
-    summary, _ = publish_duplex_results(
+    summary, published = publish_duplex_results(
         rows[0][0].response_root,
         [sample for sample, _ in rows],
         [output for _, output in rows],
     )
+    if rows[0][0].export_eval:
+        summary["evaluation"] = _export_recordings(rows, published)
     if summary["published_with_unfinished_responses"]:
         logger.warning(
             "Published Full-Duplex-Bench sessions with unfinished responses: %d/%d",
@@ -180,3 +189,62 @@ def finalize_full_duplex_bench(
         "source_samples": len({sample.source_id for sample, _ in rows}),
         "sessions": len(rows),
     }
+
+
+def _export_recordings(
+    rows: list[tuple[FullDuplexBenchSampleRequest, RequestFuncOutput]], published: list[int]
+) -> dict[str, object]:
+    """Only publish complete, measured sources for offline scoring."""
+    from vllm_omni.clients.duplex import write_pcm16_wav
+
+    version = rows[0][0].version
+    paired = version == "1.5"
+    required = {"input", "clean_input"} if paired else {"input"}
+    root = rows[0][0].response_root / f"fdb-v{version}"
+    root.mkdir()
+    sources: dict[str, dict[str, tuple[FullDuplexBenchSampleRequest, GenerateSampleResult]]] = {}
+    completed = set(published)
+    for index, (request, output) in enumerate(rows):
+        variants = sources.setdefault(request.source_id, {})
+        if index not in completed:
+            continue
+        result = getattr(output, "duplex_eval_result", None)
+        if (
+            isinstance(result, GenerateSampleResult)
+            and result.playout is not None
+            and not result.metadata.get("unfinished_response_ids")
+            and not result.metadata.get("continuation_limit")
+        ):
+            variants[request.variant] = request, result
+
+    excluded = []
+    for source_id, variants in sources.items():
+        if variants.keys() != required:
+            excluded.append(source_id)
+            continue
+        folder = root / source_id
+        folder.mkdir(parents=True)
+        for variant, (request, result) in variants.items():
+            source = request.input_audio
+            playout = result.playout
+            assert source is not None and playout is not None
+            if variant == "input":
+                annotation = (
+                    "metadata.json" if paired else FDB_V10_ANNOTATIONS.get(FDB_V10_SUBSET_TASKS[request.subset])
+                )
+                if annotation:
+                    shutil.copyfile(source.with_name(annotation), folder / annotation)
+            shutil.copyfile(source, folder / f"{variant}.wav")
+            target = "output.wav" if variant == "input" else "clean_output.wav"
+            pcm = playout.render(request.input_duration_s)
+            if not paired and FDB_V10_SUBSET_TASKS[request.subset] in ("pause_handling", "backchannel"):
+                pcm = pcm[: 2 * round(request.input_duration_s * playout.rate)]
+            write_pcm16_wav(folder / target, pcm, sample_rate_hz=playout.rate)
+    unit = "pairs" if paired else "samples"
+    manifest = {
+        f"selected_{unit}": len(sources),
+        f"exported_{unit}": len(sources) - len(excluded),
+        "excluded_ids": excluded,
+    }
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return {"root": str(root), **manifest}

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import torch
 import vllm.distributed.parallel_state as _vllm_ps
@@ -49,6 +50,21 @@ def _set_forward_context_dp_metadata(num_tokens: int) -> None:
     forward_context.dp_metadata = _vllm_fc.DPMetadata(torch.tensor(gathered_num_tokens, dtype=torch.int64))
 
 
+@dataclass(frozen=True)
+class LocalExpertWeights:
+    """Borrow already-sharded [expert, input, output] projections from the model.
+
+    The model owns checkpoint loading, top-k routing and the final reduction.
+    Keep module references so late weight assignment and quantization stay visible.
+    """
+
+    up: torch.nn.Module
+    down: torch.nn.Module
+    group: torch.distributed.ProcessGroup
+    expert_parallel: bool
+    quant_mode: Literal["mxfp8"] | None = None
+
+
 class FusedMoE:
     """Build a platform diffusion MoE runner, falling back to the vLLM factory.
 
@@ -60,6 +76,8 @@ class FusedMoE:
         runner = current_omni_platform.create_diffusion_fused_moe(prefix=prefix, **kwargs)
         if runner is not None:
             return runner
+        if kwargs.pop("local_weights", None) is not None:
+            raise ValueError("The selected diffusion MoE backend does not support pre-routed local weights")
         current_omni_platform.prepare_diffusion_op_runtime("fused_moe")
 
         # Current vLLM FusedMoE handles output reduction internally.
