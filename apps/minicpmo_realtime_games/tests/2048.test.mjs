@@ -146,7 +146,7 @@ test('long AUTO sessions rotate between frames without losing state or accepting
   try {
     for (let i = 0; i < 180; i++) {
       const previous = player;
-      if (player.closeIfFull(false, 0)) {
+      if (player.closeIfNeeded(false, 0)) {
         sessions.push(player.sequence);
         assert.equal(player.ready, false);
         player = connect();
@@ -156,14 +156,146 @@ test('long AUTO sessions rotate between frames without losing state or accepting
         previous.receive({type: 'response.output_item.done', item: call('move', 'up', 'late')});
         assert.equal(turn, i);
       }
-      assert.equal(player.closeIfFull(false, 0), false);
+      assert.equal(player.closeIfNeeded(false, 0), false);
       player.receive({type: 'response.output_item.done', item: call('move', 'left', String(i))});
       player.receive({type: 'input_audio_buffer.processed', input_index: player.sequence});
-      assert.equal(player.closeIfFull(true, 0), false);
-      assert.equal(player.closeIfFull(false, 1), false);
+      assert.equal(player.closeIfNeeded(true, 0), false);
+      assert.equal(player.closeIfNeeded(false, 1), false);
     }
     assert.deepEqual([...sessions, player.sequence], [64, 64, 52]);
     assert.equal(turn, 180);
+  } finally {
+    player.close();
+  }
+});
+
+function voiceSession() {
+  const sent = [], actions = [], played = [];
+  const playback = {push: e => played.push(e.response_id), clear: () => { played.length = 0; }};
+  const player = new Player({playback}, {
+    action(action) { actions.push(action); return {ok: true}; },
+    done() {}, error: assert.fail, ready: assert.fail,
+  });
+  player.ready = true;
+  player.send = event => sent.push(event);
+  const command = id => player.receive({
+    type: 'response.function_call_arguments.done', name: 'command', call_id: id,
+    arguments: JSON.stringify({words: '向上', action: 'up'}),
+  });
+  const finish = decision => player.receive({type: 'input_audio_buffer.processed', input_index: player.sequence, decision});
+  return {player, sent, actions, played, command, finish};
+}
+
+test('only speech-enabled sessions ask for audio and only a voice action opens a spoken turn', () => {
+  assert.deepEqual(sessionConfig({}).modalities, ['text']);
+  const config = sessionConfig({playback: {}});
+  assert.deepEqual(config.modalities, ['text', 'audio']);
+  assert.equal(config.playback_commit_policy, 'ack_only');
+  const {player, sent, actions, played, command, finish} = voiceSession();
+  const audio = id => player.receive({type: 'response.output_audio.delta', response_id: id, delta: 'AAAA'});
+  try {
+    player.observe('AUTO', 'board');
+    command('spurious');
+    audio('spurious');
+    finish();
+    assert.deepEqual(played, []);
+    player.observe('VOICE', 'voice');
+    command('one');
+    command('one');
+    finish();
+    assert.deepEqual(actions, ['up']);
+    assert.equal(sent.at(-2).type, 'conversation.item.create');
+    assert.equal(sent.at(-1).session.extra_body.force_listen_count, 0);
+    player.receive({type: 'session.updated'});
+    player.observe('REPLY');
+    assert.equal(sent.at(-1).video_frames, undefined);
+    audio('reply');
+    assert.deepEqual(played, ['reply']);
+    command('during-reply');
+    assert.deepEqual(actions, ['up']);
+    player.invalidate();
+    audio('reply');
+    finish('cancelled');
+    assert.equal(sent.at(-2).type, 'output_audio_buffer.clear');
+    assert.deepEqual(played, []);
+    assert.equal(player.reply.active, false);
+  } finally {
+    player.close();
+  }
+});
+
+test('an early command only executes after a silent tail, never after more speech or manual input', () => {
+  for (const next of ['quiet', 'speech', 'manual']) {
+    const {player, actions, command, finish, sent} = voiceSession();
+    try {
+      player.observe('LISTEN', 'frame');
+      command('early');
+      finish();
+      assert.deepEqual(actions, []);
+      if (next === 'manual') player.invalidate();
+      player.observe('VOICE', 'voice', {trailingSilence: next !== 'speech'});
+      assert.deepEqual(actions, next === 'quiet' ? ['up'] : []);
+      assert.equal(sent.filter(e => e.item?.call_id === 'early').length, 1);
+    } finally {
+      player.close();
+    }
+  }
+});
+
+test('a quiet final block is distinguished from a final block containing new speech', () => {
+  for (const samples of [10, 11]) {
+    const units = [];
+    const mic = new Utterance(() => {}, (_, final, quiet) => units.push([final, quiet]));
+    mic.push(new Int16Array(1600 * samples).fill(210));
+    mic.push(new Int16Array(4800));
+    assert.deepEqual(units, [[false, false], [true, samples === 10]]);
+  }
+});
+
+test('unrelated transcripts cannot move the board or start automatic play', () => {
+  const parse = (words, action) => actionFor({name: 'command', arguments: JSON.stringify({words, action})}, 'VOICE');
+  assert.equal(parse('你好今天天气怎么样', 'auto'), null);
+  assert.equal(parse('你最近心情怎么样', 'left'), null);
+  assert.equal(parse('向上移动', 'down'), 'up');
+  assert.equal(parse('请你慢一点', 'slower'), 'slower');
+  assert.equal(parse('你自己玩吧', 'auto'), 'auto');
+});
+
+test('a missing end event cannot keep the board in spoken reply mode', () => {
+  const {player, sent, command, finish} = voiceSession();
+  try {
+    player.observe('VOICE', 'frame');
+    command('start');
+    finish();
+    for (let i = 0; i < 8; i++) {
+      player.observe('REPLY');
+      player.receive({type: 'response.output_audio.delta', response_id: 'r', delta: 'AAAA'});
+      finish();
+    }
+    assert.equal(player.reply.active, false);
+    assert.equal(sent.at(-1).session.extra_body.force_listen_count, 1000);
+  } finally {
+    player.close();
+  }
+});
+
+test('stalled automatic play can reconnect after a spoken turn without dropping queued sound or input', () => {
+  const {player, command, finish} = voiceSession();
+  try {
+    assert.equal(player.closeIfNeeded(false, 0, 2), false);
+    player.observe('VOICE', 'voice');
+    command('spoken');
+    finish();
+    player.receive({type: 'response.output_audio.delta', response_id: 'r', delta: 'AAAA'});
+    assert.equal(player.closeIfNeeded(false, 0, 2), false);
+    player.receive({type: 'response.output_audio.done', response_id: 'r'});
+    player.config.playback.sources = new Set(['playing']);
+    assert.equal(player.closeIfNeeded(false, 0, 2), false);
+    player.config.playback.sources.clear();
+    assert.equal(player.closeIfNeeded(true, 0, 2), false);
+    assert.equal(player.closeIfNeeded(false, 1, 2), false);
+    assert.equal(player.closeIfNeeded(false, 0, 1), false);
+    assert.equal(player.closeIfNeeded(false, 0, 2), true);
   } finally {
     player.close();
   }

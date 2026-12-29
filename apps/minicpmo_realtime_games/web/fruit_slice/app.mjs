@@ -4,7 +4,8 @@ import {Round, ROUND, names, fruitNames, BOMB} from './engine.mjs'
 import {colorNames, targetFor, taskFor} from './targets.mjs'
 import {Painter, loaded} from './painter.mjs'
 import {replay, voiceReplay} from './recording.mjs'
-import {RealtimePlayer, VoicePlayback} from './realtime.mjs'
+import {RealtimePlayer} from './realtime.mjs'
+import {VoicePlayback} from '../playback.mjs'
 
 const $ = id => document.getElementById(id)
 const panel = $('panel'), field = $('field')
@@ -270,6 +271,9 @@ function start(which, recording = replay) {
     $('liveTarget').hidden = which !== 'ai'
     $('liveTarget').value = $('target').value
     $('combo').hidden = true
+    const listening = which === 'ai' && $('mic').checked
+    $('meterRow').hidden = !listening
+    $('feedback').textContent = speak ? '语音回应' : '仅文字回应'
     $('player').textContent = which === 'demo' ? '实机回放 · 只切' + fruitNames[recording.target]
       : 'MiniCPM-o 5.5' + ($('mic').checked ? ' · 语音指挥' : '')
     $('log').textContent = which === 'demo' ? 'MiniCPM-o 5.5' : task || '等待语音指定目标'
@@ -292,7 +296,7 @@ function start(which, recording = replay) {
     return
   }
   connecting = true
-  $('connect').textContent = '连接中…'
+  $('connect').textContent = $('mic').checked ? '正在打开麦克风…' : '连接中…'
   for (const id of ['demo','voiceDemo','connect','mic','speech','model','endpoint','target']) $(id).disabled = true
   const client = ai = new RealtimePlayer({
     endpoint: $('endpoint').value.trim(), model: $('model').value.trim(), task,
@@ -318,7 +322,7 @@ function start(which, recording = replay) {
     },
     onError: err => showAI(err),
   })
-  loaded.then(() => { if (!client.closed) client.connect($('mic').checked) }).catch(() => showAI('图片加载失败，请刷新页面。'))
+  loaded.then(() => { if (!client.closed) client.connect($('mic').checked, $('level')) }).catch(() => showAI('图片加载失败，请刷新页面。'))
 }
 
 function tick(now) {

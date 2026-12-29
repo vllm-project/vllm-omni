@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import {nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs'
-import {Microphone} from '../microphone.mjs'
+import {Microphone, hasVoice} from '../microphone.mjs'
+import {SpokenReply} from '../playback.mjs'
 import {ROUND} from './engine.mjs'
 import {fruitNames, colorNames, taskFor, targetFor} from './targets.mjs'
 
 const VISION_FPS = 3
 const SILENT_SESSION_FRAMES = 64
-const REPLY_IDLE_FRAMES = 3
-const silence = new Int16Array(16000)
 
 const tool = {
   type: 'function', name: 'slice_fruit',
@@ -66,55 +65,6 @@ export function parseCall(item) {
   } catch { return null }
 }
 
-function hasVoice(pcm) {
-  return pcm.reduce((sum, sample) => sum + sample * sample, 0) / pcm.length > 180 ** 2
-}
-
-export class VoicePlayback {
-  constructor(context) {
-    this.context = context
-    this.next = 0
-    this.sources = new Set()
-    this.duration = new Map()
-  }
-
-  push(event, acknowledge) {
-    const {response_id, item_id, sample_rate_hz: rate = 24000} = event
-    const bytes = Uint8Array.from(atob(event.delta), c => c.charCodeAt(0))
-    if (!bytes.length || bytes.length % 2 || (event.format && event.format !== 'pcm16')) return
-    const samples = new DataView(bytes.buffer)
-    const buffer = this.context.createBuffer(1, bytes.length/2, rate)
-    const output = buffer.getChannelData(0)
-    for (let i = 0; i < output.length; i++) output[i] = samples.getInt16(i*2,true) / 32768
-    const source = this.context.createBufferSource()
-    source.buffer = buffer
-    source.connect(this.context.destination)
-    const start = Math.max(this.next, this.context.currentTime)
-    this.next = start + buffer.duration
-    const total = (this.duration.get(response_id) || 0) + buffer.duration
-    this.duration.set(response_id, total)
-    const played_ms = Math.round(total * 1000)
-    this.sources.add(source)
-    source.onended = () => {
-      if (!this.sources.delete(source)) return
-      source.disconnect()
-      acknowledge({type:'playback.ack', response_id, item_id, played_ms, committed_ms:played_ms})
-    }
-    source.start(start)
-  }
-
-  clear() {
-    for (const source of this.sources) {
-      source.onended = null
-      source.stop()
-      source.disconnect()
-    }
-    this.sources.clear()
-    this.duration.clear()
-    this.next = 0
-  }
-}
-
 export class RealtimePlayer {
   constructor({endpoint, model, task, snapshot, onReady, onCall, onTarget, onError, onListening, playback}) {
     Object.assign(this, {endpoint, model, task, snapshot, onReady, onCall, onTarget, onError, onListening, playback})
@@ -125,11 +75,11 @@ export class RealtimePlayer {
     this.frameIds = new Map()
     this.voiceUntil = 0
     this.voiceFrame = 0
-    this.finishedReplies = new Set()
+    if (playback) this.reply = new SpokenReply(playback, e => this.send(e), seq => seq + ROUND)
     this.closed = false
   }
 
-  async connect(mic) {
+  async connect(mic, meter) {
     try {
       const url = realtimeURL(this.endpoint, this.model)
       if (mic) {
@@ -137,7 +87,7 @@ export class RealtimePlayer {
         await this.mic.open(data => {
           if (this.closed || this.paused || !this.ready) return
           this.capture(data)
-        }, () => this.fail('麦克风已断开。'))
+        }, () => this.fail('麦克风已断开。'), meter)
       }
       if (this.closed) return
       const socket = this.socket = new WebSocket(url)
@@ -158,7 +108,12 @@ export class RealtimePlayer {
   }
 
   capture(data) {
-    if (hasVoice(data)) this.interruptReply()
+    if (hasVoice(data)) {
+      this.reply?.interrupt(this.seq)
+      this.frameIds.clear()
+      if (!this.voiceUntil) this.onListening?.(true)
+      this.voiceUntil = performance.now() + 4000
+    }
     this.audio.push(data)
     if (this.audio.length > 12) this.audio.shift()
     this.checkPendingTarget()
@@ -166,7 +121,7 @@ export class RealtimePlayer {
 
   changeTask(task) {
     if (this.closed) return
-    this.interruptReply()
+    this.reply?.interrupt(this.seq)
     this.discardPendingTarget()
     this.task = task
     this.voiceUntil = 0
@@ -176,23 +131,6 @@ export class RealtimePlayer {
 
   send(data) {
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(data))
-  }
-
-  endReply() {
-    if (!this.replyUntil) return
-    if (this.replyId) this.finishedReplies.add(this.replyId)
-    this.replyId = null
-    this.replyUntil = 0
-    this.send({type:'session.update', session:{extra_body:{
-      force_listen_count:this.seq + ROUND, ls_speak_threshold:.3,
-    }}})
-  }
-
-  interruptReply() {
-    this.playback?.clear()
-    if (!this.replyUntil) return
-    this.send({type:'output_audio_buffer.clear'})
-    this.endReply()
   }
 
   checkPendingTarget() {
@@ -222,29 +160,26 @@ export class RealtimePlayer {
     }
     if (this.socket.bufferedAmount > 1e6) { this.fail('模型连接拥堵，请检查网络后重试。'); return }
     this.checkPendingTarget()
-    const pcm = this.audio.length ? new Int16Array(16000) : silence
-    const count = Math.min(10, this.audio.length)
-    for (let i = 0; i < count; i++) pcm.set(this.audio.shift(), (10 - count + i) * 1600)
-    const voiced = count && hasVoice(pcm)
+    const blocks = this.audio.splice(0, 10)
+    const pcm = blocks.length ? new Int16Array(16000) : null
+    blocks.forEach((block, i) => pcm.set(block, (10 - blocks.length + i) * 1600))
+    const voiced = blocks.some(hasVoice)
     if (voiced) {
-      this.interruptReply()
       this.discardPendingTarget()
-      if (!this.voiceUntil) this.onListening?.(true)
-      this.frameIds.clear()
       this.voiceFrame = this.seq + 1
       this.voiceUntil = performance.now() + 4000
     } else if (this.voiceUntil && performance.now() >= this.voiceUntil) {
       this.voiceUntil = 0
       this.onListening?.(false)
     }
-    this.speaking = this.voiceUntil > 0 && hasVoice(pcm.subarray(-3200))
-    if (this.replyUntil && this.seq >= this.replyUntil) this.endReply()
+    this.speaking = this.voiceUntil > 0 && blocks.slice(-2).some(hasVoice)
+    this.reply?.expire(this.seq)
     const goal = this.voiceUntil ? '确认口令' : this.task
     const hideBoard = this.speaking || (voiced && this.task)
     const frame = hideBoard ? null : this.snapshot(goal)
     this.seq++
     if (this.task && !this.voiceUntil && !this.warming) this.frameIds.set(this.seq, frame.ids)
-    this.send(observation(this.seq, frame?.image, count ? pcm : null))
+    this.send(observation(this.seq, frame?.image, pcm))
   }
 
   receive(e) {
@@ -268,15 +203,7 @@ export class RealtimePlayer {
     }
     if (this.inputClock && e.type === 'input_audio_buffer.processed') this.finishFrames(e.input_index)
     if (!this.inputClock && e.type === 'input_audio_buffer.unit_done') this.finishFrames(e.audio_end_us / 1e6)
-    if (e.type === 'response.output_audio.delta' && e.delta) {
-      if (!this.replyUntil || this.finishedReplies.has(e.response_id) ||
-          (this.replyId && this.replyId !== e.response_id)) return
-      this.replyId = e.response_id
-      this.replyUntil = this.seq + REPLY_IDLE_FRAMES
-      this.playback.push(e, ack => this.send(ack))
-    }
-    if (e.type === 'response.output_audio.done' && this.replyId && e.response_id === this.replyId)
-      this.endReply()
+    this.reply?.receive(e, this.seq)
     const item = nextCall(e, this.seen)
     if (!item) return
     let result
@@ -302,10 +229,7 @@ export class RealtimePlayer {
 
   answer(item, result) {
     this.send(toolResult(item, result))
-    if (result.ok && item.name === targetTool.name && this.playback) {
-      this.replyUntil = this.seq + REPLY_IDLE_FRAMES
-      this.send({type:'session.update',session:{extra_body:{force_listen_count:0, ls_speak_threshold:0}}})
-    }
+    if (result.ok && item.name === targetTool.name) this.reply?.start(this.seq)
   }
 
   finishFrames(index) {
@@ -337,7 +261,7 @@ export class RealtimePlayer {
     this.voiceUntil = 0
     if (value) {
       this.discardPendingTarget()
-      this.interruptReply()
+      this.reply?.interrupt(this.seq)
     }
     this.audio = []
     this.mic?.pause(value)

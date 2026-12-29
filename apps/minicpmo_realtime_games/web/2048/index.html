@@ -63,10 +63,15 @@
         </div>
         <div class="console">
           <h2>MiniCPM-o <strong>5.5</strong></h2>
-          <p id="status" role="status">说出方向，或让我接手这局。</p>
+          <p id="status" role="status">点“开启语音”说方向，或点“AI 接管”自动走棋。</p>
           <div class="actions">
             <button class="primary" id="auto" aria-pressed="false"><svg class="icon"><use href="#spark"/></svg><span>AI 接管</span></button>
             <button id="voice" aria-pressed="false"><svg class="icon"><use href="#mic"/></svg><span>开启语音</span></button>
+          </div>
+          <div id="micInfo" hidden>
+            <meter id="level" aria-label="麦克风音量" min="0" max="1" value="0"></meter>
+            <strong>设备已静音</strong>
+            <span id="micMode"></span>
           </div>
           <div class="speed">
             <span>AI 速度</span>
@@ -92,7 +97,7 @@
   <dialog id="guide" aria-labelledby="guideTitle">
     <h2 id="guideTitle">合出 2048</h2>
     <p>按方向键、WASD 或滑动棋盘。相同数字相撞会合并，合出的数字计入得分。每次有效移动后，预告的方块会落在一个随机空位。</p>
-    <p>点击「AI 接管」让模型看棋盘选方向。随时按方向键接管，按 Esc 停止 AI 并关闭麦克风。按 Z 可以撤销一步。</p>
+    <p>点击「AI 接管」让模型看棋盘选方向。要用声音叫停，请同时点「开启语音」。随时按方向键接管，按 Esc 停止 AI 并关闭麦克风。按 Z 可以撤销一步。</p>
     <h3>打开语音后，试着说</h3>
     <p>“向左”、“往下移”、“你自己玩”、“再快点”、“慢一点”或“停一下”。每次说一条指令。</p>
     <small>AI 和语音需要连接 MiniCPM-o 5.5。只发送棋盘画面和已开启的麦克风语音，不录制桌面。</small>

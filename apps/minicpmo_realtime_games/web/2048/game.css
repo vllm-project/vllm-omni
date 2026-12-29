@@ -97,6 +97,10 @@ body[data-mic] #badge { background: #ffdb67; }
 h2 { font-size: 25px; font-weight: 800; letter-spacing: -.04em; }
 h2 strong { font: inherit; }
 #status { min-height: 1.6em; font-size: 14px; color: var(--sub); margin: 4px 0 20px; overflow-wrap: anywhere; }
+#micInfo { margin-top: 14px; font-size: 13px; color: var(--sub); }
+#level { width: 22%; margin-right: 6px; vertical-align: middle; }
+#level:not([data-muted]) + strong, #level[data-muted] ~ span { display: none; }
+#micInfo:not([hidden]) + .speed { margin-top: 12px; }
 #status.error { color: #a13625; }
 .actions, form { gap: 12px; }
 .actions button, form button { flex: 1; white-space: nowrap; padding: 12px 6px; }

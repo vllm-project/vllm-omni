@@ -51,7 +51,7 @@ bash apps/minicpmo_realtime_games/run.sh
 The [single-GPU profile](thinker.yaml) runs the BF16 Thinker with FlashAttention 3,
 8 GiB of KV cache and up to two sessions. Use a large-memory GPU with room for
 the weights, cache and CUDA graphs. It accepts images and microphone input
-and returns tool calls. For spoken replies in Fruit Slice, use the
+and returns tool calls. For spoken replies in either game, use the
 [default speech deployment](../../vllm_omni/deploy/minicpmo_5_5.yaml) instead.
 It needs two GPUs, more than 80 GB on GPU 0, the TTS dependencies and
 `assets/ref_audio_zh.wav` in the checkpoint.
@@ -92,7 +92,10 @@ Enable **用麦克风实时指挥** to speak a target. If you start without a ta
 the clock waits for one. Speak after the playfield appears and pause between
 commands. With the speech deployment, **听 MiniCPM-o 语音回应** enables a short
 spoken confirmation after a successful command. An empty observation warms
-up speech before the clock starts. Speaking again interrupts the reply.
+up speech before the clock starts. Speaking again interrupts the reply and
+blocks cuts from the previous frame as soon as a 100 ms block contains speech.
+The volume meter and reply mode appear below the player name. The speaker
+button controls game sound effects independently.
 
 | Example command | Target |
 | --- | --- |
@@ -121,15 +124,25 @@ Select **AI 接管** to let the model play. The three speed buttons change the
 observation interval. Inference can take longer. Move manually to take over,
 or press Esc to stop AI play and close the microphone.
 
-Select **开启语音** and speak one command at a time. Try “向左移动” (left),
+Select **开启语音** to allow microphone access, including when the AI is
+already playing. **AI 接管** alone leaves the microphone off. Check the
+level meter and speak one command at a time. Try “向左移动” (left),
 “你自己玩吧” (play automatically), “再快一点” (faster), “慢一点” (slower) or
 “暂停游戏” (pause). A voice pause leaves the microphone open for the next
-command. Noise and recognition errors can cause missed or incorrect moves.
+command. With the speech deployment, the game requests a short spoken
+confirmation after executing a command. A new utterance interrupts playback.
+The Thinker profile shows **仅文字回应** and still accepts microphone input.
+Noise and recognition errors can cause missed or incorrect moves.
 
 During automatic play the model sees a settled board and legal directions.
 Speech temporarily replaces it with a listening or command prompt. The game
 allows one action per observation and invalidates pending actions on manual
-takeover. After 64 observations the client reconnects to leave room for tool
+takeover. A command returned while listening is held until the next unit.
+If it contains only trailing silence, the command runs once. More speech or
+manual input cancels it. Outside automatic play, spoken mode starts a fresh
+session for the next utterance to keep the previous reply from influencing
+short direction commands. It also reconnects if automatic play stalls after
+a reply or the session reaches 64 observations. This leaves room for tool
 calls and replies in the model context. It waits for the current observation,
 speech and queued audio to finish, then continues from the same board.
 
@@ -141,6 +154,8 @@ The server listens on 127.0.0.1. Both games use a same-origin WebSocket at
 during speech so the previous target does not compete with a new command.
 If no target is set, the empty board can show the confirmation cue as
 soon as the player pauses.
+In 2048, spoken confirmation frames carry silence without a board image.
+Both clients acknowledge model audio only after the browser plays it.
 The microphone is opt-in. The games never request desktop or camera access.
 With the microphone off, observations use encoded silence and wait for
 `input_audio_buffer.processed` before sampling again. In silent mode Fruit

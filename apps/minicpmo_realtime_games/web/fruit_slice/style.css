@@ -79,6 +79,8 @@ main { height: 100dvh }
 #hint { bottom: 12%; font-size: clamp(17px,3.2vmin,32px); color: white; text-shadow: 0 2px 5px #054364; background: #003856b3; border-radius: 3rem; padding: .45em 1em }
 #hint:empty { display: none }
 #live { position: absolute; bottom: max(4.5%, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); font-size: clamp(16px,2.1vmin,21px); padding: .65em 1.2em; height: auto; min-width: max-content; gap: .7em; line-height: 1.35; border-width: 2px }
+#level { width: 40%; margin-right: .25em; vertical-align: middle }
+#level:not([data-muted]) + strong, #level[data-muted] ~ small { display: none }
 #live svg { color: white; font-size: 2.2em; filter: none }
 #live span { font-size: .93em; display: block; color: #fff69e; max-width: min(65vw, 540px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 dialog { color: #08466a; text-align: center; background: linear-gradient(#fffef2, #f3fffd); border: 5px solid white; border-radius: 32px; width: min(440px, 90vw); padding: 30px 28px 20px; box-shadow: 0 0 0 4px #0073a0, 0 8px 0 4px #034969, 0 20px 58px #003850a6; max-height: 90dvh; overscroll-behavior: contain }

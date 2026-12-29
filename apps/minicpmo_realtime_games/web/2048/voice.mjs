@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import {hasVoice} from '../microphone.mjs';
+
 export class Utterance {
   constructor(onStart, onUnit) {
     this.onStart = onStart;
@@ -26,7 +28,7 @@ export class Utterance {
       const chunk = this.block;
       this.block = new Int16Array(1600);
       this.offset = 0;
-      const loud = chunk.reduce((sum, x) => sum + x * x, 0) > chunk.length * 250 ** 2;
+      const loud = hasVoice(chunk);
       if (!this.active && loud) {
         this.active = true;
         this.onStart();
@@ -41,9 +43,10 @@ export class Utterance {
       if (this.audio.length === 10 || final) {
         const pcm = new Int16Array(16000);
         this.audio.forEach((frame, index) => pcm.set(frame, index * 1600));
+        const trailingSilence = final && this.quiet >= this.audio.length;
         this.audio = [];
         if (final) this.active = false;
-        this.onUnit(pcm, final);
+        this.onUnit(pcm, final, trailingSilence);
       }
     }
   }

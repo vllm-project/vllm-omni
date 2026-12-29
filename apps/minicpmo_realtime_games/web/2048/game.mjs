@@ -4,6 +4,7 @@
 import {directions, legalMoves, newGame, play} from './board.mjs';
 import {Player} from './realtime.mjs';
 import {Microphone} from '../microphone.mjs';
+import {VoicePlayback} from '../playback.mjs';
 import {Utterance} from './voice.mjs';
 
 const $ = id => document.getElementById(id);
@@ -12,7 +13,7 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const labels = {left: '左', up: '上', right: '右', down: '下'};
 const speeds = ['慢速', '常速', '快速'];
 const interval = [1500, 750, 260];
-const idle = '说出方向，或让我接手这局。';
+const idle = '点“开启语音”说方向，或点“AI 接管”自动走棋。';
 const slots = Array.from({length: 16}, (_, i) => {
   const slot = document.createElement('div');
   slot.className = 'slot';
@@ -25,7 +26,8 @@ let game = newGame();
 let previous;
 let best = 0;
 try { best = Number(localStorage.getItem('omni2048.best')) || 0; } catch {}
-let player, mic, timer;
+let player, mic, timer, playback;
+let opening = false;
 let auto = false;
 let speed = 1;
 let misses = 0;
@@ -120,13 +122,20 @@ function snapshot(mode) {
 }
 
 function status(message, error = false) {
-  $('status').textContent = message;
-  $('status').classList.toggle('error', error);
-  $('badge').textContent = auto ? 'AI 接管中' : mic ? '语音模式' : '手动模式';
+  if (error || !auto || mic || !$('status').classList.contains('error')) {
+    $('status').textContent = message;
+    $('status').classList.toggle('error', error);
+  }
+  $('badge').textContent = auto ? 'AI 接管中' : opening ? '请求麦克风' : mic ? '语音模式' : '手动模式';
   $('auto').setAttribute('aria-pressed', auto);
   $('auto').querySelector('span').textContent = auto ? '停止接管' : 'AI 接管';
-  $('voice').setAttribute('aria-pressed', !!mic);
-  $('voice').querySelector('span').textContent = mic ? '关闭语音' : '开启语音';
+  $('micInfo').hidden = !mic || opening;
+  if (mic && !opening) {
+    $('micMode').textContent = !player?.ready ? '麦克风已开 · 模型连接中'
+      : playback ? '麦克风已开 · 语音回应' : '麦克风已开 · 仅文字回应';
+  }
+  $('voice').setAttribute('aria-pressed', !!mic && !opening);
+  $('voice').querySelector('span').textContent = opening ? '取消请求' : mic ? '关闭语音' : '开启语音';
   document.body.toggleAttribute('data-auto', auto);
   document.body.toggleAttribute('data-mic', !!mic);
 }
@@ -147,8 +156,7 @@ function clearCommand() {
 function stop(message = idle, error = false) {
   clearTimeout(timer);
   clearCommand();
-  mic?.close();
-  mic = null;
+  closeMic();
   player?.close();
   player = null;
   auto = false;
@@ -194,7 +202,7 @@ function handleAction(action, mode) {
     if (mode === 'VOICE') auto = false;
     const ok = move(action, mode === 'AUTO' ? 'AI ' : '按口令');
     misses = ok ? 0 : misses + 1;
-    if (!auto) return {ok};
+    if (!auto) return ok ? {ok} : {ok, error: '无法向' + labels[action] + '移动，请换个方向'};
     return {ok, next: '继续游戏，立刻调用 move。允许的方向：' + legalMoves(game.cells).join(', ')};
   }
   if (action === 'auto' || action === 'pause') {
@@ -210,13 +218,18 @@ function handleAction(action, mode) {
 
 const utterance = new Utterance(
   () => {
-    player?.invalidate();
     audio.length = 0;
+    if (playback && !auto && player?.sequence) {
+      player.close();
+      player = null;
+    } else player?.invalidate();
     status('正在听…');
+    if (!auto) audio.push({mode: 'LISTEN'});
+    pump();
   },
-  (pcm, final) => {
+  (pcm, final, trailingSilence) => {
     if (audio.length >= 5) return stop('语音积压，请检查连接后重试。', true);
-    audio.push({pcm, mode: final ? 'VOICE' : 'LISTEN'});
+    audio.push({pcm, trailingSilence, mode: final ? 'VOICE' : 'LISTEN'});
     if (final) status('正在识别口令…');
     pump();
   },
@@ -244,13 +257,15 @@ function pump() {
     player = null;
     return;
   }
-  if (player?.pending) return;
-  if (player?.closeIfFull(utterance.active, audio.length)) player = null;
+  if (opening || player?.pending) return;
+  if (player?.closeIfNeeded(utterance.active, audio.length, auto ? misses : 0)) player = null;
   if (!player) {
-    status('正在连接模型…');
-    player = new Player(config, {
+    if (!utterance.active) status('正在连接模型…');
+    player = new Player({...config, playback}, {
       ready() {
-        status(auto ? 'AI 正在看棋盘…' : '试着说“向左”或“你自己玩”。');
+        if (utterance.active) status('正在听…');
+        else if (audio.length) status('正在识别口令…');
+        else status(auto ? 'AI 正在看棋盘…' : '试着说“向左”或“你自己玩”。');
         pump();
       },
       action: handleAction, done: onDone, error: reason => stop(reason, true),
@@ -264,8 +279,10 @@ function pump() {
   }
   if (!player.ready) return;
   if (audio.length) {
-    const {mode, pcm, retry} = audio.shift();
-    player.observe(mode, snapshot(mode), pcm, retry);
+    const unit = audio.shift();
+    player.observe(unit.mode, snapshot(unit.mode), unit);
+  } else if (player.reply?.active && !utterance.active) {
+    player.observe('REPLY');
   } else if (auto && !utterance.active) {
     const wait = lastFrame + interval[speed] - performance.now();
     if (wait > 0) timer = setTimeout(pump, Math.ceil(wait));
@@ -284,24 +301,58 @@ $('auto').onclick = () => {
   pump();
 };
 
+function closeMic() {
+  opening = false;
+  if (playback) {
+    player?.close();
+    player = null;
+    playback = null;
+  }
+  mic?.close();
+  mic = null;
+}
+
+async function supportsSpeech() {
+  let info;
+  try {
+    const response = await fetch('/api/model-status', {cache: 'no-store', signal: AbortSignal.timeout(2500)});
+    if (!response.ok) return false;
+    info = await response.json();
+  } catch {
+    return false;
+  }
+  if (info.state === 'queued' || info.state === 'loading') throw Error('模型正在准备，请稍后再开启语音。');
+  if (info.state === 'offline' || info.state === 'unavailable') throw Error('模型服务不可用，请检查连接后重试。');
+  return info.speech === true;
+}
+
 $('voice').onclick = async () => {
   clearCommand();
   if (mic) {
-    mic.close();
-    mic = null;
+    closeMic();
     status('麦克风已关闭。');
   } else {
     const capture = mic = new Microphone();
+    opening = true;
     status('正在请求麦克风权限…');
     try {
-      await capture.open(samples => utterance.push(samples), () => stop('麦克风已断开。', true));
+      const [speak] = await Promise.all([
+        supportsSpeech(),
+        capture.open(samples => utterance.push(samples), () => stop('麦克风已断开。', true), $('level')),
+      ]);
       if (capture !== mic) return;
+      opening = false;
+      if (speak) {
+        player?.close();
+        player = null;
+        playback = new VoicePlayback(capture.context);
+      }
       status('试着说“向左”或“你自己玩”。');
     } catch (error) {
       if (capture !== mic) return;
-      capture.close();
-      mic = null;
-      status(error.name === 'NotAllowedError' ? '未获得麦克风权限。' : error.message, true);
+      clearCommand();
+      closeMic();
+      status(error.name === 'NotAllowedError' ? '请允许此网站使用麦克风后重试。' : error.message, true);
     }
   }
   pump();

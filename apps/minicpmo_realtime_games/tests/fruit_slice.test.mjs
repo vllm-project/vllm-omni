@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {Round, ROUND, BOMB, fruitNames, intersects} from '../web/fruit_slice/engine.mjs'
 import {targetFor, taskFor} from '../web/fruit_slice/targets.mjs'
-import {parseCall, RealtimePlayer, sessionConfig, VoicePlayback} from '../web/fruit_slice/realtime.mjs'
+import {parseCall, RealtimePlayer, sessionConfig} from '../web/fruit_slice/realtime.mjs'
+import {VoicePlayback} from '../web/playback.mjs'
 import {replay, voiceReplay} from '../web/fruit_slice/recording.mjs'
 
 test('AI opens on one visible single-digit fruit matching the requested target', () => {
@@ -655,4 +656,22 @@ test('numbered watermelon replay preserves hits and combos across frame rates', 
     assert.equal(r.rejectedTargets,0)
     assert.equal(r.peak,2)
   }
+})
+
+test('the first 100 ms of speech blocks an old cut even before the next camera frame', () => {
+  const {p,sent,quiet} = voicePlayer()
+  const listening = []
+  p.onListening = value => listening.push(value)
+  p.onCall = assert.fail
+  p.snapshot = goal => ({image:goal,ids:new Set([7])})
+  p.observe()
+  p.capture(new Int16Array(1600).fill(300))
+  p.receive({type:'response.function_call_arguments.done',name:'slice_fruit',call_id:'stale',arguments:'{"id":7}'})
+  assert.deepEqual(listening,[true])
+  assert.equal(JSON.parse(sent.at(-1).item.output).error,'awaiting_target')
+  for (let i=0;i<9;i++) quiet()
+  p.observe()
+  assert.equal(p.voiceFrame,2)
+  assert.equal(sent.at(-1).video_frames,undefined)
+  assert.deepEqual(listening,[true])
 })

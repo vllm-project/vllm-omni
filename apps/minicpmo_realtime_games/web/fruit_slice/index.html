@@ -43,7 +43,15 @@
       </div>
       <select id="liveTarget" aria-label="更换当前目标" hidden><option value="" disabled>选择目标</option></select>
       <div id="combo" hidden></div>
-      <div id="live" class="glass" hidden><svg><use href="#i-bot"/></svg><div><strong id="player"></strong><span id="log" aria-live="polite"></span></div></div>
+      <div id="live" class="glass" hidden><svg><use href="#i-bot"/></svg><div>
+        <strong id="player"></strong>
+        <div id="meterRow" hidden>
+          <meter id="level" aria-label="麦克风音量" min="0" max="1" value="0"></meter>
+          <strong>设备已静音</strong>
+          <small id="feedback"></small>
+        </div>
+        <span id="log" aria-live="polite"></span>
+      </div></div>
       <aside id="viewTools">
         <div id="preview" hidden></div>
         <button type="button" id="toggleView" aria-pressed="false">AI 视野</button>
