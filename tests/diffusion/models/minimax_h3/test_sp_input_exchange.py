@@ -350,7 +350,7 @@ def test_project_preserves_head_shards_and_reuses_rope(monkeypatch, tp, sp, rank
         return ((rows.float() @ weight.float()) * scale * pertoken_scale[:, None]).to(x.dtype)
 
     def split(y, qn, kn, table, eps, **kwargs):
-        assert kwargs == dict(num_heads=local_heads, num_kv_heads=local_heads, head_dim=128)
+        assert kwargs == dict(num_heads=local_heads, num_kv_heads=local_heads, head_dim=128, qk_output_scale=1.0)
         assert torch.equal(table, rope + torch.arange(sp)[:, None])
         return (*y.reshape(sp, 3, local_heads, 128).unbind(1), None, None)
 

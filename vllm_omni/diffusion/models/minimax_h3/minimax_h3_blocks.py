@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -71,9 +72,29 @@ MINIMAX_H3_ADALN_MODALITY_NUM = 3
 # platforms ignore it). The kernel stores unscaled QK^T in an fp16 GM
 # workspace, and H3's outlier activations (per-element amax in the hundreds)
 # push dot products past fp16 max 65504, turning whole 128-row blocks NaN.
-# 256 is a power of two, so pre-dividing q/k/v and the compensating
-# kernel-scale/output multiplies are exact in floating point.
+# 256 is a power of two, so scaling Q/K through their norm weights and
+# compensating the attention scale are exact in floating point. V stays
+# unscaled based on the A3 bf16 sweep at V amax 400 and 2000; revalidate if
+# H3's activation range changes.
 MINIMAX_H3_LASER_INPUT_SCALE = 256.0
+
+
+def _minimax_h3_laser_qk_output_scale(attention: Attention) -> float:
+    """Exact power-of-two Q/K fold for the NPU laser kernel, gated to the one
+    backend proven to honor it: NPU + ``ascend_laser_attention`` resolved to
+    FLASH_ATTN without ring sequence parallelism. StrategyAttention is excluded
+    until its scheduled backend can be resolved here safely; ring is excluded
+    because its kernel dispatch ignores the laser contract."""
+    if not current_omni_platform.is_npu() or os.environ.get("MINDIE_SD_FA_TYPE") != "ascend_laser_attention":
+        return 1.0
+    if isinstance(attention, StrategyAttention) or _ring_sequence_parallel_is_active(attention):
+        return 1.0
+    if attention._effective_kv_cache_dtype() is not None:
+        return 1.0
+    backend = attention.effective_attention()[1]
+    if backend is None or backend.get_name() != "FLASH_ATTN":
+        return 1.0
+    return 1.0 / MINIMAX_H3_LASER_INPUT_SCALE
 
 
 # Packed multi-request forwards require the attention backend to actually
@@ -412,6 +433,7 @@ class MiniMaxH3Attention(nn.Module):
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
         local_heads: bool = False,
+        laser_qk_prescaled: bool = False,
     ) -> torch.Tensor:
         """Build packed metadata and run the selected attention executor.
 
@@ -498,6 +520,7 @@ class MiniMaxH3Attention(nn.Module):
             "protected_kv_prefix": 0,
             "npu_attn_varlen": not use_ring,
             "laser_input_scale": MINIMAX_H3_LASER_INPUT_SCALE,
+            **({"laser_qk_prescaled": True} if laser_qk_prescaled else {}),
             **({"vsa_h3_sparsity": self.vsa_sparsity} if self.vsa_sparsity is not None else {}),
             "vsa_h3_tile_size": self.vsa_tile_size,
             "vsa_h3_ref_policy": self.vsa_ref_policy,
@@ -561,7 +584,12 @@ class MiniMaxH3Attention(nn.Module):
         return isinstance(impl, MiniMaxH3VSAImpl) and impl.ascend_mode() == "vsa"
 
     def _project_qkv(
-        self, x: torch.Tensor, rope_table: torch.Tensor | None, vdn_window: VDNLayout | None = None
+        self,
+        x: torch.Tensor,
+        rope_table: torch.Tensor | None,
+        vdn_window: VDNLayout | None = None,
+        *,
+        qk_output_scale: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Project/normalize/rotate QKV, retaining raw Q/K for the VDN branch."""
         qkv, _ = self.qkv_proj(x)
@@ -585,6 +613,7 @@ class MiniMaxH3Attention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
             num_head_partitions=self.enrc_partitions,
+            qk_output_scale=qk_output_scale,
         )
         if self.vdn is not None and q_raw is None:
             packed = qkv.unflatten(-1, (-1, self.head_dim))
@@ -631,9 +660,12 @@ class MiniMaxH3Attention(nn.Module):
                 reference_kv_state.local_sequence_rows,
                 projected_rows=total,
             )
-        projected = input_exchange.project(self, x) if input_exchange is not None else None
+        qk_output_scale = _minimax_h3_laser_qk_output_scale(self.attention) if rope_table is not None else 1.0
+        projected = (
+            input_exchange.project(self, x, qk_output_scale=qk_output_scale) if input_exchange is not None else None
+        )
         if projected is None:
-            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window)
+            q, k, v, q_raw, k_raw = self._project_qkv(x, rope_table, vdn_window, qk_output_scale=qk_output_scale)
         else:
             q, k, v, group = projected
             q_raw = k_raw = None
@@ -676,6 +708,7 @@ class MiniMaxH3Attention(nn.Module):
             vdn_window=vdn_window,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             local_heads=projected is not None,
+            laser_qk_prescaled=qk_output_scale != 1.0,
         )
         if projected is not None:
             out = input_exchange.restore(out, group)

@@ -163,7 +163,7 @@ class InputExchange:
         return candidate
 
     def project(
-        self, layer: MiniMaxH3Attention, x: torch.Tensor
+        self, layer: MiniMaxH3Attention, x: torch.Tensor, *, qk_output_scale: float = 1.0
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dist.ProcessGroup]:
         import torch_npu
 
@@ -195,6 +195,7 @@ class InputExchange:
             num_heads=heads // size,
             num_kv_heads=heads // size,
             head_dim=width,
+            qk_output_scale=qk_output_scale,
         )
         return q, k, v, group
 
