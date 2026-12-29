@@ -19,7 +19,6 @@ from vllm.logger import init_logger
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload, unflatten_payload
-from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.worker.delivery import (
     DeliveryTimeoutError,
     OmniDeliveryManager,
@@ -1038,20 +1037,22 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def _unlink_unconsumed(self, external_req_id: str) -> int:
         connector = getattr(self, "_omni_connector", None)
-        if not isinstance(connector, SharedMemoryConnector):
+        cleanup_prefix = getattr(connector, "cleanup_prefix", None)
+        if not callable(cleanup_prefix):
             return 0
-        return connector.cleanup_prefix(f"{external_req_id}_{self._stage_id}_")
+        return cleanup_prefix(f"{external_req_id}_{self._stage_id}_")
 
     def release_shm_resources(self, request_ids: list[str]) -> int:
-        """Unlink segments these requests left unconsumed; return the count.
+        """Reclaim unconsumed publications for these requests and return their count.
 
         Safe only once every stage has finished with the request: a consumer
         that stopped early (or never ran, e.g. a text-only request's Talker)
-        never unlinks what this stage put. The orchestrator drives this, and
+        never consumes what this stage put. The orchestrator drives this, and
         can do so before this stage's terminal put lands, so a request still
         live here is reclaimed when its terminal delivery is cleaned up.
         """
-        if not isinstance(getattr(self, "_omni_connector", None), SharedMemoryConnector):
+        connector = getattr(self, "_omni_connector", None)
+        if not callable(getattr(connector, "cleanup_prefix", None)):
             return 0
         reclaimed = 0
         with self._native_output_lock:

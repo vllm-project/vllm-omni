@@ -993,6 +993,12 @@ class OmniModelState(DefaultModelState):
             # A model declaring fresh prefill outputs skips the per-request snapshot copies.
             self.intermediate_buffer.update(req_idx, updates, gpu_keys, owned=_is_prefill and prefill_updates_owned)
 
+        prepare_positions = getattr(self.model, "prepare_positions_mrv2", None)
+        if callable(prepare_positions):
+            prepare_positions(
+                model_inputs["positions"], model_inputs["model_intermediate_buffer"], model_inputs["seq_token_counts"]
+            )
+
         if self._has_mtp:
             settled_check = getattr(self.model, "eager_decode_settled", None)
             if callable(settled_check):
