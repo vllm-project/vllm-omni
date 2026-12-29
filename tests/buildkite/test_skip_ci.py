@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
+import subprocess
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -19,6 +20,7 @@ from ci_conditions import (  # noqa: E402
 )
 from skip_ci import (  # noqa: E402
     CiDecision,
+    _changed_files_for_diff_range,
     _diff_only_contains_skip_mark_changes,
     _resolve_diff_range,
     resolve_ci_decision,
@@ -81,6 +83,30 @@ def test_recipe_docs_mixed_with_other_files_run_normal_ci(path: str) -> None:
     decision = _decision(["recipes/manifest.yaml", path])
     assert not decision.skip_all
     assert not decision.skip_l2_l3
+
+
+def test_rename_into_recipe_docs_keeps_source_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    git("init", "-q")
+    git("config", "diff.renames", "true")
+    source = "tests/assets/rabbit.png"
+    target = "recipes/vendor/rabbit.png"
+    Path(source).parent.mkdir(parents=True)
+    Path(source).write_bytes(b"test image")
+    git("add", source)
+    before = git("write-tree")
+    Path(target).parent.mkdir(parents=True)
+    git("mv", source, target)
+    after = git("write-tree")
+
+    changed = _changed_files_for_diff_range(f"{before}..{after}")
+    assert changed is not None
+    assert set(changed) == {source, target}
+    assert not _decision(changed).skip_all
 
 
 def test_docs_only_rejects_product_code() -> None:

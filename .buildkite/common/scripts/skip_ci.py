@@ -298,7 +298,7 @@ def _changed_files_for_diff_range(diff_range: str | None) -> list[str] | None:
     if diff_range is None:
         return None
 
-    result = _git("diff", "--name-only", diff_range)
+    result = _git("diff", "--name-only", "--no-renames", diff_range)
     if result.returncode != 0:
         _log(f"git diff failed ({diff_range}); using safe defaults")
         return None

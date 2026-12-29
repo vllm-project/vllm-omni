@@ -654,6 +654,8 @@ Buildkite counts files under `docs/`, `.md` files anywhere, and `mkdocs.yml` as 
 - Images under `recipes/` with the extensions `.svg`, `.png`, `.jpg`, `.jpeg`, `.gif`, or `.webp`
 - `recipes/manifest.yaml` and `.yaml` or `.yml` files under `recipes/models/`
 
+For renames, both the old and new paths count toward the CI decision. Moving a test asset into `recipes/` still triggers CI for its removal from the original path.
+
 The [Recipes workflow](https://github.com/vllm-project/vllm-omni/blob/main/.github/workflows/recipes.yml) still runs on GitHub for the manifest and changes under `recipes/models/`. Runtime inputs such as `recipes/attention/*.json` and deployment YAML under `recipes/FastVideo/` still trigger normal CI.
 
 ##### Decision overview
