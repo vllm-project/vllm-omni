@@ -188,21 +188,21 @@ def test_a2a_permute_teardown_releases_the_runners(fake_runtime, monkeypatch):
     assert events == ["sync"]
 
 
-@pytest.mark.parametrize(("heads", "kv_heads", "chunks"), [(16, 2, 4), (16, 4, 4), (16, 8, 2)])
+@pytest.mark.parametrize(("heads", "kv_heads", "chunks"), [(16, 2, 4), (16, 4, 4), (16, 8, 2), (64, 8, 8)])
 def test_gqa_workspace_shares_complete_heads(fake_runtime, heads, kv_heads, chunks):
     runner = _configure((7, 8, 2))
     runner._configure(7, heads, 128, chunks, torch.bfloat16, kv_heads=kv_heads)
     assert runner.out_off - runner.data_off == 7 * (heads + 2 * kv_heads) * 128 * 2
     for dst in runner.self_inputs:
         dst.copy_(torch.arange(dst.numel()).reshape(dst.shape))
+    kv_reuse = max(1, 2 * chunks // kv_heads)
     for c, (q, k, v) in enumerate(runner.inputs):
         assert q.shape == (1, 14, heads // (2 * chunks), 128)
         assert k.shape == v.shape == (1, 14, max(kv_heads // (2 * chunks), 1), 128)
-        for tensor, source, (_, _, reuse) in zip((q, k, v), runner.self_inputs, runner.banks):
+        for i, (tensor, source, reuse) in enumerate(zip((q, k, v), runner.self_inputs, (1, kv_reuse, kv_reuse))):
             torch.testing.assert_close(tensor[0, :7], source[c // reuse], rtol=0, atol=0)
-        if c:
-            reuse = runner.banks[1][-1]
-            assert (k.data_ptr() == runner.inputs[c - 1][1].data_ptr()) == bool(c % reuse)
+            if c:
+                assert (tensor.data_ptr() == runner.inputs[c - 1][i].data_ptr()) == bool(c % reuse)
 
 
 def test_gqa_overlap_rejects_split_kv_group(fake_runtime):

@@ -37,6 +37,45 @@ def _attention(q, k, v):
     return torch.cat(heads, dim=2)
 
 
+def _check_magi2_shared_kv(pg, device):
+    from unittest.mock import patch
+
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+    from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import _RUNNERS
+    from vllm_omni.diffusion.models.magi2.attention_parallel import BaseParallel
+    from vllm_omni.diffusion.models.magi2.modeling import Magi2AttentionKernel
+    from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
+
+    group = Magi2ParallelGroup(pg, pg.size(), pg.rank())
+    chunks = 8
+    reference = Magi2AttentionKernel(BaseParallel(group, group))
+    overlap = Magi2AttentionKernel(BaseParallel(group, group, copy_engine=True, overlap=chunks))
+    sinks = torch.linspace(-2, 2, 64, device=device, dtype=torch.float32)
+    metadata = AttentionMetadata(extra={"magi2_sinks": sinks, "magi2_valid": 61})
+    generator = torch.Generator(device=device).manual_seed(13178 + group.rank)
+    for dtype in (torch.bfloat16, torch.float16):
+        for warmup in (True, False):
+            q, k, v = [torch.randn(32, h, 128, generator=generator, device=device, dtype=dtype) for h in (64, 8, 8)]
+            expected = reference(q, k, v, metadata)
+            if warmup:
+                actual = overlap(q, k, v, metadata)
+            else:
+                runner = _RUNNERS[(pg.group_name, device)]
+                with patch.object(runner, "_copy", wraps=runner._copy) as copies:
+                    actual = overlap(q, k, v, metadata)
+                kv_groups = k.size(1) // group.world_size
+                assert chunks == 2 * kv_groups
+                for tensor, expected_sends in ((q, chunks), (k, kv_groups), (v, kv_groups)):
+                    start = tensor.data_ptr()
+                    sources = (call.args[3] for call in copies.call_args_list)
+                    sends = [ptr for ptr in sources if start <= ptr < start + tensor.nbytes]
+                    assert len(sends) == len(set(sends)) == expected_sends
+            assert torch.isfinite(actual).all()
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+            if group.rank == 1:
+                assert not actual[-3:].count_nonzero()
+
+
 def _worker(rank, init_method, world_size=2):
     from vllm_omni.diffusion.attention.parallel import ulysses_ce_overlap
     from vllm_omni.diffusion.distributed import a2a_permute
@@ -79,6 +118,7 @@ def _worker(rank, init_method, world_size=2):
                         actual, expected, rtol=0, atol=0, msg=lambda m: f"{seq=} {heads=} {kv_heads=} {chunks=}: {m}"
                     )
                     checks += 1
+            _check_magi2_shared_kv(group.ulysses_group, device)
             assert len(ulysses_ce_overlap._RUNNERS) == 1
             print(f"CE overlap rank={rank}: {checks} bit-exact checks passed", flush=True)
     finally:
