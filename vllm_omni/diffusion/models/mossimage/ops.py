@@ -3,10 +3,11 @@
 """Inference kernels preserving MOSSImage's eager BF16 rounding boundaries."""
 
 import torch
+from packaging.version import Version
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-# The vectorized reduction below matches the torch 2.13 CUDA mean kernel.
-_MATCHED_REDUCTION = torch.__version__.split("+")[0].split(".")[:2] == ["2", "13"]
+# Compare release numbers so 2.13 nightly and RC builds stay eligible.
+_MATCHED_REDUCTION = Version(torch.__version__).release[:2] >= (2, 13)
 
 if HAS_TRITON:
     from triton.language.extra.cuda import libdevice

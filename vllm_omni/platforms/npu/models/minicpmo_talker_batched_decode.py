@@ -58,7 +58,7 @@ class CompactGraph:
         registered = runner.vllm_config.compilation_config.static_forward_context
         for name in metadata:
             impl = getattr(registered.get(name), "impl", None)
-            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or impl.use_bnsd_kv_cache:
+            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_tnd_pse_shift:
                 raise ValueError("The narrow path needs static paged TND attention")
             for cache in (impl.key_cache, impl.value_cache):
                 if cache is None or cache.ndim != 4 or not cache.is_contiguous():
