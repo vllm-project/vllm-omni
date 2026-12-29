@@ -15,7 +15,10 @@ from vllm_omni.diffusion.models.magi2.turbo_vae import (
     _WAN22_LATENT_MEAN,
     _WAN22_LATENT_STD,
     Magi2TurboVAEDecoder,
+    _CausalConv3d,
+    _ResNetBlock3d,
     _RMSNorm,
+    _temporal_chunk_sizes,
     extract_turbo_decoder_state_dict,
     turbo_unpatchify,
 )
@@ -135,3 +138,83 @@ def test_turbo_norm_mindiesd_dispatch(monkeypatch, activation, name):
         op.side_effect = error("launch failed")
         with pytest.raises(error, match="launch failed"):
             turbo_vae_norm.try_rmsnorm_activation(x, 1e-6, None)
+
+
+def test_temporal_chunk_sizes_invariants():
+    assert _temporal_chunk_sizes(1, 1024, 512) is None
+    assert _temporal_chunk_sizes(8, 0, 512) is None
+    assert _temporal_chunk_sizes(8, 1024, 0) is None
+    assert _temporal_chunk_sizes(8, 1024, 8192) is None
+    assert _temporal_chunk_sizes(4, 1024, 512) == [1, 1, 1, 1]
+    assert _temporal_chunk_sizes(25, 100, 800) == [7, 6, 6, 6]
+    for frames in range(2, 33):
+        for max_frames in range(1, frames):
+            plan = _temporal_chunk_sizes(frames, 100, max_frames * 100)
+            assert plan is not None
+            assert sum(plan) == frames
+            assert min(plan) >= 1
+            assert max(plan) <= max_frames
+            assert max(plan) - min(plan) <= 1
+
+
+@pytest.mark.parametrize("kernel_size", [(3, 3, 3), (3, 1, 1), (5, 3, 3)])
+@pytest.mark.parametrize("frames", [2, 3, 5, 13])
+def test_causal_conv3d_temporal_chunking_matches_unchunked(monkeypatch, kernel_size, frames):
+    torch.manual_seed(0)
+    conv = _CausalConv3d(4, 6, kernel_size=kernel_size).eval()
+    x = torch.randn(1, 4, frames, 4, 5)
+    bytes_per_frame = x.size(0) * x.size(1) * x.size(3) * x.size(4) * x.element_size()
+
+    calls = 0
+    orig = conv._forward_temporal_chunks
+
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(conv, "_forward_temporal_chunks", spy)
+    with torch.inference_mode():
+        expected = conv(x, max_slice_bytes=0)
+        assert calls == 0
+        for budget in (1, bytes_per_frame * 2):
+            actual = conv(x, max_slice_bytes=budget)
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    assert calls >= 1
+
+
+def test_causal_conv3d_chunking_skips_grad_pointwise_and_strided(monkeypatch):
+    conv_k1 = _CausalConv3d(4, 4, kernel_size=1).eval()
+    conv_s2 = _CausalConv3d(4, 4, kernel_size=3, stride=(2, 1, 1)).eval()
+    conv_k3 = _CausalConv3d(4, 4, kernel_size=3).eval()
+    for mod in (conv_k1, conv_s2, conv_k3):
+        monkeypatch.setattr(mod, "_forward_temporal_chunks", Mock(side_effect=AssertionError("unexpected chunking")))
+
+    x = torch.randn(1, 4, 5, 3, 3, requires_grad=True)
+    with torch.inference_mode():
+        assert conv_k1(x, max_slice_bytes=1).shape == (1, 4, 5, 3, 3)
+        assert conv_s2(x, max_slice_bytes=1).shape == (1, 4, 3, 3, 3)
+    with torch.enable_grad():
+        out = conv_k3(x, max_slice_bytes=1)
+        out.sum().backward()
+        assert x.grad is not None
+
+
+@pytest.mark.parametrize(("in_ch", "out_ch"), [(4, 4), (4, 6)])
+@pytest.mark.parametrize("modified", [False, True])
+def test_resnet_block3d_preserves_input_and_supports_autograd(in_ch, out_ch, modified):
+    torch.manual_seed(0)
+    block = _ResNetBlock3d(in_ch, out_ch, is_upsampler_modified=modified).eval()
+    x = torch.randn(1, in_ch, 4, 3, 3)
+    x_orig = x.clone()
+
+    with torch.inference_mode():
+        out_inf = block(x)
+    assert torch.equal(x, x_orig)
+
+    x_grad = x_orig.clone().requires_grad_(True)
+    with torch.enable_grad():
+        out_grad = block(x_grad)
+        out_grad.sum().backward()
+    torch.testing.assert_close(out_inf, out_grad.detach(), rtol=1e-5, atol=1e-5)
+    assert x_grad.grad is not None

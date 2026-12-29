@@ -173,6 +173,22 @@ class _RMSNorm(nn.Module):
         return y if activation is None else activation(y)
 
 
+_CONV3D_MAX_SLICE_BYTES = 384 << 20
+
+
+def _temporal_chunk_sizes(frames: int, bytes_per_frame: int, max_slice_bytes: int) -> list[int] | None:
+    if frames <= 1 or bytes_per_frame <= 0 or max_slice_bytes <= 0:
+        return None
+    if frames * bytes_per_frame <= max_slice_bytes:
+        return None
+    max_frames = max(1, max_slice_bytes // bytes_per_frame)
+    if max_frames >= frames:
+        return None
+    num_chunks = (frames + max_frames - 1) // max_frames
+    base_len, rem = divmod(frames, num_chunks)
+    return [base_len + (1 if idx < rem else 0) for idx in range(num_chunks)]
+
+
 class _CausalConv3d(nn.Module):
     """Checkpoint-compatible non-causal 3-D convolution with edge time padding."""
 
@@ -198,8 +214,51 @@ class _CausalConv3d(nn.Module):
             padding=(0, self.kernel_size[1] // 2, self.kernel_size[2] // 2),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _forward_temporal_chunks(
+        self,
+        x: torch.Tensor,
+        temporal_pad: int,
+        chunk_sizes: list[int],
+    ) -> torch.Tensor:
+        t_total = x.size(2)
+        out: torch.Tensor | None = None
+        t0 = 0
+        for cur in chunk_sizes:
+            t1 = t0 + cur
+            parts = []
+            if t0 < temporal_pad:
+                parts.append(x[:, :, :1].repeat(1, 1, temporal_pad - t0, 1, 1))
+            parts.append(x[:, :, max(0, t0 - temporal_pad) : min(t_total, t1 + temporal_pad)])
+            if t1 + temporal_pad > t_total:
+                parts.append(x[:, :, -1:].repeat(1, 1, t1 + temporal_pad - t_total, 1, 1))
+            x_slice = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+            y_slice = self.conv(x_slice)
+            if out is None:
+                out = torch.empty(
+                    (y_slice.size(0), y_slice.size(1), t_total, y_slice.size(3), y_slice.size(4)),
+                    dtype=y_slice.dtype,
+                    device=y_slice.device,
+                )
+            out[:, :, t0:t1].copy_(y_slice)
+            del x_slice, y_slice, parts
+            t0 = t1
+        assert out is not None
+        return out
+
+    def forward(self, x: torch.Tensor, *, max_slice_bytes: int = _CONV3D_MAX_SLICE_BYTES) -> torch.Tensor:
         temporal_pad = (self.kernel_size[0] - 1) // 2
+        if (
+            temporal_pad
+            and self.kernel_size[0] % 2 == 1
+            and self.conv.stride[0] == 1
+            and self.conv.dilation[0] == 1
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            bytes_per_frame = x.size(0) * x.size(1) * x.size(3) * x.size(4) * x.element_size()
+            chunk_sizes = _temporal_chunk_sizes(x.size(2), bytes_per_frame, max_slice_bytes)
+            if chunk_sizes is not None:
+                return self._forward_temporal_chunks(x, temporal_pad, chunk_sizes)
         if temporal_pad:
             x = torch.cat(
                 [
@@ -239,11 +298,17 @@ class _ResNetBlock3d(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         activation = self.replace_nonlinearity if self.is_upsampler_modified else self.nonlinearity
-        x = self.conv1(self.norm1(inputs, activation))
-        x = self.conv2(self.norm2(x, self.nonlinearity))
+        x = self.norm1(inputs, activation)
+        x = self.conv1(x)
+        x = self.norm2(x, self.nonlinearity)
+        x = self.conv2(x)
         residual = self.norm3(inputs) if self.norm3 is not None else inputs
+        del inputs
         if self.conv_shortcut is not None:
             residual = self.conv_shortcut(residual)
+        if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            x.add_(residual)
+            return x
         return x + residual
 
 
