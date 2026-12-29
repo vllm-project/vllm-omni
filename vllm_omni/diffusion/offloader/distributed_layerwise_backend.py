@@ -1448,6 +1448,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._cache_hooks: list[DistributedLayerwiseOffloadHook] = []
         self._tensor_inventory = OffloadTensorInventory()
         self._resident_blocks: list[nn.Module] = []
+        self._resident_dit_paths: set[str] = set()
         self._resident_layer_group: PinnedResidentLayerGroup | None = None
         self._residency_pipeline_ref: weakref.ReferenceType[nn.Module] | None = None
         self._encoder_modules: list[nn.Module] = []
@@ -1483,7 +1484,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 next(iter(self._cache_groups.values())) if dit_path is None else self._cache_groups.get(dit_path, [])
             )
         resident = self._resident_layer_group
-        if resident is None:
+        if resident is None or (dit_path is not None and dit_path not in self._resident_dit_paths):
             return self if self._cache_hooks else None
         tp = get_tp_group() if model_parallel_is_initialized() else None
         if tp is None or tp.world_size == 1:
@@ -2522,6 +2523,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             streaming = list(stack.streaming)
             if resident := stack.resident:
                 self._resident_blocks.extend(resident)
+                self._resident_dit_paths.add(component.path)
                 resident_eligibility.add(use_mmap)
                 logger.info(
                     "Keeping %d blocks resident on %s; streaming %d blocks (%s)",
@@ -2538,7 +2540,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 continue
 
             hooks = self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=use_mmap)
-            if direct and use_mmap and all(set(hook.metadata) == {torch.bfloat16} for hook in hooks):
+            if (
+                direct
+                and use_mmap
+                and (not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1)
+                and all(set(hook.metadata) == {torch.bfloat16} for hook in hooks)
+            ):
                 self._cache_groups[component.path] = hooks
                 logger.info(
                     "Rank-local DLO: dynamic checkpoint mmap cache for %s (%d blocks)", component.path, len(hooks)
@@ -2913,6 +2920,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._cache_hooks = []
         self._tensor_inventory = OffloadTensorInventory()
         self._resident_blocks.clear()
+        self._resident_dit_paths.clear()
         self._resident_layer_group = None
         self._encoder_modules.clear()
         self._staged_components.clear()

@@ -2011,7 +2011,22 @@ class TestMmapWeightLoading:
         finally:
             backend.shutdown()
 
-    def test_direct_mmap_cache_follows_selected_dit(self, tiered_dit, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("world_size", [1, 2])
+    def test_direct_mmap_cache_requires_single_rank(self, tiered_dit, monkeypatch, world_size):
+        pipeline, backend, _ = tiered_dit
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+        monkeypatch.setattr(dist, "get_world_size", lambda group=None: world_size)
+        backend.enable(pipeline)
+        try:
+            assert backend._using_rank_local_mmap
+            assert len(backend._all_hook_groups[0]) == len(pipeline.transformer.blocks)
+            assert bool(backend._cache_groups) == (world_size == 1)
+        finally:
+            backend.shutdown()
+
+    @pytest.mark.parametrize("resident_layers", [0, 1])
+    def test_direct_mmap_cache_follows_selected_dit(self, tiered_dit, tmp_path, monkeypatch, resident_layers):
         pipeline, backend, weights = tiered_dit
         pipeline._dit_modules = ["transformer", "transformers_ref"]
         pipeline._encoder_modules = []
@@ -2023,11 +2038,14 @@ class TestMmapWeightLoading:
         save_file(ref, file)
         backend.host_weight_plan.bindings.update({k: TensorBinding(k, file) for k in ref})
         monkeypatch.setattr(dist_backend_module.BlockCache, "budget", lambda self, ram, gpu: (0, 0))
+        backend.config = replace(backend.config, dlo_resident_layers=resident_layers)
         backend.enable(pipeline)
         try:
             assert set(backend._cache_groups) == set(pipeline._dit_modules)
             for path in reversed(pipeline._dit_modules):
                 controller = backend.load_resident_layers(path)
+                if resident_layers:
+                    assert backend._resident_layer_group.loaded == (path == "transformer")
                 controller.begin_step(0, 1)
                 for name, hooks in backend._cache_groups.items():
                     assert all((hook.block_cache is not None) == (name == path) for hook in hooks)
