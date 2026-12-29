@@ -179,6 +179,8 @@ class FastVideoVSAImpl(AttentionImpl):
         self.softmax_scale = softmax_scale
         self.causal = causal
         self.qkv_layout = qkv_layout
+        if "block_sparse" in backend_kwargs:
+            self._configure_block_sparse(backend_kwargs["block_sparse"], prefix)
 
         self.provider = backend_kwargs.get("provider", "auto")
         self.precision = backend_kwargs.get("precision", "bf16")
@@ -223,6 +225,9 @@ class FastVideoVSAImpl(AttentionImpl):
                 self.block_size,
                 self.block_elements,
             )
+
+    def _configure_block_sparse(self, options: dict[str, Any], prefix: str) -> None:
+        raise ValueError("FASTVIDEO_VSA block_sparse requires FastH3 on Ascend")
 
     @staticmethod
     def _parse_block_size(value: Any) -> tuple[int, int, int]:

@@ -2163,6 +2163,7 @@ def validate_diffusion_stage_sleep(stage_cfg: Any) -> None:
     validate_diffusion_sleep(
         _get_attr_or_item(config, "model_class_name"),
         _get_attr_or_item(config, "additional_config") or {},
+        _get_attr_or_item(config, "custom_pipeline_args"),
     )
 
 

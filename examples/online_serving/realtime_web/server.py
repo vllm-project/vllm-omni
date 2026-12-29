@@ -891,8 +891,20 @@ def main(default_profile: str = "minicpm-native", tool_executor: ToolExecutor | 
     )
     parser.add_argument("--ws-backend", "--backend", dest="ws_backend")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--manual", dest="turn_mode", action="store_const", const="manual")
-    mode.add_argument("--vad", dest="turn_mode", action="store_const", const="vad")
+    mode.add_argument(
+        "--manual",
+        dest="turn_mode",
+        action="store_const",
+        const="manual",
+        help="Use manual turn control (push-to-talk for AURA).",
+    )
+    mode.add_argument(
+        "--vad",
+        dest="turn_mode",
+        action="store_const",
+        const="vad",
+        help="Use Silero voice activity detection (default for AURA).",
+    )
     mode.add_argument(
         "--semantic-vad",
         dest="turn_mode",
@@ -900,7 +912,6 @@ def main(default_profile: str = "minicpm-native", tool_executor: ToolExecutor | 
         const="semantic_vad",
         help="Semantic turn detection for Qwen3 or AURA (requires the Smart Turn artifact).",
     )
-    parser.set_defaults(turn_mode="manual")
     parser.add_argument(
         "--server-camera-history",
         action="store_true",
@@ -931,7 +942,7 @@ def main(default_profile: str = "minicpm-native", tool_executor: ToolExecutor | 
             public_realtime_url=args.public_realtime_url,
             ref_audio=args.ref_audio,
             profile=args.profile,
-            turn_mode=args.turn_mode,
+            turn_mode=args.turn_mode or ("vad" if args.profile == "aura-ptt" else "manual"),
             server_camera_history=args.server_camera_history,
             speech_input=args.speech_input,
             tool_executor=tool_executor,

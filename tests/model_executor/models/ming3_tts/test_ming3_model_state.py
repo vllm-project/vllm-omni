@@ -19,8 +19,8 @@ LATENT_DIM, HIDDEN = 4, 6
 def test_model_state_factory_preserves_ming3_stage_dispatch(monkeypatch, stage, hybrid):
     from vllm_omni.config.model import OmniModelConfig
     from vllm_omni.model_executor.models.ming3_tts.ming3_tts import Ming3TTSForConditionalGeneration
-    from vllm_omni.worker_v2.model_states import init_omni_model_state
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states import init_omni_model_state
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     class StageConfig(OmniModelConfig):
         is_hybrid = hybrid
@@ -339,7 +339,7 @@ def test_zero_initial_chunk_uses_regular_size_without_initializing_two_stage_pcm
         Ming3TTSRuntimeConfig,
     )
     from vllm_omni.model_executor.stage_input_processors.ming3_tts import _chunk_sizes, _chunk_target
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     def base_init(self, config, model, encoder_cache, device):
         self.scheduler_config = SimpleNamespace(max_num_seqs=1)
@@ -398,8 +398,8 @@ def test_api_controls_reach_mrv2_admission_and_final_flush(monkeypatch, cfg, tem
     from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
     from vllm_omni.entrypoints.openai.tts_adapters.ming3_tts import Ming3TTSAdapter
     from vllm_omni.model_executor.models.ming3_tts.ming3_tts import Ming3TTSForConditionalGeneration
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     monkeypatch.setattr(adapter_module, "_extract_speaker_embeddings", lambda *args: torch.zeros(2, 192))
     server = SimpleNamespace(
@@ -491,7 +491,7 @@ def test_api_controls_reach_mrv2_admission_and_final_flush(monkeypatch, cfg, tem
 def test_async_model_error_discards_only_failed_rows(monkeypatch):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-    from tests.worker_v2.test_omni_ar_model_runner import _async_output
+    from tests.worker.test_omni_ar_model_runner import _async_output
 
     monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(query_start_loc_np=np.array([0, 1, 2]), num_scheduled_tokens=[1, 1], num_reqs=2)

@@ -417,6 +417,7 @@ _NON_LLM_STAGE = "non-LLM audio/codec/encoder stage without merged-LoRA linear a
 
 DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     # Migrated to SupportsMergedLoRA
+    "Magi2VideoPipeline": _SUPPORTED,
     "QwenImagePipeline": _SUPPORTED,
     "QwenImageDMD2Pipeline": _SUPPORTED,
     "HunyuanImage3ForCausalMM": _SUPPORTED,
@@ -524,6 +525,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "OmniVoicePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "OvisImagePipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PAN2ModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
+    "PH3ImageModularPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisH3Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisLTXPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
@@ -574,6 +576,10 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     ),
     "MiniCPMO45OmniTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MiniCPMO45Code2Wav": _not_capable(_NON_LLM_STAGE),
+    "MiniCPMO55OmniForConditionalGeneration": _not_capable(
+        "merged LoRA weight loading has not been validated for the MiniCPM-o 5.5 duplex Thinker"
+    ),
+    "MiniCPMO55Code2Wav": _not_capable(_NON_LLM_STAGE),
     # Qwen3-Omni / Qwen2.5-Omni non-thinker stages
     "Qwen3OmniMoeTalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "Qwen3OmniMoeCode2Wav": _not_capable(_NON_LLM_STAGE),
