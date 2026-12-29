@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 import torch.nn as nn
@@ -18,6 +18,23 @@ from vllm.platforms.interface import PlatformEnum
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
+
+
+class RingKVComm(Protocol):
+    """The per-step K/V transport the ring attention loop drives (``RingComm`` and platform relays).
+
+    Each step calls ``send_recv(k)``, ``send_recv(v)``, ``commit()``, runs attention, then ``wait()``.
+    """
+
+    rank: int
+    world_size: int
+
+    def send_recv(self, to_send: torch.Tensor) -> torch.Tensor: ...
+
+    def commit(self) -> None: ...
+
+    def wait(self) -> None: ...
+
 
 _gc_pause_lock = threading.Lock()
 _gc_pause_depth = 0
@@ -111,6 +128,11 @@ class OmniPlatform(Platform):
 
     def is_out_of_tree(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.OOT
+
+    @classmethod
+    def get_platform_name(cls) -> str:
+        """Return the stable lowercase identifier for this Omni platform."""
+        return cls._omni_enum.value
 
     @classmethod
     def prepare_model_quant_config(cls, quant_config, *, model_config=None):
@@ -303,6 +325,70 @@ class OmniPlatform(Platform):
     def supports_torch_inductor(cls) -> bool:
         """Check if the platform supports torch.compile with inductor backend."""
         raise NotImplementedError
+
+    @classmethod
+    def get_attn_backend_impl_path(cls, backend_name: str) -> str | None:
+        """Class path of this platform's implementation of diffusion attention backend ``backend_name``.
+
+        ``DiffusionAttentionBackendEnum.get_path`` consults it after user overrides
+        (``register_diffusion_backend``) and before the enum's default path, so a platform can serve a
+        backend name (e.g. ``SAGE_ATTN_3``) with its own kernels. None keeps the default class.
+        """
+        del backend_name
+        return None
+
+    @classmethod
+    def supports_ring_attention_backend(cls, backend_name: str) -> bool:
+        """Whether a local-only attention backend preference (e.g. ``sage_attn``) has a ring kernel here.
+
+        False keeps the generic rule: such a preference raises if explicit, else runs the SDPA ring.
+        Evaluated inside compiled transformer blocks, so overrides must be constant for a process.
+        """
+        del backend_name
+        return False
+
+    @classmethod
+    def get_ring_attention_impl(
+        cls,
+        key: torch.Tensor,
+        attn_metadata: object | None,
+        sp_group: object,
+        layer_idx: int | None = None,
+    ) -> Callable[..., torch.Tensor] | None:
+        """A platform ring-attention kernel for this call, or None for the generic ring selection.
+
+        The callable takes ``(query, key, value, *, softmax_scale, causal, group)`` and returns the
+        attention output.
+        """
+        return None
+
+    @classmethod
+    def supports_padded_ring_attention(cls) -> bool:
+        """Whether the platform ring kernel takes per-rank valid K/V lengths for padded SP shards.
+
+        True lets sequence parallelism pad a sequence that does not divide the ring degree; False keeps
+        such sequences an error under ring attention.
+        """
+        return False
+
+    @classmethod
+    def get_ring_kv_comm(cls, group: torch.distributed.ProcessGroup | None) -> RingKVComm | None:
+        """A platform K/V transport for the ring loop (the ``RingComm`` interface), or None for ``RingComm``."""
+        del group
+        return None
+
+    @classmethod
+    def release_ring_kv_comms(cls) -> None:
+        """Release every transport ``get_ring_kv_comm`` created. Collective: every rank calls it at teardown."""
+        return None
+
+    @classmethod
+    def eager_device_communicator_init(cls) -> bool:
+        """Whether workers create every multi-rank group's device communicator at startup.
+
+        False keeps the backend's lazy creation at a group's first collective.
+        """
+        return False
 
     @classmethod
     def supports_talker_mtp_graph_capture(cls) -> bool:
@@ -509,6 +595,13 @@ class OmniPlatform(Platform):
         """Whether small device tensors may be pickled inline across the diffusion
         IPC queue with their device intact. Platforms that return False have them
         moved to CPU before pickling."""
+        return True
+
+    @classmethod
+    def supports_signal_window_ops(cls) -> bool:
+        """Whether the device implements the window/sinc kernels (torch.kaiser_window,
+        torch.sinc) used to build audio resampling filters. Platforms that return
+        False build those modules/filters on CPU and move them to the device."""
         return True
 
     @classmethod

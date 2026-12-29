@@ -24,17 +24,23 @@ validation_paths:
 upstream_refs:
   - vllm.v1.core
   - vllm.v1.worker
-last_reviewed: 2026-07-16
+last_reviewed: 2026-12-23
 ---
 
 # Autoregressive runtime
 
 The AR runtime extends vLLM scheduling and worker execution for omni-stage
 inputs and outputs while preserving vLLM scheduling and cache semantics.
-Omni workers use Model Runner V2; the retired GPU, NPU and XPU V1 runner
-implementations and their exclusive helpers are removed. Shared utilities under
-`worker/` remain in use by `worker_v2/`. The upstream `vllm.v1` package name
-does not select Model Runner V1.
+The `vllm_omni/worker/` package contains the stage workers, Model Runner V2
+implementations and their shared utilities. The AR and generation workers
+construct `OmniARModelRunner` and `OmniGenerationModelRunner`, respectively.
+The upstream `vllm.v1` package name does not select Model Runner V1.
+
+For multi-frame Talker decode, a request near the context limit can force a
+uniform single-frame step on static backends. Dropping drafts lets the normal
+length cap deliver the final chunk. Finishing the request early can leave the
+downstream stage waiting for that chunk. The runner reserves new draft slots
+when all rows have codec state again.
 
 Cross-stage KV export consumes one bound cache per logical attention layer.
 Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
@@ -150,12 +156,11 @@ monitoring. These startup passes leave EPLB load recording disabled.
 
 ## MiniCPM-o native duplex phase rotation
 
-The boolean `minicpmo_duplex_split_prefill_decode` (implemented in
+The opt-in boolean `minicpmo_duplex_split_prefill_decode` (implemented in
 `vllm_omni/core/sched/pd_rotation.py` via `LocalPDRotator`) schedules ready
 MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
-steps. The [single-GPU CUDA duplex deployment](../fullduplex.md#minicpm-o-encoder-placement)
-enables it by default. It defaults to false elsewhere. Enabling it on turn
-mode, Talker, or other models logs a warning once and leaves normal scheduling active.
+steps. It defaults to false; enabling it on turn mode, Talker, or other
+models logs a warning once and leaves normal scheduling active.
 Because admission is shared, an ordinary chat request in the running list
 or any of the three waiting queues bypasses rotation for the entire step.
 Seeded isolation (`solo`, `drain`, or deferred admission steps) also bypasses
@@ -197,8 +202,7 @@ The receive flow is
 `recv_full_payload_inputs()` -> `SchedulingMetadataAdapter.extract()` ->
 `OmniConnectorOutput` -> `update_request_metadata()`. Native MRV2 async
 receive also uses this coordinator and typed updates, with the built-in
-metadata adapter. Other async-chunk paths retain `OmniChunkTransferAdapter`
-ownership of chunk transfer and request updates.
+metadata adapter. The runner owns chunk transfer on every streaming edge.
 
 ## Admission on stages that cannot replay preemption
 
@@ -278,10 +282,10 @@ hidden states can set `omni_pooler_payload_include_hidden = False`. Hidden
 states remain available for logits and sampling; prefill conditioning and
 other required multimodal outputs still cross the stage boundary.
 
-A chunk processor that needs IDs on steps without a tensor payload declares
-`requires_token_updates = True`. The scheduler then enqueues nonempty sampled
-IDs while preserving final-stage exclusions and the processor's EOF handling.
-Processors without this declaration retain their tensor-payload trigger.
+A processor that needs cumulative sampled IDs on steps without a tensor payload
+declares `_requires_full_token_history = True`. The runner preserves the prefix
+through the final flush. Other processors receive a snapshot with the latest
+token and count after the first chunk.
 
 When hidden and multimodal payloads are absent, the shared runner skips empty
 per-request payload construction. Prefix-cache merges and pending model

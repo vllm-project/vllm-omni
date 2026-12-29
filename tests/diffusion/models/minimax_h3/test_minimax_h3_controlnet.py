@@ -74,6 +74,7 @@ def control_startup(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
     config = SimpleNamespace(
         model="/unused/FL2VA",
+        is_single_file=False,
         task_type="fl2va",
         model_loaded={"text_encoder": True},
         parallel_config=SimpleNamespace(

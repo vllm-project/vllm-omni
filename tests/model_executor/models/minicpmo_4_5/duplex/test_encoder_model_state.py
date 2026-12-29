@@ -180,7 +180,7 @@ def test_rejected_chat_batch_is_split_but_transport_failure_is_not_retried(state
 
 
 def test_chat_failure_preserves_duplex_errors_and_skips_future_media(state, monkeypatch):
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     def preprocess(self, input_batch, model_inputs):
         self._preprocess_error = (torch.tensor([False, True, False]), {"duplex": "audio failed"})

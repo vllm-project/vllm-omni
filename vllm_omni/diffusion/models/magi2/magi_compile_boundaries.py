@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn as nn
 
+from vllm_omni.platforms import current_omni_platform
+
 from .attention import VarlenHandler
 
 if TYPE_CHECKING:
@@ -54,13 +56,9 @@ def _build_host_varlen_handler(varlen_handler: VarlenHandler) -> VarlenHandler:
 
 
 def _is_accelerator_stream_capturing(device: torch.device) -> bool:
-    if device.type == "cuda" and torch.cuda.is_available():
-        return bool(torch.cuda.is_current_stream_capturing())
-    if device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_available():
-        fn = getattr(torch.musa, "is_current_stream_capturing", None)
-        if callable(fn):
-            return bool(fn())
-    return False
+    if device.type != current_omni_platform.device_type:
+        return False
+    return bool(current_omni_platform.is_graph_capturing())
 
 
 @contextmanager

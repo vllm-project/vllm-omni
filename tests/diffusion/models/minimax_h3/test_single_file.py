@@ -228,7 +228,7 @@ def test_loads_weights(tmp_path, checkpoint_tensors, base, task, as_symlink, cus
         (
             "additional_config",
             {"offline_quantization": {"path": "offline", "execution_mode": "dequantize"}},
-            "DiT quantization",
+            "offline_quantization",
         ),
         ("additional_config", {"transformer_checkpoint": "merged/transformer"}, "transformer_checkpoint"),
         ("additional_config", {"minimax_h3_file_backed_offload": True}, "minimax_h3_file_backed_offload"),
