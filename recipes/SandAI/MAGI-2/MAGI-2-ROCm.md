@@ -47,6 +47,7 @@ under `/work/vllm-omni`.
 ```console
 python -c "import vllm_omni; print(vllm_omni.__file__)"
 ```
+
 ## Online serving
 
 Start the server with all eight GPUs.
