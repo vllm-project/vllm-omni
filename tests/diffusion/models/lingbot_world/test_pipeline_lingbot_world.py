@@ -824,14 +824,20 @@ def test_component_discovery_uses_official_checkpoint_contract() -> None:
     assert module._loader_state.prefetch_calls == [("checkpoint", ("tokenizer", "text_encoder", "vae"), False)]
 
 
-def test_hub_revision_retries_and_loads_one_snapshot(tmp_path, monkeypatch, mocker):
+@pytest.fixture
+def hub_download(tmp_path, monkeypatch, mocker):
     from vllm_omni.diffusion.model_loader import hub_prefetch
 
-    snapshot = str(tmp_path)
-    download = mocker.Mock(side_effect=[OSError("partial cache"), snapshot])
+    download = mocker.Mock()
     patch_hf_snapshot_download(monkeypatch, download, hf_home=tmp_path)
     monkeypatch.setattr(hub_prefetch, "_PREFETCH_BACKOFF_BASE_S", 0)
     monkeypatch.setattr(lingbot_pipeline, "prefetch_subfolders", hub_prefetch.prefetch_subfolders)
+    return download
+
+
+def test_hub_revision_retries_and_loads_one_snapshot(tmp_path, hub_download, mocker):
+    snapshot = str(tmp_path)
+    hub_download.side_effect = [OSError("partial cache"), snapshot]
     components = mocker.spy(lingbot_pipeline, "from_pretrained_with_prefetch")
     transformer = mocker.spy(lingbot_pipeline, "load_transformer_config")
     scheduler = mocker.spy(lingbot_pipeline, "_load_json")
@@ -839,8 +845,9 @@ def test_hub_revision_retries_and_loads_one_snapshot(tmp_path, monkeypatch, mock
     config = _od_config(model="org/model", revision="v1")
     pipeline = lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
 
-    assert [(c.kwargs["repo_id"], c.kwargs["revision"]) for c in download.call_args_list] == [("org/model", "v1")] * 2
-    folders = {pattern.partition("/")[0] for pattern in download.call_args.kwargs["allow_patterns"]}
+    calls = hub_download.call_args_list
+    assert [(c.kwargs["repo_id"], c.kwargs["revision"]) for c in calls] == [("org/model", "v1")] * 2
+    folders = {pattern.partition("/")[0] for pattern in calls[-1].kwargs["allow_patterns"]}
     assert folders == {"tokenizer", "text_encoder", "vae", "transformer", "scheduler"}
     assert [(c.args[1], c.kwargs["subfolder"], c.kwargs["local_files_only"]) for c in components.call_args_list] == [
         (snapshot, name, True) for name in ("tokenizer", "text_encoder", "vae")
@@ -848,6 +855,21 @@ def test_hub_revision_retries_and_loads_one_snapshot(tmp_path, monkeypatch, mock
     transformer.assert_called_once_with(snapshot, "transformer", True)
     scheduler.assert_called_once_with(snapshot, "scheduler/scheduler_config.json", True)
     assert pipeline.weights_sources[0].model_or_path == snapshot
+
+
+@pytest.mark.parametrize("message, attempts", [("partial cache", 3), ("403 Client Error", 1)])
+def test_hub_revision_failure_does_not_fall_back_to_main(hub_download, mocker, message, attempts):
+    error = OSError(message)
+    hub_download.side_effect = error
+    components = mocker.spy(lingbot_pipeline, "from_pretrained_with_prefetch")
+    config = _od_config(model="org/model", revision="v1")
+
+    with pytest.raises(OSError) as exc:
+        lingbot_pipeline.LingBotWorldCausalDMDPipeline(od_config=config)
+
+    assert exc.value is error
+    assert [c.kwargs["revision"] for c in hub_download.call_args_list] == ["v1"] * attempts
+    components.assert_not_called()
 
 
 def test_local_checkpoint_takes_precedence_over_hub_revision(tmp_path):
