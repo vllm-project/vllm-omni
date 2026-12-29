@@ -37,6 +37,8 @@ from vllm.v1.spec_decode.metrics import SpecDecodingProm
 from vllm_omni.metrics import definitions as defs
 from vllm_omni.outputs import StagePostWarmupMemoryStats
 
+_KV_FETCH_GAUGE = "vllm:num_requests_kv_fetch_by_stage"
+
 # Process-wide translation table written by OmniPrometheusStatLogger at init.
 # Keys are flat engine_idx values (as upstream PrometheusStatLogger sees them);
 # values are the (stage_name, replica_id_str) tuple we expose as labels.
@@ -77,7 +79,7 @@ def _get_stage_post_warmup_memory_families(registry: CollectorRegistry) -> tuple
         return families
 
 
-def _rewrite_labelnames(labelnames):
+def _rewrite_labelnames(labelnames, *, metric_name: str = ""):
     """Replace `engine` in ``labelnames`` with (`stage`, `replica`) in place.
 
     Preserves ordering (so ``["model_name", "engine", "reason"]`` becomes
@@ -93,6 +95,8 @@ def _rewrite_labelnames(labelnames):
     for name in seq:
         if name == "engine":
             out.extend(("stage", "replica"))
+        elif name == "stage" and metric_name == _KV_FETCH_GAUGE:
+            out.append("kv_fetch_stage")
         else:
             out.append(name)
     return type(labelnames)(out) if not isinstance(labelnames, list) else out
@@ -130,17 +134,17 @@ class _RelabelMixin(MetricWrapperBase):
 
     _omni_parent: MetricWrapperBase
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, name: str, *args, **kwargs):
         # Remember where `engine` sat in the original labelnames so positional
         # `.labels()` calls can splice (stage, replica) at the right offset.
         labelnames = kwargs.get("labelnames")
         if labelnames is not None:
             original = list(labelnames)
             self._engine_label_index = original.index("engine") if "engine" in original else -1
-            kwargs["labelnames"] = _rewrite_labelnames(labelnames)
+            kwargs["labelnames"] = _rewrite_labelnames(labelnames, metric_name=name)
         else:
             self._engine_label_index = -1
-        super().__init__(*args, **kwargs)
+        super().__init__(name, *args, **kwargs)
 
     def labels(self, *args, **kwargs):
         if self._engine_label_index >= 0:
@@ -170,6 +174,8 @@ class _RelabelMixin(MetricWrapperBase):
                     args = (*args[:idx], stage, replica, *args[idx + 1 :])
             elif "engine" in kwargs:
                 stage, replica = _engine_to_stage_replica(kwargs.pop("engine"))
+                if self._name == _KV_FETCH_GAUGE and "stage" in kwargs:
+                    kwargs["kv_fetch_stage"] = kwargs.pop("stage")
                 kwargs["stage"] = stage
                 kwargs["replica"] = replica
         child = super().labels(*args, **kwargs)

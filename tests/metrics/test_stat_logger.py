@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from prometheus_client import REGISTRY, CollectorRegistry, generate_latest, multiprocess
-from vllm.config import ModelConfig, ObservabilityConfig, SpeculativeConfig, VllmConfig
+from vllm.config import KVTransferConfig, ModelConfig, ObservabilityConfig, SpeculativeConfig, VllmConfig
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
@@ -228,6 +228,15 @@ class TestRelabelGauge:
 
         out = generate_latest(registry).decode()
         assert 'omni_test_gauge_kwarg{model_name="qwen-omni",replica="0",stage="diffusion"} 42.0' in out
+
+    def test_kv_fetch_phase_with_engine_keyword(self, registry):
+        _ENGINE_INDEX_MAP[5] = ("thinker", "2")
+        name = "vllm:num_requests_kv_fetch_by_stage"
+        gauge = _RelabelGauge(name, "test", labelnames=["model_name", "engine", "stage"], registry=registry)
+        gauge.labels(model_name="m", engine=5, stage="in_progress").set(7)
+
+        labels = {"model_name": "m", "stage": "thinker", "replica": "2", "kv_fetch_stage": "in_progress"}
+        assert registry.get_sample_value(name, labels) == 7
 
     def test_labels_positional_passthrough(self, registry):
         # Double-rewrite guard: the per_engine_labelvalues setter rewrites
@@ -691,6 +700,23 @@ def stats_config():
     )
     yield config
     unregister_vllm_metrics()
+
+
+def test_kv_consumer_keeps_fetch_phases_distinct_across_stages(stats_config):
+    stats_config.kv_transfer_config = KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_consumer")
+    logger = OmniPrometheusStatLogger(stats_config, {0: ("0", "0")})
+    counts = {"waiting_to_start": 1, "in_progress": 2, "completed_waiting": 3}
+    logger.record(SchedulerStats(num_running_reqs=4, num_kv_fetch_reqs_by_stage=counts), None)
+    logger.register_replica(1, "1", "0")
+    logger.record(SchedulerStats(num_kv_fetch_reqs_by_stage={"in_progress": 5}), None, engine_idx=1)
+
+    labels = {"model_name": "test-model", "stage": "0", "replica": "0"}
+    assert REGISTRY.get_sample_value("vllm:num_requests_running", labels) == 4
+    name = "vllm:num_requests_kv_fetch_by_stage"
+    for phase, count in counts.items():
+        assert REGISTRY.get_sample_value(name, labels | {"kv_fetch_stage": phase}) == count
+        expected = 5 if phase == "in_progress" else 0
+        assert REGISTRY.get_sample_value(name, labels | {"stage": "1", "kv_fetch_stage": phase}) == expected
 
 
 @pytest.mark.parametrize("initial_map", [{}, {0: ("0", "0"), 1: ("1", "0")}])
