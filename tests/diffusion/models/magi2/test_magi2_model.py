@@ -343,23 +343,32 @@ def test_scale_rows_chunked_matches_eager_bit_exact(rows, cap):
     perm = torch.randperm(rows)
 
     expected = (src.float() * scale[..., None]).to(torch.bfloat16)
-    actual = modeling_module._scale_rows_chunked(src, scale, max_fp32_bytes=cap)
+    actual = modeling_module._scale_rows_chunked(src, scale, max_workspace_bytes=cap)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
     expected_idx = (src[perm].float() * scale[..., None]).to(torch.bfloat16)
-    actual_idx = modeling_module._scale_rows_chunked(src, scale, perm, out_dtype=torch.bfloat16, max_fp32_bytes=cap)
+    actual_idx = modeling_module._scale_rows_chunked(
+        src, scale, perm, out_dtype=torch.bfloat16, max_workspace_bytes=cap
+    )
     assert torch.equal(actual_idx.view(torch.int16), expected_idx.view(torch.int16))
 
-    # Exercise out_dtype != src.dtype (FP32 input narrowed to BF16 output).
+    src_fp32 = src.float()
+    src_fp32_before = src_fp32.clone()
     actual_cast = modeling_module._scale_rows_chunked(
-        src.float(), scale, perm, out_dtype=torch.bfloat16, max_fp32_bytes=cap
+        src_fp32, scale, perm, out_dtype=torch.bfloat16, max_workspace_bytes=cap
     )
     assert actual_cast.dtype == torch.bfloat16
     assert torch.equal(actual_cast.view(torch.int16), expected_idx.view(torch.int16))
+    assert torch.equal(src_fp32, src_fp32_before)
 
-    # Pre-allocated buffer with trailing padding left untouched for caller to zero.
+    actual_fp32_no_index = modeling_module._scale_rows_chunked(
+        src_fp32, scale, out_dtype=torch.bfloat16, max_workspace_bytes=cap
+    )
+    assert torch.equal(actual_fp32_no_index.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(src_fp32, src_fp32_before)
+
     buf = torch.full((rows + 3, heads, dim), 7.0, dtype=torch.bfloat16)
-    out = modeling_module._scale_rows_chunked(src, scale, out=buf, max_fp32_bytes=cap)
+    out = modeling_module._scale_rows_chunked(src, scale, out=buf, max_workspace_bytes=cap)
     assert out is buf
     assert torch.equal(buf[:rows].view(torch.int16), expected.view(torch.int16))
     assert torch.equal(buf[rows:], torch.full((3, heads, dim), 7.0, dtype=torch.bfloat16))

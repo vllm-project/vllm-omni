@@ -385,7 +385,9 @@ def test_scale_sink_npu_bounds_peak_memory(monkeypatch):
     unchunked, peak_unchunked = measure(use_eager_fallback=True)
     chunked, peak_chunked = measure(use_eager_fallback=False)
     assert torch.equal(chunked.contiguous().view(torch.int16), unchunked.contiguous().view(torch.int16))
-    # Eager allocates full FP32 intermediates + cat buffer (~510 MiB); 64 MiB chunks save >200 MiB.
+    out_bytes = rows * heads * dim * q.element_size()
+    weight_bytes = valid * heads * 4
+    assert peak_chunked - out_bytes - weight_bytes <= model._NPU_SCALE_CHUNK_BYTES + (8 << 20)
     assert peak_unchunked - peak_chunked > (200 << 20)
 
 
@@ -448,7 +450,9 @@ def test_attention_output_npu_bounds_peak_memory(monkeypatch):
     unchunked, peak_unchunked = measure(use_eager_fallback=True)
     chunked, peak_chunked = measure(use_eager_fallback=False)
     assert torch.equal(chunked.contiguous().view(torch.int16), unchunked.contiguous().view(torch.int16))
-    # Eager materializes full gathered BF16 + FP32 copies (~1 GiB); 64 MiB chunks save >500 MiB.
+    out_bytes = rows * heads * dim * out.element_size()
+    gate_bytes = rows * heads * 4
+    assert peak_chunked - out_bytes - gate_bytes <= model._NPU_SCALE_CHUNK_BYTES + (8 << 20)
     assert peak_unchunked - peak_chunked > (500 << 20)
 
 
@@ -526,5 +530,4 @@ def test_post_adapter_npu_bounds_peak_memory(monkeypatch):
     unchunked, peak_unchunked = measure(False)
     chunked, peak_chunked = measure(True)
     torch.testing.assert_close(chunked, unchunked, rtol=1e-5, atol=1e-5)
-    # 20480 x 24576 FP32 RMSNorm peaks ~3.8 GiB unchunked vs ~0.8 GiB with 4096-row tiles.
     assert peak_unchunked - peak_chunked > (2048 << 20)

@@ -463,7 +463,6 @@ def attention_with_sinks(
     return _scale_sink(out, lse, sinks, q)
 
 
-# Target FP32 workspace per row chunk when bounding NPU elementwise scaling.
 _NPU_SCALE_CHUNK_BYTES = 64 << 20
 
 
@@ -474,22 +473,25 @@ def _scale_rows_chunked(
     *,
     out: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
-    max_fp32_bytes: int | None = None,
+    max_workspace_bytes: int | None = None,
 ) -> torch.Tensor:
-    """Apply row-wise FP32 scaling in bounded chunks, bit-identical to eager."""
     valid = len(src) if index is None else len(index)
     dtype = out.dtype if out is not None else (out_dtype or src.dtype)
     if out is None:
         out = src.new_empty((valid, *src.shape[1:]), dtype=dtype)
     if valid == 0:
         return out
-    cap = _NPU_SCALE_CHUNK_BYTES if max_fp32_bytes is None else max_fp32_bytes
-    row_fp32_bytes = math.prod(src.shape[1:]) * 4
-    chunk = max(1, cap // row_fp32_bytes) if cap > 0 and row_fp32_bytes > 0 else valid
+    cap = _NPU_SCALE_CHUNK_BYTES if max_workspace_bytes is None else max_workspace_bytes
+    row_workspace_bytes = math.prod(src.shape[1:]) * (4 + max(src.element_size(), out.element_size()))
+    chunk = max(1, cap // row_workspace_bytes) if cap > 0 and row_workspace_bytes > 0 else valid
     for start in range(0, valid, chunk):
         stop = min(valid, start + chunk)
         part = src[start:stop] if index is None else src[index[start:stop]]
-        out[start:stop] = (part.float() * scale[start:stop, ..., None]).to(dtype)
+        scaled = part.to(torch.float32, copy=True)
+        del part
+        scaled.mul_(scale[start:stop, ..., None])
+        out[start:stop] = scaled.to(dtype)
+        del scaled
     return out
 
 
