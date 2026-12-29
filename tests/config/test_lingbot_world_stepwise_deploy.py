@@ -104,27 +104,33 @@ def test_auto_profile_checks_checkpoint_geometry(
 
 
 @pytest.mark.parametrize("root_heads,stage_heads", [(40, 12), (12, 40)])
-@pytest.mark.parametrize("platform_override", [False, True], ids=["stage", "cuda-stage"])
-def test_auto_profile_uses_worker_checkpoint(tmp_path, monkeypatch, root_heads, stage_heads, platform_override):
+@pytest.mark.parametrize("source", ["stage", "platform", "nested", "subdir"])
+def test_auto_profile_uses_worker_checkpoint(tmp_path, monkeypatch, root_heads, stage_heads, source):
     from vllm_omni.config import lingbot_world, resolve_omni_config
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: 2)
-    root, worker = tmp_path / "root", tmp_path / "worker"
+    root = tmp_path / "root"
+    worker = root / "worker" if source == "subdir" else tmp_path / "worker"
     for path, heads in ((root, root_heads), (worker, stage_heads)):
         (path / "transformer").mkdir(parents=True)
         (path / "transformer/config.json").write_text(json.dumps({"num_attention_heads": heads}))
 
-    overlay: dict[str, object] = {
-        "base_config": str(get_deploy_config_path(_DEPLOY)),
-        "stages": [{"stage_id": 0, "model": str(root if platform_override else worker)}],
-    }
-    if platform_override:
-        overlay["platforms"] = {"cuda": {"stages": [{"stage_id": 0, "model": str(worker)}]}}
+    overlay: dict[str, object] = {"base_config": str(get_deploy_config_path(_DEPLOY))}
+    if source == "subdir":
+        overlay["stages"] = [{"stage_id": 0, "model_subdir": worker.name}]
+    elif source == "stage":
+        overlay["stages"] = [{"stage_id": 0, "model": str(worker)}]
+    else:
+        overlay["stages"] = [{"stage_id": 0, "model": str(root)}]
+        settings: dict[str, object] = {"stage_id": 0, "model": str(worker)}
+        if source == "nested":
+            settings.update(model=str(root), engine_extras={"model": str(worker)})
+        overlay["platforms"] = {"cuda": {"stages": [settings]}}
     deploy_path = tmp_path / "deploy.yaml"
-    deploy_path.write_text(yaml.safe_dump(overlay))
+    deploy_path.write_text(yaml.safe_dump(overlay, sort_keys=False))
     resolved = resolve_omni_config(
         str(root),
         trust_remote_code=False,
