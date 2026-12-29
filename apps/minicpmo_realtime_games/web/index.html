@@ -21,6 +21,10 @@
     h2 { font-size: 28px; margin: 16px 22px 4px }
     h2::after { content: '→'; float: right; font-weight: 400 }
     p { margin: 0 22px 22px; color: #485669 }
+    details { margin-top: 30px; padding: 14px 18px; border: 2px solid; border-radius: 16px; background: #fffefa }
+    summary { cursor: pointer; font-weight: 700 }
+    details p { margin: 12px 0 0 }
+    code { overflow-wrap: anywhere }
     @media (max-width: 650px) { nav { grid-template-columns: 1fr } main { max-width: 430px } }
   </style>
 </head>
@@ -39,6 +43,12 @@
         <p>滑动合并数字，或让 AI 接手棋盘。</p>
       </a>
     </nav>
+    <details>
+      <summary>用独立浏览器体验纯视觉控制</summary>
+      <p>上方游戏内的 AI 可使用坐标提示。独立模式只看完整网页截图，用鼠标和键盘操作。请先连接模型服务，在本机安装 Playwright 和 Chromium，然后从仓库根目录运行以下命令。</p>
+      <p>2048　<code>python apps/minicpmo_realtime_games/browser_use.py --compact</code></p>
+      <p>切水果　<code>python apps/minicpmo_realtime_games/browser_use.py --url http://127.0.0.1:7865/fruit_slice/</code></p>
+    </details>
   </main>
 </body>
 </html>

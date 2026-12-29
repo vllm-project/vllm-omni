@@ -5,9 +5,17 @@ MiniCPM-o 5.5 play. Both games use the same local server. The interface is in
 Chinese. Manual play and two recorded Fruit Slice rounds work without a
 checkpoint, microphone or GPU.
 
-## How mouse control works
+There are two ways to let the model play.
 
-In live play MiniCPM-o chooses where to click from a game image. Both
+- [Browser control](#control-a-separate-browser) uses full screenshots and
+  Playwright input. Try it on either game in manual mode or on another
+  trusted test page. Only this option needs Playwright.
+- [Assisted play](#play-with-minicpm-o) runs inside each game and can give
+  the model coordinate hints and game-specific feedback.
+
+## How assisted mouse control works
+
+In assisted play MiniCPM-o chooses where to click from a game image. Both
 games declare the same `click(x, y)` tool. Coordinates are integers from
 0 to 1000 on each axis, from the top left to the bottom right of the
 image. For example, `click(500, 500)` points at its center.
@@ -92,6 +100,63 @@ To use another alias, enter it in **模型连接设置** in Fruit Slice or open
 `/2048/?model=ALIAS`. Fruit Slice also allows a custom WebSocket URL.
 Use only a trusted endpoint, since it will receive the game frames and any
 enabled microphone input.
+
+## Control a separate browser
+
+Start the web and model services as above. On the computer with your display,
+run these commands from the repository root. Use the default model alias
+`minicpmo-5.5`. If the web service runs remotely, forward its port first.
+
+```bash
+python -m pip install aiohttp playwright
+python -m playwright install chromium
+python apps/minicpmo_realtime_games/browser_use.py --compact
+```
+
+Alternatively, set `CHROME_BIN` to an installed Chrome executable and skip
+the Chromium download. Pass `--port` if your local web port differs from 7865.
+The launcher opens a control window and a fresh, headless Chromium browser.
+The image on the left is the target browser's live viewport. Opening
+`computer.html` directly does not grant control.
+
+1. **2048** opens by default. Keep the game in manual mode. Choose **仅点击**,
+   check **只执行一步**, enter “请点击向左的箭头按钮。” and press **开始控制**.
+   Check the board and the reported coordinates. For continuous play, uncheck
+   single step, choose **仅按键** and try “请连续玩2048。每张图都要立即用
+   key_press 按一个方向键移动棋盘，把相同数字合并。不要点击 AI 接管。”
+2. **Fruit Slice** uses the same controller. Close the window and run
+   `python apps/minicpmo_realtime_games/browser_use.py --url http://127.0.0.1:7865/fruit_slice/`.
+   Click **开始游戏** in the preview, choose **仅拖动** and try “玩切水果。每帧看到水果就立即用鼠标从水果左边拖到右边，避开炸弹。不要点击其他按钮。”
+3. **Other test pages** can use the same `--url` option. Try a page with
+   colored buttons, select **仅点击** and ask “请用鼠标点击红色按钮，只点一次。”
+   Check **只执行一步** to stop after one accepted input. The combined tool
+   option also supports pointer movement. Keys are limited to the four arrows,
+   Enter, Space, Tab and Escape.
+
+Press **Esc** or **停止并接管** to stop. Clicking or dragging in the preview
+also takes over. A gesture already sent to the browser can finish. The
+controller stops on navigation or when the control tab becomes hidden.
+Close the control window to end the temporary session.
+
+Use only trusted test pages without sensitive content. Actions can change a
+page and screenshots can contain misleading instructions. The controller
+checks the target origin before capture and input. It has no access to your
+usual browser profile or desktop. **用麦克风指挥** opts into microphone input.
+While running, the model receives the task, viewport JPEGs and optional
+microphone audio. The target needs no integration. The controller reads no
+game state or DOM and adds no labels, click marks or hints to the images.
+
+The viewport is 1080×810, or 720×810 with `--compact`. The model supplies
+0–1000 coordinates. Playwright sends mouse or keyboard input to the page.
+An acknowledgment reports only whether the input was sent. The next
+screenshot shows the effect. A click may miss, a direction may be blocked,
+and fast fruit may move before a drag arrives.
+
+Continuous mode samples during input execution with at most two observations
+in flight. Samples are at least 450 ms apart, or one second with the microphone.
+The controller ignores stale decisions, including those based on frames
+captured before the last action finished or before new speech. It renews
+the model session after 48 observations and keeps the task and browser open.
 
 ## Play with MiniCPM-o
 
@@ -187,7 +252,7 @@ only the `click` tool. It resumes on the same board after any spoken
 reply finishes playing. After 64 observations the client renews the
 session to leave room for tool calls and replies.
 
-## What the browser sends
+## What the assisted games send
 
 The server listens on 127.0.0.1. Both games use a same-origin WebSocket at
 `/v1/realtime` by default. Each observation carries one second of mono
@@ -220,7 +285,8 @@ python -m pytest -q apps/minicpmo_realtime_games/tests/test_server.py
 
 To test browser clicks and manual takeover at desktop and phone sizes,
 install Python Playwright 1.45+ and Chromium, or set `CHROME_BIN` to an
-installed Chrome executable. The browser test uses a scripted model.
+installed Chrome executable. The scripted model tests also drive a separate
+HTML page and check trusted browser events and navigation handling.
 
 ```bash
 python -m pytest -q apps/minicpmo_realtime_games/tests/test_click.py

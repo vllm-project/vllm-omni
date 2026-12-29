@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from apps.minicpmo_realtime_games.server import create_app
@@ -53,13 +54,17 @@ window.WebSocket = class {
 """
 
 
+async def launch_browser(driver):
+    executable = os.environ.get("CHROME_BIN", driver.chromium.executable_path)
+    if not Path(executable).is_file():
+        pytest.skip("Install Chromium or set CHROME_BIN")
+    return await driver.chromium.launch(executable_path=executable)
+
+
 @pytest.mark.parametrize(("width", "height", "scale"), [(1230, 810, 1), (390, 844, 2)])
 async def test_mouse_control(width: int, height: int, scale: int) -> None:
     async with TestServer(create_app()) as server, playwright.async_playwright() as driver:
-        executable = os.environ.get("CHROME_BIN", driver.chromium.executable_path)
-        if not Path(executable).is_file():
-            pytest.skip("Install Chromium or set CHROME_BIN")
-        browser = await driver.chromium.launch(executable_path=executable)
+        browser = await launch_browser(driver)
         page = await browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=scale)
         await page.add_init_script(REALTIME)
         await page.goto(str(server.make_url("/2048/")))
@@ -113,10 +118,7 @@ async def test_mouse_control(width: int, height: int, scale: int) -> None:
 
 async def test_spoken_commands_and_automatic_clicks_use_separate_sessions() -> None:
     async with TestServer(create_app(model_port=0)) as server, playwright.async_playwright() as driver:
-        executable = os.environ.get("CHROME_BIN", driver.chromium.executable_path)
-        if not Path(executable).is_file():
-            pytest.skip("Install Chromium or set CHROME_BIN")
-        browser = await driver.chromium.launch(executable_path=executable)
+        browser = await launch_browser(driver)
         page = await browser.new_page()
         await page.add_init_script(REALTIME)
         await page.route("**/api/model-status", lambda route: route.fulfill(json={"state": "ready", "speech": False}))
@@ -191,4 +193,65 @@ async def test_spoken_commands_and_automatic_clicks_use_separate_sessions() -> N
         assert await page.evaluate("socket.result.ok")
         assert await page.inner_text("#turns") == "2"
         assert "按口令向上移动" in await page.inner_text("#status")
+        await browser.close()
+
+
+async def test_controller_drives_a_separate_page_and_rejects_old_inputs() -> None:
+    from apps.minicpmo_realtime_games.browser_use import VIEWPORT, connect
+
+    async def controls(request):
+        return web.Response(
+            content_type="text/html",
+            text="""
+            <button style="position:fixed;inset:40%" onclick="this.textContent=event.isTrusted">Click</button>
+            <script>
+              document.onkeydown = e => document.title = e.key;
+              document.onpointermove = e => {
+                if (e.buttons) document.title = 'drag ' + e.clientX;
+              };
+            </script>
+            """,
+        )
+
+    app = web.Application()
+    app.router.add_get("/", controls)
+    async with TestServer(app) as site, TestServer(create_app()) as server, playwright.async_playwright() as driver:
+        browser = await launch_browser(driver)
+        target = await browser.new_page(viewport=VIEWPORT)
+        panel = await browser.new_page(viewport={"width": 980, "height": 760})
+        await panel.add_init_script(REALTIME)
+        await connect(panel, target, str(server.make_url("/computer.html")), str(site.make_url("/")))
+        assert not await target.evaluate("!!window.browserDriver")
+        await panel.fill("#task", "点击按钮")
+        await panel.check("#single")
+        await panel.click("#start")
+        await panel.wait_for_function("window.socket?.frame === 1")
+        assert await panel.evaluate("socket.tools") == ["click"]
+        await panel.evaluate("socket.click(500,500,'one')")
+        await panel.wait_for_function("socket.result?.ok && socket.readyState === 3")
+        assert await target.inner_text("button") == "true"
+
+        await panel.evaluate("async () => window.rev = (await browserDriver('capture')).revision")
+        for name, args in [
+            ("click", {"x": 0, "y": 1001}),
+            ("move", {"x": True, "y": 500}),
+            ("click", {"x": 500, "y": 500, "selector": "button"}),
+            ("key_press", {"key": "Control+p"}),
+            ("evaluate", {}),
+        ]:
+            assert not await panel.evaluate("a => browserDriver('input',rev,...a)", [name, args])
+        assert await panel.evaluate("browserDriver('input',rev,'key_press',{key:'ArrowLeft'})")
+        assert await target.title() == "ArrowLeft"
+        assert await panel.evaluate("browserDriver('input',rev,'drag',{x:0,y:0,to_x:1000,to_y:0})")
+        assert await target.title() == f"drag {VIEWPORT['width'] - 1}"
+
+        await panel.click("#start")
+        await panel.wait_for_function("socket.readyState === 1 && socket.frame === 1")
+        await panel.click("#screen")
+        assert await panel.evaluate("socket.readyState") == 3
+        await target.reload()
+        assert not await panel.evaluate("browserDriver('input',rev,'click',{x:500,y:500})")
+        assert await target.inner_text("button") == "Click"
+        with pytest.raises(playwright.Error):
+            await target.goto(str(server.make_url("/2048/")))
         await browser.close()
