@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1560
+R2_01_EXPECTED_COUNT = 1529
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -84,8 +84,6 @@ NIGHTLY_BLOCKING_COLLECTIVE_JOBS = (
 NIGHTLY_BLOCKING_FULL_MODEL_LABELS = (
     "Qwen3-TTS Base Full-Model Expansion",
     "Qwen3-TTS CustomVoice Full-Model Expansion",
-    "MiniCPM-o Offline Full-Model Modalities",
-    "MiniCPM-o Online Full-Model Modalities",
 )
 TINY_DIFFUSION_PATH = "tests/model_tests/diffusion/test_common_offline.py"
 TINY_DIFFUSION_STABLE_4GPU_CASES = (
@@ -901,7 +899,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        315,
+        296,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1634,10 +1632,10 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py",
-                "14",
+                "6",
                 "omni",
                 "rocm-omni-full-model-additions",
-                "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
+                "tests/e2e/online_serving/test_minicpmo_4_5.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
                 "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
@@ -1878,7 +1876,17 @@ def test_minimax_h3_50step_uses_a_separate_nightly_budget() -> None:
     cases = {c["test_name"]: c for c in json.loads(config.read_text(encoding="utf-8"))}
     assert cases[name]["mark"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["mark"]
     assert cases[name]["server_params"] == cases["test_minimax_h3_t2v_4gpu_mi300"]["server_params"]
-    assert cases[name]["benchmark_params"] == cases["test_minimax_h3_t2v_50step_4gpu"]["benchmark_params"]
+
+    def workload(params: list[dict]) -> list[dict]:
+        return [{key: value for key, value in point.items() if key != "baseline"} for point in params]
+
+    cuda_params = cases["test_minimax_h3_t2v_50step_4gpu"]["benchmark_params"]
+    assert workload(cases[name]["benchmark_params"]) == workload(cuda_params)
+    assert "baseline" not in cases[name]["benchmark_params"][0]
+    h100 = cuda_params[0]["baseline"]
+    assert set(h100) == {"H100"}
+    assert set(h100["H100"]) == {"mean_e2el_ms"}
+    assert h100["H100"]["mean_e2el_ms"] > 0
     deps = _load_yaml(AMD_SOURCE_DEPENDENCIES)["source_file_dependencies"]
     assert cases[name]["benchmark_params"][0]["dataset_path"] in deps["diffusion_minimax_h3_perf"]
 

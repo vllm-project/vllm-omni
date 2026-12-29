@@ -362,6 +362,19 @@ def test_realtime_missing_allowlist_dir_is_checked_on_request_not_init(mocker: M
     engine.generate.assert_not_called()
 
 
+@pytest.mark.parametrize("key", ["continue_from", "continue_into"])
+def test_realtime_refuses_latent_continuation_before_generation(mocker: MockerFixture, key: str):
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=mocker.MagicMock())
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "test", "extra_params": {key: "video_gen_source"}})
+        started, error = ws.receive_json(), ws.receive_json()
+
+    assert (started["type"], error["type"]) == ("video.start", "error")
+    assert f"{key} is not supported for streaming video sessions; use POST /v1/videos" in error["message"]
+    engine.generate.assert_not_called()
+
+
 def test_realtime_video_start_omits_inline_audio_base64(mocker: MockerFixture):
     captured: dict[str, Any] = {}
 
