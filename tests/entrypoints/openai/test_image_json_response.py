@@ -3,6 +3,7 @@
 
 """Unit tests for image response JSON serialization."""
 
+import json
 import sys
 import types
 
@@ -24,32 +25,60 @@ def _response() -> ImageGenerationResponse:
     )
 
 
-def test_image_json_response_prefers_orjson(monkeypatch: pytest.MonkeyPatch) -> None:
-    primary = types.ModuleType("orjson")
-    primary.dumps = lambda payload: b'{"serializer": "orjson"}'
-    fallback = types.ModuleType("meteorjson")
-    fallback.dumps = lambda payload: b'{"serializer": "meteorjson"}'
-    monkeypatch.setitem(sys.modules, "orjson", primary)
-    monkeypatch.setitem(sys.modules, "meteorjson", fallback)
-
-    result = api_server._image_json_response(_response())
-
+def _assert_serialized(response: ImageGenerationResponse, result: Response) -> None:
     assert isinstance(result, Response)
-    assert result.body == b'{"serializer": "orjson"}'
     assert result.media_type == "application/json"
+    decoded = json.loads(result.body)
+    assert decoded == response.model_dump(mode="json")
+    assert decoded["data"][0]["b64_json"] == "eA=="
+
+
+def _serializer(calls: list[str], name: str) -> types.ModuleType:
+    module = types.ModuleType(name)
+
+    def dumps(payload):
+        calls.append(name)
+        return json.dumps(payload).encode()
+
+    module.dumps = dumps
+    return module
+
+
+def test_image_json_response_prefers_orjson(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setitem(sys.modules, "orjson", _serializer(calls, "orjson"))
+    monkeypatch.setitem(sys.modules, "meteorjson", _serializer(calls, "meteorjson"))
+    response = _response()
+
+    result = api_server._image_json_response(response)
+
+    _assert_serialized(response, result)
+    assert calls == ["orjson"]
 
 
 def test_image_json_response_falls_back_to_meteorjson(monkeypatch: pytest.MonkeyPatch) -> None:
-    fallback = types.ModuleType("meteorjson")
-    fallback.dumps = lambda payload: b'{"serializer": "meteorjson"}'
+    calls: list[str] = []
     monkeypatch.setitem(sys.modules, "orjson", None)
-    monkeypatch.setitem(sys.modules, "meteorjson", fallback)
+    monkeypatch.setitem(sys.modules, "meteorjson", _serializer(calls, "meteorjson"))
+    response = _response()
 
-    result = api_server._image_json_response(_response())
+    result = api_server._image_json_response(response)
 
-    assert isinstance(result, Response)
-    assert result.body == b'{"serializer": "meteorjson"}'
-    assert result.media_type == "application/json"
+    _assert_serialized(response, result)
+    assert calls == ["meteorjson"]
+
+
+def test_image_json_response_uses_real_meteorjson(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    meteorjson = pytest.importorskip("meteorjson")
+    assert hasattr(meteorjson, "dumps")
+    monkeypatch.setitem(sys.modules, "orjson", None)
+    response = _response()
+
+    result = api_server._image_json_response(response)
+
+    _assert_serialized(response, result)
 
 
 def test_image_json_response_returns_response_without_fast_json(monkeypatch: pytest.MonkeyPatch) -> None:
