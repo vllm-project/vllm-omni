@@ -379,12 +379,6 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             "Use layer offload instead: diffusion_offload_config={'mode': 'layer', "
             "'components': ['dit']}, or the legacy --enable-layerwise-offload."
         )
-    if layerwise_offload and configured_world_size != 1:
-        raise ValueError(
-            "MAGI-2 ordinary layerwise offload is a single-worker path; "
-            f"got world_size={configured_world_size}. Use distributed layerwise "
-            "offload for multi-worker layouts."
-        )
     if layerwise_offload and getattr(parallel, "use_hsdp", False):
         raise ValueError("MAGI-2 ordinary layerwise offload cannot be combined with HSDP")
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() != configured_world_size:
