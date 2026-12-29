@@ -51,8 +51,9 @@ class WeightBackend(str, enum.Enum):
 
 @dataclass(frozen=True)
 class ExecutionOffloadFacts:
-    """Engine and executor offload facts shared across backends (RFC 01 section 9.2)."""
+    """Offload facts shared across backends (RFC 01 section 9.2)."""
 
+    enabled: bool
     weight_collectives: bool
     text_encoder_allgather: bool
     whole_component_offload: bool

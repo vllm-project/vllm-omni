@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -236,6 +237,100 @@ async def test_inline_dispatch_request_error(client, mock_engine):
     assert output.request_id == "req-err"
     assert output.error == "Engine failure"
     assert not output.images
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_withdraw_before_inline_dispatch(client, mock_engine, streaming):
+    seen = []
+
+    async def stream(request):
+        seen.append(request.prompt)
+        yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
+
+    mock_engine.step_streaming = stream
+    client.od_config.streaming_output = streaming
+    params = OmniDiffusionSamplingParams()
+    await client.add_request_async("x", "old", params)
+    await client.abort_requests_async(["x", "x"])
+    await client.add_request_async("y", "peer", params)
+    await client.add_request_async("x", "new", params)
+    await asyncio.gather(*client._tasks["y"], *client._tasks["x"], return_exceptions=True)
+    await asyncio.sleep(0)
+
+    assert seen == ["peer", "new"]
+    assert not client._tasks
+    mock_engine.abort.assert_not_called()
+    assert [client.get_diffusion_output_nowait().request_id for _ in range(2)] == ["y", "x"]
+    assert client.get_diffusion_output_nowait() is None
+
+
+@pytest.mark.asyncio
+async def test_inline_shutdown_before_first_task_step(client, mock_engine):
+    await client.add_request_async("x", "old", OmniDiffusionSamplingParams())
+    (queued,) = client._tasks["x"]
+    client.shutdown()
+    with pytest.raises(asyncio.CancelledError):
+        await queued
+    await asyncio.sleep(0)
+    assert not client._tasks
+    mock_engine.step_streaming.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_inline_dispatch_creation_failure(client, monkeypatch):
+    rejected = []
+
+    def reject(coro):
+        rejected.append(coro)
+        raise RuntimeError("creation failed")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(asyncio, "create_task", reject)
+        with pytest.raises(RuntimeError, match="creation failed"):
+            await client.add_request_async("x", "old", OmniDiffusionSamplingParams())
+    assert len(rejected) == 1
+    assert inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
+    assert not client._tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True])
+async def test_inline_abort_reaches_all_dispatches_for_one_id(client, mock_engine, started):
+    entered, release = asyncio.Event(), asyncio.Event()
+    visits = []
+
+    async def stream(request):
+        visits.append(request.prompt)
+        entered.set()
+        await release.wait()
+        yield [OmniRequestOutput.from_diffusion(request_id=request.request_id, images=[])]
+
+    mock_engine.step_streaming = stream
+    params = OmniDiffusionSamplingParams()
+    await client.add_request_async("x", "first", params)
+    if started:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+    await client.add_request_async("x", "update", params)
+    await client.add_request_async("x", "last", params)
+    group = list(client._tasks["x"])
+    try:
+        await client.abort_requests_async(["x"])
+        if started:
+            mock_engine.abort.assert_called_once_with("x")
+        else:
+            mock_engine.abort.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(*group, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert visits == (["first"] if started else [])
+    if started:
+        output = client.get_diffusion_output_nowait()
+        assert output is not None and output.request_id == "x"
+    else:
+        assert client.get_diffusion_output_nowait() is None
+    assert not client._tasks
 
 
 def test_inline_shutdown(client, mock_engine):

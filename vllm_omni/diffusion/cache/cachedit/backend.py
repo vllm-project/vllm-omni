@@ -31,6 +31,11 @@ logger = init_logger(__name__)
 RefreshCacheContextFunc: TypeAlias = Callable[[Any, int, bool], None]
 
 
+def is_cached(target: Any) -> bool:
+    """Return whether Cache-DiT currently wraps ``target``."""
+    return BlockAdapter.is_cached(target)
+
+
 def _cfg_parallel_world_size() -> int:
     """Return the CFG-parallel world size, or 1 when the parallel state is not initialized."""
     from vllm_omni.diffusion.distributed.parallel_state import (
@@ -67,6 +72,59 @@ def resolve_has_separate_cfg(has_separate_cfg: bool) -> bool:
         cfg_world_size,
     )
     return False
+
+
+def _set_cfg_parallel_cache_isolation(transformer: nn.Module, cfg_world_size: int) -> None:
+    """Keep Cache-DiT cache decisions local to each CFG-parallel branch.
+
+    Cache-DiT's v1 block wrappers all-reduce residual statistics over the default
+    world group once distributed is initialized. Under CFG parallelism those ranks
+    hold different conditioning branches, so the reduction can let a branch reuse
+    cache even when its own residual exceeds the threshold. Cache-DiT's own
+    CFG-parallel integration marks the cache context manager with
+    ``_cfg_parallel_only`` to take the local decision path; mirror that marker on
+    the manager installed by vLLM-Omni's CFG groups.
+
+    Combining CFG parallelism with model-parallel sharding is rejected before the
+    cache is enabled by ``_raise_if_unsupported_cfg_parallel_cache``: this marker
+    makes each rank decide locally, but Cache-DiT does not synchronize those
+    decisions across shards of the same branch.
+    """
+    context_manager = getattr(transformer, "_context_manager", None)
+    if context_manager is None:
+        return
+    context_manager._cfg_parallel_only = cfg_world_size > 1
+
+
+def _raise_if_unsupported_cfg_parallel_cache() -> None:
+    """Reject CFG parallelism combined with sequence or tensor parallelism.
+
+    Cache-DiT keeps CFG-parallel cache decisions local to each branch and does not
+    synchronize them across shards of the same branch. With CFG and SP/TP active
+    together, shards of one branch can choose different middle-block skips, leaving
+    their model-parallel collectives unbalanced. Fail at enable time rather than
+    risking a distributed hang.
+    """
+    cfg_world_size = _cfg_parallel_world_size()
+    if cfg_world_size <= 1:
+        return
+    from vllm.distributed import get_tensor_model_parallel_world_size
+
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        get_sequence_parallel_world_size,
+    )
+
+    sequence_parallel_world_size = get_sequence_parallel_world_size()
+    tensor_parallel_world_size = get_tensor_model_parallel_world_size()
+    if sequence_parallel_world_size <= 1 and tensor_parallel_world_size <= 1:
+        return
+    raise ValueError(
+        "Cache-DiT does not support CFG parallelism combined with sequence or tensor parallelism "
+        f"(cfg_parallel_size={cfg_world_size}, sequence_parallel_size={sequence_parallel_world_size}, "
+        f"tensor_parallel_size={tensor_parallel_world_size}). Cache decisions across shards of the "
+        "same CFG branch are not synchronized. Disable Cache-DiT or set sequence_parallel_size=1 "
+        "and tensor_parallel_size=1."
+    )
 
 
 @dataclass(frozen=True)
@@ -154,8 +212,10 @@ def set_separate_cfg(transformer: nn.Module, do_true_cfg: bool) -> None:
     """
     if not BlockAdapter.is_cached(transformer):
         return
+    cfg_world_size = _cfg_parallel_world_size()
+    _set_cfg_parallel_cache_isolation(transformer, cfg_world_size)
     # Same rule as resolve_has_separate_cfg, without its log line: this runs once per request.
-    enable_separate_cfg = do_true_cfg and _cfg_parallel_world_size() == 1
+    enable_separate_cfg = do_true_cfg and cfg_world_size == 1
     cache_dit.refresh_context(
         transformer,
         cache_config=DBCacheConfig().reset(enable_separate_cfg=enable_separate_cfg),
@@ -177,6 +237,27 @@ def _make_pipeline_transformer_getter(
         return cast(nn.Module, attrgetter(name)(pipeline))
 
     return get_pipeline_transformer
+
+
+def _clear_steps_computation_mask(transformer: nn.Module) -> None:
+    """Drop a retained SCM mask after a refresh with no predefined mask.
+
+    Cache-DiT's ``BasicCacheConfig.update`` ignores ``None`` values, so
+    ``cache_dit.refresh_context`` cannot remove an already installed
+    ``steps_computation_mask`` by passing ``None``. Rebuild the contexts first,
+    then clear the mask on each installed context. Leaving a 20-step static mask
+    in place for a 5-step follow-up request would let the old plan skip that
+    request's final step.
+    """
+    context_manager = getattr(transformer, "_context_manager", None)
+    context_names = getattr(transformer, "_context_names", None)
+    if context_manager is None or not isinstance(context_names, (list, tuple)):
+        return
+    for context_name in context_names:
+        context = context_manager.get_context(context_name)
+        cache_config = getattr(context, "cache_config", None)
+        if cache_config is not None:
+            cache_config.steps_computation_mask = None
 
 
 def _build_cache_context_refresh(
@@ -208,8 +289,9 @@ def _build_cache_context_refresh(
                     ),
                     verbose=verbose,
                 )
-                return
-            cache_dit.refresh_context(transformer, num_inference_steps=num_inference_steps, verbose=verbose)
+            else:
+                cache_dit.refresh_context(transformer, num_inference_steps=num_inference_steps, verbose=verbose)
+            _clear_steps_computation_mask(transformer)
             return
 
         refresh_config = DBCacheConfig().reset(
@@ -241,6 +323,7 @@ def enable_cache_for_dit(
 ) -> RefreshCacheContextFunc:
     """Enable Cache-DiT for a standard single-transformer DiT pipeline."""
 
+    _raise_if_unsupported_cfg_parallel_cache()
     projected_config = CacheDiTConfig.from_diffusion_config(cache_config)
     db_cache_config = projected_config.to_db_cache_config()
     calibrator_config = projected_config.to_calibrator_config()
@@ -288,6 +371,7 @@ def enable_cache_for_dit(
             calibrator_config=calibrator_config,
         )
 
+    _set_cfg_parallel_cache_isolation(transformer, _cfg_parallel_world_size())
     return _build_cache_context_refresh(cache_config, get_pipeline_transformer)
 
 
@@ -357,6 +441,7 @@ class CacheDiTBackend(CacheBackend):
         self._cache_targets: list[Any] = []
 
     def enable(self, pipeline: SupportsComponentDiscovery) -> None:
+        _raise_if_unsupported_cfg_parallel_cache()
         pipeline_name = type(pipeline).__name__
         custom_enabler = CUSTOM_DIT_ENABLERS.get(pipeline_name)
         self._refresh_funcs = []
@@ -401,10 +486,28 @@ class CacheDiTBackend(CacheBackend):
             if not self._refresh_funcs:
                 raise ValueError(f"Pipeline {pipeline_name} has no declared DiT modules for Cache-DiT")
 
-        pipeline._cache_dit_targets = tuple(self._cache_targets)
+        pipeline._cache_dit_targets = tuple(self._cache_targets)  # type: ignore[attr-defined]
+        if getattr(pipeline, "_cache_dit_refresh_for_schedule", None) is None:
+            # Pipelines such as Qwen-Image-2.1 can resolve a different schedule
+            # than the runner refreshed from (sample_sigmas/request sigmas).
+            # Expose the effective schedule callback for those pipelines.
+            refresh_funcs = tuple(self._refresh_funcs)
+
+            def _refresh_for_schedule(
+                pipeline: SupportsComponentDiscovery,
+                timesteps: Any,
+                boundary_timestep: Any = None,
+                verbose: bool = True,
+            ) -> None:
+                if timesteps is None:
+                    return
+                for refresh_func in refresh_funcs:
+                    refresh_func(pipeline, len(timesteps), verbose)
+
+            pipeline._cache_dit_refresh_for_schedule = _refresh_for_schedule  # type: ignore[attr-defined]
         # Under CFG parallel, Cache-DiT counts one transformer call per rank as one denoise step
         # (resolve_has_separate_cfg), so CFGParallelMixin must not run two branches on one rank.
-        pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1
+        pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1  # type: ignore[attr-defined]
 
         self.enabled = True
         logger.info("Cache-dit enabled successfully on %s", pipeline_name)
@@ -428,7 +531,7 @@ class CacheDiTBackend(CacheBackend):
             self._cache_targets = []
             if hasattr(pipeline, "_cache_dit_targets"):
                 del pipeline._cache_dit_targets
-            pipeline._cache_dit_one_call_per_cfg_rank = False
+            pipeline._cache_dit_one_call_per_cfg_rank = False  # type: ignore[attr-defined]
             if hasattr(pipeline, "_cache_dit_refresh_for_schedule"):
                 del pipeline._cache_dit_refresh_for_schedule
             self.enabled = False

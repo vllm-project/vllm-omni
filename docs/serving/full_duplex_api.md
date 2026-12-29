@@ -189,6 +189,113 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --port 8091
 ```
 
+All encoder modes use the standard `minicpmo_4_5.yaml`.
+
+### Run MiniCPM-o E and PD on one GPU
+
+By default, `minicpmo_4_5.yaml` keeps both audio and vision towers inside the
+Thinker, with managed encoder separation (`duplex_encoder_config`), early CPU
+frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and local P/D
+rotation (`minicpmo_duplex_split_prefill_decode`) all disabled by default.
+
+To opt in to a managed audio/vision encoder (E) alongside the Thinker (PD) on
+one CUDA GPU (and optionally enable early CPU frame preparation and local P/D
+rotation), set Stage 0 `additional_config` via `--stage-overrides` or a
+deployment overlay:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":1,"max_num_batched_tokens":16384,"gpu_memory_utilization":0.15},"minicpmo_duplex_early_cpu_preprocessing":true,"minicpmo_duplex_split_prefill_decode":true}}}'
+```
+
+Each setting can be enabled independently. Explicit `duplex_encoder_endpoints`
+selects external encoders instead of a managed one. Leave
+`duplex_encoder_config` unset (or set it to `null`) to keep both towers inside
+the Thinker.
+
+An explicit `"duplex_encoder_config": {}` selects the underlying E engine
+defaults shown below. A partial object also uses these values for omitted keys.
+
+| Encoder option | Default | Effect |
+| --- | --- | --- |
+| `max_num_seqs` | `16` | Maximum number of encoder requests scheduled together. A request may already contain multiple sessions. |
+| `max_num_batched_tokens` | `16384` | Token budget for an encoder step. A single duplex batch must fit this budget. |
+| `gpu_memory_utilization` | `0.2` | Memory fraction passed to the E engine. Leave headroom for the other stages on the same GPU. |
+| `ec_transfer_config` | Automatic CUDA IPC with host fallback | Set an explicit `ECExampleConnector` producer configuration to use host storage only. |
+
+These settings apply only to E. The default deployment still governs session
+admission and PD scheduling. Both engines use TP1 and the same model,
+revision, dtype and CUDA device. By default, each of the scheduled and
+background vision channels can use one 16 MiB CUDA IPC buffer. CUDA events
+order the GPU copies. An unavailable channel or oversized output falls back
+to the host-backed EC connector under `/dev/shm` (or the system temporary
+directory if `/dev/shm` is unavailable). Vision can run ahead of prefill,
+and managed single-rank PD can pipeline the next complete streaming audio
+unit per session while deferring admission for up to 40 ms when other PD
+requests are running. Streaming audio stays ordered and PD joins any
+in-flight work before building the language input.
+
+The default CUDA deployment sets `cuda_mps: true`. The stage launcher tries
+to start a private NVIDIA MPS daemon for colocated stages and continues
+without MPS if it is unavailable. Check the startup log for
+`Started private MPS` to verify that the daemon started.
+
+Restart the service to change these settings, reload weights, or recover
+from an encoder process failure. Keep `duplex_encoder_endpoints` unset in
+this mode.
+
+### Run independent MiniCPM-o encoder engines
+
+Start E first. Use a private socket directory accessible only to the user
+running both processes. In one terminal, run
+
+```bash
+mkdir -m 700 /tmp/minicpmo-e
+CUDA_VISIBLE_DEVICES=0 python -m vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine \
+  --model openbmb/MiniCPM-o-4_5 --trust-remote-code \
+  --socket-path /tmp/minicpmo-e/0.sock
+```
+
+Once the socket exists, run the combined prefill/decode service in a second
+terminal with the standard deployment file.
+
+```bash
+CUDA_VISIBLE_DEVICES=1 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_endpoints":["/tmp/minicpmo-e/0.sock"]}}}'
+```
+
+E uses one CUDA GPU per process. Set its `--max-num-seqs`,
+`--max-num-batched-tokens` and `--gpu-memory-utilization` independently.
+These limits govern encoder work. The deployment's duplex session limit
+still governs admission. To add a replica, launch another E with its own
+device and socket and add that absolute socket path to the list. Use the
+same model, revision and dtype on both sides. Restart the service and its
+encoders together when changing weights or the endpoint list. If E goes
+down, restore it at the same socket path and reopen affected audio
+sessions. Remove a stale socket file only after confirming the old E
+process has stopped. The PD worker reconnects on the next request. A
+failed connection loses its audio history, while sessions owned by other
+healthy replicas keep their history.
+
+For either encoder deployment, Stage 0 waits up to 10 seconds per online
+encoder RPC by default. Set `duplex_encoder_rpc_timeout_s` in Stage 0's
+`additional_config` to a positive number of seconds. Increase it for slow
+encoders or large media batches. A stalled replica can delay other rows
+until the timeout. Stateless work can then try another replica. Audio is
+never replayed after a timeout. The managed encoder has a separate
+600-second startup timeout.
+
+This mode uses vLLM's `ECExampleConnector` on a single host. The default
+cache root is `/dev/shm`. To use another shared directory, pass E
+`--ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"/path/to/cache"}}'`.
+The PD worker connects as the consumer. Both processes need access to the
+cache directory. Allow space for concurrent embedding batches. The connector
+copies through host memory, so a second GPU may add transfer latency.
+
+### Stream audio to MiniCPM-o
+
 Stream a mono, PCM16, 16 kHz WAV file with the provided client:
 
 ```bash
@@ -261,16 +368,17 @@ stages:
       minicpmo_duplex_early_cpu_preprocessing: true
 ```
 
-The option defaults to `false` and accepts a boolean. It also works with the
-encoders inside the Thinker process. It changes CPU preparation timing, not
-encoder placement, model precision or the API protocol; turn mode is unchanged.
+This boolean defaults to `false`. It also works with the encoders inside the Thinker.
+It changes CPU preparation timing and preserves encoder placement, model
+precision and the API protocol. Turn mode is unchanged.
 Early preparation requires the in-process executor (`uni`, or a subclass of
 `UniProcExecutor`) and a CPU budget of at least four cores. Enabling it on
 turn mode, non-Thinker stages, unsupported executors such as `mp`, or CPU
 budgets below four cores logs a warning once and leaves the hook unbound,
 keeping scheduled preparation.
 Unfinished, failed or mismatched work falls back to scheduled preparation.
-Existing deployment-specific prefetch behavior remains enabled.
+An independent encoder also requests CPU frame prefetch when workers are
+available, even when this boolean is `false`.
 Measure first-audio latency, throughput, busyRTF and output quality for the
 target workload before enabling it in production.
 
@@ -287,10 +395,9 @@ stages:
 ```
 
 The second option rotates prefill and decode batches inside the existing
-Thinker/PD worker; it creates no additional P or D service and requires no
-KV transfer. It defaults to `false`; the audio/vision encoders stay inside
-the Thinker. CPU preprocessing can be enabled independently of rotation.
-Encoder staging is not included.
+Thinker/PD worker without additional P or D services or KV transfer. It
+defaults to `false`. CPU preprocessing and encoder placement are independent
+of rotation.
 
 Rotation applies only while the Thinker has exclusively native duplex work.
 If an ordinary `/v1/chat/completions` request is running or queued, the
