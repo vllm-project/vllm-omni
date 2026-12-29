@@ -120,7 +120,7 @@ the previous video; the engine must not force that storage to be released.
 
 5. **record_device_event** (`platforms/`): Cross-platform GPU event recording for side-stream synchronization. Implemented for CUDA, NPU, ROCm, XPU, MUSA; base class returns `None` (safe no-op).
 
-6. **IPC side-stream D2H** (`ipc.py`): `pack_diffusion_output_shm()` and helpers accept `d2h_stream` parameter; use `pin_memory` + `copy_(non_blocking=True)` on the side stream instead of synchronous `.cpu()`.
+6. **IPC side-stream D2H** (`ipc.py`): `pack_diffusion_output_shm()` and helpers accept `d2h_stream` parameter; use `pin_memory` + `copy_(non_blocking=True)` on the side stream instead of synchronous `.cpu()`. Setting `VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H=1` opts into reusing a single thread-local pinned staging buffer (up to `256 MiB`) across consecutive transfers, released via `release_pinned_d2h_buffer()` when `_async_output_loop` exits.
 
 ### Batch Split
 
