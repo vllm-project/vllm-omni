@@ -60,6 +60,18 @@ not supported by this generic path.
 For adapter-only RL updates and memory/validation requirements, see
 [engine-side LoRA merge](../weight_transfer.md#engine-side-lora-merge).
 
+#### MAGI-2
+
+For a global policy, pass a PEFT adapter targeting the native BF16 matrices
+of the transformer. Use resident weights and `--lora-application merged`.
+Each TP rank selects its input columns of A or output rows of B before
+merging. SP can still distribute the expert banks. A key such as
+`base_model.model.transformer.block.layers.0.attention.linear_qkv.lora_B.weight`
+must span all packed QKV output rows across all modalities. Use the corresponding
+`lora_A.weight` for the input side. The dense and shared MLP projections
+also use their checkpoint row order. The loader rejects separate Q, K and V
+keys, per-expert factors and updates to the FP32 gates or routers.
+
 ### Fixed startup fusion before quantization (MiniMax-H3)
 
 Set `--lora-backend peft --lora-application startup-merge` with one `--lora-path`

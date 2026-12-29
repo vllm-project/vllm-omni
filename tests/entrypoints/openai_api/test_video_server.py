@@ -95,7 +95,7 @@ class FakeAsyncOmni:
             )
         ]
         self.default_sampling_params_list = [OmniDiffusionSamplingParams()]
-        self.model_class_name = "WanPipeline"
+        self.model_class_name: str | None = "WanPipeline"
         self.captured_prompt = None
         self.captured_reference_video_bytes = None
         self.captured_latent_edit_source_bytes = {}
@@ -1493,6 +1493,137 @@ def test_magi2_serving_applies_native_defaults_and_rejects_explicit_frame_mismat
 
 
 @pytest.mark.parametrize(
+    "fields,size,fps,frames",
+    [
+        ({}, "1280x720", 25, 250),
+        ({"fps": "12.5"}, "1280x720", 12.5, 125),
+        ({"size": "720x720"}, "720x720", 25, 250),
+        ({"fps": "12.5", "seconds": "3"}, "1280x720", 12.5, 41),
+        ({"fps": "12.5", "seconds": "30"}, "1280x720", 12.5, 377),
+        ({"extra_params": '{"resolution":"540p","fps":12.5}'}, "896x512", 12.5, 125),
+        (
+            {"extra_params": '{"resolution":"540p"}', "aspect_ratio": "9:16", "fps": "12.5", "seconds": "8"},
+            "512x896",
+            12.5,
+            101,
+        ),
+    ],
+)
+def test_magi2_async_geometry_and_timing(test_client, mocker, fields, size, fps, frames):
+    encoder = _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2VideoPipeline"
+    response = test_client.post("/v1/videos", data={"prompt": "A forest", **fields})
+    assert response.status_code == 200, response.text
+    queued = response.json()
+    completed = _wait_for_status(test_client, queued["id"], VideoGenerationStatus.COMPLETED.value)
+    for metadata in (queued, completed):
+        assert metadata["size"] == size
+        assert metadata["fps"] == fps
+        assert metadata["seconds"] == fields.get("seconds", "10")
+        assert metadata["num_frames"] == frames
+        assert metadata["duration_s"] == pytest.approx(frames / fps)
+    sampling = engine.captured_sampling_params_list[0]
+    assert f"{sampling.width}x{sampling.height}" == size
+    assert sampling.fps == sampling.frame_rate == encoder.call_args.kwargs["fps"] == fps
+    assert sampling.num_frames == frames
+    assert sampling.num_inference_steps == 16
+    if "seconds" in fields:
+        assert sampling.extra_args["duration"] == float(fields["seconds"])
+
+
+def test_magi2_sync_muxes_native_half_rate_and_audio(test_client):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2VideoPipeline"
+
+    async def generate(prompt, request_id, sampling_params_list):
+        params = sampling_params_list[0]
+        assert (params.width, params.height, params.fps, params.frame_rate) == (896, 512, 12.5, 12.5)
+        assert params.num_frames == 13
+        frames = np.zeros((13, 24, 32, 3), dtype=np.uint8)
+        audio = np.zeros((2, round(44100 * params.num_frames / params.fps)), dtype=np.float32)
+        yield MockVideoResult([frames], audios=[audio], sample_rate=44100)
+
+    engine.generate = generate
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "A forest", "fps": "12.5", "seconds": "1", "extra_params": '{"resolution":"540p"}'},
+    )
+    assert response.status_code == 200
+    with av.open(io.BytesIO(response.content)) as container:
+        video = container.streams.video[0]
+        assert float(video.average_rate) == 12.5
+        assert video.frames == 13
+        assert float(video.duration * video.time_base) == pytest.approx(13 / 12.5)
+        assert container.streams.audio[0].codec_context.sample_rate == 44100
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"fps": "24"},
+        {"fps": "25", "extra_params": '{"fps":12.5}'},
+        {"size": "1280x720", "extra_params": '{"resolution":"540p"}'},
+        {"size": "896x512", "width": "512"},
+        {"size": "1280x720", "aspect_ratio": "1:1"},
+        {"width": "896"},
+        {"aspect_ratio": "16:9", "extra_params": '{"aspect_ratio":"9:16"}'},
+        {"fps": "12.5", "seconds": "10", "num_frames": "250"},
+    ],
+)
+def test_magi2_rejects_invalid_or_conflicting_video_fields(test_client, endpoint, fields):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2VideoPipeline"
+    response = test_client.post(endpoint, data={"prompt": "A forest", **fields})
+    assert response.status_code == 400, response.text
+    assert engine.captured_prompt is None
+
+
+def test_magi2_stage_only_keeps_reference_size():
+    engine = FakeAsyncOmni()
+    engine.model_class_name = None
+    engine.stage_configs[0].model_arch = "Magi2VideoPipeline"
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="local-model", stage_configs=engine.stage_configs)
+    try:
+        request = VideoGenerationRequest(prompt="A forest", extra_params={"resolution": "540p"})
+        original = Image.new("RGB", (48, 32))
+        asyncio.run(handler._run_and_extract(request, "staged", reference_image=ReferenceImage(original)))
+        assert engine.captured_prompt is not None
+        image = engine.captured_prompt["multi_modal_data"]["image"]
+        assert image.size == (48, 32)
+        assert engine.captured_sampling_params_list is not None
+        sampling = engine.captured_sampling_params_list[0]
+        assert (sampling.width, sampling.height) == (896, 512)
+    finally:
+        handler.shutdown()
+
+
+def test_magi2_nested_video_fields():
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "Magi2VideoPipeline"
+    handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="MAGI-2")
+    nested = VideoParams(width=832, height=624, fps=12.5)
+    try:
+        request = VideoGenerationRequest(prompt="A forest", video_params=nested)
+        asyncio.run(handler._run_and_extract(request, "nested"))
+        assert engine.captured_sampling_params_list is not None
+        params = engine.captured_sampling_params_list[0]
+        assert (params.width, params.height, params.fps, params.num_frames) == (832, 624, 12.5, 125)
+        single = VideoGenerationRequest(
+            prompt="A forest", fps=12.5, num_frames=1, extra_params={"duration": None, "seconds": None}
+        )
+        asyncio.run(handler._run_and_extract(single, "single"))
+        assert engine.captured_sampling_params_list is not None
+        assert engine.captured_sampling_params_list[0].extra_args["duration"] == 0.08
+        conflict = VideoGenerationRequest(prompt="A forest", fps=25, video_params=nested)
+        with pytest.raises(HTTPException, match="Conflicting video fps"):
+            handler.resolve_video_params(conflict)
+    finally:
+        handler.shutdown()
+
+
+@pytest.mark.parametrize(
     "fields,frames",
     [
         ({"num_frames": 97}, 97),
@@ -2059,20 +2190,27 @@ def test_typed_stage_drives_video_capability_checks():
     assert not cosmos_handler.supports_timeline_guides
 
 
+@pytest.mark.parametrize("model_class", ["MiniMaxH3Pipeline", "Magi2VideoPipeline"])
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
-def test_h3_latent_edit_uploads_reach_generation_and_are_cleaned(endpoint, test_client, mocker: MockerFixture):
+def test_latent_edit_uploads_reach_generation_and_are_cleaned(
+    model_class, endpoint, test_client, mocker: MockerFixture
+):
     mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
         return_value=b"fake-video",
     )
     engine = test_client.app.state.openai_serving_video._engine_client
-    engine.model_class_name = "MiniMaxH3Pipeline"
-    video_mask = [[[0.0, 1.0], [0.5, 1.0]]]
+    engine.model_class_name = model_class
+    video_mask: object = [[[0.0, 1.0], [0.5, 1.0]]]
     audio_mask = [0.0, 0.25, 1.0]
+    data = {"prompt": "Replace only the masked regions."}
+    if model_class == "Magi2VideoPipeline":
+        video_mask = {"noise": video_mask, "alpha": [[0, 1], [1, 0]]}
+        data["extra_params"] = '{"edit_region":[384,64,416,560],"edit_feather_px":4}'
 
     response = test_client.post(
         endpoint,
-        data={"prompt": "Replace only the masked regions."},
+        data=data,
         files=[
             ("source_video", ("source.mov", b"source-video", "video/quicktime")),
             ("source_audio", ("source.mp3", b"source-audio", "audio/mpeg")),
@@ -2092,6 +2230,9 @@ def test_h3_latent_edit_uploads_reach_generation_and_are_cleaned(endpoint, test_
     }
     assert multi_modal_data["video_noise_mask"] == video_mask
     assert multi_modal_data["audio_noise_mask"] == audio_mask
+    if model_class == "Magi2VideoPipeline":
+        extra = engine.captured_sampling_params_list[0].extra_args
+        assert extra["edit_region"] == [384, 64, 416, 560] and extra["edit_feather_px"] == 4
     _wait_until(
         lambda: (
             not Path(multi_modal_data["source_video"]).exists() and not Path(multi_modal_data["source_audio"]).exists()
@@ -4461,6 +4602,36 @@ def _mock_encode_video_bytes(mocker: MockerFixture, return_value: bytes = b"fake
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
         return_value=return_value,
     )
+
+
+@pytest.mark.asyncio
+async def test_sync_disconnect_cancels_generation_and_cleans_resources(test_client, mocker):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    cleaned = asyncio.Event()
+    handler = test_client.app.state.openai_serving_video
+
+    async def generate(prompt, request_id, sampling_params_list):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        yield MockVideoResult([])
+
+    async def receive():
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    mocker.patch.object(handler._engine_client, "generate", generate)
+    request = VideoGenerationRequest(prompt="A quiet street.")
+    raw = SimpleNamespace(app=test_client.app, state=SimpleNamespace(), receive=receive)
+    resources = SimpleNamespace(cleanup=cleaned.set)
+    ctx = (request, handler, "test", None, None, None, resources, None)
+    await asyncio.wait_for(api_server.create_video_sync(raw_request=raw, ctx=ctx), 3)
+    await asyncio.wait_for(cleaned.wait(), 3)
+    assert cancelled.is_set()
 
 
 def test_sync_t2v_returns_video_bytes(test_client, mocker: MockerFixture):
