@@ -69,11 +69,6 @@ Run the command for your GPU in the [setup table](#recommended-setup).
 B300 uses native BF16. Its transformer runs eagerly
 even if you omit the flag.
 
-For a [preconverted per-row FP8 checkpoint](../../../docs/user_guide/quantization/fp8.md#serialized-per-row-fp8-on-cuda),
-use the [native launch command](MAGI-2-B300.md#online-serving) with the converted model directory and
-`--diffusion-quantization-config '{"method":"fp8","is_checkpoint_fp8_serialized":true}'`.
-The FlashInfer recipes expect the original BF16 checkpoint.
-
 ### Check the server
 
 In a second terminal on the same host, wait for HTTP 200.

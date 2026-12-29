@@ -133,13 +133,32 @@ def test_serialized_fp8_requires_cuda(monkeypatch):
 
 @pytest.mark.parametrize(
     "options",
-    [{"weight_block_size": [128, 128]}, {"activation_scheme": "static"}, {"ignored_layers": ["block"]}],
+    [
+        {"weight_block_size": [128, 128]},
+        {"activation_scheme": "static"},
+        {"ignored_layers": ["block"]},
+        {"store_dtype": "float16"},
+    ],
 )
 def test_serialized_fp8_rejects_overrides(monkeypatch, options):
     monkeypatch.setattr(weight_loading.current_omni_platform, "is_cuda", lambda: True)
     spec = {"method": "fp8", "is_checkpoint_fp8_serialized": True, **options}
     with pytest.raises(ValueError, match="row-wise FP8"):
         validate_base_weights(_config(quantization_config=build_quant_config(spec)))
+
+
+def test_serialized_fp8_scope_and_format_guards(monkeypatch):
+    spec = {"method": "fp8", "is_checkpoint_fp8_serialized": True}
+    with pytest.raises(ValueError, match="only targets"):
+        validate_base_weights(_config(quantization_config=build_quant_config({"text_encoder": spec})))
+    with pytest.raises(ValueError, match="single expert format"):
+        replace(_tiny_config().moe, online_fp8=True, offline_fp8_rowwise=True)
+    platform = SimpleNamespace(is_musa=lambda: True, is_cuda=lambda: False)
+    monkeypatch.setattr(weight_loading, "current_omni_platform", platform)
+    block = build_quant_config({**spec, "weight_block_size": [128, 128]})
+    assert weight_loading._quantization_mode(block) == (None, "fp8")
+    with pytest.raises(ValueError, match="CUDA"):
+        validate_base_weights(_serialized_fp8_config())
 
 
 def test_serialized_fp8_rejects_alternate_scale_format(monkeypatch):
@@ -570,7 +589,7 @@ def test_serialized_fp8_offload_uses_ordinary_loader(tmp_path, monkeypatch, seri
     directory = tmp_path / "base"
     directory.mkdir()
     _write_checkpoint(state, str(directory))
-    _check_mmap_fallback(tmp_path, model)
+    _check_mmap_fallback(tmp_path, model, "serialized FP8 expert scales")
     dense = ((k, v) for k, v in state.items() if not _is_expert_bank(k.removesuffix("_scale")))
     model.load_weights(dense, expert_checkpoint_dir=str(directory))
     for name in model.expert_weight_names():
@@ -578,7 +597,7 @@ def test_serialized_fp8_offload_uses_ordinary_loader(tmp_path, monkeypatch, seri
     _check_fp8_offload(model)
 
 
-def _check_mmap_fallback(tmp_path, model):
+def _check_mmap_fallback(tmp_path, model, reason="online FP8 requires loader-generated expert scales"):
     source = SimpleNamespace(model_or_path=str(tmp_path), subfolder="base", revision=None, prefix="transformer.")
     result = build_checkpoint_mmap_plan(
         _pipeline(model),
@@ -590,4 +609,4 @@ def _check_mmap_fallback(tmp_path, model):
         online_quantization=False,
     )
     assert result.plan is None
-    assert "expert scales" in result.fallback_reason
+    assert reason in result.fallback_reason

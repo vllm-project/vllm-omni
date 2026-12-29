@@ -159,6 +159,8 @@ class _Magi2DirectMmapAdapter:
                 owner = self.pipeline.get_submodule(owner_path)
             except (AttributeError, KeyError):
                 owner = None
+            if getattr(owner, "rowwise_fp8", False) and not owner.online_fp8:
+                raise ValueError("MAGI-2 serialized FP8 expert scales require validation by the ordinary loader")
             if owner is None or not hasattr(owner, f"{parameter_name}_scale_inv"):
                 raise ValueError("MAGI-2 online FP8 requires loader-generated expert scales")
         transform = getattr(target, "mmap_weight_transform", None)

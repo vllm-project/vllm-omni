@@ -127,7 +127,7 @@ def test_native_fp8_experts_use_dequantized_weights(monkeypatch):
 
 @hardware_test(res=_CUDA, num_cards=1)
 @torch.no_grad()
-def test_serialized_fp8_round_trip_on_cuda(tmp_path):
+def test_serialized_fp8_round_trip_on_cuda(tmp_path, monkeypatch):
     def build(serialized):
         quant = build_quant_config({"method": "fp8", "is_checkpoint_fp8_serialized": serialized})
         config = SimpleNamespace(
@@ -136,7 +136,8 @@ def test_serialized_fp8_round_trip_on_cuda(tmp_path):
         return build_base_transformer(_tiny_config(), config).to("cuda").eval()
 
     online = build(False)
-    online.load_weights(_oracle().state_dict().items())
+    state = _oracle().state_dict()
+    online.load_weights(state.items())
     banks = {}
     for name in online.expert_weight_names():
         banks[name] = online.get_parameter(name).cpu()
@@ -144,9 +145,17 @@ def test_serialized_fp8_round_trip_on_cuda(tmp_path):
     _write_checkpoint(banks, str(tmp_path))
 
     direct = build(True)
-    assert direct.load_expert_weights(str(tmp_path)) == set(banks)
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.weight_loading.load_fp8_bank",
+        lambda *args: pytest.fail("unexpected online quantization"),
+    )
+    dense = ((key, value) for key, value in state.items() if key not in banks)
+    direct.load_weights(dense, expert_checkpoint_dir=str(tmp_path))
     for name, tensor in banks.items():
         assert torch.equal(direct.state_dict()[name].cpu().view(torch.uint8), tensor.view(torch.uint8)), name
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+    inputs = tuple(x.to("cuda") if isinstance(x, torch.Tensor) else x for x in _inputs())
+    assert torch.equal(direct(*inputs), online(*inputs))
 
 
 @hardware_test(res=_CUDA, num_cards=1)

@@ -49,8 +49,9 @@ one positive, finite FP32 multiplier per output row.
 Run this conversion from the directory containing `MAGI-2/`. It writes
 one shard at a time to a new `base/`, preserving all other indexed tensors.
 For a bitwise comparison, match the device used for online conversion.
-Use `"cuda"` for GPU conversion or `"cpu"` for CPU staging. The two devices
-can round row scales differently. Loading preserves the saved bytes.
+For GPU-resident loading, set `device = "cuda"` in the example below.
+Keep `device = "cpu"` for CPU-staged offload. The two devices can round
+row scales differently. Loading preserves the saved bytes.
 
 ```python
 import json
