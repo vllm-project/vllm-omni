@@ -3,7 +3,7 @@
 Use native BF16 and Dense attention on eight B300 GPUs. All 40 layers
 fit on the GPUs.
 
-In our [four-second MAGI-2-Dev test](MAGI-2-CUDA.md#four-second-serving-measurements),
+In our [four-second MAGI-2 test](MAGI-2-CUDA.md#four-second-serving-measurements),
 the server took **34.34 s** for text, **35.08 s** with a first frame
 and **57.11 s** with image, video and audio references. The highest
 memory reading on any GPU during these requests was **183.78 GiB**.

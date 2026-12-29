@@ -1,5 +1,7 @@
 # MAGI-2
 
+<img src="https://recipes.vllm.ai/providers/sand-ai.jpeg" alt="Sand AI" width="64" height="64" align="right">
+
 Generate video with stereo audio from text, a first frame or media
 references using [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2).
 For `sand-ai/MAGI-2-preview`, use the [Preview guides](../MAGI-2-preview/README.md).
@@ -9,7 +11,7 @@ For `sand-ai/MAGI-2-preview`, use the [Preview guides](../MAGI-2-preview/README.
 | Platform | Start here |
 | --- | --- |
 | NVIDIA | [Recommended setup and Docker](MAGI-2-CUDA.md#recommended-setup) · [H100](MAGI-2-H100.md) · [H200](MAGI-2-H200.md) · [B200](MAGI-2-B200.md) · [B300](MAGI-2-B300.md) · [RTX PRO 6000](MAGI-2-RTX-PRO-6000.md) |
-| Ascend | [NPU online serving](MAGI-2-NPU.md) (requires a build with `Magi2BasePipeline`, which differs from the interactive recipe’s `Magi2VideoPipeline`) |
+| Ascend | [Interactive BF16 profiles](MAGI-2-NPU.md#interactive-recipe) · [Builds with Magi2BasePipeline](MAGI-2-NPU.md#builds-with-magi2basepipeline) |
 | Intel | [GPU D-series](MAGI-2-XPU.md) |
 | Moore Threads | [MTT S5000](MAGI-2-MUSA-MTTS5000.md) |
 
@@ -44,6 +46,15 @@ Every worker needs access to all five directories.
 | `ear_vae/pretrained_weight/` | `ear_vae_44k.pyt` |
 
 ## Generate a video
+
+**We highly recommend the [MAGI-2 prompt-writing skill](https://github.com/vllm-project/vllm-omni/blob/main/.agents/skills/magi2-prompt-writing/SKILL.md) for text-to-video and first-frame image-to-video.**
+vLLM-Omni sends your prompt to the model as written. Give the skill your
+idea, clip duration and, for image-to-video, the first frame. It produces
+a structured JSON caption with timing, camera movement and sound.
+
+Save the caption as `caption.json` and replace the example's `-F 'prompt=...'`
+with `-F 'prompt=<caption.json'`. Keep prompts that use `ref_1`, `ref_2`
+or other numbered references unchanged.
 
 1. Start the server in the [guide for your hardware](#choose-a-server-configuration).
 2. In another terminal on the same host, [submit a text prompt and download the MP4](MAGI-2-requests.md#text). No media files are needed.

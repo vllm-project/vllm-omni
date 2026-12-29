@@ -83,6 +83,7 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-minicpmo-4-5-a5", "ready-minicpmo-4-5-a5", "image-build-a5"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-npu-ipc-weight-sharing", "ready-npu-ipc-weight-sharing", "image-build-a2"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test-310p", "ready-platforms-test-310p", "image-build-310p"),
         (
@@ -780,6 +781,7 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
 
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     sources = (
+        "vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py",
         "vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py",
         "vllm_omni/platforms/npu/models/minicpmo_worker.py",
         "vllm_omni/platforms/npu/models/minicpmo_runner.py",
@@ -792,6 +794,7 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     jobs = {
         "ready": {
             "Omni · MiniCPM-o 4.5 Test",
+            "Omni · MiniCPM-o 4.5 Online Test (A5)",
             "Omni · MiniCPM-o 4.5 Duplex Test",
             "Omni · MiniCPM-o 4.5 Perf Test",
         },
@@ -1157,6 +1160,29 @@ def _leaf_steps(steps: list) -> list[dict]:
         else:
             leaves.append(step)
     return leaves
+
+
+@pytest.mark.parametrize(
+    ("tier", "weekly", "e2e_only", "cancel"),
+    [
+        ("ready", "1", True, False),
+        ("ready", "0", True, True),
+        ("ready", "1", False, True),
+        ("ready", "0", False, True),
+        ("merge", "1", True, True),
+    ],
+)
+def test_only_weekly_ready_e2e_disables_cancel_on_build_failing(
+    monkeypatch: pytest.MonkeyPatch, tier: str, weekly: str, e2e_only: bool, cancel: bool
+) -> None:
+    monkeypatch.setenv("WEEKLY", weekly)
+    job = {"label": "inference", "commands": ["pytest"], "cancel_on_build_failing": True}
+    doc = {"steps": [{"group": "E2E Test", "steps": [job]}]}
+    path = Path(f".buildkite/cuda/test-{tier}.yml")
+    rendered = _render_test_pipeline(doc, changed_files=None, pipeline_path=path, e2e_only=e2e_only)
+    (step,) = _leaf_steps(rendered["steps"])
+    assert step.get("cancel_on_build_failing", False) is cancel
+    assert job["cancel_on_build_failing"] is True
 
 
 def test_nightly_yaml_infers_h100_l4_and_b200(monkeypatch: pytest.MonkeyPatch) -> None:
