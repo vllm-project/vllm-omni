@@ -830,7 +830,7 @@ class TestQwen3OmniDuplexPlayback:
         """The unconfigured default keeps all six audio inputs and heard answers."""
         asyncio.run(_run_duplex_history(qwen_duplex_server, tmp_path / "events.json", full_history=True))
 
-    @pytest.mark.slow
+    @pytest.mark.advanced_model
     @pytest.mark.parametrize(
         "qwen_duplex_server",
         [{"stages": [{"stage_id": 0, "limit_mm_per_prompt": {"audio": 4}}]}],
@@ -842,7 +842,7 @@ class TestQwen3OmniDuplexPlayback:
             _run_duplex_history(qwen_duplex_server, tmp_path / "events.json", full_history=True, explicit_cap=True)
         )
 
-    @pytest.mark.slow
+    @pytest.mark.advanced_model
     @pytest.mark.parametrize(
         "qwen_duplex_server",
         [{"duplex_session": {"model_custom_options": {"history_policy": "recent"}}}],

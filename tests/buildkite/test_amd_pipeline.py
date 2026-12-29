@@ -1946,7 +1946,7 @@ def test_wan22_autoround_nightly_job_mirrors_cuda_function_test() -> None:
     ) in " ".join("\n".join(step["commands"]).split())
 
 
-def test_qwen3_omni_realtime_merge_job_keeps_cuda_weekly_scenarios() -> None:
+def test_qwen3_omni_realtime_merge_job_keeps_sync_coverage() -> None:
     step = _find_step("MERGE · Qwen3-Omni Realtime and Duplex Entrypoints · 2-GPU", AMD_MERGE_PIPELINE)
     commands = "\n".join(step["commands"])
     marker = "-m '(advanced_model or slow) and omni and rocm and MI325 and cards_2 and not nvidia_only'"
