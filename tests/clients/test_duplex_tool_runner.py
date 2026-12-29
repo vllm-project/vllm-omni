@@ -212,6 +212,40 @@ async def test_a_call_that_settles_during_a_tool_gets_no_failure_report(outcome)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("late_failure", [False, True])
+async def test_cancelling_runner_discards_late_tool_updates(late_failure):
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+    started = asyncio.Event()
+
+    async def handler(arguments):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if late_failure:
+                raise RuntimeError("late failure") from None
+            return "late"
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": handler})
+        task = asyncio.create_task(runner.run())
+        await settle()
+        sock.feed({"type": "response.created", "response": {"id": "resp_1"}})
+        sock.feed(call_event())
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert sent(sock, "conversation.item.create") == []
+        assert sent(sock, "function_call.cancel") == []
+        assert sent(sock, "response.create") == []
+        assert not runner.pending_continuations
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
 async def test_run_waits_for_a_settled_tool_to_finish_its_cleanup():
     sock = FakeSocket()
     sock.feed(session_with("client_response_create"))
@@ -367,6 +401,7 @@ async def test_failed_result_is_recoverable_without_rerunning_handler(monkeypatc
 async def test_immediate_tool_waits_for_generation_and_playback(ack_only):
     sock = FakeSocket()
     created = session_with("client_response_create")
+    assert isinstance(created["session"], dict)
     created["session"]["playback_commit_policy"] = "ack_only" if ack_only else "commit_all_on_done"
     sock.feed(created)
     client, _ = make_client(sock)
@@ -557,6 +592,60 @@ async def test_result_delivered_during_followup_send_gets_its_own_continuation(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later_result", [False, True])
+async def test_shared_failed_continuation_requires_explicit_retry(monkeypatch, later_result):
+    from vllm_omni.clients.duplex import DuplexConnectionError
+
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def handler(arguments):
+        return "25C"
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": handler})
+        original = client.send
+        error = DuplexConnectionError("write outcome unknown")
+
+        async def fail_after_write(event):
+            event_id = await original(event)
+            if event["type"] == "response.create":
+                raise error
+            return event_id
+
+        monkeypatch.setattr(client, "send", fail_after_write)
+        runner.handle_event(wrap_event({"type": "response.created", "response": {"id": "resp_1"}}))
+        runner.handle_event(wrap_event(call_event("call_a")))
+        runner.handle_event(wrap_event(call_event("call_b")))
+        await settle()
+        assert len(sent(sock, "conversation.item.create")) == 2
+        runner.handle_event(wrap_event({"type": "response.done", "response": {"id": "resp_1"}}))
+        await settle()
+        assert len(sent(sock, "response.create")) == 1
+        assert runner.continuation_errors == {"call_a": error, "call_b": error}
+        assert runner.pending_continuations == {"call_a", "call_b"}
+
+        monkeypatch.setattr(client, "send", original)
+        if later_result:
+            runner.handle_event(wrap_event(call_event("call_c")))
+            await settle()
+            assert len(sent(sock, "response.create")) == 1
+            runner.handle_event(wrap_event(settled_event("call_a")))
+            runner.handle_event(wrap_event(settled_event("call_b")))
+            assert runner.pending_continuations == {"call_c"}
+            assert set(runner.continuation_errors) == {"call_c"}
+
+        retry_id = "call_c" if later_result else "call_b"
+        assert await asyncio.wait_for(runner.retry_continuation(retry_id), 2)
+        assert len(sent(sock, "response.create")) == 2
+        assert len(sent(sock, "conversation.item.create")) == (3 if later_result else 2)
+        assert not runner.pending_continuations
+        assert not runner.continuation_errors
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
 async def test_settlement_discards_a_failed_continuation(monkeypatch):
     from vllm_omni.clients.duplex import DuplexConnectionError
 
@@ -594,6 +683,7 @@ async def test_settlement_discards_a_failed_continuation(monkeypatch):
 async def test_hard_truncate_releases_playback_without_another_ack(truncate_before_done):
     sock = FakeSocket()
     created = session_with("client_response_create")
+    assert isinstance(created["session"], dict)
     created["session"]["playback_commit_policy"] = "ack_only"
     sock.feed(created)
     client, _ = make_client(sock)
