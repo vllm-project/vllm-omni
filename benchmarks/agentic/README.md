@@ -38,6 +38,7 @@ flowchart LR
 | `dataset.py` | Loads a built-in sample or a JSONL file, skips unusable lines with a reason, groups steps into tasks, samples to a budget |
 | `steps.py` | Built-in samples: `coloring_page` (coloring books) and `photo_edit` (three edit rounds per product) |
 | `sources.py` | Draws the edit sources and their masks at load time, so no image files ship |
+| `client.py` | OpenAI-compatible image client; passes model-specific fields (`--gen-param`) through |
 | `bench.py` | Runs tasks (each step's output can feed the next), scores, summarizes and prints the report |
 | `scorers/` | One module per category: `score(image, step)` returns pass/fail plus the measured values |
 
