@@ -105,3 +105,16 @@ test('wait for outstanding observations before renewing the model session', asyn
   assert.equal(renew.mock.callCount(), 1);
   assert.equal(agent.ready, false);
 });
+
+test('stop on a refused input or a failed model unit, invalidating other pending decisions', async t => {
+  for (const failure of [{decision:'rejected'}, {units:[{decision:'listen'}, {decision:'timed_out'}]}]) {
+    const {agent, frame, click, calls} = setup(t, {single: !!failure.units});
+    frame(0);
+    frame(500);
+    await agent.receive({type:'input_audio_buffer.processed', input_index:1, ...failure});
+    frame(16000);
+    await click('queued');
+    assert.deepEqual(calls, []);
+    assert.equal(agent.ready, false);
+  }
+});

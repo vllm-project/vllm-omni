@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import {clickTool} from './click.mjs';
-import {isSessionError, nextCall, observation, realtimeURL, toolResult} from './duplex.mjs';
+import {inputFailed, isSessionError, nextCall, observation, realtimeURL, toolResult} from './duplex.mjs';
 import {hasVoice} from './microphone.mjs';
 
 const axis = clickTool.parameters.properties.x;
@@ -108,9 +108,7 @@ export class BrowserAgent {
     }
     if (event.type === 'input_audio_buffer.processed') {
       if (this.pending.delete(event.input_index)) this.watch();
-      if (['cancelled','aborted','timed_out','dropped','rejected'].includes(event.decision)) {
-        this.stop('未能处理画面，已停止');
-      }
+      if (inputFailed(event)) this.stop('未能处理画面，已停止');
       return;
     }
     const call = nextCall(event, this.seen);

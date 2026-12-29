@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import {isSessionError, nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs';
+import {inputFailed, isSessionError, nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs';
 import {SpokenReply} from '../playback.mjs';
 import {clickTool, parseClick, validPoint} from '../click.mjs';
 
@@ -129,9 +129,7 @@ export class Player {
       clearTimeout(this.timeout);
       const previous = this.pending;
       this.pending = null;
-      const failed = ['cancelled', 'aborted', 'timed_out', 'dropped', 'rejected'];
-      const failure = failed.includes(event.decision) || event.units?.some(unit => failed.includes(unit.decision));
-      if (failure && previous.valid && previous.mode !== 'REPLY') {
+      if (inputFailed(event, !previous.valid || previous.mode === 'REPLY')) {
         return this.fail('模型未能处理这一帧，请重试');
       }
       this.reply?.expire(this.sequence);

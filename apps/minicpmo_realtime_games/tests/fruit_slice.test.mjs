@@ -755,3 +755,19 @@ test('the first 100 ms of speech blocks an old cut even before the next camera f
   assert.equal(sent.at(-1).video_frames,undefined)
   assert.deepEqual(listening,[true])
 })
+
+test('a timed-out unit cannot deliver a click on a later fruit frame', () => {
+  const errors = [], points = []
+  const player = new RealtimePlayer({task:'只切苹果', snapshot:() => 'JPEG',
+    onError:error => errors.push(error), onCall:point => { points.push(point); return {ok:true} }})
+  player.inputClock = true
+  player.socket = {bufferedAmount:0, close() {}}
+  player.send = () => {}
+  player.observe()
+  player.receive({type:'input_audio_buffer.processed', input_index:1, units:[{decision:'timed_out'}]})
+  player.observe()
+  player.receive({type:'response.function_call_arguments.done', name:'click',
+    call_id:'late', arguments:'{"x":123,"y":456}'})
+  assert.deepEqual(points, [])
+  assert.equal(errors.length, 1)
+})

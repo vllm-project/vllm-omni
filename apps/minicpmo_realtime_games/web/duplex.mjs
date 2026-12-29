@@ -34,6 +34,12 @@ export function isSessionError(event) {
   return event.type === 'error' && event.error?.code !== 'invalid_tool_call'
 }
 
+export function inputFailed(event, ignoreCancellation = false) {
+  const failed = decision => decision === 'cancelled' ? !ignoreCancellation
+    : ['aborted', 'timed_out', 'dropped', 'rejected'].includes(decision)
+  return failed(event.decision) || event.units?.some(unit => failed(unit.decision))
+}
+
 export function nextCall(event, seen) {
   const call = event.type === 'response.function_call_arguments.done' ? event
     : event.type === 'response.output_item.done' && event.item?.type === 'function_call' ? event.item : null

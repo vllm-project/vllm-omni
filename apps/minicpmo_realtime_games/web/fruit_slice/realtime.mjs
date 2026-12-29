@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import {clickTool, parseClick} from '../click.mjs'
-import {isSessionError, nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs'
+import {inputFailed, isSessionError, nextCall, observation, realtimeURL, toolResult} from '../duplex.mjs'
 import {Microphone, hasVoice} from '../microphone.mjs'
 import {SpokenReply} from '../playback.mjs'
 import {ROUND} from './engine.mjs'
@@ -193,7 +193,10 @@ export class RealtimePlayer {
       this.onReady = null
       this.timer = setInterval(() => this.observe(), this.inputClock ? 1000 / VISION_FPS : 1000)
     }
-    if (this.inputClock && e.type === 'input_audio_buffer.processed') this.finishFrames(e.input_index)
+    if (this.inputClock && e.type === 'input_audio_buffer.processed') {
+      if (inputFailed(e)) return this.fail('模型未能处理这一帧，请重试')
+      this.finishFrames(e.input_index)
+    }
     if (!this.inputClock && e.type === 'input_audio_buffer.unit_done') this.finishFrames(e.audio_end_us / 1e6)
     this.reply?.receive(e, this.seq)
     const item = nextCall(e, this.seen)

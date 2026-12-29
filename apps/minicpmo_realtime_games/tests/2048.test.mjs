@@ -352,3 +352,22 @@ test('speech sessions expose only command, retain typed coordinates and reject b
   assert.deepEqual(auto.tools.map(t => t.name), ['click']);
   assert.deepEqual(auto.modalities, ['text']);
 });
+
+test('a timed-out voice or reply unit cannot deliver a command into the next observation', () => {
+  for (const mode of ['VOICE', 'REPLY']) {
+    const {player, actions, command} = voiceSession();
+    const errors = [];
+    player.handlers.error = error => errors.push(error);
+    try {
+      player.observe(mode, 'old');
+      if (mode === 'VOICE') player.invalidate();
+      player.receive({type:'input_audio_buffer.processed', input_index:1, units:[{decision:'timed_out'}]});
+      player.observe('VOICE', 'new');
+      command('late');
+      assert.deepEqual(actions, []);
+      assert.equal(errors.length, 1);
+    } finally {
+      player.close();
+    }
+  }
+});
