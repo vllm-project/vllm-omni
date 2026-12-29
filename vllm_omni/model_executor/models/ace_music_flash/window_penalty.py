@@ -24,7 +24,8 @@ def _load_window_ids(
     is_draft = positions >= draft_start
     history_col = tl.minimum(tl.maximum(positions, 0), history_len - 1)
     draft_row = tl.minimum(tl.maximum(row + positions - position, 0), num_rows - 1)
-    history_ids = tl.load(history_ptr + slot * history_stride + history_col, valid & ~is_draft, other=0)
+    history_offset = slot.to(tl.int64) * history_stride + history_col
+    history_ids = tl.load(history_ptr + history_offset, valid & ~is_draft, other=0)
     draft_ids = tl.load(input_ids_ptr + draft_row, valid & is_draft, other=0)
     return tl.where(is_draft, draft_ids, history_ids)
 
@@ -91,7 +92,7 @@ def _apply_window_penalty(
     earlier = matches & (offsets[None, :] < target[:, None])
     target_in_vocab = (target_ids >= 0) & (target_ids < vocab_size)
     update = target_valid & target_in_vocab & (tl.sum(earlier.to(tl.int32), axis=1) == 0)
-    logit_ptrs = logits_ptr + row * vocab_size + target_ids
+    logit_ptrs = logits_ptr + row.to(tl.int64) * vocab_size + target_ids
     value = tl.load(logit_ptrs, update, other=0).to(tl.float32)
     factor = libdevice.pow(tl.load(factors_ptr + slot), count.to(tl.float32))
     adjusted = tl.where(value < 0, value * factor, tl.div_rn(value, factor))
