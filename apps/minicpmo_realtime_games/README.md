@@ -114,7 +114,8 @@ changing the target invalidates outstanding shots.
 The client waits for a pause before accepting `set_target`. If a call
 arrives while you are speaking, the next 200 ms of quiet microphone input
 can confirm it. Continuing to speak discards that early call. The transcript
-and target must both parse and select the same fruit. The model can still
+and target must both parse and select the same fruit. A mismatch returns
+a request to recheck the utterance without changing targets. The model can still
 mishear a command or miss fruit. Check the target at the top of the
 playfield and speak again or select it manually if needed.
 

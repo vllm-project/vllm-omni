@@ -230,7 +230,9 @@ test('a spoken change cannot silently reuse a conflicting previous target', () =
   p.mic = {}
   p.voiceUntil = performance.now() + 4000
   const command = fruit => p.setVoiceTarget({arguments:JSON.stringify({words:'只切苹果', fruit})})
-  assert.equal(command('西瓜').error, 'conflicting_target')
+  const conflict = command('西瓜')
+  assert.equal(conflict.error, 'conflicting_target')
+  assert.match(conflict.message, /目标未更新/)
   assert.equal(p.setVoiceTarget({arguments:'{"words":"只切粉紫色","fruit":"绿色"}'}).error, 'conflicting_target')
   assert.equal(p.task, '只切西瓜')
   assert.deepEqual(command('苹果'), {ok:true, target:'苹果'})

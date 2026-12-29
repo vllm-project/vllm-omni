@@ -224,7 +224,7 @@ const utterance = new Utterance(
       player = null;
     } else player?.invalidate();
     status('正在听…');
-    if (!auto) audio.push({mode: 'LISTEN'});
+    if (!auto || !playback) audio.push({mode: 'LISTEN'});
     pump();
   },
   (pcm, final, trailingSilence) => {

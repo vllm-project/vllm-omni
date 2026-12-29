@@ -249,7 +249,7 @@ export class RealtimePlayer {
     if (!rule) return {ok:false, error:'invalid_target'}
     const heard = targetFor(args.words, previous)
     if (!heard || heard.kinds.length !== rule.kinds.length || heard.kinds.some(i => !rule.kinds.includes(i)))
-      return {ok:false, error:'conflicting_target'}
+      return {ok:false, error:'conflicting_target', message:'口令与目标不一致，目标未更新。请重新核对最后一句语音，再调用 set_target。'}
     if (!this.onTarget(rule.label)) return {ok:false, error:'invalid_target'}
     this.changeTask(taskFor(rule.label))
     return {ok:true, target:rule.label}
