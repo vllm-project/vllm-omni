@@ -3,15 +3,19 @@
 """Unit tests for MultiprocDiffusionExecutor async result pump and wait_output_ready."""
 
 import concurrent.futures
+import contextlib
+import multiprocessing as mp
 import queue
 import threading
 import time
 from collections import OrderedDict
+from multiprocessing.connection import Connection
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
 import vllm_omni.diffusion.executor.multiproc_executor as executor_module
 from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
@@ -82,6 +86,50 @@ def _mock_unpack(mocker):
     )
 
 
+def _paired_async_output_writer(connection: Connection, gaps_s: list[float], inter_pair_s: float) -> None:
+    """Send paired COMPUTE_DONE/OUTPUT_READY messages from a spawned writer."""
+    result_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+    try:
+        connection.send(result_mq.export_handle())
+        assert connection.recv() == "reader-ready"
+        result_mq.enqueue(AsyncDiffusionOutput(kind=AsyncOutputKind.RPC_RESULT, rpc_id="warmup"))
+        assert connection.recv() == "warmup-done"
+        for idx, gap_s in enumerate(gaps_s):
+            time.sleep(inter_pair_s)
+            result_mq.enqueue(
+                AsyncDiffusionOutput(
+                    kind=AsyncOutputKind.COMPUTE_DONE,
+                    rpc_id=f"rpc-{idx}",
+                    async_output_id=f"out-{idx}",
+                )
+            )
+            time.sleep(gap_s)
+            result_mq.enqueue(
+                AsyncDiffusionOutput(
+                    kind=AsyncOutputKind.OUTPUT_READY,
+                    async_output_id=f"out-{idx}",
+                    output=DiffusionOutput(output=f"payload-{idx}"),
+                )
+            )
+            assert connection.recv() == f"pair-done-{idx}"
+        with contextlib.suppress(BrokenPipeError, EOFError, OSError):
+            assert connection.recv() == "shutdown"
+    finally:
+        result_mq.shutdown()
+        connection.close()
+
+
+def _idle_queue_writer(connection: Connection) -> None:
+    """Create an idle real queue handle for shutdown wakeup testing."""
+    result_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+    try:
+        connection.send(result_mq.export_handle())
+        assert connection.recv() == "shutdown"
+    finally:
+        result_mq.shutdown()
+        connection.close()
+
+
 class TestInitResultQueue:
     """Test result queue spin-condition busy-loop throttling."""
 
@@ -129,6 +177,134 @@ class TestInitResultQueue:
 
         with pytest.raises(RuntimeError, match="Failed to get result queue handle from workers"):
             executor._init_result_queue(None)
+
+    def test_real_message_queue_delivers_paired_outputs_across_spin_boundary_under_load(self) -> None:
+        executor = _make_executor()
+        gaps_s = [0.001, 0.002, 0.005, 0.015, 0.025, 0.040] * 2
+        inter_pair_s = 0.025
+        ctx = mp.get_context("spawn")
+        parent_connection, child_connection = ctx.Pipe()
+        process = ctx.Process(
+            target=_paired_async_output_writer,
+            args=(child_connection, gaps_s, inter_pair_s),
+            name="PairedAsyncOutputWriter",
+        )
+        process.start()
+        child_connection.close()
+        mq: MessageQueue | None = None
+        load_thread: threading.Thread | None = None
+        stop_load = threading.Event()
+        try:
+            handle = parent_connection.recv()
+            mq = executor._init_result_queue(handle)
+            assert mq is not None
+            assert mq._spin_condition is not None
+            assert mq._spin_condition.busy_loop_s == executor_module._RESULT_MQ_BUSY_LOOP_S
+            parent_connection.send("reader-ready")
+            warmup = mq.dequeue(timeout=1.0)
+            assert isinstance(warmup, AsyncDiffusionOutput)
+            assert warmup.kind == AsyncOutputKind.RPC_RESULT
+            assert warmup.rpc_id == "warmup"
+            parent_connection.send("warmup-done")
+            stop_load.clear()
+
+            def _cpu_load() -> None:
+                while not stop_load.is_set():
+                    sum(i * i for i in range(2000))
+                    time.sleep(0.0005)
+
+            load_thread = threading.Thread(target=_cpu_load, name="ResultQueueCpuLoad", daemon=True)
+            load_thread.start()
+            for idx in range(len(gaps_s)):
+                started = time.monotonic()
+                compute_done = mq.dequeue(timeout=1.0)
+                assert time.monotonic() - started < 0.5
+                assert isinstance(compute_done, AsyncDiffusionOutput)
+                assert compute_done.kind == AsyncOutputKind.COMPUTE_DONE
+                assert compute_done.rpc_id == f"rpc-{idx}"
+                assert compute_done.async_output_id == f"out-{idx}"
+
+                started = time.monotonic()
+                output_ready = mq.dequeue(timeout=1.0)
+                assert time.monotonic() - started < 0.5
+                assert isinstance(output_ready, AsyncDiffusionOutput)
+                assert output_ready.kind == AsyncOutputKind.OUTPUT_READY
+                assert output_ready.async_output_id == f"out-{idx}"
+                assert output_ready.output is not None
+                assert output_ready.output.output == f"payload-{idx}"
+                parent_connection.send(f"pair-done-{idx}")
+        finally:
+            stop_load.set()
+            if load_thread is not None:
+                load_thread.join(timeout=1.0)
+                assert not load_thread.is_alive()
+            with contextlib.suppress(BrokenPipeError, EOFError, OSError):
+                parent_connection.send("shutdown")
+            process.join(timeout=10.0)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5.0)
+            if mq is not None:
+                with contextlib.suppress(Exception):
+                    mq.shutdown()
+            parent_connection.close()
+        assert process.exitcode == 0
+
+    def test_real_message_queue_shutdown_wakes_blocked_reader(self) -> None:
+        executor = _make_executor()
+        ctx = mp.get_context("spawn")
+        parent_connection, child_connection = ctx.Pipe()
+        process = ctx.Process(
+            target=_idle_queue_writer,
+            args=(child_connection,),
+            name="IdleQueueWriter",
+        )
+        process.start()
+        child_connection.close()
+        mq: MessageQueue | None = None
+        shutdown_called = False
+        try:
+            handle = parent_connection.recv()
+            mq = executor._init_result_queue(handle)
+            assert mq is not None
+            assert mq._spin_condition is not None
+            assert mq._spin_condition.busy_loop_s == executor_module._RESULT_MQ_BUSY_LOOP_S
+            time.sleep(executor_module._RESULT_MQ_BUSY_LOOP_S + 0.03)
+            result: dict[str, object] = {}
+
+            def _reader() -> None:
+                try:
+                    mq.dequeue(timeout=5.0)
+                except Exception as exc:
+                    result["exception"] = exc
+                result["finished_at"] = time.monotonic()
+
+            reader_thread = threading.Thread(target=_reader, name="ResultQueueCancelledReader", daemon=True)
+            reader_thread.start()
+            time.sleep(0.05)
+            cancel_started = time.monotonic()
+            mq.shutdown()
+            shutdown_called = True
+            reader_thread.join(timeout=1.0)
+            assert not reader_thread.is_alive()
+            finished_at = result.get("finished_at")
+            assert isinstance(finished_at, float)
+            assert finished_at - cancel_started < 0.5
+            exception = result.get("exception")
+            assert isinstance(exception, RuntimeError)
+            assert "cancelled" in str(exception).lower()
+        finally:
+            with contextlib.suppress(BrokenPipeError, EOFError, OSError):
+                parent_connection.send("shutdown")
+            process.join(timeout=10.0)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5.0)
+            if mq is not None and not shutdown_called:
+                with contextlib.suppress(Exception):
+                    mq.shutdown()
+            parent_connection.close()
+        assert process.exitcode == 0
 
 
 class TestNextRpcId:
