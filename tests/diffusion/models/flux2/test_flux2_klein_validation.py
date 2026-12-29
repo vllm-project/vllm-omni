@@ -148,16 +148,21 @@ def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint, width):
     torch.testing.assert_close(output, expected)
 
 
-def test_inpaint_uses_initial_noise_outside_mask(edit_pipeline):
+@pytest.mark.parametrize("preserved_noise", [(0.0, 0.0), (-0.5, 0.5)], ids=["zero", "pattern"])
+def test_inpaint_uses_initial_noise_outside_mask(edit_pipeline, preserved_noise):
     pipe = edit_pipeline
-    pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, 8)
+    source = 1.0
+    noise = torch.tensor(preserved_noise)
+    latents = torch.zeros(1, 8, 4, 4)
+    latents[..., 2:] = noise
+    pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.full((1, 2, 8, 8), source)
     pipe.predict_noise_maybe_with_cfg.return_value = torch.full((1, 16, 8), -2.0)
     mask = Image.new("L", (64, 64))
     mask.paste(255, (0, 0, 32, 64))
     req = OmniDiffusionRequest(
         prompt={"prompt": "paint", "multi_modal_data": {"image": Image.new("RGB", mask.size), "mask_image": mask}},
         sampling_params=OmniDiffusionSamplingParams(
-            height=64, width=64, num_inference_steps=2, latents=torch.zeros(1, 8, 4, 4), output_type="latent"
+            height=64, width=64, num_inference_steps=2, latents=latents, output_type="latent"
         ),
         request_id="inpaint",
     )
@@ -166,10 +171,11 @@ def test_inpaint_uses_initial_noise_outside_mask(edit_pipeline):
 
     second_input = pipe.predict_noise_maybe_with_cfg.call_args_list[1].kwargs["positive_kwargs"]["hidden_states"]
     expected_grid = torch.ones(1, 4, 4, 8)
-    expected_grid[:, :, 2:] = 0.5
+    sigma = 0.5
+    expected_grid[:, :, 2:] = (1 - sigma) * source + sigma * noise[:, None]
     torch.testing.assert_close(second_input[:, :16], expected_grid.flatten(1, 2))
 
-    expected_output = torch.ones(1, 2, 8, 8)
+    expected_output = torch.full((1, 2, 8, 8), source)
     expected_output[..., :4] = 2.0
     torch.testing.assert_close(output, expected_output)
 
