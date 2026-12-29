@@ -10,27 +10,33 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.models.qwen_image_21.monokernel import create_executor
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans import catlass_split as qwen_runtime
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans.catlass_split import CatlassSplit
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans import catlass as qwen_runtime
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans.catlass import CatlassExecutor
 from vllm_omni.monokernel.selector import select_executor
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_sp_requires_sp_entry_point(monkeypatch):
+@pytest.fixture
+def b2(monkeypatch):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
+    monkeypatch.setattr(qwen_runtime, "device_config", lambda index: ("2201", 24))
+
+
+def test_sp_requires_sp_entry_point(monkeypatch, b2):
     library = SimpleNamespace(
-        q21_plan=object(), q21_launch_pre_v2=object(), q21_launch_fa_v2=object(), q21_launch_post_v2=object()
+        q21_plan_v2=object(), q21_launch_pre_v2=object(), q21_launch_fa_v2=object(), q21_launch_post_v2=object()
     )
-    monkeypatch.setattr(qwen_runtime, "load_library", lambda path: library)
-    stack = CatlassSplit(Path(__file__))
+    monkeypatch.setattr(qwen_runtime, "load_library", lambda path, arch: library)
+    stack = CatlassExecutor(Path(__file__))
     stack.require_library(SimpleNamespace(sequence_parallel_size=1))
-    monkeypatch.setattr(stack, "_all_ranks", lambda parallel, available, device: available)
+    monkeypatch.setattr(stack, "_all_ranks", lambda parallel, available: available)
     sp = SimpleNamespace(sequence_parallel_size=2)
     with pytest.raises(RuntimeError, match="qwen_image_21:bf16"):
         stack.require_library(sp)
     library.q21_launch_sp_v2 = object()
     stack.require_library(sp)
-    monkeypatch.setattr(stack, "_all_ranks", lambda parallel, available, device: False)
+    monkeypatch.setattr(stack, "_all_ranks", lambda parallel, available: False)
     with pytest.raises(RuntimeError, match="restart all workers"):
         stack.require_library(sp)
 
@@ -38,30 +44,44 @@ def test_sp_requires_sp_entry_point(monkeypatch):
 def test_unsupported_precision_fails_before_loading_library():
     for precision in ("w8a8", "int8", "mxfp8"):
         with pytest.raises(NotImplementedError, match="BF16 only"):
-            CatlassSplit("missing.so", precision=precision)
+            CatlassExecutor("missing.so", precision=precision)
 
 
-def test_missing_installed_kernel_explains_how_to_build(tmp_path):
-    stack = CatlassSplit()
-    assert stack.library == Path(qwen_runtime.__file__).parents[1] / "bf16" / "libqwen21_block.so"
-    stack.library = tmp_path / "missing.so"
+def test_unsupported_arch_fails_before_loading_and_checks_peers(monkeypatch, b2):
+    stack = CatlassExecutor()
+    load = Mock()
+    monkeypatch.setattr(qwen_runtime, "load_library", load)
+    monkeypatch.setattr(qwen_runtime, "device_config", Mock(side_effect=ValueError("Ascend950DT requires 3510")))
+    consensus = Mock(return_value=False)
+    monkeypatch.setattr(stack, "_all_ranks", consensus)
+    parallel = SimpleNamespace(sequence_parallel_size=2)
+    with pytest.raises(RuntimeError, match="Ascend950DT.*3510"):
+        stack.require_library(parallel)
+    consensus.assert_called_once_with(parallel, False)
+    load.assert_not_called()
+
+
+def test_missing_installed_kernel_explains_how_to_build(tmp_path, b2, monkeypatch):
+    stack = CatlassExecutor()
+    assert (
+        qwen_runtime.default_library("2201") == Path(qwen_runtime.__file__).parents[1] / "bf16/2201/libqwen21_block.so"
+    )
+    monkeypatch.setattr(qwen_runtime, "default_library", lambda arch: tmp_path / arch / "missing.so")
     with pytest.raises(RuntimeError, match="python tools/build_monokernel.py qwen_image_21:bf16") as exc:
         stack.require_library(SimpleNamespace(sequence_parallel_size=1))
     assert isinstance(exc.value.__cause__, FileNotFoundError)
+    assert stack.library == tmp_path / "2201/missing.so"
     assert "omit --monokernel" in str(exc.value)
     assert stack.weights is None
 
 
 @torch.inference_mode()
-def test_model_routing_preserves_unsupported_paths(monkeypatch):
-    stack = CatlassSplit()
-    available = Mock(return_value=True)
-    monkeypatch.setattr(stack, "_supports_device", available)
+def test_model_routing_preserves_unsupported_paths():
+    stack = CatlassExecutor()
     parallel = SimpleNamespace(sequence_parallel_size=1)
     assert stack._select(parallel, torch.empty(1, 256, 4096), None, 41) is None
     x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.float16, shape=(1, 256, 4096))
     assert stack._select(parallel, x, None, 41) is None
-    available.assert_not_called()
     x.dtype = torch.bfloat16
     assert stack._select(parallel, x, object(), 41) is None
     assert stack._select(parallel, x, None, 41) == "single"
@@ -78,8 +98,7 @@ def test_model_routing_preserves_unsupported_paths(monkeypatch):
     assert stack._select(sp, x, None, 41) == "bridge"
     sp.ulysses_overlap_chunks = 2
     assert stack._select(sp, x, None, 41) == "overlap"
-    custom = CatlassSplit(chunk_sizes=[6, 10])
-    monkeypatch.setattr(custom, "_supports_device", available)
+    custom = CatlassExecutor(chunk_sizes=[6, 10])
     assert custom._select(sp, x, None, 41) == "bridge"
     assert stack._select(sp, x, object(), 41) == "bridge"
     sp.ulysses_a2a_backend = "copy_engine"
@@ -88,33 +107,67 @@ def test_model_routing_preserves_unsupported_paths(monkeypatch):
 
 def test_disabled_and_named_plan_selection():
     factory = Mock()
-    factories = {"catlass_split": factory}
+    factories = {"catlass": factory}
     assert create_executor(None, SimpleNamespace(), None) is None
     with pytest.raises(ValueError, match="requires --monokernel"):
-        select_executor(False, {"monokernel_plan": "catlass_split"}, factories, default="catlass_split")
+        select_executor(False, {"monokernel_plan": "catlass"}, factories, default="catlass")
     with pytest.raises(ValueError, match="Unsupported monokernel_plan"):
-        select_executor(True, {"monokernel_plan": "catlass_full"}, factories, default="catlass_split")
+        select_executor(True, {"monokernel_plan": "catlass_full"}, factories, default="catlass")
     factory.assert_not_called()
-    for cfg in ({}, {"monokernel_plan": "auto"}, {"monokernel_plan": "catlass_split"}):
-        assert select_executor(True, cfg, factories, default="catlass_split") is factory.return_value
+    for cfg in ({}, {"monokernel_plan": "auto"}, {"monokernel_plan": "catlass"}):
+        assert select_executor(True, cfg, factories, default="catlass") is factory.return_value
     assert factory.call_count == 3
 
 
-@pytest.mark.parametrize("stage", ["pre", "fa", "post"])
-def test_incomplete_library_fails_at_startup(monkeypatch, stage):
+@pytest.mark.parametrize("stage", ["plan", "pre", "fa", "post"])
+def test_incomplete_library_fails_at_startup(monkeypatch, stage, b2):
     library = SimpleNamespace(q21_plan=object(), q21_launch_zn_v2=object())
+    if stage != "plan":
+        library.q21_plan_v2 = object()
     for other in ("pre", "fa", "post"):
         if stage != other:
             setattr(library, f"q21_launch_{other}_v2", object())
-    monkeypatch.setattr(qwen_runtime, "load_library", lambda path: library)
+    monkeypatch.setattr(qwen_runtime, "load_library", lambda path, arch: library)
     with pytest.raises(RuntimeError, match="build_monokernel.py"):
-        CatlassSplit(Path(__file__)).require_library(SimpleNamespace(sequence_parallel_size=1))
+        CatlassExecutor(Path(__file__)).require_library(SimpleNamespace(sequence_parallel_size=1))
 
 
 def test_executor_releases_packed_weights():
-    executor = CatlassSplit()
+    executor = CatlassExecutor()
     executor.weights = [object()]
     executor.invalidate()
+    assert executor.weights is None
+
+
+def test_vae_releases_only_rebuildable_weights_under_pressure(monkeypatch):
+    from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
+
+    gib = 1 << 30
+    api = SimpleNamespace(
+        mem_get_info=Mock(return_value=(5 * gib, 60 * gib)),
+        memory_reserved=lambda _: 53 * gib,
+        memory_allocated=lambda _: 47 * gib,
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda _: api)
+    executor = CatlassExecutor()
+    executor.weights = [object()]
+    pipeline = SimpleNamespace(
+        transformer=SimpleNamespace(_monokernel=None),
+        vae=SimpleNamespace(use_tiling=False, decoder=SimpleNamespace(up_blocks=[SimpleNamespace(out_dim=288), None])),
+    )
+
+    def prepare(side):
+        QwenImage21Pipeline._make_room_for_vae(pipeline, torch.empty(1, 2, 3), side, side)
+
+    prepare(2048)
+    pipeline.transformer._monokernel = executor
+    pipeline.vae.use_tiling = True
+    prepare(2048)
+    api.mem_get_info.assert_not_called()
+    pipeline.vae.use_tiling = False
+    prepare(1536)
+    assert executor.weights is not None
+    prepare(2048)
     assert executor.weights is None
 
 
@@ -122,17 +175,27 @@ def test_monokernel_config_roundtrip():
     from vllm_omni.config.omni_config import extract_diffusion_stage_config_kwargs
     from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-    args = {"monokernel": True, "additional_config": {"monokernel_plan": "catlass_split"}}
+    args = {"monokernel": True, "additional_config": {"monokernel_plan": "catlass"}}
     cfg = OmniDiffusionConfig.from_kwargs(**extract_diffusion_stage_config_kwargs(args, stage_id=0))
     assert cfg.monokernel is True
     assert cfg.additional_config == args["additional_config"]
     assert not OmniDiffusionConfig.from_kwargs().monokernel
 
 
+@pytest.mark.parametrize("m", [6144, 6145, 16384, 65536, 131072])
 @torch.inference_mode()
-def test_plan_returns_native_or_a_callable(monkeypatch):
-    executor = CatlassSplit()
-    monkeypatch.setattr(executor, "_supports_device", lambda *args: True)
+def test_large_image_route_counts_target_and_prefix_tokens(m):
+    executor = CatlassExecutor()
+    parallel = SimpleNamespace(sequence_parallel_size=1)
+    x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(1, m, 4096))
+    assert executor._select(parallel, x, None, 131072 - m) == "single"
+    assert executor._select(parallel, x, None, 131073 - m) is None
+    assert executor._select(parallel, x, None, -1) is None
+
+
+@torch.inference_mode()
+def test_plan_returns_native_or_a_callable():
+    executor = CatlassExecutor()
     parallel = SimpleNamespace(sequence_parallel_size=1)
     x = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16, shape=(1, 384, 4096))
     assert executor.plan(parallel, x, object(), 28) is None

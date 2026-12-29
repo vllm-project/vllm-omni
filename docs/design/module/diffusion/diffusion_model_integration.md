@@ -195,9 +195,12 @@ tracing. Errors from the operator propagate.
 ## Qwen-Image-2.1 decode on Ascend
 
 The [optional CATLASS build](../../../getting_started/installation/npu.md)
-provides the BF16 `catlass_split` plan. Use `--monokernel --enforce-eager`
-to enable it. The model selects its executor once, checks the library on
-every worker, and asks the executor for a callable on each decode pass.
+provides the BF16 `catlass` plan. Use `--monokernel --enforce-eager`
+to enable it. The model selects its executor once. Every worker must
+have a supported Ascend 910B grid and a matching 2201 library. Sequence
+parallel workers check readiness together before decode. An incompatible
+device or library fails initialization. The executor chooses a callable
+on each decode pass based on the current request.
 Prefill creates the original prefix KV cache. If the executor returns
 `None`, the regular loop passes each block its own cache. Cache-DiT
 still receives the full list. Passing one cache per native block avoids

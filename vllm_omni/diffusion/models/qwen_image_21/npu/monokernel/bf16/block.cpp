@@ -47,19 +47,22 @@ extern "C" CATLASS_GLOBAL void q21_sp(uint64_t ffts, uint32_t m, uint32_t phase,
                       q + 2 * slab, phase == Bridge, peers, chunks);
 }
 
-extern "C" uint64_t q21_plan(uint32_t m, uint32_t p, void *data) {
+// Query metadata bytes first, then populate metadata and return the FA scratch bytes.
+extern "C" uint64_t q21_plan_v2(uint32_t m, uint32_t p, void *data, uint32_t *windowRows) {
+    *windowRows = m < WindowRows ? m : WindowRows;
     const uint32_t pages = page_count(m + p);
     if (!data)
         return sizeof(Meta) + pages * sizeof(int32_t);
     auto &meta = *static_cast<Meta *>(data);
     plan_rope<Heads>(meta.indices);
     auto table = reinterpret_cast<int32_t *>(&meta + 1);
-    auto scratch = plan_attention<Heads>(meta.attention, table, m, p);
-    return (5ULL * m + 2ULL * pages * 128) * H * 2 + scratch;
+    return plan_attention<Heads>(meta.attention, table, m, p);
 }
 
+extern "C" uint32_t omni_monokernel_arch() { return CATLASS_ARCH; }
+
 static int launch_address(uint32_t cores, uint64_t &addr) {
-    if (!valid_cores(cores))
+    if (!CurrentArch::valid_cores(cores))
         return -1;
     uint32_t len = 0;
     return rtGetC2cCtrlAddr(&addr, &len);

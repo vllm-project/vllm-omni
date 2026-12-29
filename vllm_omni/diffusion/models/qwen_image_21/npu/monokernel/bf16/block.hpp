@@ -13,6 +13,9 @@ using namespace omni::npu;
 constexpr uint32_t Heads = 32;
 constexpr uint32_t H = Heads * 128;
 constexpr uint32_t Expansion = 3;
+// Reuse projection scratch at the existing Cube/Vector drain boundary.
+constexpr uint32_t WindowRows = kGroup * CurrentArch::DrainGroups;
+static_assert(WindowRows > 0);
 struct Meta {
     uint32_t indices[H + 64];
     AttentionMeta attention;
@@ -36,11 +39,11 @@ CATLASS_DEVICE void write_heads(AscendC::LocalTensor<BF> src, GM_ADDR dst, GM_AD
 
 struct QkvOutput {
     GlobalPtr q, k, v, prefixK, prefixV;
-    uint32_t p, m, peers, chunks;
+    uint32_t p, m, peers, chunks, start;
 
     CATLASS_DEVICE void store(AscendC::LocalTensor<BF> src, uint32_t token, uint32_t side) const {
         GM_ADDR dest = side == 0 ? q : (side == 1 ? k : v);
-        write_heads<H>(src, dest, q, token + (side == 0 ? 0 : p), side, m, peers, chunks);
+        write_heads<H>(src, dest, q, start + token + (side == 0 ? 0 : p), side, m, peers, chunks);
     }
 
     CATLASS_DEVICE void copy_prefix() const {
@@ -69,23 +72,35 @@ CATLASS_DEVICE void pre_attention(uint32_t m, uint32_t p, GM_ADDR x, GM_ADDR wQk
         }
         from_vector();
     }
-    QkvOutput output{q, k, v, prefixK, prefixV, p, m, peers, chunks};
+    QkvOutput output{q, k, v, prefixK, prefixV, p, m, peers, chunks, 0};
     if constexpr (g_coreType == AscendC::AIV) {
         if (p)
             output.copy_prefix();
     }
-    QkvNormRope<Heads, QkvOutput>{qkv, normQ, normK, rope, meta, output}.run(h, wQkv, m);
+    // Recycle only the packed projection. FA and SP still see every target row.
+    for (uint32_t start = 0; start < m; start += WindowRows) {
+        const uint32_t rows = m - start < WindowRows ? m - start : WindowRows;
+        output.start = start;
+        auto angles = rope + uint64_t(start) * 2 * 128 * sizeof(float);
+        QkvNormRope<Heads, QkvOutput>{qkv, normQ, normK, angles, meta, output}.run(
+            h + uint64_t(start) * H * sizeof(BF), wQkv, rows);
+    }
 }
 
 CATLASS_DEVICE void post_attention(uint32_t m, GM_ADDR x, GM_ADDR attn, GM_ADDR wOut, GM_ADDR wGate,
                                    GM_ADDR wUp, GM_ADDR wDown, GM_ADDR gate1, GM_ADDR scale2, GM_ADDR gate2,
                                    GM_ADDR h, GM_ADDR y, GM_ADDR nextScale) {
-    const uint64_t slab = 2ULL * m * H;
-    GM_ADDR proj = h + slab;
-    GM_ADDR gate = h + slab;
-    GM_ADDR up = gate + Expansion * slab;
-    ProjectionResidual<H>{proj, x, gate1, y, scale2, h}.run(attn, wOut, m, H);
-    GateUpSwiGLU<H, Expansion * H, H>{gate, up}.run(h, wGate, wUp, m);
-    ProjectionResidual<H>{h, y, gate2, y, nextScale, h}.run(gate, wDown, m, Expansion * H);
+    // Preserve all M attention rows (and, for SP bridge, the next normalized input).
+    // Projection, gate and up need only one window at a time.
+    GM_ADDR gate = h + uint64_t(m) * H * sizeof(BF);
+    for (uint32_t start = 0; start < m; start += WindowRows) {
+        const uint32_t rows = m - start < WindowRows ? m - start : WindowRows;
+        const uint64_t off = uint64_t(start) * H * sizeof(BF);
+        GM_ADDR norm = h + off;
+        GM_ADDR up = gate + uint64_t(rows) * Expansion * H * sizeof(BF);
+        ProjectionResidual<H>{gate, x + off, gate1, y + off, scale2, norm}.run(attn + off, wOut, rows, H);
+        GateUpSwiGLU<H, Expansion * H, H>{gate, up}.run(norm, wGate, wUp, rows);
+        ProjectionResidual<H>{norm, y + off, gate2, y + off, nextScale, norm}.run(gate, wDown, rows, Expansion * H);
+    }
 }
 } // namespace q21

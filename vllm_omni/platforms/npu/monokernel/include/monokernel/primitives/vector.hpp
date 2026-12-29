@@ -5,8 +5,11 @@
 #include "monokernel/pipeline/sync.hpp"
 namespace omni::npu {
 template <uint32_t H> struct RowOps {
-    static_assert(H >= 128 && H % 128 == 0 && H <= 6144, "row must fit Atlas A2 UB");
-    Catlass::Arch::Resource<Catlass::Arch::AtlasA2> mem;
+    // H is the width of one Vector tile, independent of the number of image tokens.
+    // Reserve the high end for the additional RoPE and residual buffers.
+    static_assert(H >= 128 && H % 128 == 0 && 32ULL * H <= CurrentArch::ArchTag::UB_SIZE,
+                  "Vector tile width exceeds the per-core UB budget");
+    Catlass::Arch::Resource<CurrentArch::ArchTag> mem;
     F32 a, b, tmp, reduce, scalar;
     AscendC::LocalTensor<BF> staging;
     CATLASS_DEVICE RowOps() {

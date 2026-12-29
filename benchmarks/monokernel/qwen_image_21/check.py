@@ -10,8 +10,9 @@ import torch
 import torch.nn.functional as F
 
 from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import DecodePlan
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans.catlass_split import CatlassSplit
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.plans.catlass import default_library
 from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.weights import BlockWeights
+from vllm_omni.platforms.npu.monokernel.runtime import device_config
 
 
 def load_weights(root: Path, layer: int) -> BlockWeights:
@@ -78,12 +79,15 @@ def reference(x, weights, modulation, freqs, prefix_k, prefix_v):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library", type=Path, default=CatlassSplit().library)
+    parser.add_argument("--library", type=Path)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--transformer", type=Path)
     source.add_argument("--synthetic", action="store_true")
     parser.add_argument("--layer", type=int, default=0)
     args = parser.parse_args()
+    if args.library is None:
+        arch, _ = device_config(torch.npu.current_device())
+        args.library = default_library(arch)
     torch.manual_seed(42)
     print(
         "Testing",
@@ -113,13 +117,18 @@ def main():
         (768, 1024, 57),
         (1024, 768, 57),
         (1024, 1024, 256),
+        (1024, 1152, 28),  # exactly one A2 projection window
+        (1024, 1168, 28),  # short tail after a full window
         (1024, 1536, 91),
+        (1536, 1536, 4128),
+        (2048, 2048, 28),
     ]
     for height, width, prefix in cases:
         m = (height // 16) * (width // 16)
         print(f"{height}x{width} M={m} P={prefix}", flush=True)
         freqs = target_rope(height, width, prefix)
         plan = DecodePlan(args.library, freqs, prefix)
+        print(f"workspace_mib={plan.workspace.nbytes / 2**20:.2f}", flush=True)
         x = rand(1, m, 4096)
         k, v = (rand(1, prefix, 32, 128) for _ in range(2))
         mod = tuple(1 + rand(1, 1, 4096) if i % 2 == 0 else rand(1, 1, 4096).tanh() for i in range(4))

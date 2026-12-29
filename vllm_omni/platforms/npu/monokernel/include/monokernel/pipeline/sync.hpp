@@ -4,8 +4,7 @@
 
 #include "catlass/catlass.hpp"
 #include "catlass/arch/cross_core_sync.hpp"
-#include "catlass/arch/resource.hpp"
-#include "catlass/gemm/block/block_mmad.hpp"
+#include "monokernel/arch/policy.hpp"
 #include "kernel_operator.h"
 
 extern "C" int rtGetC2cCtrlAddr(uint64_t *, uint32_t *);
@@ -35,13 +34,10 @@ CATLASS_DEVICE void from_vector() {
     }
 }
 
-constexpr uint32_t kMaxCores = 24;
-inline constexpr bool valid_cores(uint32_t cores) { return cores == 20 || cores == kMaxCores; }
-constexpr uint32_t kGroup = 384;
-static_assert(kGroup % (3 * 128) == 0);
+constexpr uint32_t kGroup = CurrentArch::GroupRows;
 
 CATLASS_DEVICE void drain(uint32_t index, uint32_t end, uint32_t m) {
-    if (end == m || index % 12 == 11)
+    if (end == m || (index + 1) % CurrentArch::DrainGroups == 0)
         from_vector();
 }
 

@@ -4,7 +4,6 @@
 
 #include "monokernel/pipeline/sync.hpp"
 #include "catlass/gemm/block/block_swizzle.hpp"
-#include "catlass/gemm/kernel/basic_matmul_preload.hpp"
 
 namespace omni::npu {
 struct Bf16 {
@@ -23,10 +22,10 @@ CATLASS_DEVICE void project(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t m, uint32_
         using A = Gemm::GemmType<Input, Row>;
         using B = Gemm::GemmType<Input, Packed>;
         using C = Gemm::GemmType<Output, Row>;
-        using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Preload<true, false>, GemmShape<128, 256, 256>,
-                                            GemmShape<128, 256, 64>, A, B, C>;
+        using Mmad = CurrentArch::BlockMmad<A, B, C>;
+        constexpr uint32_t bm = CurrentArch::L1Tile::M, bn = CurrentArch::L1Tile::N;
         constexpr uint32_t group = kGroup;
-        Arch::Resource<Arch::AtlasA2> resource;
+        Arch::Resource<typename Mmad::ArchTag> resource;
         Mmad mm(resource);
         Row a(m, k), c(m, n);
         Packed b = Packed::MakeLayout<Input>(k, n);
@@ -34,12 +33,13 @@ CATLASS_DEVICE void project(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t m, uint32_
         auto yc = gm<Output>(y);
         auto w2b = gm<Input>(w2 ? w2 : w);
         auto y2c = gm<Output>(y2 ? y2 : y);
-        uint32_t nx = n / 256, repeat = w2 ? 2 : 1;
-        uint32_t tasks = ((m + 127) / 128) * nx;
-        uint32_t perGroup = group / 128 * nx;
+        uint32_t nx = n / bn, repeat = w2 ? 2 : 1;
+        uint32_t tasks = ((m + bm - 1) / bm) * nx;
+        uint32_t perGroup = group / bm * nx;
         uint32_t core = AscendC::GetBlockIdx();
         const uint32_t cores = AscendC::GetBlockNum();
-        Gemm::Block::GemmIdentityBlockSwizzle<3, 0> schedule(GemmCoord(m, n, k), MakeCoord(128U, 256U));
+        Gemm::Block::GemmIdentityBlockSwizzle<CurrentArch::SwizzleRows, 0> schedule(GemmCoord(m, n, k),
+                                                                                   MakeCoord(bm, bn));
         bool first = true;
         for (uint32_t row = 0, g = 0; row < m; row += group, ++g) {
             uint32_t start = g * perGroup;
@@ -57,9 +57,9 @@ CATLASS_DEVICE void project(GM_ADDR x, GM_ADDR w, GM_ADDR y, uint32_t m, uint32_
                     auto wNow = pass ? w2b : wb;
                     auto wNext = (wrap ? nextPass : pass != 0) ? w2b : wb;
                     auto dst = pass ? y2c : yc;
-                    mm(xa[(uint64_t)tile.m() * 128 * k], a, wNow[tile.n() * 256 * k], b,
-                       dst[(uint64_t)tile.m() * 128 * n + tile.n() * 256], c,
-                       xa[(uint64_t)next.m() * 128 * k], wNext[next.n() * 256 * k], size, ns, first, hasNext);
+                    mm(xa[(uint64_t)tile.m() * bm * k], a, wNow[tile.n() * bn * k], b,
+                       dst[(uint64_t)tile.m() * bm * n + tile.n() * bn], c,
+                       xa[(uint64_t)next.m() * bm * k], wNext[next.n() * bn * k], size, ns, first, hasNext);
                     first = false;
                 }
             }

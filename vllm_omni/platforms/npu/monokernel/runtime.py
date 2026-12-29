@@ -6,32 +6,40 @@ import ctypes
 from functools import lru_cache
 from pathlib import Path
 
-import regex as re
 import torch
 
+from .arch.registry import GRIDS, device_arch
 
-def select_core_count(name: str, cube: int, vector: int) -> int | None:
-    """Select a supported A2 grid from the effective resources, including partitions."""
-    if not re.fullmatch(r"Ascend910B[0-9]+(?:-[0-9]+)?", name):
-        return None
-    return next((count for count in (24, 20) if cube >= count and vector >= 2 * count), None)
+
+def select_device(name: str, cube: int, vector: int) -> tuple[str, int]:
+    """Resolve the binary target and the largest supported grid for this partition."""
+    arch = device_arch(name)
+    for count in GRIDS[arch]:
+        if cube >= count and vector >= 2 * count:
+            return arch, count
+    minimum = min(GRIDS[arch])
+    raise ValueError(f"{name} requires at least {minimum} Cube and {2 * minimum} Vector cores, got {cube}/{vector}")
 
 
 @lru_cache(maxsize=16)
-def core_count(device: torch.device) -> int | None:
-    if device.type != "npu" or device.index is None:
-        return None
-    props = torch.npu.get_device_properties(device.index)
-    return select_core_count(
-        torch.npu.get_device_name(device.index),
+def device_config(index: int) -> tuple[str, int]:
+    props = torch.npu.get_device_properties(index)
+    return select_device(
+        torch.npu.get_device_name(index),
         getattr(props, "cube_core_num", 0),
         getattr(props, "vector_core_num", 0),
     )
 
 
 @lru_cache(maxsize=16)
-def load_library(path: Path) -> ctypes.CDLL:
-    return ctypes.CDLL(str(path))
+def load_library(path: Path, arch: str) -> ctypes.CDLL:
+    lib = ctypes.CDLL(str(path))
+    lib.omni_monokernel_arch.argtypes = ()
+    lib.omni_monokernel_arch.restype = ctypes.c_uint32
+    actual = lib.omni_monokernel_arch()
+    if str(actual) != arch:
+        raise ValueError(f"{path} targets CATLASS {actual}, device requires {arch}")
+    return lib
 
 
 class MonoKernelPlan:
@@ -40,16 +48,15 @@ class MonoKernelPlan:
     def __init__(self, library: str | Path, device: torch.device):
         import torch_npu
 
-        if device.type == "npu" and device.index is None:
+        if device.type != "npu":
+            raise ValueError("CATLASS requires an NPU device")
+        if device.index is None:
             device = torch.device("npu", torch.npu.current_device())
-        cores = core_count(device)
-        if cores is None:
-            raise ValueError("this build requires Ascend 910B with at least 20 Cube and 40 Vector cores")
-        self.cores = cores
+        arch, self.cores = device_config(device.index)
         self.device = device
         self.stream = torch.npu.current_stream(device)
         self.get_format = torch_npu.get_npu_format
-        self.lib = load_library(Path(library).resolve(strict=True))
+        self.lib = load_library(Path(library).resolve(strict=True), arch)
         self.workspace = torch.empty(0, device=device, dtype=torch.uint8)
         self._raw_stream = getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
 

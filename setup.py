@@ -27,14 +27,16 @@ def monokernel_extensions() -> list[Extension]:
     requested = os.getenv("VLLM_OMNI_BUILD_MONOKERNELS", "").strip()
     if not requested:
         return []
-    available = _monokernel_builder()["TARGETS"]
+    builder = _monokernel_builder()
+    available = builder["TARGETS"]
     targets = dict.fromkeys(item.strip() for item in requested.split(","))
     for name in targets:
         if name not in available:
             raise ValueError(f"Unknown MonoKernel {name!r}. Available targets: {', '.join(available)}")
     if detect_target_device() != "npu":
         raise ValueError("CATLASS MonoKernels require VLLM_OMNI_TARGET_DEVICE=npu")
-    return [Extension(available[name], sources=[]) for name in targets]
+    arch = builder["resolve_arch"]()
+    return [Extension(available[name].format(arch=arch), sources=[]) for name in targets]
 
 
 class BuildMonoKernels(build_ext):
@@ -46,6 +48,12 @@ class BuildMonoKernels(build_ext):
     def build_extension(self, ext: Extension) -> None:
         output = Path(self.get_ext_fullpath(ext.name)).resolve()
         _monokernel_builder()["build_monokernel"](ext.name, output)
+
+    def copy_extensions_to_source(self) -> None:
+        # Editable installs copy into a generated architecture directory.
+        for ext in self.extensions:
+            Path(self.get_ext_fullpath(ext.name)).parent.mkdir(parents=True, exist_ok=True)
+        super().copy_extensions_to_source()
 
 
 def uninstall_onnxruntime() -> None:

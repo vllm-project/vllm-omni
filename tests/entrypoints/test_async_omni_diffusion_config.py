@@ -398,14 +398,14 @@ def test_serve_cli_monokernel_config(enabled):
     OmniServeCommand().subparser_init(parser.add_subparsers(dest="command"))
     argv = ["serve", "Qwen/Qwen-Image-2.1-Turbo", "--omni", "--enforce-eager"]
     if enabled:
-        argv.extend(["--monokernel", "--additional-config", '{"monokernel_plan":"catlass_split"}'])
+        argv.extend(["--monokernel", "--additional-config", '{"monokernel_plan":"catlass"}'])
     args = parser.parse_args(argv)
     stage = StageConfigFactory.create_default_diffusion(args.get_explicit_kwargs_dict())[0]
     terminal = _terminal_config(stage)
     assert terminal.monokernel is enabled
     assert terminal.enforce_eager is True
     if enabled:
-        assert terminal.additional_config["monokernel_plan"] == "catlass_split"
+        assert terminal.additional_config["monokernel_plan"] == "catlass"
 
 
 def test_serve_cli_accepts_ulysses_mode():

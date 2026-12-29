@@ -7,44 +7,52 @@ from pathlib import Path
 
 import torch
 
-from vllm_omni.platforms.npu.monokernel.runtime import core_count, load_library
+from vllm_omni.platforms.npu.monokernel.runtime import device_config, load_library
 
-from ..bf16.binding import DecodePlan
+from ..bf16.binding import HIDDEN, DecodePlan, supports_length
 from ..weights import BlockWeights
 
 
-class CatlassSplit:
+def default_library(arch: str) -> Path:
+    return Path(__file__).parents[1] / "bf16" / arch / "libqwen21_block.so"
+
+
+class CatlassExecutor:
     def __init__(self, library=None, *, precision="bf16", chunk_sizes=None):
         if precision != "bf16":
             raise NotImplementedError(f"Qwen-Image-2.1 fused decode supports BF16 only, got {precision!r}")
-        self.library = library if library is not None else Path(__file__).parents[1] / "bf16" / "libqwen21_block.so"
+        self.library = library
         self._custom_chunks = chunk_sizes is not None
         self.weights = None
-        self._supported = None
 
     def require_library(self, parallel) -> None:
         """Fail together at model construction before any rank enters decode."""
         error = None
         try:
-            library = load_library(Path(self.library).resolve(strict=True))
-            symbols = ["q21_plan", "q21_launch_pre_v2", "q21_launch_fa_v2", "q21_launch_post_v2"]
+            arch, _ = device_config(torch.npu.current_device())
+            if self.library is None:
+                self.library = default_library(arch)
+            library = load_library(Path(self.library).resolve(strict=True), arch)
+            symbols = ["q21_plan_v2", "q21_launch_pre_v2", "q21_launch_fa_v2", "q21_launch_post_v2"]
             if parallel.sequence_parallel_size > 1:
                 symbols.append("q21_launch_sp_v2")
             for symbol in symbols:
                 getattr(library, symbol)
-        except (OSError, AttributeError) as exc:
+        except (OSError, AttributeError, RuntimeError, ValueError) as exc:
             error = exc
 
-        if not self._all_ranks(parallel, error is None, torch.device("cpu")):
+        if not self._all_ranks(parallel, error is None):
+            reason = str(error) if error is not None else "another worker failed its device or library check"
             raise RuntimeError(
-                f"Qwen-Image-2.1 MonoKernel requested but {self.library} is missing or incompatible on a worker. "
-                "Source CANN, set CATLASS_ROOT and run 'python tools/build_monokernel.py qwen_image_21:bf16' "
+                f"Qwen-Image-2.1 MonoKernel unavailable: {reason}. "
+                "For a supported device, source CANN, set CATLASS_ROOT and run "
+                "'python tools/build_monokernel.py qwen_image_21:bf16' "
                 "from the editable checkout, then restart all workers. "
                 "To use regular decode, omit --monokernel and monokernel_plan."
             ) from error
 
     @staticmethod
-    def _all_ranks(parallel, available, device):
+    def _all_ranks(parallel, available):
         if parallel.sequence_parallel_size == 1:
             return available
         import torch.distributed as dist
@@ -52,14 +60,9 @@ class CatlassSplit:
         from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 
         sp = get_sp_group()
-        flag = torch.tensor([int(available)], dtype=torch.int32, device=device)
-        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=sp.cpu_group if device.type == "cpu" else sp.device_group)
+        flag = torch.tensor([int(available)], dtype=torch.int32, device="cpu")
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=sp.cpu_group)
         return bool(flag.item())
-
-    def _supports_device(self, parallel, device):
-        if self._supported is None:
-            self._supported = self._all_ranks(parallel, core_count(device) is not None, device)
-        return self._supported
 
     def invalidate(self) -> None:
         self.weights = None
@@ -76,12 +79,10 @@ class CatlassSplit:
             x.device.type != "npu"
             or x.dtype != torch.bfloat16
             or x.shape[0] != 1
-            or x.shape[2] != 4096
-            or x.shape[1] == 0
-            or x.shape[1] + prefix_len > 131072
+            or x.shape[2] != HIDDEN
+            or not supports_length(x.shape[1], prefix_len)
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
-            or not self._supports_device(parallel, x.device)
         ):
             return None
         if parallel.sequence_parallel_size == 1:
@@ -108,7 +109,7 @@ class CatlassSplit:
         if self.weights is None:
             self.weights = [BlockWeights.from_block(block).pack() for block in blocks]
         key = (mode, p, x.shape[1], torch.npu.current_stream(x.device))
-        cached = geometry.get("catlass_split") if geometry is not None else None
+        cached = geometry.get("catlass") if geometry is not None else None
         if cached is not None and cached[0] == key:
             plan = cached[1]
         else:
@@ -119,7 +120,7 @@ class CatlassSplit:
 
                 plan = SequencePlan(self.library, freqs, p, mode=mode, peers=parallel.ulysses_degree)
             if geometry is not None:
-                geometry["catlass_split"] = (key, plan)
+                geometry["catlass"] = (key, plan)
         if mode == "single":
             for w, (k, v) in zip(self.weights, prefixes, strict=True):
                 x = plan(x, w, modulation, k, v)

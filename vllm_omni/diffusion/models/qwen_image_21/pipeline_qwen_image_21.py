@@ -1189,6 +1189,24 @@ class QwenImage21Pipeline(
             "do_true_cfg": do_true_cfg,
         }
 
+    def _make_room_for_vae(self, latents: torch.Tensor, height: int, width: int) -> None:
+        """Evict rebuildable DiT weights only when untiled VAE decode needs the space."""
+        executor = getattr(self.transformer, "_monokernel", None)
+        if executor is None or self.vae.use_tiling:
+            return
+        # The final upsampler interpolates in FP32 before casting back to BF16.
+        # A 2048-square decode on 910B2 needed up to 16.5 GiB beyond the live
+        # weights. Allow four FP32 feature maps (18 GiB for 288 channels)
+        # for interpolation, residuals, convolution scratch and allocator rounding.
+        channels = self.vae.decoder.up_blocks[-2].out_dim
+        headroom = 4 * latents.shape[0] * height * width * channels * torch.float32.itemsize
+        device = latents.device
+        api = torch.get_device_module(device)
+        free, _ = api.mem_get_info(device)
+        reusable = api.memory_reserved(device) - api.memory_allocated(device)
+        if free + reusable < headroom:
+            executor.invalidate()
+
     def _decode_latents(
         self,
         latents: torch.Tensor,
@@ -1216,6 +1234,7 @@ class QwenImage21Pipeline(
             .to(latents.device, latents.dtype)
         )
         latents = latents * latents_std + latents_mean
+        self._make_room_for_vae(latents, height, width)
         image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
         if output_type == "pil" and image.is_cuda and self.transformer.enable_cuda_graph_decode:
             image = image.cpu()

@@ -15,6 +15,12 @@ HEADS = 32
 HEAD_DIM = 128
 HIDDEN = HEADS * HEAD_DIM
 INTERMEDIATE = 3 * HIDDEN
+ROW_BYTES = HIDDEN * 2  # BF16
+MAX_TOKENS = 131072
+
+
+def supports_length(rows: int, prefix: int) -> bool:
+    return isinstance(prefix, int) and rows > 0 and prefix >= 0 and rows + prefix <= MAX_TOKENS
 
 
 class DecodePlan(MonoKernelPlan):
@@ -27,41 +33,51 @@ class DecodePlan(MonoKernelPlan):
     def __init__(self, library: str | Path, freqs: torch.Tensor, prefix_len: int, *, _sp: bool = False):
         if freqs.ndim != 2 or freqs.shape[1] != HEAD_DIM // 2 or not freqs.is_complex():
             raise ValueError("expected complex target RoPE frequencies [M, 64]")
-        super().__init__(library, freqs.device)
         self.m = freqs.shape[0]
         self.p = prefix_len
-        if not isinstance(prefix_len, int) or self.m <= 0 or prefix_len < 0 or self.m + self.p > 131072:
-            raise ValueError("expected M > 0, P >= 0 and M + P <= 131072")
+        if not supports_length(self.m, self.p):
+            raise ValueError(f"expected M > 0, P >= 0 and M + P <= {MAX_TOKENS}")
+        super().__init__(library, freqs.device)
         ptr, u32 = ctypes.c_void_p, ctypes.c_uint32
-        self.lib.q21_plan.argtypes = (u32, u32, ptr)
-        self.lib.q21_plan.restype = ctypes.c_uint64
-        host = bytearray(self.lib.q21_plan(self.m, self.p, None))
-        size = self.lib.q21_plan(self.m, self.p, (ctypes.c_char * len(host)).from_buffer(host))
+        plan = self.lib.q21_plan_v2
+        plan.argtypes = (u32, u32, ptr, ctypes.POINTER(u32))
+        plan.restype = ctypes.c_uint64
+        window = u32()
+        host = bytearray(plan(self.m, self.p, None, ctypes.byref(window)))
+        fa_bytes = plan(self.m, self.p, (ctypes.c_char * len(host)).from_buffer(host), ctypes.byref(window))
         self.meta = torch.frombuffer(host, dtype=torch.uint8).to(self.device)
-        if _sp:
-            size = 7 * self.m * HIDDEN * 2
-        self.reserve(size)
+        self._bind_buffers(window.value, fa_bytes, sp=_sp)
         if not _sp:
             self._pre = self._bind("q21_launch_pre", 2)
             self._fa = self._bind("q21_launch_fa", 0)
             self._post = self._bind("q21_launch_post", 1)
-            self._bind_buffers()
         c, s = freqs.real.float(), freqs.imag.float()
         self.rope = torch.stack((torch.stack((c, c), -1), torch.stack((-s, s), -1)), 1).contiguous()
 
-    def _bind_buffers(self) -> None:
+    def _bind_buffers(self, window: int, fa_bytes: int, *, sp: bool = False) -> None:
         m, total = self.m, self.m + self.p
+        if not 0 < window <= m:
+            raise ValueError(f"invalid projection window {window} for {m} tokens")
+        # Post uses M attention rows plus two 3H FFN panels. SP owns separate QKV.
+        post_rows = m + 6 * window
+        if sp:
+            self.reserve(post_rows * ROW_BYTES)
+            return
+        # FA reuses the dead packed QKV projection. Keep Q and paged KV live
+        # outside both scratch regions until the entire attention launch finishes.
         padded = (total + 127) // 128 * 128
+        q_start = m + max(3 * window, (fa_bytes + ROW_BYTES - 1) // ROW_BYTES)
+        self.reserve(max(post_rows, q_start + m + 2 * padded) * ROW_BYTES)
         view = self.workspace.view(torch.bfloat16)
 
         def rows(start: int, length: int) -> torch.Tensor:
             return view[start * HIDDEN : (start + length) * HIDDEN].view(1, length, HEADS, HEAD_DIM)
 
-        self.q = rows(4 * m, m)
-        self.k = rows(5 * m, total)
-        self.v = rows(5 * m + padded, total)
+        self.q = rows(q_start, m)
+        self.k = rows(q_start + m, total)
+        self.v = rows(q_start + m + padded, total)
         self.attn = rows(0, m)
-        self.fa_tmp = self.workspace[(5 * m + 2 * padded) * HIDDEN * 2 :]
+        self.fa_tmp = self.workspace[m * ROW_BYTES : m * ROW_BYTES + fa_bytes]
 
     def _validate(self, x, weights, modulation, prefix_k, prefix_v) -> None:
         self._check_stream()

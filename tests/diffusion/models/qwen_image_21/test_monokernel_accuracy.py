@@ -8,36 +8,69 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import HIDDEN, DecodePlan
+from vllm_omni.diffusion.models.qwen_image_21.npu.monokernel.bf16.binding import HIDDEN, ROW_BYTES, DecodePlan
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize(("m", "p"), [(1, 0), (17, 28), (383, 128), (384, 129), (385, 4128)])
-def test_workspace_layout(m, p):
+def _binding(m, p, device="meta"):
     binding = object.__new__(DecodePlan)
     binding.m = m
     binding.p = p
+    binding.device = torch.device(device)
+    binding.workspace = torch.empty(0, device=device, dtype=torch.uint8)
+    return binding
+
+
+@pytest.mark.parametrize(
+    ("m", "p"),
+    [
+        (1, 0),
+        (17, 28),
+        (383, 128),
+        (384, 129),
+        (385, 4128),
+        (4608, 0),
+        (4609, 28),
+        (6145, 4128),
+        (16384, 28),
+        (65536, 65536),
+        (131072, 0),
+    ],
+)
+@pytest.mark.parametrize("fa_bytes", [64, 128 * 1024**2])
+def test_workspace_layout(m, p, fa_bytes):
+    binding = _binding(m, p)
+    window = min(m, 4608)
+    binding._bind_buffers(window, fa_bytes)
     padded = (m + p + 127) // 128 * 128
-    scratch = (5 * m + 2 * padded) * HIDDEN * 2
-    binding.workspace = torch.empty(scratch + 64, dtype=torch.uint8)
-    binding._bind_buffers()
     assert binding.q.shape == (1, m, 32, 128)
     assert binding.k.shape == binding.v.shape == (1, m + p, 32, 128)
-    start = binding.workspace.data_ptr()
-    assert binding.attn.data_ptr() == start
-    assert binding.q.data_ptr() == start + 4 * m * HIDDEN * 2
-    assert binding.k.data_ptr() == start + 5 * m * HIDDEN * 2
-    assert binding.v.data_ptr() == start + (5 * m + padded) * HIDDEN * 2
-    assert binding.fa_tmp.data_ptr() == start + scratch
-    assert binding.fa_tmp.numel() == 64
+    assert binding.attn.storage_offset() == 0
+    assert binding.fa_tmp.storage_offset() == binding.attn.nbytes == m * ROW_BYTES
+    assert binding.fa_tmp.nbytes == fa_bytes
+    q = binding.q.storage_offset() * 2
+    assert q >= (m + 3 * window) * ROW_BYTES
+    assert q >= m * ROW_BYTES + fa_bytes
+    assert binding.k.storage_offset() * 2 == q + m * ROW_BYTES
+    assert binding.v.storage_offset() * 2 == q + (m + padded) * ROW_BYTES
+    assert binding.workspace.nbytes >= (m + 6 * window) * ROW_BYTES
+    assert binding.workspace.nbytes == q + (m + 2 * padded) * ROW_BYTES
+    assert binding.workspace.nbytes <= (5 * m + 2 * padded) * ROW_BYTES + fa_bytes
+
+
+def test_sp_scratch_keeps_only_local_ffn_window():
+    binding = _binding(8192, 4128)
+    binding._bind_buffers(4608, 128 * 1024**2, sp=True)
+    assert binding.workspace.nbytes == (8192 + 6 * 4608) * ROW_BYTES
+    assert not hasattr(binding, "fa_tmp")
+    with pytest.raises(ValueError, match="window"):
+        binding._bind_buffers(0, 0, sp=True)
 
 
 def test_launch_order_and_tensor_identity():
-    binding = object.__new__(DecodePlan)
-    binding.m, binding.p = 1, 1
-    binding.workspace = torch.empty(265 * HIDDEN * 2, dtype=torch.uint8)
-    binding._bind_buffers()
+    binding = _binding(1, 1, "cpu")
+    binding._bind_buffers(1, 64)
     binding._validate = Mock()
     binding.stream = Mock()
     binding._pre, binding._fa, binding._post = "pre", "fa", "post"

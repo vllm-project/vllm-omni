@@ -15,7 +15,7 @@ template <uint32_t Hidden, uint32_t Width, uint32_t Tile> struct GateUpSwiGLU {
     }
 
     CATLASS_DEVICE void run(GM_ADDR x, GM_ADDR wGate, GM_ADDR wUp, uint32_t m) const {
-        static_assert(Hidden % 256 == 0 && Width % 256 == 0);
+        static_assert(Hidden % CurrentArch::L1Tile::N == 0 && Width % CurrentArch::L1Tile::N == 0);
         gemm_vector(x, wGate, gate, m, Hidden, Width, *this, wUp, up);
     }
 };

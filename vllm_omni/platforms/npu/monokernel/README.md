@@ -54,9 +54,22 @@ requires an unmasked sequence, equal Q and KV head counts and contiguous
 
 ## Hardware and streams
 
-CMake targets Atlas A2 (`dav-2201`). The runtime selects 24 Cube / 48
-Vector cores when available, otherwise 20 / 40. Both grids share the
-same binary. Resolve the current torch-npu stream and flush framework
+[The device registry](arch/registry.py) maps 910B models to 2201 and
+selects 24 Cube / 48 Vector cores when available, otherwise 20 / 40.
+Both grids share a binary. The build tool accepts an offline target,
+but the worker always checks the actual device and the library's
+`omni_monokernel_arch()` value before launching kernels.
+
+[CMake](cmake/catlass.cmake) uses the same target for `CATLASS_ARCH`
+and `--npu-arch=dav-<target>`. The [2201 build settings](arch/2201.cmake)
+select CATLASS example 23. The [device policy](include/monokernel/arch/atlas_a2/policy.hpp)
+binds GEMM dispatch, tile sizes, row groups and grid limits. The shared
+Vector helpers derive the UB limit from the selected architecture tag.
+For another architecture, provide its own policy and attention adapter,
+verify the synchronization and packing contracts, and register it only
+after testing the kernels. Ascend 950 (3510) is currently unsupported.
+
+Resolve the current torch-npu stream and flush framework
 submissions before using raw CANN launchers. The single-device Qwen
 binding synchronizes once before its three calls. The sequence-parallel
 path uses the raw stream getter when available and synchronizes otherwise.
