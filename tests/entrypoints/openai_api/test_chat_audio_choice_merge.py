@@ -11,6 +11,8 @@ reading ``choices[0]`` silently lost the audio.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -18,9 +20,14 @@ from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenA
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionResponseChoice,
+    ChatCompletionToolsParam,
     ChatMessage,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
+from vllm.exceptions import GenerationError
+from vllm.logprobs import Logprob
+from vllm.reasoning import ReasoningParserManager
+from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 
 from tests.helpers.serving_chat import (
     build_serving_chat,
@@ -147,6 +154,567 @@ async def test_full_response_skips_only_matching_audio_index(mocker):
     silent, audible = response.choices
     assert silent.index == 0 and silent.message.audio is None
     assert audible.index == 1 and audible.message.audio.data
+
+
+_WEATHER_CALL = '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>'
+
+
+_WEATHER_TOOL = ChatCompletionToolsParam.model_validate(
+    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+)
+
+
+_NAMED_WEATHER = ChatCompletionNamedToolChoiceParam.model_validate(
+    {"type": "function", "function": {"name": "get_weather"}}
+)
+
+
+class _JsonToolParser(Hermes2ProToolParser):
+    pass
+
+
+_JsonToolParser.supports_required_and_named = True
+
+
+class _RaisingToolParser(Hermes2ProToolParser):
+    def extract_tool_calls(self, *args, **kwargs):
+        raise RuntimeError("parser failed")
+
+    def extract_tool_calls_streaming(self, *args, **kwargs):
+        raise RuntimeError("parser failed")
+
+
+async def _run_with_tools(
+    mocker,
+    texts,
+    *,
+    stream,
+    skipped=(),
+    audio_first=False,
+    interleaved=False,
+    finish_reason="stop",
+    audio_finish_reason="stop",
+    modalities=("audio",),
+    tool_parser_cls=Hermes2ProToolParser,
+    last_content="ECHO",
+    text_result=True,
+    **fields,
+):
+    serving = build_serving_chat(enable_auto_tools=True)
+    del serving._create_audio_choice
+    reasoning_cls = ReasoningParserManager.get_reasoning_parser("qwen3") if "<think>" in texts[0] else None
+    serving.parser_cls = SimpleNamespace(tool_parser_cls=tool_parser_cls, reasoning_parser_cls=reasoning_cls)
+    vocab = {"<think>": 101, "</think>": 102, "<tool_call>": 103, "</tool_call>": 104}
+    tokenizer = mocker.MagicMock()
+    tokenizer.get_vocab.return_value = vocab
+    request = make_request(modalities=list(modalities), n=len(texts), stream=stream, include_usage=stream)
+    request.tools = [_WEATHER_TOOL]
+    request.tool_choice = "auto"
+    for name, value in fields.items():
+        setattr(request, name, value)
+
+    reasons = finish_reason if isinstance(finish_reason, list) else [finish_reason] * len(texts)
+
+    def text_output(index, pieces, reason):
+        token_ids = [vocab.get(piece, 9) for piece in pieces]
+        output = make_text_omni_output(text="".join(pieces), token_ids=token_ids, finish_reason=reason, index=index)
+        output.outputs[0].logprobs = [
+            {token_id: Logprob(logprob=-0.1, rank=1, decoded_token=piece)}
+            for token_id, piece in zip(token_ids, pieces, strict=True)
+        ]
+        return output
+
+    if stream:
+        text_results = [
+            text_output(index, [piece], reasons[index] if position == len(pieces) - 1 else None)
+            for index, pieces in enumerate(texts)
+            for position, piece in enumerate(pieces)
+        ]
+    else:
+        text = text_output(0, texts[0], reasons[0])
+        text.outputs = [text_output(index, pieces, reasons[index]).outputs[0] for index, pieces in enumerate(texts)]
+        text_results = [text]
+
+    def audio_output(reason):
+        audio = make_text_omni_output(text="", token_ids=[], finish_reason=reason)
+        audio.final_output_type = "audio"
+        audio.outputs = []
+        for index in range(len(texts)):
+            output = make_text_omni_output(text="", token_ids=[], finish_reason=reason, index=index).outputs[0]
+            output.multimodal_output = {"skip_generation": True} if index in skipped else {"audio": torch.ones(240)}
+            audio.outputs.append(output)
+        return audio
+
+    async def results():
+        if audio_first:
+            yield audio_output(audio_finish_reason)
+        for output in text_results if text_result else []:
+            yield output
+            if interleaved:
+                yield audio_output(None)
+        if not audio_first:
+            yield audio_output(audio_finish_reason)
+
+    generator = serving.chat_completion_stream_generator if stream else serving.chat_completion_full_generator
+    args = (request, results(), "test-req", "test-model", [{"role": "assistant", "content": last_content}])
+    result = generator(*args, tokenizer, mocker.Mock(), reasoning_cls and reasoning_cls(tokenizer))
+    summary: dict[int, dict[str, Any]] = {
+        index: {"calls": [], "audio": False, "reasons": [], "text": "", "roles": []} for index in range(len(texts))
+    }
+    if not stream:
+        response = await result
+        if isinstance(response, ErrorResponse):
+            return response, None
+        assert [choice.index for choice in response.choices] == list(range(len(texts)))
+        for choice in response.choices:
+            item = summary[choice.index]
+            item["calls"] = [
+                (call.id, call.function.name, call.function.arguments) for call in choice.message.tool_calls or []
+            ]
+            item["audio"] = choice.message.audio is not None
+            item["reasons"].append(choice.finish_reason)
+            item["text"] = choice.message.content or ""
+        return response.model_dump_json(), summary
+
+    lines = await collect_stream(result)
+    for chunk in parse_sse_chunks(lines):
+        if "error" in chunk:
+            return "".join(lines), None
+        for choice in chunk["choices"]:
+            item, delta = summary[choice["index"]], choice["delta"]
+            if delta.get("tool_calls"):
+                item["roles"].append(delta.get("role"))
+            for call in delta.get("tool_calls") or []:
+                if call.get("id"):
+                    item["calls"].append((call["id"], call["function"]["name"], ""))
+                call_id, name, arguments = item["calls"][-1]
+                item["calls"][-1] = (call_id, name, arguments + (call["function"].get("arguments") or ""))
+            if choice.get("finish_reason"):
+                item["reasons"].append(choice["finish_reason"])
+            if chunk.get("modality") == "audio":
+                item["audio"] |= bool(delta.get("content"))
+            else:
+                item["text"] += delta.get("content") or ""
+    return "".join(lines), summary
+
+
+def _assert_weather_call(item):
+    [(call_id, name, arguments)] = item["calls"]
+    assert call_id
+    assert name == "get_weather"
+    assert json.loads(arguments) == {"city": "Paris"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+@pytest.mark.parametrize("audio_first", [True, False], ids=["audio-first", "text-first"])
+@pytest.mark.parametrize("tool_choice", ["auto", "required"])
+@pytest.mark.parametrize("skipped", [True, False], ids=["skipped-audio", "with-audio"])
+async def test_audio_only_returns_tool_call(mocker, stream, audio_first, tool_choice, skipped):
+    call_pieces = [_WEATHER_CALL[start : start + 12] for start in range(0, len(_WEATHER_CALL), 12)]
+    pieces = call_pieces if skipped else ["Let me ", "check. ", *call_pieces]
+    raw, summary = await _run_with_tools(
+        mocker,
+        [pieces],
+        stream=stream,
+        skipped=[0] if skipped else [],
+        audio_first=audio_first,
+        tool_choice=tool_choice,
+    )
+    _assert_weather_call(summary[0])
+    assert summary[0]["audio"] is not skipped
+    assert summary[0]["reasons"] == ["tool_calls"]
+    assert not summary[0]["text"]
+    assert "Let me" not in raw and "<tool_call>" not in raw
+    if stream:
+        assert summary[0]["roles"][0] == "assistant" and not any(summary[0]["roles"][1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+@pytest.mark.parametrize("audio_first", [True, False], ids=["audio-first", "text-first"])
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+async def test_audio_only_plain_reply_with_tools(mocker, stream, audio_first, finish_reason):
+    raw, summary = await _run_with_tools(
+        mocker, [["Hello", " there"]], stream=stream, audio_first=audio_first, finish_reason=finish_reason
+    )
+    assert summary[0] == {"calls": [], "audio": True, "reasons": [finish_reason], "text": "", "roles": []}
+    assert "Hello" not in raw and "there" not in raw
+    if stream:
+        for chunk in parse_sse_chunks(raw.splitlines()):
+            if chunk.get("modality") == "text":
+                assert chunk["choices"][0]["finish_reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+@pytest.mark.parametrize("answer", ["Hello", _WEATHER_CALL], ids=["plain", "tool-call"])
+async def test_audio_only_hides_reasoning_and_text_details(mocker, stream, answer):
+    raw, summary = await _run_with_tools(
+        mocker,
+        [["<think>", "SECRET", "</think>", answer]],
+        stream=stream,
+        echo=True,
+        logprobs=True,
+        top_logprobs=1,
+        return_token_ids=True,
+    )
+    assert summary[0]["audio"]
+    assert bool(summary[0]["calls"]) is (answer == _WEATHER_CALL)
+    for hidden in (
+        "SECRET",
+        "think",
+        "Hello",
+        "ECHO",
+        "decoded_token",
+        '"logprob"',
+        '"token_ids":[1',
+        '"token_ids":[9',
+    ):
+        assert hidden not in raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+@pytest.mark.parametrize(
+    ("audio_first", "interleaved"),
+    [(True, False), (False, False), (False, True)],
+    ids=["audio-first", "text-first", "interleaved"],
+)
+async def test_audio_only_complete_call_with_cut_off_audio_reports_tool_calls(mocker, stream, audio_first, interleaved):
+    _, summary = await _run_with_tools(
+        mocker,
+        [[_WEATHER_CALL]],
+        stream=stream,
+        audio_first=audio_first,
+        interleaved=interleaved,
+        audio_finish_reason="length",
+    )
+    _assert_weather_call(summary[0])
+    assert summary[0]["reasons"] == ["tool_calls"]
+    assert summary[0]["audio"] and not summary[0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+@pytest.mark.parametrize("skipped", [True, False], ids=["skipped-audio", "with-audio"])
+async def test_audio_only_truncated_call_reports_length(mocker, stream, skipped):
+    raw, summary = await _run_with_tools(
+        mocker,
+        [['<tool_call>{"name": "get_weather", ', '"argum']],
+        stream=stream,
+        skipped=[0] if skipped else [],
+        finish_reason="length",
+    )
+    assert summary[0]["reasons"] == ["length"]
+    assert stream or not summary[0]["calls"]
+    assert summary[0]["audio"] is not skipped
+    assert not summary[0]["text"] and "<tool_call>" not in raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_first", [True, False], ids=["audio-first", "text-first"])
+@pytest.mark.parametrize(
+    ("piece", "tool_choice", "tool_parser_cls", "expected_arguments"),
+    [
+        ("<tool_call>", "auto", Hermes2ProToolParser, []),
+        ("<tool_call>", "required", Hermes2ProToolParser, []),
+        ("<tool_call>", _NAMED_WEATHER, Hermes2ProToolParser, []),
+        ('[{"name": "get_weather", "parameters": {"ci', "required", _JsonToolParser, []),
+        ('{"ci', _NAMED_WEATHER, _JsonToolParser, ['{"ci']),
+    ],
+    ids=["auto", "required", "named", "required-json", "named-json"],
+)
+async def test_audio_only_skipped_audio_cut_off_is_not_an_error(
+    mocker, audio_first, piece, tool_choice, tool_parser_cls, expected_arguments
+):
+    _, summary = await _run_with_tools(
+        mocker,
+        [[piece]],
+        stream=False,
+        skipped=[0],
+        audio_first=audio_first,
+        finish_reason="length",
+        tool_choice=tool_choice,
+        tool_parser_cls=tool_parser_cls,
+    )
+    assert summary[0]["reasons"] == ["length"]
+    assert not summary[0]["audio"] and not summary[0]["text"]
+    assert [arguments for _, _, arguments in summary[0]["calls"]] == expected_arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields", [{"tools": None, "tool_choice": None}, {"tool_choice": "none"}], ids=["no-tools", "choice-none"]
+)
+async def test_skipped_audio_cut_off_without_tool_use_is_still_an_error(mocker, fields):
+    response, _ = await _run_with_tools(
+        mocker, [["<tool_call>"]], stream=False, skipped=[0], finish_reason="length", **fields
+    )
+    assert "no audio was produced" in response.error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("finish_reason", "is_error"),
+    [(["length", "length"], False), (["length", "stop"], True)],
+    ids=["all-cut-off", "one-empty"],
+)
+async def test_audio_only_skipped_audio_cut_off_is_checked_per_choice(mocker, finish_reason, is_error):
+    response, _ = await _run_with_tools(
+        mocker, [["<tool_call>"], ["<tool_call>"]], stream=False, skipped=[0, 1], finish_reason=finish_reason
+    )
+    assert isinstance(response, ErrorResponse) is is_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_required_reply_without_call(mocker, stream):
+    _, summary = await _run_with_tools(mocker, [["Hello", " there"]], stream=stream, tool_choice="required")
+    assert summary[0] == {"calls": [], "audio": True, "reasons": ["stop"], "text": "", "roles": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_required_json_call(mocker, stream):
+    pieces = ['[{"name": "get_weather", ', '"parameters": {"city": ', '"Paris"}}]']
+    _, summary = await _run_with_tools(
+        mocker, [pieces], stream=stream, tool_choice="required", tool_parser_cls=_JsonToolParser
+    )
+    _assert_weather_call(summary[0])
+    assert summary[0]["audio"] and not summary[0]["text"]
+    assert summary[0]["reasons"] == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_invalid_required_call_is_still_an_error_with_text(mocker):
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        await _run_with_tools(
+            mocker,
+            [["not json"]],
+            stream=False,
+            modalities=("text", "audio"),
+            tool_choice="required",
+            tool_parser_cls=_JsonToolParser,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_invalid_required_call_keeps_audio(mocker, stream):
+    _, summary = await _run_with_tools(
+        mocker, [["not json"]], stream=stream, tool_choice="required", tool_parser_cls=_JsonToolParser
+    )
+    assert summary[0]["audio"] and summary[0]["reasons"] == ["stop"] and not summary[0]["calls"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_named_tool_call(mocker, stream):
+    raw, summary = await _run_with_tools(
+        mocker, [["Let me check. ", _WEATHER_CALL]], stream=stream, tool_choice=_NAMED_WEATHER
+    )
+    assert "Let me" not in raw and "<tool_call>" not in raw
+    _assert_weather_call(summary[0])
+    assert summary[0]["audio"] and not summary[0]["text"]
+    assert summary[0]["reasons"] == ["stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_named_tool_not_called_is_an_error(mocker, stream):
+    pieces = ["Hi. ", '<tool_call>{"name": "other", "arguments": {}}</tool_call>']
+    run = _run_with_tools(mocker, [pieces], stream=stream, tool_choice=_NAMED_WEATHER)
+    if stream:
+        raw, summary = await run
+        assert summary is None and "did not call the function" in raw
+    else:
+        with pytest.raises(GenerationError, match="did not call the function"):
+            await run
+
+
+@pytest.mark.asyncio
+async def test_audio_only_named_json_choice_with_only_reasoning_has_no_call(mocker):
+    _, summary = await _run_with_tools(
+        mocker,
+        [["<think>", "SECRET"]],
+        stream=False,
+        tool_choice=_NAMED_WEATHER,
+        tool_parser_cls=_JsonToolParser,
+        finish_reason="length",
+        include_reasoning=False,
+    )
+    assert summary[0]["audio"] and not summary[0]["calls"]
+    assert summary[0]["reasons"] == ["length"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_tool_parser_error_fails_the_request(mocker, stream):
+    run = _run_with_tools(mocker, [[_WEATHER_CALL]], stream=stream, tool_parser_cls=_RaisingToolParser)
+    if stream:
+        raw, summary = await run
+        assert summary is None and "parser failed" in raw
+    else:
+        with pytest.raises(RuntimeError, match="parser failed"):
+            await run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_returns_two_tool_calls(mocker, stream):
+    second = _WEATHER_CALL.replace("Paris", "Tokyo")
+    _, summary = await _run_with_tools(mocker, [["Sure. ", _WEATHER_CALL, second]], stream=stream)
+    calls = summary[0]["calls"]
+    assert [json.loads(arguments) for _, _, arguments in calls] == [{"city": "Paris"}, {"city": "Tokyo"}]
+    assert calls[0][0] != calls[1][0]
+    assert summary[0]["reasons"] == ["tool_calls"]
+    if stream:
+        assert summary[0]["roles"][0] == "assistant" and not any(summary[0]["roles"][1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_echo_of_an_audio_message(mocker, stream):
+    last_content = [{"type": "input_audio", "input_audio": {"data": "Zm9v", "format": "wav"}}]
+    _, summary = await _run_with_tools(mocker, [["Hello"]], stream=stream, echo=True, last_content=last_content)
+    assert summary[0]["audio"] and summary[0]["reasons"] == ["stop"]
+
+
+@pytest.mark.asyncio
+async def test_audio_only_stream_keeps_abort_when_text_never_finishes(mocker):
+    _, summary = await _run_with_tools(
+        mocker, [["Hello", " there"]], stream=True, finish_reason=None, audio_finish_reason="abort"
+    )
+    assert summary[0]["reasons"] == ["abort"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream,skipped", [(True, False), (True, True), (False, False)], ids=["stream", "stream-skipped-audio", "full"]
+)
+@pytest.mark.parametrize("audio_first", [True, False], ids=["audio-first", "text-first"])
+async def test_audio_only_unparsed_call_reports_stop(mocker, stream, skipped, audio_first):
+    _, summary = await _run_with_tools(
+        mocker,
+        [["<tool_call>", "oops", "</tool_call>"]],
+        stream=stream,
+        skipped=[0] if skipped else [],
+        audio_first=audio_first,
+    )
+    assert not summary[0]["calls"]
+    assert summary[0]["reasons"] == ["stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_first", [True, False], ids=["audio-first", "text-first"])
+async def test_unparsed_call_in_a_text_request_still_reports_tool_calls(mocker, audio_first):
+    _, summary = await _run_with_tools(
+        mocker,
+        [["<tool_call>", "oops", "</tool_call>"]],
+        stream=True,
+        modalities=("text", "audio"),
+        audio_first=audio_first,
+    )
+    assert not summary[0]["calls"]
+    assert summary[0]["reasons"] == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["stop", None], ids=["text-finishes", "no-text-end"])
+async def test_audio_only_stream_keeps_length_of_audio_that_ends_first(mocker, finish_reason):
+    _, summary = await _run_with_tools(
+        mocker,
+        [["Hello", " there"]],
+        stream=True,
+        audio_first=True,
+        audio_finish_reason="length",
+        finish_reason=finish_reason,
+    )
+    assert summary[0]["reasons"] == ["length"]
+
+
+@pytest.mark.asyncio
+async def test_audio_only_stream_sends_nothing_after_abort(mocker):
+    _, summary = await _run_with_tools(
+        mocker, [[_WEATHER_CALL]], stream=True, audio_first=True, audio_finish_reason="abort"
+    )
+    assert summary[0]["reasons"] == ["abort"] and not summary[0]["calls"]
+
+
+@pytest.mark.asyncio
+async def test_audio_only_stream_with_interleaved_audio(mocker):
+    raw, summary = await _run_with_tools(mocker, [["Let me check. ", _WEATHER_CALL]], stream=True, interleaved=True)
+    _assert_weather_call(summary[0])
+    assert summary[0]["reasons"] == ["tool_calls"] and "Let me" not in raw
+    audio_chunks = [chunk for chunk in parse_sse_chunks(raw.splitlines()) if chunk.get("modality") == "audio"]
+    assert len(audio_chunks) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+async def test_audio_only_with_tools_reports_usage(mocker, stream):
+    raw, _ = await _run_with_tools(mocker, [["Hello", " there"]], stream=stream)
+    usage = (parse_sse_chunks(raw.splitlines())[-1] if stream else json.loads(raw))["usage"]
+    assert (usage["prompt_tokens"], usage["completion_tokens"], usage["total_tokens"]) == (3, 2, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("texts", [[["Hello"]], [[_WEATHER_CALL], ["Hello"]], [["Hello"], [_WEATHER_CALL]]])
+async def test_audio_only_skipped_audio_without_call_is_an_error(mocker, texts):
+    response, _ = await _run_with_tools(mocker, texts, stream=False, skipped=range(len(texts)))
+    assert isinstance(response, ErrorResponse)
+    assert "no audio was produced" in response.error.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+@pytest.mark.parametrize("audio_first", [True, False], ids=["audio-first", "text-first"])
+async def test_audio_only_keeps_choices_separate(mocker, stream, audio_first):
+    _, summary = await _run_with_tools(
+        mocker, [["Hello"], [_WEATHER_CALL]], stream=stream, skipped=[1], audio_first=audio_first
+    )
+    assert summary[0] == {"calls": [], "audio": True, "reasons": ["stop"], "text": "", "roles": []}
+    _assert_weather_call(summary[1])
+    assert not summary[1]["audio"] and summary[1]["reasons"] == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "full"])
+@pytest.mark.parametrize(
+    ("modalities", "fields", "text", "calls"),
+    [
+        (("audio",), {"tool_choice": "none"}, "", 0),
+        (("audio",), {"tools": None, "tool_choice": None}, "", 0),
+        (("text", "audio"), {}, "Hi ", 1),
+    ],
+    ids=["tool-choice-none", "no-tools", "text-and-audio"],
+)
+async def test_other_requests_keep_requested_modalities(mocker, stream, modalities, fields, text, calls):
+    _, summary = await _run_with_tools(mocker, [["Hi ", _WEATHER_CALL]], stream=stream, modalities=modalities, **fields)
+    assert summary[0]["audio"]
+    assert summary[0]["text"] == text
+    assert len(summary[0]["calls"]) == calls
+
+
+@pytest.mark.parametrize(
+    ("modalities", "tools", "tool_choice", "expected"),
+    [
+        (["audio"], True, "auto", True),
+        (["audio"], True, "required", True),
+        (["audio"], True, "none", False),
+        (["audio"], False, None, False),
+        (["text", "audio"], True, "auto", False),
+        (["text"], True, "auto", False),
+        (["image"], True, "auto", False),
+        (None, True, "auto", False),
+    ],
+)
+def test_is_audio_only_tool_request(modalities, tools, tool_choice, expected):
+    request = make_request(modalities=modalities)
+    request.tools = [_WEATHER_TOOL] if tools else None
+    request.tool_choice = tool_choice
+    assert OmniOpenAIServingChat._is_audio_only_tool_request(request) is expected
 
 
 def _text_choice(index: int, content: str) -> ChatCompletionResponseChoice:
