@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Opt-in BigVGAN residual convolutions for Ascend 910B1/B2; unsupported inputs use the native path."""
+"""Time-residue BigVGAN residual convolutions for Ascend 910B1/B2; unsupported inputs use the native path."""
 
 from __future__ import annotations
 
@@ -113,10 +113,10 @@ def _residual_convs(decoder: nn.Module) -> list[nn.Conv1d]:
 def install_npu_audio_vae_fast_ops(
     vae: MiniMaxH3AudioVAE, device: torch.device, additional_config: dict[str, object] | None
 ) -> None:
-    """Install time-residue convolutions only after validating the entire opted-in decoder."""
+    """Install time-residue convolutions by default only for eligible decoders."""
     if (
         not _supported_device(device)
-        or not _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG, False)
+        or not _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG, True)
         or vae.sample_rate != 32000
         or vae.config_dict.get("latent_channels") != 32
     ):

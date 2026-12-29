@@ -28,15 +28,14 @@ split-domain Atlas 150 host, see
 [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
 Atlas 800I A2 / A3 route.
 
-## Optional audio decode on Ascend 910B1 and 910B2
+## Audio decode on Ascend 910B1 and 910B2
 
-The native decoder is the default. To try batching time residues instead of
-running dilated convolutions, set
-`--additional-config '{"minimax_h3_audio_vae_fast_ops":true}'`. For disaggregated
+Eligible decoders batch time residues by default to reduce first-decode latency.
+This runs on **every eligible decode** and can make warm calls slightly slower.
+First-response gains vary across service starts. To use native convolutions, set
+`--additional-config '{"minimax_h3_audio_vae_fast_ops":false}'`. For disaggregated
 decode, set the same key in the FL2VA decoder stage's `additional_config`.
 Use JSON booleans or integers `0`/`1`; strings such as `"false"` are invalid.
-The patch runs on **every eligible decode**. It targets cold convolution cost;
-first-response gains vary across independent service starts.
 
 Use native BF16 FL2VA (including T2VA) with default VAE construction, no
 `transformer_checkpoint`, LoRA, ControlNet or quantized DiT. The full pipeline

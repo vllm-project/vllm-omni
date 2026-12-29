@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -77,7 +79,7 @@ def test_native_stereo_shapes_dispatch_only_dilated_residuals(vae, monkeypatch):
         return original(x, weight, bias, dilation)
 
     monkeypatch.setattr(audio_npu, "_conv1d_by_residue", record)
-    audio_npu.install_npu_audio_vae_fast_ops(vae, torch.device("meta"), {audio_npu.AUDIO_VAE_FAST_OPS_CONFIG: True})
+    audio_npu.install_npu_audio_vae_fast_ops(vae, torch.device("meta"), None)
     expected: list[tuple[torch.Size, int, int]] = []
     for index, block in enumerate(vae.model.decoder.resblocks):
         stage = index // 3
@@ -104,7 +106,7 @@ def test_install_requires_supported_device_and_native_decoder(vae, monkeypatch):
     audio_npu.install_npu_audio_vae_fast_ops(vae, device, {key: True})
     assert "_conv_forward" not in vars(first)
     monkeypatch.setattr(audio_npu, "_supported_device", lambda device: True)
-    for options in (None, {}, {key: False}, {key: 0}):
+    for options in ({key: False}, {key: 0}):
         audio_npu.install_npu_audio_vae_fast_ops(vae, device, options)
         assert "_conv_forward" not in vars(first)
     with pytest.raises(ValueError, match=key):
@@ -252,7 +254,7 @@ def test_offline_audio_checkpoint_skips_residue_install(monkeypatch, vae, mode):
 
 
 @pytest.mark.parametrize("case", ["default", "enabled", "disabled", "ref2va", "fp32", "fp16"])
-def test_decoder_stage_installs_only_on_opt_in(monkeypatch, vae, case):
+def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, vae, case):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder
     from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 
@@ -290,4 +292,22 @@ def test_decoder_stage_installs_only_on_opt_in(monkeypatch, vae, case):
     pipeline = decoder.MiniMaxH3DecoderPipeline(od_config=config)
     assert pipeline.audio_vae.decode_only and not hasattr(remote.model, "encoder")
     patched = sum("_conv_forward" in vars(m) for m in pipeline.audio_vae.model.decoder.modules())
-    assert patched == (42 if case == "enabled" else 0)
+    assert patched == (42 if case in ("default", "enabled") else 0)
+
+
+@pytest.mark.local_model
+def test_local_fl2va_decoder_matches_residual_layout():
+    from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE
+
+    model = os.environ.get("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL")
+    if not model:
+        pytest.skip("Set VLLM_TEST_MINIMAX_H3_FL2VA_MODEL to a trusted local FL2VA checkpoint")
+    path = Path(model)
+    if (path / "FL2VA").is_dir():
+        path = path / "FL2VA"
+    component = path / "audio_vae"
+    assert component.is_dir(), component
+    vae = MiniMaxH3AudioVAE(
+        str(component.resolve()), device=torch.device("cpu"), decode_only=True, trust_remote_code=True
+    )
+    assert len(audio_npu._residual_convs(vae.model.decoder)) == 42
