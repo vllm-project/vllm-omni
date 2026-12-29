@@ -200,9 +200,6 @@ class Magi2MultiHeadMoE(nn.Module):
         self.head_group_layout = head_group_layout
 
         if head_group_layout is not None:
-            # Cross-card experts: read the token-exchange group from the
-            # module-level deployment state (set by the pipeline before model
-            # construction, same pattern as parallel_state._TP / _SP).
             moe_ep_group = get_moe_ep_group()
             if moe_ep_group is None or moe_ep_group.world_size != head_group_layout.head_group_size:
                 raise ValueError(
@@ -231,8 +228,6 @@ class Magi2MultiHeadMoE(nn.Module):
         self.has_real_moe_heads = self.local_head_start < self.num_heads
 
         if head_group_layout is not None:
-            # Position-based expert range for weight loading (differs from the
-            # native head-aligned ep_slice: the cut crosses head boundaries).
             processes = get_head_group_processes()
             if processes is None or processes.grid_rank is None:
                 raise ValueError(

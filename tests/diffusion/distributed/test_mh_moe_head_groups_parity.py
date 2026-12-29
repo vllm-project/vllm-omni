@@ -113,14 +113,18 @@ class _Model(torch.nn.Module):
 
 
 def _distributed_worker(rank: int, rendezvous: str, sp_group_ranks: list[int] | None) -> None:
+    """Compare one rank against the oracle within atol=1e-6.
+
+    The comparison is not bit-exact: the oracle batches all heads into one einsum while each
+    head group batches a subset, so BLAS may accumulate in a different order (about 2e-10 on
+    float32).
+    """
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=_WORLD_SIZE)
     try:
         generator = torch.Generator(device="cpu").manual_seed(71)
         singleton = mhg.MoEParallelGroup(group=None, world_size=1, rank=0)
         with ExitStack() as stack:
-            # The oracle uses the plain native module; the cross-card module
-            # reads its grid rank from the head-group processes context.
             stack.enter_context(patch.object(mh_moe_module, "get_magi2_ep_group", return_value=singleton))
             _patched_platform(stack)
 
@@ -134,8 +138,6 @@ def _distributed_worker(rank: int, rendezvous: str, sp_group_ranks: list[int] | 
                 assert layout.experts_per_card == 3
                 processes = mhg.create_head_group_processes(layout, sp_group_ranks)
                 mhg._head_group_processes = processes
-                # Set the module-level deployment state so the MoE constructor
-                # reads it directly (same pattern as parallel_state._TP / _SP).
                 exchange_rank = dist.get_rank(processes.exchange_group)
                 exchange_moe_group = mhg.MoEParallelGroup(
                     group=processes.exchange_group,
@@ -147,7 +149,6 @@ def _distributed_worker(rank: int, rendezvous: str, sp_group_ranks: list[int] | 
                 moe = Magi2MultiHeadMoE(_config())
                 model = _Model(moe)
                 scheduler.install(model)
-                # Each rank stores its position slice of the oracle weights.
                 start, end = moe.expert_range
                 for name in mhg.SHARDED_MOE_PARAMETER_NAMES:
                     source = mhg._resolve_parameter(oracle, name).data
@@ -156,9 +157,6 @@ def _distributed_worker(rank: int, rendezvous: str, sp_group_ranks: list[int] | 
                 tokens_per_rank = _TOKENS // _WORLD_SIZE
                 local = inputs[rank * tokens_per_rank : (rank + 1) * tokens_per_rank]
                 output = model(local)
-                # Not bit-exact: the oracle batches all four heads into one
-                # einsum while each group batches two, so BLAS may accumulate
-                # in a different order (observed ~2e-10 on float32).
                 assert torch.allclose(
                     output,
                     expected[rank * tokens_per_rank : (rank + 1) * tokens_per_rank],

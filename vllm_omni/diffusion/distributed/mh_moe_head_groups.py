@@ -66,9 +66,6 @@ class MoEParallelGroup:
     replicated_sequence: bool = False
 
 
-# Process-lifetime deployment state, set once by the pipeline before model
-# construction and read by MoE module constructors (same pattern as
-# parallel_state._TP / _SP).
 _head_group_layout: MHMoEHeadGroupLayout | None = None
 _moe_ep_group: MoEParallelGroup | None = None
 _head_group_processes: HeadGroupProcesses | None = None
@@ -383,8 +380,6 @@ class _MoEGatherHook(ModelHook):
         self._scheduler = scheduler
 
     def pre_forward(self, module: nn.Module, *args: Any, **kwargs: Any) -> tuple[tuple, dict]:
-        # The forward's built-in ep_dispatch (with the exchange group as
-        # ep_group) handles the token exchange; this hook only binds weights.
         self._scheduler.bind_weights(module)
         return args, kwargs
 
@@ -599,8 +594,6 @@ class GatherScheduler:
         if slot is None:
             slot = self._ensure_slot(moe_module)
         if slot.state != "free":
-            # An aborted forward left the bound module's parameters on the
-            # slot; restore the *bound* module (not the current one).
             self._restore_current_refs(slot)
             logger.warning(
                 "MoE module %s was left in gather slot state %r by an aborted forward; "

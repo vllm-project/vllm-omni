@@ -26,12 +26,7 @@ from vllm_omni.diffusion.offloader.tensor_utils import set_tensor_storage
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
 
-# ---------------------------------------------------------------------------
-# resolve_layout: explicit head_group_size (no auto-selection)
-# ---------------------------------------------------------------------------
-
 _VALID_LAYOUT_CASES = [
-    # (num_moe_heads, world_size, head_group_size, (cards_per_group, heads_per_group))
     (12, 4, 4, (1, 3)),
     (12, 8, 4, (2, 3)),
     (12, 8, 2, (4, 6)),
@@ -91,7 +86,6 @@ def test_resolve_layout_valid_across_models_and_world_sizes(
 
 
 _INVALID_LAYOUT_CASES = [
-    # (kwargs, expected_reason_substring)
     (
         dict(num_moe_heads=12, experts_per_head=256, world_size=8, head_group_size=3),
         "3 does not divide",
@@ -127,40 +121,28 @@ def test_resolve_layout_invalid_error_lists_valid_values() -> None:
         mhg.resolve_layout(12, 256, 8, 3)  # 3 doesn't divide 8
     msg = str(exc_info.value)
     assert "Valid values" in msg
-    # For 12 heads, 8 cards: valid cross-card G values are [4, 2, 1]
     assert "4" in msg and "2" in msg and "1" in msg
 
 
 def test_resolve_layout_with_platform_filters() -> None:
     """kernel_group_limit and cards_per_domain are optional platform constraints."""
-    # Without filters, G=1 is valid (3072 experts in 1 group)
     layout = mhg.resolve_layout(12, 256, 8, 1)
     assert layout.cards_per_group == 8
 
-    # With kernel limit 1024, G=1 is invalid (3072 > 1024)
     with pytest.raises(ValueError, match="kernel group limit"):
         mhg.resolve_layout(12, 256, 8, 1, kernel_group_limit=1024)
 
-    # G=2 is also over the limit (1536 > 1024)
     with pytest.raises(ValueError, match="kernel group limit"):
         mhg.resolve_layout(12, 256, 8, 2, kernel_group_limit=1024)
 
-    # G=4 is under the limit (768 <= 1024)
     layout = mhg.resolve_layout(12, 256, 8, 4, kernel_group_limit=1024)
     assert layout.head_group_size == 4
 
-    # With domain filter (G=4 > 4-card domain would fail, but G=4 == 4 passes)
     layout = mhg.resolve_layout(12, 256, 8, 4, cards_per_domain=4)
     assert layout.head_group_size == 4
 
-    # G=8 would fail domain (8 > 4)
     with pytest.raises(ValueError, match="domain"):
         mhg.resolve_layout(8, 256, 8, 8, cards_per_domain=4)
-
-
-# ---------------------------------------------------------------------------
-# prepare_cross_card_context: P=1 fallback, disabled, and topology checks
-# ---------------------------------------------------------------------------
 
 
 def _mock_od_config(
@@ -191,7 +173,6 @@ def test_prepare_falls_back_when_p_equals_one() -> None:
     mhg._head_group_layout = None
     mhg._moe_ep_group = None
     mhg._head_group_processes = None
-    # 8 heads, 8 cards, G=8 → P=1
     mhg.prepare_cross_card_context(_mock_od_config(8), 8, 256)
     assert mhg.get_head_group_layout() is None  # context not set → native path
 
@@ -284,11 +265,6 @@ def test_moe_expert_range_follows_grid_rank() -> None:
         mhg._head_group_processes = None
 
 
-# ---------------------------------------------------------------------------
-# Layout algebra: rank mapping, expert ranges, process group ranks
-# ---------------------------------------------------------------------------
-
-
 def test_layout_rank_mapping_oracle() -> None:
     layout = mhg.resolve_layout(12, 256, 8, 4)
     assert [layout.head_group_of_rank(rank) for rank in range(8)] == [0, 1, 2, 3, 0, 1, 2, 3]
@@ -303,7 +279,6 @@ def test_layout_rank_mapping_oracle() -> None:
 
 
 def test_layout_position_cut_crosses_inside_single_head() -> None:
-    # 4 heads on 8 cards with G=4: 1 head per group, cut splits head's experts.
     layout = mhg.resolve_layout(4, 256, 8, 4)
     assert layout.heads_per_group == 1
     assert layout.experts_per_card == 128
@@ -342,11 +317,6 @@ def test_layout_8_heads_8_cards_all_valid_g() -> None:
         assert layout.experts_per_card == 256  # always H*E/W regardless of G
 
 
-# ---------------------------------------------------------------------------
-# GatherSlot state machine
-# ---------------------------------------------------------------------------
-
-
 def test_gather_slot_state_machine() -> None:
     slot = mhg.GatherSlot(buffers={"gate": torch.empty(4, 8)})
     assert slot.state == "free"
@@ -356,11 +326,6 @@ def test_gather_slot_state_machine() -> None:
     slot.transition("in_use", "free")
     with pytest.raises(RuntimeError, match="state"):
         slot.transition("ready", "free")
-
-
-# ---------------------------------------------------------------------------
-# GatherScheduler and hooks
-# ---------------------------------------------------------------------------
 
 
 class _FakeRouter(nn.Module):
