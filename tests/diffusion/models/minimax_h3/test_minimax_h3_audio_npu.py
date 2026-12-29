@@ -299,7 +299,7 @@ def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, vae, case)
 def test_local_fl2va_decoder_matches_residual_layout():
     from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE
 
-    model = os.environ.get("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL")
+    model = os.environ.get("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL", "")
     if not model:
         pytest.skip("Set VLLM_TEST_MINIMAX_H3_FL2VA_MODEL to a trusted local FL2VA checkpoint")
     path = Path(model)
