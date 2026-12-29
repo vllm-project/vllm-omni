@@ -1664,3 +1664,41 @@ def test_step_execution_is_final_before_executor_init(
         DiffusionEngine(od_config)
 
     assert seen == [expected]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("prefer_request", [False, True])
+def test_streaming_output_respects_prefers_request_streaming(
+    monkeypatch: pytest.MonkeyPatch, prefer_request: bool
+) -> None:
+    """A step-capable pipeline opting into request streaming stays on Request execution."""
+
+    class _DualModePipeline:
+        @classmethod
+        def prefers_request_streaming(cls, cfg) -> bool:
+            return cfg.model_config.get("stage_parallel") is True
+
+    od_config = SimpleNamespace(
+        model_class_name="ViduS3Pipeline",
+        custom_pipeline_args=None,
+        enable_mixfusion=False,
+        streaming_output=True,
+        step_execution=False,
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
+        max_num_seqs=1,
+        model_config={"stage_parallel": prefer_request},
+    )
+    engine = object.__new__(DiffusionEngine)
+    warnings: list[tuple] = []
+    monkeypatch.setattr(diffusion_engine_module, "validate_mixfusion_config", lambda *a, **kw: False)
+    monkeypatch.setattr(diffusion_engine_module, "resolve_pipeline_cls", lambda cfg: _DualModePipeline)
+    monkeypatch.setattr(diffusion_engine_module, "supports_step_execution", lambda cls: True)
+    monkeypatch.setattr(diffusion_engine_module, "supports_request_batch", lambda cfg: False)
+    monkeypatch.setattr(diffusion_engine_module.logger, "warning_once", lambda *a, **kw: warnings.append(a))
+
+    mode = engine._resolve_execution_mode(od_config)
+    expected_step = not prefer_request
+    assert engine.step_execution is expected_step
+    assert od_config.step_execution is expected_step
+    assert mode == (DiffusionExecutionMode.STEP_BATCH if expected_step else DiffusionExecutionMode.REQUEST_BATCH)
+    assert warnings == []

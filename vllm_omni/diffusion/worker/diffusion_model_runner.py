@@ -73,6 +73,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportsSamplingStep,
     adopt_request_scoped_cache_dit,
     is_request_scoped_cache_dit_enabled,
+    prefers_request_streaming,
     supports_chunk_step_grouping,
     supports_interaction_apply,
     supports_step_execution,
@@ -552,7 +553,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.model_memory_usage = int(m.consumed_memory)
 
         try:
-            if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
+            if (
+                self.od_config.streaming_output
+                and not self.od_config.step_execution
+                and self._supports_step_mode()
+                and not self._prefers_request_streaming()
+            ):
                 logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
                 self.od_config.step_execution = True
 
@@ -688,7 +694,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self._execution_runtime = worker_runtime(self.pipeline)
         warn_if_denoise_graph_unsupported(self.od_config, self.pipeline)
 
-        if self.od_config.streaming_output and not self.od_config.step_execution and self._supports_step_mode():
+        if (
+            self.od_config.streaming_output
+            and not self.od_config.step_execution
+            and self._supports_step_mode()
+            and not self._prefers_request_streaming()
+        ):
             logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
             self.od_config.step_execution = True
 
@@ -1557,6 +1568,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     def _supports_step_mode(self) -> bool:
         """Return whether current pipeline supports step execution."""
         return self.pipeline is not None and supports_step_execution(self.pipeline)
+
+    def _prefers_request_streaming(self) -> bool:
+        """Return whether current pipeline opts into request-mode streaming."""
+        return self.pipeline is not None and prefers_request_streaming(self.pipeline, self.od_config)
 
     def _release_step_state(self, state: StepRequestState) -> None:
         release = getattr(getattr(self, "pipeline", None), "release_step_request", None)

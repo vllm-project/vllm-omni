@@ -38,7 +38,6 @@ for your device and expose all eight NPUs. Point
 
 ```bash
 vllm serve "$VIDU_MODEL" --omni --host 127.0.0.1 --port 8000 \
-  --model-class-name ViduS3AscendAvatarPipeline \
   --deploy-config vllm_omni/deploy/vidu_s3_avatar_a2.yaml \
   --allowed-local-media-path "$VIDU_ASSETS"
 ```

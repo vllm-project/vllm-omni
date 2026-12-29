@@ -218,6 +218,12 @@ def supports_step_execution(pipeline: object) -> bool:
     )
 
 
+def prefers_request_streaming(pipeline: object, od_config: Any) -> bool:
+    """Return whether ``pipeline`` opts into request-mode streaming for ``od_config``."""
+    hook = getattr(pipeline, "prefers_request_streaming", None)
+    return callable(hook) and hook(od_config) is True
+
+
 def supports_chunk_step_grouping(pipeline: object) -> bool:
     """Whether a step-execution ``pipeline`` declares that one chunk's steps may run without scheduler cycles.
 

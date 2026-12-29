@@ -50,7 +50,7 @@ from vllm_omni.diffusion.io_support import (
     supports_multimodal_input,
 )
 from vllm_omni.diffusion.mixfusion.setup import validate_mixfusion_config
-from vllm_omni.diffusion.models.interface import supports_step_execution
+from vllm_omni.diffusion.models.interface import prefers_request_streaming, supports_step_execution
 from vllm_omni.diffusion.output_formatter import (
     format_diffusion_outputs,
     format_empty_diffusion_outputs,
@@ -400,11 +400,13 @@ class DiffusionEngine:
             od_config.step_execution = True
             self.step_execution = True
         if od_config.streaming_output and not self.step_execution:
-            if supports_step_execution(resolve_pipeline_cls(od_config)):
+            pipeline_cls = resolve_pipeline_cls(od_config)
+            prefer_request = prefers_request_streaming(pipeline_cls, od_config)
+            if supports_step_execution(pipeline_cls) and not prefer_request:
                 logger.warning("streaming_output=True enables step execution for a step-capable pipeline.")
                 od_config.step_execution = True
                 self.step_execution = True
-            else:
+            elif not prefer_request:
                 # Request-only pipelines keep Request execution. Intermediate
                 # CHUNK_READY media requires the pipeline to bind the request
                 # chunk emitter (CausVid today); otherwise the client only sees

@@ -75,13 +75,13 @@ def test_vidu_avatar_staging_preserves_int8_dispatch(device, tmp_path, monkeypat
 
     config = _config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=8))
     config.model_config["keep_models_resident"] = True
+    config.model_config["stage_parallel"] = staged
     config.step_execution = False
     config.streaming_output = staged
     config.model_config["dac_device"] = "cpu" if dac == "cpu" else str(device)
     monkeypatch.setattr(pipeline, "get_local_device", lambda: device)
-    cls = pipeline.ViduS3AscendAvatarPipeline if staged else pipeline.ViduS3Pipeline
-    config.model_class_name = cls.__name__
-    pipe = cls(od_config=config)
+    config.model_class_name = "ViduS3Pipeline"
+    pipe = pipeline.ViduS3Pipeline(od_config=config)
     NPUOmniPlatform.apply_diffusion_model_patches(pipe, config)
     assert pipe._vidu_npu_runtime_wrapped
     assert pipe.dac_device.type == dac

@@ -350,7 +350,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     supports_request_batch: ClassVar[bool] = False
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
-    ascend_avatar_stage_parallel: ClassVar[bool] = False
+    supports_request_cancellation: ClassVar[bool] = True
+    ascend_avatar_stage_parallel: bool = False
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
@@ -368,13 +369,22 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if getattr(self, option):
                 raise ValueError(f"model_config.{option} cannot be combined with stage_residency='cpu_offload'")
 
+    @classmethod
+    def prefers_request_streaming(cls, od_config: OmniDiffusionConfig) -> bool:
+        """Return whether ``od_config`` selects stage-parallel request streaming."""
+        return (getattr(od_config, "model_config", None) or {}).get("stage_parallel") is True
+
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
         super().__init__()
         self.od_config = od_config
+        cfg = getattr(od_config, "model_config", None) or {}
+        stage_parallel = cfg.get("stage_parallel", False)
+        if not isinstance(stage_parallel, bool):
+            raise ValueError("model_config.stage_parallel must be a boolean")
+        self.ascend_avatar_stage_parallel = stage_parallel
         validate_configuration(od_config, stage_parallel=self.ascend_avatar_stage_parallel)
 
-        cfg = getattr(od_config, "model_config", None) or {}
         if "enable_a5_dac" in cfg:
             raise ValueError(
                 'model_config.enable_a5_dac was removed. Set dac_device="cpu" to keep DAC on CPU '
@@ -701,7 +711,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.loaded = True
             return
 
-        self.checkpoint.validate()  # check shard files now that we need them
+        self.checkpoint.validate()
         self._load_conditioning_models(group)
         self.loaded = True
 
@@ -764,6 +774,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                         self.task,
                     )
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
+        if (
+            getattr(self, "ascend_avatar_stage_parallel", False)
+            and get_world_group().rank_in_group < ASCEND_STAGE_RANKS
+        ):
+            if self.avatar_refiner_group is None:
+                raise RuntimeError("Avatar decode requires the Refiner group")
+            codec.stage_decode_group = self.avatar_refiner_group
         return codec
 
     def load_backbone(self) -> nn.Module:
@@ -1669,23 +1686,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 # ---------------------------------------------------------------------------
 # Module-level helpers
 # ---------------------------------------------------------------------------
-
-
-class ViduS3AscendAvatarPipeline(ViduS3Pipeline):
-    """Single-request Vidu Avatar streaming across two four-rank Ascend groups."""
-
-    supports_step_execution = False
-    denoise_step_updates_state = False
-    ascend_avatar_stage_parallel = True
-    supports_request_cancellation = True
-
-    def load_vae(self) -> ViduS3VideoCodec:
-        codec = super().load_vae()
-        if get_world_group().rank_in_group < ASCEND_STAGE_RANKS:
-            if self.avatar_refiner_group is None:
-                raise RuntimeError("Avatar decode requires the Refiner group")
-            codec.stage_decode_group = self.avatar_refiner_group
-        return codec
 
 
 @contextmanager

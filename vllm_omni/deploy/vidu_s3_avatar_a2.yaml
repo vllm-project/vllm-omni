@@ -7,7 +7,7 @@ stages:
     devices: "0,1,2,3,4,5,6,7"
     max_num_seqs: 1
     enforce_eager: true
-    model_class_name: ViduS3AscendAvatarPipeline
+    model_class_name: ViduS3Pipeline
     step_execution: false
     streaming_output: true
     ulysses_degree: 8
@@ -19,6 +19,7 @@ stages:
       streaming_max_output_bytes: 268435456
     model_config:
       model_variant: avatar-mini
+      stage_parallel: true
       text_encoder_device: "npu:0"
       dac_device: "npu:0"
       keep_models_resident: true

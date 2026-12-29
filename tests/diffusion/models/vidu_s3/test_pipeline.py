@@ -27,10 +27,9 @@ import torch
 from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
-from vllm_omni.diffusion.models.interface import supports_step_execution
+from vllm_omni.diffusion.models.interface import prefers_request_streaming, supports_step_execution
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3
 from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import (
-    ViduS3AscendAvatarPipeline,
     ViduS3Pipeline,
     build_payload,
     resolve_model_root,
@@ -721,29 +720,48 @@ def test_ascend_avatar_rejects_world_vae_sharding(tmp_path):
 def test_ascend_avatar_decode_group_is_local_to_refiner(monkeypatch, rank):
     group = object()
     monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(rank_in_group=rank))
-    monkeypatch.setattr(ViduS3Pipeline, "load_vae", lambda self: SimpleNamespace(stage_decode_group=None, group=None))
-    pipe = ViduS3AscendAvatarPipeline.__new__(ViduS3AscendAvatarPipeline)
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "ViduS3VideoCodec",
+        lambda *args, **kwargs: SimpleNamespace(stage_decode_group=None, group=kwargs.get("group")),
+    )
+    pipe = ViduS3Pipeline.__new__(ViduS3Pipeline)
     torch.nn.Module.__init__(pipe)
+    pipe.variant = "mini"
+    pipe.od_config = SimpleNamespace(parallel_config=SimpleNamespace(vae_patch_parallel_size=1))
+    pipe.wan_vae_path = lambda: Path("vae.pth")
+    pipe.model_root = Path(".")
+    pipe.device = torch.device("cpu")
+    pipe.enable_vae_fast_path = False
+    pipe.ascend_avatar_stage_parallel = True
     pipe.avatar_refiner_group = group
     codec = pipe.load_vae()
     assert codec.group is None
     assert codec.stage_decode_group is (group if rank < 4 else None)
+    if rank < 4:
+        pipe.avatar_refiner_group = None
+        with pytest.raises(RuntimeError, match="Avatar decode requires the Refiner group"):
+            pipe.load_vae()
 
 
 def test_ascend_avatar_checks_device_type_only(tmp_path, monkeypatch):
     config = _config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=8))
-    config.model_config.update(keep_models_resident=True, text_encoder_device="cpu")
+    config.model_config.update(stage_parallel=True, keep_models_resident=True, text_encoder_device="cpu")
     config.step_execution = False
     config.streaming_output = True
 
     monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
     with pytest.raises(ValueError, match="requires an Ascend NPU"):
-        ViduS3AscendAvatarPipeline(od_config=config)
+        ViduS3Pipeline(od_config=config)
 
     monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: SimpleNamespace(type="npu"))
-    pipeline = ViduS3AscendAvatarPipeline(od_config=config)
+    pipeline = ViduS3Pipeline(od_config=config)
     assert pipeline.ascend_avatar_stage_parallel
     assert pipeline.dac_device is None
+
+    bad_flag = replace(config, model_config={**config.model_config, "stage_parallel": "true"})
+    with pytest.raises(ValueError, match="stage_parallel must be a boolean"):
+        ViduS3Pipeline(od_config=bad_flag)
 
 
 def test_avatar_rgb_rounding_before_encoding():
@@ -783,7 +801,7 @@ def test_ascend_avatar_uses_request_streaming(tmp_path, monkeypatch):
         model,
         trust_remote_code=False,
         deploy_config_path=str(get_deploy_config_path("vidu_s3_avatar_a2.yaml")),
-        cli_overrides={"model_class_name": "ViduS3AscendAvatarPipeline"},
+        cli_overrides=None,
         stage_overrides=None,
         strategy_config_path=None,
     )
@@ -791,14 +809,17 @@ def test_ascend_avatar_uses_request_streaming(tmp_path, monkeypatch):
     metadata = extract_stage_metadata_from_omni_stage_config(stage)
     config = build_diffusion_config(model, stage, metadata)
     assert metadata.default_sampling_params.streaming_max_output_bytes == 256 * 1024**2
-    assert config.model_class_name == "ViduS3AscendAvatarPipeline"
+    assert config.model_class_name == "ViduS3Pipeline"
+    assert config.model_config["stage_parallel"] is True
     assert config.model_config["dac_device"] == "npu:0"
     assert config.parallel_config.world_size == config.parallel_config.ulysses_degree == 8
     assert config.streaming_output and not config.step_execution
     validate_configuration(config, stage_parallel=True)
     validate_parallelism(config, "mini", stage_parallel=True)
-    assert not supports_step_execution(ViduS3AscendAvatarPipeline)
     assert supports_step_execution(ViduS3Pipeline)
+    assert ViduS3Pipeline.supports_request_cancellation is True
+    assert prefers_request_streaming(ViduS3Pipeline, config)
+    assert not prefers_request_streaming(ViduS3Pipeline, replace(config, model_config={"model_variant": "avatar-mini"}))
 
 
 @pytest.mark.parametrize("exception_type", [RuntimeError, ValueError])
@@ -899,7 +920,7 @@ def test_ascend_avatar_decode_chunk_post_gather_cat_oom_stays_recoverable(monkey
     codec.decode_local = lambda z, *, cast_float=True: torch.zeros(1, 3, 1, z.size(-2) * 16, z.size(-1) * 16)
 
     monkeypatch.setattr(vae_mod.dist, "get_world_size", lambda group: 2)
-    monkeypatch.setattr(vae_mod.dist, "get_rank", lambda group: 1)  # non-output rank
+    monkeypatch.setattr(vae_mod.dist, "get_rank", lambda group: 1)
     monkeypatch.setattr(vae_mod.dist, "all_gather_into_tensor", lambda out, inp, group=None: None)
     post_gather_oom = torch.OutOfMemoryError("post-gather cat OOM on rank 1")
     monkeypatch.setattr(vae_mod.torch, "cat", lambda *args, **kwargs: (_ for _ in ()).throw(post_gather_oom))
@@ -997,7 +1018,8 @@ def test_ascend_avatar_ensure_loaded_skips_sync_when_loaded_and_separates_valida
     from vllm_omni.diffusion.distributed import utils as dist_utils
     from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
 
-    pipe = ViduS3AscendAvatarPipeline.__new__(ViduS3AscendAvatarPipeline)
+    pipe = ViduS3Pipeline.__new__(ViduS3Pipeline)
+    pipe.ascend_avatar_stage_parallel = True
     pipe.loaded = True
     monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: pytest.fail("warm request must not query group"))
     monkeypatch.setattr(dist_utils.dist, "all_reduce", lambda *a, **kw: pytest.fail("warm request must not sync"))
@@ -2023,8 +2045,9 @@ def _run_ascend_avatar_ranks(rank, init_method):
         group.world_size = 4
         group.cpu_group = group.device_group = dist.group.WORLD
         group.shm_broadcaster = None
-        pipe = ViduS3AscendAvatarPipeline.__new__(ViduS3AscendAvatarPipeline)
+        pipe = ViduS3Pipeline.__new__(ViduS3Pipeline)
         torch.nn.Module.__init__(pipe)
+        pipe.ascend_avatar_stage_parallel = True
         pipe.device = torch.device("cpu")
         pipe.task = "avatar"
         pipe.avatar_transfer_group = None
