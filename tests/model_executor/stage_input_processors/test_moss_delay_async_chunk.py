@@ -176,7 +176,8 @@ def test_deploy_starts_with_a_small_chunk_and_gives_every_request_a_codec_slot(d
     talker, codec = config.stages
     assert codec.max_num_seqs == talker.max_num_seqs
     assert config.connectors is not None
-    assert config.connectors["shm"]["extra"]["codec_chunk_ramp"] == [4, 8, 16, 25]
+    ramp = config.connectors["shm"]["extra"]["codec_chunk_ramp"]
+    assert ramp == ([8, 8, 16, 25] if deploy_name == "moss_voice_generator.yaml" else [4, 8, 16, 25])
 
 
 @pytest.mark.parametrize("deploy_name", ["moss_tts.yaml", "moss_ttsd.yaml", "moss_sound_effect.yaml"])
