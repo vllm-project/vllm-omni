@@ -513,3 +513,24 @@ def test_request_requires_decoded_image(monkeypatch):
     prompt = {"prompt": "test", "multi_modal_data": {"image": pipeline.Image.new("RGB", (16, 16))}}
     request = pipeline.parse_request(prompt, sampling, height=256, width=256)
     assert request.image.size == (256, 256)
+
+
+def test_two_phase_release_drops_visible_windows_before_allocator_cleanup(monkeypatch):
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline
+
+    pipe = object.__new__(pipeline.SparkStreamerH3Pipeline)
+    pipe.device = torch.device("cuda")
+    session = SimpleNamespace(
+        cache=None, fast=None, visible_windows={0: {"key": torch.ones(1), "value": torch.ones(1)}}
+    )
+    events = []
+
+    def record(event):
+        assert not session.visible_windows
+        events.append(event)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device: record("sync"))
+    monkeypatch.setattr(pipeline, "current_omni_platform", SimpleNamespace(empty_cache=lambda: record("empty")))
+    pipe._release_dit_state_for_vae(session)
+    assert events == ["sync", "empty"]

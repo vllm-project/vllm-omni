@@ -1757,6 +1757,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 current_omni_platform.empty_cache()
 
     def _release_dit_state_for_vae(self, session: _SparkARSession) -> None:
+        session.visible_windows.clear()
         if session.cache is not None:
             session.cache.clear()
         if session.fast is not None:
