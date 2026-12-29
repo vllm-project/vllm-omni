@@ -807,7 +807,9 @@ def test_tool_trace_preserves_neutral_results_and_tracks_moved_layout():
 
     path.client = SimpleNamespace(send_function_call_output=send, append_audio=append)
     world.episode.speak(ends_at=paths.time.monotonic())
-    _, initial = world.capture("camera")
+    captured = world.capture("camera")
+    assert captured is not None
+    _, initial = captured
 
     async def click(call_id, point):
         world.note("tool_call_received", for_call_id=call_id)
@@ -935,7 +937,7 @@ def test_final_hit_does_not_send_another_frame(monkeypatch, mode, during_audio):
     asyncio.run(path._stream({}))
     assert world.episode.done and replies == [("last", "ok")]
     assert world.frames == int(during_audio and mode == "paired")
-    world.capture("camera")
+    assert world.capture("camera") is None
     last = next(row for row in world.trace if row.get("call_id") == "last")
     assert "first_frame_id" not in last and "first_frame_at_s" not in last
 
@@ -959,6 +961,54 @@ def test_qwen_final_hit_stops_both_camera_and_reprompt():
     asyncio.run(play())
     assert world.episode.done and replies == [("last", "ok")]
     assert world.frames == 0
+
+
+@pytest.mark.parametrize("mode", ["paired", "standalone", "planner"])
+def test_final_timeout_at_capture_stops_visual_input(mode):
+    world, _ = _last_tool_click()
+    world.episode.opportunities[-1].deadline = 0
+    options = PathOptions(url="ws://test", model="mock", frame_mode=mode)
+    if mode == "planner":
+        planner = paths.SagePlannerPath(options, world, planner=object())
+        asyncio.run(planner._plan("click"))
+    else:
+        path = PATHS["native-tools"](options, world)
+
+        async def append(pcm):
+            assert mode == "standalone"
+
+        path.client = SimpleNamespace(append_audio=append)
+        asyncio.run(path.send_input(bytes(6400), end_us=1_000_000, frame=True))
+    assert world.episode.done and world.frames == 0
+    assert not any(row["kind"] in ("frame_sent", "planner_error") for row in world.trace)
+
+
+@pytest.mark.parametrize(
+    ("expiry", "expected"),
+    [
+        ("before", []),
+        ("during", ["conversation.item.create"]),
+        ("none", ["conversation.item.create", "response.create"]),
+    ],
+)
+def test_qwen_rechecks_the_last_target_after_sending_the_image(expiry, expected):
+    world, _ = _last_tool_click()
+    path = PATHS["qwen-vad"](PathOptions(url="ws://test", model="mock", reprompt_s=0), world)
+    target = world.episode.opportunities[-1]
+    sent = []
+
+    async def send(message):
+        sent.append(message["type"])
+        if expiry == "during":
+            await asyncio.sleep(0)
+            world.episode.tick(target.deadline)
+
+    if expiry == "before":
+        target.deadline = 0
+    path.client = SimpleNamespace(send=send)
+    asyncio.run(path._continue(0))
+    assert sent == expected
+    assert world.frames == int(expiry != "before")
 
 
 @pytest.mark.parametrize("outcome", ["sent", "failed", "timeout"])

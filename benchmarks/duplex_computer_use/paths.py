@@ -84,10 +84,12 @@ class World:
         self.trace.append(row)
         return row
 
-    def capture(self, source: str) -> tuple[bytes, dict[str, object]]:
-        """A frame of the screen as it is now, about to be sent."""
+    def capture(self, source: str) -> tuple[bytes, dict[str, object]] | None:
+        """Capture the current layout unless the final target has closed."""
         now = time.monotonic()
         self.episode.tick(now)
+        if self.episode.done:
+            return None
         self.episode.frame_sent(now)
         self.frames += 1
         frame = self.note("frame", now, id=f"frame-{self.frames}", source=source, layout=self.episode.screen.layout)
@@ -269,16 +271,18 @@ class DuplexPath:
         if not frame:
             await self.client.append_audio(pcm)
             return
-        if self.options.frame_mode == "paired":
-            jpeg, row = self.world.capture("camera")
+        paired = self.options.frame_mode == "paired"
+        if not paired:
+            await self.client.append_audio(pcm)
+        capture = self.world.capture("camera")
+        if capture is None:
+            return
+        jpeg, row = capture
+        if paired:
             self._frames[end_us] = row
             await self.client.append_audio(pcm, video_frames=[base64.b64encode(jpeg).decode("ascii")])
             self.world.note("frame_sent", frame_id=row["id"], layout=row["layout"])
             return
-        await self.client.append_audio(pcm)
-        if self.world.episode.done:
-            return
-        jpeg, row = self.world.capture("camera")
         self._frames[row["id"]] = row
         await self.client.send(
             {
@@ -457,8 +461,8 @@ class SagePlannerPath(SagePath):
 
     async def _plan(self, query: str) -> None:
         errors = 0
-        while not self.world.episode.done:
-            jpeg, frame = self.world.capture("planner")
+        while (capture := self.world.capture("planner")) is not None:
+            jpeg, frame = capture
             try:
                 reply = await self._ask(query, jpeg)
             except Exception as exc:
@@ -580,7 +584,10 @@ class QwenVadPath(DuplexPath):
         Old ones stay. Deleting an item moves later items in front of earlier
         tool calls in the prompt, because those calls are placed by position.
         """
-        jpeg, frame = self.world.capture("camera")
+        capture = self.world.capture("camera")
+        if capture is None:
+            return
+        jpeg, frame = capture
         self._shown_layout = self.world.episode.screen.layout
         url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
         content = [{"type": "input_image", "image_url": url}]
@@ -633,6 +640,10 @@ class QwenVadPath(DuplexPath):
             self._requested = True
             try:
                 await self._show_screen()
+                self.world.episode.tick(time.monotonic())
+                if self.world.episode.done:
+                    self._requested = False
+                    return
                 await self.client.send({"type": "response.create"})
             except DuplexClientError as exc:
                 self._requested = False
