@@ -119,9 +119,6 @@ steps:
           exit "$$status"
           RUN_ADVANCED
 
-    # Mirrors the CUDA MERGE "Entrypoint Test with H100" selection: the advanced
-    # Qwen3-Omni duplex-playback and /v1/realtime cases (23 + 9). CUDA runs them
-    # in about 31 minutes on H100; MI300 also pays cold AITER compilation.
     # Blocking after 23 consecutive green main runs.
     # CUDA MERGE "Entrypoint Test with L4 · 2-GPU": joint sleep/wake of a small
     # AR stage and a small DiT stage on two GPUs.
