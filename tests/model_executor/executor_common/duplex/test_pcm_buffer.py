@@ -137,6 +137,20 @@ def test_rolling_back_an_earlier_reservation_restores_later_ones_in_order() -> N
     assert replay is not None and _decode(replay.payload)[0] == 1.0
 
 
+def test_refused_drain_keeps_audio_from_an_earlier_append() -> None:
+    buffer = _buffer()
+    samples = np.arange(FRAME * 2 + 11)
+    buffer.prepare_append(_pcm_payload(samples), operation_id="input", chunk_period_ms=PERIOD, allow_emit=False)
+    first = buffer.prepare_backlog(operation_id="one", chunk_period_ms=PERIOD)
+    second = buffer.prepare_backlog(operation_id="two", chunk_period_ms=PERIOD)
+    assert first is not None and second is not None
+    assert first.discard_refused_input() == 0
+    assert not second.active and buffer.pending_byte_count == len(samples) * 4
+    replay = buffer.prepare_backlog(operation_id="retry", chunk_period_ms=PERIOD)
+    assert replay is not None and replay.payload is not None
+    np.testing.assert_equal(_decode(replay.payload), samples[:FRAME])
+
+
 def test_backlog_reserves_only_complete_frames_and_restores_them_in_order() -> None:
     buffer = _buffer()
     samples = np.arange(FRAME * 2 + 11)

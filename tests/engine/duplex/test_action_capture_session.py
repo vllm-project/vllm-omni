@@ -1465,7 +1465,7 @@ async def test_fence_keeps_closing_session_until_stage_cleanup_completes(monkeyp
         assert SESSION_ID in h.manager._closing
         assert fence.state()["sessions"] == [SESSION_ID]
         with pytest.raises(DuplexSessionError) as exc_info:
-            DuplexOmni._refuse_sessions_open(fence, "start_weight_update")
+            DuplexOmni._arm_weight_sync(fence, "start_weight_update")
         assert exc_info.value.code == "weight_sync_sessions_open"
 
         cleanup_gate.set()
@@ -1474,7 +1474,7 @@ async def test_fence_keeps_closing_session_until_stage_cleanup_completes(monkeyp
         assert SESSION_ID in h.manager._closing
         assert fence.state()["sessions"] == [SESSION_ID]
         with pytest.raises(DuplexSessionError) as retry_exc:
-            DuplexOmni._refuse_sessions_open(fence, "start_weight_update")
+            DuplexOmni._arm_weight_sync(fence, "start_weight_update")
         assert retry_exc.value.code == "weight_sync_sessions_open"
 
         assert await h.manager.reap_expired() == 1
@@ -1503,7 +1503,7 @@ async def test_fence_keeps_request_cleanup_session_until_finalized(cleanup_path:
         assert closed == {SESSION_ID: [request_id]}
         assert fence.state()["sessions"] == [SESSION_ID]
         with pytest.raises(DuplexSessionError) as exc_info:
-            DuplexOmni._refuse_sessions_open(fence, "start_weight_update")
+            DuplexOmni._arm_weight_sync(fence, "start_weight_update")
         assert exc_info.value.code == "weight_sync_sessions_open"
 
         if cleanup_path == "orchestrator_finalize":

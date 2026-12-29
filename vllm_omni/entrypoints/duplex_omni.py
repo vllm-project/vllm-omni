@@ -498,9 +498,9 @@ class DuplexOmni(AsyncOmni):
         )
 
     @staticmethod
-    def _refuse_sessions_open(fence: DuplexWeightSyncFence, operation: str) -> None:
+    def _arm_weight_sync(fence: DuplexWeightSyncFence, operation: str) -> None:
         """Raise ``weight_sync_sessions_open`` while an open session appended data under the current weights."""
-        sessions = fence.state()["sessions"]
+        sessions = fence.arm_if_idle()
         if sessions:
             raise DuplexSessionError(
                 f"{operation} refused: duplex sessions with appended data are still open ({', '.join(sessions)}); "
@@ -537,9 +537,8 @@ class DuplexOmni(AsyncOmni):
             self._warn_unfenced_weight_sync()
             yield None
             return
-        fence.arm()
+        self._arm_weight_sync(fence, operation)
         try:
-            self._refuse_sessions_open(fence, operation)
             owner = self.weight_transfer_status()["active_update_id"]
             try:
                 yield fence
@@ -583,9 +582,8 @@ class DuplexOmni(AsyncOmni):
         if fence is None:
             self._warn_unfenced_weight_sync()
             return await call()
-        fence.arm()
+        self._arm_weight_sync(fence, operation)
         try:
-            self._refuse_sessions_open(fence, operation)
             self._refuse_open_update(fence, operation)
             return await call()
         finally:

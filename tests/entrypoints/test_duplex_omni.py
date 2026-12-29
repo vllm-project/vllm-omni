@@ -636,12 +636,18 @@ def _appending(engine: FakeDuplexEngine, session_id: str) -> None:
 
 @pytest.mark.asyncio
 async def test_weight_sync_entry_points_refuse_while_a_session_has_appended_data(monkeypatch) -> None:
-    """Each fenced entry point raises ``weight_sync_sessions_open``, reaches no base method, and disarms."""
+    """Busy calls must not interrupt later frames of a packet already being submitted."""
     omni, engine = _make_omni(monkeypatch)
     calls = _patch_weight_sync_base(monkeypatch, omni)
     try:
         handle = await omni.open_session()
         _appending(engine, handle.session_id)
+        fence = engine.duplex_weight_sync_fence
+
+        def unexpected_disarm() -> None:
+            pytest.fail("A rejected update must not fence off the next audio frame")
+
+        monkeypatch.setattr(fence, "disarm", unexpected_disarm)
         for name, args in _WEIGHT_SYNC_CALLS.items():
             with pytest.raises(DuplexSessionError) as excinfo:
                 await getattr(omni, name)(*args)

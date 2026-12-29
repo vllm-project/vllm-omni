@@ -54,9 +54,9 @@ class FixedFramePcmAppendReservation(PcmAppendReservation):
     def discard_refused_input(self) -> int:
         if not self.active:
             return 0
-        if self._input_range is None:
-            return super().discard_refused_input()
         self.rollback()
+        if self._input_range is None:
+            return 0
         del self._owner._buffer[self._input_range]
         return self._input_range.stop - self._input_range.start
 

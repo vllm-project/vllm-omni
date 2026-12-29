@@ -3315,6 +3315,7 @@ class DuplexSessionRunner:
         self.tool_input.clear()
         if event_type != "input.cancel" and await self._interrupt_resident_response(reason=cancel_reason):
             return
+        buffered_before_cancel = model_state.audio_buffer.pending_byte_count
         had_unbuffered_append = model_state.input_since_commit and not model_state.audio_buffer.has_pending()
         self.memory.cancel_interaction()
         playback_was_active = helpers.assistant_playback_active(self.session)
@@ -3445,6 +3446,12 @@ class DuplexSessionRunner:
         self.tasks.active_response_task = None
         if self.ctx.history_calibration is not None:
             self.ctx.history_calibration.request_ready()
+        if (
+            event_type in {"response.cancel", "output_audio_buffer.clear"}
+            and model_state.audio_buffer.pending_byte_count > buffered_before_cancel
+            and self._session_auto_responds()
+        ):
+            await self._submit_buffered_media(self.tasks.append_tail)
 
     def _resident_output_drained(self) -> bool:
         session = self.session

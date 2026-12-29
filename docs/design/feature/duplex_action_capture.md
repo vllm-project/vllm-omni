@@ -244,6 +244,8 @@ every fenced entry point — `start_weight_update(update_id)`,
 while any session is *appending*. A session is appending once one of its stage
 submits completed or while one is in flight, until its stage cleanup completes;
 a session that is closing, draining, or awaiting cleanup retry stays appending.
+The fence checks for appending sessions and arms under one lock. A refused
+weight or LoRA update leaves input open for the remaining frames of a packet.
 The submit site counts a submit in
 flight before it awaits and notes the completed submit after it, each in the
 same critical section as its gate check. An append that passed the gate before

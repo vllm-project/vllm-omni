@@ -268,7 +268,8 @@ async def test_weight_sync_refusal_drops_the_whole_append_but_keeps_earlier_pcm(
 
 
 @pytest.mark.asyncio
-async def test_cancel_keeps_a_queued_frame_for_the_next_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("send_half", [False, True])
+async def test_cancel_keeps_a_queued_frame_for_the_next_epoch(monkeypatch: pytest.MonkeyPatch, send_half: bool) -> None:
     h = await open_personaplex_harness()
     resume = asyncio.Event()
     accepted = asyncio.Event()
@@ -296,20 +297,22 @@ async def test_cancel_keeps_a_queued_frame_for_the_next_epoch(monkeypatch: pytes
 
         await asyncio.wait_for(cancelled(), timeout=2)
         buffer = h.runner.model_state.audio_buffer
-        assert buffer.pending_byte_count == len(packet.audio) - FRAME_SIZE * 4
         next_half = frame(FRAME_SIZE // 2, value=0.5)
-        h.submit(next_half)
+        if send_half:
+            h.submit(next_half)
+        expected_tail = 0 if send_half else FRAME_SIZE * 2
 
         async def reserved() -> None:
-            while buffer.pending_byte_count:
+            while buffer.pending_byte_count != expected_tail:
                 await asyncio.sleep(0)
 
         await asyncio.wait_for(reserved(), timeout=2)
         resume.set()
         await h.settle()
         new = [item for item in submitted_duplex(h.port) if item["epoch"] == 1]
-        assert _submitted_audio(new) == (packet.audio[FRAME_SIZE * 4 :] + next_half.audio)
-        assert h.session.pending_input_bytes == 0
+        expected = packet.audio[FRAME_SIZE * 4 :] + (next_half.audio if send_half else b"")
+        assert _submitted_audio(new) == expected[: len(expected) - expected_tail]
+        assert h.session.pending_input_bytes == expected_tail
         assert not [event for event in h.events if event.type == "error"]
     finally:
         resume.set()
