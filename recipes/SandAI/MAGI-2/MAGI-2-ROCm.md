@@ -9,7 +9,7 @@ and routed-expert kernels through Triton.
 | Component | Value |
 | --- | --- |
 | GPU | 8x AMD Instinct MI325X, 256 GB each, one host |
-| Image | `rocm/vllm-omni`, built from `85bf73ba1c9c` with this change mounted |
+| Image | `rocm/vllm-omni:85bf73ba1c9cd428ebe640201781e17fb92f39c1`, checkout mounted |
 | Libraries | vLLM 0.36.0+rocm100, PyTorch 2.13.0+rocm10.0.0, HIP 7.15, AITER 0.1.28 |
 | Weights | `sand-ai/MAGI-2` revision `b2622a9d` |
 
@@ -28,15 +28,25 @@ to `/models/MAGI-2`.
 
 ## Start a shell
 
-Use a vLLM-Omni ROCm image built from a commit that includes this recipe.
+Run this from a vLLM-Omni checkout that includes this recipe. The image
+below was built before the recipe was added, so the checkout is mounted
+over it.
 
 ```console
 docker run -it --rm --network host --ipc host \
   --device /dev/kfd --device /dev/dri --group-add video \
   -v /models/MAGI-2:/models/MAGI-2:ro \
-  --entrypoint bash rocm/vllm-omni:<commit>
+  -v "$PWD":/work/vllm-omni:ro -w /work/vllm-omni \
+  -e PYTHONPATH=/work/vllm-omni -e PYTHONDONTWRITEBYTECODE=1 \
+  --entrypoint bash rocm/vllm-omni:85bf73ba1c9cd428ebe640201781e17fb92f39c1
 ```
 
+Check that the server code comes from the checkout. This prints a path
+under `/work/vllm-omni`.
+
+```console
+python -c "import vllm_omni; print(vllm_omni.__file__)"
+```
 ## Online serving
 
 Start the server with all eight GPUs.
