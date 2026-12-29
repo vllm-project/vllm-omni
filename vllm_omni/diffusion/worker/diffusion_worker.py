@@ -80,6 +80,7 @@ from vllm_omni.diffusion.ipc import (
     StreamingVideoSHM,
     pack_diffusion_output_shm,
     payload_carries_typed_media,
+    release_shm_ring,
 )
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager, LoRABackend
 from vllm_omni.diffusion.registry import get_diffusion_ir_op_priority_func
@@ -2468,6 +2469,9 @@ class WorkerProc:
             if self.mq is not None:
                 self.mq.shutdown()
                 self.mq = None
+
+            if self._async_output_thread is None or not self._async_output_thread.is_alive():
+                release_shm_ring()
 
             # The worker creates this queue's shared-memory ring buffer.
             # Dropping the final creator reference invokes
