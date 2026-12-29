@@ -26,6 +26,7 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import os
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
@@ -73,7 +74,7 @@ class _ProcessWorkerRuntime:
         from vllm_omni.entrypoints.duplex.warmup import warmup_silence_unit
 
         load_general_plugins()
-        self.runtime = DuplexOmni(model=model, **options)
+        self.runtime = DuplexOmni(model=model, duplex_engine_backend_as_process=False, **options)
         self.model = self.runtime.model
         self.engine = self.runtime.engine
         assert isinstance(self.engine, DuplexOmniEngine)
@@ -340,6 +341,14 @@ class DuplexSessionHandle:
         self._outbox.close()
 
 
+def _deploy_requests_process_backend(engine_kwargs: Mapping[str, Any]) -> bool:
+    """Read the explicit deploy profile with the same path and validation rules as the engine."""
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    deploy = StageConfigFactory._load_user_deploy_config(engine_kwargs.get("deploy_config"))
+    return deploy is not None and deploy.session_mode == "duplex" and deploy.duplex_session.engine_backend_as_process
+
+
 class DuplexOmni(AsyncOmni):
     """Async Python API for full-duplex models (see module docstring).
 
@@ -347,7 +356,8 @@ class DuplexOmni(AsyncOmni):
     ``duplex_plugin`` and the deploy config ``session_mode: duplex``; the
     engine raises at startup otherwise. ``duplex_engine_backend_as_process=True``
     isolates the runtime from the frontend GIL and restricts this deployment
-    to sessions. The default ``False`` also permits model-supported chat.
+    to sessions. Omit the option to follow the deploy YAML, or pass ``False``
+    to keep the runtime in process and permit model-supported chat.
     """
 
     session_only: bool = False
@@ -363,10 +373,22 @@ class DuplexOmni(AsyncOmni):
         self,
         model: str = "",
         *args: Any,
-        duplex_engine_backend_as_process: bool = False,
+        duplex_engine_backend_as_process: bool | None = None,
         **kwargs: Any,
     ) -> None:
-        self.session_only = duplex_engine_backend_as_process
+        if "stage_configs_path" in kwargs:
+            raise ValueError("`stage_configs_path` is no longer supported; use `deploy_config` instead.")
+        path = kwargs.get("deploy_config")
+        if path is not None:
+            if not isinstance(path, (str, os.PathLike)):
+                raise TypeError("deploy_config must be a deploy YAML path or bundled filename")
+            kwargs["deploy_config"] = os.fspath(path)
+        if duplex_engine_backend_as_process is None:
+            self.session_only = _deploy_requests_process_backend(kwargs)
+        elif isinstance(duplex_engine_backend_as_process, bool):
+            self.session_only = duplex_engine_backend_as_process
+        else:
+            raise TypeError("duplex_engine_backend_as_process must be a boolean or None")
         if self.session_only:
             if args:
                 raise TypeError("The process duplex backend accepts keyword engine options only")
@@ -629,7 +651,7 @@ class DuplexOmni(AsyncOmni):
         elif isinstance(config, DuplexSessionConfig):
             resolved = config
         elif isinstance(config, Mapping):
-            resolved = DuplexSessionConfig.from_realtime(config, model=model)
+            return DuplexSessionConfig.from_realtime(config, model=model)
         else:
             raise TypeError(f"unsupported duplex session config: {type(config).__name__}")
         if resolved.model is None:

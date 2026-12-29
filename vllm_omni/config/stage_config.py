@@ -972,6 +972,7 @@ class DuplexSessionRuntimeConfig:
     # Deployment veto on per-session action capture; the opt-in is the
     # per-session knob, so the gate defaults to true.
     allow_action_capture: bool = True
+    engine_backend_as_process: bool = False
 
     def validate_distributed_stats(self, *, collect_stats: bool) -> None:
         """Remote stages cannot share the frontend's monotonic clock."""
@@ -988,6 +989,8 @@ class DuplexSessionRuntimeConfig:
             raise ValueError("duplex_session.collect_stats must be a boolean")
         if not isinstance(self.allow_action_capture, bool):
             raise ValueError("duplex_session.allow_action_capture must be a boolean")
+        if not isinstance(self.engine_backend_as_process, bool):
+            raise ValueError("duplex_session.engine_backend_as_process must be a boolean")
         if self.replica_policy not in ("legacy", "least_sessions"):
             raise ValueError("duplex_session.replica_policy must be 'legacy' or 'least_sessions'")
         if self.max_sessions_per_replica is not None and (
@@ -1373,6 +1376,17 @@ def _merge_stage_lists(
     return list(by_id.values())
 
 
+def _merge_deploy_fields(base: dict, overlay: dict) -> dict:
+    """Keep placement and session limits together without changing older profiles' replacement semantics."""
+    fields = {k: v for k, v in overlay.items() if k not in ("connectors", "stages", "platforms")}
+    parent = base.get("duplex_session")
+    child = fields.get("duplex_session")
+    if isinstance(parent, dict) and isinstance(child, dict):
+        if "engine_backend_as_process" in parent or "engine_backend_as_process" in child:
+            fields["duplex_session"] = {**parent, **child}
+    return _merge_config_fields(base, fields, deep_merge_keys=_DEPLOY_DEEP_MERGE_KEYS)
+
+
 def _merge_platforms(
     base: dict[str, Any] | None,
     overlay: dict[str, Any] | None,
@@ -1388,7 +1402,7 @@ def _merge_platforms(
     for plat in set(base) | set(overlay):
         bp = base.get(plat) or {}
         op = overlay.get(plat) or {}
-        merged_plat = {**bp, **{k: v for k, v in op.items() if k not in ("stages", "connectors")}}
+        merged_plat = _merge_deploy_fields(bp, op)
         merged_plat["stages"] = _merge_stage_lists(
             bp.get("stages"), op.get("stages"), merge_stage=_merge_platform_stage
         )
@@ -1473,11 +1487,7 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
 
     # Merge top-level scalars: overlay wins. Structured sections are merged
     # below so a thin overlay does not discard inherited runtime contracts.
-    merged = _merge_config_fields(
-        base_dict,
-        {k: v for k, v in raw_dict.items() if k not in ("connectors", "stages", "platforms")},
-        deep_merge_keys=_DEPLOY_DEEP_MERGE_KEYS,
-    )
+    merged = _merge_deploy_fields(base_dict, raw_dict)
     merged_connectors = _merge_connectors(base_dict.get("connectors"), raw_dict.get("connectors"))
     if merged_connectors is not None:
         merged["connectors"] = merged_connectors
@@ -1492,6 +1502,20 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
             merged["lingbot_explicit_topology"] = True
 
     return merged
+
+
+def resolve_duplex_session(deploy: Mapping[str, Any]) -> DuplexSessionRuntimeConfig:
+    """Resolve the server's session options before the frontend chooses a process."""
+    session = deploy.get("duplex_session") or {}
+    platforms = deploy.get("platforms") or {}
+    if any(isinstance(section, dict) and "duplex_session" in section for section in platforms.values()):
+        from vllm_omni.platforms import current_omni_platform
+
+        platform = (current_omni_platform.device_name or "").lower()
+        overrides = (platforms.get(platform) or {}).get("duplex_session") or {}
+        if "engine_backend_as_process" in overrides:
+            session = {**session, "engine_backend_as_process": overrides["engine_backend_as_process"]}
+    return DuplexSessionRuntimeConfig(**session)
 
 
 def load_deploy_config(path: str | Path) -> DeployConfig:
@@ -1520,7 +1544,7 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "cuda_mps": raw_dict.get("cuda_mps", False),
         "async_chunk": raw_dict.get("async_chunk"),
         "session_mode": raw_dict.get("session_mode", "turn"),
-        "duplex_session": DuplexSessionRuntimeConfig(**(raw_dict.get("duplex_session") or {})),
+        "duplex_session": resolve_duplex_session(raw_dict),
         "live_session_config": (
             LiveSessionDeployConfig.from_dict(raw_dict["live_session_config"])
             if raw_dict.get("live_session_config") is not None

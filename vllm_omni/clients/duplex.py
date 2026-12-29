@@ -1603,6 +1603,37 @@ class EventCollector:
         self.commit_sent_at_s: float | None = None
         self._append_sent_at_s: list[float] = []
         self._response_created_at_s: dict[str, float] = {}
+        self._waiters: set[asyncio.Future[None]] = set()
+
+    def notify(self) -> None:
+        """Wake all current waiters on the collector's active event loop."""
+        while self._waiters:
+            self._waiters.pop().set_result(None)
+
+    async def wait_for(
+        self,
+        predicate: Callable[[], bool],
+        *,
+        timeout_s: float,
+        label: str,
+    ) -> None:
+        """Wait for a predicate, raising TimeoutError if the deadline expires.
+
+        Call add() and notify() on the waiting loop. A collector can be reused
+        on another loop once its current waits have finished.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while not predicate():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for {label}")
+            changed = loop.create_future()
+            self._waiters.add(changed)
+            try:
+                await asyncio.wait((changed,), timeout=min(remaining, 0.25))
+            finally:
+                self._waiters.discard(changed)
 
     def note_client_append(self, record: ClientAppendStamp) -> None:
         """Record one successful append send (same monotonic clock as ``add``)."""
@@ -1666,6 +1697,7 @@ class EventCollector:
             if sample_rate_hz:
                 self.output_sample_rate_hz = sample_rate_hz
             stored_event["_client_pcm_bytes"] = len(chunk) if chunk else 0
+        self.notify()
 
     def count(self, event_type: str) -> int:
         return sum(event.get("type") == event_type for event in self.events)

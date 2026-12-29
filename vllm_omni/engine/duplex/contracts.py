@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -214,11 +215,22 @@ def duplex_data_plane_request_info(result: dict[str, object]) -> tuple[str | Non
 _RESOURCE_ROLE = re.compile(r"[a-zA-Z0-9_-]+")
 
 
-def duplex_resource_request_id(fence: DuplexFence, role: str) -> str:
+def _format_duplex_resource_request_id(session_id: str, epoch: int, role: str) -> str:
     if not role or not _RESOURCE_ROLE.fullmatch(role):
         raise ValueError(f"invalid duplex resource role: {role!r}")
-    encoded_session_id = base64.urlsafe_b64encode(fence.session_id.encode("utf-8")).decode("ascii").rstrip("=")
-    return f"duplex-s.{encoded_session_id}.e.{fence.epoch}.r.{role}"
+    encoded_session_id = base64.urlsafe_b64encode(session_id.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"duplex-s.{encoded_session_id}.e.{epoch}.r.{role}"
+
+
+_cached_duplex_resource_request_id = lru_cache(maxsize=4096, typed=True)(_format_duplex_resource_request_id)
+
+
+def duplex_resource_request_id(fence: DuplexFence, role: str) -> str:
+    """Cache only built-in values whose equality agrees with their encoded identity."""
+    session_id, epoch = fence.session_id, fence.epoch
+    if type(session_id) is str and type(epoch) is int and type(role) is str:
+        return _cached_duplex_resource_request_id(session_id, epoch, role)
+    return _format_duplex_resource_request_id(session_id, epoch, role)
 
 
 def duplex_ephemeral_stage_request_id(fence: DuplexFence, *, stage_id: int) -> str:

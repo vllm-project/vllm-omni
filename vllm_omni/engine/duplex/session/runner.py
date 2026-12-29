@@ -203,6 +203,16 @@ class _Internal:
 
 
 @dataclass(frozen=True, slots=True)
+class _SilenceAnchor:
+    """Identify one response's first paced continuation, including fast-path resets."""
+
+    epoch: int
+    request_id: str
+    response_id: str
+    submitted_at: float
+
+
+@dataclass(frozen=True, slots=True)
 class _DeferredSilenceContinuation:
     """A continuation that lost the race to audio still awaiting decode.
 
@@ -338,6 +348,8 @@ class DuplexSessionRunner:
         # continue_output). A real submission clears it.
         self._deferred_silence: _DeferredSilenceContinuation | None = None
         self._silence_defer_generation = 0
+        self._silence_commit_waiters: dict[asyncio.Timeout, _SilenceAnchor] = {}
+        self._silence_jitter_bypassed_anchor: _SilenceAnchor | None = None
         self._worker: asyncio.Task[None] | None = None
         self._worker_stopped = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -2225,11 +2237,13 @@ class DuplexSessionRunner:
                 # failed to decode (its acknowledgement is ``rejected``).
                 self._refuse_append("bad_audio", str(exc), event)
                 return
+            accepts_raw = getattr(self.plugin, "accepts_raw_audio_bytes", False) is True
             for segment, _ in detected:
                 # Turn detection hands back base64 segments; audio it did not split
-                # (no detector) is still the decoded bytes, encoded here for the plugin.
+                # (no detector) is still the decoded bytes. Plugins that opt into
+                # raw PCM bytes skip the redundant base64 encode/decode round trip.
                 segment_audio = segment.get("audio")
-                if isinstance(segment_audio, bytes):
+                if isinstance(segment_audio, bytes) and not (accepts_raw and segment.get("format") == "pcm_f32le"):
                     segment["audio"] = base64.b64encode(segment_audio).decode("ascii")
         with ExitStack() as unprocessed:
             releases: list[Callable[[], None] | None] = [None] * len(detected)
@@ -2576,7 +2590,7 @@ class DuplexSessionRunner:
         # Detection already reset at this boundary and may have scored later
         # segments of the same append. Resetting here would erase their state.
         if resolved.payload is not None:
-            await self._on_commit(resolved.payload)
+            await self._on_commit(resolved.payload, from_vad=True)
 
     def _silence_continuation_enabled(self) -> bool:
         """Whether the runner may feed the model silence units the client never sent.
@@ -2641,6 +2655,7 @@ class DuplexSessionRunner:
             # This append is being admitted. Do not also replay a continuation
             # that was waiting to see whether the same audio would be dropped.
             self._deferred_silence = None
+            self._silence_jitter_bypassed_anchor = None
             self._mark_pending_silence_superseded()
             if on_append_accepted is None:
                 # A real (non-silence) input re-anchors the silence pacing
@@ -3036,6 +3051,45 @@ class DuplexSessionRunner:
             await asyncio.wait({append}, timeout=_INPUT_CLOCK_CHECK_INTERVAL_S)
         return True
 
+    async def _wait_for_silence_deadline(
+        self, chunk_period_s: float, *, anchor: float | None, request_id: str, response_id: str | None
+    ) -> float:
+        """Wait for this unit and return the next deadline, dropping only a committed turn's jitter margin."""
+        current = self.model_state.silence_deadline_monotonic
+        owner = None
+        if current is None and anchor is not None and response_id is not None:
+            owner = _SilenceAnchor(self.session.epoch, request_id, response_id, anchor)
+            if owner == self._silence_jitter_bypassed_anchor:
+                current = anchor + chunk_period_s
+        delay, following = compute_silence_continuation_deadline(
+            chunk_period_s=chunk_period_s, now=time.monotonic(), last_submit=anchor, current_deadline=current
+        )
+        if delay > 0 and owner is not None and current is None:
+            # Reschedule only this sleep. The context preserves external task cancellation.
+            timer = asyncio.timeout(None)
+            try:
+                async with timer:
+                    self._silence_commit_waiters[timer] = owner
+                    await asyncio.sleep(delay)
+                    return following
+            except TimeoutError:
+                if not timer.expired():
+                    raise
+                # A new append can revoke the bypass before the sleeper resumes.
+                if owner == self._silence_jitter_bypassed_anchor:
+                    current = owner.submitted_at + chunk_period_s
+                delay, following = compute_silence_continuation_deadline(
+                    chunk_period_s=chunk_period_s,
+                    now=time.monotonic(),
+                    last_submit=anchor,
+                    current_deadline=current,
+                )
+            finally:
+                self._silence_commit_waiters.pop(timer, None)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        return following
+
     async def _schedule_silence_continuation(
         self,
         payload: object,
@@ -3115,20 +3169,11 @@ class DuplexSessionRunner:
             # The model is decoding back to back: nothing to wait for and no
             # paced deadline to keep. The client frames this step replaces are
             # dropped, so a real append cannot have moved the anchor either.
-            delay_s, next_silence_deadline = 0.0, 0.0
+            next_silence_deadline = 0.0
         else:
-            # Align the next silence unit to submission_time_N + chunk_period and
-            # sleep only the remaining budget. The deadline is stored by the
-            # acceptance callback when the append actually submits, so skipped or
-            # stale continuations never advance the clock.
-            delay_s, next_silence_deadline = compute_silence_continuation_deadline(
-                chunk_period_s=chunk_period_s,
-                now=time.monotonic(),
-                last_submit=anchor,
-                current_deadline=model_state.silence_deadline_monotonic,
+            next_silence_deadline = await self._wait_for_silence_deadline(
+                chunk_period_s, anchor=anchor, request_id=request_id, response_id=response_id
             )
-        if delay_s > 0:
-            await asyncio.sleep(delay_s)
         # A session.update may have turned continuation off while this one waited.
         disabled = not self._silence_continuation_enabled()
         waiting_for_input = not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting()
@@ -4263,6 +4308,8 @@ class DuplexSessionRunner:
                 operation_id=commit_reservation.operation_id,
                 retained_committed_payload=final_payload,
             )
+        elif event.get("final", True) and not prefix_reservations:
+            self._bypass_commit_silence_jitter()
 
     def _commit_silent_input(self, *, event_id: str | None = None) -> None:
         """Commit a turn the client itself marked as silence: drop it and keep listening."""
@@ -4286,7 +4333,29 @@ class DuplexSessionRunner:
             }
         )
 
-    async def _on_commit(self, event: dict[str, object]) -> None:
+    def _bypass_commit_silence_jitter(self) -> None:
+        """Wake a first-continuation jitter wait once explicit commit closes client input."""
+        state = self.model_state
+        session = self.session
+        anchor = state.last_native_submit_monotonic
+        if (
+            session.active_response_id is None
+            or session.active_request_id is None
+            or anchor is None
+            or state.silence_deadline_monotonic is not None
+            or self._real_input_waiting()
+            or state.audio_buffer.has_pending()
+            or state.mergeable_committed_audio() is not None
+            or getattr(state, "commit_prefix_payloads", None)
+        ):
+            return
+        owner = _SilenceAnchor(session.epoch, session.active_request_id, session.active_response_id, anchor)
+        self._silence_jitter_bypassed_anchor = owner
+        for timer, waiting in self._silence_commit_waiters.items():
+            if waiting == owner and not timer.expired():
+                timer.reschedule(asyncio.get_running_loop().time())
+
+    async def _on_commit(self, event: dict[str, object], *, from_vad: bool = False) -> None:
         session = self.session
         model_state = self.model_state
         event_type = str(event.get("type"))
@@ -4437,6 +4506,8 @@ class DuplexSessionRunner:
         if event_type in {"input_audio_buffer.commit", "input.commit"}:
             model_state.input_since_commit = False
             model_state.speech_since_commit = False
+            if had_uncommitted_audio and not from_vad and event.get("final", True):
+                self._bypass_commit_silence_jitter()
         committed = (
             helpers.commit_audio_input(
                 session,

@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
+import sys
+from contextlib import suppress
 from dataclasses import asdict, is_dataclass
 from multiprocessing import shared_memory as _shm
 from typing import Any
@@ -13,6 +16,22 @@ from vllm_omni.config.yaml_util import to_dict as _omega_to_dict
 from vllm_omni.platforms import current_omni_platform
 
 logger = logging.getLogger(__name__)
+_DEV_SHM_DIR = "/dev/shm"
+_USE_DIRECT_DEV_SHM = sys.platform == "linux" and os.path.isdir(_DEV_SHM_DIR)
+
+
+def _direct_dev_shm_path(name: str | None, directory: str | None = None) -> tuple[str, str] | None:
+    """Resolve a single POSIX name in the default Linux or an explicit connector directory."""
+    # Keep auto-named SharedMemory segments on the resource-tracked path.
+    if directory is None and (not _USE_DIRECT_DEV_SHM or not name or name.startswith("psm_")):
+        return None
+    clean = (name or "").removeprefix("/")
+    if not clean or "/" in clean or clean in (".", ".."):
+        if directory is not None:
+            raise ValueError("Expected a single shared memory segment name")
+        return None
+    return clean, f"{directory if directory is not None else _DEV_SHM_DIR}/{clean}"
+
 
 # Default for ``visible_baseline``: read the live device-control env var.
 # Explicit ``None`` means the caller captured an unset env and must not fall
@@ -190,50 +209,113 @@ def serialize_obj(obj: Any) -> bytes:
     return OmniSerializer.serialize(obj)
 
 
-def shm_write_bytes(payload: bytes | bytearray | memoryview, name: str | None = None) -> dict[str, Any]:
-    """Write bytes into SharedMemory and return meta dict {name,size}.
-
-    Caller should close the segment; the receiver should unlink.
-    """
+def _write_shm_file(path: str, view: memoryview) -> None:
+    """Publish under the caller's lock without truncating an existing mapping."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
     try:
-        shm = _shm.SharedMemory(create=True, size=len(payload), name=name)
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
-        if name:
-            # If name is specified and exists, unlink it and try again
-            try:
-                existing = _shm.SharedMemory(name=name)
-                existing.unlink()
-            except Exception:
-                pass
-            shm = _shm.SharedMemory(create=True, size=len(payload), name=name)
-        else:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
             raise
-
-    mv = memoryview(shm.buf)
-    mv[: len(payload)] = payload
-    del mv
-    meta = {"name": shm.name, "size": len(payload)}
+        os.unlink(path)
+        fd = os.open(path, flags, 0o600)
     try:
-        shm.close()
-    except Exception as e:
-        logger.debug("Failed to close shared memory: %s", e)
-    return meta
+        try:
+            while view:
+                try:
+                    written = os.write(fd, view)
+                except InterruptedError:
+                    continue
+                if written <= 0:
+                    raise OSError("Short write to shared memory")
+                view = view[written:]
+        finally:
+            os.close(fd)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(path)
+        raise
 
 
-def shm_read_bytes(meta: dict[str, Any]) -> bytes:
-    """Read and unlink shared memory; an omitted size reads the full segment."""
-    shm = _shm.SharedMemory(name=meta["name"])  # type: ignore[index]
-    mv = memoryview(shm.buf)
-    data = bytes(mv[: meta.get("size", shm.size)])
-    del mv
+def shm_write_bytes(
+    payload: bytes | bytearray | memoryview, name: str | None = None, *, directory: str | None = None
+) -> dict[str, Any]:
+    """Write a byte snapshot and return its name and byte count. The receiver unlinks it."""
+    view = memoryview(payload)
+    size = view.nbytes
+    if not size:
+        raise ValueError("Shared memory size must be positive")
+    if not view.c_contiguous:
+        view = memoryview(view.tobytes())
+    elif view.ndim != 1 or view.format != "B":
+        view = view.cast("B")
+    direct = _direct_dev_shm_path(name, directory)
+    if direct is not None:
+        clean_name, path = direct
+        _write_shm_file(path, view)
+        return {"name": clean_name, "size": size}
+
     try:
-        shm.close()
-    except Exception:
-        pass
+        shm = _shm.SharedMemory(create=True, size=size, name=name)
+    except FileExistsError:
+        if not name:
+            raise
+        existing = _shm.SharedMemory(name=name)
+        try:
+            existing.unlink()
+        finally:
+            existing.close()
+        shm = _shm.SharedMemory(create=True, size=size, name=name)
+
     try:
+        shm.buf[:size] = view
+        return {"name": shm.name, "size": size}
+    except BaseException:
         shm.unlink()
-    except Exception:
-        pass
+        raise
+    finally:
+        shm.close()
+
+
+def _read_shm_file(path: str, size: int | None) -> bytes:
+    """Read the requested prefix using the same slice bounds as SharedMemory.buf."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Expected a regular shared memory segment")
+        remaining = slice(None, size).indices(info.st_size)[1]
+        parts = []
+        while remaining:
+            try:
+                part = os.read(fd, remaining)
+            except InterruptedError:
+                continue
+            if not part:
+                raise EOFError("Short read from shared memory")
+            parts.append(part)
+            remaining -= len(part)
+    finally:
+        os.close(fd)
+    with suppress(FileNotFoundError):
+        os.unlink(path)
+    return b"".join(parts)
+
+
+def shm_read_bytes(meta: dict[str, Any], *, directory: str | None = None) -> bytes:
+    """Read and unlink shared memory. An omitted size reads the full segment."""
+    name = meta["name"]
+    direct = _direct_dev_shm_path(name, directory)
+    if direct is not None:
+        return _read_shm_file(direct[1], meta.get("size"))
+
+    shm = _shm.SharedMemory(name=name)
+    try:
+        data = bytes(shm.buf[: meta.get("size")])
+    finally:
+        shm.close()
+    with suppress(FileNotFoundError):
+        shm.unlink()
     return data
 
 

@@ -22,10 +22,11 @@ validating them is the same kind of wire-shape check.
 
 from __future__ import annotations
 
-import base64
 import binascii
 from collections.abc import Mapping
 from uuid import uuid4
+
+from vllm_omni.utils import base64_utils as base64
 
 __all__ = [
     "input_transcript_from_item",

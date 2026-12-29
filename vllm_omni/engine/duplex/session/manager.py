@@ -20,13 +20,19 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import math
+import operator
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable
+from copy import copy as shallow_copy
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from opentelemetry import trace
 from vllm.logger import init_logger
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, Commit, CreateItem, CreateResponse, DuplexCommand
 from vllm_omni.engine.duplex.config import (
@@ -67,12 +73,19 @@ from vllm_omni.engine.duplex.messages import (
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     DuplexRuntimeConfigError,
+    clone_sampling_param,
+    copy_sampling_field,
     validate_duplex_plugin_sampling,
     validate_session_tools,
 )
+from vllm_omni.engine.duplex.plugin import mutable_sampling_fields as _mutable_sampling_fields
 from vllm_omni.engine.duplex.realtime_events import realtime_session_payload
 from vllm_omni.engine.duplex.session.action_ledger import SessionActionLedger
-from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, DuplexFenceMismatchError
+from vllm_omni.engine.duplex.session.engine_session import (
+    DuplexEngineSession,
+    DuplexFenceMismatchError,
+    _copy_runtime_value,
+)
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity, DuplexLeaseConfig, DuplexLeaseState
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
@@ -93,6 +106,195 @@ if TYPE_CHECKING:
     from vllm_omni.engine.messages import EngineQueueMessage, OutputQueueWriter
 
 logger = init_logger(__name__)
+
+
+_UNHASHABLE_RUNTIME = object()
+_CONFIGURED_SAMPLING_CACHE_MAX = 32
+_SAMPLING_STRUCT_FIELDS = SamplingParams.__struct_fields__
+_GET_SAMPLING_FIELDS = operator.attrgetter(*_SAMPLING_STRUCT_FIELDS)
+
+
+def _freeze_sampling_runtime(value: object) -> object:
+    """Build a strict, type-preserving hashable key for a runtime_config value."""
+    vtype = type(value)
+    if value is None or vtype is str or vtype is bytes or vtype is bool or vtype is int:
+        return (vtype, value)
+    if type(value) is float:
+        if math.isnan(value):
+            return _UNHASHABLE_RUNTIME
+        return (float, value, math.copysign(1.0, value))
+    if type(value) is dict:
+        frozen_pairs: list[tuple[str, object]] = []
+        append_pair = frozen_pairs.append
+        for key, item in value.items():
+            if type(key) is not str:
+                return _UNHASHABLE_RUNTIME
+            it = type(item)
+            if item is None or it is str or it is bytes or it is bool or it is int:
+                append_pair((key, (it, item)))
+            elif it is float:
+                if math.isnan(item):
+                    return _UNHASHABLE_RUNTIME
+                append_pair((key, (float, item, math.copysign(1.0, item))))
+            else:
+                frozen = _freeze_sampling_runtime(item)
+                if frozen is _UNHASHABLE_RUNTIME:
+                    return _UNHASHABLE_RUNTIME
+                append_pair((key, frozen))
+        return (dict, tuple(frozen_pairs))
+    if type(value) is tuple or type(value) is list:
+        if value:
+            first_type = type(value[0])
+            if first_type is int and all(type(item) is int for item in value):
+                return (vtype, int, tuple(value))
+            if first_type is str and all(type(item) is str for item in value):
+                return (vtype, str, tuple(value))
+        frozen_items: list[object] = []
+        append_item = frozen_items.append
+        for item in value:
+            it = type(item)
+            if item is None or it is str or it is bytes or it is bool or it is int:
+                append_item((it, item))
+            elif it is float:
+                if math.isnan(item):
+                    return _UNHASHABLE_RUNTIME
+                append_item((float, item, math.copysign(1.0, item)))
+            else:
+                frozen = _freeze_sampling_runtime(item)
+                if frozen is _UNHASHABLE_RUNTIME:
+                    return _UNHASHABLE_RUNTIME
+                append_item(frozen)
+        return (vtype, tuple(frozen_items))
+    return _UNHASHABLE_RUNTIME
+
+
+def _clone_sampling_param(value: object, mutable_fields: tuple[str, ...] | None = None) -> object:
+    """Detach a mutable sampling parameter from the session cache and defaults."""
+    if isinstance(value, SamplingParams):
+        if mutable_fields is None or type(value) is not SamplingParams or value.skip_clone:
+            return clone_sampling_param(value)
+        cloned = shallow_copy(value)
+        for field in mutable_fields:
+            setattr(cloned, field, copy_sampling_field(getattr(value, field)))
+        return cloned
+    clone = getattr(value, "clone", None)
+    if callable(clone):
+        try:
+            return clone()
+        except (TypeError, AttributeError, NotImplementedError):
+            pass
+    try:
+        return deepcopy(value)
+    except (TypeError, AttributeError):
+        logger.debug("Sampling param %s is not deep-copyable; sharing instance", type(value).__name__)
+        return value
+
+
+def _clone_sampling_params(
+    values: tuple[object, ...],
+    mutable_fields_list: tuple[tuple[str, ...] | None, ...] | None = None,
+) -> tuple[object, ...]:
+    if mutable_fields_list is not None:
+        return tuple(
+            _clone_sampling_param(value, fields) for value, fields in zip(values, mutable_fields_list, strict=True)
+        )
+    return tuple(_clone_sampling_param(value) for value in values)
+
+
+def _sampling_param_signature(value: object) -> object:
+    if value is None or isinstance(value, str | int | float | bool):
+        return (type(value), value)
+    return (type(value), repr(value))
+
+
+def _sampling_default_snapshot(value: object) -> object:
+    """Snapshot every struct field independently of the caller's skip_clone policy."""
+    if type(value) is SamplingParams:
+        try:
+            return deepcopy(value)
+        except Exception:
+            pass
+    return _sampling_param_signature(value)
+
+
+def _sampling_field_matches(left: Any, right: Any) -> bool:
+    """Check types as well as values, including keys and nested plugin options."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is float:
+        return left == right and (left != 0.0 or math.copysign(1, left) == math.copysign(1, right))
+    if type(left) in (type(None), bool, int, str, bytes, RequestOutputKind):
+        return left == right
+    if type(left) is dict:
+        return len(left) == len(right) and all(
+            _sampling_field_matches(k, other_k) and _sampling_field_matches(v, other_v)
+            for (k, v), (other_k, other_v) in zip(left.items(), right.items(), strict=True)
+        )
+    if type(left) in (list, tuple):
+        return len(left) == len(right) and all(_sampling_field_matches(a, b) for a, b in zip(left, right, strict=True))
+    if type(left) in (set, frozenset):
+        return left == right and all(type(item) is int for item in left) and all(type(item) is int for item in right)
+    return False
+
+
+def _sampling_defaults_match(
+    cached_snapshot: tuple[object, ...],
+    defaults: tuple[object, ...],
+    cached_field_tuples: tuple[tuple[Any, ...] | None, ...] | None = None,
+) -> bool:
+    """Compare all stages, including those following an ambiguous tensor comparison."""
+    if len(cached_snapshot) != len(defaults):
+        return False
+    for idx, (snap, current) in enumerate(zip(cached_snapshot, defaults, strict=True)):
+        if type(snap) is tuple:
+            if type(current) not in (type(None), bool, int, float, str) or snap[0] is not type(current):
+                return False
+            if not _sampling_field_matches(snap[1], current):
+                return False
+            continue
+        if type(snap) is not type(current):
+            return False
+        if type(snap) is SamplingParams:
+            if getattr(current, "__dict__", None):
+                return False
+            try:
+                snap_vals = cached_field_tuples[idx] if cached_field_tuples is not None else None
+                if snap_vals is None:
+                    snap_vals = _GET_SAMPLING_FIELDS(snap)
+                cur_vals = _GET_SAMPLING_FIELDS(current)
+                for left, right in zip(snap_vals, cur_vals, strict=True):
+                    lt = type(left)
+                    if lt is not type(right):
+                        return False
+                    if left is None or lt is bool or lt is int or lt is str or lt is bytes or lt is RequestOutputKind:
+                        if left == right:
+                            continue
+                        return False
+                    if lt is float:
+                        if left == right and (left != 0.0 or math.copysign(1.0, left) == math.copysign(1.0, right)):
+                            continue
+                        return False
+                    if (
+                        (lt is list or lt is tuple or lt is dict or lt is set or lt is frozenset)
+                        and not left
+                        and not right
+                    ):
+                        continue
+                    if not _sampling_field_matches(left, right):
+                        return False
+            except RecursionError:
+                return False
+            continue
+        try:
+            equal = snap == current
+        except Exception:
+            equal = None
+        if not isinstance(equal, bool):
+            equal = _sampling_param_signature(snap) == _sampling_param_signature(current)
+        if not equal:
+            return False
+    return True
+
 
 # Leave time for the next cleanup attempt within the realtime open deadline.
 _CLOSING_ADMISSION_WAIT_S = 15.0
@@ -222,6 +424,18 @@ class DuplexSessionManager:
         self._pending_request_cleanups: dict[tuple[str, int], _PendingRequestCleanup] = {}
         self._request_cleanup_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
         self._request_cleanups_in_progress: set[tuple[str, int]] = set()
+        self._defaults_sampling_cache: (
+            tuple[tuple[object, ...], tuple[tuple[str, ...] | None, ...], tuple[tuple[Any, ...] | None, ...]] | None
+        ) = None
+        self._configured_sampling_cache: OrderedDict[
+            tuple[object, ...],
+            tuple[tuple[object, ...], tuple[tuple[str, ...] | None, ...]],
+        ] = OrderedDict()
+        self._shutting_down = False
+        self._direct_result_waiters: dict[int, asyncio.Future[DuplexControlResultMessage]] = {}
+        # Remember only which private sampling snapshot the stage saw. The
+        # context handed to a prompt builder contains mutable nested values.
+        self._stage_request_sync: dict[tuple[str, int], tuple[object, ...]] = {}
         #: Sessions retained for cleanup retry after their runner is gone.
         self._session_snapshots: dict[str, DuplexEngineSession] = {}
         # Sealed record sets of closed sessions for post-close retrieval; touched
@@ -262,6 +476,65 @@ class DuplexSessionManager:
     def _unregister_session_requests(self, session_id: str) -> None:
         for request_id in [rid for rid, sid in self._request_index.items() if sid == session_id]:
             self._request_index.pop(request_id, None)
+        for cache_key in [key for key in self._stage_request_sync if key[0] == session_id]:
+            self._stage_request_sync.pop(cache_key, None)
+
+    async def execute_control_direct(
+        self,
+        message: _ControlMessage,
+        *,
+        operation: str,
+        timeout: float | None = None,
+    ) -> DuplexControlResultMessage:
+        """Run a control RPC directly on the orchestrator loop without janus or router hops."""
+        if self._shutting_down:
+            raise DuplexSessionError("Duplex session manager shut down", code="engine_dead")
+        # A resume's control_id is an idempotency key and can be replayed
+        # before its predecessor answers. Correlate the dispatch itself.
+        key = id(message)
+        if key in self._direct_result_waiters:
+            raise DuplexSessionError("Duplex control already in flight", code="control_in_flight")
+        session_id = message.session_id
+        future: asyncio.Future[DuplexControlResultMessage] = asyncio.get_running_loop().create_future()
+        self._direct_result_waiters[key] = future
+
+        def control_finished(_task: asyncio.Task[None]) -> None:
+            # Keep the message alive until its correlation entry is gone.
+            if self._direct_result_waiters.get(id(message)) is future:
+                self._direct_result_waiters.pop(key)
+            if not future.done():
+                future.set_exception(DuplexSessionError("Duplex control ended without a reply", code="engine_error"))
+
+        task = None
+        try:
+            task = self.dispatch(message)
+            if task is not None:
+                task.add_done_callback(control_finished)
+            try:
+                async with asyncio.timeout(timeout):
+                    result = await future
+            except TimeoutError as exc:
+                raise DuplexSessionError(
+                    f"duplex {operation} timed out for session {session_id}",
+                    code="timeout",
+                    retryable=True,
+                    session_id=session_id,
+                ) from exc
+        finally:
+            if not future.done():
+                future.cancel()
+            # Leave cancelled attempts recognizable to the publisher until
+            # the handler exits, so late replies never reach the RPC router.
+            if (task is None or task.done()) and self._direct_result_waiters.get(key) is future:
+                self._direct_result_waiters.pop(key)
+        if not result.ok:
+            raise DuplexSessionError(
+                result.error_message or f"duplex {operation} failed",
+                code=result.error_code or "internal_error",
+                retryable=result.error_retryable,
+                session_id=session_id,
+            )
+        return result
 
     # ------------------------------------------------------------------ #
     # Message routing                                                    #
@@ -273,16 +546,15 @@ class DuplexSessionManager:
     def accepts(self, message: object) -> bool:
         return isinstance(message, DuplexSessionCommandMessage) or self._is_control(message)
 
-    def dispatch(self, message: object) -> None:
+    def dispatch(self, message: object) -> asyncio.Task[None] | None:
         """Route one engine request-queue message without blocking the request handler."""
         if isinstance(message, DuplexSessionCommandMessage):
             self._dispatch_command(message)
-            return
+            return None
         if not self._is_control(message):
             raise TypeError(f"Unsupported duplex control message: {type(message).__name__}")
         if isinstance(message, OpenDuplexSessionMessage):
-            self._dispatch_open(message)
-            return
+            return self._dispatch_open(message)
         session_id = message.session_id
         if isinstance(message, CloseDuplexSessionMessage):
             for queued in self._queued_opens.get(session_id, ()):
@@ -294,9 +566,9 @@ class DuplexSessionManager:
         async def handle_message() -> None:
             await self.handle(message)
 
-        self._run_control(session_id, f"duplex-control-{session_id}-{message.control_id}", handle_message)
+        return self._run_control(session_id, f"duplex-control-{session_id}-{message.control_id}", handle_message)
 
-    def _dispatch_open(self, message: OpenDuplexSessionMessage) -> None:
+    def _dispatch_open(self, message: OpenDuplexSessionMessage) -> asyncio.Task[None]:
         session_id = message.session_id
         queued = _QueuedOpen()
         pending = self._queued_opens.setdefault(session_id, set())
@@ -314,6 +586,7 @@ class DuplexSessionManager:
         task = self._run_control(session_id, f"duplex-control-{session_id}-{message.control_id}", handle_open)
         # A task cancelled behind its predecessor never reaches handle_open.
         task.add_done_callback(discard)
+        return task
 
     def _run_control(
         self,
@@ -622,6 +895,14 @@ class DuplexSessionManager:
             error_message=error_message,
             error_retryable=error_retryable,
         )
+        await self._publish_control_result(message, result)
+
+    async def _publish_control_result(self, message: _ControlMessage, result: DuplexControlResultMessage) -> None:
+        waiter = self._direct_result_waiters.get(id(message))
+        if waiter is not None:
+            if not waiter.done():
+                waiter.set_result(result)
+            return
         await self._result_sink.put(result)
 
     @staticmethod
@@ -653,17 +934,94 @@ class DuplexSessionManager:
 
     def sampling_params_for(self, session: DuplexEngineSession) -> tuple[object, ...]:
         defaults = tuple(self.stage_port.sampling_defaults())
-        configured = self.plugin.configure_sampling_params(
-            runtime_config=dict(session.runtime_config),
-            defaults=defaults,
-        )
-        if not isinstance(configured, tuple):
-            raise TypeError("duplex plugin must return sampling parameters as a tuple")
-        if len(configured) != len(defaults):
-            raise ValueError("duplex plugin must return one sampling parameter per stage")
-        if not session.config.watermarking:
-            configured = tuple(disable_watermarking(configured))
-        return configured
+        plugin_fn = self.plugin.configure_sampling_params
+        raw_runtime = getattr(session, "_runtime_config", None)
+        rt_id = id(raw_runtime) if isinstance(raw_runtime, dict) else 0
+        cfg_id = id(session.config)
+        watermarking = bool(session.config.watermarking)
+        default_cache = self._defaults_sampling_cache
+        if default_cache is not None and _sampling_defaults_match(default_cache[0], defaults, default_cache[2]):
+            default_snapshot, default_mutable_fields, _ = default_cache
+        else:
+            default_snapshot = tuple(_sampling_default_snapshot(value) for value in defaults)
+            default_mutable_fields = tuple(_mutable_sampling_fields(value) for value in default_snapshot)
+            default_field_tuples = tuple(
+                _GET_SAMPLING_FIELDS(value) if type(value) is SamplingParams else None for value in default_snapshot
+            )
+            self._defaults_sampling_cache = (default_snapshot, default_mutable_fields, default_field_tuples)
+            self._configured_sampling_cache.clear()
+        cached = getattr(session, "_cached_sampling_params", None)
+        if (
+            cached is not None
+            and cached[0] == plugin_fn
+            and rt_id != 0
+            and cached[2] == rt_id
+            and cached[3] == session.config_generation
+            and cached[4] == session.config_revision
+            and cached[5] == cfg_id
+            and cached[6] == watermarking
+            and cached[8] is default_snapshot
+        ):
+            # Never expose the mutable tuple elements held by the cache.
+            return _clone_sampling_params(cached[7], cached[9])
+        # A plugin can opt in only if configuration is a pure function of its arguments.
+        mgr_cache_key: tuple[object, ...] | None = None
+        cache_session = rt_id != 0 and hasattr(session, "_cached_sampling_params")
+        if cache_session and getattr(self.plugin, "cache_sampling_params_across_sessions", False) is True:
+            frozen_rt = _freeze_sampling_runtime(raw_runtime)
+            cache_session = frozen_rt is not _UNHASHABLE_RUNTIME
+            if (
+                cache_session
+                and session.config_generation == 0
+                and all(value is None or type(value) is SamplingParams for value in defaults)
+            ):
+                try:
+                    hash(plugin_fn)
+                except TypeError:
+                    pass
+                else:
+                    mgr_cache_key = (plugin_fn, watermarking, frozen_rt)
+        hit = self._configured_sampling_cache.get(mgr_cache_key) if mgr_cache_key is not None else None
+        if hit is not None and mgr_cache_key is not None:
+            self._configured_sampling_cache.move_to_end(mgr_cache_key)
+            configured, mutable_fields = hit
+        else:
+            normalized = tuple(
+                snapshot if type(snapshot) is SamplingParams else value
+                for snapshot, value in zip(default_snapshot, defaults, strict=True)
+            )
+            configured = plugin_fn(
+                runtime_config=dict(session.runtime_config),
+                defaults=_clone_sampling_params(normalized, default_mutable_fields),
+            )
+            if not isinstance(configured, tuple):
+                raise TypeError("duplex plugin must return sampling parameters as a tuple")
+            if len(configured) != len(defaults):
+                raise ValueError("duplex plugin must return one sampling parameter per stage")
+            if not watermarking:
+                configured = tuple(disable_watermarking(configured))
+            configured = _clone_sampling_params(configured)
+            mutable_fields = tuple(_mutable_sampling_fields(value) for value in configured)
+            if mgr_cache_key is not None and all(
+                value is None or type(value) is SamplingParams for value in configured
+            ):
+                self._configured_sampling_cache[mgr_cache_key] = (configured, mutable_fields)
+                if len(self._configured_sampling_cache) > _CONFIGURED_SAMPLING_CACHE_MAX:
+                    self._configured_sampling_cache.popitem(last=False)
+        if cache_session:
+            session._cached_sampling_params = (
+                plugin_fn,
+                defaults,
+                rt_id,
+                session.config_generation,
+                session.config_revision,
+                cfg_id,
+                watermarking,
+                configured,
+                default_snapshot,
+                mutable_fields,
+            )
+        return _clone_sampling_params(configured, mutable_fields)
 
     @staticmethod
     def stage_request_id(fence: DuplexFence, *, stage_id: int, resumable: bool = True) -> str:
@@ -679,6 +1037,7 @@ class DuplexSessionManager:
         stage_id: int,
         fence: DuplexFence | None = None,
         final_stage_id: int | None = None,
+        sampling_params: tuple[object, ...] | None = None,
     ) -> DuplexStageRequestContext | None:
         """Reserve the session's stage request id and register it with the stage port."""
         if stage_id >= self.stage_port.stage_count:
@@ -686,7 +1045,12 @@ class DuplexSessionManager:
         effective_fence = fence or session.fence
         resumable = session.capabilities.supports_core_resumable_request
         request_id = self.stage_request_id(effective_fence, stage_id=stage_id, resumable=resumable)
+        # Reservation validates against the session's accepted fence, which
+        # can advance even when the old request is still registered.
+        resource = session.request_resources.get((stage_id, request_id))
         session.reserve_stage_request(stage_id, request_id, fence=effective_fence)
+        config = session.config.as_dict()
+        config["extra_body"] = _copy_runtime_value(config["extra_body"])
         context = DuplexStageRequestContext(
             request_id=request_id,
             session_id=session.session_id,
@@ -694,11 +1058,48 @@ class DuplexSessionManager:
             stage_id=stage_id,
             final_stage_id=self.stage_port.stage_count - 1 if final_stage_id is None else final_stage_id,
             config_generation=session.config_generation,
-            sampling_params=self.sampling_params_for(session),
-            session_config=session.config.as_dict(),
+            sampling_params=self.sampling_params_for(session) if sampling_params is None else sampling_params,
+            session_config=config,
             runtime_config=session.runtime_config,
         )
-        self.stage_port.ensure_request(context)
+        slot = (session.session_id, stage_id)
+        has_synced = getattr(self.stage_port, "has_synced_request", None)
+        snapshot = getattr(session, "_cached_sampling_params", None) if sampling_params is None else None
+        if (
+            snapshot is not None
+            and getattr(self.plugin, "cache_sampling_params_across_sessions", False) is True
+            and callable(has_synced)
+        ):
+            previous = self._stage_request_sync.get(slot)
+            if (
+                resource is not None
+                and resource.fence == effective_fence
+                and previous is not None
+                and previous[0] is snapshot
+                and previous[1:] == (request_id, effective_fence, context.final_stage_id)
+                and has_synced(
+                    request_id,
+                    stage_id=stage_id,
+                    session_id=session.session_id,
+                    fence=effective_fence,
+                    config_generation=session.config_generation,
+                )
+            ):
+                self.register_request(request_id, session.session_id)
+                return context
+            # The stage's bridge and sampling state outlive this append.
+            self.stage_port.ensure_request(
+                replace(
+                    context,
+                    sampling_params=_clone_sampling_params(context.sampling_params),
+                    session_config={key: _copy_runtime_value(value) for key, value in config.items()},
+                    runtime_config=session.runtime_config,
+                )
+            )
+            self._stage_request_sync[slot] = (snapshot, request_id, effective_fence, context.final_stage_id)
+        else:
+            self._stage_request_sync.pop(slot, None)
+            self.stage_port.ensure_request(context)
         self.register_request(request_id, session.session_id)
         return context
 
@@ -848,7 +1249,7 @@ class DuplexSessionManager:
                 capture_retention_sink=self._capture_retention_sink(session_id),
             )
             # Validates the plugin's sampling policy for this runtime config before admission.
-            self.sampling_params_for(session)
+            initial_sampling_params = self.sampling_params_for(session)
             session.model_state = self.plugin.create_session_state()
             runner = DuplexSessionRunner(
                 session=session,
@@ -860,7 +1261,7 @@ class DuplexSessionManager:
             self.runners[session_id] = runner
             self._outputs[session_id] = message.output_buffer
             # Reserve the Stage0 request resource atomically with admission.
-            self.ensure_stage_request(session, stage_id=0)
+            self.ensure_stage_request(session, stage_id=0, sampling_params=initial_sampling_params)
             runner.start()
             await self._put_result(message, operation="open", ok=True, session=session)
             if session_id in self._abandoned_opens:
@@ -1286,7 +1687,7 @@ class DuplexSessionManager:
             error_retryable=error_retryable,
             action_records=set_.to_wire() if set_ is not None else None,
         )
-        await self._result_sink.put(result)
+        await self._publish_control_result(message, result)
 
     async def reaper_loop(self, shutdown_event: asyncio.Event) -> None:
         interval = float(self.runtime_config.reaper_interval_s)
@@ -1480,16 +1881,25 @@ class DuplexSessionManager:
     # ------------------------------------------------------------------ #
 
     async def shutdown(self) -> None:
+        self._shutting_down = True
+        for waiter in self._direct_result_waiters.values():
+            if not waiter.done():
+                waiter.set_exception(DuplexSessionError("Duplex session manager shut down", code="engine_dead"))
+        self._direct_result_waiters.clear()
         session_ids = set(self.runners) | set(self._closing) | self._admitting
         runners = list(self.runners.values())
         self.runners.clear()
+        # No open may publish a new runner while shutdown awaits existing ones.
+        controls = self._dispatched_control_tasks.copy()
+        for task in controls:
+            task.cancel()
         for runner in runners:
             try:
                 await runner.shutdown()
             except Exception:
                 logger.exception("duplex runner shutdown failed for %s", runner.session.session_id)
-        tasks = tuple(self._dispatched_control_tasks | set(self._request_cleanup_tasks.values()))
-        for task in tasks:
+        tasks = self._dispatched_control_tasks | set(self._request_cleanup_tasks.values())
+        for task in tasks - controls:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -1502,6 +1912,9 @@ class DuplexSessionManager:
         self._session_control_tails.clear()
         self._closing.clear()
         self._session_snapshots.clear()
+        self._configured_sampling_cache.clear()
+        self._defaults_sampling_cache = None
+        self._stage_request_sync.clear()
         self._request_index.clear()
         self._outputs.clear()
         self._output_failed.clear()

@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
 from typing import ClassVar
 from uuid import uuid4
 
@@ -36,11 +37,39 @@ def new_event_id() -> str:
 _IDENTITY_FIELDS = frozenset({"session_id", "epoch", "event_id"})
 
 
+def _wire_field_names(cls: type) -> tuple[str, ...]:
+    # Field names belong to the dataclass. Omission policy can vary by instance.
+    return tuple(f.name for f in fields(cls) if f.name not in _IDENTITY_FIELDS)
+
+
+_wire_field_specs = lru_cache(maxsize=128)(_wire_field_names)
+
+
 def wire_value(value: object) -> object:
-    if isinstance(value, Mapping):
-        return {str(k): wire_value(v) for k, v in value.items()}
+    """Render mappings and sequences recursively, preserving scalar and subclass semantics."""
+    value_type = type(value)
+    if value is None or value_type is str or value_type is int or value_type is float or value_type is bool:
+        return value
+    if type(value) is dict:
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            key = k if type(k) is str else str(k)
+            vk = type(v)
+            out[key] = v if (v is None or vk is str or vk is int or vk is float or vk is bool) else wire_value(v)
+        return out
+    if type(value) is list or type(value) is tuple:
+        out_list: list[object] = []
+        append = out_list.append
+        for v in value:
+            vk = type(v)
+            append(v if (v is None or vk is str or vk is int or vk is float or vk is bool) else wire_value(v))
+        return out_list
+    # ABC instance checks hash the class, which custom container metaclasses
+    # need not support. Handle builtin container subclasses directly.
     if isinstance(value, tuple | list):
         return [wire_value(v) for v in value]
+    if isinstance(value, dict) or isinstance(value, Mapping):
+        return {str(k): wire_value(v) for k, v in value.items()}
     return value
 
 
@@ -90,13 +119,17 @@ class RealtimeEvent:
 
     def _wire_fields(self) -> dict[str, object]:
         data: dict[str, object] = {}
-        for f in fields(self):
-            if f.name in _IDENTITY_FIELDS:
+        cls: type = type(self)
+        names = _wire_field_specs(cls) if type(cls) is type else _wire_field_names(cls)
+        for name in names:
+            value = getattr(self, name)
+            if value is None:
+                if name in self.optional_wire_fields:
+                    continue
+                data[name] = None
                 continue
-            value = getattr(self, f.name)
-            if value is None and f.name in self.optional_wire_fields:
-                continue
-            data[f.name] = wire_value(value)
+            vk = type(value)
+            data[name] = value if (vk is str or vk is int or vk is float or vk is bool) else wire_value(value)
         return data
 
     def to_realtime(self) -> dict[str, object]:

@@ -34,7 +34,20 @@ def attachment_callbacks(transport: WebSocketTransport) -> tuple[SendJson, Close
     """Bind the attachment to the same connection as its control replies."""
 
     async def attachment_send(payload: dict[str, object]) -> None:
-        await transport.send_json(payload, encode_text=json_dumps_text)
+        if isinstance(transport, WebSocketTransport) and transport.can_send_encoded_json() is True:
+            await transport.send_text(json_dumps_text(payload))
+        else:
+            await transport.send_json(payload)
+
+    if isinstance(transport, WebSocketTransport) and transport.can_send_encoded_json() is True:
+
+        async def attachment_send_text(text: str) -> bool:
+            if transport.can_send_encoded_json() is not True:
+                return False
+            await transport.send_text(text)
+            return True
+
+        attachment_send._send_text = attachment_send_text  # type: ignore[attr-defined]
 
     async def attachment_close(reason: str) -> None:
         with suppress(Exception):

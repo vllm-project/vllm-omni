@@ -25,7 +25,6 @@ the classes being relocated wholesale.
 
 from __future__ import annotations
 
-import base64
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, ClassVar, cast
@@ -33,6 +32,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 from vllm_omni.protocol.duplex import RealtimeProtocolError
 from vllm_omni.protocol.duplex import commands as _duplex_wire
 from vllm_omni.protocol.duplex.commands import RealtimeCommand
+from vllm_omni.utils import base64_utils as base64
 
 if TYPE_CHECKING:
     from vllm_omni.protocol.duplex import RealtimeInputDefaults

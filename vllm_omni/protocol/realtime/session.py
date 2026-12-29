@@ -146,7 +146,18 @@ def apply_realtime_session_defaults(
     overlap_silence_rms = overlap_fields.get("overlap_silence_rms")
     if isinstance(overlap_silence_rms, int | float):
         updates["overlap_silence_rms"] = max(0.0, float(overlap_silence_rms))
-    resolved = replace(defaults, **updates) if updates else defaults
+    if not updates:
+        resolved = defaults
+    elif type(defaults) is RealtimeInputDefaults:
+        resolved = RealtimeInputDefaults(
+            input_audio_format=updates.get("input_audio_format", defaults.input_audio_format),
+            input_sample_rate_hz=updates.get("input_sample_rate_hz", defaults.input_sample_rate_hz),
+            output_audio_format=updates.get("output_audio_format", defaults.output_audio_format),
+            output_sample_rate_hz=updates.get("output_sample_rate_hz", defaults.output_sample_rate_hz),
+            overlap_silence_rms=updates.get("overlap_silence_rms", defaults.overlap_silence_rms),
+        )
+    else:
+        resolved = replace(defaults, **updates)
     if validate_output_rate:
         _validate_output_rate(raw_format, audio_output, resolved)
     return resolved
@@ -198,18 +209,22 @@ def realtime_overlap_fields(session_payload: Mapping[str, object]) -> dict[str, 
     return fields
 
 
-def json_safe_realtime_payload(payload: Mapping[str, object]) -> dict[str, object]:
+_REFERENCE_AUDIO_KEYS = frozenset({"ref_audio", "tts_ref_audio"})
+
+
+def json_safe_realtime_payload(payload: Mapping[str, object], *, _top_level: bool = True) -> dict[str, object]:
+    """Keep reference audio out of session echoes while preserving nested schema and metadata names."""
     clean: dict[str, object] = {}
     for key, value in payload.items():
-        if key == "extra_body":
+        if key == "extra_body" or (_top_level and key in _REFERENCE_AUDIO_KEYS):
             continue
         if isinstance(value, str | int | float | bool) or value is None:
             clean[key] = value
         elif isinstance(value, dict):
-            clean[key] = json_safe_realtime_payload(value)
+            clean[key] = json_safe_realtime_payload(value, _top_level=False)
         elif isinstance(value, list):
             clean[key] = [
-                (json_safe_realtime_payload(item) if isinstance(item, dict) else item)
+                (json_safe_realtime_payload(item, _top_level=False) if isinstance(item, dict) else item)
                 for item in value
                 if isinstance(item, str | int | float | bool | dict) or item is None
             ]

@@ -161,6 +161,7 @@ class OmniEngineBase:
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
+    _orchestrator: OrchestratorBase | None = None
 
     def __init__(
         self,
@@ -372,7 +373,7 @@ class OmniEngineBase:
         # sees a non-None ``self.request_queue`` when on_register fires.
         # ``async_q`` lazily binds to whatever event loop first awaits on
         # it (the orchestrator loop), so cross-thread use stays correct.
-        self.request_queue: janus.Queue[EngineQueueMessage] = janus.Queue(maxsize=_REQUEST_QUEUE_MAXSIZE)
+        self.request_queue: janus.Queue[EngineQueueMessage] = janus.Queue(maxsize=self._request_queue_maxsize())
         self.output_queue: janus.Queue[EngineQueueMessage] = janus.Queue()
         # The orchestrator thread's event loop, captured once startup finishes.
         # janus's async_q binds to the first loop that awaits it (the
@@ -525,6 +526,10 @@ class OmniEngineBase:
         ]
         self.supported_tasks = _derive_supported_tasks(self.stage_configs)
 
+    def _request_queue_maxsize(self) -> int:
+        """Capacity of the engine's request queue; subclasses may size it for concurrency."""
+        return _REQUEST_QUEUE_MAXSIZE
+
     def _bootstrap_orchestrator(
         self,
         stage_init_timeout: int,
@@ -532,7 +537,12 @@ class OmniEngineBase:
     ) -> None:
         """Create loop, initialize stages, then run Orchestrator."""
 
-        loop = asyncio.new_event_loop()
+        try:
+            import uvloop
+
+            loop = uvloop.new_event_loop()
+        except (ImportError, OSError, NotImplementedError):
+            loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
         async def _run_orchestrator() -> None:
@@ -565,6 +575,7 @@ class OmniEngineBase:
             )
             if self._weight_sharing_config is not None:
                 orchestrator.weight_sharing = self._runtime.sharing
+            self._orchestrator = orchestrator
             await orchestrator.publish_stage_post_warmup_memory()
             if not startup_future.done():
                 startup_future.set_result(asyncio.get_running_loop())
@@ -589,6 +600,7 @@ class OmniEngineBase:
                 pass
             raise
         finally:
+            self._orchestrator = None
             try:
                 pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
                 for task in pending:

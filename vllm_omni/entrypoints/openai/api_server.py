@@ -29,7 +29,7 @@ from typing import Annotated, Any, Literal, cast
 import torch
 import uvloop
 import vllm.envs as envs
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from PIL import Image
 from starlette.datastructures import State
@@ -424,6 +424,66 @@ def _limit_api_server_torch_threads() -> None:
         torch.set_num_threads(min(limit, torch.get_num_threads()))
 
 
+def _configure_duplex_ws(uvicorn_kwargs: dict[str, Any]) -> None:
+    """Select the uncompressed protocol only when the caller left ws unset."""
+    uvicorn_kwargs.setdefault("ws_per_message_deflate", False)
+    if "ws" in uvicorn_kwargs:
+        return
+
+    from uvicorn.config import WS_PROTOCOLS
+    from uvicorn.importer import ImportFromStringError, import_from_string
+
+    if uvicorn_kwargs["ws_per_message_deflate"] is False:
+        try:
+            from vllm_omni.entrypoints.duplex.fast_ws_server import FastWebSocketProtocol
+        except ImportError:
+            logger.warning("FastWebSocketProtocol unavailable, falling back to websockets-sansio")
+        else:
+            uvicorn_kwargs["ws"] = FastWebSocketProtocol
+            return
+    sansio = WS_PROTOCOLS.get("websockets-sansio")
+    if sansio:
+        try:
+            import_from_string(sansio)
+        except (ImportError, ImportFromStringError):
+            logger.warning("WebSocket Sans-I/O backend unavailable, using Uvicorn's default")
+        else:
+            uvicorn_kwargs["ws"] = "websockets-sansio"
+
+
+def _enable_direct_realtime(app: FastAPI, args: Namespace, provider: object | None) -> None:
+    """Skip dependency solving only on the registered, dependency-free duplex route.
+
+    Keep routing, middleware, FastAPI exit stacks and exception handling intact.
+    The endpoint owns query parsing and checks the live worker topology.
+    """
+    from fastapi.routing import APIWebSocketRoute, websocket_session
+    from starlette.middleware.cors import CORSMiddleware
+
+    count = getattr(app.state, "api_server_count", None)
+    if (
+        provider is not None
+        or getattr(app, "_is_instrumented_by_opentelemetry", False)
+        or getattr(args, "api_key", None)
+        or envs.VLLM_API_KEY
+        or getattr(args, "middleware", None)
+        or any(m.cls is not CORSMiddleware for m in app.user_middleware)
+        or type(count) is not int
+        or count != 1
+        or getattr(app.state, "openai_serving_duplex", None) is None
+    ):
+        return
+    for route in app.routes:
+        if (
+            type(route) is APIWebSocketRoute
+            and route.path == "/v1/realtime"
+            and route.endpoint is realtime_websocket
+            and not route.dependant.dependencies
+        ):
+            route.app = websocket_session(realtime_websocket)
+            return
+
+
 async def omni_run_server_worker(
     listen_address: str,
     sock: socket.socket,
@@ -677,7 +737,8 @@ async def omni_run_server_worker(
 
             uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
         if isinstance(engine_client, DuplexOmni):
-            uvicorn_kwargs.setdefault("ws_per_message_deflate", False)
+            _configure_duplex_ws(uvicorn_kwargs)
+            _enable_direct_realtime(app, args, provider)
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
@@ -760,9 +821,9 @@ async def build_async_omni(
 
 
 def _should_serve_duplex(model: str, kwargs: dict[str, Any]) -> bool:
-    """Select the serving engine without changing the model's duplex capability."""
+    """Select the serving engine and forward any implicit process opt-in to DuplexOmni."""
     from vllm_omni.config.config_factory import StageConfigFactory
-    from vllm_omni.config.stage_config import _DEPLOY_DIR, resolve_deploy_yaml
+    from vllm_omni.config.stage_config import _DEPLOY_DIR, resolve_deploy_yaml, resolve_duplex_session
 
     pipeline_config = StageConfigFactory.get_pipeline_config(
         model=model,
@@ -784,11 +845,17 @@ def _should_serve_duplex(model: str, kwargs: dict[str, Any]) -> bool:
             deploy_path = _DEPLOY_DIR / deploy_path
 
     # Resolve base_config too, so the API and stage workers use the same mode.
-    session_mode = resolve_deploy_yaml(deploy_path).get(
-        "session_mode", getattr(pipeline_config, "default_session_mode", None)
-    )
+    deploy = resolve_deploy_yaml(deploy_path)
+    session_mode = deploy.get("session_mode", getattr(pipeline_config, "default_session_mode", None))
     if session_mode not in ("turn", "duplex"):
         raise ValueError("A duplex-capable model requires session_mode: turn or duplex in its deploy config")
+    if (
+        session_mode == "duplex"
+        and kwargs.get("deploy_config") is None
+        and kwargs.get("duplex_engine_backend_as_process") is None
+        and resolve_duplex_session(deploy).engine_backend_as_process
+    ):
+        kwargs["duplex_engine_backend_as_process"] = True
     return session_mode == "duplex"
 
 
@@ -860,15 +927,12 @@ async def build_async_omni_from_stage_config(
             kwargs.setdefault("log_stats", True)
         if client_config is not None:
             kwargs["client_config"] = client_config
-        backend_as_process = kwargs.pop("duplex_engine_backend_as_process", False)
         if _should_serve_duplex(model, kwargs):
-            if backend_as_process:
-                kwargs["duplex_engine_backend_as_process"] = True
             async_omni = DuplexOmni(model=model, **kwargs)
         else:
             if kwargs.get("duplex_collect_stats"):
                 raise ValueError("--duplex-collect-stats requires a session_mode: duplex deployment")
-            if backend_as_process:
+            if kwargs.pop("duplex_engine_backend_as_process", False):
                 raise ValueError("--duplex-engine-backend-as-process requires a session_mode: duplex deployment")
             async_omni = AsyncOmni(model=model, **kwargs)
 
@@ -878,7 +942,7 @@ async def build_async_omni_from_stage_config(
         yield async_omni
     finally:
         if async_omni:
-            if isinstance(async_omni, DuplexOmni) and backend_as_process:
+            if isinstance(async_omni, DuplexOmni) and getattr(async_omni, "session_only", False):
                 await async_omni.aclose()
             else:
                 async_omni.shutdown()
