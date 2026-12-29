@@ -970,7 +970,7 @@ def test_a_budget_cut_counts_the_work_it_waited_for(tmp_path, monkeypatch):
     """
     import benchmarks.agentic.bench as bench
 
-    monkeypatch.setattr(bench, "VllmOmniImageClient", _FakeClient)
+    monkeypatch.setattr(bench, "ImageClient", _FakeClient)
     code = main(
         [
             "--base-url", "http://fake", "--model", "m", "--dataset", "coloring_page",
@@ -1070,7 +1070,7 @@ def test_an_unscorable_image_fails_its_row_and_the_run_still_reports(tmp_path, m
     def broken(image, step):
         raise KeyError("boom")
 
-    monkeypatch.setattr(bench, "VllmOmniImageClient", _FakeClient)
+    monkeypatch.setattr(bench, "ImageClient", _FakeClient)
     monkeypatch.setitem(bench.SCORERS, "coloring_page", broken)
     args = ["--base-url", "http://fake", "--model", "m", "--dataset", "coloring_page", "--num-steps", "4"]
     assert main([*args, "--output-dir", str(tmp_path)]) == 0
@@ -1101,7 +1101,7 @@ def test_an_unreadable_source_fails_its_row_and_the_run_still_reports(tmp_path, 
 
     (tmp_path / "broken.png").write_bytes(b"not an image")
     data = write_jsonl(tmp_path, [{"id": "a", "category": "photo_edit", "prompt": "x", "source_image": "broken.png"}])
-    monkeypatch.setattr(bench, "VllmOmniImageClient", _FakeClient)
+    monkeypatch.setattr(bench, "ImageClient", _FakeClient)
     out_dir = tmp_path / "out"
     assert (
         main(["--base-url", "http://fake", "--model", "m", "--dataset", str(data), "--output-dir", str(out_dir)]) == 0
@@ -1125,8 +1125,9 @@ def test_non_integer_step_fields_are_a_counted_skip(tmp_path):
 
 
 def test_extra_generation_fields_reach_the_server_and_named_ones_win(monkeypatch):
-    """`extra` is shared with the other accuracy benchmarks: it must add fields, never replace named ones."""
+    """`extra` adds model-specific fields and never replaces named ones."""
     import benchmarks.accuracy.common as common
+    import benchmarks.agentic.client as agentic_client
 
     sent = {}
 
@@ -1143,8 +1144,8 @@ def test_extra_generation_fields_reach_the_server_and_named_ones_win(monkeypatch
         sent["json"], sent["data"] = json, data
         return Response()
 
-    monkeypatch.setattr(common.requests, "post", post)
-    client = common.VllmOmniImageClient("http://x")
+    monkeypatch.setattr(agentic_client.requests, "post", post)
+    client = agentic_client.ImageClient("http://x")
     extra = {"true_cfg_scale": 4.0, "num_inference_steps": 99}
     client.generate_text_to_image(model="m", prompt="p", width=8, height=8, num_inference_steps=6, extra=extra)
     assert sent["json"]["true_cfg_scale"] == 4.0 and sent["json"]["num_inference_steps"] == 6
@@ -1199,6 +1200,7 @@ def test_a_run_where_every_task_is_partial_still_prints_a_report():
 
 def test_form_fields_are_json_encoded(monkeypatch):
     import benchmarks.accuracy.common as common
+    import benchmarks.agentic.client as agentic_client
 
     sent = {}
 
@@ -1215,8 +1217,8 @@ def test_form_fields_are_json_encoded(monkeypatch):
         sent.update(data)
         return Response()
 
-    monkeypatch.setattr(common.requests, "post", post)
-    common.VllmOmniImageClient("http://x").generate_image_edit(
+    monkeypatch.setattr(agentic_client.requests, "post", post)
+    agentic_client.ImageClient("http://x").generate_image_edit(
         model="m", prompt="p", images=Image.new("RGB", (8, 8)), width=8, height=8,
         extra={"flag": True, "nothing": None, "text": "a b"},
     )  # fmt: skip

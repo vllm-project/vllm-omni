@@ -30,8 +30,9 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from benchmarks.accuracy.common import VllmOmniImageClient, ensure_dir, save_image, write_json
+from benchmarks.accuracy.common import ensure_dir, save_image, write_json
 from benchmarks.agentic import dataset
+from benchmarks.agentic.client import ImageClient
 from benchmarks.agentic.scorers import SCORERS
 from benchmarks.agentic.steps import SUBTYPES, Step, Trajectory
 
@@ -114,7 +115,7 @@ def _split_param(item: str, parser: argparse.ArgumentParser) -> tuple[str, str]:
 
 def run_trajectory(
     traj: Trajectory,
-    client: VllmOmniImageClient,
+    client: ImageClient,
     args: argparse.Namespace,
     out: Path,
 ) -> list[dict[str, Any]]:
@@ -137,7 +138,7 @@ def run_trajectory(
 
 
 def run_one(
-    client: VllmOmniImageClient,
+    client: ImageClient,
     args: argparse.Namespace,
     step: Step,
     out: Path,
@@ -725,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.output_dir) / f"{args.model.replace('/', '_')}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     )
     write_json(out / "steps.json", {"steps": [i.to_dict() for i in steps]})
-    client = VllmOmniImageClient(args.base_url, api_key=args.api_key, timeout=args.timeout)
+    client = ImageClient(args.base_url, api_key=args.api_key, timeout=args.timeout)
 
     results: list[dict[str, Any]] = []
     args.dataset_size = len(steps)

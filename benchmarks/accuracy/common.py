@@ -116,7 +116,6 @@ class VllmOmniImageClient:
         guidance_scale: float | None = None,
         seed: int | None = None,
         output_compression: int | None = None,
-        extra: dict[str, Any] | None = None,
     ) -> Image.Image:
         payload: dict[str, Any] = {
             "model": model,
@@ -132,8 +131,6 @@ class VllmOmniImageClient:
             payload["seed"] = seed
         if output_compression is not None:
             payload["output_compression"] = output_compression
-        for key, value in (extra or {}).items():
-            payload.setdefault(key, value)
 
         response = requests.post(
             build_openai_url(self.base_url, "/images/generations"),
@@ -160,7 +157,6 @@ class VllmOmniImageClient:
         bot_task: str | None = None,
         sys_type: str | None = None,
         system_prompt: str | None = None,
-        extra: dict[str, Any] | None = None,
     ) -> Image.Image:
         if not isinstance(images, list):
             images = [images]
@@ -186,8 +182,6 @@ class VllmOmniImageClient:
             data["sys_type"] = sys_type
         if system_prompt is not None:
             data["system_prompt"] = system_prompt
-        for key, value in (extra or {}).items():
-            data.setdefault(key, value if isinstance(value, str) else json.dumps(value))
 
         files = [
             (
