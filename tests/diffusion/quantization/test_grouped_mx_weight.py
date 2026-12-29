@@ -73,6 +73,22 @@ def test_grouped_w4a4_keeps_existing_linear_dispatch(platform):
     assert isinstance(method, mxfp4_config.NPUMxfp4OnlineLinearMethod)
     assert method.is_w4a8_fallback_layer
     layer.create_grouped_quant_method.assert_not_called()
+    group = GroupedLayer()
+    config.get_quant_method(group, "experts")
+    assert group.spec == GroupedMXWeightSpec("mxfp4")
+
+
+def test_matching_mxfp4_checkpoint_preserves_online_policy():
+    config = build_quant_config("mxfp4", ignored_layers=["skip"], w4a8_fallback_layers=["proj"])
+    assert resolve_quant_config_from_disk(config, {"quant_method": "mxfp4", "act_quant": "fp4"}) is config
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+def test_active_mxfp4_rejects_conflicting_checkpoint_activation(serialized):
+    config = build_quant_config("mxfp4")
+    disk = {"quant_method": "mxfp4", "act_quant": "fp8", "is_checkpoint_mxfp4_serialized": serialized}
+    with pytest.raises(ValueError, match="act_quant"):
+        resolve_quant_config_from_disk(config, disk)
 
 
 def test_grouped_mxfp8_keeps_existing_expert_dispatch(platform):

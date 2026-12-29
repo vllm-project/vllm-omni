@@ -621,6 +621,8 @@ def resolve_quant_config_from_disk(
         if hasattr(quant_config, policy):
             qc_kwargs[policy] = list(getattr(quant_config, policy))
     if active_method == "mxfp4" and hasattr(quant_config, "mxfp4_recipe"):
+        if qc_kwargs.get("act_quant", "fp4") != "fp4":
+            raise ValueError("MXFP4 requires act_quant='fp4'")
         recipe = quant_config.mxfp4_recipe
         disk_recipe = qc_kwargs.get("mxfp4_recipe", recipe)
         if disk_recipe != recipe:

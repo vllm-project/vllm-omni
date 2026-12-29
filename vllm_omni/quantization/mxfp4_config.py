@@ -286,7 +286,7 @@ class DiffusionMXFP4Config(QuantizationConfig):
         if (
             self.mxfp4_recipe != "default"
             or self.w4a8_fallback_steps
-            or self.w4a8_fallback_layers
+            or prefix in self.w4a8_fallback_layers
             or self.require_smooth_scale
         ):
             raise NotImplementedError("Grouped W4A4 does not support C7, fallback policies or Smooth scales")
