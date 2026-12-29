@@ -29,6 +29,7 @@ from .plan_resolver import (
 from .sequential_backend import (
     ModelLevelOffloadBackend,
     apply_sequential_offload,
+    has_sequential_offload_hook,
     remove_sequential_offload,
     sequential_offload_component,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "BoundedAllocatorCache",
     "PinnedModuleStager",
     "apply_sequential_offload",
+    "has_sequential_offload_hook",
     "remove_sequential_offload",
     "sequential_offload_component",
     "apply_distributed_block_hook",

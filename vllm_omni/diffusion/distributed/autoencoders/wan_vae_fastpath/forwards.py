@@ -100,6 +100,8 @@ class FastPathConfig:
     # Single-frame ``Conv2d`` causal convs under channels_last: keep the output channels-last for the next consumer
     # (decoder), or return it contiguous (encoder, whose strided downsample convs are slower on channels-last input).
     keep_channels_last: bool = True
+    single_frame_conv2d: bool = False
+    implicit_spatial_padding: bool = False
     channels_first_tail: bool = False
     fuse_conv_residual: bool = False
     channels_first_activations: bool = False
@@ -236,6 +238,40 @@ def _norm_act(
 
 def causal_conv_forward(self: WanCausalConv3d, x: torch.Tensor, cache_x: torch.Tensor | None = None) -> torch.Tensor:
     padding = self._padding
+    cfg = getattr(self, CFG_ATTR, None)
+    if (
+        cfg is not None
+        and (cfg.single_frame_conv2d or cfg.implicit_spatial_padding)
+        and x.ndim == 5
+        and x.dtype in _NORM_DTYPES
+        and self.padding_mode == "zeros"
+        and self.padding == (0, 0, 0)
+    ):
+        left, right, top, bottom, history, end = padding
+        if (
+            cfg.single_frame_conv2d
+            and cache_x is None
+            and x.shape[2] == 1
+            and self.stride[0] == self.dilation[0] == 1
+            and (history, end) == (self.kernel_size[0] - 1, 0)
+        ):
+            return _current_frame_conv2d(self, x, self.bias, channels_last=False)
+        if (
+            cfg.implicit_spatial_padding
+            and left == right
+            and top == bottom
+            and (left or top)
+            and not end
+            and self.stride == self.dilation == (1, 1, 1)
+            and (cache_x is None or cache_x.shape[2] <= history)
+        ):
+            if cache_x is not None and history:
+                x = torch.cat((cache_x.to(x.device), x), dim=2)
+                history -= cache_x.shape[2]
+            if history:
+                x = F.pad(x, (0, 0, 0, 0, history, 0))
+            candidate, _, _ = _spatial_padding_forms(self, self.bias)
+            return candidate(x, self.weight)
     if not any(padding):
         # 1x1x1 convolutions: upstream still runs ``F.pad(x, [0] * 6)``, a full
         # fill + copy. Skipping it is the identity.
@@ -656,6 +692,21 @@ def _conv_verdict_key(conv: nn.Module, x: torch.Tensor, cache_frames: int) -> tu
     )
 
 
+def _current_frame_conv2d(
+    conv: WanCausalConv3d, x: torch.Tensor, bias: torch.Tensor | None, *, channels_last: bool
+) -> torch.Tensor:
+    weight = conv.weight[:, :, -1]
+    image = x[:, :, 0]
+    if channels_last:
+        weight = weight.contiguous(memory_format=torch.channels_last)
+        image = image.contiguous(memory_format=torch.channels_last)
+        padding = (conv._padding[2], conv._padding[0])
+    else:
+        image = F.pad(image, conv._padding[:4])
+        padding = (0, 0)
+    return F.conv2d(image, weight, bias, conv.stride[1:], padding, conv.dilation[1:], conv.groups).unsqueeze(2)
+
+
 def _first_frame_conv2d(
     conv: WanCausalConv3d,
     x: torch.Tensor,
@@ -695,10 +746,7 @@ def _first_frame_conv2d(
         _, next_cache = pair
     # Materialize only the current weight slice; retaining a packed copy could
     # become stale after weight loading or keep offloaded weights on the GPU.
-    weight = conv.weight[:, :, 2].contiguous(memory_format=torch.channels_last)
-    image = x[:, :, 0].contiguous(memory_format=torch.channels_last)
-    out = F.conv2d(image, weight, bias, padding=(conv._padding[2], conv._padding[0]))
-    return out.unsqueeze(2), next_cache
+    return _current_frame_conv2d(conv, x, bias, channels_last=True), next_cache
 
 
 def _run_cached_causal_conv(
