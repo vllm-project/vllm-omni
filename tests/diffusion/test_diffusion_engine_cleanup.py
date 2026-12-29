@@ -475,6 +475,50 @@ async def test_nonterminal_failure_releases_stream_before_error_delivery(mocker)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["aclose", "cancelled"])
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_step_streaming_early_exit_closes_inner_stream(signal: str, close_fails: bool) -> None:
+    engine = _make_engine()
+    request = _make_request(f"early-{signal}-{close_fails}")
+    queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    close_error = RuntimeError("close failed")
+    formatted = SimpleNamespace(metrics={})
+    engine._check_and_start_background_loop = AsyncMock()
+    engine.postprocess_output = Mock(return_value=[formatted])
+
+    def admit(req):
+        engine._out_streams[req.request_id] = queue
+        engine._unclaimed_async_outputs[queue] = {"aid-early"}
+        queue.put_nowait(DiffusionOutput(finished=False))
+        return req.request_id
+
+    engine._add_prepared_request = Mock(side_effect=admit)
+    if close_fails:
+        engine.executor.drop_output.side_effect = close_error
+    stream = engine.step_streaming(request)
+    assert await anext(stream) == [formatted]
+
+    if signal == "aclose":
+        if close_fails:
+            with pytest.raises(RuntimeError, match="close failed") as caught:
+                await stream.aclose()
+            assert caught.value is close_error
+            assert caught.value.__cause__ is None
+        else:
+            assert await stream.aclose() is None
+    else:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await stream.athrow(asyncio.CancelledError())
+        assert caught.value.__cause__ is (close_error if close_fails else None)
+
+    engine.executor.drop_output.assert_called_once_with("aid-early")
+    assert request.request_id not in engine._out_streams
+    assert not engine._unclaimed_async_outputs
+    if not close_fails:
+        assert engine.abort_queue.get_nowait() == request.request_id
+
+
+@pytest.mark.asyncio
 async def test_real_stream_records_output_wait_and_excludes_it_from_execution() -> None:
     engine = _make_engine()
     engine.main_loop = None
