@@ -44,8 +44,6 @@ if TYPE_CHECKING:
     from PIL import Image
     from torch import nn
 
-    from .incremental_fbank import ShadowFbank
-
 logger = init_logger(__name__)
 
 _MINICPMO45_SPECIAL_TOKEN_FIELDS = MiniCPMO45DuplexPolicy.SPECIAL_TOKEN_FIELDS
@@ -455,7 +453,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         # All speculative entries share the append identity. Cleanup can
         # occur after on_requests_finished has already removed the session.
         self._shadow_vision_cache: dict[_AppendKey, tuple[tuple[object, ...], list[Any]]] = {}
-        self._shadow_fbank_cache: dict[_AppendKey, ShadowFbank] = {}
         self._shadow_audio_cache: dict[_AppendKey, tuple[str | bytes, NDArray[np.float32]]] = {}
         self._shadow_generation = 0
         self.thinker = getattr(stage_model, "thinker", None) or getattr(stage_model, "model", None) or stage_model
@@ -1230,9 +1227,12 @@ class MiniCPMO45Stage0DuplexRuntime:
             deferred_idxs = [
                 i for i, req in enumerate(requests) if req.batch_feature is None and req.fbank_args is not None
             ]
+            fbank_on_audio_stream = False
             if deferred_idxs:
                 args = [requests[i].fbank_args for i in deferred_idxs]
                 if getattr(self, "_incremental_fbank", False):
+                    from contextlib import nullcontext
+
                     import torch
                     from transformers.feature_extraction_utils import BatchFeature
 
@@ -1241,27 +1241,18 @@ class MiniCPMO45Stage0DuplexRuntime:
                     )
 
                     batch_items = [(getattr(arg[2], "_streaming_mel_processor", None), arg[0]) for arg in args]
-                    shadow_cache = {}
-                    if getattr(self, "_shadow_fbank_cache", None):
-                        with self._early_vision_frames_lock:
-                            for i, (proc, _) in zip(deferred_idxs, batch_items, strict=True):
-                                state = requests[i].state
-                                if state is not None and state.attempted_append_identity is not None:
-                                    key = (state.session_id, *state.attempted_append_identity)
-                                    cached = self._shadow_fbank_cache.pop(key, None)
-                                    if cached is not None:
-                                        shadow_cache[id(proc)] = cached
                     dev = getattr(self, "device", None)
-                    fbank_dev = None if (has_vision or dev is None) else torch.device(dev)
+                    fbank_dev = None if dev is None else torch.device(dev)
                     apm = getattr(getattr(self, "thinker", None), "apm", None)
                     conv1 = getattr(apm, "conv1", None)
                     mel_dtype = conv1.weight.dtype if (fbank_dev is not None and hasattr(conv1, "weight")) else None
-                    batched_out = process_incremental_fbank_cpu_batch(
-                        batch_items,
-                        shadow_cache=shadow_cache,
-                        device=fbank_dev,
-                        out_dtype=mel_dtype,
-                    )
+                    fbank_on_audio_stream = streams is not None and fbank_dev is not None and fbank_dev.type == "cuda"
+                    with streams[0] if fbank_on_audio_stream else nullcontext():
+                        batched_out = process_incremental_fbank_cpu_batch(
+                            batch_items,
+                            device=fbank_dev,
+                            out_dtype=mel_dtype,
+                        )
                     len_cache = getattr(self, "_cached_frame_len_tensors", None)
                     if not isinstance(len_cache, dict):
                         len_cache = {}
@@ -1294,6 +1285,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                     for i, arg in zip(deferred_idxs, args, strict=True):
                         bf = self._streaming_audio_feature(*arg)
                         requests[i] = _MiniCPMO45AudioEncodeRequest(bf, requests[i].state)
+            self._fbank_on_audio_stream = fbank_on_audio_stream
             try:
                 embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
             except EncoderRequestError as exc:
@@ -1301,6 +1293,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                     assert request.state is not None
                     request.state.encoder_error = str(exc)
                 embeds = [None] * len(requests)
+            finally:
+                self._fbank_on_audio_stream = False
             # Only the first unit in an append carries the camera frames.
             streams = None
             for (index, _), embed in zip(round_, embeds, strict=True):
@@ -2578,6 +2572,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 else None
             )
             if chunk is None:
+                if getattr(self, "_fbank_on_audio_stream", False) and streams is not None:
+                    streams[1].wait_stream(streams[0])
                 results[index] = self._stage_audio_embeddings(request.batch_feature, state=request.state)
             else:
                 batched.append((index, request, chunk))
@@ -2596,7 +2592,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             if encoder is not None and (not native_cache or len(group) == 2):
                 chunks = [chunk for _, _, chunk in group]
                 try:
-                    if streams is not None and all(chunk.features.device.type == "cpu" for chunk in chunks):
+                    if streams is not None and (
+                        getattr(self, "_fbank_on_audio_stream", False)
+                        or all(chunk.features.device.type == "cpu" for chunk in chunks)
+                    ):
                         audio_stream, owner = streams
                         try:
                             with audio_stream:
@@ -3370,7 +3369,6 @@ class MiniCPMO45Stage0DuplexRuntime:
             for cache in (
                 getattr(self, "_shadow_vision_cache", {}),
                 getattr(self, "_shadow_audio_cache", {}),
-                getattr(self, "_shadow_fbank_cache", {}),
             ):
                 for key in list(cache):
                     if session_ids is None or key[0] in session_ids:
@@ -3441,11 +3439,8 @@ class MiniCPMO45Stage0DuplexRuntime:
             generation = getattr(self, "_shadow_generation", 0)
             vision_cache = self._shadow_vision_cache.copy()
             audio_cache = self._shadow_audio_cache.copy()
-            fbank_cache = self._shadow_fbank_cache.copy()
         vision_jobs: list[tuple[_AppendKey, tuple[object, ...]]] = []
         audio = {}
-        items = []
-        keys = {}
         for duplex in duplexes[:_MAX_SHADOW_APPENDS]:
             key = self._vision_prefetch_key(duplex)
             payload = duplex.get("payload")
@@ -3478,12 +3473,6 @@ class MiniCPMO45Stage0DuplexRuntime:
             except ValueError:
                 continue
             audio[key] = (raw, wav)
-            size = self._streaming_chunk_size(processor)
-            carry = state.audio_buffer
-            if size > 0 and len(wav) and len(carry) + len(wav) >= size:
-                chunk = np.concatenate((carry[:size], wav[: max(0, size - len(carry))])) if len(carry) else wav[:size]
-                items.append((proc, chunk))
-                keys[id(proc)] = key
 
         vision = {}
         if vision_jobs:
@@ -3503,33 +3492,12 @@ class MiniCPMO45Stage0DuplexRuntime:
                     vision[key] = (frames, result)
             self._pack_shadow_vision_pinned(vision, pool=pool)
 
-        fbank = {}
-        # Shadow fbank is only consumed by batched stage_prefill_batch (len >= 2);
-        # single-session appends run _streaming_audio_feature directly, and
-        # audio-only CUDA batches run GPU fbank without shadow_cache.
-        has_any_vision = any(
-            isinstance(d.get("payload"), dict) and bool(d["payload"].get("video_frames"))
-            for d in duplexes[:_MAX_SHADOW_APPENDS]
-        )
-        dev = getattr(self, "device", None)
-        is_cuda_dev = dev is not None and str(dev).startswith("cuda")
-        if items and ((len(items) >= 2 and has_any_vision) or not is_cuda_dev):
-            from .incremental_fbank import precompute_incremental_fbank_shadow_batch
-
-            existing = {pid: fbank_cache[key] for pid, key in keys.items() if key in fbank_cache}
-            computed = precompute_incremental_fbank_shadow_batch(items, existing=existing)
-            fbank = {keys[pid]: entry for pid, entry in computed.items()}
-
         with self._early_vision_frames_lock:
             if generation != getattr(self, "_shadow_generation", 0):
                 return
-            for key in keys.values():
-                if key not in fbank and self._shadow_fbank_cache.get(key) is fbank_cache.get(key):
-                    self._shadow_fbank_cache.pop(key, None)
             for cache, additions in (
                 (self._shadow_vision_cache, vision),
                 (self._shadow_audio_cache, audio),
-                (self._shadow_fbank_cache, fbank),
             ):
                 cache.update(additions)
                 while len(cache) > _MAX_SHADOW_APPENDS:

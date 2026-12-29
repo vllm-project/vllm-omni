@@ -43,16 +43,12 @@ def test_minicpmo55_tts2code2wav_exports_update_streaming_prompt_for_condition()
 
 
 @pytest.mark.cpu
-def test_shm_resolve_ref_blob_rejects_bool_numel_and_corrupt_atomic_raises() -> None:
-    """SHM ref blobs must reject bool numel and corrupt unlinked atomic payloads must raise."""
+def test_shm_corrupt_atomic_raises() -> None:
+    """Corrupt unlinked atomic SHM payloads must raise PermanentTransferError."""
     with tempfile.TemporaryDirectory() as tmpdir:
         conn = SharedMemoryConnector({})
         conn._atomic_dir = tmpdir
         try:
-            ref = {conn._SHM_BLOB_MARKER: "a" * 64, "kind": "f32_1d", "numel": True}
-            with pytest.raises(ValueError, match="Invalid SHM blob metadata"):
-                conn._resolve_ref_blob({"codes": {"ref": ref}})
-
             conn.shm_directory = tmpdir
             bad_key = "corrupt_key"
             bad_path = os.path.join(tmpdir, conn._shm_name(bad_key))
@@ -64,7 +60,6 @@ def test_shm_resolve_ref_blob_rejects_bool_numel_and_corrupt_atomic_raises() -> 
             assert not os.path.exists(bad_path)
         finally:
             conn.close()
-            assert len(conn._published_blobs) == 0
 
 
 @pytest.mark.cpu

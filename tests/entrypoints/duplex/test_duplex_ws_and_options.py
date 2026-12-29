@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,34 +25,6 @@ def test_duplex_ws_selection():
         options = {"ws": explicit}
         _configure_duplex_ws(options)
         assert options["ws"] == explicit
-
-
-def test_minicpmo55_options_cache_isolation():
-    from vllm_omni.engine.duplex.config import DuplexSessionConfig
-    from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
-    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import (
-        _apply_options,
-        _options_cache_key,
-        _parse_options_bundle,
-    )
-
-    cfg = DuplexSessionConfig(model="m", temperature=0.0, extra_body={"sliding_window_mode": "off"})
-    opts1, full1, samp1 = _parse_options_bundle(cfg, {"slot_protocol": True})
-    rt1 = _apply_options({"duplex_window_config": {}}, opts1, full_dump=full1, sampling_dump=samp1)
-    rt1["duplex_stage_sampling_params"]["0"]["temperature"] = 99.0
-    full1["temperature"] = 23.0
-    samp1.clear()
-    opts2, full2, samp2 = _parse_options_bundle(cfg, {"slot_protocol": True})
-    rt2 = _apply_options({"duplex_window_config": {}}, opts2, full_dump=full2, sampling_dump=samp2)
-    assert rt2["duplex_stage_sampling_params"]["0"]["temperature"] == full2["temperature"] == 0.0
-    assert _options_cache_key({"top_k": True}) != _options_cache_key({"top_k": 1})
-    assert _options_cache_key({"top_k": []}) is None
-    opts3, _, _ = _parse_options_bundle(cfg, {"slot_protocol": False})
-    assert not opts3.slot_protocol
-    negzero = DuplexSessionConfig(model="m", temperature=-0.0)
-    assert math.copysign(1, _parse_options_bundle(negzero, {"slot_protocol": True})[0].temperature) < 0
-    with pytest.raises(DuplexRuntimeConfigError):
-        _parse_options_bundle(DuplexSessionConfig(temperature=float("nan")), {})
 
 
 @pytest.mark.asyncio

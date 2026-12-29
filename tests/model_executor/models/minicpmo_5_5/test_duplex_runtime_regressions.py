@@ -8,18 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import _same_float32_bytes
-
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-def test_same_float32_bytes_native_memoryview_semantics() -> None:
-    a = np.array([0.0, np.nan, 1.5], dtype=np.float32)
-    b = np.array([0.0, np.nan, 1.5], dtype=np.float32)
-    neg_zero = np.array([-0.0, np.nan, 1.5], dtype=np.float32)
-    assert _same_float32_bytes(a, b) is True
-    assert _same_float32_bytes(a, neg_zero) is False
-    assert _same_float32_bytes(a[::2], b[::2]) is True
 
 
 def test_stage0_ref_audio_cache_honors_explicit_false_and_bundled_only_default(monkeypatch) -> None:

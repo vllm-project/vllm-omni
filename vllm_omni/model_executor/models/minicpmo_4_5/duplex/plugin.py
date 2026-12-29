@@ -839,10 +839,6 @@ def _apply_first_append_context_tokens(
     )
 
 
-def _copy_context_tokens_entry(entry: Mapping[str, object]) -> dict[str, object]:
-    return {k: list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v for k, v in entry.items()}
-
-
 def _model_vision_tile_pixels(model_config: ModelConfig | None) -> int | None:
     """Area of one normalization tile, as the processor that does the slicing sees it."""
     model_path = getattr(model_config, "model", None)
@@ -930,8 +926,6 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             OrderedDict()
         )
         self._default_ref_encoded_inflight: dict[tuple[bytes, tuple[int, ...], int], _ReferenceFlight] = {}
-        # Bounded per-instance cache of tokenizer static context fields.
-        self._context_tokens_cache: OrderedDict[tuple[object, ...], tuple[object, dict[str, object]]] = OrderedDict()
 
     def warm_startup(self, model_config: ModelConfig | None) -> None:
         """Eagerly load the shared tokenizer before client admission."""
@@ -1321,30 +1315,6 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         ref_sample_count: int | None,
     ) -> None:
         """Budget the model-specific session template using the normalized reference length."""
-        ctx_cache = self._context_tokens_cache
-        backend = getattr(tokenizer, "backend_tokenizer", None)
-        cacheable = (
-            tokenizer is not None
-            and (config.instructions is None or isinstance(config.instructions, str))
-            and (initial_user_text is None or isinstance(initial_user_text, str))
-        )
-        stage0_params = _stage_config_value(runtime, "duplex_stage_sampling_params", 0)
-        ctx_key = (
-            id(tokenizer),
-            config.instructions,
-            initial_user_text,
-            ref_sample_count,
-            tuple(stage0_params.get("stop_token_ids", ())) if isinstance(stage0_params, dict) else (),
-            runtime.get("duplex_scheduler_token_id"),
-            _coerce_int(getattr(tokenizer, "eos_token_id", None)),
-            tuple(getattr(tokenizer, "all_special_ids", ()) or ()),
-            frozenset(backend.get_added_tokens_decoder().items()) if isinstance(backend, Tokenizer) else None,
-        )
-        cached = ctx_cache.get(ctx_key) if cacheable else None
-        if cached is not None and cached[0] is tokenizer:
-            ctx_cache.move_to_end(ctx_key)
-            runtime.update(_copy_context_tokens_entry(cached[1]))
-            return
         context: dict[str, object] = {}
         if "ref_audio_data" in runtime:
             context["ref_audio_data"] = runtime["ref_audio_data"]
@@ -1357,10 +1327,6 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         )
         context.pop("ref_audio_data", None)
         runtime.update(context)
-        if cacheable and "duplex_window_special_token_ids" in context:
-            ctx_cache[ctx_key] = (tokenizer, _copy_context_tokens_entry(context))
-            if len(ctx_cache) > 64:
-                ctx_cache.popitem(last=False)
 
     async def _single_flight_ref_cache(
         self,

@@ -333,7 +333,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             and getattr(self.enqueue_outputs, "__func__", None) is OmniRunnerDataPlane.enqueue_outputs
             and getattr(self, "_native_complete_lock", None) is not None
             and hasattr(self, "_native_output_queue")
-            and (not self._can_send or self._is_direct_local_shm_connector())
+            and not self._can_send
         ):
             self._raise_output_error()
             if self._native_output_closed:

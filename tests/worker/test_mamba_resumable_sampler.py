@@ -1,126 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Phase 43B tests: invariant all-ones Mamba accepted-token skip & resumable sampler fast skip."""
+"""Tests for invariant all-ones Mamba accepted-token skip."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
 
-import numpy as np
 import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
 
 pytestmark = [pytest.mark.core_model]
-
-
-def _make_fake_sampler_env(monkeypatch, n: int = 4):
-    from vllm.v1.worker.gpu.sample.sampler import Sampler
-
-    import vllm_omni.worker.omni_model_runner as runner_module
-
-    class FakeLogitBiasState:
-        def __init__(self) -> None:
-            self.min_lens = SimpleNamespace(np=np.zeros(n, dtype=np.int32), copy_to_uva=Mock())
-            self.num_stop_token_ids = SimpleNamespace(np=np.zeros(n, dtype=np.int32))
-
-    monkeypatch.setattr(runner_module, "LogitBiasState", FakeLogitBiasState)
-
-    def make_base():
-        base = object.__new__(Sampler)
-        base.trace_replay_state = None
-        base.penalties_state = SimpleNamespace(use_penalty=np.zeros(n, dtype=bool))
-        base.sampling_states = SimpleNamespace(
-            seeds=SimpleNamespace(np=np.zeros(n, dtype=np.int64), copy_to_uva=Mock())
-        )
-        base.logits_processors = [FakeLogitBiasState()]
-        base.needs_logits_processing = np.zeros(n, dtype=bool)
-        base.return_sampling_mask = False
-        return base
-
-    return runner_module, make_base
-
-
-@pytest.mark.cpu
-def test_resumable_sampler_skip_handles_omni_delegation_and_neutralized_duplex(monkeypatch) -> None:
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
-    from vllm_omni.worker.omni_sampler import OmniSampler
-
-    runner_module, make_base = _make_fake_sampler_env(monkeypatch, 4)
-
-    # OmniSampler has no class-level add_request; lifecycle delegation is via
-    # __getattr__ and must not make the fast-path type check raise or reject it.
-    plain_base = make_base()
-    plain_base.add_request = Mock()
-    plain = OmniSampler(plain_base)
-    runner = object.__new__(runner_module.OmniGPUModelRunner)
-    runner.sampler = plain
-    runner.model = SimpleNamespace()
-    runner._resumable_sampler_min_lens_dirty = False
-    params = SimpleNamespace(seed=123, min_tokens=0)
-    plain.logits_processors[0].num_stop_token_ids.np[0] = 1
-    assert runner._try_skip_resumable_sampler_admission(0, 7, params) is True
-    plain_base.add_request.assert_not_called()
-    assert plain.logits_processors[0].min_lens.np[0] == 7
-    assert runner._resumable_sampler_min_lens_dirty is True
-
-    # A native duplex admission with non-neutral penalties already leaves the
-    # base state penalty-neutralized while preserving logits processing. The
-    # resumable append may skip the custom MiniCPM add_request in this state.
-    duplex_base = make_base()
-
-    def record_base_admission(req_idx, sampling_params):
-        duplex_base.penalties_state.use_penalty[req_idx] = bool(
-            sampling_params.repetition_penalty != 1.0
-            or sampling_params.frequency_penalty != 0.0
-            or sampling_params.presence_penalty != 0.0
-        )
-
-    duplex_base.add_request = Mock(side_effect=record_base_admission)
-    model = SimpleNamespace(
-        model_stage="llm",
-        vllm_config=SimpleNamespace(speculative_config=None),
-        _minicpmo45_native_duplex_token_ids=lambda: {"unit_token_id": 10},
-    )
-    duplex = MiniCPMO45DuplexSampler(duplex_base, model)
-    duplex_params = SimpleNamespace(
-        seed=123,
-        min_tokens=0,
-        repetition_penalty=1.05,
-        frequency_penalty=0.2,
-        presence_penalty=0.1,
-        logprobs=None,
-        logprob_token_ids=None,
-    )
-    duplex.mark_native_duplex_slot(0, True)
-    duplex.add_request(0, duplex_params)
-    assert not duplex_base.penalties_state.use_penalty[0]
-    assert duplex_base.needs_logits_processing[0]
-    duplex_base.add_request.reset_mock()
-
-    runner.sampler = duplex
-    runner.model = model
-    assert runner._try_skip_resumable_sampler_admission(0, 8, duplex_params) is True
-    duplex_base.add_request.assert_not_called()
-    assert not duplex_base.penalties_state.use_penalty[0]
-    assert duplex_base.needs_logits_processing[0]
-
-
-@pytest.mark.cpu
-def test_resumable_sampler_skip_rejects_min_tokens_and_active_penalty(monkeypatch) -> None:
-    from vllm_omni.worker.omni_sampler import OmniSampler
-
-    runner_module, make_base = _make_fake_sampler_env(monkeypatch, 2)
-    base = make_base()
-    runner = object.__new__(runner_module.OmniGPUModelRunner)
-    runner.sampler = OmniSampler(base)
-    runner.model = SimpleNamespace()
-
-    assert runner._try_skip_resumable_sampler_admission(0, 4, SimpleNamespace(seed=1, min_tokens=1)) is False
-    base.penalties_state.use_penalty[0] = True
-    assert runner._try_skip_resumable_sampler_admission(0, 4, SimpleNamespace(seed=1, min_tokens=0)) is False
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)

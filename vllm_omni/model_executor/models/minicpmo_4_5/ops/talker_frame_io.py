@@ -202,10 +202,6 @@ def warmup_frame_io(
         lengths = torch.ones_like(positions, dtype=torch.int32)
         outputs = tuple(value.new_empty((rows,)) for value in (positions, positions, lengths))
         _upload_group(cursor, (positions, positions, lengths), outputs)
-        emb_w = torch.zeros((4, hidden_size), dtype=dtype, device=device)
-        out_emb = torch.empty((rows, hidden_size), dtype=dtype, device=device)
-        tok_ids = torch.zeros((rows,), dtype=torch.long, device=device)
-        _select_frame_and_embed_group(0, (positions, positions, lengths), outputs, tok_ids, emb_w, out_emb)
         if state.rng_state is not None and torch.version.hip is None:
             from vllm_omni.model_executor.models.minicpmo_4_5.ops.codec_nucleus import fused_softmax_philox_draw
 
@@ -222,82 +218,3 @@ def warmup_frame_io(
             hidden.new_empty((rows, frames, hidden_size)),
             stop.new_empty((rows, frames, 2)),
         )
-
-
-def _select_frame_and_embed_group(
-    frame: int,
-    step_inputs,
-    step_outputs,
-    tokens: torch.Tensor,
-    emb_weight: torch.Tensor,
-    out_embeds: torch.Tensor,
-) -> None:
-    positions, slots, lengths = step_inputs
-    out_positions, out_slots, out_lengths = step_outputs
-    rows = int(positions.size(0))
-    hidden_size = int(out_embeds.shape[1])
-    block_d = 256
-    with torch.accelerator.device_index(positions.device.index):
-        _select_frame_meta_kernel[(rows, triton.cdiv(hidden_size, block_d))](
-            positions,
-            positions,
-            slots,
-            lengths,
-            out_positions,
-            out_slots,
-            out_lengths,
-            tokens,
-            emb_weight,
-            out_embeds,
-            int(frame),
-            *positions.stride(),
-            *slots.stride(),
-            *lengths.stride(),
-            out_positions.stride(0),
-            out_slots.stride(0),
-            out_lengths.stride(0),
-            emb_stride=emb_weight.stride(0),
-            out_emb_stride=out_embeds.stride(0),
-            hidden_size=hidden_size,
-            block_d=block_d,
-            use_cursor=False,
-            do_embed=True,
-            num_warps=4,
-        )
-
-
-def select_frame_and_embed(
-    narrow: CUDANarrowStep,
-    frame: int,
-    tokens: torch.Tensor,
-    emb_weight: torch.Tensor,
-) -> bool:
-    """Fuse select(frame) + emb_code0(tokens) -> inputs_embeds into 1 Triton kernel (0-ULP)."""
-    if (
-        not narrow.positions.is_cuda
-        or torch.version.hip is not None
-        or not tokens.is_cuda
-        or not tokens.is_contiguous()
-        or tokens.ndim != 1
-        or int(tokens.shape[0]) != narrow.rows
-        or not emb_weight.is_cuda
-        or emb_weight.ndim != 2
-        or emb_weight.stride(1) != 1
-        or emb_weight.dtype != narrow.inputs_embeds.dtype
-        or int(emb_weight.shape[1]) != int(narrow.inputs_embeds.shape[1])
-        or narrow.inputs_embeds.stride(1) != 1
-    ):
-        return False
-    bindings = narrow._unique_step_bindings
-    if bindings is not None and len(bindings) == 1:
-        _, metadata, slots, lengths = bindings[0]
-        _select_frame_and_embed_group(
-            frame,
-            (narrow.step_positions, slots, lengths),
-            (narrow.positions, metadata.slot_mapping, metadata.seq_lens),
-            tokens,
-            emb_weight,
-            narrow.inputs_embeds,
-        )
-        return True
-    return False

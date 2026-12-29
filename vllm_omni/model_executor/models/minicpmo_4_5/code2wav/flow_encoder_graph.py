@@ -66,51 +66,6 @@ def _supports_out_buffers(fn: Callable[..., Any]) -> bool:
     return all(name in params and params[name].kind in keyword_kinds for name in ("new_cnn_out", "new_att_out"))
 
 
-def _contiguous_sibling_view(
-    rows: Sequence[torch.Tensor],
-    dim: int,
-    target_shape: tuple[int, ...],
-) -> torch.Tensor | None:
-    """Return a zero-copy contiguous view when ``rows`` are consecutive dim-slices of one tensor."""
-    count = len(rows)
-    if count <= 1:
-        return None
-    first = rows[0]
-    ndim = first.ndim
-    if ndim != len(target_shape) or not -ndim <= dim < ndim or any(sz <= 0 for sz in target_shape):
-        return None
-    row_shape = list(target_shape)
-    row_shape[dim] = 1
-    if target_shape[dim] != count or first.shape != tuple(row_shape):
-        return None
-    # Expected row-major contiguous strides of target_shape.
-    expected = [1] * ndim
-    for axis in range(ndim - 2, -1, -1):
-        expected[axis] = expected[axis + 1] * int(target_shape[axis + 1])
-    exp_strides = tuple(expected)
-    if first.stride() != exp_strides:
-        return None
-    storage = first.untyped_storage()
-    base_ptr = storage.data_ptr()
-    off0 = first.storage_offset()
-    step = exp_strides[dim]
-    for i in range(1, count):
-        t = rows[i]
-        if (
-            t.shape != first.shape
-            or t.dtype != first.dtype
-            or t.device != first.device
-            or t.untyped_storage().data_ptr() != base_ptr
-            or t.stride() != exp_strides
-            or t.storage_offset() != off0 + i * step
-        ):
-            return None
-    max_elem = off0 + sum((int(sz) - 1) * st for sz, st in zip(target_shape, exp_strides, strict=True))
-    if max_elem >= storage.nbytes() // first.element_size():
-        return None
-    return torch.as_strided(first, target_shape, exp_strides, off0)
-
-
 def _precision_state() -> tuple[object, ...]:
     """The matmul/conv precision flags a captured graph's kernels were chosen under."""
     return (
@@ -165,12 +120,6 @@ class TerminalFlowGraph:
             device, self.amp, lambda: body(*args, terminal_only=True)
         )
         self.held = tuple(position_tables())
-        if device.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing():
-            from vllm_omni.utils.device_copy import DeviceStager
-
-            stager = self._meta_stager = DeviceStager(dtype=torch.int64, slots=32, group=8, capacity=256)
-            for _ in range(stager._slots):
-                stager([0], device)
 
     def compatible(self):
         return (
@@ -201,52 +150,26 @@ class TerminalFlowGraph:
         )
 
     def run(self, tokens, states, rows):
-        from vllm_omni.utils.device_copy import DeviceStager, index_to_device
+        from vllm_omni.utils.device_copy import index_to_device
 
-        count = len(rows)
-        if not count:
+        if not rows:
             return []
-        dev = self.tokens.device
-        row_tokens = [tokens[idx] for idx in rows]
-        lengths = [int(tok.numel()) for tok in row_tokens]
-        caches = [states[idx].flow_cache["conformer_att_cache"] for idx in rows]
-        offsets = [self.history - int(c.shape[3]) for c in caches]
-
-        if count >= 2 and len(set(lengths)) == 1:
-            self.tokens[:count, : lengths[0]].copy_(torch.stack(row_tokens, dim=0))
-        else:
-            for dst, (tok, n_tok) in enumerate(zip(row_tokens, lengths, strict=True)):
-                self.tokens[dst, :n_tok].copy_(tok)
-
-        if count >= 2:
-            self.cnn[:count].copy_(torch.cat([states[idx].flow_cache["conformer_cnn_cache"] for idx in rows], dim=0))
-        else:
-            self.cnn[0].copy_(states[rows[0]].flow_cache["conformer_cnn_cache"][0])
-
-        if count >= 2 and not any(offsets):
-            hist_half = self.history // 2
-            self.low[:, :count].copy_(torch.cat([c[: self.split, :, :, :hist_half] for c in caches], dim=1))
-            self.high[:, :count].copy_(torch.cat([c[self.split :] for c in caches], dim=1))
-        else:
-            for dst, (cache, off) in enumerate(zip(caches, offsets, strict=True)):
-                n = self.history - off
-                self.low[:, dst, :, off // 2 :].copy_(cache[: self.split, 0, :, : n // 2])
-                self.high[:, dst, :, off:].copy_(cache[self.split :, 0])
-
-        if dev.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing():
-            stager = getattr(self, "_meta_stager", None)
-            if stager is None:
-                stager = self._meta_stager = DeviceStager(dtype=torch.int64, slots=32, group=8, capacity=256)
-            packed = stager(lengths + offsets, dev)
-            self.lengths[:count].copy_(packed[:count])
-            self.offsets[:count].copy_(packed[count:])
-        else:
-            self.lengths[:count].copy_(index_to_device(lengths, dev))
-            self.offsets[:count].copy_(index_to_device(offsets, dev))
-
+        lengths, offsets = [], []
+        for dst, idx in enumerate(rows):
+            token = tokens[idx]
+            cache = states[idx].flow_cache["conformer_att_cache"]
+            n = cache.shape[3]
+            offset = self.history - n
+            self.tokens[dst, : token.numel()].copy_(token)
+            self.cnn[dst].copy_(states[idx].flow_cache["conformer_cnn_cache"][0])
+            self.low[:, dst, :, offset // 2 :].copy_(cache[: self.split, 0, :, : n // 2])
+            self.high[:, dst, :, offset:].copy_(cache[self.split :, 0])
+            lengths.append(token.numel())
+            offsets.append(offset)
+        self.lengths[: len(rows)].copy_(index_to_device(lengths, self.tokens.device))
+        self.offsets[: len(rows)].copy_(index_to_device(offsets, self.tokens.device))
         self.graph.replay()
-        out_all = self.hidden[:count].clone()
-        return [out_all[i : i + 1, : 2 * n] for i, n in enumerate(lengths)]
+        return [self.hidden[dst : dst + 1, : 2 * n].clone() for dst, n in enumerate(lengths)]
 
 
 class FlowEncoderGraphs:
@@ -560,16 +483,8 @@ class FlowEncoderGraphs:
             logger.warning("Flow encoder RelPos tables were replaced after capture; encoder graphs disabled")
             return None
         with torch.no_grad():  # a replay is not differentiable; serving runs in inference mode anyway
-            cnn_view = _contiguous_sibling_view(cnn_rows, 0, tuple(static_cnn.shape))
-            if cnn_view is not None:
-                static_cnn.copy_(cnn_view)
-            else:
-                torch.cat(list(cnn_rows), dim=0, out=static_cnn)
-            att_view = _contiguous_sibling_view(att_rows, 1, tuple(static_att.shape))
-            if att_view is not None:
-                static_att.copy_(att_view)
-            else:
-                torch.cat(list(att_rows), dim=1, out=static_att)
+            torch.cat(list(cnn_rows), dim=0, out=static_cnn)
+            torch.cat(list(att_rows), dim=1, out=static_att)
             views["tokens"].copy_(tokens)
             graph.replay()
         self.replays += 1

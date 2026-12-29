@@ -817,45 +817,6 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             }
         )
 
-    def has_synced_request(
-        self,
-        request_id: str,
-        *,
-        stage_id: int,
-        session_id: str,
-        fence: DuplexFence,
-        config_generation: int,
-    ) -> bool:
-        """Whether ``request_id`` is already registered and up-to-date for steady-state appends."""
-        if self.replica_placement is not None:
-            replica_id = self.replica_placement.route(session_id, stage_id)
-            if not self.stage_pools[stage_id].is_replica_available(replica_id):
-                raise StageUnavailableError(f"stage {stage_id}: pinned duplex replica is unavailable")
-        request_state = self.request_states.get(request_id)
-        if not isinstance(request_state, DuplexOrchestratorRequestState):
-            return False
-        if (
-            not request_state.session_owned
-            or request_state.entry_stage_id != stage_id
-            or request_state.session_id != session_id
-            or request_state.fence != fence
-            or request_state.config_generation != config_generation
-            or request_state.request_timestamp <= 0.0
-        ):
-            return False
-        duplex_state = request_state.streaming.bridge_states.get("duplex")
-        return (
-            isinstance(duplex_state, dict)
-            and duplex_state.get("session_id") == session_id
-            and duplex_state.get("fence") == fence
-            and duplex_state.get("epoch") == fence.epoch
-            and duplex_state.get("turn_id") == fence.turn_id
-            and isinstance(duplex_state.get("model_turn_id"), int)
-            and duplex_state["model_turn_id"] >= fence.turn_id
-            and "session_config" in duplex_state
-            and "runtime_config" in duplex_state
-        )
-
     def ensure_request(self, context: DuplexStageRequestContext) -> None:
         if self.replica_placement is not None:
             replica_id = self.replica_placement.route(context.session_id, context.stage_id)
@@ -882,11 +843,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             )
             self.request_states[context.request_id] = request_state
         elif isinstance(request_state, DuplexOrchestratorRequestState):
-            # A deterministic plugin also re-registers when sampling defaults
-            # change without a session configuration generation change.
-            if request_state.config_generation != context.config_generation or (
-                getattr(self.plugin, "cache_sampling_params_across_sessions", False) is True
-            ):
+            if request_state.config_generation != context.config_generation:
                 request_state.sampling_params_list = list(context.sampling_params)
                 request_state.config_generation = context.config_generation
             request_state.session_id = context.session_id

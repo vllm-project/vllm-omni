@@ -117,7 +117,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._silent_prefix = SilentPrefix()
 
         self._slot_embed_cache: dict[tuple[int, str, torch.dtype | None], torch.Tensor] = {}
-        self._slot_run_embed_cache: dict[tuple[tuple[int, ...], str, torch.dtype | None], torch.Tensor] = {}
         self._cached_token_embed_dtype: torch.dtype | None = None
         self._cached_token_embed_signature: tuple[object, ...] | None = None
         self._cached_slot_boundary_ids: tuple[int, int, int | None, int | None] | None = None
@@ -134,7 +133,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         self._last_custom_session_context = None
         if self._silent_prefix is not None:
             self._silent_prefix.units.clear()
-        for attr in ("_slot_embed_cache", "_slot_run_embed_cache", "_special_token_embed_cache"):
+        for attr in ("_slot_embed_cache", "_special_token_embed_cache"):
             cache = getattr(self, attr, None)
             if isinstance(cache, dict):
                 cache.clear()
@@ -294,7 +293,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         signature = self._token_embedding_signature()
         if signature == getattr(self, "_cached_token_embed_signature", None):
             return signature
-        for attr in ("_special_token_embed_cache", "_slot_embed_cache", "_slot_run_embed_cache", "_marker_embeddings"):
+        for attr in ("_special_token_embed_cache", "_slot_embed_cache", "_marker_embeddings"):
             cache = getattr(self, attr, None)
             if isinstance(cache, dict):
                 cache.clear()
@@ -521,65 +520,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             out_parts.append(self._cached_slot_embed(marker, ref_embed))
             out_ids.append(marker)
             ins_idx += 1
-        return self._coalesce_single_token_parts(out_parts, out_ids, ref_embed), out_ids
-
-    def _coalesce_single_token_parts(
-        self,
-        parts: list[torch.Tensor],
-        token_ids: list[int],
-        ref_embed: torch.Tensor,
-    ) -> list[torch.Tensor]:
-        """Coalesce adjacent 1-row cached special/slot embeddings into a single cached tensor."""
-        if len(parts) <= 3:
-            return parts
-        special_cache = getattr(self, "_special_token_embed_cache", None)
-        slot_cache = getattr(self, "_slot_embed_cache", None)
-        if not isinstance(special_cache, dict) and not isinstance(slot_cache, dict):
-            return parts
-        dev = ref_embed.device
-        dev_str = self._device_str_fast(dev)
-        dtype = ref_embed.dtype
-        run_cache = getattr(self, "_slot_run_embed_cache", None)
-        if not isinstance(run_cache, dict):
-            run_cache = {}
-            self._slot_run_embed_cache = run_cache
-        coalesced: list[torch.Tensor] = []
-        run_parts: list[torch.Tensor] = []
-        run_ids: list[int] = []
-
-        def flush_run() -> None:
-            if len(run_parts) == 1:
-                coalesced.append(run_parts[0])
-            else:
-                key = (tuple(run_ids), dev_str, dtype)
-                packed = run_cache.get(key)
-                if packed is None:
-                    packed = torch.cat(run_parts, dim=0).detach()
-                    if len(run_cache) < 128:
-                        run_cache[key] = packed
-                coalesced.append(packed)
-            run_parts.clear()
-            run_ids.clear()
-
-        pos = 0
-        for part in parts:
-            n_rows = int(part.shape[0])
-            if n_rows == 1 and part.device == dev and part.dtype == dtype:
-                tid = int(token_ids[pos])
-                if (isinstance(special_cache, dict) and special_cache.get((tid, dev_str)) is part) or (
-                    isinstance(slot_cache, dict) and slot_cache.get((tid, dev_str, dtype)) is part
-                ):
-                    run_parts.append(part)
-                    run_ids.append(tid)
-                    pos += 1
-                    continue
-            if run_parts:
-                flush_run()
-            coalesced.append(part)
-            pos += n_rows
-        if run_parts:
-            flush_run()
-        return coalesced
+        return out_parts, out_ids
 
     def _stage_prefill_steps(self, state, audio_waveform, **kwargs: Any):
         """Only a fresh rollback returns before the normal pre-concatenation splice."""

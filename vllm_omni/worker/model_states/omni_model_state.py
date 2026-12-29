@@ -125,9 +125,7 @@ class OmniModelState(DefaultModelState):
     _decode_preprocess_is_identity = False
     _has_mtp = False
     preprocess_keeps_mm_inputs = False
-    _mm_inputs_embeds_refreshed_key: (
-        tuple[InputBatch, torch.Tensor, int, int | None, torch.Tensor, int | None] | None
-    ) = None
+    _mm_inputs_embeds_refreshed_key: tuple[InputBatch, torch.Tensor, int, torch.Tensor] | None = None
     _supports_prefill_token_mask = False
     _forward_metadata_names: frozenset[str] | None = None
     _preprocess_error: tuple[torch.Tensor, dict[str, str]] | None = None
@@ -573,9 +571,7 @@ class OmniModelState(DefaultModelState):
                     input_batch,
                     ids,
                     int(input_batch.num_tokens),
-                    None if ids.is_inference() else ids._version,
                     inputs_embeds,
-                    None if inputs_embeds.is_inference() else inputs_embeds._version,
                 )
             return result
         # Models that rearrange multimodal prompts per request (CosyVoice3)
@@ -868,32 +864,17 @@ class OmniModelState(DefaultModelState):
             embeds_refreshed = True
 
         elif mm_refresh is not None and self.preprocess_keeps_mm_inputs and self.prompt_embeds_state is None:
-            batch, ids, count, ids_version, static, embeds_version = mm_refresh
+            batch, ids, count, static = mm_refresh
             if (
                 batch is input_batch
                 and ids is input_batch.input_ids
                 and count == input_batch.num_tokens
                 and static is self._static_inputs_embeds
-                and embeds.ndim == 2
-                and embeds.shape[0] >= count
-                and embeds.shape[1] == static.shape[1]
-                and embeds.dtype == static.dtype
-                and embeds.stride() == static.stride()
                 and embeds.data_ptr() == static.data_ptr()
-                and input_ids.ndim == 1
-                and input_ids.shape[0] >= count
-                and input_ids.dtype == ids.dtype
-                and input_ids.stride() == ids.stride()
                 and input_ids.data_ptr() == ids.data_ptr()
             ):
-                if ids_version is None:
-                    # Inference tensors lack a mutation counter. Refresh once for the whole batch.
-                    mask = torch.zeros(count, dtype=torch.bool, device="cpu")
-                    embeds_refreshed = self.encoder_runner.get_inputs_embeds(input_ids[:count], [], mask) is static
-                else:
-                    embeds_refreshed = ids._version == ids_version and (
-                        embeds_version is None or static._version == embeds_version
-                    )
+                mask = torch.zeros(count, dtype=torch.bool, device="cpu")
+                embeds_refreshed = self.encoder_runner.get_inputs_embeds(input_ids[:count], [], mask) is static
 
         gpu_keys: set[str] = getattr(self.model, "gpu_resident_buffer_keys", set())
         decode_mtp_rows: list[tuple[int, int]] = []

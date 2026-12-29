@@ -332,21 +332,6 @@ class DuplexEngineSession:
     lease: DuplexLeaseState = field(default_factory=_default_lease, repr=False)
     _clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     _runtime_config: dict[str, object] = field(default_factory=dict, repr=False)
-    _cached_sampling_params: (
-        tuple[
-            object,
-            tuple[object, ...],
-            int,
-            int,
-            int,
-            int,
-            bool,
-            tuple[object, ...],
-            tuple[object, ...],
-            tuple[tuple[str, ...] | None, ...],
-        ]
-        | None
-    ) = field(default=None, init=False, repr=False)
     #: Bumped on every published session / runtime config change.
     config_generation: int = 0
     #: User session settings, separate from model-owned chunk/tool state.
@@ -633,7 +618,6 @@ class DuplexEngineSession:
 
     def replace_runtime_config(self, runtime_config: Mapping[str, object]) -> None:
         self._runtime_config = _copy_runtime_value(runtime_config)  # type: ignore[assignment]
-        self._cached_sampling_params = None
         self.config_generation += 1
 
     @property
@@ -968,7 +952,6 @@ class DuplexEngineSession:
     def replace_config(self, config: DuplexSessionConfig) -> None:
         previous_seed = self.config.initial_user_text
         self.config = config
-        self._cached_sampling_params = None
         self.config_generation += 1
         self.config_revision += 1
         if config.initial_user_text and config.initial_user_text != previous_seed:
@@ -990,7 +973,6 @@ class DuplexEngineSession:
         ):
             self._conversation.unbound_user_items -= 1
         self.config = previous
-        self._cached_sampling_params = None
         if self.config_generation > 0:
             self.config_generation -= 1
         if self.config_revision > 0:

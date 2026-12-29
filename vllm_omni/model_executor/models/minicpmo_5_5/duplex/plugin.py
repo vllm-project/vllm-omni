@@ -3,18 +3,14 @@
 """Reuse the MiniCPM-o transport and reserve exactly one unsliced grid per frame."""
 
 import asyncio
-import math
 import stat
-from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from copy import copy
 from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
 
 import pybase64
-from PIL import Image
 from pydantic import ValidationError
 from vllm.multimodal.image import open_image
 
@@ -46,66 +42,8 @@ def vision_slots(grid: tuple[int, int]) -> int:
     return vision_embedding_count(grid) + 2
 
 
-def _jpeg_size_fast(raw: bytes) -> tuple[int, int] | None:
-    """Handle ordinary 8-bit JPEG headers. Delegate unusual metadata and errors to Pillow."""
-    if not raw.startswith(b"\xff\xd8\xff") or not raw.endswith(b"\xff\xd9"):
-        return None
-    pos = 2
-    size = None
-    while pos < len(raw) and raw[pos] == 0xFF:
-        while pos < len(raw) and raw[pos] == 0xFF:
-            pos += 1
-        if pos + 3 > len(raw):
-            return None
-        marker = raw[pos]
-        pos += 1
-        length = int.from_bytes(raw[pos : pos + 2], "big")
-        end = pos + length
-        if length < 2 or end > len(raw):
-            return None
-        if marker in (0xC0, 0xC1, 0xC2):
-            if size is not None or length < 8 or raw[pos + 2] != 8:
-                return None
-            channels = raw[pos + 7]
-            if channels not in (1, 3) or length != 8 + 3 * channels:
-                return None
-            height = int.from_bytes(raw[pos + 3 : pos + 5], "big")
-            width = int.from_bytes(raw[pos + 5 : pos + 7], "big")
-            if (
-                not width
-                or not height
-                or (Image.MAX_IMAGE_PIXELS is not None and width * height > Image.MAX_IMAGE_PIXELS)
-            ):
-                return None
-            size = (width, height)
-        elif marker == 0xDA:
-            # Pillow reads through the first scan header. Never interpret
-            # stuffed bytes or restart markers inside the entropy stream.
-            if length < 6 or length != 6 + 2 * raw[pos + 2] or end >= len(raw) - 2:
-                return None
-            return size
-        elif marker == 0xDB:
-            # Pillow rejects truncated quantization tables even after SOF.
-            table = pos + 2
-            while table < end:
-                table += 1 + (128 if raw[table] >> 4 else 64)
-            if table != end:
-                return None
-        elif marker == 0xE0:
-            if length != 16 or raw[pos + 2 : pos + 7] != b"JFIF\x00":
-                return None
-        elif marker not in (0xC4, 0xDD, 0xFE):
-            # This includes EXIF, MPO, hierarchical and arithmetic coding.
-            return None
-        pos = end
-    return None
-
-
 def _grid_from_frame(frame: str) -> tuple[int, int]:
     raw = pybase64.b64decode(frame, validate=True)
-    size = _jpeg_size_fast(raw)
-    if size is not None:
-        return frame_grid(*size)
     with open_image(BytesIO(raw)) as image:
         return frame_grid(*image.size)
 
@@ -198,28 +136,7 @@ async def _bundled_zh_ref(
     raise DuplexRuntimeConfigError("Bundled reference audio changed during read")
 
 
-_PARSED_OPTIONS_CACHE: OrderedDict[
-    tuple[tuple[str, object], ...],
-    tuple[DuplexOptions, dict[str, object], dict[str, object]],
-] = OrderedDict()
-_PARSED_OPTIONS_CACHE_MAX = 64
 _SAMPLING_OPT_FIELDS = frozenset({"temperature", "top_k", "top_p", "repetition_penalty"})
-
-
-def _options_cache_key(values: Mapping[str, object]) -> tuple[tuple[str, object], ...] | None:
-    items: list[tuple[str, object]] = []
-    for k, v in values.items():
-        if type(k) is not str:
-            return None
-        vt = type(v)
-        if v is None or vt is str or vt is int or vt is bool:
-            items.append((k, (vt, v)))
-        elif vt is float and not math.isnan(v):
-            items.append((k, (float, v, math.copysign(1.0, v))))
-        else:
-            return None
-    items.sort(key=lambda pair: pair[0])
-    return tuple(items)
 
 
 def _parse_options_bundle(
@@ -250,15 +167,6 @@ def _parse_options_bundle(
             values.pop(key, None)
     if config.extra_body.get("realtime_tools"):
         values.setdefault("temperature", 0.0)
-    cache_key = _options_cache_key(values)
-    if cache_key is not None:
-        with _CACHE_LOCK:
-            cached = _PARSED_OPTIONS_CACHE.get(cache_key)
-            if cached is not None:
-                _PARSED_OPTIONS_CACHE.move_to_end(cache_key)
-        if cached is not None:
-            opts, full_dump, sampling_dump = cached
-            return opts.model_copy(), full_dump.copy(), sampling_dump.copy()
     try:
         opts = DuplexOptions.model_validate(values)
     except ValidationError as exc:
@@ -266,11 +174,6 @@ def _parse_options_bundle(
         raise DuplexRuntimeConfigError(f"{error['loc'][0]}: {error['msg']}") from exc
     full_dump = opts.model_dump()
     sampling_dump = {k: v for k, v in full_dump.items() if k in _SAMPLING_OPT_FIELDS}
-    if cache_key is not None:
-        with _CACHE_LOCK:
-            _PARSED_OPTIONS_CACHE[cache_key] = (opts.model_copy(), full_dump.copy(), sampling_dump.copy())
-            if len(_PARSED_OPTIONS_CACHE) > _PARSED_OPTIONS_CACHE_MAX:
-                _PARSED_OPTIONS_CACHE.popitem(last=False)
     return opts, full_dump, sampling_dump
 
 
@@ -333,7 +236,6 @@ class _MiniCPMO55PcmAppendBuffer(MiniCPMO45PcmAppendBuffer):
 class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
     plugin_id = "minicpmo55"
     default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
-    cache_sampling_params_across_sessions = True
     _uses_vision_tile_pixels = False
     private_runtime_config_keys = MiniCPMO45DuplexPlugin.private_runtime_config_keys | {
         OPTIONS_KEY,
@@ -348,7 +250,6 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         self.protocol = None
         self._bundled_zh_ref_cache: dict[str, tuple[_FileVersion, str]] = {}
         self._bundled_zh_ref_inflight: dict[tuple[int, str, _FileVersion], _BundledRefFlight] = {}
-        self._capabilities_cache: dict[int, DuplexCapabilities] = {}
         self.prefers_stage0_unit_pacing = True
 
     def create_session_state(self):
@@ -358,12 +259,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         return None
 
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
-        """Return a private capability set, including both mutable policy lists."""
-        cacheable = type(self) is MiniCPMO55DuplexPlugin and type(max_sessions) is int
-        cached = self._capabilities_cache.get(max_sessions) if cacheable else None
-        if cached is not None:
-            return self._copy_capabilities(cached)
-        caps = replace(
+        return replace(
             super().capabilities(max_sessions=max_sessions),
             optional_input_modalities=frozenset({"audio", "video"}),
             supports_action_capture=False,
@@ -372,16 +268,6 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             function_call_output_continuation="next_observation",
             supports_chat_completions=False,
         )
-        if cacheable and len(self._capabilities_cache) < 16:
-            self._capabilities_cache[max_sessions] = self._copy_capabilities(caps)
-        return caps
-
-    @staticmethod
-    def _copy_capabilities(template: DuplexCapabilities) -> DuplexCapabilities:
-        caps = copy(template)
-        caps.adapter_patterns = template.adapter_patterns.copy()
-        caps.signal_sources = template.signal_sources.copy()
-        return caps
 
     def action_capture_stage_ids(self) -> frozenset[int]:
         return frozenset()

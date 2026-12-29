@@ -45,12 +45,6 @@ class SharedMemoryConnector(OmniConnectorBase):
     """
 
     shm_directory = "/dev/shm"
-    _SHM_BLOB_MARKER = "__omni_shm_blob__"
-    _SHM_BLOB_MIN_BYTES = 32 * 1024
-    _SHM_BLOB_MAX_BYTES = 4 * 1024 * 1024
-    _SHM_BLOB_MAX_ENTRIES = 32
-    _REF_F32_SLAB_ELEMS = 4 * 1024 * 1024  # 16 MiB pre-faulted bump slab for f32 ref_audio bursts
-    _REF_F32_SLAB_ALIGN = 16  # 64-byte SIMD alignment (16 float32 elements)
     _HEX_CHARS = frozenset("0123456789abcdef")
 
     def atomic_segment_digest(self, key: str) -> str:
@@ -157,13 +151,6 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._atomic_basename = None
         self._atomic_digest_lock = threading.Lock()
         self._atomic_digest_cache: dict[str, str] = {}
-        self._blob_lock = threading.Lock()
-        self._published_blobs: set[str] = set()
-        self._blob_bytes_id_cache: OrderedDict[int, tuple[bytes, str]] = OrderedDict()
-        self._blob_read_cache: OrderedDict[str, bytes] = OrderedDict()
-        self._blob_digest_bytes_cache: dict[str, bytes] = {}
-        self._ref_f32_slab: Any = None
-        self._ref_f32_slab_off: int = 0
         self._scope_fd: int | None = None
         if (
             config.get("atomic_chunk_shm")
@@ -432,198 +419,6 @@ class SharedMemoryConnector(OmniConnectorBase):
         finally:
             os.close(fd)
 
-    def _publish_blob_once(self, digest: str, payload: memoryview) -> bool:
-        """Atomically publish an immutable content-addressed blob in ``_atomic_dir``."""
-        atomic_dir = self._atomic_dir
-        if not atomic_dir or not hasattr(os, "O_TMPFILE"):
-            return False
-        max_published = max(self._SHM_BLOB_MAX_ENTRIES, 256)
-        with self._blob_lock:
-            if digest in self._published_blobs:
-                return True
-            if len(self._published_blobs) >= max_published:
-                return False
-            self._published_blobs.add(digest)
-            # Keep the reservation lock until the link is visible. Otherwise a
-            # concurrent sender can observe the digest in ``_published_blobs``
-            # and publish a referencing chunk before this blob exists.
-            path = f"{atomic_dir}/blob_{digest}"
-            try:
-                self._write_and_link_tmpfile(atomic_dir, path, payload, ignore_exists=True)
-            except OSError:
-                self._published_blobs.discard(digest)
-                return False
-            except BaseException:
-                self._published_blobs.discard(digest)
-                raise
-            return True
-
-    def _intern_ref_blob(self, data: Any) -> Any:
-        """Replace repeated large ``codes.ref`` payloads with an atomic-dir blob handle."""
-        if not self._atomic_dir:
-            return data
-        if isinstance(data, dict):
-            is_struct = False
-            codes = data.get("codes")
-            if not isinstance(codes, dict):
-                return data
-            ref = codes.get("ref")
-        else:
-            import msgspec
-
-            if not isinstance(data, msgspec.Struct):
-                return data
-            is_struct = True
-            codes = getattr(data, "codes", None)
-            if codes is None or not isinstance(codes, msgspec.Struct):
-                return data
-            ref = getattr(codes, "ref", None)
-
-        if ref is None:
-            return data
-
-        if type(ref) is bytes:
-            nbytes = len(ref)
-            if not (self._SHM_BLOB_MIN_BYTES <= nbytes <= self._SHM_BLOB_MAX_BYTES):
-                return data
-            obj_id = id(ref)
-            digest: str | None = None
-            with self._blob_lock:
-                cached = self._blob_bytes_id_cache.get(obj_id)
-                if cached is not None and cached[0] is ref:
-                    self._blob_bytes_id_cache.move_to_end(obj_id)
-                    digest = cached[1]
-            if digest is None:
-                digest = hashlib.sha256(ref).hexdigest()
-                with self._blob_lock:
-                    self._blob_bytes_id_cache[obj_id] = (ref, digest)
-                    self._blob_bytes_id_cache.move_to_end(obj_id)
-                    while len(self._blob_bytes_id_cache) > self._SHM_BLOB_MAX_ENTRIES:
-                        self._blob_bytes_id_cache.popitem(last=False)
-            if not self._publish_blob_once(digest, memoryview(ref)):
-                return data
-            sentinel: dict[str, Any] = {self._SHM_BLOB_MARKER: digest, "kind": "bytes", "numel": nbytes}
-        else:
-            import torch
-
-            if not (
-                isinstance(ref, torch.Tensor)
-                and ref.device.type == "cpu"
-                and ref.dtype == torch.float32
-                and ref.ndim == 1
-                and ref.is_contiguous()
-                and not ref.requires_grad
-            ):
-                return data
-            numel = int(ref.numel())
-            nbytes = numel * 4
-            if not (self._SHM_BLOB_MIN_BYTES <= nbytes <= self._SHM_BLOB_MAX_BYTES):
-                return data
-            raw_mv = memoryview(ref.detach().numpy()).cast("B")
-            # Always hash mutable float32 tensors directly (in-place NumPy/memoryview
-            # writes do not bump torch._version). Only immutable ``bytes`` use id-caching.
-            digest = hashlib.sha256(raw_mv).hexdigest()
-            if not self._publish_blob_once(digest, raw_mv):
-                return data
-            sentinel = {self._SHM_BLOB_MARKER: digest, "kind": "f32_1d", "numel": numel}
-
-        if is_struct:
-            import msgspec
-
-            return msgspec.structs.replace(data, codes=msgspec.structs.replace(codes, ref=sentinel))  # type: ignore[type-var]
-        new_codes = dict(codes)
-        new_codes["ref"] = sentinel
-        new_data = dict(data)
-        new_data["codes"] = new_codes
-        return new_data
-
-    def _alloc_ref_f32_from_slab(self, raw: bytes, numel: int) -> Any:
-        """Copy an interned float32 ref blob into an owned, non-overlapping mutable tensor."""
-        import numpy as np
-        import torch
-
-        if numel == 0:
-            with torch.inference_mode(False):
-                return torch.empty(0, dtype=torch.float32)
-        if numel > (self._REF_F32_SLAB_ELEMS // 2):
-            arr = np.frombuffer(raw, dtype=np.float32).copy()
-            with torch.inference_mode(False):
-                return torch.from_numpy(arr)
-        align_mask = self._REF_F32_SLAB_ALIGN - 1
-        with self._blob_lock:
-            slab = self._ref_f32_slab
-            off = self._ref_f32_slab_off
-            if slab is None or off + numel > self._REF_F32_SLAB_ELEMS:
-                slab = np.empty(self._REF_F32_SLAB_ELEMS, dtype=np.float32)
-                # Pre-fault every 4 KiB page once per 16 MiB slab.
-                slab.view(np.uint8)[::4096] = 0
-                self._ref_f32_slab = slab
-                off = 0
-            view = slab[off : off + numel]
-            self._ref_f32_slab_off = (off + numel + align_mask) & ~align_mask
-        np.copyto(view, np.frombuffer(raw, dtype=np.float32))
-        with torch.inference_mode(False):
-            return torch.from_numpy(view)
-
-    def _resolve_ref_blob(self, obj: Any) -> Any:
-        """Restore an interned ``codes.ref`` blob handle to owned bytes/tensor."""
-        if not self._atomic_dir or not isinstance(obj, dict):
-            return obj
-        codes = obj.get("codes")
-        if not isinstance(codes, dict):
-            return obj
-        ref = codes.get("ref")
-        if not isinstance(ref, dict) or self._SHM_BLOB_MARKER not in ref:
-            return obj
-        digest = ref.get(self._SHM_BLOB_MARKER)
-        kind = ref.get("kind")
-        numel = ref.get("numel")
-        if not (isinstance(digest, str) and len(digest) == 64):
-            raise ValueError(f"Invalid SHM blob digest: {digest!r}")
-        if kind not in ("bytes", "f32_1d") or isinstance(numel, bool) or not isinstance(numel, int) or numel < 0:
-            raise ValueError(f"Invalid SHM blob metadata: kind={kind!r} numel={numel!r}")
-        expected_bytes = numel if kind == "bytes" else numel * 4
-        with self._blob_lock:
-            raw = self._blob_read_cache.get(digest)
-            digest_bytes = self._blob_digest_bytes_cache.get(digest) if raw is not None else None
-            if raw is not None:
-                self._blob_read_cache.move_to_end(digest)
-        if digest_bytes is None and not self._HEX_CHARS.issuperset(digest):
-            raise ValueError(f"Invalid SHM blob digest: {digest!r}")
-        if raw is None:
-            path = f"{self._atomic_dir}/blob_{digest}"
-            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-            fd = os.open(path, flags)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    raise OSError(f"SHM blob {digest} is not a regular file")
-                if info.st_size != expected_bytes:
-                    raise OSError(f"SHM blob {digest} size mismatch: expected {expected_bytes}, got {info.st_size}")
-                with os.fdopen(fd, "rb", closefd=False) as src:
-                    raw = src.read()
-            finally:
-                os.close(fd)
-        # The digest identifies the bytes, not the current handle's kind or length.
-        if len(raw) != expected_bytes:
-            raise OSError(f"SHM blob {digest} size mismatch: expected {expected_bytes}, got {len(raw)}")
-        if digest_bytes is None:
-            digest_bytes = bytes.fromhex(digest)
-            if hashlib.sha256(raw).digest() != digest_bytes:
-                raise OSError(f"SHM blob {digest} digest mismatch")
-            with self._blob_lock:
-                self._blob_read_cache[digest] = raw
-                self._blob_digest_bytes_cache[digest] = digest_bytes
-                self._blob_read_cache.move_to_end(digest)
-                while len(self._blob_read_cache) > self._SHM_BLOB_MAX_ENTRIES:
-                    evicted_k, _ = self._blob_read_cache.popitem(last=False)
-                    self._blob_digest_bytes_cache.pop(evicted_k, None)
-        if kind == "bytes":
-            codes["ref"] = raw
-        else:
-            codes["ref"] = self._alloc_ref_f32_from_slab(raw, numel)
-        return obj
-
     def _publish_atomic(self, name: str, payload: memoryview) -> None:
         self._write_and_link_tmpfile(self.shm_directory, f"{self.shm_directory}/{name}", payload)
 
@@ -644,7 +439,7 @@ class SharedMemoryConnector(OmniConnectorBase):
                 self._atomic_digest_cache.pop(key, None)
             with os.fdopen(fd, "rb", closefd=False) as src:
                 raw = src.read()
-            obj = self._resolve_ref_blob(self._serde.deserialize(raw))
+            obj = self._serde.deserialize(raw)
         except Exception as exc:
             logger.error("SharedMemoryConnector atomic get failed for %s: %s", key, exc)
             raise PermanentTransferError(f"SharedMemoryConnector atomic get failed for {key}: {exc}") from exc
@@ -679,8 +474,7 @@ class SharedMemoryConnector(OmniConnectorBase):
             ):
                 self.reap_consumed(max_keys=4)
             buffer = self._thread_encode_buffer()
-            encoded_data = self._intern_ref_blob(data) if self._atomic_dir else data
-            size = self._serde.serialize_into(encoded_data, buffer)
+            size = self._serde.serialize_into(data, buffer)
             payload = memoryview(buffer)[:size]
 
             name = self._shm_name(put_key)
@@ -818,13 +612,6 @@ class SharedMemoryConnector(OmniConnectorBase):
             keys = list(self._pending_keys)
         for key in keys:
             self.cleanup(key)
-        with self._blob_lock:
-            self._ref_f32_slab = None
-            self._ref_f32_slab_off = 0
-            self._published_blobs.clear()
-            self._blob_bytes_id_cache.clear()
-            self._blob_read_cache.clear()
-            self._blob_digest_bytes_cache.clear()
         self._drop_visibility()
         self._close_wakeups()
         if self._scope_fd is not None and self._atomic_dir:

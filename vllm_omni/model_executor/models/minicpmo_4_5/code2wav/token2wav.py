@@ -2884,65 +2884,13 @@ class BatchedToken2Wav(nn.Module):
 
     @staticmethod
     def _cat_or_view_axis(tensors: list[torch.Tensor], dim: int) -> torch.Tensor:
-        """Return a zero-copy strided view if ``tensors`` are consecutive dim-``dim`` slices of one buffer."""
-        count = len(tensors)
-        if count == 1:
-            return tensors[0]
-        first = tensors[0]
-        if first.ndim <= dim or int(first.shape[dim]) != 1 or first.numel() == 0:
-            return torch.cat(tensors, dim=dim)
-        strides = first.stride()
-        step = int(strides[dim])
-        if step <= 0:
-            return torch.cat(tensors, dim=dim)
-        storage = first.untyped_storage()
-        base_ptr = storage.data_ptr()
-        off0 = first.storage_offset()
-        for i in range(1, count):
-            t = tensors[i]
-            if (
-                t.shape != first.shape
-                or t.dtype != first.dtype
-                or t.device != first.device
-                or t.stride() != strides
-                or t.untyped_storage().data_ptr() != base_ptr
-                or t.storage_offset() != off0 + i * step
-            ):
-                return torch.cat(tensors, dim=dim)
-        new_shape = (*first.shape[:dim], count, *first.shape[dim + 1 :])
-        max_idx = off0 + sum((size - 1) * st for size, st in zip(new_shape, strides, strict=True))
-        if max_idx < storage.nbytes() // first.element_size():
-            return torch.as_strided(first, new_shape, strides, off0)
-        return torch.cat(tensors, dim=dim)
+        return tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=dim)
 
     @staticmethod
     def _stack_estimator_cnn(ecnn_list: list[torch.Tensor]) -> torch.Tensor:
         """Stack per-request ``(steps, depth, 2, ...)`` CNN caches into ``[cond x B | uncond x B]``."""
-        batch = len(ecnn_list)
-        if batch == 1:
+        if len(ecnn_list) == 1:
             return ecnn_list[0]
-        first = ecnn_list[0]
-        if first.ndim >= 3 and int(first.shape[2]) == 2 and first.numel() > 0:
-            strides = first.stride()
-            inner_step = int(ecnn_list[1].storage_offset() - first.storage_offset())
-            if inner_step > 0 and int(strides[2]) == batch * inner_step:
-                storage = first.untyped_storage()
-                base_ptr = storage.data_ptr()
-                off0 = first.storage_offset()
-                if all(
-                    t.shape == first.shape
-                    and t.dtype == first.dtype
-                    and t.device == first.device
-                    and t.stride() == strides
-                    and t.untyped_storage().data_ptr() == base_ptr
-                    and t.storage_offset() == off0 + i * inner_step
-                    for i, t in enumerate(ecnn_list)
-                ):
-                    new_shape = (*first.shape[:2], 2 * batch, *first.shape[3:])
-                    new_strides = (*strides[:2], inner_step, *strides[3:])
-                    max_idx = off0 + sum((size - 1) * st for size, st in zip(new_shape, new_strides, strict=True))
-                    if max_idx < storage.nbytes() // first.element_size():
-                        return torch.as_strided(first, new_shape, new_strides, off0)
         conditional_cnn = [t[:, :, 0:1] for t in ecnn_list]
         unconditional_cnn = [t[:, :, 1:2] for t in ecnn_list]
         return torch.cat((*conditional_cnn, *unconditional_cnn), dim=2)

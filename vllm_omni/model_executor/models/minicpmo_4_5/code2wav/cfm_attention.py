@@ -150,14 +150,8 @@ def _attention(
     has_key_tile_end: tl.constexpr = False,
     key_tile_stride: tl.constexpr = 1,
     mask_is_1d: tl.constexpr = False,
-    split_k: tl.constexpr = 1,
-    tiles_per_split: tl.constexpr = 0,
-    partial_l=None,
-    partial_m=None,
 ):
-    b, h, tile_s = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    tile = tile_s // split_k if split_k > 1 else tile_s
-    sk = tile_s % split_k if split_k > 1 else 0
+    b, h, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     # Keys and values of a pooled cache live in row ``kv_rows[b]`` of the pool.
     kv_b = tl.load(kv_rows + b).to(tl.int64) if has_kv_rows else b
     rows = tile * block_m + tl.arange(0, block_m)
@@ -181,9 +175,7 @@ def _attention(
         # Clamp in the caller's units before scaling, including int32 sentinel bounds.
         bound = tl.minimum(tl.maximum(tl.load(key_tile_end + b), 0), max_tiles)
         n_tiles = tl.minimum(bound * key_tile_stride, max_tiles)
-    t_start = sk * tiles_per_split if split_k > 1 else 0
-    t_end = tl.minimum(t_start + tiles_per_split, n_tiles) if split_k > 1 else n_tiles
-    for start in range(t_start, t_end):
+    for start in range(n_tiles):
         keys = start * block_n + cols
         kval = tl.load(
             k + kv_b * kb + h * kh + keys[None, :] * kt + ds[:, None] * kd,
@@ -224,58 +216,12 @@ def _attention(
             prob.to(values.dtype), values, input_precision=precision
         )
         maximum = new_max
-    if split_k > 1:
-        base_bh = (b * heads + h) * split_k + sk
-        tl.store(partial_m + base_bh * nq + rows, maximum, rows < nq)
-        tl.store(partial_l + base_bh * nq + rows, denominator, rows < nq)
-        tl.store(
-            out + (base_bh * nq + rows[:, None]) * dim + ds[None, :],
-            accumulator,
-            (rows[:, None] < nq) & (ds[None, :] < dim),
-        )
-    else:
-        result = accumulator / tl.where(denominator > 0, denominator, 1.0)[:, None]
-        tl.store(
-            out + ((b * nq + rows[:, None]) * heads + h) * dim + ds[None, :],
-            result,
-            (rows[:, None] < nq) & (ds[None, :] < dim),
-        )
-
-
-@triton.jit
-def _attention_splitk_reduce(
-    partial_o,
-    partial_l,
-    partial_m,
-    out,
-    heads: tl.constexpr,
-    nq: tl.constexpr,
-    dim: tl.constexpr,
-    split_k: tl.constexpr,
-    block_d: tl.constexpr,
-):
-    b = tl.program_id(0)
-    h = tl.program_id(1)
-    r = tl.program_id(2)
-    ds = tl.arange(0, block_d)
-    dmask = ds < dim
-    m_glob = tl.full((), -float("inf"), tl.float32)
-    for sk in tl.static_range(split_k):
-        idx = ((b * heads + h) * split_k + sk) * nq + r
-        m_glob = tl.maximum(m_glob, tl.load(partial_m + idx))
-    safe_m = tl.where(m_glob == -float("inf"), 0.0, m_glob)
-    l_tot = tl.zeros((), dtype=tl.float32)
-    acc = tl.zeros((block_d,), dtype=tl.float32)
-    for sk in tl.static_range(split_k):
-        idx = ((b * heads + h) * split_k + sk) * nq + r
-        mi = tl.load(partial_m + idx)
-        li = tl.load(partial_l + idx)
-        w = tl.where(mi == -float("inf"), 0.0, tl.exp(mi - safe_m))
-        l_tot += li * w
-        oi = tl.load(partial_o + idx * dim + ds, dmask, 0.0)
-        acc += oi * w
-    res = acc / tl.where(l_tot > 0.0, l_tot, 1.0)
-    tl.store(out + ((b * nq + r) * heads + h) * dim + ds, res, dmask)
+    result = accumulator / tl.where(denominator > 0, denominator, 1.0)[:, None]
+    tl.store(
+        out + ((b * nq + rows[:, None]) * heads + h) * dim + ds[None, :],
+        result,
+        (rows[:, None] < nq) & (ds[None, :] < dim),
+    )
 
 
 @triton.jit
@@ -646,65 +592,6 @@ def cfm_attention(
     mask_is_1d = mask is not None and mask_summary is None and mask.stride(1) == 0
     dev_idx = 0 if q.device.index is None else int(q.device.index)
     if mask_summary is None and q.dtype == torch.float32 and precision == "ieee":
-        # Small/medium batches (B=1..2 overflow nk>512, B=2..8 CFG rows b=4..16,
-        # or pooled B=9..12 rows b=18..24) under-saturate SMs with a single K loop;
-        # Split-K keeps strict IEEE FMA while preserving B=1 short-KV 0-ULP.
-        split_k = 8 if nq >= 16 and ((b <= 4 and nk > 512) or (4 <= b <= 16 and nk >= 256)) else 0
-        if split_k:
-            sk_bm, sk_bn = 32, 32
-            sk_stride = bn // sk_bn
-            tps = triton.cdiv(triton.cdiv(nk, sk_bn), split_k)
-            block_d = max(16, triton.next_power_of_2(dim))
-            partial_o = torch.empty((b, heads, split_k, nq, dim), device=q.device, dtype=torch.float32)
-            partial_l = torch.empty((b, heads, split_k, nq), device=q.device, dtype=torch.float32)
-            partial_m = torch.empty((b, heads, split_k, nq), device=q.device, dtype=torch.float32)
-            with torch.accelerator.device_index(dev_idx):
-                _attention[(b, heads, triton.cdiv(nq, sk_bm) * split_k)](
-                    q,
-                    k,
-                    v,
-                    mask,
-                    kv_rows,
-                    partial_o,
-                    *q.stride(),
-                    *k.stride(),
-                    *v.stride(),
-                    *(mask.stride() if mask is not None else (0, 0, 0)),
-                    heads,
-                    nq,
-                    nk,
-                    dim,
-                    mask is not None,
-                    kv_rows is not None,
-                    dim**-0.5,
-                    sk_bm,
-                    sk_bn,
-                    block_d,
-                    precision="ieee",
-                    key_tile_end=key_tile_end,
-                    has_key_tile_end=key_tile_end is not None,
-                    key_tile_stride=sk_stride,
-                    mask_is_1d=mask_is_1d,
-                    split_k=split_k,
-                    tiles_per_split=tps,
-                    partial_l=partial_l,
-                    partial_m=partial_m,
-                    num_warps=4,
-                    num_stages=2,
-                )
-                _attention_splitk_reduce[(b, heads, nq)](
-                    partial_o,
-                    partial_l,
-                    partial_m,
-                    out,
-                    heads,
-                    nq,
-                    dim,
-                    split_k,
-                    block_d,
-                    num_warps=2,
-                )
-            return out.transpose(1, 2)
         # Strict IEEE FP32 lowers tl.dot to SIMT FMA; smaller (16, 32) tiles with
         # 2 warps and 3 pipeline stages avoid register spills, overlap K/V loads,
         # and double SM occupancy on small batches while scaling key_tile_end

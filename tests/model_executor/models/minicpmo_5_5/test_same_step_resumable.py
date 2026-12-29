@@ -1,22 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Phase 45B tests: same-step resumable LISTEN slot reuse, 2D SGEMM/ring prewarm, and contiguous view copies."""
+"""Tests for 2D SGEMM/ring prewarm, slot embed cache, and contiguous view copies."""
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 import torch
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
-from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
-from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
-from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank import (
@@ -25,8 +18,6 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.incremental_fbank impor
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.streaming_audio_encoder import StreamingAudioGraphEncoder
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
-from vllm_omni.worker.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model]
 
@@ -142,176 +133,6 @@ def test_slot_target_does_not_seed_model_device_key() -> None:
     rt._special_token_embed_cache = {(7, "cpu"): model_row, (7, "meta"): torch.empty_like(model_row, device="meta")}
     assert rt._cached_slot_embed(7, torch.empty(1, 4, device="meta")).is_meta
     assert rt._embed_token(7) is model_row
-
-
-@pytest.mark.cpu
-def test_finish_requests_preserves_same_step_resumable_listen_slots_and_tears_down_real_preemptions(
-    monkeypatch,
-) -> None:
-    @dataclass
-    class _FakeSchedOut:
-        finished_req_ids: set[str] = field(default_factory=set)
-        preempted_req_ids: set[str] = field(default_factory=set)
-        scheduled_new_reqs: list[Any] = field(default_factory=list)
-        total_num_scheduled_tokens: int = 1
-        omni_checkpoint_ops: list[Any] = field(default_factory=list)
-
-    class _FakeModelState(OmniModelState):
-        def __init__(self) -> None:
-            self.prefix_caching = False
-            self.prompt_embeds_state = None
-            self._has_mtp = False
-            self.removed: list[int] = []
-            self.preempted: list[tuple[str, int]] = []
-
-        def _is_duplex_data_plane_request(self, _req: Any) -> bool:
-            return True
-
-        def on_request_preempted(self, req_id: str, req_index: int) -> None:
-            self.preempted.append((req_id, req_index))
-
-        def remove_request(self, req_index_or_id: int | str) -> None:
-            self.removed.append(int(req_index_or_id))
-
-    sp = SimpleNamespace(
-        max_tokens=20,
-        seed=0,
-        temperature=0.0,
-        top_p=1.0,
-        top_k=0,
-        min_p=0.0,
-        frequency_penalty=0.0,
-        presence_penalty=0.0,
-        repetition_penalty=1.0,
-        stop_token_ids=(),
-        min_tokens=0,
-    )
-
-    def make_req(req_id: str, sid: str, tokens: list[int], num_computed: int, *, interruption: bool = False) -> Any:
-        return SimpleNamespace(
-            req_id=req_id,
-            resumable=True,
-            lora_request=None,
-            mm_features=[],
-            prompt_embeds=None,
-            additional_information=None,
-            sampling_params=sp,
-            prefill_token_ids=list(tokens),
-            prompt_len=len(tokens),
-            num_computed_tokens=num_computed,
-            block_ids=([0, 1],),
-            model_intermediate_buffer={
-                "duplex": {
-                    "data_plane": True,
-                    "session_id": sid,
-                    "epoch": 0,
-                    "payload": {"interruption": interruption},
-                    "stage0_window": {},
-                }
-            },
-        )
-
-    runner = OmniGPUModelRunner.__new__(OmniGPUModelRunner)
-    runner.model_state = _FakeModelState()
-    runner.model = SimpleNamespace(uses_canvas_positions_for_duplex=True)
-    runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
-    runner.block_tables = SimpleNamespace(redirect_writes_to_null_block=False)
-    runner._mm_rng_state = None
-    runner.is_last_pp_rank = True
-    sampler = Sampler.__new__(Sampler)
-    sampler.trace_replay_state = None
-    sampler.logits_processors = (
-        LogitBiasState.__new__(LogitBiasState),
-        PenaltiesState.__new__(PenaltiesState),
-        BadWordsState.__new__(BadWordsState),
-    )
-    runner.sampler = sampler
-    runner.req_states = SimpleNamespace(
-        req_id_to_index={"r_same": 0, "r_real_preempt": 1, "r_parked": 2, "r_interrupt": 3},
-        prefill_len=SimpleNamespace(np=np.array([4, 4, 4, 4], dtype=np.int32)),
-        num_computed_tokens_np=np.array([4, 4, 4, 4], dtype=np.int32),
-        num_speculative_steps=0,
-    )
-    sp_sig = runner._resumable_sampling_signature(sp)
-
-    def cache_rows(specs):
-        return {rid: (slot, 4, sp_sig, [10, 11, 12, 13], ([0],), (sid, 0)) for slot, (rid, sid) in enumerate(specs)}
-
-    runner._resumable_append_cache = cache_rows(
-        [("r_same", "s0"), ("r_real_preempt", "s1"), ("r_parked", "s2"), ("r_interrupt", "s3")]
-    )
-
-    super_seen: list[set[str]] = []
-
-    def fake_super_finish(self, sched_out):
-        super_seen.append(set(sched_out.preempted_req_ids))
-
-    monkeypatch.setattr(GPUModelRunner, "finish_requests", fake_super_finish)
-
-    out = _FakeSchedOut(
-        finished_req_ids=set(),
-        preempted_req_ids={"r_same", "r_real_preempt", "r_parked", "r_interrupt"},
-        scheduled_new_reqs=[
-            make_req("r_same", "s0", [10, 11, 12, 13, 14, 15], num_computed=4),
-            # Real KV preemption resets num_computed < prev_prefill_len -> must still tear down!
-            make_req("r_real_preempt", "s1", [10, 11, 12, 13, 14, 15], num_computed=0),
-            # Interruption changes duplex identity -> must still tear down!
-            make_req("r_interrupt", "s3", [10, 11, 12, 13, 14, 15], num_computed=4, interruption=True),
-        ],
-        total_num_scheduled_tokens=10,
-    )
-    runner.finish_requests(out)
-    assert super_seen == [{"r_real_preempt", "r_parked", "r_interrupt"}]
-    assert set(runner._resumable_append_cache.keys()) == {"r_same"}
-    assert set(runner.model_state.removed) == {1, 2, 3}
-    assert {rid for rid, _ in runner.model_state.preempted} == {"r_real_preempt", "r_parked", "r_interrupt"}
-
-    # Revalidate after finish: a sampling change must release the retained slot
-    # before stock admission, even when all slots were occupied.
-    runner._staged_writes = SimpleNamespace(activate=nullcontext, deferred=nullcontext)
-    runner._hidden_state_req_ids = set()
-
-    def stock_add(self, sched_out):
-        assert super_seen[-1] == {"r_same"}
-        assert self.model_state.preempted[-1] == ("r_same", 0)
-        assert self.model_state.removed[-1] == 0
-        assert "r_same" not in self._resumable_append_cache
-
-    monkeypatch.setattr(GPUModelRunner, "add_requests", stock_add)
-    out.scheduled_new_reqs[0].sampling_params = SimpleNamespace(**{**vars(sp), "max_tokens": 21})
-    runner.add_requests(out)
-    assert len(super_seen) == 2 and not runner._same_step_resumed_req_ids
-
-    def fail_admission(_out):
-        raise ValueError("invalid sampling parameters")
-
-    runner._same_step_resumed_req_ids = {"r_same"}
-    monkeypatch.setattr(runner, "_prepare_request_admission", fail_admission)
-    with pytest.raises(ValueError, match="invalid sampling parameters"):
-        runner.add_requests(out)
-    assert not runner._same_step_resumed_req_ids
-
-    # Leading non-resumable request must stop same-step reuse for trailing
-    # requests so super().add_requests() never sees an un-torn-down slot.
-    super_seen.clear()
-    runner.model_state.removed.clear()
-    runner.model_state.preempted.clear()
-    runner._resumable_append_cache = cache_rows([("r_same", "s0"), ("r_real_preempt", "s1")])
-    out_mixed = _FakeSchedOut(
-        finished_req_ids=set(),
-        preempted_req_ids={"r_same", "r_real_preempt"},
-        scheduled_new_reqs=[
-            make_req("r_real_preempt", "s1", [10, 11, 12, 13, 14, 15], num_computed=0),
-            make_req("r_same", "s0", [10, 11, 12, 13, 14, 15], num_computed=4),
-        ],
-        total_num_scheduled_tokens=10,
-    )
-    runner.finish_requests(out_mixed)
-    assert super_seen == [{"r_same", "r_real_preempt"}]
-    assert runner._resumable_append_cache == {}
-    assert set(runner.model_state.removed) == {0, 1}
-    assert {rid for rid, _ in runner.model_state.preempted} == {"r_same", "r_real_preempt"}
-    assert runner._same_step_resumed_req_ids == set()
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)

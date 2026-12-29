@@ -1188,39 +1188,7 @@ def _vocode_process_shape(
 
 
 def _stack_or_view_dim0(tensors: list[torch.Tensor]) -> torch.Tensor:
-    """Return a zero-copy contiguous dim-0 view if ``tensors`` are consecutive slices of one buffer."""
-    count = len(tensors)
-    if count == 1:
-        return tensors[0]
-    first = tensors[0]
-    if first.ndim >= 1 and int(first.shape[0]) == 1 and first.numel() > 0 and first.is_contiguous():
-        target_shape = (count, *first.shape[1:])
-        s0 = first.stride()
-        step = s0[0]
-        # is_contiguous() ignores singleton strides, including zero for an expanded row.
-        if step != first.numel():
-            return torch.cat(tensors, dim=0)
-        storage = first.untyped_storage()
-        base_ptr = storage.data_ptr()
-        off0 = first.storage_offset()
-        ok = True
-        for i in range(1, count):
-            t = tensors[i]
-            if (
-                t.shape != first.shape
-                or t.dtype != first.dtype
-                or t.device != first.device
-                or t.untyped_storage().data_ptr() != base_ptr
-                or t.stride() != s0
-                or t.storage_offset() != off0 + i * step
-            ):
-                ok = False
-                break
-        if ok:
-            numel_total = count * step
-            if off0 + numel_total <= storage.nbytes() // first.element_size():
-                return torch.as_strided(first, target_shape, s0, off0)
-    return torch.cat(list(tensors), dim=0)
+    return tensors[0] if len(tensors) == 1 else torch.cat(list(tensors), dim=0)
 
 
 def _synthesize_batched_harmonic_source(
@@ -1516,35 +1484,22 @@ def _batched_vocode_process_group(
 
     assert shape_ref is not None
     f0_in_len, f0_delta_ref, f0_slice_ref, dec_in_len, dec_emit_ref, speech_delta_ref = shape_ref
-    use_uniform = uniform_rel and rel_key_ref is not None
+    if not (uniform_rel and rel_key_ref is not None):
+        return None
 
     # 1. Append fresh mel (when provided) and gather batched f0 inputs.
-    full_mels: torch.Tensor | None = None
-    appended_mels: list[torch.Tensor] = []
-    if use_uniform:
-        assert rel_key_ref is not None
-        f0_rel, dec_mel_start, dec_mel_end, dec_src_start, keep_mel_rel, keep_src_rel = rel_key_ref
-        mel_hist_batch = _stack_or_view_dim0([cache["mel"] for cache in caches])
-        if mels is not None:
-            mel_new_batch = _stack_or_view_dim0(mels)
-            if mel_new_batch.dtype != torch.float32:
-                mel_new_batch = mel_new_batch.float()
-            full_mels = torch.cat((mel_hist_batch, mel_new_batch), dim=2)
-        else:
-            full_mels = mel_hist_batch
-        f0_batch_in = full_mels[:, :, f0_rel:]
+    f0_rel, dec_mel_start, dec_mel_end, dec_src_start, keep_mel_rel, keep_src_rel = rel_key_ref
+    mel_hist_batch = _stack_or_view_dim0([cache["mel"] for cache in caches])
+    if mels is not None:
+        mel_new_batch = _stack_or_view_dim0(mels)
+        if mel_new_batch.dtype != torch.float32:
+            mel_new_batch = mel_new_batch.float()
+        full_mels = torch.cat((mel_hist_batch, mel_new_batch), dim=2)
     else:
-        f0_inputs: list[torch.Tensor] = []
-        for idx, (cache, row_meta) in enumerate(zip(caches, meta, strict=True)):
-            mel_offset, _, _, _, f0_start, _, _, _, _ = row_meta
-            full_mel = torch.cat((cache["mel"], mels[idx].float()), dim=2) if mels is not None else cache["mel"]
-            appended_mels.append(full_mel)
-            f0_inputs.append(full_mel[:, :, f0_start - mel_offset :])
-        f0_batch_in = torch.cat(f0_inputs, dim=0)
+        full_mels = mel_hist_batch
+    f0_batch_in = full_mels[:, :, f0_rel:]
 
     # 2. Run F0 predictor, harmonic source synthesis, and CausalHiFT decode in one GPU pass.
-    full_srcs: torch.Tensor | None = None
-    full_sources: list[torch.Tensor] = []
     with torch.amp.autocast(ref_dev.type, enabled=False):
         cycles, new_sources = _run_f0_and_hift_batch(
             model,
@@ -1558,23 +1513,10 @@ def _batched_vocode_process_group(
         )
         next_phases = cycles[:, -1:].remainder(1).clone()
 
-        if use_uniform:
-            assert full_mels is not None
-            src_hist_batch = _stack_or_view_dim0([cache["source"] for cache in caches])
-            full_srcs = torch.cat((src_hist_batch, new_sources), dim=2)
-            dec_features = full_mels[:, :, dec_mel_start:dec_mel_end]
-            dec_sources = full_srcs[:, :, dec_src_start:]
-        else:
-            dec_features_list: list[torch.Tensor] = []
-            dec_sources_list: list[torch.Tensor] = []
-            for idx, (full_mel, cache, row_meta) in enumerate(zip(appended_mels, caches, meta, strict=True)):
-                mel_offset, source_offset, _, _, _, new_source_end, _, dec_start, _ = row_meta
-                full_src = torch.cat((cache["source"], new_sources[idx : idx + 1]), dim=2)
-                full_sources.append(full_src)
-                dec_features_list.append(full_mel[:, :, dec_start - mel_offset : new_source_end - mel_offset])
-                dec_sources_list.append(full_src[:, :, (dec_start - source_offset) * hop :])
-            dec_features = torch.cat(dec_features_list, dim=0)
-            dec_sources = torch.cat(dec_sources_list, dim=0)
+        src_hist_batch = _stack_or_view_dim0([cache["source"] for cache in caches])
+        full_srcs = torch.cat((src_hist_batch, new_sources), dim=2)
+        dec_features = full_mels[:, :, dec_mel_start:dec_mel_end]
+        dec_sources = full_srcs[:, :, dec_src_start:]
 
         expected_samples = speech_delta_ref * hop
         batched_speech = _decode_hift_sliced(
@@ -1587,40 +1529,18 @@ def _batched_vocode_process_group(
         )
 
     # 3. Materialize kept cache slices, run _observe(), and batch uniform postprocessing.
-    kept_mels = full_mels[:, :, keep_mel_rel:].clone() if use_uniform and full_mels is not None else None
-    kept_srcs = full_srcs[:, :, keep_src_rel:].clone() if use_uniform and full_srcs is not None else None
+    kept_mels = full_mels[:, :, keep_mel_rel:].clone()
+    kept_srcs = full_srcs[:, :, keep_src_rel:].clone()
     observe = getattr(bounded_vocoder, "_observe", None)
     if callable(observe):
-        if (
-            use_uniform
-            and full_mels is not None
-            and full_srcs is not None
-            and kept_mels is not None
-            and kept_srcs is not None
-        ):
-            mel_buf_f = int(full_mels.shape[-1]) if mels is not None else 0
-            src_buf_f = int(full_srcs.shape[-1]) // hop
-            mel_cache_f = int(kept_mels.shape[-1])
-            src_cache_f = int(kept_srcs.shape[-1]) // hop
-        else:
-            mel_buf_f = max(m.shape[-1] for m in appended_mels) if mels is not None else 0
-            src_buf_f = max(s.shape[-1] for s in full_sources) // hop
-            mel_cache_f = max(
-                int(m.shape[-1]) - (max(0, min(rm[6] - history, rm[5] - f0_left)) - rm[0])
-                for m, rm in zip(appended_mels, meta, strict=True)
-            )
-            src_cache_f = max(
-                (int(s.shape[-1]) - (max(0, rm[6] - history) - rm[1]) * hop) // hop
-                for s, rm in zip(full_sources, meta, strict=True)
-            )
         observe(
-            mel_buffer_frames=mel_buf_f,
-            source_buffer_frames=src_buf_f,
+            mel_buffer_frames=int(full_mels.shape[-1]) if mels is not None else 0,
+            source_buffer_frames=int(full_srcs.shape[-1]) // hop,
             f0_input_frames=f0_in_len,
             cumsum_frames=f0_delta_ref,
             decoder_input_frames=dec_in_len,
-            mel_cache_frames=mel_cache_f,
-            source_cache_frames=src_cache_f,
+            mel_cache_frames=int(kept_mels.shape[-1]),
+            source_cache_frames=int(kept_srcs.shape[-1]) // hop,
         )
 
     batch_post_done = clear_first_flags = advance_gate_pos = False
@@ -1641,17 +1561,12 @@ def _batched_vocode_process_group(
     staged = [_copy_vocoder_cache(cache) for cache in caches] if need_stage else caches
     outputs: list[torch.Tensor] = []
     for idx, (cache, row_meta) in enumerate(zip(staged, meta, strict=True)):
-        mel_offset, source_offset, _, _, _, new_source_end, new_emitted, _, was_first = row_meta
+        _, _, _, _, _, new_source_end, new_emitted, _, was_first = row_meta
         keep_mel = max(0, min(new_emitted - history, new_source_end - f0_left))
         keep_source = max(0, new_emitted - history)
-        if kept_mels is not None and kept_srcs is not None:
-            cache["mel"] = kept_mels[idx : idx + 1]
-            cache["source"] = kept_srcs[idx : idx + 1]
-            cache["phase"] = next_phases[idx : idx + 1]
-        else:
-            cache["mel"] = appended_mels[idx][:, :, keep_mel - mel_offset :].clone()
-            cache["source"] = full_sources[idx][:, :, (keep_source - source_offset) * hop :].clone()
-            cache["phase"] = next_phases[idx : idx + 1].clone()
+        cache["mel"] = kept_mels[idx : idx + 1]
+        cache["source"] = kept_srcs[idx : idx + 1]
+        cache["phase"] = next_phases[idx : idx + 1]
         cache["mel_offset"].fill_(keep_mel)
         cache["source_offset"].fill_(keep_source)
         cache["source_end"].fill_(new_source_end)

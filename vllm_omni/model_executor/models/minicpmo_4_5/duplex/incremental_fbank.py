@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import copy
 import math
-import sys
-import weakref
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -34,33 +32,32 @@ logger = init_logger(__name__)
 # Recompute start granularity, trailing recompute frames not kept, and the
 # left-edge recompute after a slide (>= the 2 frames reading the pad).
 _ALIGN_FRAMES = 16
-_FEATURE_EXTRACTOR_ATTRS = ("n_fft", "hop_length", "n_samples", "sampling_rate", "mel_filters", "set_spac_log_norm")
-_FEATURE_EXTRACTOR_ATTRS += ("dynamic_log_norm", "dynamic_range_db", "log_floor_db")
+_FEATURE_EXTRACTOR_ATTRS = (
+    "n_fft",
+    "hop_length",
+    "n_samples",
+    "sampling_rate",
+    "mel_filters",
+    "set_spac_log_norm",
+    "dynamic_log_norm",
+    "dynamic_range_db",
+    "log_floor_db",
+)
+_PROCESS_CONTRACT_ATTRS = (
+    "left_samples_dropped",
+    "chunk_count",
+    "chunk_frames",
+    "cnn_redundancy_frames",
+    "base_T",
+    "last_emitted_T",
+    "total_samples_processed",
+    "is_first",
+)
 _INCREMENTAL_CLASSES: dict[type, type] = {}
 _SELF_CHECKED: dict[tuple[type, type], bool] = {}
 _IFB_POOL_LOCK = Lock()
-_IFB_LOG_BUF_POOL: dict[tuple[int, int], list[np.ndarray]] = {}
-_IFB_RING_POOL: dict[int, list[np.ndarray]] = {}
-_IFB_POOL_CAP_PER_KEY = 64
 _IFB_HANN_WINDOWS: dict[tuple[int, torch.dtype], torch.Tensor] = {}
-_IFB_SCALAR_FLOORS: dict[tuple[float, torch.dtype], torch.Tensor] = {}
 _IFB_MEL_FILTERS_CACHE: dict[tuple[tuple[int, ...], tuple[int, ...], str], tuple[bytes, torch.Tensor]] = {}
-
-
-def _cached_scalar_floor(value: float, dtype: torch.dtype) -> torch.Tensor:
-    if value == 0 or not math.isfinite(value):
-        return torch.tensor(value, dtype=dtype, device="cpu")
-    key = (float(value), dtype)
-    tensor = _IFB_SCALAR_FLOORS.get(key)
-    if tensor is None:
-        with _IFB_POOL_LOCK:
-            tensor = _IFB_SCALAR_FLOORS.get(key)
-            if tensor is None:
-                with torch.inference_mode(False):
-                    tensor = torch.tensor(value, dtype=dtype, device="cpu")
-                if len(_IFB_SCALAR_FLOORS) < 32:
-                    _IFB_SCALAR_FLOORS[key] = tensor
-    return tensor
 
 
 def _is_bytes_backed(arr: np.ndarray) -> bool:
@@ -119,47 +116,6 @@ def _cached_hann_window(n_fft: int) -> torch.Tensor:
     return win
 
 
-def _acquire_f32_pool(pool: dict[Any, list[np.ndarray]], key: Any, shape: int | tuple[int, ...]) -> np.ndarray:
-    with _IFB_POOL_LOCK:
-        bucket = pool.get(key)
-        if bucket:
-            return bucket.pop()
-    return np.empty(shape, dtype=np.float32)
-
-
-def _release_f32_pool(pool: dict[Any, list[np.ndarray]], arr: np.ndarray | None, key: Any) -> None:
-    if (
-        not isinstance(arr, np.ndarray)
-        or arr.dtype != np.float32
-        or not arr.flags.c_contiguous
-        or not arr.flags.writeable
-        or not arr.flags.owndata
-    ):
-        return
-    with _IFB_POOL_LOCK:
-        bucket = pool.setdefault(key, [])
-        if len(bucket) < _IFB_POOL_CAP_PER_KEY:
-            bucket.append(arr)
-
-
-def _acquire_log_buf(n_mels: int, max_frames: int) -> np.ndarray:
-    return _acquire_f32_pool(_IFB_LOG_BUF_POOL, (n_mels, max_frames), (1, n_mels, max_frames))
-
-
-def _release_log_buf(buf: np.ndarray) -> None:
-    if buf.ndim == 3 and buf.shape[0] == 1:
-        _release_f32_pool(_IFB_LOG_BUF_POOL, buf, (int(buf.shape[1]), int(buf.shape[2])))
-
-
-def _acquire_ring(needed: int) -> np.ndarray:
-    return _acquire_f32_pool(_IFB_RING_POOL, needed, needed)
-
-
-def _release_ring(ring: np.ndarray | None) -> None:
-    if isinstance(ring, np.ndarray) and ring.ndim == 1:
-        _release_f32_pool(_IFB_RING_POOL, ring, int(ring.shape[0]))
-
-
 def _stft_segment_len(start: int, stop: int, n_fft: int, hop: int) -> int:
     return (stop - start) * hop + n_fft
 
@@ -184,44 +140,6 @@ def _fill_stft_segment(dst: np.ndarray, buffer: np.ndarray, start: int, stop: in
             dst[seg_len - pad_r :] = buffer[-2::-1][:pad_r]
         return
     dst[:] = np.pad(buffer, (pad_l, pad_r), mode="reflect")[lo + pad_l : hi + pad_l]
-
-
-def _fill_stft_segment_concat(
-    dst: np.ndarray,
-    old_buf: np.ndarray,
-    chunk: np.ndarray,
-    start: int,
-    stop: int,
-    n_fft: int,
-    hop: int,
-) -> bool:
-    """Fill ``dst`` from ``concat(old_buf, chunk)`` without mutating or allocating the full buffer."""
-    half = n_fft // 2
-    lo, hi = start * hop - half, stop * hop + half
-    old_len = len(old_buf)
-    chunk_len = len(chunk)
-    length = old_len + chunk_len
-    if lo < 0:
-        return False
-    pad_r = max(0, hi - length)
-    if pad_r >= chunk_len:
-        return False
-    core_end = min(hi, length)
-    out_pos = 0
-    if lo < old_len:
-        old_end = min(core_end, old_len)
-        n_old = old_end - lo
-        dst[:n_old] = old_buf[lo:old_end]
-        out_pos = n_old
-    if core_end > old_len:
-        c_lo = max(0, lo - old_len)
-        c_hi = core_end - old_len
-        n_c = c_hi - c_lo
-        dst[out_pos : out_pos + n_c] = chunk[c_lo:c_hi]
-        out_pos += n_c
-    if pad_r > 0:
-        dst[out_pos : out_pos + pad_r] = chunk[-2::-1][:pad_r]
-    return True
 
 
 def _stft_power(buffer: np.ndarray, start: int, stop: int, n_fft: int, hop: int, window: torch.Tensor) -> np.ndarray:
@@ -252,11 +170,10 @@ class _IncrementalFbankMixin:
     """Overrides of the remote ``StreamingMelProcessorExact``, mixed in by ``enable_incremental_fbank``."""
 
     #: Cached raw ``log10(clamp(mel_filters.T @ |STFT|^2, 1e-10))`` frames; ``[0, _ifb_valid)`` are exact.
-    #: Lazily materialized on demand so streaming hot paths avoid eager 960 KB strided scatter writes.
+    #: Lazily materialized on demand so GPU streaming avoids eager CPU scatter writes.
     _ifb_log_spec_buf: torch.Tensor | None = None
     _ifb_lazy_segs: list[tuple[int, int, torch.Tensor]] | None = None
     _ifb_log_shape: tuple[int, int] | None = None
-    _ifb_log_storage: np.ndarray | None = None
     _ifb_filter_source: np.ndarray | None = None
     _ifb_filter_snapshot: bytes | None = None
     _ifb_hop: int | None = None
@@ -268,10 +185,8 @@ class _IncrementalFbankMixin:
     _ifb_guard: np.ndarray | None = None
     _ifb_guard_buf: np.ndarray | None = None
     _ifb_guard_nonzero = False
-    #: Cached FP32 scalar max over ``_ifb_log_spec[:, :, :_ifb_prefix_max_end]``.
-    _ifb_prefix_max_buf: torch.Tensor | None = None
-    _ifb_prefix_max_f: float | None = None
-    _ifb_prefix_max_gpu: torch.Tensor | None = None
+    #: Cached 0-D FP32 scalar max (CPU or CUDA) over ``_ifb_log_spec[:, :, :_ifb_prefix_max_end]``.
+    _ifb_prefix_max: torch.Tensor | None = None
     _ifb_last_gpu_stream: torch.cuda.Stream | None = None
     _ifb_prefix_max_end = 0
     _ifb_window: torch.Tensor | None = None
@@ -282,8 +197,6 @@ class _IncrementalFbankMixin:
     _ifb_ring: np.ndarray | None = None
     _ifb_ring_ro_arr: np.ndarray | None = None
     _ifb_owned_buf: np.ndarray | None = None
-    _ifb_contract_key: tuple[Any, ...] | None = None
-    _ifb_contract_hop: int = 0
 
     def _ifb_wait_for_gpu(self, stream: torch.cuda.Stream | None = None) -> None:
         # record_stream protects lifetime, not readiness. A chunk may consume
@@ -295,35 +208,37 @@ class _IncrementalFbankMixin:
         if current != previous:
             current.wait_stream(previous)
 
-    @property
-    def _ifb_prefix_max(self) -> torch.Tensor | None:
-        if getattr(self, "_ifb_cache_owner", None) is not self:
-            return None
-        t = self._ifb_prefix_max_buf
-        if t is None and self._ifb_prefix_max_f is not None:
-            with torch.inference_mode(False):
-                t = torch.tensor(self._ifb_prefix_max_f, dtype=torch.float32)
-            self._ifb_prefix_max_buf = t
-        elif t is None and self._ifb_prefix_max_gpu is not None:
-            self._ifb_wait_for_gpu()
-            with torch.inference_mode(False):
-                t = self._ifb_prefix_max_gpu.detach().to(device="cpu", dtype=torch.float32)
-            self._ifb_prefix_max_buf = t
-        return t
+    def _ifb_prefix_max_cpu(self) -> torch.Tensor | None:
+        p = self._ifb_prefix_max
+        if p is None or p.device.type == "cpu":
+            return p
+        self._ifb_wait_for_gpu()
+        with torch.inference_mode(False):
+            p = p.detach().to(device="cpu", dtype=torch.float32)
+        self._ifb_prefix_max = p
+        return p
 
-    @_ifb_prefix_max.setter
-    def _ifb_prefix_max(self, value: torch.Tensor | None) -> None:
-        self._ifb_prefix_max_buf = value
-        self._ifb_prefix_max_f = None
-        self._ifb_prefix_max_gpu = None
+    def _ifb_clear_valid_state(self, *, clear_lazy: bool = False) -> None:
+        self._ifb_valid = 0
+        self._ifb_guard = None
+        self._ifb_guard_nonzero = False
+        self._ifb_prefix_max = None
+        self._ifb_prefix_max_end = 0
+        if clear_lazy:
+            self._ifb_lazy_segs = None
+
+    def _ifb_apply_norm_mode(self, fe: Any, buf_len: int) -> None:
+        if buf_len < 5 * self.sample_rate:
+            fe.set_spac_log_norm(log_floor_db=-10)
+        else:
+            fe.set_spac_log_norm(dynamic_range_db=8)
 
     def _ifb_materialize_log_spec(self, n_mels: int, max_frames: int) -> torch.Tensor:
         """Allocate (if needed) and replay any deferred ``(start, frames, raw)`` segments."""
         buf = self._ifb_log_spec_buf
         if buf is None or buf.shape != (1, n_mels, max_frames) or buf.is_inference():
-            self._ifb_log_storage = _acquire_log_buf(n_mels, max_frames)
             with torch.inference_mode(False):
-                buf = torch.from_numpy(self._ifb_log_storage)
+                buf = torch.empty((1, n_mels, max_frames), dtype=torch.float32)
             self._ifb_log_spec_buf = buf
         self._ifb_log_shape = (n_mels, max_frames)
         segs = self._ifb_lazy_segs
@@ -337,31 +252,9 @@ class _IncrementalFbankMixin:
             segs.clear()
         return buf
 
-    def _ifb_log_max_on_device(self, end: int, device: torch.device) -> torch.Tensor:
-        """Recover a missing prefix maximum across materialized and deferred frames."""
-        segs = self._ifb_lazy_segs or ()
-        cur_stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
-        maxima = []
-        base_end = min(end, segs[0][0]) if segs else end
-        if base_end:
-            assert self._ifb_log_spec_buf is not None
-            maxima.append(self._ifb_log_spec_buf[:, :, :base_end].max().to(device, non_blocking=True))
-        for start, stop, raw in segs:
-            if start >= end:
-                break
-            if cur_stream is not None and raw.is_cuda:
-                raw.record_stream(cur_stream)
-            maxima.append(raw[:, : min(stop, end) - start].max().to(device, non_blocking=True))
-        return maxima[0] if len(maxima) == 1 else torch.stack(maxima).max()
-
     def _ifb_reset_caches(self) -> None:
         self._ifb_last_gpu_stream = None
-        self._ifb_valid = 0
-        self._ifb_guard = None
-        self._ifb_guard_nonzero = False
-        self._ifb_prefix_max = None
-        self._ifb_prefix_max_end = 0
-        self._ifb_lazy_segs = None
+        self._ifb_clear_valid_state(clear_lazy=True)
         self._ifb_owned_buf = None
         self._ifb_ring_ro_arr = None
         self._ifb_ring = None
@@ -370,17 +263,14 @@ class _IncrementalFbankMixin:
         if getattr(self, "_ifb_cache_owner", None) is not self:
             self._ifb_log_spec_buf = None
             self._ifb_log_shape = None
-            self._ifb_log_storage = None
             self._ifb_filter_source = None
             self._ifb_filter_snapshot = None
-            self._ifb_contract_key = None
-            self._ifb_contract_hop = 0
-            self._ifb_reset_caches()
             self._ifb_guard_buf = None
             self._ifb_window = None
             self._ifb_mel_filters = None
             self._ifb_dropped = 0
             self._ifb_length = 0
+            self._ifb_reset_caches()
             self._ifb_cache_owner = self
 
     def _ifb_prepare_filters(
@@ -405,11 +295,7 @@ class _IncrementalFbankMixin:
             self._ifb_filter_source = fe.mel_filters
             self._ifb_filter_snapshot = snapshot
             self._ifb_log_spec_buf = None
-            self._ifb_log_storage = None
-            self._ifb_lazy_segs = None
-            self._ifb_valid = 0
-            self._ifb_prefix_max = None
-            self._ifb_prefix_max_end = 0
+            self._ifb_clear_valid_state(clear_lazy=True)
         self._ifb_log_shape = (n_mels, max_frames)
         return n_mels, max_frames, changed
 
@@ -417,47 +303,21 @@ class _IncrementalFbankMixin:
         self, fe: Any, n_fft: int, hop: int, snapshots: dict[int, bytes] | None = None
     ) -> torch.Tensor:
         """Keep the projection and its valid prefix tied to the current extractor."""
-        n_mels, max_frames, changed = self._ifb_prepare_filters(fe, n_fft, hop, snapshots)
-        buf = self._ifb_log_spec_buf
-        if buf is None or buf.shape != (1, n_mels, max_frames) or buf.is_inference():
-            buf = self._ifb_materialize_log_spec(n_mels, max_frames)
-            if not changed and self._ifb_valid == 0:
-                changed = True
-        elif self._ifb_lazy_segs:
-            buf = self._ifb_materialize_log_spec(n_mels, max_frames)
-        if changed:
-            self._ifb_valid = 0
+        n_mels, max_frames, _ = self._ifb_prepare_filters(fe, n_fft, hop, snapshots)
+        buf = self._ifb_materialize_log_spec(n_mels, max_frames)
+        if self._ifb_valid == 0:
             self._ifb_prefix_max = None
             self._ifb_prefix_max_end = 0
         return buf
 
     def _ifb_release_caches(self) -> None:
-        """Return exclusively owned scratch buffers to the process pool on session close."""
-        owner = getattr(self, "_ifb_cache_owner", None)
-        storage = self._ifb_log_storage
-        self._ifb_log_storage = None
-        ring = self._ifb_ring
-        owned_buf = self._ifb_owned_buf
+        """Clear incremental fbank scratch buffers on session close."""
         self._ifb_log_spec_buf = None
         self._ifb_log_shape = None
-        self._ifb_contract_key = None
-        self._ifb_contract_hop = 0
-        self._ifb_reset_caches()
         self._ifb_guard_buf = None
         self._ifb_dropped = 0
         self._ifb_length = 0
-        if owner is not self:
-            return
-        # from_numpy retains the owner for the entire storage lifetime, including
-        # detached tensors and exported arrays that bypass the Tensor refcount.
-        if storage is not None and sys.getrefcount(storage) == 2:
-            _release_log_buf(storage)
-        if ring is not None and getattr(self, "buffer", None) is owned_buf:
-            self.buffer = np.empty(0, dtype=np.float32)
-            del owned_buf
-            # Recycle ring only when no view, snapshot, or ShadowFbank references it.
-            if sys.getrefcount(ring) == 2:
-                _release_ring(ring)
+        self._ifb_reset_caches()
 
     def reset(self) -> None:
         super().reset()
@@ -488,7 +348,7 @@ class _IncrementalFbankMixin:
             ring_ro = None
         needed = max(max_samples + max(n_ch, 32768), new_len)
         if ring is None or len(ring) < needed:
-            new_ring = _acquire_ring(needed)
+            new_ring = np.empty(needed, dtype=np.float32)
             if old_len > 0:
                 new_ring[:old_len] = cur
             ring = new_ring
@@ -521,48 +381,35 @@ class _IncrementalFbankMixin:
     def _ifb_supports_process_contract(self) -> tuple[bool, int]:
         """Return ``(ok, feature_hop)`` when this processor satisfies the streaming contract."""
         try:
-            if not callable(self._maybe_slide_buffer) or not callable(self._stable_frames_count):
+            if not (
+                callable(self._maybe_slide_buffer)
+                and callable(self._stable_frames_count)
+                and all(hasattr(self, attr) for attr in _PROCESS_CONTRACT_ATTRS)
+            ):
                 return False, 0
-            buf = self.buffer
-            sample_rate = self.sample_rate
-            _ = (
-                self.left_samples_dropped,
-                self.chunk_count,
-                self.chunk_frames,
-                self.cnn_redundancy_frames,
-                self.base_T,
-                self.last_emitted_T,
-                self.total_samples_processed,
-                self.is_first,
+            buf, fe = self.buffer, self.feature_extractor
+            if not all(hasattr(fe, attr) for attr in _FEATURE_EXTRACTOR_ATTRS):
+                return False, 0
+            feature_hop, n_fft, n_samples = int(fe.hop_length), int(fe.n_fft), int(fe.n_samples)
+            ok = (
+                isinstance(buf, np.ndarray)
+                and buf.ndim == 1
+                and buf.dtype == np.float32
+                and callable(fe.set_spac_log_norm)
+                and feature_hop > 0
+                and feature_hop == int(self.hop_length)
+                and n_fft > 0
+                and n_fft % 2 == 0
+                and n_samples >= n_fft
+                and isinstance(fe.mel_filters, np.ndarray)
+                and fe.mel_filters.ndim == 2
+                and fe.mel_filters.shape[0] == n_fft // 2 + 1
+                and getattr(fe, "dither", 0.0) == 0.0
+                and fe.sampling_rate == self.sample_rate
             )
-            fe = self.feature_extractor
-            sampling_rate = fe.sampling_rate
-            mel_filters = fe.mel_filters
-            set_norm = fe.set_spac_log_norm
-            _ = (fe.dynamic_log_norm, fe.dynamic_range_db, fe.log_floor_db)
-            processor_hop = int(self.hop_length)
-            feature_hop = int(fe.hop_length)
-            n_fft = int(fe.n_fft)
-            n_samples = int(fe.n_samples)
+            return ok, feature_hop
         except (AttributeError, TypeError, ValueError, OverflowError):
             return False, 0
-        ok = (
-            isinstance(buf, np.ndarray)
-            and buf.ndim == 1
-            and buf.dtype == np.float32
-            and callable(set_norm)
-            and feature_hop > 0
-            and n_fft > 0
-            and n_fft % 2 == 0
-            and n_samples >= n_fft
-            and isinstance(mel_filters, np.ndarray)
-            and mel_filters.ndim == 2
-            and mel_filters.shape[0] == n_fft // 2 + 1
-            and getattr(fe, "dither", 0.0) == 0.0
-            and sampling_rate == sample_rate
-            and feature_hop == processor_hop
-        )
-        return ok, feature_hop
 
     def _ifb_can_fast_extract(self, fe: Any, buffer: Any) -> bool:
         return (
@@ -573,6 +420,118 @@ class _IncrementalFbankMixin:
             and getattr(fe, "dither", 0.0) == 0.0
             and fe.sampling_rate == self.sample_rate
         )
+
+    def _ifb_update_guard(
+        self,
+        buffer: np.ndarray,
+        n_fft: int,
+        hop: int,
+        frames: int,
+        fe: Any,
+        *,
+        trusted: bool,
+        rebased_nonzero: bool,
+        prev_guard_matched: int,
+    ) -> int:
+        # Keep frames whose window lies inside the buffer, minus the recompute's tail.
+        valid = min((len(buffer) - n_fft // 2) // hop + 1, frames - _ALIGN_FRAMES)
+        guard_end = (valid - 1) * hop + n_fft // 2
+        if guard_end < n_fft:
+            valid = 0
+            self._ifb_guard = None
+            self._ifb_guard_nonzero = False
+        elif trusted:
+            self._ifb_guard = None
+            self._ifb_guard_nonzero = True if rebased_nonzero else bool(np.any(buffer[:guard_end]))
+        else:
+            gbuf = self._ifb_guard_buf
+            if gbuf is None or len(gbuf) < int(fe.n_samples):
+                gbuf = np.empty(int(fe.n_samples), dtype=np.float32)
+                self._ifb_guard_buf = gbuf
+                prev_guard_matched = 0
+            if 0 < prev_guard_matched <= guard_end:
+                # Prefix [0:prev_guard_matched] was just verified equal to gbuf; copy only the delta tail.
+                if guard_end > prev_guard_matched:
+                    gbuf[prev_guard_matched:guard_end] = buffer[prev_guard_matched:guard_end]
+            else:
+                gbuf[:guard_end] = buffer[:guard_end]
+            self._ifb_guard = gbuf[:guard_end]
+            self._ifb_guard_nonzero = True if rebased_nonzero else bool(np.any(self._ifb_guard))
+        self._ifb_valid = valid
+        self._ifb_dropped = int(self.left_samples_dropped)
+        self._ifb_length = len(buffer)
+        return valid
+
+    def _ifb_update_dynamic_floor_cpu(
+        self,
+        log_buf: torch.Tensor,
+        start: int,
+        frames: int,
+        valid: int,
+        fe: Any,
+    ) -> torch.Tensor:
+        if not fe.dynamic_log_norm:
+            self._ifb_prefix_max = None
+            self._ifb_prefix_max_end = 0
+            return torch.tensor(fe.log_floor_db, dtype=log_buf.dtype)
+        prefix = self._ifb_prefix_max_cpu() if (start > 0 and self._ifb_prefix_max_end == start) else None
+        max_val = (
+            torch.maximum(prefix, log_buf[:, :, start:frames].max())
+            if prefix is not None
+            else log_buf[:, :, :frames].max()
+        )
+        new_end = valid // _ALIGN_FRAMES * _ALIGN_FRAMES
+        if new_end <= 0:
+            self._ifb_prefix_max = None
+            self._ifb_prefix_max_end = 0
+        else:
+            if prefix is not None and start <= new_end:
+                self._ifb_prefix_max = (
+                    torch.maximum(prefix, log_buf[:, :, start:new_end].max()) if new_end > start else prefix
+                )
+            else:
+                self._ifb_prefix_max = log_buf[:, :, :new_end].max()
+            self._ifb_prefix_max_end = new_end
+        return max_val - fe.dynamic_range_db
+
+    def _ifb_plan_emit(self, t_full: int, *, is_last_chunk: bool = False) -> tuple[int, int, int, bool, dict[str, Any]]:
+        """Compute ``(emit_s, emit_e, core_e, should_emit, info)`` for the current buffer."""
+        stable_t = min(t_full, self._stable_frames_count())
+        stable_t_global = self.base_T + stable_t
+        core_s = self.last_emitted_T
+        core_e = core_s + self.chunk_frames
+        should_emit = stable_t_global >= core_e + self.cnn_redundancy_frames or is_last_chunk
+        if should_emit:
+            emit_s = max(0, min(max(0, core_s - self.cnn_redundancy_frames) - self.base_T, t_full))
+            emit_e = max(emit_s, min((core_e + self.cnn_redundancy_frames) - self.base_T, t_full))
+        else:
+            emit_s, emit_e = 0, 0
+        info = {
+            "type": "exact_chunk",
+            "chunk_number": self.chunk_count,
+            "emitted_frames": emit_e - emit_s,
+            "stable_T": stable_t,
+            "T_full": t_full,
+            "base_T": self.base_T,
+            "stable_T_global": stable_t_global,
+            "buffer_len_samples": int(self.buffer.shape[0]),
+            "left_samples_dropped": self.left_samples_dropped,
+            "core_start": core_s,
+            "core_end": core_e,
+        }
+        return emit_s, emit_e, core_e, should_emit, info
+
+    def _ifb_fallback_emit(
+        self, n_samples_chunk: int, *, is_last_chunk: bool = False
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        mel_full = self._extract_full()
+        emit_s, emit_e, core_e, should_emit, info = self._ifb_plan_emit(mel_full.shape[-1], is_last_chunk=is_last_chunk)
+        mel_out = mel_full[:, :, emit_s:emit_e] if should_emit else mel_full[:, :, 0:0]
+        if should_emit:
+            self.last_emitted_T = core_e
+        self.total_samples_processed += n_samples_chunk
+        self.is_first = False
+        return mel_out, info
 
     def _extract_full(self) -> torch.Tensor:
         return self._ifb_extract(slice_start=None, slice_end=None)
@@ -590,20 +549,13 @@ class _IncrementalFbankMixin:
             self._ifb_owned_buf = None
         if not self._ifb_can_fast_extract(fe, buffer):
             # Too short (the original raises), truncated, dithered or misconfigured: the original.
-            self._ifb_valid = 0
-            self._ifb_guard = None
-            self._ifb_guard_nonzero = False
-            self._ifb_prefix_max = None
-            self._ifb_prefix_max_end = 0
+            self._ifb_clear_valid_state()
             full = super()._extract_full()
             if slice_start is not None and slice_end is not None:
                 return full[:, :, slice_start:slice_end]
             return full
         # The original's log-floor switch, side effect on the feature extractor included.
-        if len(buffer) < 5 * self.sample_rate:
-            fe.set_spac_log_norm(log_floor_db=-10)
-        else:
-            fe.set_spac_log_norm(dynamic_range_db=8)
+        self._ifb_apply_norm_mode(fe, len(buffer))
         n_fft, hop = int(fe.n_fft), int(fe.hop_length)
         log_buf = self._ifb_prepare_buffers(fe, n_fft, hop)
         n_mels = int(log_buf.shape[1])
@@ -616,71 +568,27 @@ class _IncrementalFbankMixin:
             # leave log10(1e-10) at -10, which normalizes to (-10 + 4) / 4.
             # Check the full buffer unless an already-verified non-zero prefix was kept.
             if not rebased_nonzero and not np.any(buffer):
-                self._ifb_valid = 0
-                self._ifb_guard = None
-                self._ifb_guard_nonzero = False
-                self._ifb_prefix_max = None
-                self._ifb_prefix_max_end = 0
+                self._ifb_clear_valid_state()
                 out_len = (
                     max(0, min(slice_end, frames) - max(0, min(slice_start, frames)))
                     if slice_start is not None and slice_end is not None
                     else frames
                 )
-                return torch.from_numpy(np.full((1, n_mels, out_len), -1.5, dtype=np.float32))
+                return torch.full((1, n_mels, out_len), -1.5, dtype=torch.float32)
             start = rebased_valid // _ALIGN_FRAMES * _ALIGN_FRAMES
             new_power = _stft_power(buffer, start, frames, n_fft, hop, self._ifb_window)
             log_buf[:, :, start:frames] = _raw_log_mel(new_power, self._ifb_mel_filters)
-            # Keep frames whose window lies inside the buffer, minus the recompute's tail.
-            valid = min((len(buffer) - n_fft // 2) // hop + 1, frames - _ALIGN_FRAMES)
-            guard_end = (valid - 1) * hop + n_fft // 2
-            if guard_end < n_fft:
-                valid = 0
-                self._ifb_guard = None
-                self._ifb_guard_nonzero = False
-            elif trusted_append:
-                self._ifb_guard = None
-                self._ifb_guard_nonzero = True if rebased_nonzero else bool(np.any(buffer[:guard_end]))
-            else:
-                gbuf = self._ifb_guard_buf
-                if gbuf is None or len(gbuf) < int(fe.n_samples):
-                    gbuf = np.empty(int(fe.n_samples), dtype=np.float32)
-                    self._ifb_guard_buf = gbuf
-                    prev_guard_matched = 0
-                if prev_guard_matched > 0 and prev_guard_matched <= guard_end:
-                    # Prefix [0:prev_guard_matched] was just verified equal to gbuf; copy only the delta tail.
-                    if guard_end > prev_guard_matched:
-                        gbuf[prev_guard_matched:guard_end] = buffer[prev_guard_matched:guard_end]
-                else:
-                    gbuf[:guard_end] = buffer[:guard_end]
-                self._ifb_guard = gbuf[:guard_end]
-                self._ifb_guard_nonzero = True if rebased_nonzero else bool(np.any(self._ifb_guard))
-            self._ifb_valid = valid
-            self._ifb_dropped = int(self.left_samples_dropped)
-            self._ifb_length = len(buffer)
-            if fe.dynamic_log_norm:
-                if start > 0 and self._ifb_prefix_max is not None and self._ifb_prefix_max_end == start:
-                    tail_max = log_buf[:, :, start:frames].max()
-                    max_val = torch.maximum(self._ifb_prefix_max, tail_max)
-                else:
-                    max_val = log_buf[:, :, :frames].max()
-                new_end = valid // _ALIGN_FRAMES * _ALIGN_FRAMES
-                if new_end > 0:
-                    if self._ifb_prefix_max is not None and self._ifb_prefix_max_end == start and start <= new_end:
-                        if new_end > start:
-                            self._ifb_prefix_max = torch.maximum(
-                                self._ifb_prefix_max, log_buf[:, :, start:new_end].max()
-                            )
-                    else:
-                        self._ifb_prefix_max = log_buf[:, :, :new_end].max()
-                    self._ifb_prefix_max_end = new_end
-                else:
-                    self._ifb_prefix_max = None
-                    self._ifb_prefix_max_end = 0
-                floor = max_val - fe.dynamic_range_db
-            else:
-                self._ifb_prefix_max = None
-                self._ifb_prefix_max_end = 0
-                floor = torch.tensor(fe.log_floor_db, dtype=log_buf.dtype)
+            valid = self._ifb_update_guard(
+                buffer,
+                n_fft,
+                hop,
+                frames,
+                fe,
+                trusted=trusted_append,
+                rebased_nonzero=rebased_nonzero,
+                prev_guard_matched=prev_guard_matched,
+            )
+            floor = self._ifb_update_dynamic_floor_cpu(log_buf, start, frames, valid, fe)
             if slice_start is not None and slice_end is not None:
                 s = max(0, min(slice_start, frames))
                 e = max(s, min(slice_end, frames))
@@ -704,64 +612,15 @@ class _IncrementalFbankMixin:
         self.chunk_count += 1
         chunk_f32 = np.asarray(audio_chunk, dtype=np.float32)
         trusted_append = self._ifb_append_and_slide(chunk_f32, max_samples=int(fe.n_samples))
-
-        if self._ifb_can_fast_extract(fe, self.buffer):
-            T_full = len(self.buffer) // feature_hop
-            stable_T = min(T_full, self._stable_frames_count())
-            stable_T_global = self.base_T + stable_T
-            core_start_g = self.last_emitted_T
-            core_end_g = core_start_g + self.chunk_frames
-            required_stable_g = core_end_g + self.cnn_redundancy_frames
-            if stable_T_global >= required_stable_g or is_last_chunk:
-                emit_start_g = max(0, core_start_g - self.cnn_redundancy_frames)
-                emit_end_g = core_end_g + self.cnn_redundancy_frames
-                emit_start = max(0, min(emit_start_g - self.base_T, T_full))
-                emit_end = max(emit_start, min(emit_end_g - self.base_T, T_full))
-                mel_output = self._ifb_extract(
-                    slice_start=emit_start,
-                    slice_end=emit_end,
-                    trusted_append=trusted_append,
-                )
-                self.last_emitted_T = core_end_g
-            else:
-                mel_output = self._ifb_extract(
-                    slice_start=0,
-                    slice_end=0,
-                    trusted_append=trusted_append,
-                )
-        else:
-            mel_full = self._extract_full()
-            T_full = mel_full.shape[-1]
-            stable_T = min(T_full, self._stable_frames_count())
-            stable_T_global = self.base_T + stable_T
-            core_start_g = self.last_emitted_T
-            core_end_g = core_start_g + self.chunk_frames
-            required_stable_g = core_end_g + self.cnn_redundancy_frames
-            if stable_T_global >= required_stable_g or is_last_chunk:
-                emit_start_g = max(0, core_start_g - self.cnn_redundancy_frames)
-                emit_end_g = core_end_g + self.cnn_redundancy_frames
-                emit_start = max(0, min(emit_start_g - self.base_T, T_full))
-                emit_end = max(emit_start, min(emit_end_g - self.base_T, T_full))
-                mel_output = mel_full[:, :, emit_start:emit_end]
-                self.last_emitted_T = core_end_g
-            else:
-                mel_output = mel_full[:, :, 0:0]
-
+        if not self._ifb_can_fast_extract(fe, self.buffer):
+            return self._ifb_fallback_emit(len(audio_chunk), is_last_chunk=is_last_chunk)
+        t_full = len(self.buffer) // feature_hop
+        emit_s, emit_e, core_e, should_emit, info = self._ifb_plan_emit(t_full, is_last_chunk=is_last_chunk)
+        mel_output = self._ifb_extract(slice_start=emit_s, slice_end=emit_e, trusted_append=trusted_append)
+        if should_emit:
+            self.last_emitted_T = core_e
         self.total_samples_processed += len(audio_chunk)
         self.is_first = False
-        info = {
-            "type": "exact_chunk",
-            "chunk_number": self.chunk_count,
-            "emitted_frames": mel_output.shape[-1],
-            "stable_T": stable_T,
-            "T_full": T_full,
-            "base_T": self.base_T,
-            "stable_T_global": stable_T_global,
-            "buffer_len_samples": int(self.buffer.shape[0]),
-            "left_samples_dropped": self.left_samples_dropped,
-            "core_start": core_start_g,
-            "core_end": core_end_g,
-        }
         return mel_output, info
 
     def _ifb_rebase(
@@ -777,8 +636,7 @@ class _IncrementalFbankMixin:
         """Rows still exact for ``buffer``: ``(valid_rows, verified_nonzero, matched_guard_len)``."""
         valid, self._ifb_valid = self._ifb_valid, 0
         if valid == 0:
-            self._ifb_prefix_max = None
-            self._ifb_prefix_max_end = 0
+            self._ifb_clear_valid_state()
             return 0, False, 0
         shift = int(self.left_samples_dropped) - self._ifb_dropped
         guard_end = (valid - 1) * hop + n_fft // 2 - shift
@@ -792,9 +650,7 @@ class _IncrementalFbankMixin:
                 and (self._ifb_guard is None or not np.array_equal(buffer[:guard_end], self._ifb_guard[shift:]))
             )
         ):
-            self._ifb_guard_nonzero = False
-            self._ifb_prefix_max = None
-            self._ifb_prefix_max_end = 0
+            self._ifb_clear_valid_state()
             return 0, False, 0  # not the same stream (or not a hop-aligned slide of it): start over
         if shift == 0:
             matched = (
@@ -808,7 +664,7 @@ class _IncrementalFbankMixin:
         self._ifb_prefix_max = None
         self._ifb_prefix_max_end = 0
         if valid <= _ALIGN_FRAMES:
-            self._ifb_guard_nonzero = False
+            self._ifb_clear_valid_state()
             return 0, False, 0
         log_buf[:, :, :valid] = log_buf[:, :, drop : drop + valid].clone()
         # The new left edge's frames read the reflect pad.
@@ -904,39 +760,10 @@ def enable_incremental_fbank(mel_processor: Any) -> bool:  # Any: remote-code St
     return True
 
 
-@dataclass(frozen=True, slots=True)
-class ShadowFbank:
-    """One speculative append. Weak ownership prevents both id reuse and retention of the ring."""
-
-    owner: weakref.ReferenceType
-    buffer: weakref.ReferenceType
-    filters: weakref.ReferenceType
-    signature: tuple[int, ...]
-    chunk: np.ndarray
-    window: torch.Tensor
-    mel_filters: torch.Tensor
-    raw: torch.Tensor
-    max_split: tuple[int, float, float] | None = None
-
-
-def _same_float32_bytes(a: np.ndarray, b: np.ndarray) -> bool:
-    """Bit-exact float32 byte equality (including NaN and -0.0)."""
-    if a.shape != b.shape or a.dtype != b.dtype:
-        return False
-    if a.nbytes == 0:
-        return True
-    if not (a.flags.c_contiguous and b.flags.c_contiguous):
-        a = np.ascontiguousarray(a)
-        b = np.ascontiguousarray(b)
-    return memoryview(a).cast("B") == memoryview(b).cast("B")
-
-
 _GPU_FBANK_LOCK = Lock()
-_GPU_WIN_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None]] = {}
-_GPU_MF_T_CACHE: dict[
-    tuple[torch.device, int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None]
-] = {}
-_GPU_SCALAR_CACHE: dict[tuple[torch.device, float], tuple[torch.Tensor, torch.cuda.Event | None]] = {}
+_GPU_WIN_CACHE: dict[tuple[torch.device, int], tuple[Any, torch.Tensor, torch.cuda.Event | None]] = {}
+_GPU_MF_T_CACHE: dict[tuple[torch.device, int, tuple[int, ...]], tuple[Any, torch.Tensor, torch.cuda.Event | None]] = {}
+_GPU_SCALAR_CACHE: dict[tuple[torch.device, float], tuple[Any, torch.Tensor, torch.cuda.Event | None]] = {}
 _GPU_PIN_SLOTS = 8
 _GPU_PIN_RINGS: dict[int | None, Any] = {}
 _GPU_F32_STAGERS: dict[int | None, Any] = {}
@@ -989,6 +816,11 @@ def _try_stack_contiguous_views(tensors: Sequence[torch.Tensor]) -> torch.Tensor
     return torch.as_strided(t0, (n, *shape), (step, *stride0), off0)
 
 
+def _stack_or_view(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
+    stacked = _try_stack_contiguous_views(tensors)
+    return stacked if stacked is not None else torch.stack(tensors, dim=0)
+
+
 def _get_gpu_small_stager(cache: dict[int | None, Any], dtype: torch.dtype, device: torch.device) -> Any:
     dev_idx = device.index if device.index is not None else torch.accelerator.current_device_index()
     stager = cache.get(dev_idx)
@@ -1014,50 +846,46 @@ def _wait_ready_event(
     return False, ready
 
 
-def _cached_gpu_scalar(value: float, device: torch.device) -> torch.Tensor:
-    key = (device, float(value))
-    stream = torch.cuda.current_stream(device)
-    with _GPU_FBANK_LOCK:
-        entry = _GPU_SCALAR_CACHE.get(key)
-        if entry is None:
-            if len(_GPU_SCALAR_CACHE) >= 32:
-                _GPU_SCALAR_CACHE.clear()
-            with torch.inference_mode(False):
-                t = torch.tensor(float(value), dtype=torch.float32, device=device)
-            ready = torch.cuda.Event()
-            ready.record(stream)
-            _GPU_SCALAR_CACHE[key] = (t, ready)
-        else:
-            t, ready = entry
-            cleared, new_ready = _wait_ready_event(ready, stream)
-            if cleared:
-                _GPU_SCALAR_CACHE[key] = (t, new_ready)
-        t.record_stream(stream)
-        return t
-
-
 def _get_cached_gpu_tensor_locked(
-    cache: dict[Any, tuple[torch.Tensor, torch.Tensor, torch.cuda.Event | None]],
+    cache: dict[Any, tuple[Any, torch.Tensor, torch.cuda.Event | None]],
     key: Any,
-    src: torch.Tensor,
+    token: Any,
     stream: torch.cuda.Stream,
     upload: Callable[[], torch.Tensor],
+    *,
+    max_entries: int = 8,
 ) -> torch.Tensor:
     entry = cache.get(key)
-    if entry is not None and entry[0] is src:
+    if entry is not None and entry[0] is token:
         gpu = entry[1]
         cleared, new_ready = _wait_ready_event(entry[2], stream)
         if cleared:
-            cache[key] = (src, gpu, new_ready)
+            cache[key] = (token, gpu, new_ready)
         return gpu
-    if len(cache) >= 8:
+    if len(cache) >= max_entries:
         cache.clear()
     with torch.inference_mode(False):
         gpu = upload()
     ready = torch.cuda.Event()
     ready.record(stream)
-    cache[key] = (src, gpu, ready)
+    cache[key] = (token, gpu, ready)
     return gpu
+
+
+def _cached_gpu_scalar(value: float, device: torch.device) -> torch.Tensor:
+    val = float(value)
+    stream = torch.cuda.current_stream(device)
+    with _GPU_FBANK_LOCK:
+        t = _get_cached_gpu_tensor_locked(
+            _GPU_SCALAR_CACHE,
+            (device, val),
+            None,
+            stream,
+            lambda: torch.tensor(val, dtype=torch.float32, device=device),
+            max_entries=32,
+        )
+        t.record_stream(stream)
+        return t
 
 
 def _get_gpu_fbank_weights_locked(
@@ -1199,7 +1027,8 @@ def warmup_gpu_fbank(
     chunk_frames: int = 100,
     n_samples: int = 480000,
 ) -> bool:
-    """Pre-allocate GPU fbank pinned ring slots, host ring pool, and warm cuFFT/cuBLAS plans."""
+    """Pre-allocate GPU fbank pinned ring slots and warm cuFFT/cuBLAS plans."""
+    del n_samples
     dev = torch.device(device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         return False
@@ -1210,13 +1039,14 @@ def warmup_gpu_fbank(
     with torch.accelerator.device_index(dev_idx):
         if torch.cuda.is_current_stream_capturing():
             return False
-    n_mels = int(mel_filters.shape[1]) if isinstance(mel_filters, np.ndarray) and mel_filters.ndim == 2 else 80
+    is_mf = isinstance(mel_filters, np.ndarray) and mel_filters.ndim == 2
+    n_mels = int(mel_filters.shape[1]) if is_mf else 80
     mf_t = (
         _shared_mel_filters_f32(mel_filters)
-        if isinstance(mel_filters, np.ndarray) and mel_filters.ndim == 2
+        if is_mf
         else torch.zeros((n_fft // 2 + 1, n_mels), dtype=torch.float32, device="cpu")
     )
-    mf_imm = isinstance(mel_filters, np.ndarray) and _is_bytes_backed(mel_filters)
+    mf_imm = is_mf and _is_bytes_backed(mel_filters)
     win = _cached_hann_window(n_fft)
     batch = max(1, min(int(max_batch), 32))
     sizes = _fbank_warmup_frames(first_frames, chunk_frames)
@@ -1228,7 +1058,7 @@ def warmup_gpu_fbank(
     from vllm_omni.utils.device_copy import PinnedHostBuffer
 
     with _GPU_FBANK_LOCK, torch.accelerator.device_index(dev_idx), torch.autocast(dev.type, enabled=False):
-        win_gpu, mf_gpu_t = _get_gpu_fbank_weights_locked(n_fft, win, mf_t, dev, mf_immutable=mf_imm)
+        _, mf_gpu_t = _get_gpu_fbank_weights_locked(n_fft, win, mf_t, dev, mf_immutable=mf_imm)
         pin_buf = _GPU_PIN_RINGS.get(dev_idx)
         if pin_buf is None:
             pin_buf = _GPU_PIN_RINGS[dev_idx] = PinnedHostBuffer(slots=_GPU_PIN_SLOTS)
@@ -1237,8 +1067,7 @@ def warmup_gpu_fbank(
         if prev_tf32:
             torch.backends.cuda.matmul.allow_tf32 = False
         try:
-            max_frames_needed = batch * (max(sizes) + _ALIGN_FRAMES)
-            max_bucket = _select_rfft_frame_bucket(max_frames_needed)
+            max_bucket = _select_rfft_frame_bucket(batch * (max(sizes) + _ALIGN_FRAMES))
             warmup_rfft_buckets = tuple(b for b in _GPU_RFFT_FRAME_BUCKETS if b <= max_bucket)
             if max_bucket not in warmup_rfft_buckets:
                 warmup_rfft_buckets = (*warmup_rfft_buckets, max_bucket)
@@ -1255,49 +1084,24 @@ def warmup_gpu_fbank(
                     power_2d = torch.zeros((total_2d, n_fft // 2 + 1), dtype=torch.float32, device=dev).T
                     _ = torch.matmul(mf_gpu_t, power_2d)
                     warmed_2d_cols.add(total_2d)
-            torch.cuda.current_stream(dev).synchronize()
         finally:
             if prev_tf32:
                 torch.backends.cuda.matmul.allow_tf32 = True
-    with torch.accelerator.device_index(dev_idx):
-        _ = _cached_gpu_scalar(-10.0, dev)
-        torch.cuda.current_stream(dev).synchronize()
     f32_stager = _get_gpu_small_stager(_GPU_F32_STAGERS, torch.float32, dev)
     i64_stager = _get_gpu_small_stager(_GPU_I64_STAGERS, torch.int64, dev)
     with torch.accelerator.device_index(dev_idx), torch.inference_mode(False):
+        _ = _cached_gpu_scalar(-10.0, dev)
         zero_f32 = np.zeros(64, dtype=np.float32)
         zero_i64 = np.zeros(64, dtype=np.int64)
         for _ in range(4):
             _ = f32_stager(zero_f32, dev)
             _ = i64_stager(zero_i64, dev)
         torch.cuda.current_stream(dev).synchronize()
-    if n_samples > 0:
-        ring_needed = int(n_samples) + 32768
-        target_rings = min(batch, _IFB_POOL_CAP_PER_KEY)
-        with _IFB_POOL_LOCK:
-            existing_n = len(_IFB_RING_POOL.get(ring_needed, ()))
-        missing = target_rings - existing_n
-        if missing > 0:
-            prefaulted: list[np.ndarray] = []
-            for _ in range(missing):
-                arr = np.empty(ring_needed, dtype=np.float32)
-                arr[::1024] = 0.0
-                prefaulted.append(arr)
-            with _IFB_POOL_LOCK:
-                bucket = _IFB_RING_POOL.setdefault(ring_needed, [])
-                for arr in prefaulted:
-                    if len(bucket) >= target_rings:
-                        break
-                    bucket.append(arr)
     return True
 
 
-def _shadow_signature(proc: Any, n_fft: int, hop: int) -> tuple[int, ...]:
-    return (len(proc.buffer), proc.left_samples_dropped, proc.chunk_count, proc._ifb_valid, n_fft, hop)
-
-
 def _batch_raw_log_mel(arr: np.ndarray, n_fft: int, hop: int, win: torch.Tensor, mf: torch.Tensor) -> torch.Tensor:
-    """Use the same frame layout and projection for speculative and scheduled jobs."""
+    """Use the same frame layout and projection for batched CPU fbank jobs."""
     spec = torch.stft(torch.from_numpy(arr), n_fft=n_fft, hop_length=hop, window=win, center=False, return_complex=True)
     power = spec.transpose(1, 2).abs().square_()[:, :-1, :].transpose(1, 2)
     if len(arr) > 1 and power.shape[-1] == 1:
@@ -1308,202 +1112,42 @@ def _batch_raw_log_mel(arr: np.ndarray, n_fft: int, hop: int, win: torch.Tensor,
     return torch.clamp(mel, min=1e-10).log10_()
 
 
-@torch.no_grad()
-def precompute_incremental_fbank_shadow_batch(
-    items: Sequence[tuple[Any, np.ndarray]],
-    *,
-    existing: dict[int, ShadowFbank] | None = None,
-) -> dict[int, ShadowFbank]:
-    """Compute only the raw tail. The scheduled append still owns sliding and normalization."""
-    out: dict[int, ShadowFbank] = {}
-    snapshots: dict[int, bytes] = {}
-    if not items:
-        return out
-
-    extractor_counts = Counter(id(getattr(proc, "feature_extractor", None)) for proc, _ in items)
-    groups: dict[
-        tuple[int, int, int, int],
-        tuple[torch.Tensor, torch.Tensor, list[tuple[Any, np.ndarray, int, int]]],
-    ] = {}
-
-    for proc, audio_chunk in items:
-        if not isinstance(proc, _IncrementalFbankMixin):
-            continue
-        if getattr(proc, "_ifb_cache_owner", None) is not proc:
-            continue
-        ok, feature_hop = proc._ifb_supports_process_contract()
-        if not ok or extractor_counts[id(proc.feature_extractor)] != 1:
-            continue
-        fe = proc.feature_extractor
-        n_fft = int(fe.n_fft)
-        hop = feature_hop
-        win = proc._ifb_window
-        mf = proc._ifb_mel_filters
-        if (
-            win is None
-            or mf is None
-            or win.numel() != n_fft
-            or proc._ifb_hop != hop
-            or proc._ifb_filter_source is not fe.mel_filters
-        ):
-            continue
-        # A zero-copy FP32 tensor already sees mutations. Converted banks and
-        # copies of read-only views must wait for the owner's next refresh.
-        if mf.data_ptr() != fe.mel_filters.ctypes.data and proc._ifb_filter_snapshot != _mutable_filter_snapshot(
-            fe.mel_filters, snapshots
-        ):
-            continue
-        old_buf = proc.buffer
-        if old_buf is not proc._ifb_owned_buf or old_buf.flags.writeable or len(old_buf) < n_fft:
-            continue
-        chunk_f32 = np.asarray(audio_chunk, dtype=np.float32)
-        if chunk_f32.ndim != 1 or len(chunk_f32) == 0:
-            continue
-        new_len = len(old_buf) + len(chunk_f32)
-        # Only precompute non-sliding appends so _maybe_slide_buffer() is guaranteed a no-op.
-        if new_len > int(fe.n_samples):
-            continue
-        valid = int(proc._ifb_valid)
-        if valid <= 0:
-            continue
-        frames = new_len // hop
-        start = valid // _ALIGN_FRAMES * _ALIGN_FRAMES
-        if frames <= start:
-            continue
-        if start * hop - (n_fft // 2) < 0:
-            continue
-        if max(0, frames * hop + (n_fft // 2) - new_len) >= len(chunk_f32):
-            continue
-        cached = existing.get(id(proc)) if existing else None
-        if (
-            cached is not None
-            and cached.owner() is proc
-            and cached.buffer() is old_buf
-            and cached.filters() is fe.mel_filters
-            and cached.signature == (*_shadow_signature(proc, n_fft, hop), start, frames)
-            and _same_float32_bytes(cached.chunk, chunk_f32)
-            and torch.equal(cached.window, win)
-            and torch.equal(cached.mel_filters, mf)
-            and cached.raw.dtype
-            == (torch.get_autocast_dtype("cpu") if torch.is_autocast_enabled("cpu") else torch.float32)
-        ):
-            out[id(proc)] = cached
-            continue
-        seg_len = _stft_segment_len(start, frames, n_fft, hop)
-        key = (n_fft, hop, id(fe.mel_filters), seg_len)
-        groups.setdefault(key, (win, mf, []))[2].append((proc, chunk_f32, start, frames))
-
-    for (n_fft, hop, _mf_key, seg_len), (win, mf, jobs) in groups.items():
-        if _is_bytes_backed(jobs[0][0].feature_extractor.mel_filters) and win is _cached_hann_window(n_fft):
-            window, filters = win, mf
-        else:
-            window, filters = win.clone(), mf.clone()
-        valid_jobs = []
-        arr = np.empty((len(jobs), seg_len), dtype=np.float32)
-        for proc, chunk_f32, start, frames in jobs:
-            old_buf = proc.buffer
-            # A read-only view can still have writable aliases. Only borrow immutable PCM.
-            owner = chunk_f32.base
-            while isinstance(owner, np.ndarray):
-                owner = owner.base
-            if chunk_f32.flags.c_contiguous and isinstance(owner, bytes):
-                chunk = chunk_f32
-            else:
-                chunk = np.frombuffer(chunk_f32.tobytes(), dtype=np.float32)
-            if _fill_stft_segment_concat(arr[len(valid_jobs)], old_buf, chunk, start, frames, n_fft, hop):
-                sig = (*_shadow_signature(proc, n_fft, hop), start, frames)
-                valid_jobs.append((proc, old_buf, sig, chunk))
-        if not valid_jobs:
-            continue
-        raw_lm = _batch_raw_log_mel(arr[: len(valid_jobs)], n_fft, hop, window, filters)
-        for slot, (proc, old_buf, sig, chunk) in enumerate(valid_jobs):
-            raw_slot = raw_lm[slot].clone()
-            new_len = len(old_buf) + len(chunk)
-            start, frames = sig[-2], sig[-1]
-            valid_after = min((new_len - n_fft // 2) // hop + 1, frames - _ALIGN_FRAMES)
-            guard_end = (valid_after - 1) * hop + n_fft // 2
-            if guard_end < n_fft:
-                valid_after = 0
-            mid = (valid_after // _ALIGN_FRAMES * _ALIGN_FRAMES) - start
-            max_split = (
-                (mid, float(raw_slot[:, :mid].max().item()), float(raw_slot[:, mid:].max().item()))
-                if 0 < mid < frames - start and raw_slot.numel()
-                else None
-            )
-            out[id(proc)] = ShadowFbank(
-                weakref.ref(proc),
-                weakref.ref(old_buf),
-                weakref.ref(proc.feature_extractor.mel_filters),
-                sig,
-                chunk,
-                window,
-                filters,
-                raw_slot,
-                max_split,
-            )
-    return out
+@dataclass(slots=True)
+class _PendingFbankItem:
+    idx: int
+    proc: _IncrementalFbankMixin
+    fe: Any
+    log_buf: torch.Tensor | None
+    n_mels: int
+    max_frames: int
+    n_fft: int
+    hop: int
+    frames: int
+    start: int
+    emit_s: int
+    emit_e: int
+    trusted: bool
+    rebased_nonzero: bool
+    prev_guard_matched: int
+    info: dict[str, Any]
+    seg_main_len: int
+    seg_left_len: int
 
 
-def _slice_lazy_segs(
-    segs: list[tuple[int, int, torch.Tensor]] | None,
-    emit_s: int,
-    emit_e: int,
-    start: int,
-    frames: int,
-    mr_target: torch.Tensor,
-    device: torch.device,
-) -> torch.Tensor | None:
-    """Assemble ``[emit_s, emit_e)`` directly on ``device`` without ``log_buf`` materialization."""
-    if (
-        not 0 <= emit_s < emit_e <= frames
-        or not 0 <= start <= frames
-        or mr_target.device != device
-        or mr_target.dtype != torch.float32
-        or mr_target.ndim != 2
-        or mr_target.shape[1] != frames - start
-    ):
-        return None
-    if emit_s >= start:
-        return mr_target[:, emit_s - start : emit_e - start]
-    if not segs or segs[-1][:2] != (start, frames):
-        return None
-    # Walk backwards across contiguous non-overlapping FP32 segments on ``device`` covering [emit_s, start).
-    parts: list[torch.Tensor] = []
-    if emit_e > start:
-        parts.append(mr_target[:, : emit_e - start])
-    cursor = min(start, emit_e)
-    cur_stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
-    # The last entry of segs is (start, frames, mr); scan preceding entries in reverse.
-    for i in range(len(segs) - 2, -1, -1):
-        seg_s, seg_e, seg_t = segs[i]
-        if seg_s == seg_e or seg_s >= cursor:
-            continue
-        if (
-            seg_s < 0
-            or seg_e < cursor
-            or seg_t.device != device
-            or seg_t.dtype != torch.float32
-            or seg_t.shape != (mr_target.shape[0], seg_e - seg_s)
-        ):
-            return None
-        if cur_stream is not None and seg_t.is_cuda:
-            seg_t.record_stream(cur_stream)
-        take_s = max(emit_s, seg_s)
-        parts.append(seg_t[:, take_s - seg_s : cursor - seg_s])
-        cursor = take_s
-        if cursor == emit_s:
-            break
-    if cursor != emit_s:
-        return None
-    parts.reverse()
-    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+@dataclass(slots=True)
+class _GpuPrefixJob:
+    proc: _IncrementalFbankMixin
+    new_end: int
+    prefix_gpu: torch.Tensor | None
+    prefix_cpu_f: float | None
+    s_g: torch.Tensor
+    dyn_info: tuple[int, float, torch.Tensor, torch.Tensor | None, dict[str, Any]] | None = None
 
 
 @torch.no_grad()
 def process_incremental_fbank_cpu_batch(
     items: Sequence[tuple[Any, np.ndarray]],
     *,
-    shadow_cache: dict[int, ShadowFbank] | None = None,
     device: torch.device | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> list[tuple[torch.Tensor, dict[str, Any]] | None]:
@@ -1513,12 +1157,9 @@ def process_incremental_fbank_cpu_batch(
         return results
 
     extractor_counts = Counter(id(getattr(proc, "feature_extractor", None)) for proc, _ in items)
-    pending: list[tuple[Any, ...]] = []
+    pending: list[_PendingFbankItem] = []
     snapshots: dict[int, bytes] = {}
-    win_eq_cache: dict[tuple[int, int, tuple[int, ...], tuple[int, ...], torch.dtype], bool] = {}
-    mf_eq_cache: dict[tuple[int, int, tuple[int, ...], tuple[int, ...], torch.dtype], bool] = {}
     cpu_autocast = torch.is_autocast_enabled("cpu")
-    expected_raw_dtype = torch.get_autocast_dtype("cpu") if cpu_autocast else torch.float32
     use_cuda = device is not None and device.type == "cuda" and not cpu_autocast and torch.cuda.is_available()
     if use_cuda and device is not None:
         if device.index is None:
@@ -1540,37 +1181,12 @@ def process_incremental_fbank_cpu_batch(
             # Replay old lazy frames on their source device before migrating.
             if proc._ifb_lazy_segs and proc._ifb_log_shape is not None:
                 proc._ifb_materialize_log_spec(*proc._ifb_log_shape)
+            proc._ifb_prefix_max_cpu()
         else:
             proc._ifb_wait_for_gpu(gpu_stream)
-        pdict = proc.__dict__
-        ckey = (
-            type(proc),
-            fe,
-            getattr(fe, "n_fft", None),
-            getattr(fe, "hop_length", None),
-            getattr(fe, "n_samples", None),
-            id(getattr(fe, "mel_filters", None)),
-            getattr(fe, "dither", 0.0),
-            getattr(fe, "sampling_rate", None),
-            getattr(proc, "hop_length", None),
-            getattr(proc, "sample_rate", None),
-            getattr(proc, "chunk_frames", None),
-            getattr(proc, "cnn_redundancy_frames", None),
-            "_extract_full" in pdict,
-            "_maybe_slide_buffer" in pdict,
-            "_stable_frames_count" in pdict,
-        )
-        if proc._ifb_contract_key != ckey:
-            ok, feature_hop = proc._ifb_supports_process_contract()
-            if not ok:
-                continue
-            proc._ifb_contract_key = ckey
-            proc._ifb_contract_hop = feature_hop
-        else:
-            buf_chk = proc.buffer
-            if not (isinstance(buf_chk, np.ndarray) and buf_chk.ndim == 1 and buf_chk.dtype == np.float32):
-                continue
-            feature_hop = proc._ifb_contract_hop
+        ok, hop = proc._ifb_supports_process_contract()
+        if not ok:
+            continue
         n_fft = int(fe.n_fft)
         chunk_f32 = (
             audio_chunk
@@ -1580,85 +1196,24 @@ def process_incremental_fbank_cpu_batch(
         if chunk_f32.ndim != 1 or len(proc.buffer) + len(chunk_f32) < n_fft:
             continue
 
-        cached = shadow_cache.pop(id(proc), None) if shadow_cache else None
-        if cached is not None:
-            chunk_c = chunk_f32 if chunk_f32.flags.c_contiguous else np.ascontiguousarray(chunk_f32)
-            same_chunk = (
-                cached.chunk is chunk_c
-                or (
-                    _is_bytes_backed(chunk_c)
-                    and cached.chunk.shape == chunk_c.shape
-                    and cached.chunk.ctypes.data == chunk_c.ctypes.data
-                )
-                or _same_float32_bytes(cached.chunk, chunk_c)
-            )
-            if (
-                cached.owner() is not proc
-                or cached.buffer() is not proc.buffer
-                or cached.filters() is not fe.mel_filters
-                or cached.signature[:-2] != _shadow_signature(proc, n_fft, feature_hop)
-                or not same_chunk
-            ):
-                cached = None
-
         proc.chunk_count += 1
         trusted = proc._ifb_append_and_slide(chunk_f32, max_samples=int(fe.n_samples))
         buffer = proc.buffer
         if not proc._ifb_can_fast_extract(fe, buffer):
-            mel_full = proc._extract_full()
-            T_full = mel_full.shape[-1]
-            stable_T = min(T_full, proc._stable_frames_count())
-            stable_T_global = proc.base_T + stable_T
-            core_s = proc.last_emitted_T
-            core_e = core_s + proc.chunk_frames
-            if stable_T_global >= core_e + proc.cnn_redundancy_frames:
-                es = max(0, min(max(0, core_s - proc.cnn_redundancy_frames) - proc.base_T, T_full))
-                ee = max(es, min((core_e + proc.cnn_redundancy_frames) - proc.base_T, T_full))
-                mel_out = mel_full[:, :, es:ee]
-                proc.last_emitted_T = core_e
-            else:
-                mel_out = mel_full[:, :, 0:0]
-            proc.total_samples_processed += len(audio_chunk)
-            proc.is_first = False
-            results[idx] = (
-                mel_out,
-                {
-                    "type": "exact_chunk",
-                    "chunk_number": proc.chunk_count,
-                    "emitted_frames": mel_out.shape[-1],
-                    "stable_T": stable_T,
-                    "T_full": T_full,
-                    "base_T": proc.base_T,
-                    "stable_T_global": stable_T_global,
-                    "buffer_len_samples": int(buffer.shape[0]),
-                    "left_samples_dropped": proc.left_samples_dropped,
-                    "core_start": core_s,
-                    "core_end": core_e,
-                },
-            )
+            results[idx] = proc._ifb_fallback_emit(len(audio_chunk))
             continue
 
-        if len(buffer) < 5 * proc.sample_rate:
-            fe.set_spac_log_norm(log_floor_db=-10)
-        else:
-            fe.set_spac_log_norm(dynamic_range_db=8)
-
-        hop = feature_hop
+        proc._ifb_apply_norm_mode(fe, len(buffer))
         n_mels, max_frames, _ = proc._ifb_prepare_filters(fe, n_fft, hop, snapshots)
         frames = len(buffer) // hop
-        stable_T = min(frames, proc._stable_frames_count())
-        stable_T_global = proc.base_T + stable_T
-        core_s = proc.last_emitted_T
-        core_e = core_s + proc.chunk_frames
-        if stable_T_global >= core_e + proc.cnn_redundancy_frames:
-            emit_s = max(0, min(max(0, core_s - proc.cnn_redundancy_frames) - proc.base_T, frames))
-            emit_e = max(emit_s, min((core_e + proc.cnn_redundancy_frames) - proc.base_T, frames))
+        emit_s, emit_e, core_e, should_emit, info = proc._ifb_plan_emit(frames)
+        if should_emit:
             proc.last_emitted_T = core_e
-        else:
-            emit_s, emit_e = 0, 0
         proc.total_samples_processed += len(audio_chunk)
         proc.is_first = False
 
+        log_buf: torch.Tensor | None = None
+        rebased_valid, rebased_nonzero, prev_guard_matched, need_left = 0, False, 0, False
         shift = int(proc.left_samples_dropped) - proc._ifb_dropped
         if (
             trusted
@@ -1667,20 +1222,9 @@ def process_incremental_fbank_cpu_batch(
             and len(buffer) >= proc._ifb_length
             and (proc._ifb_valid - 1) * hop + n_fft // 2 >= n_fft
         ):
-            rebased_valid = proc._ifb_valid
-            proc._ifb_valid = 0
-            rebased_nonzero = proc._ifb_guard_nonzero
-            prev_guard_matched = 0
-            need_left = False
-            log_buf: torch.Tensor | None = None
+            rebased_valid, proc._ifb_valid, rebased_nonzero = proc._ifb_valid, 0, proc._ifb_guard_nonzero
         elif proc._ifb_valid == 0:
-            proc._ifb_prefix_max = None
-            proc._ifb_prefix_max_end = 0
-            rebased_valid = 0
-            rebased_nonzero = False
-            prev_guard_matched = 0
-            need_left = False
-            log_buf = None
+            proc._ifb_clear_valid_state(clear_lazy=True)
         else:
             log_buf = proc._ifb_materialize_log_spec(n_mels, max_frames)
             rebased_valid, rebased_nonzero, prev_guard_matched = proc._ifb_rebase(
@@ -1689,101 +1233,33 @@ def process_incremental_fbank_cpu_batch(
             need_left = rebased_valid > 0 and shift != 0
 
         if not rebased_nonzero and not np.any(buffer):
-            proc._ifb_valid = 0
-            proc._ifb_guard = None
-            proc._ifb_guard_nonzero = False
-            proc._ifb_prefix_max = None
-            proc._ifb_prefix_max_end = 0
-            proc._ifb_lazy_segs = None
-            out_len = max(0, emit_e - emit_s)
-            mel_out = torch.from_numpy(np.full((1, n_mels, out_len), -1.5, dtype=np.float32))
-            results[idx] = (
-                mel_out,
-                {
-                    "type": "exact_chunk",
-                    "chunk_number": proc.chunk_count,
-                    "emitted_frames": out_len,
-                    "stable_T": stable_T,
-                    "T_full": frames,
-                    "base_T": proc.base_T,
-                    "stable_T_global": stable_T_global,
-                    "buffer_len_samples": int(buffer.shape[0]),
-                    "left_samples_dropped": proc.left_samples_dropped,
-                    "core_start": core_s,
-                    "core_end": core_e,
-                },
-            )
+            proc._ifb_clear_valid_state(clear_lazy=True)
+            results[idx] = (torch.full((1, n_mels, max(0, emit_e - emit_s)), -1.5, dtype=torch.float32), info)
             continue
 
+        if not use_cuda and log_buf is None:
+            log_buf = proc._ifb_materialize_log_spec(n_mels, max_frames)
         start = rebased_valid // _ALIGN_FRAMES * _ALIGN_FRAMES
-        shadow_hit: torch.Tensor | None = None
-        shadow_max: tuple[int, float, float] | None = None
-        if (
-            cached is not None
-            and trusted
-            and not need_left
-            and cached.signature[-2:] == (start, frames)
-            and cached.raw.shape == (n_mels, frames - start)
-            and cached.raw.dtype == expected_raw_dtype
-            and cached.filters() is fe.mel_filters
-        ):
-            win_ok = cached.window is proc._ifb_window
-            if not win_ok:
-                wkey = (
-                    id(cached.window),
-                    proc._ifb_window.data_ptr(),
-                    tuple(proc._ifb_window.shape),
-                    tuple(proc._ifb_window.stride()),
-                    proc._ifb_window.dtype,
-                )
-                win_ok = win_eq_cache.get(wkey)
-                if win_ok is None:
-                    win_ok = torch.equal(cached.window, proc._ifb_window)
-                    win_eq_cache[wkey] = win_ok
-            if win_ok:
-                mf_ok = cached.mel_filters is proc._ifb_mel_filters
-                if not mf_ok:
-                    mkey = (
-                        id(cached.mel_filters),
-                        proc._ifb_mel_filters.data_ptr(),
-                        tuple(proc._ifb_mel_filters.shape),
-                        tuple(proc._ifb_mel_filters.stride()),
-                        proc._ifb_mel_filters.dtype,
-                    )
-                    mf_ok = mf_eq_cache.get(mkey)
-                    if mf_ok is None:
-                        mf_ok = torch.equal(cached.mel_filters, proc._ifb_mel_filters)
-                        mf_eq_cache[mkey] = mf_ok
-                if mf_ok:
-                    shadow_hit = cached.raw
-                    shadow_max = cached.max_split
-        seg_main_len = _stft_segment_len(start, frames, n_fft, hop)
-        seg_left_len = _stft_segment_len(0, _ALIGN_FRAMES, n_fft, hop) if need_left else 0
         pending.append(
-            (
-                idx,
-                proc,
-                fe,
-                log_buf,
-                n_mels,
-                max_frames,
-                n_fft,
-                hop,
-                frames,
-                start,
-                emit_s,
-                emit_e,
-                trusted,
-                rebased_nonzero,
-                prev_guard_matched,
-                core_s,
-                core_e,
-                stable_T,
-                stable_T_global,
-                seg_main_len,
-                seg_left_len,
-                shadow_hit,
-                shadow_max,
+            _PendingFbankItem(
+                idx=idx,
+                proc=proc,
+                fe=fe,
+                log_buf=log_buf,
+                n_mels=n_mels,
+                max_frames=max_frames,
+                n_fft=n_fft,
+                hop=hop,
+                frames=frames,
+                start=start,
+                emit_s=emit_s,
+                emit_e=emit_e,
+                trusted=trusted,
+                rebased_nonzero=rebased_nonzero,
+                prev_guard_matched=prev_guard_matched,
+                info=info,
+                seg_main_len=_stft_segment_len(start, frames, n_fft, hop),
+                seg_left_len=_stft_segment_len(0, _ALIGN_FRAMES, n_fft, hop) if need_left else 0,
             )
         )
 
@@ -1797,40 +1273,23 @@ def process_incremental_fbank_cpu_batch(
     # and a single FP32 rounding difference can cross a BF16 midpoint.
     groups: dict[
         tuple[int, int, int, int],
-        tuple[torch.Tensor, torch.Tensor, bool, list[tuple[int, bool, np.ndarray, int, int]]],
+        tuple[torch.Tensor, torch.Tensor, bool, dict[int, list[tuple[int, bool, np.ndarray, int, int]]]],
     ] = {}
-    for e_idx, entry in enumerate(pending):
-        proc = entry[1]
-        n_fft, hop, frames, start = entry[6], entry[7], entry[8], entry[9]
-        seg_main_len, seg_left_len, shadow_hit = entry[19], entry[20], entry[21]
-        win = proc._ifb_window
-        mf = proc._ifb_mel_filters
+    for e_idx, item in enumerate(pending):
+        win, mf = item.proc._ifb_window, item.proc._ifb_mel_filters
         assert win is not None and mf is not None
-        mf_raw = proc.feature_extractor.mel_filters
-        mf_key = id(mf_raw)
-        mf_imm = _is_bytes_backed(mf_raw)
-        if shadow_hit is not None:
-            main_raw[e_idx] = shadow_hit
-        else:
-            key_m = (n_fft, hop, mf_key, seg_main_len)
-            groups.setdefault(key_m, (win, mf, mf_imm, []))[3].append((e_idx, False, proc.buffer, start, frames))
-        if seg_left_len > 0:
-            key_l = (n_fft, hop, mf_key, seg_left_len)
-            groups.setdefault(key_l, (win, mf, mf_imm, []))[3].append((e_idx, True, proc.buffer, 0, _ALIGN_FRAMES))
+        mf_raw = item.fe.mel_filters
+        by_len = groups.setdefault(
+            (item.n_fft, item.hop, id(mf_raw), id(win)),
+            (win, mf, _is_bytes_backed(mf_raw), {}),
+        )[3]
+        by_len.setdefault(item.seg_main_len, []).append((e_idx, False, item.proc.buffer, item.start, item.frames))
+        if item.seg_left_len > 0:
+            by_len.setdefault(item.seg_left_len, []).append((e_idx, True, item.proc.buffer, 0, _ALIGN_FRAMES))
 
-    if use_cuda and device is not None and groups:
-        cuda_super: dict[
-            tuple[int, int, int, int],
-            tuple[torch.Tensor, torch.Tensor, bool, list[tuple[int, list[tuple[int, bool, np.ndarray, int, int]]]]],
-        ] = {}
-        for (n_fft, hop, mf_key, seg_len), (win, mf, mf_imm, jobs) in groups.items():
-            skey = (n_fft, hop, mf_key, id(win))
-            entry_s = cuda_super.get(skey)
-            if entry_s is None:
-                cuda_super[skey] = (win, mf, mf_imm, [(seg_len, jobs)])
-            else:
-                entry_s[3].append((seg_len, jobs))
-        for (n_fft, hop, _mf_key, _win_id), (win, mf, mf_imm, seg_groups) in cuda_super.items():
+    if use_cuda and device is not None:
+        for (n_fft, hop, _, _), (win, mf, mf_imm, by_len) in groups.items():
+            seg_groups = list(by_len.items())
             raw_list = _fill_and_raw_log_mel_cuda_coalesced(
                 seg_groups, n_fft, hop, win, mf, device, mf_immutable=mf_imm
             )
@@ -1844,69 +1303,24 @@ def process_incremental_fbank_cpu_batch(
                         if not is_left:
                             gpu_max_pair[e_idx] = (mid, stable[slot], tail[slot])
                 for slot, (e_idx, is_left, _, _, _) in enumerate(jobs):
-                    if is_left:
-                        left_raw[e_idx] = raw_lm[slot]
-                    else:
-                        main_raw[e_idx] = raw_lm[slot]
+                    (left_raw if is_left else main_raw)[e_idx] = raw_lm[slot]
     else:
-        for (n_fft, hop, _mf_key, seg_len), (win, mf, _mf_imm, jobs) in groups.items():
-            arr = np.empty((len(jobs), seg_len), dtype=np.float32)
-            for slot, (_, _, buf, s_start, s_stop) in enumerate(jobs):
-                _fill_stft_segment(arr[slot], buf, s_start, s_stop, n_fft, hop)
-            raw_lm = _batch_raw_log_mel(arr, n_fft, hop, win, mf)
-            for slot, (e_idx, is_left, _, _, _) in enumerate(jobs):
-                if is_left:
-                    left_raw[e_idx] = raw_lm[slot]
-                else:
-                    main_raw[e_idx] = raw_lm[slot]
+        for (n_fft, hop, _, _), (win, mf, _, by_len) in groups.items():
+            for seg_len, jobs in by_len.items():
+                arr = np.empty((len(jobs), seg_len), dtype=np.float32)
+                for slot, (_, _, buf, s_start, s_stop) in enumerate(jobs):
+                    _fill_stft_segment(arr[slot], buf, s_start, s_stop, n_fft, hop)
+                raw_lm = _batch_raw_log_mel(arr, n_fft, hop, win, mf)
+                for slot, (e_idx, is_left, _, _, _) in enumerate(jobs):
+                    (left_raw if is_left else main_raw)[e_idx] = raw_lm[slot]
 
-    norm_buckets_cpu: dict[tuple[int, int], list[tuple[int, torch.Tensor, float, dict[str, Any]]]] = {}
     norm_buckets_gpu: dict[tuple[int, int], list[tuple[int, torch.Tensor, torch.Tensor, dict[str, Any]]]] = {}
-    # Deferred batched GPU prefix-max / dynamic-floor updates to replace O(B) scalar CUDA ops with 1 batched op.
-    gpu_prefix_only_jobs: list[tuple[Any, int, torch.Tensor | None, float | None, torch.Tensor]] = []
-    gpu_dyn_jobs: list[
-        tuple[
-            int,
-            Any,
-            int,
-            float,
-            torch.Tensor | None,
-            float | None,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor | None,
-            dict[str, Any],
-        ]
-    ] = []
+    gpu_prefix_jobs: list[_GpuPrefixJob] = []
 
-    for e_idx, entry in enumerate(pending):
-        (
-            idx,
-            proc,
-            fe,
-            log_buf,
-            n_mels,
-            max_frames,
-            n_fft,
-            hop,
-            frames,
-            start,
-            emit_s,
-            emit_e,
-            trusted,
-            rebased_nonzero,
-            prev_guard_matched,
-            core_s,
-            core_e,
-            stable_T,
-            stable_T_global,
-            _seg_main,
-            _seg_left,
-            _shadow_hit,
-            shadow_max,
-        ) = entry
-        lr = left_raw[e_idx]
-        mr = main_raw[e_idx]
+    for e_idx, item in enumerate(pending):
+        proc, fe, log_buf = item.proc, item.fe, item.log_buf
+        start, frames, emit_s, emit_e = item.start, item.frames, item.emit_s, item.emit_e
+        lr, mr = left_raw[e_idx], main_raw[e_idx]
         assert mr is not None
         if log_buf is not None:
             if lr is not None:
@@ -1925,46 +1339,16 @@ def process_incremental_fbank_cpu_batch(
                 segs[-1] = (prev_start, start, prev[:, : start - prev_start])
             segs.append((start, frames, mr))
 
-        buffer = proc.buffer
-        valid = min((len(buffer) - n_fft // 2) // hop + 1, frames - _ALIGN_FRAMES)
-        guard_end = (valid - 1) * hop + n_fft // 2
-        if guard_end < n_fft:
-            valid = 0
-            proc._ifb_guard = None
-            proc._ifb_guard_nonzero = False
-        elif trusted:
-            proc._ifb_guard = None
-            proc._ifb_guard_nonzero = True if rebased_nonzero else bool(np.any(buffer[:guard_end]))
-        else:
-            gbuf = proc._ifb_guard_buf
-            if gbuf is None or len(gbuf) < int(fe.n_samples):
-                gbuf = np.empty(int(fe.n_samples), dtype=np.float32)
-                proc._ifb_guard_buf = gbuf
-                prev_guard_matched = 0
-            if prev_guard_matched > 0 and prev_guard_matched <= guard_end:
-                if guard_end > prev_guard_matched:
-                    gbuf[prev_guard_matched:guard_end] = buffer[prev_guard_matched:guard_end]
-            else:
-                gbuf[:guard_end] = buffer[:guard_end]
-            proc._ifb_guard = gbuf[:guard_end]
-            proc._ifb_guard_nonzero = True if rebased_nonzero else bool(np.any(proc._ifb_guard))
-        proc._ifb_valid = valid
-        proc._ifb_dropped = int(proc.left_samples_dropped)
-        proc._ifb_length = len(buffer)
-
-        info = {
-            "type": "exact_chunk",
-            "chunk_number": proc.chunk_count,
-            "emitted_frames": max(0, emit_e - emit_s),
-            "stable_T": stable_T,
-            "T_full": frames,
-            "base_T": proc.base_T,
-            "stable_T_global": stable_T_global,
-            "buffer_len_samples": int(buffer.shape[0]),
-            "left_samples_dropped": proc.left_samples_dropped,
-            "core_start": core_s,
-            "core_end": core_e,
-        }
+        valid = proc._ifb_update_guard(
+            proc.buffer,
+            item.n_fft,
+            item.hop,
+            frames,
+            fe,
+            trusted=item.trusted,
+            rebased_nonzero=item.rebased_nonzero,
+            prev_guard_matched=item.prev_guard_matched,
+        )
 
         gpu_target: torch.Tensor | None = None
         stay_gpu = (
@@ -1972,222 +1356,80 @@ def process_incremental_fbank_cpu_batch(
             and device is not None
             and log_buf is None
             and emit_e <= frames
+            and mr.is_cuda
+            and mr.device == device
             and mr.dtype == torch.float32
-            and (mr.is_cuda or (proc._ifb_prefix_max_gpu is not None and proc._ifb_prefix_max_gpu.device == device))
         )
-        if stay_gpu and device is not None:
-            if mr.is_cuda:
-                mr_gpu = mr
+        if stay_gpu and emit_s != emit_e:
+            if emit_s >= start:
+                gpu_target = mr[:, emit_s - start : emit_e - start]
             else:
-                mr_gpu = mr.to(device=device, non_blocking=True)
-                if proc._ifb_lazy_segs and proc._ifb_lazy_segs[-1][2] is mr:
-                    proc._ifb_lazy_segs[-1] = (start, frames, mr_gpu)
-            if emit_s != emit_e:
-                gpu_target = _slice_lazy_segs(proc._ifb_lazy_segs, emit_s, emit_e, start, frames, mr_gpu, device)
-                if gpu_target is None:
-                    stay_gpu = False
+                stay_gpu = False
         if stay_gpu and device is not None:
             new_end = valid // _ALIGN_FRAMES * _ALIGN_FRAMES
             mid = new_end - start
+            prefix_gpu: torch.Tensor | None = None
+            prefix_cpu_f: float | None = None
+            if start > 0 and proc._ifb_prefix_max_end == start and proc._ifb_prefix_max is not None:
+                p = proc._ifb_prefix_max
+                if p.device == device:
+                    prefix_gpu = p
+                elif p.device.type == "cpu":
+                    prefix_cpu_f = float(p.item())
+            gp = gpu_max_pair[e_idx]
+            has_prefix = start == 0 or prefix_gpu is not None or prefix_cpu_f is not None
             if fe.dynamic_log_norm:
-                if 0 < mid < frames - start:
-                    p_gpu = proc._ifb_prefix_max_gpu
-                    prefix_gpu = (
-                        p_gpu
-                        if (proc._ifb_prefix_max_end == start and p_gpu is not None and p_gpu.device == device)
-                        else None
+                if not (0 < mid < frames - start) or not has_prefix:
+                    stay_gpu = False
+                else:
+                    s_g, t_g = (
+                        (gp[1], gp[2]) if (gp is not None and gp[0] == mid) else (mr[:, :mid].max(), mr[:, mid:].max())
                     )
-                    prefix_cpu_f: float | None = None
-                    if prefix_gpu is None and start > 0:
-                        if proc._ifb_prefix_max_end == start and proc._ifb_prefix_max_f is not None:
-                            prefix_cpu_f = float(proc._ifb_prefix_max_f)
-                        else:
-                            prefix_gpu = proc._ifb_log_max_on_device(start, device)
-                    gp = gpu_max_pair[e_idx]
-                    if gp is not None and gp[0] == mid:
-                        s_g, t_g = gp[1], gp[2]
-                    else:
-                        s_g = mr_gpu[:, :mid].max()
-                        t_g = mr_gpu[:, mid:].max()
                     target_or_none = None if emit_s == emit_e else gpu_target
-                    if target_or_none is None:
-                        results[idx] = (torch.empty((1, n_mels, 0), dtype=gpu_out_dtype, device=device), info)
-                    gpu_dyn_jobs.append(
-                        (
-                            idx,
+                    gpu_prefix_jobs.append(
+                        _GpuPrefixJob(
                             proc,
                             new_end,
-                            float(fe.dynamic_range_db),
                             prefix_gpu,
                             prefix_cpu_f,
                             s_g,
-                            t_g,
-                            target_or_none,
-                            info,
+                            (item.idx, float(fe.dynamic_range_db), t_g, target_or_none, item.info),
                         )
                     )
-                    continue
-                else:
-                    max_g = proc._ifb_log_max_on_device(frames, device)
-                    proc._ifb_prefix_max_gpu = None
-                    proc._ifb_prefix_max_buf = None
-                    proc._ifb_prefix_max_f = None
-                    proc._ifb_prefix_max_end = 0
-                    floor_g = max_g - float(fe.dynamic_range_db)
             else:
                 # Maintain incremental prefix_max on GPU even before the 5s dynamic_log_norm flip
-                # so crossing 5s avoids an O(B * chunks) lazy_segs scan.
-                gp = gpu_max_pair[e_idx]
-                if 0 < mid < frames - start and gp is not None and gp[0] == mid:
-                    p_gpu = proc._ifb_prefix_max_gpu
-                    prefix_gpu = (
-                        p_gpu
-                        if (proc._ifb_prefix_max_end == start and p_gpu is not None and p_gpu.device == device)
-                        else None
-                    )
-                    prefix_cpu_f = (
-                        float(proc._ifb_prefix_max_f)
-                        if (
-                            prefix_gpu is None
-                            and start > 0
-                            and proc._ifb_prefix_max_end == start
-                            and proc._ifb_prefix_max_f is not None
-                        )
-                        else None
-                    )
-                    if start == 0 or prefix_gpu is not None or prefix_cpu_f is not None:
-                        gpu_prefix_only_jobs.append((proc, new_end, prefix_gpu, prefix_cpu_f, gp[1]))
-                    else:
-                        proc._ifb_prefix_max = None
-                        proc._ifb_prefix_max_end = 0
+                # so crossing 5s avoids materializing lazy_segs on CPU.
+                if 0 < mid < frames - start and gp is not None and gp[0] == mid and has_prefix:
+                    gpu_prefix_jobs.append(_GpuPrefixJob(proc, new_end, prefix_gpu, prefix_cpu_f, gp[1]))
                 else:
                     proc._ifb_prefix_max = None
                     proc._ifb_prefix_max_end = 0
-                floor_g = _cached_gpu_scalar(float(fe.log_floor_db), device)
-
-            if emit_s == emit_e:
-                results[idx] = (torch.empty((1, n_mels, 0), dtype=gpu_out_dtype, device=device), info)
-            else:
-                assert gpu_target is not None
-                norm_buckets_gpu.setdefault((int(gpu_target.shape[0]), int(gpu_target.shape[1])), []).append(
-                    (idx, gpu_target, floor_g, info)
-                )
-            continue
-
-        mr_cpu = mr.detach().to(device="cpu") if mr.is_cuda else mr
-        floor_f: float | None = None
-        floor_t: torch.Tensor | None = None
-        if fe.dynamic_log_norm:
-            new_end = valid // _ALIGN_FRAMES * _ALIGN_FRAMES
-            mid = new_end - start
-            can_fast_max = (
-                not cpu_autocast
-                and mr_cpu.dtype == torch.float32
-                and 0 < mid < frames - start
-                and mr_cpu.shape == (n_mels, frames - start)
-                and mr_cpu.numel() > 0
-            )
-            if can_fast_max:
-                prefix_f = proc._ifb_prefix_max_f if proc._ifb_prefix_max_end == start else None
-                if prefix_f is None and proc._ifb_prefix_max_end == start and proc._ifb_prefix_max_gpu is not None:
-                    prefix_f = float(proc._ifb_prefix_max_gpu.item())
-                if prefix_f is None and start > 0:
-                    if proc._ifb_log_spec_buf is None and proc._ifb_lazy_segs is not None:
-                        pmax: float | None = None
-                        for s_a, s_b, seg_t in proc._ifb_lazy_segs:
-                            hi = min(s_b, start)
-                            if hi > s_a and seg_t.dtype == torch.float32:
-                                st_c = seg_t[:, : hi - s_a]
-                                m = float(st_c.max().item())
-                                if not math.isfinite(m):
-                                    pmax = None
-                                    break
-                                pmax = m if (pmax is None or m > pmax) else pmax
-                        prefix_f = pmax
-                    else:
-                        log_buf = proc._ifb_materialize_log_spec(n_mels, max_frames)
-                        prefix_f = float(log_buf[:, :, :start].max().item())
-                if start == 0 or prefix_f is not None:
-                    if shadow_max is not None and shadow_max[0] == mid:
-                        stable_f, tail_f = shadow_max[1], shadow_max[2]
-                    else:
-                        stable_f = float(mr_cpu[:, :mid].max().item())
-                        tail_f = float(mr_cpu[:, mid:].max().item())
-                    if prefix_f is not None and prefix_f > stable_f:
-                        stable_f = prefix_f
-                    max_f = stable_f if stable_f >= tail_f else tail_f
-                    if math.isfinite(stable_f) and math.isfinite(max_f) and abs(stable_f) > 0.0 and abs(max_f) > 0.0:
-                        cand_floor = float(np.float32(max_f) - np.float32(fe.dynamic_range_db))
-                        if math.isfinite(cand_floor):
-                            proc._ifb_prefix_max_f = stable_f
-                            proc._ifb_prefix_max_buf = None
-                            proc._ifb_prefix_max_gpu = None
-                            proc._ifb_prefix_max_end = new_end
-                            floor_f = cand_floor
-            if floor_f is None:
-                log_buf = proc._ifb_materialize_log_spec(n_mels, max_frames)
-                prefix = proc._ifb_prefix_max if proc._ifb_prefix_max_end == start else None
-                max_val = (
-                    torch.maximum(prefix, log_buf[:, :, start:frames].max())
-                    if start > 0 and prefix is not None
-                    else log_buf[:, :, :frames].max()
-                )
-                if new_end <= 0:
-                    proc._ifb_prefix_max = None
-                elif prefix is None or new_end < start:
-                    proc._ifb_prefix_max = log_buf[:, :, :new_end].max()
-                elif new_end > start:
-                    proc._ifb_prefix_max = torch.maximum(prefix, log_buf[:, :, start:new_end].max())
-                else:
-                    proc._ifb_prefix_max = prefix
-                proc._ifb_prefix_max_f = (
-                    float(proc._ifb_prefix_max_buf.item()) if proc._ifb_prefix_max_buf is not None else None
-                )
-                proc._ifb_prefix_max_end = new_end
-                floor_t = max_val - fe.dynamic_range_db
-        else:
-            proc._ifb_prefix_max = None
-            proc._ifb_prefix_max_end = 0
-            floor_f = float(fe.log_floor_db) if not cpu_autocast else None
-            if floor_f is None:
-                floor_t = _cached_scalar_floor(fe.log_floor_db, torch.float32)
-
-        if emit_s == emit_e:
-            results[idx] = (torch.empty((1, n_mels, 0), dtype=torch.float32), info)
-        else:
-            cpu_target: torch.Tensor | None = None
-            if mr_cpu.dtype == torch.float32 and emit_e <= frames:
-                if emit_s >= start:
-                    cpu_target = mr_cpu[:, emit_s - start : emit_e - start]
-                elif log_buf is None:
-                    cpu_target = _slice_lazy_segs(
-                        proc._ifb_lazy_segs, emit_s, emit_e, start, frames, mr_cpu, mr_cpu.device
+                if emit_s != emit_e:
+                    assert gpu_target is not None
+                    floor_g = _cached_gpu_scalar(float(fe.log_floor_db), device)
+                    norm_buckets_gpu.setdefault((int(gpu_target.shape[0]), int(gpu_target.shape[1])), []).append(
+                        (item.idx, gpu_target, floor_g, item.info)
                     )
-            if floor_f is not None and cpu_target is not None:
-                norm_buckets_cpu.setdefault((int(cpu_target.shape[0]), int(cpu_target.shape[1])), []).append(
-                    (idx, cpu_target, floor_f, info)
-                )
-            else:
-                if cpu_target is not None:
-                    target = cpu_target.unsqueeze(0)
-                else:
-                    log_buf = proc._ifb_materialize_log_spec(n_mels, max_frames)
-                    target = log_buf[:, :, emit_s:emit_e]
-                if floor_t is None:
-                    assert floor_f is not None
-                    floor_t = _cached_scalar_floor(floor_f, target.dtype)
-                mel_out = torch.maximum(target, floor_t).add_(4.0).div_(4.0)
-                results[idx] = (mel_out, info)
+            if stay_gpu:
+                if emit_s == emit_e:
+                    results[item.idx] = (
+                        torch.empty((1, item.n_mels, 0), dtype=gpu_out_dtype, device=device),
+                        item.info,
+                    )
+                continue
 
-    if (gpu_prefix_only_jobs or gpu_dyn_jobs) and device is not None:
+        if log_buf is None:
+            log_buf = proc._ifb_materialize_log_spec(item.n_mels, item.max_frames)
+        floor_t = proc._ifb_update_dynamic_floor_cpu(log_buf, start, frames, valid, fe)
+        if emit_s == emit_e:
+            results[item.idx] = (torch.empty((1, item.n_mels, 0), dtype=torch.float32), item.info)
+        else:
+            results[item.idx] = (torch.maximum(log_buf[:, :, emit_s:emit_e], floor_t).add_(4.0).div_(4.0), item.info)
+
+    if gpu_prefix_jobs and device is not None:
+        cur_stream = torch.cuda.current_stream(device)
         # Batch any CPU->GPU prefix scalar transfers into one non-blocking H2D (zero blocking syncs).
-        cpu_floats: list[float] = []
-        for _, _, p_gpu, p_f, _ in gpu_prefix_only_jobs:
-            if p_gpu is None and p_f is not None:
-                cpu_floats.append(p_f)
-        for _, _, _, _, p_gpu, p_f, _, _, _, _ in gpu_dyn_jobs:
-            if p_gpu is None and p_f is not None:
-                cpu_floats.append(p_f)
+        cpu_floats = [j.prefix_cpu_f for j in gpu_prefix_jobs if j.prefix_gpu is None and j.prefix_cpu_f is not None]
         cpu_floats_gpu = (
             _get_gpu_small_stager(_GPU_F32_STAGERS, torch.float32, device)(
                 np.asarray(cpu_floats, dtype=np.float32), device
@@ -2195,85 +1437,40 @@ def process_incremental_fbank_cpu_batch(
             if cpu_floats
             else None
         )
+        s_vec = _stack_or_view([j.s_g for j in gpu_prefix_jobs])
+        p_idxs: list[int] = []
+        p_tensors: list[torch.Tensor] = []
         cf_pos = 0
-
-        if gpu_prefix_only_jobs:
-            need_max_i: list[int] = []
-            need_max_p: list[torch.Tensor] = []
-            need_max_s: list[torch.Tensor] = []
-            for j_i, (proc, new_end, p_gpu, p_f, s_g) in enumerate(gpu_prefix_only_jobs):
-                if p_gpu is None and p_f is not None:
-                    assert cpu_floats_gpu is not None
-                    p_gpu = cpu_floats_gpu[cf_pos]
-                    cf_pos += 1
-                if p_gpu is not None:
-                    need_max_i.append(j_i)
-                    need_max_p.append(p_gpu)
-                    need_max_s.append(s_g)
-                else:
-                    proc._ifb_prefix_max_gpu = s_g
-                    proc._ifb_prefix_max_buf = None
-                    proc._ifb_prefix_max_f = None
-                    proc._ifb_prefix_max_end = new_end
-            if need_max_i:
-                cur_stream = torch.cuda.current_stream(device)
-                for pt in need_max_p:
-                    if pt.is_cuda:
-                        pt.record_stream(cur_stream)
-                p_stacked = _try_stack_contiguous_views(need_max_p)
-                if p_stacked is None:
-                    p_stacked = torch.stack(need_max_p)
-                s_stacked = _try_stack_contiguous_views(need_max_s)
-                if s_stacked is None:
-                    s_stacked = torch.stack(need_max_s)
-                updated_p = torch.maximum(p_stacked, s_stacked)
-                for bi, j_i in enumerate(need_max_i):
-                    proc, new_end, _, _, _ = gpu_prefix_only_jobs[j_i]
-                    proc._ifb_prefix_max_gpu = updated_p[bi]
-                    proc._ifb_prefix_max_buf = None
-                    proc._ifb_prefix_max_f = None
-                    proc._ifb_prefix_max_end = new_end
-
-        if gpu_dyn_jobs:
-            cur_stream = torch.cuda.current_stream(device)
-            n_dyn = len(gpu_dyn_jobs)
-            s_list = [j[6] for j in gpu_dyn_jobs]
-            t_list = [j[7] for j in gpu_dyn_jobs]
-            s_vec = _try_stack_contiguous_views(s_list)
-            if s_vec is None:
-                s_vec = torch.stack(s_list)
-            t_vec = _try_stack_contiguous_views(t_list)
-            if t_vec is None:
-                t_vec = torch.stack(t_list)
-            p_idxs: list[int] = []
-            p_tensors: list[torch.Tensor] = []
-            for bi, job in enumerate(gpu_dyn_jobs):
-                p_gpu, p_f = job[4], job[5]
-                if p_gpu is None and p_f is not None:
-                    assert cpu_floats_gpu is not None
-                    p_gpu = cpu_floats_gpu[cf_pos]
-                    cf_pos += 1
-                if p_gpu is not None:
-                    if p_gpu.is_cuda:
-                        p_gpu.record_stream(cur_stream)
-                    p_idxs.append(bi)
-                    p_tensors.append(p_gpu)
-            if len(p_idxs) == n_dyn:
-                p_stacked = _try_stack_contiguous_views(p_tensors)
-                if p_stacked is None:
-                    p_stacked = torch.stack(p_tensors)
-                s_vec = torch.maximum(p_stacked, s_vec)
-            elif p_idxs:
-                s_vec = s_vec.clone()
-                p_idx_t = _get_gpu_small_stager(_GPU_I64_STAGERS, torch.int64, device)(
-                    np.asarray(p_idxs, dtype=np.int64), device
-                )
-                p_stacked = _try_stack_contiguous_views(p_tensors)
-                if p_stacked is None:
-                    p_stacked = torch.stack(p_tensors)
-                s_vec.index_copy_(0, p_idx_t, torch.maximum(p_stacked, s_vec.index_select(0, p_idx_t)))
-            max_vec = torch.maximum(s_vec, t_vec)
-            dyn_ranges = [j[3] for j in gpu_dyn_jobs]
+        for bi, job in enumerate(gpu_prefix_jobs):
+            p_gpu = job.prefix_gpu
+            if p_gpu is None and job.prefix_cpu_f is not None:
+                assert cpu_floats_gpu is not None
+                p_gpu = cpu_floats_gpu[cf_pos]
+                cf_pos += 1
+            if p_gpu is not None:
+                if p_gpu.is_cuda:
+                    p_gpu.record_stream(cur_stream)
+                p_idxs.append(bi)
+                p_tensors.append(p_gpu)
+        if len(p_idxs) == len(gpu_prefix_jobs):
+            s_vec = torch.maximum(_stack_or_view(p_tensors), s_vec)
+        elif p_idxs:
+            s_vec = s_vec.clone()
+            p_idx_t = _get_gpu_small_stager(_GPU_I64_STAGERS, torch.int64, device)(
+                np.asarray(p_idxs, dtype=np.int64), device
+            )
+            s_vec.index_copy_(0, p_idx_t, torch.maximum(_stack_or_view(p_tensors), s_vec.index_select(0, p_idx_t)))
+        for bi, job in enumerate(gpu_prefix_jobs):
+            job.proc._ifb_prefix_max = s_vec[bi]
+            job.proc._ifb_prefix_max_end = job.new_end
+        dyn_items = [(bi, job.dyn_info) for bi, job in enumerate(gpu_prefix_jobs) if job.dyn_info is not None]
+        if dyn_items:
+            s_dyn = (
+                s_vec if len(dyn_items) == len(gpu_prefix_jobs) else _stack_or_view([s_vec[bi] for bi, _ in dyn_items])
+            )
+            t_dyn = _stack_or_view([di[2] for _, di in dyn_items])
+            max_vec = torch.maximum(s_dyn, t_dyn)
+            dyn_ranges = [di[1] for _, di in dyn_items]
             if len(set(dyn_ranges)) == 1:
                 floor_vec = max_vec - dyn_ranges[0]
             else:
@@ -2281,14 +1478,10 @@ def process_incremental_fbank_cpu_batch(
                     np.asarray(dyn_ranges, dtype=np.float32), device
                 )
                 floor_vec = max_vec - dr_t
-            for bi, (idx, proc, new_end, _, _, _, _, _, target, info) in enumerate(gpu_dyn_jobs):
-                proc._ifb_prefix_max_gpu = s_vec[bi]
-                proc._ifb_prefix_max_buf = None
-                proc._ifb_prefix_max_f = None
-                proc._ifb_prefix_max_end = new_end
+            for dj, (_, (idx, _, _, target, info)) in enumerate(dyn_items):
                 if target is not None:
                     norm_buckets_gpu.setdefault((int(target.shape[0]), int(target.shape[1])), []).append(
-                        (idx, target, floor_vec[bi], info)
+                        (idx, target, floor_vec[dj], info)
                     )
 
     for _shape, bucket in norm_buckets_gpu.items():
@@ -2298,10 +1491,8 @@ def process_incremental_fbank_cpu_batch(
             results[idx] = (mel_out, info)
         else:
             targets = [t for _, t, _, _ in bucket]
-            floor_items = [f for _, _, f, _ in bucket]
+            floors = _stack_or_view([f for _, _, f, _ in bucket]).view(-1, 1, 1)
             stacked_view = _try_stack_contiguous_views(targets)
-            floors_view = _try_stack_contiguous_views(floor_items)
-            floors = (floors_view if floors_view is not None else torch.stack(floor_items, dim=0)).view(-1, 1, 1)
             if stacked_view is not None:
                 # Never mutate stacked_view in-place: it aliases raw frames retained in _ifb_lazy_segs.
                 normed = torch.maximum(stacked_view, floors).add_(4.0).div_(4.0)
@@ -2313,20 +1504,7 @@ def process_incremental_fbank_cpu_batch(
                 results[idx] = (out_b[bi : bi + 1], info)
 
     if gpu_stream is not None:
-        for entry in pending:
-            entry[1]._ifb_last_gpu_stream = gpu_stream
+        for item in pending:
+            item.proc._ifb_last_gpu_stream = gpu_stream
 
-    for _shape, bucket in norm_buckets_cpu.items():
-        if len(bucket) == 1:
-            idx, target, floor_f, info = bucket[0]
-            mel_out = (
-                torch.maximum(target.unsqueeze(0), _cached_scalar_floor(floor_f, torch.float32)).add_(4.0).div_(4.0)
-            )
-            results[idx] = (mel_out, info)
-        else:
-            stacked = torch.stack([t for _, t, _, _ in bucket], dim=0)
-            floors = torch.tensor([f for _, _, f, _ in bucket], dtype=torch.float32).view(-1, 1, 1)
-            torch.maximum(stacked, floors, out=stacked).add_(4.0).div_(4.0)
-            for bi, (idx, _, _, info) in enumerate(bucket):
-                results[idx] = (stacked[bi : bi + 1], info)
     return results

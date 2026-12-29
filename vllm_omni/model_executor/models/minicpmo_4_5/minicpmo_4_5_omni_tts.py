@@ -15,7 +15,7 @@ Pipeline:
 from __future__ import annotations
 
 import random
-from collections import OrderedDict, deque
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
@@ -888,55 +888,6 @@ def _apply_cuda_kstep_host_frames(
             entry.signature = _cuda_kstep_host_signature(model, request_id, state)
 
 
-_PREFILL_ASYNC_RING_SLOTS = 8
-
-
-def _apply_prefill_kstep_async_entry(model: Any, entry: tuple[Any, ...]) -> None:
-    event, host_view, rows, validate_nonneg = entry[:4]
-    if not event.query():
-        event.synchronize()
-    packed_host = host_view.tolist()
-    if validate_nonneg and any(row[0] < 0 for row in packed_host):
-        raise RuntimeError("Invalid codec probability distribution or exponential draw")
-    deferred_cleanup = getattr(model, "_deferred_cleanup_ids", ())
-    audio_states = getattr(model, "_request_audio_states", {})
-    for (request_id, state, info, sampled_1d), (sampled_id, finished, emit) in zip(rows, packed_host, strict=True):
-        if request_id in deferred_cleanup or audio_states.get(request_id) is not state:
-            continue
-        model._commit_kstep_sample(request_id, state, info, int(sampled_id), sampled_1d, finished, emit)
-
-
-def _flush_prefill_kstep_async(model: Any, request_ids: tuple[str | None, ...] | None = None) -> None:
-    """Complete deferred single-frame CUDA prefill D2H copies and commit host mirrors."""
-    queue: deque | None = getattr(model, "_kstep_pending_async_queue", None)
-    if not queue:
-        return
-    if request_ids is None:
-        pending_list = list(queue)
-        queue.clear()
-        for entry in pending_list:
-            _apply_prefill_kstep_async_entry(model, entry)
-        return
-    # Drain any already-completed front entries opportunistically; if any queued
-    # entry overlaps request_ids (or an unknown None id), flush up through the
-    # last overlapping entry in FIFO order to preserve commit ordering.
-    req_set = {rid for rid in request_ids if rid is not None}
-    flush_all = any(rid is None for rid in request_ids)
-    last_overlap = -1
-    if flush_all:
-        last_overlap = len(queue) - 1
-    else:
-        for idx, entry in enumerate(queue):
-            prefill_ids = entry[4]
-            if not prefill_ids or (req_set and not req_set.isdisjoint(prefill_ids)):
-                last_overlap = idx
-    flushed = 0
-    while queue and (flushed <= last_overlap or queue[0][0].query()):
-        entry = queue.popleft()
-        flushed += 1
-        _apply_prefill_kstep_async_entry(model, entry)
-
-
 def _flush_cuda_kstep_only(model: Any) -> None:
     """Wait for the packed K-step D2H copy and apply its deferred host bookkeeping."""
     pending = getattr(model, "_cuda_kstep_pending", None)
@@ -951,16 +902,13 @@ def _flush_cuda_kstep_only(model: Any) -> None:
 
 
 def _flush_cuda_kstep_host_pending(model: Any) -> None:
-    """Wait for all deferred prefill and K-step D2H copies and apply host bookkeeping."""
-    _flush_prefill_kstep_async(model)
+    """Wait for the packed K-step D2H copy and apply host bookkeeping."""
     _flush_cuda_kstep_only(model)
 
 
 def _flush_cuda_kstep_host_pending_for_requests(model: Any, request_ids: Iterable[str | None] | None) -> None:
     """Defer host feedback only when every reader is known to be disjoint."""
     req_ids = None if request_ids is None else tuple(request_ids)
-    if getattr(model, "_kstep_pending_async_queue", None):
-        _flush_prefill_kstep_async(model, req_ids)
     pending = getattr(model, "_cuda_kstep_pending", None)
     if pending is None:
         return
@@ -2419,15 +2367,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         for _ in range(f32_stager._slots):
             f32_stager([0.0], device)
         _cuda_kstep_pinned_buffer(self, n_frames, max_r, dtype=torch.int32)
-        ring = getattr(self, "_kstep_prefill_async_ring", None)
-        if ring is None:
-            ring = self._kstep_prefill_async_ring = [None] * _PREFILL_ASYNC_RING_SLOTS
-            self._kstep_prefill_async_cursor = 0
-        for i in range(len(ring)):
-            buf = ring[i]
-            if buf is None or buf.shape[0] < max_r or buf.dtype != torch.int32:
-                with torch.inference_mode(False):
-                    ring[i] = torch.empty((max_r, 3), dtype=torch.int32, pin_memory=True)
         projector = getattr(self, "projector_semantic", None)
         first_layer = getattr(projector, "linear1", projector)
         hidden_dim = int(getattr(first_layer, "in_features", 0) or 0)
@@ -4077,21 +4016,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # Copy all logits at once so the frame waits for the device once.
                 head_logits_all = head_logits_all.detach().cpu()
 
-        can_defer_prefill = (
-            hidden.is_cuda
-            and not host_sampling
-            and emit_duplex_metadata
-            and bool(projection_rows)
-            and all(
-                isinstance(infos[i], dict)
-                and infos[i].get("native_duplex") is True
-                and not (st := infos[i].get("audio_state") or {}).get("codec_repetition_detection")
-                and int(st.get("turn_end_drain") or _DRAIN_NONE) != _DRAIN_UNTIL_SILENT
-                for i in projection_indices
-            )
-        )
         batched = None
-        batched_async = None
         if (
             not host_sampling
             and head_logits_all is not None
@@ -4102,38 +4027,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             and self._codec_fused_prelude
             and head_logits_all.shape[-1] == _CODEC_VOCAB_SIZE
         ):
-            if can_defer_prefill:
-                batched_async = self._try_batched_cuda_make_omni_output_async(
-                    head_logits_all, infos, projection_indices
-                )
-            else:
-                batched = self._try_batched_cuda_make_omni_output(head_logits_all, infos, projection_indices)
-
-        codec_valids: list[torch.Tensor] | None = [] if can_defer_prefill else None
-        async_rows: list[tuple[str, dict, dict, torch.Tensor]] = []
-        async_packed: list[torch.Tensor] = []
-        async_ba_indices: list[int] = []
-        ba_deltas: torch.Tensor | None = None
-        ba_stop_rows: torch.Tensor | None = None
-        ba_packed_all: torch.Tensor | None = None
-        ba_all_stop_rows_contiguous = batched_async is not None
-        if batched_async is not None:
-            _ba_samples, _ba_checked, _ba_finished, _ba_emit, _ba_histories = batched_async
-            ba_deltas = _ba_samples.reshape(-1, 1, 1)
-            ba_stop_rows = torch.where(_ba_finished.unsqueeze(1), row_stop.unsqueeze(0), row_continue.unsqueeze(0))
-            ba_packed_all = torch.stack(
-                (_ba_checked.to(torch.int32), _ba_finished.to(torch.int32), _ba_emit.to(torch.int32)),
-                dim=1,
-            )
+            batched = self._try_batched_cuda_make_omni_output(head_logits_all, infos, projection_indices)
 
         def _append_skipped(*, stop: bool = False) -> None:
-            nonlocal ba_all_stop_rows_contiguous
-            ba_all_stop_rows_contiguous = False
             stop_rows.append(row_stop if stop else row_continue)
             codec_deltas.append(empty_delta)
             terminal_flags.append(flag_true if stop else flag_false)
-            if codec_valids is not None:
-                codec_valids.append(empty_delta.reshape(-1).bool())
 
         for index, info in enumerate(infos):
             if not isinstance(info, dict):
@@ -4146,7 +4045,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 continue
             request_id = _request_key(info, index)
             state = info["audio_state"]
-            if (batched is not None or batched_async is not None) and (
+            if batched is not None and (
                 request_id in getattr(self, "_deferred_cleanup_ids", ()) or request_states.get(request_id) is not state
             ):
                 _append_skipped()
@@ -4167,31 +4066,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 continue
             assert head_logits_all is not None
             projection_index = projection_indices[index]
-            if batched_async is not None:
-                samples, _checked_t, finished_t, emit_t, histories = batched_async
-                assert ba_deltas is not None and ba_stop_rows is not None
-                sampled_1d = samples[projection_index : projection_index + 1]
-                emit_row = emit_t[projection_index : projection_index + 1]
-                codes = histories[projection_index]
-                for cache in (
-                    self._request_codec_device_states,
-                    self._request_codec_device_inputs,
-                    self._request_codec_device_budgets,
-                ):
-                    cache.pop(request_id, None)
-                state["step"] = _codec_int_param(state, "step", 0) + 1
-                state["_kstep_last_code"] = sampled_1d
-                info["audio_codes"] = {"current": sampled_1d, "accumulated": codes}
-                codec_deltas.append(ba_deltas[projection_index])
-                assert codec_valids is not None
-                codec_valids.append(emit_row)
-                terminal_flags.append(finished_t[projection_index])
-                stop_rows.append(ba_stop_rows[projection_index])
-                if projection_index != len(stop_rows) - 1:
-                    ba_all_stop_rows_contiguous = False
-                async_rows.append((request_id, state, info, sampled_1d))
-                async_ba_indices.append(projection_index)
-                continue
             if batched is not None:
                 samples, packed_host, histories = batched
                 sampled_id, finished, emit = packed_host[projection_index]
@@ -4311,32 +4185,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # payload is int64.  Keep the compatibility cast outside the fused op.
                 sampled = sample_result.sampled_token.to(torch.long).reshape(())
                 finished = sample_result.state.finished.reshape(()).to(torch.bool)
-                if can_defer_prefill:
-                    sampled_1d = sampled.reshape(1)
-                    emit_row = sample_result.emit.reshape(1).to(torch.bool)
-                    state["step"] = _codec_int_param(state, "step", 0) + 1
-                    state["_kstep_last_code"] = sampled_1d
-                    info["audio_state"] = state
-                    info["audio_codes"] = {
-                        "current": sampled_1d,
-                        "accumulated": codes,
-                    }
-                    codec_deltas.append(sampled_1d.reshape(1, 1))
-                    assert codec_valids is not None
-                    codec_valids.append(emit_row)
-                    terminal_flags.append(torch.where(finished, flag_true, flag_false))
-                    stop_rows.append(torch.where(finished, row_stop, row_continue))
-                    async_rows.append((request_id, state, info, sampled_1d))
-                    async_packed.append(
-                        torch.stack(
-                            (
-                                sample_result.sampled_token.reshape(()).to(torch.int32),
-                                finished.to(torch.int32),
-                                sample_result.emit.reshape(()).to(torch.int32),
-                            )
-                        )
-                    )
-                    continue
                 # Review P2-3: the host needs sampled_id plus the device
                 # finished/emit decision every frame; pack the three scalars
                 # into one D2H transfer so a K-frame step costs one device
@@ -4389,60 +4237,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 terminal_flags.append(torch.where(finished, flag_true, flag_false))
                 stop_rows.append(torch.where(finished, row_stop, row_continue))
 
-        if async_rows:
-            # Multi-slot pinned ring avoids stalling back-to-back disjoint prefills
-            # while still draining completed entries and fencing when full.
-            queue = getattr(self, "_kstep_pending_async_queue", None)
-            if queue is None:
-                queue = self._kstep_pending_async_queue = deque()
-            while queue and queue[0][0].query():
-                _apply_prefill_kstep_async_entry(self, queue.popleft())
-            if len(queue) >= _PREFILL_ASYNC_RING_SLOTS:
-                _apply_prefill_kstep_async_entry(self, queue.popleft())
-            if ba_packed_all is not None and not async_packed:
-                if len(async_ba_indices) == int(ba_packed_all.shape[0]) and all(
-                    row_i == idx for idx, row_i in enumerate(async_ba_indices)
-                ):
-                    stacked_async = ba_packed_all
-                else:
-                    stacked_async = ba_packed_all.index_select(0, self._stage_i64(async_ba_indices, hidden.device))
-            else:
-                stacked_async = async_packed[0].unsqueeze(0) if len(async_packed) == 1 else torch.stack(async_packed)
-            n_async = int(stacked_async.shape[0])
-            ring = getattr(self, "_kstep_prefill_async_ring", None)
-            if ring is None:
-                ring = self._kstep_prefill_async_ring = [None] * _PREFILL_ASYNC_RING_SLOTS
-                self._kstep_prefill_async_cursor = 0
-            slot = getattr(self, "_kstep_prefill_async_cursor", 0)
-            while any(entry[5] == slot for entry in queue):
-                _apply_prefill_kstep_async_entry(self, queue.popleft())
-            self._kstep_prefill_async_cursor = (slot + 1) % _PREFILL_ASYNC_RING_SLOTS
-            pinned_async = ring[slot]
-            if pinned_async is None or pinned_async.shape[0] < n_async or pinned_async.dtype != torch.int32:
-                pinned_async = torch.empty((max(n_async, 32), 3), dtype=torch.int32, pin_memory=True)
-                ring[slot] = pinned_async
-            host_view = pinned_async[:n_async]
-            host_view.copy_(stacked_async, non_blocking=True)
-            event = torch.cuda.Event()
-            event.record()
-            entry = (
-                event,
-                host_view,
-                async_rows,
-                batched_async is not None,
-                frozenset(row[0] for row in async_rows),
-                slot,
-            )
-            queue.append(entry)
         # Flush before the stop rows freeze into batch_stop_logits: a
         # repetition/quiet-drain stop revealed by the host readback must
         # rewrite this step's stop row, not the next frame's.
         if getattr(self, "_kstep_pending_packed", None):
             self.flush_kstep_pending()
-        if ba_all_stop_rows_contiguous and ba_stop_rows is not None and len(stop_rows) == int(ba_stop_rows.shape[0]):
-            self.batch_stop_logits = ba_stop_rows
-        else:
-            self.batch_stop_logits = torch.stack(stop_rows, dim=0) if stop_rows else hidden.new_empty((0, 2))
+        self.batch_stop_logits = torch.stack(stop_rows, dim=0) if stop_rows else hidden.new_empty((0, 2))
         # Lists are deliberate: the runner routes element i to request i,
         # preserving compaction alignment while emitting only this step's code.
         # Eager sampling already drops non-emitted frames. Still publish a
@@ -4450,11 +4250,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # also runs CUDA graph steps, which retain masked padding rows.
         meta_outputs = {
             "finished": terminal_flags,
-            "codec_frame_valid": (
-                codec_valids
-                if codec_valids is not None
-                else [torch.ones(delta.shape[0], dtype=torch.bool, device=delta.device) for delta in codec_deltas]
-            ),
+            "codec_frame_valid": [
+                torch.ones(delta.shape[0], dtype=torch.bool, device=delta.device) for delta in codec_deltas
+            ],
             **self._live_output_meta(infos),
         }
         meta_outputs.update(duplex_meta)
@@ -4489,13 +4287,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             return silent_run < _TURN_END_SILENT_FRAMES
         return drain == _DRAIN_BOUNDARY_MASK and _turn_end_boundary_eos_masked(step)
 
-    def _try_batched_cuda_make_omni_output_async(
+    def _try_batched_cuda_make_omni_output(
         self,
         logits: torch.Tensor,
         infos: Sequence[Any],
         projection_indices: dict[int, int],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]] | None:
-        """Device-only peer of ``_try_batched_cuda_make_omni_output`` with deferred host check."""
+    ) -> tuple[torch.Tensor, list[list[int]], list[torch.Tensor]] | None:
+        """Sample projected rows in order, declining unsupported batches before touching RNG or sampler caches."""
         device = logits.device
         n = len(projection_indices)
         request_ids = [_request_key(infos[i], i) for i in projection_indices]
@@ -4632,22 +4430,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if stop_mask is not None:
             finished |= stop_mask.gather(1, sampled[:, None]).squeeze(1)
         checked = sampled.masked_fill(~torch.isfinite(best) | (best <= 0), -1)
-        return sampled, checked, finished, ~finished, histories
-
-    def _try_batched_cuda_make_omni_output(
-        self,
-        logits: torch.Tensor,
-        infos: Sequence[Any],
-        projection_indices: dict[int, int],
-    ) -> tuple[torch.Tensor, list[list[int]], list[torch.Tensor]] | None:
-        """Sample projected rows in order, declining unsupported batches before touching RNG or sampler caches."""
-        result = self._try_batched_cuda_make_omni_output_async(logits, infos, projection_indices)
-        if result is None:
-            return None
-        sampled, checked, finished, emit, histories = result
         # Validate on the single host readback. A NaN, 0/0 or infinite ratio
         # must never silently select an arbitrary (possibly masked) code.
-        packed_host = torch.stack((checked, finished.long(), emit.long()), dim=1).cpu().tolist()
+        packed_host = torch.stack((checked, finished.long(), (~finished).long()), dim=1).cpu().tolist()
         if any(row[0] < 0 for row in packed_host):
             raise RuntimeError("Invalid codec probability distribution or exponential draw")
         return sampled, packed_host, histories
@@ -5511,7 +5296,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
 
     def flush_kstep_pending(self) -> None:
         """Commit sampled rows before the next frame reads host-side state."""
-        _flush_prefill_kstep_async(self)
         pending = getattr(self, "_kstep_pending_packed", None)
         if not pending:
             return

@@ -1152,57 +1152,13 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     _MAX_SEND_RETRIES = 3
     _MAX_SAVE_BATCH = 64
 
-    _DEFERRED_WAKE_CACHE: dict[tuple[type, Any, Any], bool] = {}
-
-    @classmethod
-    def _connector_supports_deferred_wake(cls, connector: Any) -> bool:
-        """Require a real connector protocol and compatible bound methods."""
-        cache_key = None
-        try:
-            conn_type = type(connector)
-            inst_dict = getattr(connector, "__dict__", None)
-            has_override = isinstance(inst_dict, dict) and ("wake_receiver" in inst_dict or "put" in inst_dict)
-            if not has_override:
-                cache_key = (conn_type, getattr(conn_type, "wake_receiver", None), getattr(conn_type, "put", None))
-                cached = cls._DEFERRED_WAKE_CACHE.get(cache_key)
-                if cached is not None:
-                    return cached
-            if not callable(getattr(conn_type, "wake_receiver", None)):
-                supported = False
-            else:
-                # Instance overrides can shadow either method. A generic **kwargs
-                # signature (including a mock) is not an opt-in to deferred wakes.
-                wake = inspect.signature(connector.wake_receiver, follow_wrapped=False)
-                wake.bind("stage")
-                if not any(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in wake.parameters.values()):
-                    supported = False
-                else:
-                    put = inspect.signature(connector.put, follow_wrapped=False)
-                    param = put.parameters.get("wake")
-                    if param is None or param.kind not in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
-                        supported = False
-                    else:
-                        put.bind(from_stage="", to_stage="", put_key="", data=None, wake=False)
-                        supported = True
-        except Exception:
-            # Introspection of a custom descriptor must not kill the save thread.
-            supported = False
-        if cache_key is not None:
-            if len(cls._DEFERRED_WAKE_CACHE) >= 64:
-                cls._DEFERRED_WAKE_CACHE.clear()
-            cls._DEFERRED_WAKE_CACHE[cache_key] = supported
-        return supported
-
     def _save_loop(self) -> None:
         """Send one chunk per request per pass, so retries stay ahead of later chunks."""
         cancelled: list[dict[str, Any]] = []
         while not self._stop_event.is_set():
             batch: list[dict[str, Any]] = []
             with self._lock:
-                inline_in_flight = getattr(self, "_inline_in_flight_reqs", None)
                 for req_id in list(self._pending_save_reqs):
-                    if inline_in_flight and req_id in inline_in_flight:
-                        continue
                     dq = self._pending_save_reqs.pop(req_id)
                     if dq:
                         batch.append(dq.popleft())
@@ -1217,15 +1173,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._save_work_available.clear()
                 continue
 
-            connector = self._omni_connector
             send = self._send_single_request
-            defer_wake = (
-                len(batch) > 1
-                and getattr(send, "__func__", None) is _OmniConnectorPayloadTransportMixin._default_send_single_request
-                and self._connector_supports_deferred_wake(connector)
-            )
-            pending_wakes: set[str] = set()
-            completions: list[Any] = []
             try:
                 for index, task in enumerate(batch):
                     if self._stop_event.is_set():
@@ -1233,39 +1181,16 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                         break
                     send_error = None
                     try:
-                        if defer_wake:
-                            success = send(task, pending_wakes=pending_wakes, deferred_completions=completions)
-                        else:
-                            success = send(task)
+                        success = send(task)
                     except Exception as error:
                         success = False
                         send_error = error
                         logger.exception("Error saving data for %s", task.get("request_id"))
                     if not success:
-                        self._requeue_or_drop_failed_send(
-                            task, error=send_error, deferred_completions=completions if defer_wake else None
-                        )
+                        self._requeue_or_drop_failed_send(task, error=send_error)
             except BaseException:
-                # The batch was removed from _pending_save_reqs before any
-                # sends ran. Stop the worker after returning every unhandled
-                # task to the cancellation path so pending counts and tickets
-                # cannot remain stranded when a connector or callback raises
-                # a thread-level BaseException.
                 cancelled.extend(batch[index:])
                 self._stop_event.set()
-            finally:
-                for to_stage in pending_wakes:
-                    try:
-                        connector.wake_receiver(to_stage)
-                    except BaseException:
-                        self._stop_event.set()
-                        logger.warning("Deferred wake_receiver failed for stage %s", to_stage, exc_info=True)
-                for completion in completions:
-                    try:
-                        self._finish_send_completion(completion)
-                    except BaseException:
-                        self._stop_event.set()
-                        logger.warning("Deferred connector completion failed", exc_info=True)
 
         # MRv2 already cancels its tickets on shutdown. Ordinary synchronous
         # waiters also need a terminal result, including retries left in the queue.
@@ -1282,17 +1207,12 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     logger.exception("Error cancelling connector delivery")
 
     @staticmethod
-    def _finish_send_completion(completion: Any, deferred: list[Any] | None = None) -> None:
+    def _finish_send_completion(completion: Any) -> None:
         if completion is None:
-            return
-        if deferred is not None:
-            deferred.append(completion)
             return
         try:
             completion.set_result()
         except Exception:
-            # A callback error must not retry an already published key or
-            # prevent the remaining tickets in the cohort from completing.
             logger.exception("Error completing connector delivery")
 
     def _on_permanent_send_failure(self, req_id: str) -> None:
@@ -1460,7 +1380,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         task: dict,
         *,
         error: BaseException | None = None,
-        deferred_completions: list[Any] | None = None,
     ) -> None:
         """Re-enqueue a failed send task or drop it after max retries."""
         retry_count = task.get("_retry_count", 0) + 1
@@ -1516,7 +1435,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 suffix = self._pending_save_reqs.pop(req_id, ())
             for dropped in (task, *suffix):
                 self._decrement_pending_save_count(req_id)
-                self._finish_send_completion(dropped.get("completion"), deferred_completions)
+                self._finish_send_completion(dropped.get("completion"))
 
     @staticmethod
     def _stage_payload_recv_spec(
@@ -1889,13 +1808,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             or "positional-only arguments passed as keyword arguments: 'is_finished'" in message
         )
 
-    def _send_single_request(
-        self,
-        task: dict,
-        *,
-        pending_wakes: set[str] | None = None,
-        deferred_completions: list[Any] | None = None,
-    ) -> bool:
+    def _send_single_request(self, task: dict) -> bool:
         """Send one queued task via connector.put().
 
         Returns True when the task is consumed, either by a successful send or
@@ -1937,7 +1850,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             to_stage=to_stage,
             put_key=put_key,
             data=payload_data,
-            **({"wake": False} if pending_wakes is not None else {}),
         )
         logger.debug(
             "[Stage-%s] _send_single_request: put_key=%s success=%s size=%s",
@@ -1950,14 +1862,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         if not success:
             return False
 
-        if pending_wakes is not None:
-            pending_wakes.add(to_stage)
         self._decrement_pending_save_count(request_id)
-        self._finish_send_completion(completion, deferred_completions)
+        self._finish_send_completion(completion)
         return True
-
-    # Keep the original identity even when the mixin itself is monkeypatched.
-    _default_send_single_request = _send_single_request
 
     def _decrement_pending_save_count(self, request_id: str) -> None:
         """Decrement pending save count and run deferred cleanup if zero."""
@@ -2092,16 +1999,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         self._stage_recv_req_ids.clear()
         return output
 
-    def _is_direct_local_shm_connector(self) -> bool:
-        connector = getattr(self, "_omni_connector", None)
-        if connector is None or not self._connector_supports_deferred_wake(connector):
-            return False
-        from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
-
-        return type(connector) is SharedMemoryConnector
-
-    def _reserve_chunk_task_locked(self, request: Any, payload_data: Any, wait_for_delivery: bool) -> dict[str, Any]:
-        """Reserve chunk sequence and delivery state while holding ``self._lock``."""
+    def _enqueue_chunk_locked(self, request: Any, payload_data: Any, wait_for_delivery: bool) -> Any | None:
+        """Reserve the key and append under the same lock, including for scalar producers."""
         if getattr(self, "_stop_event", None) is not None and self._stop_event.is_set():
             raise RuntimeError("Connector stopped before enqueue")
         _, request_id = self._register_external_req_id(request)
@@ -2138,13 +2037,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         self._pending_save_counts[request_id] += 1
         self._put_req_chunk[request_id] += 1
         self._ramp_chunk_count[request_id] += 1
-        return task
-
-    def _enqueue_chunk_locked(self, request: Any, payload_data: Any, wait_for_delivery: bool) -> Any | None:
-        """Reserve the key and append under the same lock, including for scalar producers."""
-        task = self._reserve_chunk_task_locked(request, payload_data, wait_for_delivery)
-        self._pending_save_reqs.setdefault(task["request_id"], deque()).append(task)
-        return task["completion"]
+        self._pending_save_reqs.setdefault(request_id, deque()).append(task)
+        return completion
 
     def _enqueue_chunk_payload(
         self,
@@ -2287,15 +2181,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         default_enqueue = (
             getattr(enqueue, "__func__", None) is _OmniConnectorPayloadTransportMixin._default_enqueue_chunk_payload
         )
-        direct_inline_shm = (
-            wait_for_delivery
-            and default_enqueue
-            and not getattr(self, "_synchronous_payload_transport", False)
-            and getattr(self._send_single_request, "__func__", None)
-            is _OmniConnectorPayloadTransportMixin._default_send_single_request
-            and self._is_direct_local_shm_connector()
-        )
-        bulk_enqueue = (len(entries) > 1 or direct_inline_shm) and default_enqueue
+        bulk_enqueue = len(entries) > 1 and default_enqueue
         prepared = []
         for request, payload in entries:
             # Read only the tag frozen with this output, not a request buffer
@@ -2315,140 +2201,17 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 if completion is not None:
                     completions.append(completion)
         if prepared:
-            inline_tasks: list[dict[str, Any]] | None = None
-            inline_req_ids: set[str] = set()
-            if direct_inline_shm:
-                queued_partial = False
-                try:
-                    with self._lock:
-                        stop_event = getattr(self, "_stop_event", None)
-                        if stop_event is not None and stop_event.is_set():
-                            raise RuntimeError("Connector stopped before enqueue")
-                        req_ids = [self._register_external_req_id(request)[1] for request, _ in prepared]
-                        in_flight: set[str] | None = getattr(self, "_inline_in_flight_reqs", None)
-                        if in_flight is None:
-                            in_flight = set()
-                            self._inline_in_flight_reqs = in_flight
-                        if all(
-                            self._pending_save_counts.get(req_id, 0) == 0 and req_id not in in_flight
-                            for req_id in req_ids
-                        ):
-                            inline_tasks = []
-                            try:
-                                for request, payload in prepared:
-                                    task = self._reserve_chunk_task_locked(request, payload, wait_for_delivery=True)
-                                    inline_tasks.append(task)
-                                    emitted += 1
-                                    if task["completion"] is not None:
-                                        completions.append(task["completion"])
-                                inline_req_ids = {task["request_id"] for task in inline_tasks}
-                                in_flight.update(inline_req_ids)
-                            except BaseException:
-                                # Hand any already-reserved tasks to _save_thread so
-                                # _pending_save_counts and tickets cannot leak.
-                                for reserved in inline_tasks:
-                                    self._pending_save_reqs.setdefault(reserved["request_id"], deque()).append(reserved)
-                                queued_partial = bool(inline_tasks)
-                                raise
-                finally:
-                    if queued_partial:
-                        self._save_work_available.set()
-            if inline_tasks is not None:
-                # Publish local SHM cohorts directly on the output worker thread
-                # instead of bouncing through _save_thread and waiting on events.
-                connector = self._omni_connector
-                stop_event = getattr(self, "_stop_event", None)
-                defer_wake = len(inline_tasks) > 1
-                pending_wakes: set[str] = set()
-                deferred_completions: list[Any] = []
-                queued_tail = False
-                cancelled_tail: list[dict[str, Any]] = []
-                next_unprocessed = 0
-                try:
-                    for index, task in enumerate(inline_tasks):
-                        if stop_event is not None and stop_event.is_set():
-                            cancelled_tail.extend(inline_tasks[index:])
-                            next_unprocessed = len(inline_tasks)
-                            break
-                        next_unprocessed = index + 1
-                        send_error = None
-                        try:
-                            if defer_wake:
-                                success = self._send_single_request(
-                                    task,
-                                    pending_wakes=pending_wakes,
-                                    deferred_completions=deferred_completions,
-                                )
-                            else:
-                                success = self._send_single_request(task)
-                        except Exception as error:
-                            success = False
-                            send_error = error
-                            logger.exception("Error saving data for %s", task.get("request_id"))
-                        except BaseException:
-                            cancelled_tail.append(task)
-                            cancelled_tail.extend(inline_tasks[index + 1 :])
-                            next_unprocessed = len(inline_tasks)
-                            raise
-                        if not success:
-                            self._requeue_or_drop_failed_send(
-                                task,
-                                error=send_error,
-                                deferred_completions=deferred_completions if defer_wake else None,
-                            )
-                            if index + 1 < len(inline_tasks):
-                                with self._lock:
-                                    for rest in inline_tasks[index + 1 :]:
-                                        self._pending_save_reqs.setdefault(rest["request_id"], deque()).append(rest)
-                            queued_tail = True
-                            next_unprocessed = len(inline_tasks)
-                            break
-                finally:
-                    if next_unprocessed < len(inline_tasks):
-                        cancelled_tail.extend(inline_tasks[next_unprocessed:])
-                    for to_stage in pending_wakes:
-                        try:
-                            connector.wake_receiver(to_stage)
-                        except BaseException:
-                            if stop_event is not None:
-                                stop_event.set()
-                            logger.warning("Deferred wake_receiver failed for stage %s", to_stage, exc_info=True)
-                    for completion in deferred_completions:
-                        try:
-                            self._finish_send_completion(completion)
-                        except BaseException:
-                            if stop_event is not None:
-                                stop_event.set()
-                            logger.warning("Deferred connector completion failed", exc_info=True)
-                    for task in cancelled_tail:
-                        self._decrement_pending_save_count(task["request_id"])
-                        completion = task.get("completion")
+            try:
+                with self._lock:
+                    for request, payload in prepared:
+                        completion = self._enqueue_chunk_locked(request, payload, wait_for_delivery)
+                        emitted += 1
                         if completion is not None:
-                            try:
-                                completion.set_error(RuntimeError("Connector stopped before delivery"))
-                            except BaseException:
-                                logger.exception("Error cancelling connector delivery")
-                    has_pending_for_inline = False
-                    if inline_req_ids:
-                        with self._lock:
-                            in_flight = getattr(self, "_inline_in_flight_reqs", None)
-                            if in_flight is not None:
-                                in_flight.difference_update(inline_req_ids)
-                            has_pending_for_inline = any(rid in self._pending_save_reqs for rid in inline_req_ids)
-                    if queued_tail or has_pending_for_inline:
-                        self._save_work_available.set()
-            else:
-                try:
-                    with self._lock:
-                        for request, payload in prepared:
-                            completion = self._enqueue_chunk_locked(request, payload, wait_for_delivery)
-                            emitted += 1
-                            if completion is not None:
-                                completions.append(completion)
-                finally:
-                    # A later ticket allocation may fail after an earlier task was accepted.
-                    if emitted:
-                        self._save_work_available.set()
+                            completions.append(completion)
+            finally:
+                # A later ticket allocation may fail after an earlier task was accepted.
+                if emitted:
+                    self._save_work_available.set()
         for completion in completions:
             completion.wait()
         return emitted
