@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass
@@ -141,22 +142,96 @@ def prepare_lookup(scheduler, req: Request) -> None:
     )
     req.block_hashes[:] = req._block_hasher(view)
     req.prefix_cache_hit_limit = n if bound is None else min(bound, n)
+    req._local_duplex_static_tokens = n
     req._local_duplex_layout = (kv, scheduler.block_size, parsed.session_id, parsed.epoch, parsed.digest)
 
 
-def record_lookup(req: Request, result) -> None:
-    """Retain only the joint local hit, never the potentially larger single-group boundary."""
+@dataclass(frozen=True, slots=True)
+class _PendingChunk:
+    start: int
+    first_hash: bytes
+    checkpoints: tuple[tuple[int, bytes], ...]
+
+
+class PendingPrefills:
+    """vLLM indexes prefix blocks at allocation. Only reuse completed writes."""
+
+    def __init__(self) -> None:
+        self._writes: dict[str, deque[_PendingChunk]] = defaultdict(deque)
+
+    def book(self, scheduler, step) -> None:
+        """Record static writes in scheduler order, including detached recurrent states."""
+        for req_id, width in step.num_scheduled_tokens.items():
+            req = scheduler.requests[req_id]
+            start = req.num_computed_tokens - width
+            if not 0 <= start < getattr(req, "_local_duplex_static_tokens", 0):
+                continue
+            index = start // scheduler.hash_block_size
+            if index >= len(req.block_hashes):
+                continue
+            pool = scheduler.kv_cache_manager.block_pool
+            checkpoints = []
+            for group in (step.mamba_prefill_checkpoints or {}).values():
+                if req_id in group:
+                    block_id = group[req_id][1]
+                    key = pool.blocks[block_id].block_hash
+                    if key is not None:
+                        checkpoints.append((block_id, key))
+            self._writes[req_id].append(_PendingChunk(start, req.block_hashes[index], tuple(checkpoints)))
+
+    def lookup_limit(self, scheduler, req: Request, bound: int | None) -> int:
+        limit = req.get_max_cache_hit_length(bound)
+        for chunks in self._writes.values():
+            first = chunks[0]
+            if first.start >= limit:
+                continue
+            index = first.start // scheduler.hash_block_size
+            if index < len(req.block_hashes) and req.block_hashes[index] == first.first_hash:
+                limit = first.start
+        return limit
+
+    def confirm(self, req_id: str) -> None:
+        chunks = self._writes.get(req_id)
+        if not chunks:
+            return
+        chunks.popleft()
+        if not chunks:
+            del self._writes[req_id]
+
+    def discard(self, scheduler, req_id: str) -> None:
+        chunks = self._writes.pop(req_id, None)
+        if not chunks:
+            return
+        first = chunks[0].start // scheduler.block_size
+        groups = scheduler.kv_cache_manager.get_blocks(req_id).blocks
+        invalid = {block.block_id for group in groups for block in group[first:] if not block.is_null}
+        pool = scheduler.kv_cache_manager.block_pool
+        for chunk in chunks:
+            for block_id, key in chunk.checkpoints:
+                if pool.blocks[block_id].block_hash == key:
+                    invalid.add(block_id)
+        scheduler.kv_cache_manager.evict_blocks(invalid)
+
+
+def validate_lookup(scheduler, request: Request, result) -> int:
+    """Return the accepted length or a smaller bound for a fresh joint lookup."""
     blocks, n, _, divergent = result
-    if not n or divergent:
-        return
-    kv, b, session, epoch, signature = req._local_duplex_layout
+    if divergent or not request._local_duplex_layout:
+        return 0
+    kv, b, session, epoch, signature = request._local_duplex_layout
     ids = blocks.get_block_ids()
     count = n // b
-    if len(ids) != 2 or not count or n % b or n > req.prefix_cache_hit_limit or min(map(len, ids)) < count:
-        return
+    if len(ids) != 2 or not count or n % b or n > request.prefix_cache_hit_limit or min(map(len, ids)) < count:
+        return 0
     full = tuple(ids[kv][:count])
     last = ids[1 - kv][count - 1]
-    if last > 0 and all(block > 0 for block in full):
-        req._local_duplex_hit = DuplexPrefixHit(
-            req.request_id, session, epoch, n, req.num_prompt_tokens, b, kv, full, last, signature
-        )
+    if last <= 0 or any(block <= 0 for block in full):
+        return 0
+    pool = scheduler.kv_cache_manager.block_pool
+    for index in range(count):
+        if pool.is_block_unmaterialized(blocks.blocks[kv][index]):
+            return index * b
+    request._local_duplex_hit = DuplexPrefixHit(
+        request.request_id, session, epoch, n, request.num_prompt_tokens, b, kv, full, last, signature
+    )
+    return n

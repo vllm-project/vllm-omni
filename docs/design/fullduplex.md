@@ -3244,7 +3244,14 @@ request, session, epoch and context digest with the new request. The
 Thinker checks the admission once, builds the complete Canvas at the
 original prompt origin and slices it at the scheduled offset. A mismatch
 after admission fails the affected first prefill because the worker cannot
-reschedule skipped rows. Subsequent appends and window restores do not
+reschedule skipped rows. Until the worker confirms a prefill chunk,
+other sessions can reuse only the earlier verified prefix. On failure or
+abort the scheduler evicts unconfirmed attention blocks and recurrent
+checkpoints, including later chunks already in flight. If a sibling request
+fills a missing attention block during the same scheduling step, lookup
+stops before that block and checks the shorter recurrent boundary again.
+Eviction of a detached checkpoint requires its original cache key to
+still match the block. Subsequent appends and window restores do not
 use this path.
 
 ## Realtime-Venus delegation speech condition

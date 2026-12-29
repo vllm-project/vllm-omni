@@ -32,7 +32,7 @@ STATIC = 4 * BLOCK
 PROMPT = STATIC + BLOCK
 
 
-def _scheduler(*, async_mode=False, enabled=True):
+def _scheduler(*, async_mode=False, enabled=True, checkpoints=False):
     block = BLOCK
     init_none_hash(sha256)
     cfg = VllmConfig()
@@ -69,7 +69,14 @@ def _scheduler(*, async_mode=False, enabled=True):
         KVCacheGroup({"attn": attn}, ManagerConfig(FullAttentionManager, FullAttentionManager.Params()), block),
         KVCacheGroup(
             {"gdn": recurrent},
-            ManagerConfig(MambaManager, MambaManager.Params(enable_prefix_caching=enabled)),
+            ManagerConfig(
+                MambaManager,
+                MambaManager.Params(
+                    enable_prefix_caching=enabled,
+                    num_prefill_checkpoint_blocks=int(checkpoints),
+                    prefill_checkpoint_alignment=block if checkpoints else None,
+                ),
+            ),
             block,
         ),
     ]
@@ -121,6 +128,15 @@ def _request(name, *, salt="tenant", ref=0, tool=3, epoch=0):
     )
 
 
+def _prefill_output(req_id, errors=None):
+    output = OmniModelRunnerOutput(
+        req_ids=[req_id], sampled_token_ids=[[]], logprobs=None, prompt_logprobs_dict={}, pooler_output=[]
+    )
+    output.multimodal_outputs = output.inter_stage_outputs = [{}]
+    output.request_errors = errors
+    return output
+
+
 def _prime_every_block(scheduler, **kwargs):
     source = _request("source", **kwargs)
     scheduler.max_num_scheduled_tokens = BLOCK
@@ -128,11 +144,7 @@ def _prime_every_block(scheduler, **kwargs):
     for _ in range(PROMPT // BLOCK):
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {"source": BLOCK}
-        result = OmniModelRunnerOutput(
-            req_ids=["source"], sampled_token_ids=[[]], logprobs=None, prompt_logprobs_dict={}, pooler_output=[]
-        )
-        result.multimodal_outputs = result.inter_stage_outputs = [{}]
-        scheduler.update_from_output(step, result)
+        scheduler.update_from_output(step, _prefill_output(source.request_id))
     scheduler.finish_requests(["source"], RequestStatus.FINISHED_ABORTED)
     scheduler.max_num_scheduled_tokens = 512
     pool = scheduler.kv_cache_manager.block_pool
@@ -286,13 +298,186 @@ def thinker(monkeypatch):
     return model
 
 
+def _run_prefill(thinker, *items):
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+
+    size = len(items)
+    runner = OmniModelState.__new__(OmniModelState)
+    runner.has_preprocess = runner.preprocess_keeps_mm_inputs = True
+    runner.model = thinker
+    runner.intermediate_buffer = OmniIntermediateBuffer(size)
+    for index, item in enumerate(items):
+        runner.intermediate_buffer.add_request(index, item)
+    batch = SimpleNamespace(
+        num_reqs=size,
+        num_tokens=size * BLOCK,
+        req_ids=[item.req_id for item in items],
+        idx_mapping_np=np.arange(size),
+        query_start_loc_np=np.arange(size + 1) * BLOCK,
+        num_scheduled_tokens=np.full(size, BLOCK),
+    )
+    reqs = SimpleNamespace(
+        prompt_len=np.full(size, PROMPT),
+        num_computed_tokens_np=np.array([item.num_computed_tokens for item in items]),
+    )
+    inputs = {"input_ids": torch.zeros(size * BLOCK, dtype=torch.long), "inputs_embeds": torch.zeros(size * BLOCK, 8)}
+    runner.run_preprocess(batch, inputs, reqs)
+    return runner.get_request_errors(), runner.intermediate_buffer.gather(batch)
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("primed", [False, True], ids=["cold", "partial"])
+def test_rejected_prefill_does_not_extend_retry_prefix(thinker, async_mode, primed):
+    scheduler = _scheduler(async_mode=async_mode)
+    if primed:
+        _prime_every_block(scheduler, tool=4)
+    scheduler.max_num_scheduled_tokens = BLOCK
+    req = _request("rejected", tool=3)
+    scheduler.add_request(req)
+    step = scheduler.schedule()
+    (item,) = step.scheduled_new_reqs
+    verified = 2 * BLOCK if primed else 0
+    assert item.num_computed_tokens == verified
+    assert step.num_scheduled_tokens == {item.req_id: BLOCK}
+
+    if primed:
+        item.local_duplex_hit = replace(item.local_duplex_hit, request_id="old")
+    else:
+        duplex = item.model_intermediate_buffer["duplex"]
+        state = thinker._minicpmo45_duplex_session_state(
+            thinker._duplex_data_plane_helper(), duplex["session_id"], duplex
+        )
+        state.prepared_input_token_ids.pop()
+    thinker.accept_local_duplex_prefix(item)
+    (failed, errors), (row,) = _run_prefill(thinker, item)
+    assert failed.tolist() == [True] and "scheduled at" in errors[item.req_id]
+    assert "canvas_positions" not in row
+    scheduler.update_from_output(step, _prefill_output(item.req_id, errors))
+    assert req.status == RequestStatus.FINISHED_ERROR
+    pool = scheduler.kv_cache_manager.block_pool
+    failed_key = req.block_hashes[verified // BLOCK]
+    cached = [pool.get_cached_block(failed_key, [group]) for group in (0, 1)]
+
+    scheduler.add_request(_request("retry", tool=3))
+    (retry,) = scheduler.schedule().scheduled_new_reqs
+    assert retry.num_computed_tokens == verified
+    assert cached == [None, None]
+    if primed:
+        assert retry.local_duplex_hit.matches(retry)
+    else:
+        assert retry.local_duplex_hit is None
+
+
+@pytest.mark.parametrize("abort", [False, True], ids=["reject", "abort"])
+def test_async_prefill_only_reuses_confirmed_chunks(abort):
+    scheduler = _scheduler(async_mode=True)
+    scheduler.max_num_scheduled_tokens = BLOCK
+    writer = _request("writer")
+    scheduler.add_request(writer)
+    first = scheduler.schedule()
+    second = scheduler.schedule()
+    assert writer.num_in_flight_tokens == 2 * BLOCK
+
+    reader = _request("reader")
+    scheduler.add_request(reader)
+    assert scheduler._get_local_prefix_cache_hit(reader)[1] == 0
+    scheduler.update_from_output(first, _prefill_output("writer"))
+    assert scheduler._get_local_prefix_cache_hit(reader)[1] == BLOCK
+
+    third = scheduler.schedule()
+    assert third.num_scheduled_tokens == {"writer": BLOCK}
+    if abort:
+        scheduler.finish_requests(["writer"], RequestStatus.FINISHED_ABORTED)
+        scheduler.update_from_output(second, _prefill_output("writer"))
+    else:
+        scheduler.update_from_output(second, _prefill_output("writer", {"writer": "rejected"}))
+        assert writer.status == RequestStatus.FINISHED_ERROR
+    assert scheduler._get_local_prefix_cache_hit(reader)[1] == BLOCK
+    scheduler.update_from_output(third, _prefill_output("writer"))
+    (retry,) = scheduler.schedule().scheduled_new_reqs
+    assert retry.num_computed_tokens == BLOCK
+    assert retry.local_duplex_hit.matches(retry)
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_same_batch_reader_cannot_use_a_refilled_attention_gap(async_mode):
+    scheduler = _scheduler(async_mode=async_mode)
+    cached = _prime_every_block(scheduler)
+    scheduler.kv_cache_manager.block_pool.evict_blocks({cached[2][0].block_id})
+    for name in ("writer", "reader"):
+        scheduler.add_request(_request(name))
+
+    writer, reader = scheduler.schedule().scheduled_new_reqs
+    for item in (writer, reader):
+        assert item.num_computed_tokens == 2 * BLOCK
+        assert item.local_duplex_hit.matches(item)
+    assert writer.block_ids[0][2] != reader.block_ids[0][2]
+
+
+def test_rejected_prefill_preserves_a_recycled_detached_checkpoint():
+    scheduler = _scheduler(async_mode=True, checkpoints=True)
+    scheduler.max_num_scheduled_tokens = 2 * BLOCK
+    scheduler.add_request(_request("writer"))
+    step = scheduler.schedule()
+    pool = scheduler.kv_cache_manager.block_pool
+    block = pool.blocks[step.mamba_prefill_checkpoints[1]["writer"][1]]
+    assert block.ref_cnt == 0 and block.block_hash is not None
+
+    other = _request("other", salt="other")
+    scheduler.add_request(other)
+    recycled = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert block in recycled
+    pool.cache_full_blocks(other, [block], 0, 1, BLOCK, 1, materialized=True)
+    assert pool.get_cached_block(other.block_hashes[0], [1]) == [block]
+    scheduler.update_from_output(step, _prefill_output("writer", {"writer": "rejected"}))
+    assert pool.get_cached_block(other.block_hashes[0], [1]) == [block]
+    pool.free_blocks(recycled)
+
+
+@pytest.mark.parametrize("reject_first", [True, False])
+def test_async_rejection_discards_only_unconfirmed_detached_checkpoints(reject_first):
+    scheduler = _scheduler(async_mode=True, checkpoints=True)
+    scheduler.max_num_scheduled_tokens = 2 * BLOCK
+    req = _request("writer")
+    scheduler.add_request(req)
+    first = scheduler.schedule()
+    second = scheduler.schedule()
+    for step in (first, second):
+        assert step.mamba_prefill_checkpoints[1]["writer"][0] == BLOCK
+
+    good = _prefill_output("writer")
+    bad = _prefill_output("writer", {"writer": "rejected"})
+    scheduler.update_from_output(first, bad if reject_first else good)
+    scheduler.update_from_output(second, good if reject_first else bad)
+    pool = scheduler.kv_cache_manager.block_pool
+    verified = 0 if reject_first else 2
+    for index, key in enumerate(req.block_hashes[: STATIC // BLOCK]):
+        for group in (0, 1):
+            assert (pool.get_cached_block(key, [group]) is not None) == (index < verified)
+    scheduler.add_request(_request("retry"))
+    (retry,) = scheduler.schedule().scheduled_new_reqs
+    assert retry.num_computed_tokens == verified * BLOCK
+
+
+def test_async_pending_prefill_does_not_clip_another_salt():
+    scheduler = _scheduler(async_mode=True)
+    _prime_every_block(scheduler)
+    scheduler.max_num_scheduled_tokens = BLOCK
+    scheduler.add_request(_request("writer", salt="other"))
+    step = scheduler.schedule()
+    reader = _request("reader")
+    scheduler.add_request(reader)
+    assert scheduler._get_local_prefix_cache_hit(reader)[1] == STATIC
+    scheduler.update_from_output(step, _prefill_output("writer", {"writer": "rejected"}))
+    (retry,) = scheduler.schedule().scheduled_new_reqs
+    assert retry.num_computed_tokens == STATIC
+
+
 @pytest.mark.parametrize(
     "change", ["attention", "state", "other-state", "offset", "epoch", "session", "context", "replay", "request"]
 )
 def test_stale_hit_fails_only_its_own_prefill(thinker, change):
-    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
-
     scheduler = _scheduler()
     _prime_every_block(scheduler)
     scheduler.add_request(_request("one"))
@@ -324,31 +509,10 @@ def test_stale_hit_fails_only_its_own_prefill(thinker, change):
     assert not thinker._minicpmo45_duplex_request_session_map()
     thinker.accept_local_duplex_prefix(peer)
 
-    runner = OmniModelState.__new__(OmniModelState)
-    runner.has_preprocess = runner.preprocess_keeps_mm_inputs = True
-    runner.model = thinker
-    runner.intermediate_buffer = OmniIntermediateBuffer(2)
-    runner.intermediate_buffer.add_request(0, item)
-    runner.intermediate_buffer.add_request(1, peer)
-    batch = SimpleNamespace(
-        num_reqs=2,
-        num_tokens=2 * BLOCK,
-        req_ids=[item.req_id, peer.req_id],
-        idx_mapping_np=np.array([0, 1]),
-        query_start_loc_np=np.array([0, BLOCK, 2 * BLOCK]),
-        num_scheduled_tokens=np.array([BLOCK, BLOCK]),
-    )
-    reqs = SimpleNamespace(
-        prompt_len=np.array([PROMPT, PROMPT]),
-        num_computed_tokens_np=np.array([item.num_computed_tokens, peer.num_computed_tokens]),
-    )
-    inputs = {"input_ids": torch.zeros(2 * BLOCK, dtype=torch.long), "inputs_embeds": torch.zeros(2 * BLOCK, 8)}
-    runner.run_preprocess(batch, inputs, reqs)
-    failed, errors = runner.get_request_errors()
+    (failed, errors), (bad, good) = _run_prefill(thinker, item, peer)
     assert failed.tolist() == [True, False]
     assert set(errors) == {item.req_id}
     assert "scheduled at" in errors[item.req_id]
-    bad, good = runner.intermediate_buffer.gather(batch)
     assert "canvas_positions" not in bad
     assert torch.equal(good["canvas_positions"], torch.arange(STATIC, PROMPT).expand(3, -1))
 
