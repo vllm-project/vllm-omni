@@ -79,6 +79,23 @@ class ResizeSpec:
         return side // latent_downsample, side // latent_downsample
 
 
+def resized_dimensions(height: int, width: int, max_size: int, min_size: int, stride: int) -> tuple[int, int]:
+    """Compute (height, width) for both image resizing and AR placeholder counts."""
+
+    def _make_divisible(value: int) -> int:
+        return max(stride, int(round(value / stride) * stride))
+
+    scale = min(max_size / max(width, height), 1.0)
+    scale = max(scale, min_size / min(width, height))
+    new_w, new_h = _make_divisible(int(round(width * scale))), _make_divisible(int(round(height * scale)))
+    # Clamp the longest edge back to max_size (matches upstream "ensure
+    # longest edge does not exceed max_size").
+    if max(new_w, new_h) > max_size:
+        scale = max_size / max(new_w, new_h)
+        new_w, new_h = _make_divisible(int(round(new_w * scale))), _make_divisible(int(round(new_h * scale)))
+    return new_h, new_w
+
+
 def max_long_edge_resize(
     max_size: int,
     min_size: int,
@@ -87,21 +104,11 @@ def max_long_edge_resize(
 ) -> ImageTransformFn:
     """Port :class:`MaxLongEdgeMinShortEdgeResize` (upstream ``transforms.py``)."""
 
-    def _make_divisible(value: int) -> int:
-        return max(stride, int(round(value / stride) * stride))
-
     def transform(image: Image.Image) -> Image.Image:
         if image.mode != "RGB":
             image = image.convert("RGB")
         w, h = image.size
-        scale = min(max_size / max(w, h), 1.0)
-        scale = max(scale, min_size / min(w, h))
-        new_w, new_h = _make_divisible(int(round(w * scale))), _make_divisible(int(round(h * scale)))
-        # Clamp the longest edge back to max_size (matches upstream "ensure
-        # longest edge does not exceed max_size").
-        if max(new_w, new_h) > max_size:
-            scale = max_size / max(new_w, new_h)
-            new_w, new_h = _make_divisible(int(round(new_w * scale))), _make_divisible(int(round(new_h * scale)))
+        new_h, new_w = resized_dimensions(h, w, max_size, min_size, stride)
         return image.resize((new_w, new_h), resample=interpolation)
 
     return transform

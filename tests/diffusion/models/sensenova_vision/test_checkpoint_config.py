@@ -98,7 +98,7 @@ def test_read_only_ar_checkpoint(tmp_path, has_preprocessor):
 
     assert processor.tokenizer.convert_tokens_to_ids("<|fim_middle|>") == 42
     pixels = processor(images=[Image.new("RGB", (48, 32))])["pixel_values"][0]
-    assert tuple(pixels.shape) == (3, 32, 48)
+    assert tuple(pixels.shape) == (3, 518, 770)
     side = 224 if has_preprocessor else 980
     assert processor.image_processor.size == {"height": side, "width": side}
     assert json.loads((patched / "config.json").read_text())["vit_config"] == {"patch_size": 14}

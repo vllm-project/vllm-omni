@@ -52,6 +52,7 @@ from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import (
     OmniSenseNovaVisionForConditionalGeneration,
     OmniSenseNovaVisionMultiModalProcessor,
     OmniSenseNovaVisionProcessingInfo,
+    OmniSenseNovaVisionProcessor,
     _sensenova_img2img_token_counts,
     _sensenova_vae_resize_dims,
     _sensenova_vit_resize_dims,
@@ -332,11 +333,15 @@ def test_parse_and_validate_splits_image_and_img2img():
     pv_image = torch.zeros(2, 3, 8, 8)
     pv_img2img = torch.zeros(3, 3, 8, 8)
 
-    mm = inst._parse_and_validate_multimodal_inputs(pixel_values=pv_image, pixel_values_img2img=pv_img2img)
+    vit = torch.zeros(3, 3, 14, 14)
+    mm = inst._parse_and_validate_multimodal_inputs(
+        pixel_values=pv_image, pixel_values_img2img=pv_img2img, vit_pixel_values_img2img=vit
+    )
 
     assert set(mm) == {"img2text", "img2img"}
     assert mm["img2text"]["pixel_values"] is pv_image
     assert mm["img2img"]["pixel_values"] is pv_img2img
+    assert mm["img2img"]["vit_pixel_values"] is vit
 
 
 def test_embed_multimodal_returns_n_embeddings_per_modality():
@@ -392,23 +397,38 @@ def _model_stub() -> OmniSenseNovaVisionForConditionalGeneration:
     return inst
 
 
-def test_resize_methods_select_the_right_grid() -> None:
-    inst = _model_stub()
-    pv = torch.zeros(1, 3, 200, 300)
-    assert inst._resize_to_stride(pv).shape[2:] == (512, 768)
-    assert inst._resize_to_recon3d_vae(pv).shape[2:] == (256, 384)
-    # ViT transforms operate on the already-VAE-resized image.
-    assert inst._resize_for_vit(torch.zeros(1, 3, 384, 512)).shape[2:] == (378, 518)
-    assert inst._resize_to_recon3d_vit(torch.zeros(1, 3, 384, 512)).shape[2:] == (336, 448)
+@pytest.fixture(scope="module")
+def processor(tokenizer):
+    return OmniSenseNovaVisionProcessor.from_pretrained(tokenizer.name_or_path, local_files_only=True)
 
 
-# ---------------------------------------------------------------------------
-# Embed gate: 1 image -> default VAE grid, >1 images -> recon3d VAE grid
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("is_img2img", "views", "vae_size", "vit_size"),
+    [
+        (False, 2, (512, 688), (518, 686)),
+        (True, 1, (512, 688), (518, 686)),
+        (True, 2, (368, 496), (336, 448)),
+    ],
+)
+def test_resize_before_normalization(processor, is_img2img, views, vae_size, vit_size):
+    import numpy as np
+
+    # High-frequency detail exposes interpolation and uint8 rounding differences.
+    image = Image.fromarray(np.random.default_rng(42).integers(0, 256, (500, 375, 3), dtype=np.uint8))
+    vae = image.resize(vae_size, Image.Resampling.BICUBIC)
+    vit = vae.resize(vit_size, Image.Resampling.BICUBIC)
+    result = processor(images=[image] * views, is_img2img=is_img2img)
+    expected = {"pixel_values": vae, "vit_pixel_values": vit} if is_img2img else {"pixel_values": vit}
+    assert result.keys() == expected.keys()
+    for key, resized in expected.items():
+        pixels = torch.from_numpy(np.array(resized)).permute(2, 0, 1).float() / 127.5 - 1
+        assert len(result[key]) == views
+        for actual in result[key]:
+            torch.testing.assert_close(actual, pixels, rtol=0, atol=0)
 
 
 def _wire_embed_fakes(inst, calls: dict) -> None:
-    """Attach the fakes ``_process_img2img_input`` needs; record resize calls."""
+    """Attach the fakes ``_process_img2img_input`` needs; record ViT input sizes."""
 
     def fake_encode_vit(image):
         height, width = image.shape[-2:]
@@ -419,32 +439,7 @@ def _wire_embed_fakes(inst, calls: dict) -> None:
         def encode(self, x):
             return torch.zeros(x.shape[0], 16, x.shape[2] // 8, x.shape[3] // 8)
 
-    orig_stride = OmniSenseNovaVisionForConditionalGeneration._resize_to_stride
-    orig_recon3d = OmniSenseNovaVisionForConditionalGeneration._resize_to_recon3d_vae
-    orig_vit_default = OmniSenseNovaVisionForConditionalGeneration._resize_for_vit
-    orig_vit_recon3d = OmniSenseNovaVisionForConditionalGeneration._resize_to_recon3d_vit
-
-    def stride_resize(pv):
-        calls.setdefault("stride", []).append(tuple(pv.shape[2:]))
-        return orig_stride(inst, pv)
-
-    def recon3d_resize(pv):
-        calls.setdefault("recon3d", []).append(tuple(pv.shape[2:]))
-        return orig_recon3d(inst, pv)
-
-    def vit_default(pv):
-        calls.setdefault("vit_default", []).append(tuple(pv.shape[2:]))
-        return orig_vit_default(inst, pv)
-
-    def vit_recon3d(pv):
-        calls.setdefault("vit_recon3d", []).append(tuple(pv.shape[2:]))
-        return orig_vit_recon3d(inst, pv)
-
     inst._encode_vit = fake_encode_vit
-    inst._resize_to_stride = stride_resize
-    inst._resize_to_recon3d_vae = recon3d_resize
-    inst._resize_for_vit = vit_default
-    inst._resize_to_recon3d_vit = vit_recon3d
     inst.vae = _FakeVAE()
     inst.get_flattened_position_ids = lambda *a, **k: torch.zeros(1, dtype=torch.long)
     inst.language_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=lambda ids: torch.zeros(len(ids), 4)))
@@ -455,69 +450,35 @@ def _wire_embed_fakes(inst, calls: dict) -> None:
     inst._end_of_image_id = 151653
 
 
-def test_transform_is_in_cache_key_and_encoder_fields(mocker):
+def test_transform_is_in_cache_key(mocker):
     from vllm.multimodal.processing.inputs import ProcessorInputs
 
     proc = object.__new__(OmniSenseNovaVisionMultiModalProcessor)
     mocker.patch.object(bagel_module.OmniBagelMultiModalProcessor, "apply", side_effect=lambda inputs, ctx: inputs)
-    mocker.patch.object(
-        bagel_module.OmniBagelMultiModalProcessor, "_apply_hf_processor_main", side_effect=lambda *_: {}
-    )
     image = Image.new("RGB", (300, 200))
     hashes = []
     for count in (1, 2):
         items = MultiModalDataItems({"img2img": bagel_module.Img2ImgProcessorItems([image] * count)})
         inputs = proc.apply(ProcessorInputs(prompt=[], mm_data_items=items), None)
         hashes.append(inputs.get_mm_hashes("snv", "sha256")["img2img"][0])
-        fields = proc._apply_hf_processor_main(items, inputs.hf_processor_mm_kwargs)
-        config = proc._get_mm_fields_config(fields, {})
-        batch = MultiModalKwargsItems.from_hf_inputs(fields, config)
-        assert [bool(item["img2img_recon3d"].data) for item in batch["img2img"]] == [count > 1] * count
     assert hashes[0] != hashes[1]
 
 
-@pytest.mark.parametrize("flags", [[False, False], [True], [False, True]])
-def test_encoder_geometry_is_per_item(flags):
+def test_encoder_geometry_is_per_item(processor):
+    image = Image.new("RGB", (300, 200))
+    single = processor(images=[image], is_img2img=True)
+    multi = processor(images=[image, image], is_img2img=True)
     model = _model_stub()
-    _wire_embed_fakes(model, {})
+    calls: dict[str, list[tuple[int, int]]] = {}
+    _wire_embed_fakes(model, calls)
     outputs = model.embed_multimodal(
-        pixel_values_img2img=torch.zeros(len(flags), 3, 200, 300),
-        img2img_recon3d=torch.tensor(flags),
+        pixel_values_img2img=single["pixel_values"] + multi["pixel_values"],
+        vit_pixel_values_img2img=single["vit_pixel_values"] + multi["vit_pixel_values"],
     )
-    for output, recon in zip(outputs, flags, strict=True):
-        vae, vit, *_ = _sensenova_img2img_token_counts(200, 300, num_images=2 if recon else 1)
+    assert calls["vit_sizes"] == [(518, 770), (252, 378), (252, 378)]
+    for output, views in zip(outputs, [1, 2, 2], strict=True):
+        vae, vit, *_ = _sensenova_img2img_token_counts(200, 300, num_images=views)
         assert len(output) == vae + vit
-
-
-def test_embed_single_image_uses_default_vae_grid() -> None:
-    inst = _model_stub()
-    calls: dict = {}
-    _wire_embed_fakes(inst, calls)
-
-    inst._process_img2img_input({"pixel_values": torch.zeros(1, 1, 3, 200, 300)})
-
-    assert calls.get("recon3d") is None, "single image must not take the recon3d transform"
-    assert calls.get("vit_recon3d") is None, "single image must not take the recon3d ViT transform"
-    assert calls["stride"] == [(200, 300)]
-    # ViT sees the default-chain dims of the VAE-resized image.
-    assert calls["vit_default"] == [(512, 768)]
-    assert inst.get_img2img_encoded_size(200, 300, 1) == (512, 768)
-
-
-def test_embed_multi_image_uses_recon3d_vae_grid() -> None:
-    inst = _model_stub()
-    calls: dict = {}
-    _wire_embed_fakes(inst, calls)
-
-    inst._process_img2img_input({"pixel_values": torch.zeros(1, 2, 3, 200, 300), "recon3d": [True, True]})
-
-    assert calls.get("stride") is None, "multi-view must not take the default transform"
-    assert calls.get("vit_default") is None, "multi-view must not take the default ViT transform"
-    assert calls["recon3d"] == [(200, 300)] * 2
-    # ViT sees the recon3d-chain dims of the VAE-resized image.
-    assert calls["vit_recon3d"] == [(256, 384)] * 2
-    assert calls["vit_sizes"] == [(252, 378)] * 2
-    assert inst.get_img2img_encoded_size(200, 300, 2) == (256, 384)
 
 
 # ---------------------------------------------------------------------------
@@ -538,19 +499,28 @@ def _img2img_placeholder_lengths(proc, tokenizer, sizes_w_h: list[tuple[int, int
 
 
 @pytest.mark.parametrize("num_images", [1, 2])
-def test_placeholder_matches_runtime_embeddings(num_images, tokenizer, info_ctx):
+def test_placeholder_matches_runtime_embeddings(num_images, tokenizer, info_ctx, processor):
     info = OmniSenseNovaVisionProcessingInfo(info_ctx)
     proc = object.__new__(OmniSenseNovaVisionMultiModalProcessor)
     proc.info = info
-    proc.dummy_inputs = None
+    proc.dummy_inputs = SimpleNamespace(get_dummy_text=lambda counts: "<|fim_middle|>" * counts["img2img"])
+    info_ctx.get_hf_processor = lambda *args, **kwargs: processor
+    info_ctx.call_hf_processor = lambda hf, data, kwargs: hf(**data, **kwargs)
     proc.cache = None
     proc.data_parser = info.get_data_parser()
     model = _model_stub()
     calls: dict[str, list[tuple[int, int]]] = {}
     _wire_embed_fakes(model, calls)
-    embeddings = model._process_img2img_input(
-        {"pixel_values": torch.zeros(1, num_images, 3, 200, 300), "recon3d": [num_images > 1] * num_images}
+    # 314 * 512 / 300 rounds to 536 before stride alignment, yielding 544.
+    sizes = [(314, 300), (200, 300)][:num_images]
+    images = [Image.new("RGB", size) for size in sizes]
+    items = MultiModalDataItems({"img2img": bagel_module.Img2ImgProcessorItems(images)})
+    fields = proc._apply_hf_processor_main(items, {"img2img_recon3d": num_images > 1})
+    batch = MultiModalKwargsItems.from_hf_inputs(fields, proc._get_mm_fields_config(fields, {}))
+    embeddings = model.embed_multimodal(
+        pixel_values_img2img=[item["pixel_values_img2img"].data for item in batch["img2img"]],
+        vit_pixel_values_img2img=[item["vit_pixel_values_img2img"].data for item in batch["img2img"]],
     )
-    lengths = _img2img_placeholder_lengths(proc, tokenizer, [(300, 200)] * num_images)
+    lengths = _img2img_placeholder_lengths(proc, tokenizer, sizes)
     # The separator token remains text, outside the VAE and ViT embedding ranges.
     assert lengths == [embedding.shape[0] + 1 for embedding in embeddings]
