@@ -28,11 +28,14 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
+        from vllm_omni.platforms import current_omni_platform
         from vllm_omni.platforms.npu import is_a5
 
         device = torch.device("npu", 0)
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
+        if request.param == "a5":
+            current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
         return device
     if not torch.cuda.is_available():
         pytest.skip("Requires a CUDA or ROCm GPU")
@@ -1059,10 +1062,8 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
 @pytest.mark.parametrize("save_kv", [True, False, None], ids=["cache", "no_cache", "refiner"])
 def test_vidu_eagle_qkv(device, monkeypatch, widths, save_kv) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels import rope
-    from vllm_omni.platforms import current_omni_platform
     from vllm_omni.platforms.npu.models import vidu_s3
 
-    current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
     op = vidu_s3._eagle_qkv_op()
     assert op is not None
     calls = []
