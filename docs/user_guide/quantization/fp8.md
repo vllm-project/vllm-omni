@@ -14,6 +14,30 @@ Image-stream MLPs (`img_mlp`) are a common sensitive target because denoising
 latent ranges shift across timesteps and small per-layer errors can compound
 in deep DiT blocks.
 
+### MAGI-2 routed experts
+
+On the original BF16 release, `--diffusion-quantization-config
+'{"transformer":{"method":"fp8"}}'` enables weight-only FP8. The loader
+slices the local experts first and converts `W_gate_up` and `W_down` to
+E4M3 with one FP32 scale per output row. The CUDA kernels multiply the
+FP32 accumulators by those scales before SwiGLU and routing. Activations
+stay BF16. Routers, dense projections, the text encoder and codecs retain
+their original precision. The 36 expert layers occupy 432 GiB of E4M3
+weights plus 2.53 GiB of scales globally, down from 864 GiB of BF16
+weights. These figures exclude dense layers and working memory.
+
+Rank-local distributed layerwise offload uses CPU conversion and keeps
+the resulting banks and scales in host memory. With SP and HSDP, choose
+`--hsdp-weight-load-strategy full`. The pre-sharded loader needs the
+checkpoint and runtime dtypes to match. No calibration file,
+`ignored_layers` or block-size override is used for this model.
+
+On MUSA, MAGI-2 also supports the serialized W8A8-FP8 (Block-128)
+checkpoint; attention QKV/output projections and routed experts run the
+W8A8-FP8 (Block-128) path, while dense MLP and other 2D MoE projections use
+reference block-128 dequantization. See the
+[MUSA recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md#w8a8-fp8-block-128).
+
 ## Hardware Support
 
 | Device | Support |
@@ -178,6 +202,7 @@ FlashInfer.
 | HunyuanVideo-1.5 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, `720p_t2v`, `480p_i2v` | Yes | Yes | All layers | None | |
 | Cosmos3 | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | Yes | Not validated | All layers | None | |
 | DreamZero | `GEAR-Dreams/DreamZero-DROID` | Yes (measured on ROCm gfx950 only; against BF16 over 141 decoded frames with `step_cache` off: PSNR 23.3 dB, MAE 7.2, SSIM 0.89, which passes the smoke thresholds in the quantization overview but misses the stricter target) | Not validated | Component key `transformer`. Quantizes the DiT blocks' `self_attn.qkv`/`o`, `cross_attn.q`/`k`/`v`/`o`/`k_img`/`v_img` and `ffn.0`/`ffn.2`; `img_emb` and plain `nn.Linear` projections stay in checkpoint precision | None | |
+| MAGI-2 | [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) | W8A16 | No | Routed expert banks only, validate output against BF16 before rollout | None | No |
 | MiniMax-H3 | `MiniMaxAI/MiniMax-H3` (`FL2VA` / `Ref2VA`) | Yes | Not validated | `quantization="fp8"` quantizes eligible DiT and text-encoder linears; mixed-precision input/output heads stay FP32 | None | ✅︎ |
 | MiniMax-H3-Image | `MiniMaxAI/MiniMax-H3-Image` (`t2i` / `edit`) | Yes | Not validated | DiT linears only; fused PDD heads stay FP32 and the text encoder stays BF16. On 4× RTX PRO 6000 (USP 4) median latency drops 16–20%; edits stay close to BF16 (~32 dB) while t2i layouts can shift (16–19 dB), so validate output quality before enabling | None | |
 | SenseNova-U1.5 | `sensenova/SenseNova-U1.5-8B-MoT` | Yes | Not validated | UND/GEN language-model linears only | None | |

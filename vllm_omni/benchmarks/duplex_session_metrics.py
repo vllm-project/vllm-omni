@@ -42,6 +42,12 @@ DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
     ("stall_ratio", "duplex_stall_ratio", "stall ratio", 6, ""),
 )
+_TTFT_ORIGIN_THINKER_MARKER = "Thinker text (before protocol emission)"
+_TTFT_ORIGIN_FALLBACK_MARKER = "first non-empty text output"
+_DUPLEX_RESPONSE_TTFT_ORIGIN_FIELDS = (
+    ("thinker", "duplex_response_thinker_ttft_ms", "server Thinker TTFT", "Thinker TTFT samples:"),
+    ("fallback", "duplex_response_fallback_ttft_ms", "server fallback TTFT", "Fallback TTFT samples:"),
+)
 _STREAM_MEASUREMENT_ORIGIN = {
     "ttft": "input stream start to first non-empty text delta",
     "ttfp": "input stream start to first audio packet",
@@ -401,6 +407,21 @@ def _finite_nonnegative(rows: Sequence[Mapping[str, object]], field: str) -> lis
     ]
 
 
+def _ttft_origin_bucket(row: Mapping[str, object]) -> str | None:
+    """Map ``measurement_origin.ttft`` to Thinker or protocol-fallback."""
+    origin = row.get("measurement_origin")
+    if not isinstance(origin, Mapping):
+        return None
+    ttft = origin.get("ttft")
+    if not isinstance(ttft, str):
+        return None
+    if _TTFT_ORIGIN_THINKER_MARKER in ttft:
+        return "thinker"
+    if _TTFT_ORIGIN_FALLBACK_MARKER in ttft:
+        return "fallback"
+    return None
+
+
 def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
     """Flatten per-response latencies into ``num_/mean_/median_/p99_<name>`` keys."""
     from vllm_omni.clients.duplex import distribution_summary
@@ -414,6 +435,23 @@ def duplex_response_latency_metrics(request_metrics: Sequence[Mapping[str, objec
         result[f"mean_{name}"] = summary["mean"]
         result[f"median_{name}"] = summary["p50"]
         result[f"p99_{name}"] = summary["p99"]
+    values_by_bucket = {
+        bucket: _finite_nonnegative(
+            [row for row in request_metrics if _ttft_origin_bucket(row) == bucket],
+            "ttft_ms",
+        )
+        for bucket, _name, _label, _heading in _DUPLEX_RESPONSE_TTFT_ORIGIN_FIELDS
+    }
+    if any(values_by_bucket.values()):
+        for bucket, name, _label, _heading in _DUPLEX_RESPONSE_TTFT_ORIGIN_FIELDS:
+            values = values_by_bucket[bucket]
+            result[f"num_{name}_samples"] = len(values)
+            summary = distribution_summary(values, digits=3)
+            if summary is None:
+                continue
+            result[f"mean_{name}"] = summary["mean"]
+            result[f"median_{name}"] = summary["p50"]
+            result[f"p99_{name}"] = summary["p99"]
     if any("real_time_factor" in row for row in request_metrics):
         import numpy as np
 
@@ -456,6 +494,16 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
             heading = f"{title} {label} ({unit}):" if unit else f"{title} {label}:"
             printed_digits = 2 if unit == "ms" else digits
             print(f"{{:<40}} {{:<10.{printed_digits}f}}".format(heading, metrics[f"{stat}_{name}"]))
+    for _bucket, name, label, count_heading in _DUPLEX_RESPONSE_TTFT_ORIGIN_FIELDS:
+        count = metrics.get(f"num_{name}_samples")
+        if isinstance(count, int) and not isinstance(count, bool):
+            print(f"{count_heading:<40} {count:<10d}")
+        if f"mean_{name}" not in metrics:
+            continue
+        for stat, title in (("mean", "Mean"), ("median", "Median"), ("p99", "P99")):
+            value = metrics.get(f"{stat}_{name}")
+            if isinstance(value, int | float) and not isinstance(value, bool):
+                print(f"{f'{title} {label} (ms):':<40} {value:<10.2f}")
     factor = metrics.get("real_time_factor")
     if isinstance(factor, dict) and factor["p90"] is not None:
         print(f"Audio Delivery RTF P90: {factor['p90']:.4f} ({factor['count']} replies)")
@@ -473,12 +521,46 @@ def failed_unit_metrics(expected: int) -> dict[str, object]:
     }
 
 
-def collect_unit_metrics(
-    collector: EventCollector, *, expected: int, period_ms: int, success: bool
-) -> dict[str, object]:
-    """Pair one full model unit per append with its completion on the same client clock."""
-    if not success:
-        return failed_unit_metrics(expected)
+def _wall_clock_lags(
+    collector: EventCollector, expected: int, period_ms: int, packet_ms: int, clip_end_us: int
+) -> tuple[list[float], int]:
+    """Map client audio time to the last packet needed to run each model unit."""
+    seen: set[int] = set()
+    lags = []
+    errors = 0
+    for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
+        if event.get("type") != "input_audio_buffer.unit_done" or event.get("decision") not in {"listen", "speak"}:
+            continue
+        end_us = event.get("audio_end_us")
+        if not isinstance(end_us, int) or end_us <= 0:
+            errors += 1
+            continue
+        # Drain silence can land in the same unit as a discarded partial tail.
+        # Bound the receipt before indexing sends, which also include drain packets.
+        if end_us > clip_end_us:
+            continue
+        number = (end_us - 1) // (period_ms * 1000)
+        if number >= expected or number in seen:
+            continue
+        seen.add(number)
+        packet = (end_us - 1) // (packet_ms * 1000)
+        if packet >= len(collector.client_appends):
+            errors += 1
+            continue
+        ready = collector.client_appends[packet]["sent_at_s"]
+        if end_us % (period_ms * 1000):
+            if number != expected - 1 or end_us != clip_end_us or collector.commit_sent_at_s is None:
+                errors += 1
+                continue
+            ready = max(ready, collector.commit_sent_at_s)
+        if arrived < ready:
+            errors += 1
+            continue
+        lags.append(arrived - ready)
+    return lags, errors
+
+
+def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) -> list[float]:
     lags: dict[int, float] = {}
     for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
         if event.get("type") != "input_audio_buffer.processed":
@@ -496,9 +578,32 @@ def collect_unit_metrics(
                 lag = arrived - collector.client_appends[number - 1]["sent_at_s"]
                 if lag >= 0:
                     lags[number] = lag
-    missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags.values())
+    return list(lags.values())
+
+
+def collect_unit_metrics(
+    collector: EventCollector,
+    *,
+    expected: int,
+    period_ms: int,
+    success: bool,
+    packet_ms: int | None = None,
+    clip_end_us: int | None = None,
+) -> dict[str, object]:
+    """Measure from the last required send to unit completion on the same client clock."""
+    if not success:
+        return failed_unit_metrics(expected)
+    timing_errors = 0
+    if packet_ms is None:
+        lags = _input_clock_lags(collector, expected, period_ms)
+    else:
+        if clip_end_us is None:
+            raise ValueError("Wall-clock unit metrics require the transmitted clip end")
+        lags, timing_errors = _wall_clock_lags(collector, expected, period_ms, packet_ms, clip_end_us)
+    missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags)
     return {
-        "unit_lags_s": list(lags.values()),
+        "unit_lags_s": lags,
+        **({"unit_timing_errors": timing_errors} if timing_errors else {}),
         "units_expected": expected,
         "units_completed": len(lags),
         "units_on_time": expected - missed,
@@ -513,7 +618,9 @@ def _unit_summary(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
     values = [lag for row in rows if isinstance(lags := row.get("unit_lags_s"), list) for lag in lags]
     expected = sum(n for row in rows if isinstance(n := row.get("units_expected"), int))
     missed = sum(n for row in rows if isinstance(n := row.get("units_missed"), int))
+    errors = sum(n for row in rows if isinstance(n := row.get("unit_timing_errors"), int))
     return {
+        **({"unit_timing_errors": errors} if errors else {}),
         "unit_lag_s": {
             "count": len(values),
             **{f"p{p}": float(np.percentile(values, p)) if values else None for p in (50, 90, 99)},

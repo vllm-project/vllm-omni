@@ -68,8 +68,8 @@ also limits prompts to eight images. Evicted audio can cause its whole group to
 leave model input when no text view is available. These transformations affect
 only the model-input view and do not delete client-addressable source items.
 
-For budget-based clipping or incremental compression, explicitly select
-`bounded_recent` or `incremental`. Configuration, policy hooks and resource
+Select `incremental` to compress older turns and fit recent turns into the
+remaining context. Configuration, policy hooks and resource
 behavior are described in [Qwen history policies](../design/fullduplex.md#experimental-qwen-history-policy).
 
 ### Qwen3-Omni voice selection
@@ -474,9 +474,8 @@ vllm-omni serve openbmb/MiniCPM-o-4_5 \
 `vllm_omni/deploy/minicpmo_4_5.yaml` declares `session_mode: duplex` and
 `duplex_session.max_sessions: 16`. Because the MiniCPM-o 4.5 pipeline declares a
 `duplex_plugin`, `vllm-omni serve` runs it through `DuplexOmni`: the server
-mounts `ws://<host>:8099/v1/realtime?duplex=1` (this page; `ws://<host>:8099/v1/duplex`
-is an alias of the same route), `POST /v1/chat/completions`, `/v1/models` and
-`/health`, and nothing else. The remaining turn-based HTTP routes (speech,
+mounts `ws://<host>:8099/v1/realtime?duplex=1`, `POST /v1/chat/completions`,
+`/v1/models` and `/health`. The remaining turn-based HTTP routes (speech,
 batch, embeddings, video, ...) are not served in duplex mode.
 
 `/v1/chat/completions` uses the ordinary chat service on the same engine
@@ -543,6 +542,212 @@ separately from eager serving, and record the topology actually tested.
 Successful `response.done` events establish protocol completion, not correct
 recognition or complete sentences. This overlay is a comparison tool, not a
 confirmed fix for recognition errors or post-commit drain timeouts.
+
+### MiniCPM-o 5.5
+
+Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
+Set `MODEL_PATH` to a checkpoint with
+`text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
+starts three-stage realtime speech with CUDA graphs and pipelined
+synthesis. This is the `duplex` profile. It needs two BF16-capable GPUs
+and more than 80 GB of memory on GPU 0. On two 80 GB H100s, use one
+of the TP2 profiles below.
+
+```bash
+vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800
+```
+
+This profile runs the full BF16 Thinker on GPU 0 with a memory fraction
+of 0.91 and a 98,304-token context.
+The Talker and causal vocoder share GPU 1 with fractions of 0.25 and 0.58.
+The 32-session admission limit does not guarantee 32 full contexts.
+The Thinker selects `attention_config.flash_attn_version: 3` for Hopper
+(SM90). On other CUDA architectures, override this setting in a deployment
+overlay if needed. Scaled JPEG decoding can change image pixels. Set
+`duplex_scaled_jpeg: false` in the Thinker's `hf_overrides` to disable it.
+
+The default profile also enables `duplex_cache_ref_audio`. Each Thinker
+worker can reuse the last reference embedding across sessions with
+identical decoded PCM, shape and dtype, even if their `cache_salt` values
+differ. To prevent this reuse, set `duplex_cache_ref_audio: false` in
+the Thinker's `hf_overrides`. This setting is independent of KV prefix caching.
+
+The default duplex vocoder runs ten Flow steps with FP16 Flow and HiFT.
+It enables causal CUDA graphs and warms up variable chunk lengths.
+Reduced precision can change the waveform. Graph buffers share GPU 1
+with the Talker and can exhaust its memory during startup.
+
+To adjust these settings, edit the Code2Wav stage's `additional_config`
+in a copy of `minicpmo_5_5.yaml` and pass it to `--deploy-config`.
+For FP32, set `tts_flow_fp16` and `tts_hift_fp16` to `false`.
+To reduce startup memory, set `tts_warmup_variable_chunks: false`.
+To disable graph capture entirely for the vocoder, set
+`tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
+
+For the previous eight-session, text-only TP2 deployment, set
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`. This runs the BF16 Thinker
+across both GPUs in eager mode. For TP2 speech, use
+`--deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml`. The Talker
+shares GPU 0 with the Thinker and the vocoder shares GPU 1.
+The [H100 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md) covers
+both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
+their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
+for new text-only configurations.
+
+In the [client example](#open-a-session), pass the served model name to
+`DuplexClient` and request `("text", "audio")` for speech or `("text",)`
+for text. Send 16 kHz audio in
+one-second units. Each unit can include a video frame. The session accepts
+audio and video inputs. It rejects `input.text.append`.
+With tools enabled, omit `initial_user_text` and its legacy alias
+`extra_body.duplex_initial_user_text`. Both are rejected in this mode.
+The deployment uses unsliced frames with 16x downsampling and Canvas M-RoPE.
+The native runner refreshes Canvas positions before replaying a graph.
+Keep a session within the configured context length. Sliding-window eviction
+is disabled for the hybrid attention and recurrent state. Omit
+`sliding_window_mode` or set it to `"off"`. The session uses the checkpoint's
+`duplex_slot_protocol` setting by default. If you override `slot_protocol`
+in `extra_body`, set it at session creation. It controls the boundary tokens
+between consecutive units and must stay constant for the session.
+
+By default, a session without tools keeps listening when the audio is
+classified as silent and no reply is pending or in progress. Camera frames
+sent with silent audio do not start a new reply. For proactive narration,
+set `extra_body={"allow_proactive_speech": true}` to let the model decide
+whether to speak during silence. Standalone video observations, explicit
+response requests and tool sessions keep their native decisions.
+
+By default, a free decision starts speech when the probability of Speak
+among Listen and Speak exceeds 0.3. An unfinished turn continues speaking
+until turn EOS. Set `ls_speak_threshold`, `force_listen_count` or
+`max_new_speak_tokens_per_chunk` in the session's `extra_body` to customize
+this behavior. Set the spoken budget to at least three tokens to leave room
+for the decision, one text token or turn EOS, and the chunk terminator.
+Forced listening restarts on a new epoch after cancellation.
+
+Set `temperature`, `top_k` and `top_p` on the session. Non-null session values take
+precedence over the same keys in `extra_body`. Clearing a field with
+`null` restores the corresponding `extra_body` value or the model default
+(`temperature=0.7` without tools or `0.0` with tools, `top_k=100`, `top_p=0.8`).
+
+The session option `extra_body.sampling_dtype` defaults to `"model"`.
+It preserves the LM head dtype for chunk termination and text sampling,
+including top-p filtering, and retains ties at the top-k cutoff.
+Set it to `"float32"` for compatibility with the previous sampler, which
+upcasts both draws and uses greedy text selection at `top_k=1`.
+Both modes compute Listen/Speak probabilities in FP32. The default uses
+the Python threshold, while compatibility mode rounds it to FP32.
+
+To enable function calling, declare `tools` when creating the session.
+Use the checkpoint's trusted `fc_protocol.py` and keep the slot protocol
+enabled. The tool list stays fixed for the session. For example, include
+these fields in the session payload.
+
+```json
+{
+  "instructions": "Use the lookup tool to answer questions about orders.",
+  "tools": [{
+    "type": "function",
+    "name": "lookup",
+    "description": "Look up an order by ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {"order_id": {"type": "string"}},
+      "required": ["order_id"]
+    }
+  }]
+}
+```
+
+In Python, pass the tools through the preset's `extra_body` and use the
+resulting config when opening the client.
+
+```python
+from vllm_omni.clients.minicpmo_4_5 import create_duplex_session_config
+
+config = create_duplex_session_config(
+    modalities=("text",),
+    instructions="Use lookup to check the current order.",
+    extra_body={"realtime_tools": [{
+        "type": "function",
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {}},
+    }]},
+)
+```
+
+On `response.output_item.done`, check for an item of type `function_call`.
+Validate the name and JSON arguments before running the function. Send a
+string result with `await client.send_function_call_output(call_id, result)`
+and continue streaming audio. The next input unit carries the result.
+A call may complete during a listening unit. Tool sessions default to
+greedy decoding with a spoken budget of 24 tokens and non-spoken budgets
+of 45 tokens while listening and 25 while speaking. Set `agent_prefix`
+in `extra_body` to place a voice instruction before the reference audio.
+
+With tools enabled, the server splits buffered audio longer than one second
+into one-second units and pads the last unit with silence. Each unit gets
+its own spoken and non-spoken decoding steps, so speech and unfinished
+tool calls can continue across units. Committing a long recording at once
+can delay the final response.
+
+Speech output needs the checkpoint's
+`assets/token2wav_causal_vocoder` directory
+and the causal StepAudio2 implementation from `minicpmo-utils[tts]>=2.0.2`. Pass a WAV in
+`ref_audio` to override the default voice. The server searches the checkpoint
+for `assets/ref_audio_en.wav` and then `assets/ref_audio_zh.wav`.
+
+When customizing stage 1, keep both RoPE overrides in `hf_overrides`.
+They let the Talker use 1D positions while the Thinker uses Canvas M-RoPE.
+
+The Talker resets its cache at each new turn. Its default 4,096 positions
+cover both text conditions and generated audio codes. A long uninterrupted
+answer can exhaust this budget even when the Thinker has room. If the
+checkpoint supports longer turns, set both `max_model_len` and
+`hf_overrides.tts_config.max_position_embeddings` on stage 1 to the
+validated length. This allocates more rotary positions without rescaling
+them. Check speech quality beyond the checkpoint's original context.
+
+Each speaking unit produces up to 25 audio codes, including the last
+unit in a turn. The Talker can stop early on the first or last unit.
+It carries the attention cache across units and applies the codec
+repetition penalty only within the current unit.
+
+The vocoder keeps three codes of lookahead per turn. In the default `duplex` profile it can start
+synthesis after the first 13 codes while the Talker generates the rest
+of the opening unit. The connector then submits whole units at every
+concurrency level. Set `codec_first_chunk_frames` on the connector to
+choose the opening block size (13 to 25 codes). A short opening unit may
+wait for more codes. If an opening block has already been sent and speech
+continues, the vocoder fills any shortfall with silence codes before
+decoding the rest of the unit. It flushes the final waveform without padding.
+Stage 2 enables the three-code silence prefix and turn-start smoothing
+by default. For checkpoints trained with the earlier empty-buffer policy,
+set `additional_config.tts_silence_prefix` to `false` on that stage.
+
+#### Switching to turn-based speech
+
+The same `minicpmo_5_5.yaml` also serves turn-based chat completions and TTS.
+Select a profile at startup and restart the server to switch profiles.
+For `turn`, install `s3tokenizer==0.3.0` and make
+`nvidia-cuda-mps-control` available on the executable path.
+
+```bash
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --api-server-count 4
+```
+
+For high concurrency this command starts four API processes sharing one
+set of stage workers. Keep one API process for realtime duplex.
+Turn mode places the Talker (`gpu_memory_utilization: 0.15`) beside the
+BF16 Thinker (`gpu_memory_utilization: 0.65`) on GPU 0 and requires ~140 GB+
+of memory per GPU (such as H200 or L20X). Two Code2Wav replicas share GPU 1
+with FP16 Flow/HiFT and `token2wav_cfg_rate: 0.25`. Keep vLLM's breakable
+CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
+the stock `turn` profile. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
+for the graph and synthesis settings.
 
 ### Multiple Frontends
 
@@ -1329,14 +1534,20 @@ its protocol tests.
 The endpoint is `ws(s)://<host>/v1/realtime`. On a deployment whose pipeline
 declares a `duplex_plugin` and whose deploy configuration declares
 `session_mode: duplex`, a bare connection is already a duplex session, so a
-stock Realtime client needs no vendor query parameter. `?duplex=1` (`1`,
-`true` or `on`) is the spelling this page uses and stays valid;
-`?duplex=0` (`0`, `false`, `off`) explicitly opts out and selects the
-turn-based Realtime handler, which a duplex server does not mount --
-that connection is answered with `Realtime API is not available`.
-`ws(s)://<host>/v1/duplex` is an alias that always selects the duplex
-handler. Optional query parameters are `model`, `autostart` (`0` means
-resume-only) and `resume`. Every message is one JSON object per WebSocket
+stock Realtime client needs no vendor query parameter. Use `?duplex=1`
+(`1`, `true` or `on`) to require native duplex.
+
+Use `?duplex=0` (`0`, `false` or `off`) to select the
+[turn-based Realtime handler](realtime_openai_duplex_api.md) on a duplex
+deployment that serves chat. Deployments without a chat handler, including
+session-only deployments, return `Realtime API is not available`.
+
+For native duplex, supplying `model` in the URL starts a default session
+before the first client event. Set `autostart=0` or `resume=1` to defer
+that step. Send `session.update` to open a new session with your settings
+or `session.resume` to resume an existing session.
+
+Every message is one JSON object per WebSocket
 text frame, discriminated by `type`. Inbound events are applied in arrival
 order through one per-session mailbox; outbound events preserve that order
 and carry a monotonically increasing `server_event_seq`, which is the replay
@@ -1404,20 +1615,20 @@ discarded. A late ACK for it fails with `playback_item_not_found` (or
 
 The event vocabulary is uniform, but several surfaces are gated by the
 `capabilities` object the server returns in `session.created`; a client must
-branch on those flags rather than on the model name. MiniCPM-o 4.5 and
+branch on those flags rather than on the model name. MiniCPM-o 4.5, MiniCPM-o 5.5 and
 PersonaPlex are on the plugin contract today; the Nemotron VoiceChat column
 records what its integration advertises once the follow-up PR ports it:
 
-| Capability | MiniCPM-o 4.5 | PersonaPlex | Nemotron VoiceChat | Gated surface |
-| --- | --- | --- | --- | --- |
-| `implementation_level` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | model-owned `response.listen` / `response.speak` (constant: every duplex model is model-native) |
-| `chunk_period_ms` | 1000 | 80 | 80 | the model unit that `response.listen` decisions and camera frames align to |
-| `supports_session_resume` | yes | no | yes | `session.resume`, `session.resumed`, `session.replaced`, replay after a transport drop |
-| `supports_barge_in` | yes | no | no | `barge_in`, `turn.signal{event:"barge_in"}`, `overlap_policy=barge_in_on_speech`, `turn_detection.server_vad` |
-| `supports_audio_truncate` | yes | no | no | `conversation.item.truncate` and truncating `playback.ack` adjusting the stored assistant item |
-| video input (`video_frames` on append) | consumed by Stage 0 | ignored | ignored | omni camera track |
-| text input (`input.text.append`) | incremental prefill | unsupported | unsupported | `text` in `optional_input_modalities`; `auto_response: true` |
-| tool calls | no | no | yes | `response.function_call_arguments.*`, `function_call` items |
+| Capability | MiniCPM-o 4.5 | MiniCPM-o 5.5 | PersonaPlex | Nemotron VoiceChat | Gated surface |
+| --- | --- | --- | --- | --- | --- |
+| `implementation_level` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | `model_native_duplex` | model-owned `response.listen` / `response.speak` (constant: every duplex model is model-native) |
+| `chunk_period_ms` | 1000 | 1000 | 80 | 80 | the model unit that `response.listen` decisions and camera frames align to |
+| `supports_session_resume` | yes | yes | no | yes | `session.resume`, `session.resumed`, `session.replaced`, replay after a transport drop |
+| `supports_barge_in` | yes | yes | no | no | `barge_in`, `turn.signal{event:"barge_in"}`, `overlap_policy=barge_in_on_speech`, `turn_detection.server_vad` |
+| `supports_audio_truncate` | yes | yes | no | no | `conversation.item.truncate` and truncating `playback.ack` adjusting the stored assistant item |
+| video input (`video_frames` on append) | consumed by Stage 0 | consumed by Stage 0 | ignored | ignored | omni camera track |
+| text input (`input.text.append`) | incremental prefill | unsupported | unsupported | unsupported | `text` in `optional_input_modalities`; `auto_response: true` |
+| tool calls | no | yes, declared | no | yes | `response.function_call_arguments.*`, `function_call` items |
 
 Everything else in the catalogue — session lifecycle, heartbeat and event
 acknowledgement, append/commit/clear, the response envelope, playback
@@ -1443,8 +1654,19 @@ requires a model that supports it (see below).
 | `silence_continuation` | `true` | `false` stops the server from feeding the model silence units of its own while a response is running. Use it when the client streams its microphone continuously (silence included), so the model only ever hears audio the client sent. |
 | `silence_continuation_max_lead_units` | `2` (once `playback.ack` is received) | Bounds how many unacknowledged audio units synthetic silence continuation may run ahead of client `playback.ack` before pausing until `playback.ack` advances. Sessions that never send `playback.ack` remain uncapped when omitted. Once a session sends `playback.ack`, the adaptive cap stays active for the rest of the session and the client must continue sending incremental `playback.ack` updates while audio plays; clients that only acknowledge at `response.done` or want uncapped lookahead alongside ACKs must set `0` / `false` (or set a positive integer to enforce an explicit cap immediately). |
 | `clock` | unset | `"input"` makes the session *input-clocked*: model time advances only with client input, and every client input is acknowledged once its outputs are out (see below). Set it when the session is created. |
+| `unit_receipts` | `false` | Experimental. Set at session creation to observe model units on the default clock. Requires a plugin supporting unit completion. Mutually exclusive with `clock=input`. |
 | `input_clock_unit_timeout_s` | `15` | Input-clocked sessions only: liveness valve, see [Timeouts](#timeouts). Set it when the session is created. |
 | `input_clock_unit_max_s` | `60` | Input-clocked sessions only: maximum unit age, see [Timeouts](#timeouts). Set it when the session is created. |
+
+#### Unit receipts on the default clock
+
+With `extra_body.unit_receipts=true`, the server sends
+`input_audio_buffer.unit_done` after a client audio unit completes. Its
+`decision` is `listen` or `speak`. The cumulative `audio_end_us` excludes
+server-generated silence and padding added when flushing a partial unit.
+Continue sending audio at the usual pace. The session keeps its existing
+commit, silence continuation and cancellation behavior. A receipt covers
+output available for that unit, including any audio emitted by the vocoder.
 
 #### Input-clocked sessions
 
@@ -2085,6 +2307,17 @@ additionally carries `"server_event_seq": <int>` (omitted below for brevity).
   }
 }
 ```
+
+For PCM16 output, set `session.audio.output.format.rate` to an integer
+from 8,000 to 192,000 Hz. For example, use
+`{"type": "audio/pcm", "rate": 16000}` as the format for 16 kHz audio.
+If both fields are present, `format.rate` takes precedence over
+`audio.output.sample_rate_hz`. Both `session.updated` and `session.resumed`
+report the effective rate.
+
+G.711 (`g711_ulaw` or `g711_alaw`) uses 8,000 Hz. Omit the output rate or
+set it to `8000`. An invalid rate, including one inherited when switching
+to PCM16, returns `bad_event` and leaves the previous session settings intact.
 
 `S→C session.created`
 
@@ -2952,9 +3185,9 @@ them out into typed events before they reach a client.
 - Several surfaces are capability-gated per model (see *Capability
   negotiation by model* above): PersonaPlex does not support session resume,
   barge-in, or audio truncation; Nemotron VoiceChat does not support barge-in
-  or audio truncation; camera frames are consumed only by MiniCPM-o 4.5; tool
-  calls are produced only by Nemotron VoiceChat.
-- MiniCPM-o accepts incremental text through `input.text.append` as described
+  or audio truncation; MiniCPM-o 4.5 and 5.5 consume camera frames.
+  MiniCPM-o 5.5 and Nemotron VoiceChat can produce tool calls.
+- MiniCPM-o 4.5 accepts incremental text through `input.text.append` as described
   above. `conversation.item.create` with an `input_text` part followed by
   `response.create` still requires `supports_text_only_turn`; MiniCPM-o rejects
   that path with `text_only_turn_unsupported`. An initial text prompt can also

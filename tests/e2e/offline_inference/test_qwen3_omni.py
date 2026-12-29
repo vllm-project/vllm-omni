@@ -9,10 +9,10 @@ projection into ``VllmConfig`` and ``SamplingParams`` is covered by
 ``tests/engine/test_qwen3_omni_deploy_projection.py`` and does not launch
 the 30B model.
 
-Thinking stays on ``advanced_model`` (CUDA Merge). Captioner is ``full_model``
-so the nightly single-GPU sweep
-(``full_model and H100 and B200 and omni and cards_1``) runs it, and Merge
-does not. Each model still has its own OmniRunner.
+Thinking stays on ``advanced_model`` (CUDA Merge). Captioner is ``slow``
+so the weekly single-GPU sweep
+(``slow and H100 and omni and cards_1``) runs it, and Merge/Nightly do not.
+Each model still has its own OmniRunner.
 
 Abort / sleep-admission coverage is in ``test_qwen3_omni_colocate_async.py``.
 """
@@ -97,7 +97,7 @@ def _check_thinker_only_request(offline_client) -> None:
     offline_client.send_omni_request(request_config)
 
 
-@pytest.mark.full_model
+@pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_runner", captioner_test_params, indirect=True)
