@@ -7,15 +7,89 @@
 from __future__ import annotations
 
 import math
+from itertools import accumulate
 from typing import TYPE_CHECKING
 
 import torch
-import torch_npu
+from vllm.logger import init_logger
 
+from ..native.attention_ops import correct_out_lse_with_sink
 from ..native.attention_ops import varlen_attention_with_sink as native_varlen_attention_with_sink
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
+
+
+logger = init_logger(__name__)
+
+
+def mxfp8_attention_with_sink(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bounds: torch.Tensor, sink: torch.Tensor | None
+) -> torch.Tensor:
+    """Quantize V along T without mixing tokens from different packed sequences."""
+    import torch_npu
+
+    from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
+
+    lengths = [n for n in bounds.diff().tolist() if n]
+    if not lengths:
+        return torch.empty_like(q)
+    padded = [(n + 63) // 64 * 64 for n in lengths]
+    ends = list(accumulate(padded))
+
+    def align(tensor):
+        if lengths == padded:
+            return tensor.contiguous()
+        return torch.cat(
+            [
+                torch.nn.functional.pad(chunk, (0, 0, 0, 0, 0, size - n))
+                for chunk, size, n in zip(tensor.split(lengths), padded, lengths)
+            ]
+        )
+
+    rot = get_quant_attention_rotation(q.device, q.dtype, q.shape[-1])
+    fp8 = torch.float8_e4m3fn
+    e8m0 = torch_npu.float8_e8m0fnu
+    q8, qs = torch_npu.npu_dynamic_mx_quant(align(q) @ rot, dst_type=fp8)
+    k8, ks = torch_npu.npu_dynamic_mx_quant(align(k) @ rot, dst_type=fp8)
+    v8, vs = torch_npu.npu_dynamic_mx_quant(align(v), dst_type=fp8, axis=0)
+    out, lse = torch_npu.npu_fused_infer_attention_score_v2(
+        q8,
+        k8,
+        v8,
+        input_layout="TND",
+        actual_seq_qlen=ends,
+        actual_seq_kvlen=ends,
+        num_query_heads=q.shape[1],
+        num_key_value_heads=k.shape[1],
+        softmax_scale=q.shape[-1] ** -0.5,
+        query_quant_mode=6,
+        key_quant_mode=6,
+        value_quant_mode=8,
+        dequant_scale_query=qs,
+        dequant_scale_key=ks,
+        dequant_scale_value=vs,
+        query_dtype=fp8,
+        key_dtype=fp8,
+        value_dtype=fp8,
+        dequant_scale_query_dtype=e8m0,
+        dequant_scale_key_dtype=e8m0,
+        dequant_scale_value_dtype=e8m0,
+        out_dtype=q.dtype,
+        return_softmax_lse=True,
+    )
+    logger.info_once("MAGI-2 executed MXFP8 TND attention")
+    outputs = []
+    for length, size, end in zip(lengths, padded, ends):
+        span = slice(end - size, end - size + length)
+        values = out[span]
+        log_z = lse[span].squeeze(-1).float()
+        if size > length:
+            delta = torch.log1p(-((size - length) * torch.exp(-log_z)).clamp_max(1 - 1e-6))
+            values = (values.float() * torch.exp(-delta).unsqueeze(-1)).to(q.dtype)
+            log_z = log_z + delta
+        outputs.append(correct_out_lse_with_sink(values, log_z.T, sink)[0])
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
 
 def varlen_attention_with_sink(
@@ -45,6 +119,7 @@ def varlen_attention_with_sink(
             softcap=softcap,
             sink=sink,
         )
+
     del max_seqlen_q, max_seqlen_k
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
         raise ValueError("packed attention expects q/k/v shaped [tokens,heads,dim]")
@@ -147,6 +222,8 @@ def _fused_attention(
     learnable_sink: torch.Tensor | None = None,
     return_lse: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    import torch_npu
+
     return torch_npu.npu_fused_infer_attention_score_v2(
         q.contiguous(),
         k.contiguous(),

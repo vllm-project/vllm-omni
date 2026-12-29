@@ -174,12 +174,93 @@ Selection is automatic. Matching BF16 inputs use fusion, which can normalize
 the sum before BF16 rounding; this policy does not enforce the native rounding
 boundary for that case. Calls without a residual still use `npu_rms_norm`.
 
+## MAGI-2 Preview on Ascend with MindIE-SD
+
+Preview on Ascend 950 uses the [public MindIE-SD local FFN operators](https://gitcode.com/Ascend/MindIE-SD/blob/d82eda8123b861ea3e43b3848aa5672799d05830/mindiesd/layers/mhmoe/local_moe_ffn.py)
+from `mindiesd.layers.mhmoe`. The pipeline checks d256 ACLNN availability
+before allocating the transformer. Missing operators and backend failures
+propagate. MAGI-2 Base keeps its own dispatch.
+
+### Grouped weights and precision
+
+The [Preview policy](../../../user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950)
+uses component routing and the [grouped MX contract](../../feature/quantization.md#grouped-mx-weight-preparation-on-ascend).
+`transformer.shared_experts` selects both global and modality-specific
+shared projections. All other grouped modules resolve under `transformer`.
+The five MoE modules in a fused call must agree on serialization mode.
+Uniform MX expert checkpoints can be inspected with the weight loader,
+but the d256 pipeline rejects uniform MX expert execution.
+
+| Component | BF16 | Mixed |
+| --- | --- | --- |
+| Routed gate, up and down | BF16 | W4A4, 7.25 clip |
+| Global and modality shared FC1 and FC2 | BF16 | W8A8, OCP |
+| Other grouped projections | BF16 | W4A4 |
+| Packed attention | BF16 | MXFP8 when requested |
+
+Shard weights before conversion. Online loading transposes routed
+matrices to logical [N, K] and prepares floating shards on the worker
+NPU, including when destination parameters are on CPU. Serialized
+loading copies prepared weights and E8M0 scales without requantization.
+Row-parallel K slicing uses K/2 for W4, K for W8 and K/32 for scales.
+Column-parallel Q/K/V rows and scales use the same segment boundaries.
+
+### Fused multi-head MoE
+
+Omni performs the head exchange, FP32 sigmoid routing and Top-6 selection.
+Bias only affects selection. Normalize unbiased selected scores and apply
+the 4.9 route scale. Pass FP32 probabilities and int32 indices as
+[heads, tokens, 6]. There are 256 experts per head and 12 heads globally.
+The shared input remains local during SP. Its token count can differ
+from the routed count. Preserve zero-length modalities in the
+video, audio and text group sizes.
+
+- `local_moe_ffn_bf16` takes routed weights in [experts, K, N] order
+  and interleaved shared FC1 rows. The routed projection is
+  256 → 1280 → 256. The shared projection is 3072 → 1280 → 3072.
+- `local_moe_ffn_mixed_w4a4_w8a8` consumes packed uint8 payloads
+  and corresponding `w_gate_scale`, `w_up_scale`, `w_down_scale`,
+  `w_shared_fc1_scale` and `w_shared_fc2_scale`. Preserve E4M3FN bits
+  when viewing the W8 payload as bytes. Stack the global bank first,
+  then the three modality banks. Within each FC1 bank place all gate
+  rows before all up rows and apply the same permutation to the scales.
+
+SD owns expert activation quantization, SwiGLU and aggregation.
+Only the routed output passes through the inverse head exchange
+and merge projection. Add the combined shared result once after TP reduction.
+
+### Projections and attention
+
+Outside the expert kernel the NPU backend runs per-modality
+`npu_quant_matmul` in token order. Empty groups keep their bank indices.
+The multi-bank FP4 path copies each nonempty activation slice and its
+weight bank to separate storage before the packed matmul. This avoids
+passing storage offsets into the packed operation and costs two copies
+per nonempty group.
+Packed self-attention uses `npu_fused_infer_attention_score_v2` after
+plain or overlapped Ulysses. MXFP8 uses the common seeded Q/K rotation,
+K-axis scales for Q/K and token-axis scales for V. Align each sequence
+to 64 tokens separately. Remove the zero-key contribution from the
+normalizer before applying the learned sink. Positive softcap is unsupported.
+
+### Validation
+
+The CPU tests record the public keyword arguments and cover config
+validation, layout and errors. The Ascend tests require installed kernels.
+They exercise both BF16 bias sources and compare mixed online and
+serialized outputs with each other and a native reference.
+
+```bash
+pytest -q tests/diffusion/models/magi2/test_sd_quant_config.py
+pytest -q tests/diffusion/models/magi2/{test_sd_local_moe_npu,test_sd_mx_npu}.py
+```
+
 ## MAGI-2 TurboVAE on Ascend
 
 Acceleration requires a MindIE-SD build that includes
 [MindIE-SD !1174](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1174).
-The pinned `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
-`channel_rms_norm_act`, so a standard installation uses PyTorch.
+The older `mindiesd==3.3.4` CPython 3.12 aarch64 wheel lacks
+`channel_rms_norm_act`. Installations without this operator use PyTorch.
 
 With a compatible build, eager NPU inference calls
 `channel_rms_norm_act(..., fused=None)` automatically. MindIE-SD selects

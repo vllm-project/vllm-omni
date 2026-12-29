@@ -157,14 +157,12 @@ class Magi2MultiHeadMoEConfig:
     route_scale: float = 1.0
 
 
-class Magi2MultiHeadMoE(nn.Module):
-    """Checkpoint-compatible head-routed experts with a pure-Torch fallback."""
+class Magi2MultiHeadMoEBase(nn.Module):
+    """Shared checkpoint ownership, FP32 routing and head exchanges."""
+
+    fuses_shared_experts = False
 
     _compute_topk_probs_and_indices = staticmethod(compute_topk_probs_and_indices)
-
-    _EP_SHARDED_PARAMETER_NAMES = frozenset(
-        {"gate", "W_gate", "W_up", "W_down", "router.expert_bias", "router.expert_bias_ema"}
-    )
 
     def __init__(
         self,
@@ -190,15 +188,6 @@ class Magi2MultiHeadMoE(nn.Module):
         self.has_real_moe_heads = self.local_head_start < self.num_heads
 
         self.gate = nn.Parameter(torch.empty(self.local_flatten_num_experts, self.d_head, dtype=torch.float32))
-        self.W_gate = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
-        )
-        self.W_up = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
-        )
-        self.W_down = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=config.params_dtype)
-        )
         self.router = nn.Module()
         # Both tensors are released checkpoint entries.  Non-trainable
         # Parameters let the DLO mmap path bind them on a meta-constructed
@@ -213,12 +202,20 @@ class Magi2MultiHeadMoE(nn.Module):
             requires_grad=False,
         )
 
-        for name in self._EP_SHARDED_PARAMETER_NAMES:
-            target: nn.Module | Magi2MultiHeadMoE = self
-            parts = name.split(".")
-            for part in parts[:-1]:
-                target = getattr(target, part)
-            parameter = getattr(target, parts[-1])
+        for parameter in (self.gate, self.router.expert_bias, self.router.expert_bias_ema):
+            parameter.mmap_weight_transform = self.ep_slice
+
+    def _create_unquantized_weights(self) -> None:
+        self.W_gate = nn.Parameter(
+            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=self.config.params_dtype)
+        )
+        self.W_up = nn.Parameter(
+            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=self.config.params_dtype)
+        )
+        self.W_down = nn.Parameter(
+            torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=self.config.params_dtype)
+        )
+        for parameter in (self.W_gate, self.W_up, self.W_down):
             parameter.mmap_weight_transform = self.ep_slice
 
     def prepare_bf16_weights(self) -> None:
@@ -249,14 +246,17 @@ class Magi2MultiHeadMoE(nn.Module):
             local = torch.cat((local, padding), dim=0)
         return local
 
+    def _router_bias(self) -> torch.Tensor:
+        bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
+        bias = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
+        return bias.view(self.local_num_heads, self.num_experts)
+
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
         # The router bmm reads a contiguous head-major operand; cast and permute in one copy.
         x_route = x_heads.transpose(0, 1).to(torch.float32, memory_format=torch.contiguous_format)
         logits = torch.einsum("hsd,hed->hse", x_route, gate)
-        bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
-        bias_tensor = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
-        bias = bias_tensor.view(self.local_num_heads, self.num_experts)
+        bias = self._router_bias()
         probs, indices = self._compute_topk_probs_and_indices(
             logits,
             self.top_k,
@@ -266,13 +266,9 @@ class Magi2MultiHeadMoE(nn.Module):
         )
         return probs * self.config.route_scale, indices
 
-    def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
-        probabilities, indices = self._route(x_heads)
-        gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
-        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)
-
-    def forward(self, x: torch.Tensor, sequence_split_sizes: list[int] | None = None) -> torch.Tensor:
-        """Use precomputed Ulysses splits during capture to avoid synchronizing with the host."""
+    def _dispatch_heads(
+        self, x: torch.Tensor, sequence_split_sizes: list[int] | None = None
+    ) -> tuple[torch.Tensor, list[int] | None]:
         if self.ep_group.world_size > 1 and self.ep_group.replicated_sequence:
             # TP column-parallel ``split_linear`` already emits exactly this
             # rank's contiguous MoE-head slice.  Compute it once and leave it
@@ -281,9 +277,7 @@ class Magi2MultiHeadMoE(nn.Module):
             local_hidden_size = self.local_num_heads * self.d_head
             if x.shape[-1] != local_hidden_size:
                 raise ValueError(f"TP-local MAGI MoE input has width {x.shape[-1]}, expected {local_hidden_size}")
-            local = x.view(-1, self.local_num_heads, self.d_head)
-            output = self._local_forward(local) if self.has_real_moe_heads else torch.zeros_like(local)
-            return output.reshape(-1, local_hidden_size)
+            return x.view(-1, self.local_num_heads, self.d_head), None
 
         x_heads = x.view(-1, self.num_heads, self.d_head)
         if self.ep_pad_heads:
@@ -296,12 +290,40 @@ class Magi2MultiHeadMoE(nn.Module):
                 torch.distributed.all_gather(gathered_sizes, local_size, group=self.ep_group.group)
                 sequence_split_sizes = [int(size.item()) for size in gathered_sizes]
             x_heads = ep_dispatch(x_heads, self.ep_group, sequence_split_sizes)
-        output = self._local_forward(x_heads) if self.has_real_moe_heads else torch.zeros_like(x_heads)
+        return x_heads, sequence_split_sizes
+
+    def _restore_heads(self, output: torch.Tensor, sequence_split_sizes: list[int] | None) -> torch.Tensor:
+        if self.ep_group.world_size > 1 and self.ep_group.replicated_sequence:
+            return output.reshape(-1, self.local_num_heads * self.d_head)
         if self.ep_group.world_size > 1:
             output = ep_undispatch(output, self.ep_group, sequence_split_sizes)
         if self.ep_pad_heads:
             output = output[:, : self.num_heads]
         return output.reshape(-1, self.num_heads * self.d_head)
+
+
+class Magi2MultiHeadMoE(Magi2MultiHeadMoEBase):
+    """Native reference with a separate shared-expert branch."""
+
+    def __init__(
+        self,
+        config: Magi2MultiHeadMoEConfig,
+        *,
+        ep_group: Magi2ParallelGroup | None = None,
+    ) -> None:
+        super().__init__(config, ep_group=ep_group)
+        self._create_unquantized_weights()
+
+    def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
+        probabilities, indices = self._route(x_heads)
+        gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
+        return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)
+
+    def forward(self, x: torch.Tensor, sequence_split_sizes: list[int] | None = None) -> torch.Tensor:
+        """Use precomputed Ulysses splits during capture to avoid synchronizing with the host."""
+        x_heads, sizes = self._dispatch_heads(x, sequence_split_sizes)
+        output = self._local_forward(x_heads) if self.has_real_moe_heads else torch.zeros_like(x_heads)
+        return self._restore_heads(output, sizes)
 
 
 __all__ = [

@@ -8,6 +8,11 @@ The architecture and mHC/MoE equations are adapted from SandAI's Apache-2.0
 MAGI-2 Preview implementation.  This modified vLLM-Omni version removes the
 external ``inference`` package, MagiCompiler, and SandAI process manager while
 preserving the released checkpoint module names and tensor layouts.
+
+Runtime quant prefixes (and ``ignored_layers`` entries) keep the released
+checkpoint's ``transformer.`` root — e.g.
+``transformer.block.layers.0.attention.linear_qkv`` or
+``transformer.block.layers.2.mlp.moe_mlp`` (``_QUANT_PREFIX_BASE``).
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from functools import partial
 
 import torch
 import torch.nn as nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
@@ -27,6 +33,7 @@ from vllm_omni.diffusion.utils.torch_utils import add_stored_gemm_outputs
 from .attention import Magi2PackedAttentionKernel, VarlenHandler
 from .common_layers import (
     ElementWiseFourierEmbed,
+    Magi2GroupedLinear,
     MHCTensorTuple,
     MHCWeights,
     ModalityDispatcher,
@@ -45,6 +52,8 @@ from .layers import (
 )
 from .parallel import Magi2SequenceDispatcher
 
+logger = init_logger(__name__)
+
 
 class Modality(IntEnum):
     VIDEO = 0
@@ -53,12 +62,20 @@ class Modality(IntEnum):
     TIME = 3
 
 
+_QUANT_PREFIX_BASE = "transformer"
+
+
 class Magi2Attention(nn.Module):
+    """Packed attention manages its own Q/K/V precision after Ulysses exchange."""
+
     def __init__(
         self,
         config: Magi2PreviewConfig,
         *,
         num_modality: int,
+        quant_config: object | None = None,
+        prefix: str = "",
+        kv_quant_dtype: str | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -78,6 +95,8 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_g",
         )
         self.linear_qkv = make_grouped_linear(
             config.hidden_size,
@@ -87,6 +106,8 @@ class Magi2Attention(nn.Module):
             dtype=config.params_dtype,
             parallel_mode="column",
             qkv_splits=(global_q_size, global_kv_size, global_kv_size),
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_qkv",
         )
         self.linear_proj = make_grouped_linear(
             global_q_size,
@@ -95,6 +116,8 @@ class Magi2Attention(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.linear_proj",
         )
         self.tp_group = self.linear_qkv.tp_group
         self.num_heads_q = config.num_heads_q // self.tp_group.world_size
@@ -114,10 +137,6 @@ class Magi2Attention(nn.Module):
             num_modality=num_modality,
             out_dtype=torch.float32,
         )
-        # MAGI-2's packed CFG sequences, learned sink logits, softcap, and
-        # uneven Ulysses splits require a model kernel. Route it through the
-        # framework Attention layer so compile/dispatch ownership remains
-        # shared while the model kernel owns its specialized communication.
         self.packed_attention = Attention(
             num_heads=self.num_heads_q,
             num_kv_heads=self.num_heads_kv,
@@ -127,7 +146,11 @@ class Magi2Attention(nn.Module):
             qkv_layout="THD",
             skip_sequence_parallel=True,
             disable_kv_quant=True,
-            custom_attention=Magi2PackedAttentionKernel(config.attention_softcap, config.npu),
+            custom_attention=Magi2PackedAttentionKernel(
+                config.attention_softcap,
+                config.npu,
+                kv_quant_dtype=kv_quant_dtype,
+            ),
         )
 
     def _shard_sinks(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
@@ -223,6 +246,8 @@ class Magi2MLP(nn.Module):
         config: Magi2PreviewConfig,
         *,
         num_modality: int,
+        quant_config: object | None = None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         intermediate_size = int(config.hidden_size * config.intermediate_factor * 2 / 3) // 128 * 128
@@ -239,6 +264,8 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.up_gate_proj",
         )
         self.down_proj = make_grouped_linear(
             intermediate_size,
@@ -247,6 +274,8 @@ class Magi2MLP(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.down_proj",
         )
 
     def forward(self, hidden_states: torch.Tensor, dispatcher: ModalityDispatcher) -> torch.Tensor:
@@ -257,7 +286,7 @@ class Magi2MLP(nn.Module):
 
 
 class Magi2MultiHeadMoELayer(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig) -> None:
+    def __init__(self, config: Magi2PreviewConfig, *, quant_config: object | None = None, prefix: str = "") -> None:
         super().__init__()
         moe = config.moe
         self.config = config
@@ -268,6 +297,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="column",
+            quant_config=quant_config,
+            prefix=f"{prefix}.split_linear",
         )
         self.moe_mlp = Magi2MultiHeadMoE(
             Magi2MultiHeadMoEConfig(
@@ -280,7 +311,8 @@ class Magi2MultiHeadMoELayer(nn.Module):
                 score_func=moe.score_function,  # type: ignore[arg-type]
                 route_norm=moe.normalize_routing_weights,
                 route_scale=moe.routing_scale,
-            )
+            ),
+            **({"quant_config": quant_config, "prefix": f"{prefix}.moe_mlp"} if quant_config is not None else {}),
         )
         self.merge_linear = make_grouped_linear(
             config.hidden_size,
@@ -288,20 +320,30 @@ class Magi2MultiHeadMoELayer(nn.Module):
             bias=False,
             dtype=config.params_dtype,
             parallel_mode="row",
+            quant_config=quant_config,
+            prefix=f"{prefix}.merge_linear",
         )
+        self.fuse_shared = self.moe_mlp.fuses_shared_experts
+        from vllm_omni.quantization.component_config import resolve_component_quant_config
+
+        shared_config = resolve_component_quant_config(quant_config, "transformer.shared_experts")
         self.shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
             2 * moe.shared_expert_intermediate_size,
             bias=False,
             dtype=config.params_dtype,
-            parallel_mode="column",
+            parallel_mode=None if self.fuse_shared else "column",
+            quant_config=shared_config,
+            prefix=f"{prefix}.shared_expert_fc1",
         )
         self.shared_expert_fc2 = make_grouped_linear(
             moe.shared_expert_intermediate_size,
             config.hidden_size,
             bias=False,
             dtype=config.params_dtype,
-            parallel_mode="row",
+            parallel_mode=None if self.fuse_shared else "row",
+            quant_config=shared_config,
+            prefix=f"{prefix}.shared_expert_fc2",
         )
         self.modality_specific_shared_expert_fc1 = make_grouped_linear(
             config.hidden_size,
@@ -309,7 +351,9 @@ class Magi2MultiHeadMoELayer(nn.Module):
             num_experts=3,
             bias=False,
             dtype=config.params_dtype,
-            parallel_mode="column",
+            parallel_mode=None if self.fuse_shared else "column",
+            quant_config=shared_config,
+            prefix=f"{prefix}.modality_specific_shared_expert_fc1",
         )
         self.modality_specific_shared_expert_fc2 = make_grouped_linear(
             moe.modality_shared_expert_intermediate_size,
@@ -317,8 +361,46 @@ class Magi2MultiHeadMoELayer(nn.Module):
             num_experts=3,
             bias=False,
             dtype=config.params_dtype,
-            parallel_mode="row",
+            parallel_mode=None if self.fuse_shared else "row",
+            quant_config=shared_config,
+            prefix=f"{prefix}.modality_specific_shared_expert_fc2",
         )
+
+        if self.fuse_shared:
+            if moe.shared_expert_intermediate_size != moe.modality_shared_expert_intermediate_size:
+                raise ValueError("local_moe_ffn requires equal shared and modality expert widths")
+            methods = (
+                self.moe_mlp.mx_method,
+                self.shared_expert_fc1.mx_method,
+                self.shared_expert_fc2.mx_method,
+                self.modality_specific_shared_expert_fc1.mx_method,
+                self.modality_specific_shared_expert_fc2.mx_method,
+            )
+            routed, *shared = [method.spec if method else None for method in methods]
+            if len(set(shared)) != 1 or (routed is None) != (shared[0] is None):
+                raise ValueError(
+                    f"{prefix}: local_moe_ffn requires one precision for all shared experts and consistent skips"
+                )
+            if routed is not None and routed != shared[0]:
+                if (routed.method, routed.scale_alg, shared[0].method) != (
+                    "mxfp4",
+                    2,
+                    "mxfp8",
+                ) or routed.offline != shared[0].offline:
+                    raise ValueError(f"{prefix}: invalid Preview mixed expert policy")
+
+    def run_experts(
+        self, normalized: torch.Tensor, routed: torch.Tensor, dispatcher: ModalityDispatcher
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.fuse_shared:
+            return self.moe_mlp(
+                routed,
+                x_shared=normalized,
+                shared_group_sizes=dispatcher.group_size_cpu,
+                fc1=(self.shared_expert_fc1, self.modality_specific_shared_expert_fc1),
+                fc2=(self.shared_expert_fc2, self.modality_specific_shared_expert_fc2),
+            )
+        return self.moe_mlp(routed), normalized
 
     def _shared_experts(
         self,
@@ -344,13 +426,13 @@ class Magi2MultiHeadMoELayer(nn.Module):
 
     def combine(
         self,
-        normalized: torch.Tensor,
+        shared_or_input: torch.Tensor,
         routed: torch.Tensor,
         dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
         return add_stored_gemm_outputs(
             self.merge_linear(routed),
-            self._shared_experts(normalized, dispatcher),
+            shared_or_input if self.fuse_shared else self._shared_experts(shared_or_input, dispatcher),
         )
 
 
@@ -454,17 +536,36 @@ MHCState = MHCTensorTuple | MHCWeights
 
 
 class Magi2TransformerLayer(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig, layer_index: int) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig,
+        layer_index: int,
+        *,
+        quant_config: object | None = None,
+        kv_quant_dtype: str | None = None,
+    ) -> None:
         super().__init__()
         num_modality = 3 if layer_index in config.multimodal_layers else 1
         self.config = config
-        self.attention = Magi2Attention(config, num_modality=num_modality)
+        prefix = f"{_QUANT_PREFIX_BASE}.block.layers.{layer_index}"
+        self.attention = Magi2Attention(
+            config,
+            num_modality=num_modality,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attention",
+            kv_quant_dtype=kv_quant_dtype,
+        )
         self.mlp: nn.Module
         if layer_index in config.moe.layers:
-            self.mlp = Magi2MultiHeadMoELayer(config)
+            self.mlp = Magi2MultiHeadMoELayer(config, quant_config=quant_config, prefix=f"{prefix}.mlp")
             self.region_methods = ("_attention_input", "_moe_input", "_moe_output")
         else:
-            self.mlp = Magi2MLP(config, num_modality=num_modality)
+            self.mlp = Magi2MLP(
+                config,
+                num_modality=num_modality,
+                quant_config=quant_config,
+                prefix=f"{prefix}.mlp",
+            )
             self.region_methods = ("_attention_input", "_dense_output")
         self._init_mhc(num_modality)
 
@@ -635,11 +736,11 @@ class Magi2TransformerLayer(nn.Module):
         self,
         streams: torch.Tensor,
         mlp_logits: MHCState,
-        normalized: torch.Tensor,
+        shared_or_input: torch.Tensor,
         routed: torch.Tensor,
         modality_dispatcher: ModalityDispatcher,
     ) -> torch.Tensor:
-        mlp_output = self.mlp.combine(normalized, routed, modality_dispatcher)
+        mlp_output = self.mlp.combine(shared_or_input, routed, modality_dispatcher)
         streams = self._connect(streams, mlp_output, "mlp", mlp_logits)
         return streams.reshape(streams.shape[0], -1)
 
@@ -658,15 +759,24 @@ class Magi2TransformerLayer(nn.Module):
         streams, mlp_logits, normalized, routed = self._moe_input(
             streams, attention, gates, attention_logits, modality_dispatcher
         )
-        routed = self.mlp.moe_mlp(routed)
-        return self._moe_output(streams, mlp_logits, normalized, routed, modality_dispatcher)
+        routed, shared_or_input = self.mlp.run_experts(normalized, routed, modality_dispatcher)
+        return self._moe_output(streams, mlp_logits, shared_or_input, routed, modality_dispatcher)
 
 
 class Magi2TransformerBlock(nn.Module):
-    def __init__(self, config: Magi2PreviewConfig) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig,
+        *,
+        quant_config: object | None = None,
+        kv_quant_dtype: str | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
-        self.layers = nn.ModuleList(Magi2TransformerLayer(config, index) for index in range(config.num_layers))
+        self.layers = nn.ModuleList(
+            Magi2TransformerLayer(config, index, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype)
+            for index in range(config.num_layers)
+        )
 
     def __iter__(self):
         """Expose checkpoint-nested layers to the layerwise offload backends."""
@@ -712,17 +822,26 @@ class Magi2PreviewTransformer(nn.Module):
         ".moe_mlp.W_gate",
         ".moe_mlp.W_up",
         ".moe_mlp.W_down",
+        ".moe_mlp.W_gate_scale",
+        ".moe_mlp.W_up_scale",
+        ".moe_mlp.W_down_scale",
         ".moe_mlp.router.expert_bias",
         ".moe_mlp.router.expert_bias_ema",
     )
 
-    def __init__(self, config: Magi2PreviewConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: Magi2PreviewConfig | None = None,
+        *,
+        quant_config: object | None = None,
+        kv_quant_dtype: str | None = None,
+    ) -> None:
         super().__init__()
         self.config = config or Magi2PreviewConfig()
         self.config.validate()
         self.pre_adapter = Magi2PreAdapter(self.config)
         self.post_adapter = Magi2PostAdapter(self.config)
-        self.block = Magi2TransformerBlock(self.config)
+        self.block = Magi2TransformerBlock(self.config, quant_config=quant_config, kv_quant_dtype=kv_quant_dtype)
         if self.config.npu.rms_norm_bf16:
             for module in self.modules():
                 if isinstance(module, MultiModalityRMSNorm):
@@ -735,6 +854,34 @@ class Magi2PreviewTransformer(nn.Module):
             for index, layer in enumerate(self.block.layers)
             if isinstance(layer.mlp, Magi2MultiHeadMoELayer)
         ]
+        self._validate_quant_layers(quant_config)
+
+    def _validate_quant_layers(self, quant_config: object | None) -> None:
+        """Reject unknown ignored_layers paths before any weights load."""
+        from vllm_omni.quantization.component_config import ComponentQuantizationConfig
+
+        configs = (
+            quant_config.component_configs.values()
+            if isinstance(quant_config, ComponentQuantizationConfig)
+            else [quant_config]
+        )
+        ignored = [name for config in configs for name in (getattr(config, "ignored_layers", None) or [])]
+        if not ignored:
+            return
+        modules = {f"{_QUANT_PREFIX_BASE}.{name}": module for name, module in self.named_modules()}
+        invalid: list[str] = []
+        for name in ignored:
+            module = modules.get(name)
+            if not isinstance(module, (Magi2GroupedLinear, Magi2MultiHeadMoE)):
+                invalid.append(name)
+            elif module.mx_method is not None:
+                raise ValueError(f"ignored_layers entry {name!r} must be set on the component that quantizes it")
+        if invalid:
+            raise ValueError(
+                "ignored_layers requires exact runtime paths (with the 'transformer.' root) of "
+                f"MAGI-2 grouped linears or MoE modules; unknown/unsupported paths: {invalid}. "
+                'Example: "transformer.block.layers.0.attention.linear_qkv".'
+            )
 
     @property
     def layers(self) -> nn.ModuleList:
@@ -810,7 +957,7 @@ class Magi2PreviewTransformer(nn.Module):
         if ".moe_mlp." not in name:
             return None
         module_name = name.split(".moe_mlp.", 1)[0] + ".moe_mlp"
-        module = dict(self.named_modules()).get(module_name)
+        module = self.get_submodule(module_name)
         return module if isinstance(module, Magi2MultiHeadMoE) else None
 
     def validate_loaded_weights(self, loaded_names: set[str]) -> None:
@@ -829,21 +976,51 @@ class Magi2PreviewTransformer(nn.Module):
         This is the ordinary loader used by resident and rank-local DLO
         deployments.  DLO+AllGather uses the pipeline's mmap mapping and the
         same per-parameter transforms before orthogonal DP sharding.
+
+        Quantize each online shard immediately after TP/EP slicing. Generated
+        scales belong to the model state but are absent from a floating checkpoint.
         """
 
         targets = self.state_dict(keep_vars=True)
         loaded: set[str] = set()
+        expert_rows: dict[str, int] = {}
+        mx_modules = {}
+        for module_name, module in self.named_modules():
+            method = getattr(module, "mx_method", None)
+            if method is not None:
+                mx_modules[module_name] = module
+                if not method.spec.offline:
+                    for part in method.shapes:
+                        del targets[f"{module_name}.{part}_scale"]
+
         for raw_name, checkpoint_tensor in weights:
             name = raw_name.removeprefix("transformer.")
             if name not in targets:
                 raise ValueError(f"unexpected MAGI-2 preview checkpoint weight {raw_name!r}")
+            if name in loaded:
+                raise ValueError(f"Duplicate MAGI-2 preview checkpoint weight {raw_name!r}")
             target = targets[name]
+            module_name, _, part = name.rpartition(".")
+            owner = mx_modules.get(module_name)
+            is_mx_tensor = owner is not None and part.removesuffix("_scale") in owner.mx_method.shapes
             checkpoint_transform = getattr(target, "checkpoint_weight_transform", None)
             moe = self._moe_for_weight(name)
             if callable(checkpoint_transform):
                 checkpoint_tensor = checkpoint_transform(checkpoint_tensor)
             elif moe is not None and name.endswith(self._EP_SHARDED_SUFFIXES):
+                if is_mx_tensor:
+                    rows = checkpoint_tensor.shape[0] if checkpoint_tensor.ndim else 0
+                    if rows not in (moe.num_heads * moe.num_experts, moe.local_flatten_num_experts):
+                        raise ValueError(f"Invalid expert rows for {name}: got {rows}")
+                    if expert_rows.setdefault(name.removesuffix("_scale"), rows) != rows:
+                        raise ValueError(f"Weight and scale must have matching expert rows for {name}")
                 checkpoint_tensor = moe.ep_slice(checkpoint_tensor)
+            if owner is not None and part in owner.mx_method.shapes and not owner.mx_method.spec.offline:
+                owner.mx_method.load_online(owner, part, checkpoint_tensor)
+                loaded.update((name, name + "_scale"))
+                continue
+            if is_mx_tensor and owner.mx_method.spec.offline and checkpoint_tensor.dtype != target.dtype:
+                raise ValueError(f"Serialized MX tensor {name} requires {target.dtype}, got {checkpoint_tensor.dtype}")
             if tuple(target.shape) != tuple(checkpoint_tensor.shape):
                 raise ValueError(
                     f"MAGI-2 weight {name!r} has shape {tuple(checkpoint_tensor.shape)}, expected {tuple(target.shape)}"
@@ -860,12 +1037,22 @@ class Magi2PreviewTransformer(nn.Module):
                 loaded.add(f"{module_name}.router.expert_bias")
 
         for module in self.modules():
-            if isinstance(module, Magi2MultiHeadMoE):
+            if isinstance(module, Magi2MultiHeadMoE) and getattr(module, "mx_method", None) is None:
                 module.prepare_bf16_weights()
 
         missing = set(targets) - loaded
         if missing:
             raise ValueError(f"MAGI-2 preview checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
+        if mx_modules:
+            for module in mx_modules.values():
+                method = module.mx_method
+                if method.spec.offline:
+                    for part in method.shapes:
+                        method.spec.prepare(getattr(module, part), getattr(module, part + "_scale"))
+            from collections import Counter
+
+            counts = Counter(module.mx_method.spec for module in mx_modules.values())
+            logger.info("MAGI-2 loaded %d grouped linear / MH-MoE modules with %s", len(mx_modules), dict(counts))
         return loaded
 
 

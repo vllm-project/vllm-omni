@@ -11,7 +11,7 @@ MagiCompiler and external Triton runtime dependencies.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -21,6 +21,10 @@ import torch.nn.functional as F
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
 
 from .parallel import Magi2ParallelGroup, get_magi2_tp_group
+from .sd import Magi2MXMethod
+
+if TYPE_CHECKING:
+    from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 
 _swiglu7_op = SwiGLU7()
 
@@ -72,7 +76,10 @@ class ModalityDispatcher:
 
 
 class Magi2GroupedLinear(nn.Module):
-    """Modality-grouped linear with the released flattened weight layout."""
+    """Modality-grouped linear with flattened [modality * N, K] checkpoint rows."""
+
+    def create_grouped_quant_method(self, prefix: str, spec: GroupedMXWeightSpec) -> Magi2MXMethod:
+        return Magi2MXMethod(spec, "grouped_linear")
 
     def __init__(
         self,
@@ -86,6 +93,8 @@ class Magi2GroupedLinear(nn.Module):
         parallel_mode: str | None = None,
         qkv_splits: tuple[int, int, int] | None = None,
         tp_group: Magi2ParallelGroup | None = None,
+        quant_config: object | None = None,
+        prefix: str | None = None,
     ) -> None:
         super().__init__()
         if parallel_mode not in (None, "column", "row"):
@@ -114,14 +123,18 @@ class Magi2GroupedLinear(nn.Module):
                 raise ValueError(f"row-parallel input {in_features} must divide TP={self.tp_group.world_size}")
             self.local_in_features = in_features // self.tp_group.world_size
 
-        self.weight = nn.Parameter(
-            torch.empty(
-                num_experts * self.local_out_features,
-                self.local_in_features,
-                dtype=dtype,
-                device=device,
-            )
-        )
+        self.mx_method: Magi2MXMethod | None = None
+        if quant_config is not None:
+            if not prefix:
+                raise ValueError("MAGI-2 quantized grouped linear requires a checkpoint prefix")
+            self.mx_method = quant_config.get_quant_method(self, prefix)
+        shape = (num_experts * self.local_out_features, self.local_in_features)
+        if self.mx_method is not None:
+            if bias:
+                raise ValueError("MAGI-2 quantized grouped linear does not support bias")
+            self.mx_method.create_weights(self, "weight", shape, device)
+        else:
+            self.weight = nn.Parameter(torch.empty(shape, dtype=dtype, device=device))
         if bias:
             bias_features = self.local_out_features if parallel_mode == "column" else out_features
             self.bias = nn.Parameter(torch.empty(num_experts * bias_features, dtype=dtype, device=device))
@@ -131,6 +144,9 @@ class Magi2GroupedLinear(nn.Module):
             self.weight.checkpoint_weight_transform = self.shard_checkpoint_weight
             if self.bias is not None and parallel_mode == "column":
                 self.bias.checkpoint_weight_transform = self.shard_checkpoint_bias
+
+            if self.mx_method is not None and self.mx_method.spec.offline:
+                self.weight_scale.checkpoint_weight_transform = self.shard_checkpoint_scale
 
     def _column_slices(self) -> tuple[tuple[int, int], ...]:
         splits = self.qkv_splits or (self.out_features,)
@@ -146,22 +162,32 @@ class Magi2GroupedLinear(nn.Module):
     def shard_checkpoint_weight(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
         """Convert the released grouped weight into this TP rank's shard."""
 
-        if tuple(checkpoint_tensor.shape) == tuple(self.weight.shape):
+        spec = self.mx_method.spec if self.mx_method is not None else None
+        return self._shard_rows(checkpoint_tensor, spec.pack_factor if spec is not None and spec.offline else 1)
+
+    def shard_checkpoint_scale(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
+        return self._shard_rows(checkpoint_tensor, 32)
+
+    def _shard_rows(self, checkpoint_tensor: torch.Tensor, pack: int) -> torch.Tensor:
+        local_shape = (self.num_experts * self.local_out_features, self.local_in_features // pack)
+        if tuple(checkpoint_tensor.shape) == local_shape:
             return checkpoint_tensor
-        expected = (self.num_experts * self.out_features, self.in_features)
+        in_features = self.in_features // pack
+        expected = (self.num_experts * self.out_features, in_features)
         if tuple(checkpoint_tensor.shape) != expected:
             raise ValueError(
                 f"grouped linear checkpoint has shape {tuple(checkpoint_tensor.shape)}, expected {expected}"
             )
-        grouped = checkpoint_tensor.view(self.num_experts, self.out_features, self.in_features)
+        grouped = checkpoint_tensor.view(self.num_experts, self.out_features, in_features)
         if self.parallel_mode == "column":
             shards = [grouped[:, start:end] for start, end in self._column_slices()]
-            return torch.cat(shards, dim=1).reshape(self.num_experts * self.local_out_features, self.in_features)
+            return torch.cat(shards, dim=1).reshape(self.num_experts * self.local_out_features, in_features)
         if self.parallel_mode == "row":
-            start = self.tp_group.rank * self.local_in_features
-            return grouped[:, :, start : start + self.local_in_features].reshape(
+            packed_local = self.local_in_features // pack
+            start = self.tp_group.rank * packed_local
+            return grouped[:, :, start : start + packed_local].reshape(
                 self.num_experts * self.out_features,
-                self.local_in_features,
+                packed_local,
             )
         return checkpoint_tensor
 
@@ -182,35 +208,52 @@ class Magi2GroupedLinear(nn.Module):
         tensor: torch.Tensor,
         modality_dispatcher: ModalityDispatcher | None = None,
     ) -> torch.Tensor:
-        weight = self.weight.view(self.num_experts, self.local_out_features, self.local_in_features)
-        bias_features = self.local_out_features if self.parallel_mode == "column" else self.out_features
-        bias = self.bias.view(self.num_experts, bias_features) if self.bias is not None else None
-        linear_bias = None if self.parallel_mode == "row" else bias
-        if self.num_experts == 1:
-            output = F.linear(tensor, weight[0], None if linear_bias is None else linear_bias[0])
-        else:
+        if self.num_experts > 1:
             if modality_dispatcher is None:
                 raise ValueError("modality_dispatcher is required for grouped linear")
             if modality_dispatcher.num_modalities != self.num_experts:
                 raise ValueError("grouped linear expert count does not match modality dispatcher")
-            perm_mod = getattr(modality_dispatcher, "permuted_modality_mapping", None)
-            if perm_mod is not None and tensor.ndim >= 2 and self.local_out_features * self.num_experts <= 128:
-                all_out = F.linear(
-                    tensor,
-                    self.weight,
-                    None if linear_bias is None else linear_bias.reshape(-1),
-                )
-                shaped = all_out.view(*tensor.shape[:-1], self.num_experts, self.local_out_features)
-                idx_shape = (perm_mod.shape[0], *([1] * (tensor.ndim - 2)), 1, 1)
-                idx = perm_mod.long().view(*idx_shape).expand(*tensor.shape[:-1], 1, self.local_out_features)
-                output = shaped.gather(-2, idx).squeeze(-2)
+        bias_features = self.local_out_features if self.parallel_mode == "column" else self.out_features
+        bias = self.bias.view(self.num_experts, bias_features) if self.bias is not None else None
+        if self.mx_method is not None:
+            groups = (self.num_experts, self.local_out_features, -1)
+            if self.num_experts == 1:
+                sizes = [tensor.shape[0]]
             else:
-                inputs = modality_dispatcher.dispatch(tensor)
-                outputs = [
-                    F.linear(part, weight[index], None if linear_bias is None else linear_bias[index])
-                    for index, part in enumerate(inputs)
-                ]
-                output = torch.cat(outputs, dim=0)
+                assert modality_dispatcher is not None
+                sizes = modality_dispatcher.group_size_cpu
+            output = self.mx_method.apply(
+                self,
+                tensor,
+                weight=self.weight.view(groups),
+                weight_scale=self.weight_scale.view(groups),
+                group_sizes=sizes,
+            )
+        else:
+            weight = self.weight.view(self.num_experts, self.local_out_features, self.local_in_features)
+            linear_bias = None if self.parallel_mode == "row" else bias
+            if self.num_experts == 1:
+                output = F.linear(tensor, weight[0], None if linear_bias is None else linear_bias[0])
+            else:
+                assert modality_dispatcher is not None
+                perm_mod = getattr(modality_dispatcher, "permuted_modality_mapping", None)
+                if perm_mod is not None and tensor.ndim >= 2 and self.local_out_features * self.num_experts <= 128:
+                    all_out = F.linear(
+                        tensor,
+                        self.weight,
+                        None if linear_bias is None else linear_bias.reshape(-1),
+                    )
+                    shaped = all_out.view(*tensor.shape[:-1], self.num_experts, self.local_out_features)
+                    idx_shape = (perm_mod.shape[0], *([1] * (tensor.ndim - 2)), 1, 1)
+                    idx = perm_mod.long().view(*idx_shape).expand(*tensor.shape[:-1], 1, self.local_out_features)
+                    output = shaped.gather(-2, idx).squeeze(-2)
+                else:
+                    inputs = modality_dispatcher.dispatch(tensor)
+                    outputs = [
+                        F.linear(part, weight[index], None if linear_bias is None else linear_bias[index])
+                        for index, part in enumerate(inputs)
+                    ]
+                    output = torch.cat(outputs, dim=0)
 
         if self.parallel_mode == "row" and self.tp_group.world_size > 1:
             dist.all_reduce(output, group=self.tp_group.group)
@@ -233,6 +276,8 @@ def make_grouped_linear(
     dtype: torch.dtype | None = None,
     parallel_mode: str | None = None,
     qkv_splits: tuple[int, int, int] | None = None,
+    quant_config: object | None = None,
+    prefix: str | None = None,
 ) -> Magi2GroupedLinear:
     return Magi2GroupedLinear(
         in_features,
@@ -242,6 +287,8 @@ def make_grouped_linear(
         dtype=dtype,
         parallel_mode=parallel_mode,
         qkv_splits=qkv_splits,
+        quant_config=quant_config,
+        prefix=prefix,
     )
 
 
@@ -291,7 +338,6 @@ class ElementWiseFourierEmbed(nn.Module):
         if not torch.isfinite(scales).all():
             raise ValueError("invalid MAGI coordinate scale")
         centers = (sizes - 1) / 2
-        centers = centers.clone()
         centers[:, 0] = 0
         projection = (xyz - centers).unsqueeze(-1) * scales.unsqueeze(-1) * self.bands
         return torch.cat((projection.sin(), projection.cos()), dim=1).flatten(1)

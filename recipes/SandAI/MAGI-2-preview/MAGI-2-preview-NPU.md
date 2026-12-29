@@ -35,14 +35,58 @@ below. It does not expand the qualification scope of the separate
 
 ## Checkpoint and setup
 
+### Ascend 950 Preview expert operators
+
+The original four-device results below predate this dependency. Use a
+MindIE-SD build with the public d256 operators for Preview. The tested
+[SD snapshot](https://gitcode.com/Ascend/MindIE-SD/tree/d82eda8123b861ea3e43b3848aa5672799d05830)
+used CANN 9.3.0.P253, PyTorch 2.13.0+cpu and torch_npu 2.13.0.post1.
+The 3.3.4 wheel alone lacks the required kernels.
+
+In an isolated matching development image with the Ascend toolkit
+environment loaded, build the two kernels and their PyTorch plugin.
+The commands below use the source checkout as the Python package.
+
+```bash
+git clone https://gitcode.com/Ascend/MindIE-SD.git
+export SD_ROOT="$PWD/MindIE-SD"
+git -C "$SD_ROOT" checkout --detach d82eda8123b861ea3e43b3848aa5672799d05830
+(
+  cd "$SD_ROOT/build"
+  export ASCEND_COMPUTE_UNIT=ascend950
+  export ASCEND_OP_NAME='local_moe_ffn_mixed_w4a4_w8a8;local_moe_ffn_bf16'
+  bash build_ascendc_ops.sh -n "$ASCEND_OP_NAME" -c ascend950
+  bash build_plugin.sh
+)
+export PYTHONPATH="$SD_ROOT:${PYTHONPATH:-}"
+export SD_OPS="$SD_ROOT/mindiesd/ops/vendors/aie_ascendc"
+export ASCEND_CUSTOM_OPP_PATH="$SD_OPS:${ASCEND_CUSTOM_OPP_PATH:-}"
+export LD_LIBRARY_PATH="$SD_OPS/op_api/lib:${LD_LIBRARY_PATH:-}"
+```
+
+Set the operator paths before starting Python on every worker. From
+the vLLM-Omni checkout, check registration and run the numerical tests
+on an allocated Ascend 950 device.
+
+```bash
+python -c 'from vllm_omni.diffusion.models.magi2.sd import check_local_moe_backend as check; check(False); check(True)'
+python -m pytest -q --run-level=core_model tests/diffusion/models/magi2/{test_sd_local_moe_npu,test_sd_mx_npu}.py
+```
+
+See the [Preview quantization guide](../../../docs/user_guide/quantization/mxfp4.md#magi-2-preview-on-ascend-950)
+for the mixed policy and serialized weight layout. For an experimental
+two-rank BF16 run with limited memory, use SP=2 and distributed layerwise
+offload without AllGather. The four-device profile below stays unchanged.
+
+### Preview assets
+
 Use a complete local `sand-ai/MAGI-2-preview` checkpoint containing
 `preview/`, `text_encoder/`, `vae/`, `turbo_vae/`, and
 `stable-audio-open-1.0/`. The refiner directory is not required.
 
-Install vLLM-Omni in the Ascend environment described below.
-Keep its PyTorch, `torch_npu`, CANN, driver, and vLLM-Ascend stack matched;
-these commands do not install or replace that stack. Make `ffmpeg` and
-`ffprobe` available for muxing and media verification.
+Use the isolated Ascend 950 environment from the operator setup above.
+Keep PyTorch, `torch_npu`, CANN, the driver and vLLM-Ascend compatible.
+Make `ffmpeg` and `ffprobe` available for muxing and media verification.
 
 ```bash
 export REPO_DIR=/path/to/vllm-omni
@@ -68,7 +112,10 @@ Native auxiliary-component CPU staging remains active. The launch disables
 pinned CPU staging with `pin_cpu_memory=false`; it does not enable
 transformer layerwise offload.
 
-## Software environment
+## Historical software environment
+
+These versions describe the original four-device run. They predate the
+fused BF16 operator required by this branch.
 
 | Item | Value |
 | --- | --- |

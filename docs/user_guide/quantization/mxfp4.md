@@ -52,6 +52,67 @@ that names only ordinary linear layers leaves other groups in W4A4.
 See [grouped weight preparation](../../design/feature/quantization.md#grouped-mx-weight-preparation-on-ascend)
 for the W4A4 and W8A8 storage contracts.
 
+## MAGI-2 Preview on Ascend 950
+
+Install a [MindIE-SD build with the d256 kernels](../../design/module/diffusion/diffusion_model_integration.md#magi-2-preview-on-ascend-with-mindie-sd).
+The NPU recipe in `recipes/SandAI/MAGI-2-preview/MAGI-2-preview-NPU.md`
+includes the operator checks. For BF16, omit the quantization options and
+use a floating checkpoint.
+
+### Online mixed precision
+
+Pass both components to the existing diffusion quantization option.
+The first selects W4A4 with the 7.25 clip for routed experts and ordinary
+grouped projections. The second selects W8A8 for the four global and
+modality-specific shared projections per MoE layer. Attention is optional
+and uses a separate MXFP8 switch.
+
+```bash
+MX='{"transformer":{"method":"mxfp4","mxfp4_scale_alg":2},"transformer.shared_experts":{"method":"mxfp8"},"default":null}'
+vllm serve "$MODEL_PATH" --omni --model-class-name Magi2Pipeline \
+  --num-gpus 2 --tensor-parallel-size 1 --ulysses-degree 2 --enforce-eager \
+  --diffusion-quantization-config "$MX" --diffusion-kv-cache-dtype mxfp8
+```
+
+For the experimental two-device topology, set
+`MAGI2_ALLOW_UNSUPPORTED_TOPOLOGY=1` before launch. Keep the normal topology
+checks enabled for qualified deployments. The router, text encoder and
+codecs retain their original precision.
+
+### Serialized mixed precision
+
+Set the following metadata in `preview/config.json` alongside the converted
+shards. Omit the runtime weight policy for auto-detection. Keep
+`--diffusion-kv-cache-dtype mxfp8` to request quantized attention.
+
+```json
+{
+  "quantization_config": {
+    "quant_method": "mxfp4",
+    "mxfp4_scale_alg": 2,
+    "is_checkpoint_mxfp4_serialized": true,
+    "shared_experts": {
+      "quant_method": "mxfp8",
+      "is_checkpoint_mxfp8_serialized": true
+    }
+  }
+}
+```
+
+Export logical [N, K] rows and one uint8 E8M0 scale per 32 consecutive
+inputs. Pack W4 pairs into uint8 and save W8 as float8_e4m3fn.
+Retain the checkpoint's interleaved gate/up FC1 rows and their scales.
+The adapter reorders both at the SD boundary. A uniform W4 export lacks
+W8 shared weights. Re-export those from the floating checkpoint.
+
+Use exact `transformer.block.layers.<i>.mlp.*` paths in `ignored_layers`.
+To keep a fused FFN in BF16, skip `moe_mlp` in the transformer policy
+and all four shared projections in the shared policy. Keep the
+corresponding weights floating. The public d256 kernels only support
+BF16 and the mixed combination above. Other nested policies, partial
+expert skips, attention skip selectors and AllGather mmap offload with
+quantization are unsupported.
+
 ## Explicit fake-quantization reference
 
 For a merged BF16 H3 transformer, `mxfp4_fake` offers explicit
