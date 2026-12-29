@@ -143,8 +143,9 @@ vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
 ```
 
 Send requests with explicit width and height matching the stage. For a
-dense comparison, keep the same dimensions and set `lingbot_bsa_keep_ratio`
-to `1.0`. Use the NPU requirements with MindIE-SD's explicit block-mask
+dense comparison, keep the same dimensions and omit `lingbot_bsa_keep_ratio`
+as in the benchmark below, or set it to `1.0`.
+Use the NPU requirements with MindIE-SD's explicit block-mask
 operator. Disable WorldKV, first-block sharing, last-step reuse, superpages
 and leased post-attention. The streaming decoder independently checks
 pixel output eligibility and falls back to native output when needed.
@@ -168,18 +169,22 @@ the top-k selection and mask on every denoising probe and clean KV
 writeback. MindIE-SD applies a single softmax over all retained tokens.
 BSA keeps the full KV cache and can change generated frames.
 
-On eight A5 devices, both modes used the same valid-page gather path.
-Each mode contributed one successful session per case for four examples.
-We measured inter-chunk intervals for chunks 13–39 of 40 (one-based)
-and averaged the four case medians with equal weight.
+We ran upstream LingBot-World v2 examples 00, 02 and 03 with the forward
+camera preset and seed 42 on eight Ascend A5 devices (BF16, SP8, TP1).
+Both modes used the same valid-page gather path. Each row covers a separate
+run on these three selected inputs, with one successful 40-chunk session
+per input and mode. We measured client-side inter-chunk intervals for
+chunks 13–39 (one-based) and averaged the three case medians equally.
 
 | Resolution | Measured revision | Dense | BSA (0.5) | Latency change |
 | --- | --- | ---: | ---: | ---: |
-| 1280×768 | `082257bdf` | 2,323.3 ms | 1,620.9 ms | −30.2% |
+| 1280×768 | `082257bdf` | 2,321.4 ms | 1,623.3 ms | −30.07% |
+| 1280×768 | `9679fe92f` | 2,297.4 ms | 1,586.0 ms | −30.96% |
 
 At 1280×768, start with a ratio of 0.5 and check output quality. The
-1.43× speedup still leaves a real-time factor of 2.16 at a 16 fps target
-(750 ms per 12-frame steady-state chunk).
+latest run achieved a 1.45× speedup. Its steady-state real-time factor
+was 2.11 at 16 fps (750 ms per 12-frame chunk), so generation was still
+slower than playback.
 
 Other resolutions are unvalidated. Set both `ar_diffusion_width` and
 `ar_diffusion_height` in the stage's `model_config` and restart the worker.
