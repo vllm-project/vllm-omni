@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.states import RequestState
 
+from vllm_omni.core.model_capabilities import get_model_capability
 from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 __all__ = ["HiggsAudioV2ModelState"]
@@ -25,7 +26,7 @@ class HiggsAudioV2ModelState(OmniModelState):
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self._audio_buffer: torch.Tensor | None = None
-        if getattr(model, "mrv2_forward_returns_tensor", False) is True:
+        if get_model_capability(model, "forward_returns_tensor") is True:
             self._audio_buffer = torch.zeros(
                 (vllm_config.scheduler_config.max_num_seqs, model.config.hidden_size),
                 dtype=self.dtype,

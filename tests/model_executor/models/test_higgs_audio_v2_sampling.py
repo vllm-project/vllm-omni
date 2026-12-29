@@ -402,6 +402,33 @@ def test_dense_publication_preserves_multirow_boundaries():
     assert [r.tolist() for r in rows] == [[[0, 1], [2, 3]], [], [[4, 5]]]
 
 
+@pytest.mark.parametrize(
+    ("flags", "enabled"),
+    [
+        ({}, False),
+        ({"forward_returns_tensor": True}, True),
+        ({"mrv2_forward_returns_tensor": True}, True),
+        ({"forward_returns_tensor": False, "mrv2_forward_returns_tensor": True}, False),
+        ({"forward_returns_tensor": True, "mrv2_forward_returns_tensor": False}, True),
+    ],
+)
+def test_audio_decode_graph_uses_runner_tensor_capability(mocker, flags, enabled):
+    from vllm_omni.worker.omni_model_runner import _needs_capture_tensor_unwrap
+
+    model = _model()
+    model.config = mocker.Mock(hidden_size=2)
+    for name, value in flags.items():
+        setattr(model, name, value)
+    config = mocker.Mock()
+    config.scheduler_config.max_num_seqs = 4
+    mocker.patch.object(OmniModelState, "__init__", return_value=None)
+    mocker.patch.object(OmniModelState, "dtype", torch.float32, create=True)
+
+    state = HiggsAudioV2ModelState(config, model, None, torch.device("cpu"))
+    assert _needs_capture_tensor_unwrap(model) is not enabled
+    assert (state._audio_buffer is not None) is enabled
+
+
 def test_audio_decode_graph_requires_live_audio_feedback(mocker):
     state = object.__new__(HiggsAudioV2ModelState)
     state._audio_buffer = torch.ones(4, 2)

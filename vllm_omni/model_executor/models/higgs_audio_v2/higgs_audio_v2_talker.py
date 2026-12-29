@@ -330,7 +330,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             # every attribute via PretrainedConfig.
             self.config = HiggsAudioV2Config(**hf_config.to_dict())
 
-        self.mrv2_forward_returns_tensor = (
+        self.forward_returns_tensor = (
             current_platform.is_cuda()
             and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and not vllm_config.model_config.enforce_eager
