@@ -1457,12 +1457,13 @@ class Attention(nn.Module):
         """The overlap's output, or None to take the standard exchange.
 
         Chunking heads is exact only where each head's attention output does not depend on how many heads one call
-        covers, which can change with the kernel and the shape. So the first call for each (kernel, shape) runs both
-        paths on every rank and keeps the overlap only if every rank is bit-identical.
+        covers, which can change with the kernel, query shape and valid K/V length. The first call for each
+        combination runs both paths on every rank and keeps the overlap only if every rank is bit-identical.
         """
         from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import VERDICTS
 
         impl = self.effective_attention()[0]
+        # We assume valid_kv_length fully describes K/V trimming, so the key omits the cu_seqlens_* tensors.
         valid_kv_length = attn_metadata.extra.get("valid_kv_length") if attn_metadata is not None else None
         verdict_key = (
             getattr(strategy._ulysses_pg, "group_name", None),
