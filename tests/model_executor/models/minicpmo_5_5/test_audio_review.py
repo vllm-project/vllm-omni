@@ -64,6 +64,40 @@ def test_empty_initial_chunks_do_not_start_stream():
     assert state.started and audio.numel() == 4
 
 
+def test_batched_vocoder_starts_after_empty_chunk_and_preserves_split(monkeypatch):
+    vocoder = code2wav.CausalVocoder.__new__(code2wav.CausalVocoder)
+    vocoder.silence_prefix = False
+    vocoder._max_graph_batch = 1
+    flow = torch.nn.Linear(1, 1)
+    flow.pre_lookahead_len = 3
+    vocoder.decoder = SimpleNamespace(
+        flow=flow, bounded_vocoder=SimpleNamespace(), source_cache_len=0, hop_samples=1, prefix_wave_notch=None
+    )
+    setup = Mock(return_value=[SimpleNamespace(flow_cache={})])
+    vocoder._flow_backend = SimpleNamespace(prepare_prompt=Mock(return_value=None), setup_batch=setup)
+    monkeypatch.setattr(code2wav, "_new_bounded_vocoder_cache", lambda bv: {})
+    monkeypatch.setattr(code2wav, "_vocode_single", lambda *args, **kwargs: torch.ones(1))
+    monkeypatch.setattr(code2wav, "state_shape_signature", lambda state: ())
+    vocoder._run_flow_batch = Mock(return_value=(torch.ones(1, 80, 20), [{}]))
+    item = SimpleNamespace(
+        previous=SimpleNamespace(token2wav=code2wav._TurnState({}, {}, started=False)),
+        prompt_cache_id="p",
+        prompt_wav="ref",
+        tokens=torch.arange(13),
+        last_chunk=False,
+        tts_is_last_chunk=False,
+    )
+    ((first, state),) = vocoder.decode_batch([item])
+    setup.assert_called_once_with(None, 1)
+    assert state.pending == (10, 11, 12)
+    item.previous.token2wav = state
+    item.tokens = torch.arange(13, 25)
+    item.tts_is_last_chunk = True
+    ((second, state),) = vocoder.decode_batch([item])
+    assert state.pending == (22, 23, 24)
+    assert first.numel() + second.numel() == code2wav.SAMPLE_RATE
+
+
 def test_backend_without_additional_config(tmp_path, monkeypatch):
     model = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
     model.backend = model._model_revision = model._prompt_wav_override = None

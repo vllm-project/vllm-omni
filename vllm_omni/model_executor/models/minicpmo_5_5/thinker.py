@@ -48,7 +48,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.utils.device_copy import PinnedHostBuffer, index_to_device, to_device_nonblocking
 
 from .duplex.canvas import Canvas, apply_canvas_positions, prewarm_canvas_pinned_buffer
-from .duplex.sampling import UnitSampler, must_end_spoken
+from .duplex.sampling import UnitSampler, _draw, must_end_spoken
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings, encode_uniform_frames
@@ -1403,6 +1403,16 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 torch.accelerator.current_stream(t.device).wait_event(ready)
         return t
 
+    def _mask_duplex_text_controls(self, values: torch.Tensor, slot_protocol: bool) -> None:
+        # Match UnitSampler.text before both the chunk boundary and text draws.
+        sampler = self.unit_sampler
+        slots = astuple(self._duplex_data_plane_helper().slot_ids) if slot_protocol else ()
+        blocked = [sampler.listen, sampler.speak, *slots, *sampler.private_tokens]
+        mask = self._cached_duplex_sampling_idx(
+            ("mask1", (slot_protocol, sampler.private_tokens), values.device), blocked, values.device
+        )
+        values.index_fill_(1, mask, -torch.inf)
+
     @staticmethod
     def _apply_batched_duplex_repetition_penalty(
         values: torch.Tensor,
@@ -1479,13 +1489,8 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self._minicpmo45_duplex_row_payloads = pending.row_payloads
         sampler = self.unit_sampler
         try:
-            has_bad = False
             for pos, row_idx in enumerate(pending.row_idxs):
-                raw_token, bad = values[pos]
-                if bad:
-                    has_bad = True
-                    continue
-                token = int(raw_token)
+                token = int(values[pos])
                 if pending.record_text_gen[pos]:
                     state = self._minicpmo45_duplex_state_for_row(row_idx)
                     if state is not None:
@@ -1494,8 +1499,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                             state.generated_tokens.append(token)
                             del state.generated_tokens[:-window_size]
                 self._record_minicpmo45_duplex_terminator(row_idx, token, pending.token_ids)
-            if has_bad:
-                raise FloatingPointError("Invalid listen/speak logits")
         finally:
             self._minicpmo45_duplex_row_sessions, self._minicpmo45_duplex_row_payloads = saved
 
@@ -1569,7 +1572,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             return None
 
         final: torch.Tensor | None = None
-        bad: torch.Tensor | None = None
 
         if binary_rows:
             action_idx = self._cached_duplex_sampling_idx(
@@ -1585,23 +1587,19 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             else:
                 dec_idx = index_to_device([row for _, row, _ in binary_rows], device)
                 pairs = logits.index_select(0, dec_idx).index_select(1, action_idx).float()
-            # Match UnitSampler.decision: a finite maximum is accepted even
-            # when the other action is -inf; NaN and +/-inf maxima are not.
-            bad_dec = ~torch.isfinite(pairs.max(dim=-1).values)
+            # A nonfinite softmax fails the threshold comparison and falls
+            # back to Listen for just this row, as in _sample_unit.
             is_speak = self._binary_duplex_is_speak(pairs, binary_rows)
             dec_tokens = torch.where(is_speak, sampler.speak, sampler.listen)
             if len(binary_rows) == num_rows:
                 final = dec_tokens
-                bad = bad_dec.long()
             else:
                 final_host = [0] * num_rows
                 for pos, tok in forced.items():
                     final_host[pos] = tok
                 final = index_to_device(final_host, device, torch.long)
-                bad = torch.zeros(num_rows, dtype=torch.long, device=device)
                 dec_pos = index_to_device([pos for pos, _, _ in binary_rows], device)
                 final[dec_pos] = dec_tokens
-                bad[dec_pos] = bad_dec.long()
 
         for (sampling_dtype, slot_protocol), group in greedy_groups.items():
             full_in_order = (
@@ -1619,12 +1617,8 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     values[local_i, sampler.turn_eos] = torch.where(
                         eos > 0, eos / options.length_penalty, eos * options.length_penalty
                     )
-            slots = astuple(self._duplex_data_plane_helper().slot_ids) if slot_protocol else ()
-            mask1 = self._cached_duplex_sampling_idx(
-                ("mask1", slot_protocol, device), [sampler.listen, sampler.speak, *slots], device
-            )
-            values.index_fill_(1, mask1, -torch.inf)
-            pre = values.argmax(dim=-1)
+            self._mask_duplex_text_controls(values, slot_protocol)
+            peak, pre = values.max(dim=-1)
             mask2 = self._cached_duplex_sampling_idx(
                 ("mask2", None, device), [sampler.chunk_eos, *sampler.forbidden], device
             )
@@ -1632,8 +1626,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             self._apply_batched_duplex_repetition_penalty(
                 values, [(row, state, options) for _, row, state, options in group]
             )
-            second = values.argmax(dim=-1)
-            chosen = torch.where(pre == sampler.chunk_eos, pre, second)
+            text_peak, second = values.max(dim=-1)
+            valid = torch.isfinite(peak) & torch.isfinite(text_peak) & (pre != sampler.chunk_eos)
+            chosen = torch.where(valid, second, sampler.chunk_eos)
             if final is None and len(group) == num_rows and all(pos == idx for idx, (pos, _, _, _) in enumerate(group)):
                 final = chosen
             else:
@@ -1646,13 +1641,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                 final[grp_pos] = chosen
 
         assert final is not None
-        if bad is None:
-            bad = torch.zeros(num_rows, dtype=torch.long, device=device)
-        packed = torch.stack([final, bad], dim=1)
         ring = getattr(self, "_duplex_sample_host_ring", None)
         if ring is None:
             ring = self._duplex_sample_host_ring = DuplexSampleRing()
-        host, event = ring.copy(packed)
+        host, event = ring.copy(final)
         self._minicpmo45_duplex_pending_samples = _MiniCPMO55PendingSamples(
             host=host,
             event=event,
@@ -1860,8 +1852,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             dec_idx = index_to_device([r for r, _ in binary_decision_rows], logits.device)
             action_idx = _cached_idx(("actions", None, logits.device), [sampler.listen, sampler.speak])
             pairs = logits.index_select(0, dec_idx).index_select(1, action_idx).float()
-            if not torch.isfinite(pairs.max(dim=-1).values).all().item():
-                raise FloatingPointError("Invalid listen/speak logits")
             is_speak = self._binary_duplex_is_speak(pairs, binary_decision_rows).tolist()
             for (row, _), speak in zip(binary_decision_rows, is_speak, strict=True):
                 results[row] = sampler.speak if speak else sampler.listen
@@ -1880,15 +1870,14 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     values[local_i, sampler.turn_eos] = torch.where(
                         eos > 0, eos / options.length_penalty, eos * options.length_penalty
                     )
-            slots = astuple(self._duplex_data_plane_helper().slot_ids) if slot_protocol else ()
-            mask1 = _cached_idx(("mask1", slot_protocol, logits.device), [sampler.listen, sampler.speak, *slots])
-            values.index_fill_(1, mask1, -torch.inf)
-            pre = values.argmax(dim=-1)
+            self._mask_duplex_text_controls(values, slot_protocol)
+            peak, pre = values.max(dim=-1)
             mask2 = _cached_idx(("mask2", None, logits.device), [sampler.chunk_eos, *sampler.forbidden])
             values.index_fill_(1, mask2, -torch.inf)
             _apply_batched_repetition_penalty(values, group)
-            second = values.argmax(dim=-1)
-            chosen = torch.where(pre == sampler.chunk_eos, pre, second).tolist()
+            text_peak, second = values.max(dim=-1)
+            valid = torch.isfinite(peak) & torch.isfinite(text_peak) & (pre != sampler.chunk_eos)
+            chosen = torch.where(valid, second, sampler.chunk_eos).tolist()
             for (row, state, options), tok in zip(group, chosen, strict=True):
                 token = int(tok)
                 if token not in sampler.controls and options.repetition_window_size:
@@ -1912,21 +1901,20 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     values[local_i, sampler.turn_eos] = torch.where(
                         eos > 0, eos / options.length_penalty, eos * options.length_penalty
                     )
-            slots = astuple(self._duplex_data_plane_helper().slot_ids) if slot_protocol else ()
-            mask1 = _cached_idx(("mask1", slot_protocol, logits.device), [sampler.listen, sampler.speak, *slots])
-            values.index_fill_(1, mask1, -torch.inf)
+            self._mask_duplex_text_controls(values, slot_protocol)
             eos_lse = torch.logsumexp(values.float(), dim=-1)
             p_chunk_eos = torch.exp(values[:, sampler.chunk_eos].float() - eos_lse)
             choose_chunk_eos = torch.rand(len(group), device=logits.device, dtype=torch.float32) < p_chunk_eos
+            choose_chunk_eos |= ~torch.isfinite(eos_lse)
             mask2 = _cached_idx(("mask2", None, logits.device), [sampler.chunk_eos, *sampler.forbidden])
             values.index_fill_(1, mask2, -torch.inf)
             _apply_batched_repetition_penalty(values, group)
             scaled = values / temperature
             soft_dtype = torch.float32 if sampling_dtype == "float32" else values.dtype
             if sampling_dtype == "float32" and top_k == 1:
-                second = scaled.argmax(dim=-1)
+                text_peak, second = values.max(dim=-1)
+                choose_chunk_eos |= ~torch.isfinite(text_peak)
                 chosen = torch.where(choose_chunk_eos, sampler.chunk_eos, second).tolist()
-                overflow_rows: list[int] = []
             else:
                 probe_k = min(top_k + 32, vocab)
                 top_vals, top_idx = scaled.topk(probe_k, dim=-1, sorted=True)
@@ -1940,19 +1928,16 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                         mask[:, 1:] = remove[:, :-1]
                         cand_vals = cand_vals.masked_fill(mask, -torch.inf)
                 cand_has_finite = torch.isfinite(cand_vals.max(dim=-1).values)
+                choose_chunk_eos |= ~cand_has_finite
                 tie_overflow_mask = tie_overflow.squeeze(-1)
                 overflow_mask = tie_overflow_mask & (~choose_chunk_eos)
-                bad_mask = (~choose_chunk_eos) & (~cand_has_finite)
                 # Do not draw for rows whose result is already fixed (chunk_eos) or
                 # which must use the full-vocabulary tie fallback. Besides avoiding
                 # wasted work, this keeps those rows from perturbing global RNG state.
                 active_mask = (~choose_chunk_eos) & (~tie_overflow_mask)
-                overflow_flags, bad_flags, active_flags, eos_flags = torch.stack(
-                    (overflow_mask, bad_mask, active_mask, choose_chunk_eos), dim=0
+                overflow_flags, active_flags, eos_flags = torch.stack(
+                    (overflow_mask, active_mask, choose_chunk_eos), dim=0
                 ).tolist()
-                if any(bad_flags):
-                    raise FloatingPointError("No finite text sampling candidates")
-                overflow_rows = [group[i][0] for i, ov in enumerate(overflow_flags) if ov]
                 active_positions = [i for i, act in enumerate(active_flags) if act]
                 if not active_positions:
                     chosen = [sampler.chunk_eos if is_eos else 0 for is_eos in eos_flags]
@@ -1966,11 +1951,12 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     chosen = [sampler.chunk_eos if is_eos else 0 for is_eos in eos_flags]
                     for pos, tok in zip(active_positions, sampled_active, strict=True):
                         chosen[pos] = tok
-            overflow_set = set(overflow_rows)
-            fallback_rows.extend(overflow_rows)
+                # The boundary draw already rejected chunk_eos. Retry only the
+                # text draw on the full, masked and penalized vocabulary.
+                for i, overflow in enumerate(overflow_flags):
+                    if overflow:
+                        chosen[i] = _draw(values[i], group[i][2], None, self._sampling_graphs)
             for (row, state, options), tok in zip(group, chosen, strict=True):
-                if row in overflow_set:
-                    continue
                 token = int(tok)
                 if token not in sampler.controls and options.repetition_window_size:
                     state.generated_tokens.append(token)

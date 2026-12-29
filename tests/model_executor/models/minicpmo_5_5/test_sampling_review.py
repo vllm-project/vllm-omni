@@ -138,6 +138,29 @@ def test_missing_marker(missing):
         SlotDecoder.from_tokenizer(tokenizer)
 
 
+@pytest.mark.parametrize("temperature,deferred", [(0.0, True), (0.0, False), (0.7, False)])
+def test_plain_batch_masks_private_markers_and_isolates_invalid_rows(model, temperature, deferred):
+    model.unit_sampler = UnitSampler(0, 1, 2, 3, (10,), SAMPLER.controls, private_tokens=(12,))
+    for row in range(2):
+        state = model._minicpmo45_duplex_state_for_row(row)
+        state.tools_enabled = False
+        state.options = DuplexOptions(slot_protocol=False, temperature=temperature, top_k=2)
+    scores = torch.full((2, 2048), -torch.inf)
+    scores[0, 12] = 100
+    scores[0, 11] = 10
+    scores[1, 11] = torch.nan
+    meta = SimpleNamespace(output_token_ids=[[1], [1]], generators={})
+    sample = (
+        model._sample_minicpmo45_native_duplex_rows_deferred
+        if deferred
+        else model._sample_minicpmo45_native_duplex_rows
+    )
+    tokens = sample(scores, meta, row_idxs=[0, 1], token_ids=model._minicpmo45_native_duplex_token_ids(), row_params=[])
+    assert list(tokens) == [11, SAMPLER.chunk_eos]
+    model._commit_minicpmo45_duplex_pending_samples()
+    assert model._minicpmo45_duplex_state_for_row(0).generated_tokens == [11]
+
+
 def test_idle_camera_waits_for_speech(model):
     state = model._minicpmo45_duplex_state_for_row(0)
     row = DuplexSamplingRow(0, "r", "plain", 1, {"is_speech": False, "video_frames": ["frame"]}, None)

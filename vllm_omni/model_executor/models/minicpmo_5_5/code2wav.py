@@ -2626,6 +2626,8 @@ class _ActiveDecodeRow:
     pending: list[int]
     flushed: bool
     mel_floor: int
+    unit_frames: int = CODES_PER_SECOND
+    partial_frames: int = 0
     early_first_pending: bool = False
     final_done: bool = False
     parts: list[torch.Tensor] | None = None
@@ -3437,6 +3439,18 @@ class CausalVocoder:
         if self._cache_setup:
             self._setup = (prompt, self._clone_cache(decoder.stream_cache), self._clone_cache(decoder.hift_cache_dict))
 
+    @staticmethod
+    def _unit_frames(item: _WorkItem, pending: list[int]) -> tuple[int, int]:
+        """Preserve the opening unit's cadence across a split at the connector."""
+        if item.previous is not None and item.previous.token2wav.partial_frames:
+            remaining = CODES_PER_SECOND - item.previous.token2wav.partial_frames
+            if item.tts_is_last_chunk and not item.last_chunk:
+                pending.extend([SILENCE_CODE] * (remaining - len(item.tokens)))
+            return remaining, 0
+        if 13 <= len(item.tokens) < CODES_PER_SECOND and not item.last_chunk and not item.tts_is_last_chunk:
+            return len(item.tokens), len(item.tokens)
+        return CODES_PER_SECOND, 0
+
     def decode(self, item: _WorkItem) -> tuple[torch.Tensor, _TurnState]:
         """Consume fresh codes, retaining the causal lookahead across units."""
         if getattr(self, "_flow_backend", None) is not None:
@@ -3460,14 +3474,7 @@ class CausalVocoder:
             flushed = previous.flushed
 
         pending.extend(item.tokens.tolist())
-        partial = 0
-        unit_frames = CODES_PER_SECOND
-        if item.previous is not None and item.previous.token2wav.partial_frames:
-            unit_frames -= item.previous.token2wav.partial_frames
-            if item.tts_is_last_chunk and not item.last_chunk:
-                pending.extend([SILENCE_CODE] * (unit_frames - len(item.tokens)))
-        elif 13 <= len(item.tokens) < CODES_PER_SECOND and not item.last_chunk and not item.tts_is_last_chunk:
-            partial = unit_frames = len(item.tokens)
+        unit_frames, partial = self._unit_frames(item, pending)
         audio = self._render(decoder, pending, flushed, item.last_chunk, unit_frames=unit_frames)
         if not item.last_chunk:
             self._isolate_flow_cache(decoder)
@@ -3524,10 +3531,11 @@ class CausalVocoder:
         # Keep setup_batch(features, 1) so cold distinct voices reuse the startup-captured
         # ('whole_euler', 1, 300, 0) graph with zero live Whole-Euler captures.
         rows: list[_ActiveDecodeRow] = []
+        early_first = bool(getattr(self, "early_first_packet", False))
         for item in items:
             prompt_key = (item.prompt_cache_id, item.prompt_wav)
             features = flow_backend.prepare_prompt(*prompt_key)
-            if item.previous is None:
+            if item.previous is None or not item.previous.token2wav.started:
                 initial_flow = flow_backend.setup_batch(features, 1)[0].flow_cache
                 hift_cache = _new_bounded_vocoder_cache(bv)
                 pending = [SILENCE_CODE] * SILENCE_PREFIX_TOKENS if self.silence_prefix else []
@@ -3544,6 +3552,7 @@ class CausalVocoder:
                 flushed = previous.flushed
                 early_first_pending = bool(getattr(previous, "early_first_pending", False))
             pending.extend(item.tokens.tolist())
+            unit_frames, partial = (CODES_PER_SECOND, 0) if early_first else self._unit_frames(item, pending)
             rows.append(
                 _ActiveDecodeRow(
                     item=item,
@@ -3554,6 +3563,8 @@ class CausalVocoder:
                     pending=pending,
                     flushed=flushed,
                     mel_floor=mel_floor,
+                    unit_frames=unit_frames,
+                    partial_frames=partial,
                     early_first_pending=early_first_pending,
                 )
             )
@@ -3597,19 +3608,19 @@ class CausalVocoder:
                 row.parts.append(speech.reshape(-1))
 
         # 2. Round-robin batched Flow + CausalHiFT execution across all active rows.
-        early_first = bool(getattr(self, "early_first_packet", False))
         bv_block_frames = int(getattr(bv, "block_frames", 0))
         terminal_max = _terminal_single_pass_tokens(lookahead, bv_block_frames)
         terminal_threshold = (terminal_max + 1) if bv_block_frames >= block * 2 else block
         while True:
             step_entries: list[tuple[_ActiveDecodeRow, list[int], bool]] = []
             for row in rows:
+                row_block = row.unit_frames + lookahead
                 if row.item.last_chunk:
                     # Decode <= terminal_max (e.g. 28-29 tokens = 56-58 mel frames) in ONE
                     # final pass instead of splitting off 3-4 tail tokens into a 2nd 10-step solve.
-                    threshold = terminal_threshold
+                    threshold = terminal_threshold if row_block == block else row_block
                 elif not row.flushed:
-                    threshold = FIRST_FLUSH_MIN
+                    threshold = self._first_flush_min
                 elif (
                     early_first
                     and row.early_first_pending
@@ -3622,9 +3633,9 @@ class CausalVocoder:
                     # full-block high-concurrency batches.
                     threshold = min(block, len(row.pending))
                 else:
-                    threshold = block
+                    threshold = row_block
                 if len(row.pending) >= threshold:
-                    codes = row.pending[:block]
+                    codes = row.pending[:row_block]
                     del row.pending[: len(codes) - lookahead]
                     if not row.flushed:
                         row.flushed = True
@@ -3872,8 +3883,9 @@ class CausalVocoder:
                 if len(row.parts) == 1
                 else torch.cat([part.to(dtype=torch.float32) for part in row.parts], dim=0)
             )
-            if not early_first and not row.item.last_chunk and 0 < audio.numel() < SAMPLE_RATE:
-                audio = F.pad(audio, (SAMPLE_RATE - audio.numel(), 0))
+            target = row.unit_frames * (SAMPLE_RATE // CODES_PER_SECOND)
+            if not early_first and not row.item.last_chunk and 0 < audio.numel() < target:
+                audio = F.pad(audio, (target - audio.numel(), 0))
             assembled_gpu.append(audio)
             if audio.is_cuda and audio.numel() > 0:
                 if cuda_dev is None:
@@ -3918,6 +3930,7 @@ class CausalVocoder:
                 pending=tuple(row.pending),
                 flushed=row.flushed or bool(audio.numel()),
                 mel_floor=row.mel_floor,
+                partial_frames=row.partial_frames,
                 early_first_pending=row.early_first_pending,
             )
             results.append((audio, state))
