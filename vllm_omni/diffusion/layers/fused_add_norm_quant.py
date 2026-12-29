@@ -148,7 +148,15 @@ def can_fuse_add_layernorm_quant(
     return all(m is None or m.numel() == hidden for m in modulation)
 
 
-_logged_active = False
+_logged_active: set[str] = set()
+
+
+def _log_active_once(what: str, next_linear: torch.nn.Module) -> None:
+    """Log the first eager use of a fused path; a no-op while Dynamo traces the block."""
+    if torch.compiler.is_compiling() or what in _logged_active:
+        return
+    _logged_active.add(what)
+    logger.info("%s active for %s", what, type(next_linear).__name__)
 
 
 def fused_add_layernorm_quant(
@@ -167,19 +175,13 @@ def fused_add_layernorm_quant(
     (or broadcastable to one); None means 1, 1 and 0. Only valid when
     ``can_fuse_add_layernorm_quant`` returned True for the same arguments.
     """
-    global _logged_active
     hidden = x.shape[-1]
     if not y.is_contiguous():
         y = y.contiguous()
     gate_v = _as_row_vector(gate, hidden, x, 1.0)
     weight_v = _as_row_vector(weight, hidden, x, 1.0)
     bias_v = _as_row_vector(bias, hidden, x, 0.0)
-    if not _logged_active:
-        _logged_active = True
-        logger.info(
-            "fused residual add + LayerNorm + MXFP8 activation quantization active for %s",
-            type(next_linear).__name__,
-        )
+    _log_active_once("fused residual add + LayerNorm + MXFP8 activation quantization", next_linear)
     q, scales = torch.ops.vllm_omni.fused_add_layer_norm_mxfp8(x, y, gate_v, weight_v, bias_v, eps)
     if getattr(next_linear, "mxfp8_block_major_a_scale", False):
         # The SYCL-TLA GEMM reads [K/32, M] storage directly and would otherwise
@@ -242,19 +244,13 @@ def fused_add_layernorm_quant_2seg(
     vector shared by both; None means 1, 1 and 0. ``x`` is updated in place. Only valid when
     ``can_fuse_add_layernorm_quant_2seg`` returned True for the same arguments.
     """
-    global _logged_active
     hidden = x.shape[-1]
     if not y.is_contiguous():
         y = y.contiguous()
     gate_v = _as_segment_rows(gate, hidden, x, 1.0)
     weight_v = _as_segment_rows(weight, hidden, x, 1.0)
     bias_v = _as_segment_rows(bias, hidden, x, 0.0)
-    if not _logged_active:
-        _logged_active = True
-        logger.info(
-            "fused residual add + LayerNorm + MXFP8 activation quantization active for %s",
-            type(next_linear).__name__,
-        )
+    _log_active_once("fused two-segment residual add + LayerNorm + MXFP8 activation quantization", next_linear)
     q, scales = torch.ops.vllm_omni.fused_add_layer_norm_mxfp8_2seg(x, y, gate_v, weight_v, bias_v, seg, eps)
     if getattr(next_linear, "mxfp8_block_major_a_scale", False):
         scales = scales.t().contiguous().t()
@@ -272,14 +268,13 @@ def _xpu_layernorm_quant_available() -> bool:
         return False
     try:
         import vllm_xpu_kernels._C  # noqa: F401
-        import vllm_xpu_kernels._xpu_C  # noqa: F401
     except ImportError:
         return False
-    return hasattr(torch.ops._xpu_C, "layer_norm") and hasattr(torch.ops._C, "per_token_group_fp8_quant")
+    # layer_norm(Tensor! result, Tensor input, Tensor? weight, Tensor? bias, float epsilon), in _C.
+    return hasattr(torch.ops._C, "layer_norm") and hasattr(torch.ops._C, "per_token_group_fp8_quant")
 
 
 _LN_MXFP8 = _xpu_layernorm_quant_available()
-_logged_ln_active = False
 
 
 def can_fuse_layernorm_quant(
@@ -322,12 +317,9 @@ def fused_layernorm_quant(
         x2 = x2.contiguous()
     weight_v = _as_row_vector(weight, hidden, x, 1.0)
     bias_v = _as_row_vector(bias, hidden, x, 0.0)
-    global _logged_ln_active
-    if not _logged_ln_active:
-        _logged_ln_active = True
-        logger.info("LayerNorm + MXFP8 activation quantization active for %s", type(next_linear).__name__)
+    _log_active_once("LayerNorm + MXFP8 activation quantization", next_linear)
     normed = torch.empty_like(x2)
-    torch.ops._xpu_C.layer_norm(normed, x2, weight_v, eps, bias_v)
+    torch.ops._C.layer_norm(normed, x2, weight_v, bias_v, eps)
     num_tokens = x2.shape[0]
     q = torch.empty_like(x2, dtype=torch.float8_e4m3fn)
     if getattr(next_linear, "mxfp8_block_major_a_scale", False):

@@ -56,3 +56,22 @@ def test_falls_back_without_mx_consumer():
     y = fgq.fused_gelu_quant(_Consumer(None, False), x, "tanh")
     assert isinstance(y, torch.Tensor)
     torch.testing.assert_close(y, torch.nn.functional.gelu(x, approximate="tanh"))
+
+
+def test_fused_gelu_quant_cold_fullgraph_compile():
+    # The first enabled call happens inside the regionally compiled block: no graph break.
+    if not fgq._FUSED_GELU_MXFP8:
+        pytest.skip("fused_gelu_mxfp8_quant op not present")
+    consumer = _Consumer(fgq.kMxfp8Dynamic, False)
+    x = torch.randn(2, 64, 13824, dtype=torch.bfloat16, device="xpu")
+
+    def ffn_act(x):
+        qa = fgq.fused_gelu_quant(consumer, x, "tanh")
+        return qa.data, qa.scale
+
+    torch._dynamo.reset()
+    data, scale = torch.compile(ffn_act, fullgraph=True)(x)
+    ref = torch.nn.functional.gelu(x.float(), approximate="tanh").reshape(-1, 13824)
+    got = _dequant(data, scale, False)
+    blockmax = ref.abs().view(ref.shape[0], -1, 32).amax(-1, keepdim=True).expand(-1, -1, 32).reshape(ref.shape)
+    assert ((got - ref).abs() <= blockmax / 16 + 1e-6).all()

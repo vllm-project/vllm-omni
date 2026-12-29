@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.layers.fused_add_norm_quant import _log_active_once
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -42,7 +43,6 @@ def _xpu_fused_gelu_mxfp8_available() -> bool:
 
 
 _FUSED_GELU_MXFP8 = _xpu_fused_gelu_mxfp8_available()
-_logged_active = False
 
 
 def fused_gelu_quant(
@@ -64,10 +64,7 @@ def fused_gelu_quant(
         or x.shape[-1] % _MX_GROUP != 0
     ):
         return F.gelu(x, approximate=approximate)
-    global _logged_active
-    if not _logged_active:
-        _logged_active = True
-        logger.info("fused GELU + MXFP8 activation quantization active for %s", type(next_linear).__name__)
+    _log_active_once("fused GELU + MXFP8 activation quantization", next_linear)
     x2 = x.reshape(-1, x.shape[-1])
     if not x2.is_contiguous():
         x2 = x2.contiguous()

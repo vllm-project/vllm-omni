@@ -98,3 +98,48 @@ def test_layernorm_quant_matches_unfused(block_major):
     assert qa.scale.t().is_contiguous() if block_major else qa.scale.is_contiguous()
     ref = torch.nn.functional.layer_norm(x.float(), (K,), None, None, 1e-6) * (1 + scale.float()) + shift.float()
     assert _mx_error_ok(_dequant(qa.data, qa.scale), ref.view(S, K))
+
+
+def test_layernorm_quant_dispatches_with_vllm_xpu_kernels():
+    # vllm-xpu-kernels registers layer_norm(result, input, weight, bias, epsilon) in _C
+    # (v0.1.19); with it the norm1 -> to_qkv path must not fall back.
+    pytest.importorskip("vllm_xpu_kernels._C")
+    if not hasattr(torch.ops._C, "layer_norm"):
+        pytest.skip("vllm-xpu-kernels without _C.layer_norm")
+    assert fan._LN_MXFP8
+    x = torch.randn(1, 64, 5120, device="xpu", dtype=torch.bfloat16)
+    assert fan.can_fuse_layernorm_quant(_Consumer(fan.kMxfp8Dynamic), x)
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_layernorm_quant_bias_and_eps_reach_the_kernel(bias):
+    if not fan._LN_MXFP8:
+        pytest.skip("vllm-xpu-kernels layer_norm / per_token_group_fp8_quant not present")
+    torch.manual_seed(0)
+    S, K = 64, 5120
+    x = torch.randn(1, S, K, device="xpu", dtype=torch.bfloat16) * 1e-3  # eps matters at this scale
+    weight = 1 + 0.1 * torch.randn(K, device="xpu", dtype=torch.bfloat16)
+    shift = 0.5 + 0.1 * torch.randn(K, device="xpu", dtype=torch.bfloat16) if bias else None
+    eps = 1e-5
+    qa = fan.fused_layernorm_quant(_Consumer(fan.kMxfp8Dynamic), x, weight, shift, eps)
+    ref = torch.nn.functional.layer_norm(x.float(), (K,), weight.float(), None if shift is None else shift.float(), eps)
+    assert _mx_error_ok(_dequant(qa.data, qa.scale), ref.view(S, K))
+
+
+def test_layernorm_quant_cold_fullgraph_compile():
+    # The first enabled call happens inside the regionally compiled block: no graph break.
+    if not fan._LN_MXFP8:
+        pytest.skip("vllm-xpu-kernels layer_norm / per_token_group_fp8_quant not present")
+    consumer = _Consumer(fan.kMxfp8Dynamic)
+    S, K = 64, 5120
+    x = torch.randn(1, S, K, device="xpu", dtype=torch.bfloat16)
+    weight = 1 + 0.1 * torch.randn(K, device="xpu", dtype=torch.bfloat16)
+
+    def norm1(x):
+        qa = fan.fused_layernorm_quant(consumer, x, weight, None, 1e-6)
+        return qa.data, qa.scale
+
+    torch._dynamo.reset()
+    data, scale = torch.compile(norm1, fullgraph=True)(x)
+    ref = torch.nn.functional.layer_norm(x.float(), (K,), weight.float(), None, 1e-6)
+    assert _mx_error_ok(_dequant(data, scale), ref.view(S, K))

@@ -1667,6 +1667,27 @@ class WanS2VTransformer3DModel(nn.Module):
         cfg = get_forward_context().omni_diffusion_config
         return cfg is not None and getattr(cfg, "cache_backend", None) in (None, "", "none")
 
+    def _forward_blocks(self, x: torch.Tensor, kwargs: dict, defer_ffn_residual: bool) -> torch.Tensor:
+        """Run the transformer blocks and the audio injection after each of them."""
+        if not defer_ffn_residual:
+            for idx, block in enumerate(self.blocks):
+                x = block(x, **kwargs)
+                x = self.after_transformer_block(idx, x)
+            return x
+        # Each block hands its FFN residual to the next block's norm1 kernel (see
+        # WanS2VTransformerBlock.forward). It is added here instead before an audio
+        # injection, which updates x in place, and after the last block.
+        pending = None
+        last = len(self.blocks) - 1
+        for idx, block in enumerate(self.blocks):
+            x, pending = block(x, ffn_residual=pending, defer_ffn_residual=True, **kwargs)
+            if idx == last or idx in self.audio_injector.injected_block_id:
+                ff_output, gate = pending
+                x = x + _segment_scale(ff_output, gate, _segment_bounds(kwargs["e"][1], x))
+                pending = None
+            x = self.after_transformer_block(idx, x)
+        return x
+
     def _is_sp_active(self) -> bool:
         from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 
@@ -1888,23 +1909,7 @@ class WanS2VTransformer3DModel(nn.Module):
             context_lens=context_lens,
         )
 
-        if self._defer_ffn_residual():
-            # Each block hands its FFN residual to the next block's norm1 kernel (see
-            # WanS2VTransformerBlock.forward). It is added here instead before an audio
-            # injection, which updates x in place, and after the last block.
-            pending = None
-            last = len(self.blocks) - 1
-            for idx, block in enumerate(self.blocks):
-                x, pending = block(x, ffn_residual=pending, defer_ffn_residual=True, **kwargs)
-                if idx == last or idx in self.audio_injector.injected_block_id:
-                    ff_output, gate = pending
-                    x = x + _segment_scale(ff_output, gate, _segment_bounds(e0[1], x))
-                    pending = None
-                x = self.after_transformer_block(idx, x)
-        else:
-            for idx, block in enumerate(self.blocks):
-                x = block(x, **kwargs)
-                x = self.after_transformer_block(idx, x)
+        x = self._forward_blocks(x, kwargs, defer_ffn_residual=self._defer_ffn_residual())
 
         # SP: gather hidden_states from all ranks
         x = self.blocks_output_gather(x)
