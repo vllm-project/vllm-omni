@@ -841,7 +841,7 @@ def test_from_realtime_validates_turn_detection():
 def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body():
     config = DuplexSessionConfig.from_realtime(
         {
-            "model": "openbmb/MiniCPM-o-4_5",
+            "model": "openbmb/MiniCPM-o-5_5",
             "instructions": "be brief",
             "output_audio_format": "pcm16",
             "max_response_output_tokens": "inf",
@@ -855,7 +855,7 @@ def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body()
         }
     )
 
-    assert config.model == "openbmb/MiniCPM-o-4_5"
+    assert config.model == "openbmb/MiniCPM-o-5_5"
     assert config.instructions == "be brief"
     assert config.voice == "alloy"
     assert config.speed == 1.25
@@ -872,7 +872,7 @@ def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body()
     assert config.extra_body["realtime_audio"] == {"output": {"voice": "alloy", "speed": 1.25}}
     assert config.extra_body["realtime_output_audio_format"] == "pcm16"
     assert "extra_body" not in config.extra_body["realtime_session_payload"]
-    assert config.extra_body["realtime_session_payload"]["model"] == "openbmb/MiniCPM-o-4_5"
+    assert config.extra_body["realtime_session_payload"]["model"] == "openbmb/MiniCPM-o-5_5"
 
 
 def test_from_realtime_uses_served_model_when_payload_has_none():

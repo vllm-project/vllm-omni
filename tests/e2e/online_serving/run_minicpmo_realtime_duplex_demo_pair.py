@@ -361,7 +361,7 @@ async def run_pair(args: argparse.Namespace) -> dict[str, object]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="ws://127.0.0.1:8099/v1/realtime?duplex=1")
-    parser.add_argument("--model", default="openbmb/MiniCPM-o-4_5")
+    parser.add_argument("--model", default="openbmb/MiniCPM-o-5_5")
     parser.add_argument("--input-wav-a", required=True)
     parser.add_argument("--input-wav-b", required=True)
     parser.add_argument(

@@ -229,7 +229,7 @@ def test_realtime_duplex_demo_pair_launches_demo_processes_concurrently(tmp_path
         demo.run_pair(
             SimpleNamespace(
                 url="ws://localhost:28889/v1/realtime?duplex=1",
-                model="/data/why/MiniCPM-o-4_5",
+                model="/data/why/MiniCPM-o-5_5",
                 input_wav_a=str(wav_a),
                 input_wav_b=str(wav_b),
                 output_dir_a=str(tmp_path / "duplex_session_a"),
@@ -283,7 +283,7 @@ def test_realtime_duplex_demo_pair_omits_ref_audio_for_model_default(monkeypatch
             label="a",
             args=SimpleNamespace(
                 url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-                model="openbmb/MiniCPM-o-4_5",
+                model="openbmb/MiniCPM-o-5_5",
                 chunk_ms=200,
                 timeout_s=5.0,
                 no_realtime_pacing=False,
@@ -462,7 +462,7 @@ def test_realtime_duplex_soft_interrupt_response_required_defaults_temperature(t
         demo.run_soft_interrupt(
             SimpleNamespace(
                 url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-                model="openbmb/MiniCPM-o-4_5",
+                model="openbmb/MiniCPM-o-5_5",
                 input_wav=str(input_wav),
                 ref_audio=None,
                 output_dir=str(output_dir),
@@ -962,10 +962,10 @@ def test_realtime_duplex_soft_interrupt_reports_text_expectation_without_gating(
 def test_realtime_duplex_multi_session_resume_url_disables_autostart():
     demo = _load_multi_demo_module()
 
-    url = demo._with_resume_mode("ws://localhost:8113/v1/realtime?duplex=1&model=openbmb%2FMiniCPM-o-4_5")
+    url = demo._with_resume_mode("ws://localhost:8113/v1/realtime?duplex=1&model=openbmb%2FMiniCPM-o-5_5")
 
     query = parse_qs(urlsplit(url).query)
-    assert query["model"] == ["openbmb/MiniCPM-o-4_5"]
+    assert query["model"] == ["openbmb/MiniCPM-o-5_5"]
     assert query["resume"] == ["1"]
 
 
@@ -1104,7 +1104,7 @@ def test_realtime_duplex_demo_url_carries_no_model_opt_in_or_session_id():
 
     url = demo._url_with_model(
         "ws://localhost:8099/v1/realtime?duplex=1",
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
     )
 
     query = parse_qs(urlsplit(url).query)
@@ -1118,7 +1118,7 @@ def test_realtime_duplex_demo_session_update_leaves_session_id_to_the_server():
 
     event = demo._session_update_event(
         SimpleNamespace(
-            model="openbmb/MiniCPM-o-4_5",
+            model="openbmb/MiniCPM-o-5_5",
             output_audio_format="pcm16",
             short_ack_ms=1200,
             session_id="reopen-e2e",
@@ -1136,7 +1136,7 @@ def test_realtime_duplex_demo_response_required_uses_deterministic_sampling():
 
     event = demo._session_update_event(
         SimpleNamespace(
-            model="openbmb/MiniCPM-o-4_5",
+            model="openbmb/MiniCPM-o-5_5",
             output_audio_format="pcm16",
             short_ack_ms=1200,
             session_id=None,
@@ -1153,7 +1153,7 @@ def test_realtime_duplex_demo_model_policy_preserves_default_sampling():
 
     event = demo._session_update_event(
         SimpleNamespace(
-            model="openbmb/MiniCPM-o-4_5",
+            model="openbmb/MiniCPM-o-5_5",
             output_audio_format="pcm16",
             short_ack_ms=1200,
             session_id=None,

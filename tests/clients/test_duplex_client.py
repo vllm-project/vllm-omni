@@ -1251,7 +1251,7 @@ async def _drain(predicate, *, timeout_s: float = 2.0) -> None:
 def test_build_realtime_url_with_model_extra_query():
     url = build_realtime_url(
         "ws://localhost:8099/v1/realtime?custom=1",
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
         extra_query={"probe": "1"},
     )
 
@@ -1259,7 +1259,7 @@ def test_build_realtime_url_with_model_extra_query():
     assert query == {
         "custom": ["1"],
         "duplex": ["1"],
-        "model": ["openbmb/MiniCPM-o-4_5"],
+        "model": ["openbmb/MiniCPM-o-5_5"],
         "probe": ["1"],
     }
 
@@ -1267,7 +1267,7 @@ def test_build_realtime_url_with_model_extra_query():
 def test_build_realtime_url_resume_only_when_autostart_disabled():
     url = build_realtime_url(
         "ws://localhost:8099/v1/realtime?duplex=1",
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
         autostart=False,
     )
 

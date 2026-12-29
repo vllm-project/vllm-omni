@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Strict MiniCPM-o 4.5 Realtime duplex E2E scenario harness.
+"""Strict MiniCPM-o 5.5 Realtime duplex E2E scenario harness.
 
 This script is intentionally scenario-based instead of a generic chat client.
 It has two explicit validation contracts:
@@ -17,11 +17,11 @@ Explicit serving-side barge-in is intentionally not part of this smoke test.
 MiniCPM-o native duplex currently exposes model-owned listen/speak switching,
 not a separate model-level barge-in contract.
 
-Run only after a MiniCPM-o 4.5 vLLM-Omni server is up:
+Run only after a MiniCPM-o 5.5 vLLM-Omni server is up:
 
   python tests/e2e/online_serving/helpers/minicpmo_realtime_duplex_scenarios.py \
       --url ws://localhost:8099/v1/realtime?duplex=1 \
-      --model openbmb/MiniCPM-o-4_5 \
+      --model openbmb/MiniCPM-o-5_5 \
       --input-wav input_16k_mono_pcm16.wav \
       --validation-mode model-policy \
       --output-dir /tmp/minicpmo_duplex_demo
@@ -1823,7 +1823,7 @@ async def run_demo(args: DemoArgs) -> dict[str, object]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="ws://localhost:8099/v1/realtime?duplex=1")
-    parser.add_argument("--model", default="openbmb/MiniCPM-o-4_5")
+    parser.add_argument("--model", default="openbmb/MiniCPM-o-5_5")
     parser.add_argument("--input-wav", required=True)
     parser.add_argument("--ref-audio", help="Optional WAV used as the MiniCPM-o voice prompt.")
     parser.add_argument(

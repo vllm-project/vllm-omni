@@ -26,14 +26,14 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def test_realtime_client_removes_obsolete_duplex_url_parameters():
     url = build_realtime_url(
         "ws://localhost:8099/v1/realtime?custom=1&duplex=0&model=stale&native_duplex=0&session_id=stale",
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
     )
 
     query = parse_qs(urlsplit(url).query)
     assert query == {
         "custom": ["1"],
         "duplex": ["1"],
-        "model": ["openbmb/MiniCPM-o-4_5"],
+        "model": ["openbmb/MiniCPM-o-5_5"],
     }
 
 
@@ -75,7 +75,7 @@ async def test_realtime_client_configure_omits_ref_audio_by_default():
     client = Client()
 
     await client.configure(
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
         idle_timeout_s=900,
         timeout_s=1,
     )
@@ -129,7 +129,7 @@ async def test_realtime_client_configure_sends_explicit_ref_audio():
     client = Client()
 
     await client.configure(
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
         ref_audio="data:audio/wav;base64,AAAA",
         timeout_s=1,
     )
@@ -346,7 +346,7 @@ async def test_realtime_client_configure_sends_seed_tts_text_condition():
     client = Client()
 
     await client.configure(
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
         instructions="Speak the requested text exactly.",
         initial_user_text="The quick brown fox.",
         timeout_s=1,
@@ -372,7 +372,7 @@ async def test_realtime_client_configure_disables_auto_response_without_obsolete
     extra_body = {"ref_audio": "data:audio/wav;base64,AAAA", "native_duplex": False}
 
     await client.configure(
-        "openbmb/MiniCPM-o-4_5",
+        "openbmb/MiniCPM-o-5_5",
         auto_response=False,
         extra_body=extra_body,
         timeout_s=1,
