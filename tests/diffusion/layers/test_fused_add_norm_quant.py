@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks
+from tests.helpers.mxfp8_real_linear import METHODS, make_real_mxfp8_linear
 from vllm_omni.diffusion.layers import fused_add_norm_quant as fan
 from vllm_omni.platforms import current_omni_platform
 
@@ -143,3 +144,25 @@ def test_layernorm_quant_cold_fullgraph_compile():
     data, scale = torch.compile(norm1, fullgraph=True)(x)
     ref = torch.nn.functional.layer_norm(x.float(), (K,), weight.float(), None, 1e-6)
     assert _mx_error_ok(_dequant(data, scale), ref.view(S, K))
+
+
+@pytest.mark.parametrize("kind", METHODS)
+def test_layernorm_quant_into_real_linear(kind):
+    # norm1 -> real vLLM MXFP8 to_qkv (online and INC), against the unfused [B, S, K] input.
+    torch.manual_seed(0)
+    K, N = 5120, 1024
+    layer, method = make_real_mxfp8_linear(kind, torch.randn(N, K, dtype=torch.bfloat16, device="xpu") / K**0.5)
+    if fan.get_input_quant_key(layer) != fan.kMxfp8Dynamic:
+        pytest.skip("this vLLM does not expose the MXFP8 input quant key on the linear")
+    if not fan._LN_MXFP8:
+        pytest.skip("vllm-xpu-kernels layer_norm / per_token_group_fp8_quant not present")
+    x = torch.randn(2, 257, K, device="xpu", dtype=torch.bfloat16)
+    weight = 1 + 0.1 * torch.randn(K, device="xpu", dtype=torch.bfloat16)
+    shift = 0.1 * torch.randn(K, device="xpu", dtype=torch.bfloat16)
+    assert fan.can_fuse_layernorm_quant(layer, x, weight, shift)
+    qa = fan.fused_layernorm_quant(layer, x, weight, shift, 1e-6)
+    out = method.apply(layer, qa)
+    normed = torch.nn.functional.layer_norm(x, (K,), weight, shift, 1e-6)
+    ref = method.apply(layer, normed)
+    assert out.shape == ref.shape == (2, 257, N)
+    torch.testing.assert_close(out.float(), ref.float(), rtol=0.05, atol=0.05)

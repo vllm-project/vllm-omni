@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks
+from tests.helpers.mxfp8_real_linear import METHODS, make_real_mxfp8_linear
 from vllm_omni.diffusion.layers import fused_gelu_quant as fgq
 from vllm_omni.platforms import current_omni_platform
 
@@ -75,3 +76,41 @@ def test_fused_gelu_quant_cold_fullgraph_compile():
     got = _dequant(data, scale, False)
     blockmax = ref.abs().view(ref.shape[0], -1, 32).amax(-1, keepdim=True).expand(-1, -1, 32).reshape(ref.shape)
     assert ((got - ref).abs() <= blockmax / 16 + 1e-6).all()
+
+
+def _real_linear(kind):
+    torch.manual_seed(0)
+    weight = torch.randn(1024, 13824, dtype=torch.bfloat16, device="xpu") / 13824**0.5
+    return make_real_mxfp8_linear(kind, weight)
+
+
+@pytest.mark.parametrize("kind", METHODS)
+def test_real_linear_receives_quantized_activation(kind):
+    # Producer -> real vLLM MXFP8 linear (online and INC). Needs a kernel that takes a
+    # QuantizedActivation (vllm#75209) and methods that expose its key (vllm#78645).
+    layer, method = _real_linear(kind)
+    if fgq.get_input_quant_key(layer) != fgq.kMxfp8Dynamic:
+        pytest.skip("this vLLM does not expose the MXFP8 input quant key on the linear")
+    if not fgq._FUSED_GELU_MXFP8:
+        pytest.skip("fused_gelu_mxfp8_quant op not present")
+    x = torch.randn(2, 257, 13824, dtype=torch.bfloat16, device="xpu")
+    qa = fgq.fused_gelu_quant(layer, x, "tanh")
+    assert not isinstance(qa, torch.Tensor)
+    out = method.apply(layer, qa)
+    ref = method.apply(layer, torch.nn.functional.gelu(x, approximate="tanh"))  # unfused [B, S, K]
+    assert out.shape == ref.shape == (2, 257, 1024)
+    torch.testing.assert_close(out.float(), ref.float(), rtol=0.05, atol=0.05)
+
+
+@pytest.mark.parametrize("kind", METHODS)
+def test_real_linear_without_quant_key_keeps_tensor_path(kind):
+    # Tensor-only kernels (or vLLM without the key): the producer returns the bf16 GELU and
+    # the linear quantizes it itself, exactly the unfused path.
+    layer, method = _real_linear(kind)
+    if fgq.get_input_quant_key(layer) is not None:
+        layer._input_quant_key = None  # what a tensor-only kernel publishes
+    x = torch.randn(2, 64, 13824, dtype=torch.bfloat16, device="xpu")
+    y = fgq.fused_gelu_quant(layer, x, "tanh")
+    assert isinstance(y, torch.Tensor)
+    torch.testing.assert_close(y, torch.nn.functional.gelu(x, approximate="tanh"))
+    assert method.apply(layer, y).shape == (2, 64, 1024)
