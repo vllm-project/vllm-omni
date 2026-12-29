@@ -91,11 +91,11 @@ _ROUTER_ROW_NAMES = ("router.weight", "router.expert_bias")
 
 
 def _optimized_kernels_enabled(x: torch.Tensor) -> bool:
-    """Use fused eager CUDA operations unless reference arithmetic is required."""
+    """Use fused eager CUDA / ROCm operations unless reference arithmetic is required."""
     return (
         x.is_cuda
         and not torch.compiler.is_compiling()
-        and current_omni_platform.is_cuda()
+        and (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
         and not execution_policy.deterministic()
     )
 
@@ -417,6 +417,12 @@ def _attention_block(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple
             # long grouped-query rows and is bitwise identical to auto splits.
             num_splits=1 if version == 3 else 0,
         )
+    if q.is_cuda and current_omni_platform.is_rocm():
+        from .layers.rocm.attention_ops import attention_with_lse
+
+        result = attention_with_lse(q, k, v, deterministic=execution_policy.deterministic())
+        if result is not None:
+            return result
     if _use_musa_kernels(q):
         from .layers.musa.attention_ops import attention_with_lse
 

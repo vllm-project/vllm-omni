@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""CUDA paths of the released MAGI-2 transformer."""
+"""Triton paths of the released MAGI-2 transformer, shared by CUDA and ROCm."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from vllm_omni.diffusion.models.magi2.weight_loading import load_fp8_bank
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
-_CUDA = {"cuda": ["B200", "H100", "H200", "L4"]}
+_CUDA = {"cuda": ["B200", "H100", "H200", "L4"], "rocm": "MI300"}
 _D_HEAD, _D_EXPERT, _HEADS, _EXPERTS, _TOP_K = 128, 256, 2, 8, 3
 
 
