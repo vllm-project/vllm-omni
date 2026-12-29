@@ -82,10 +82,11 @@ def _prepare_hift(hift, *, hift_fp16: bool):
             layer, "weight"
         ):
             parametrize.remove_parametrizations(layer, "weight", leave_parametrized=True)
+    model = deepcopy(hift) if hift_fp16 else copy(hift)
+    model.stft_window = model.stft_window.to(model.conv_pre.weight.device)
     if not hift_fp16:
-        return copy(hift)
+        return model
 
-    model = deepcopy(hift)
     for block in (
         model.conv_pre,
         model.ups,
@@ -106,7 +107,6 @@ def enable_causal_graphs(decoder, *, hift_fp16: bool = False) -> None:
     hop = model.istft_params["hop_len"]
     if (model.istft_params["n_fft"], hop) != (16, 4):
         raise ValueError("Expected MiniCPM-o 5.5 causal HiFT's 16-point transform and 4-sample hop")
-    model.stft_window = model.stft_window.to(decoder.device)
     model._istft = lambda magnitude, phase: _istft(magnitude.float(), phase.float(), model.stft_window, hop)
     decode = model.decode
     graphs = UnitGraphs("causal HiFT", 64)

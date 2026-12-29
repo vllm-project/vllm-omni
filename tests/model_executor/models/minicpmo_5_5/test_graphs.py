@@ -19,6 +19,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.mark.parametrize("fp16", [False, True])
 def test_causal_hift_materializes_filters_before_cast(fp16):
     hift = torch.nn.Module()
+    hift.stft_window = torch.hann_window(16)
     hift.conv_pre = torch.nn.utils.parametrizations.weight_norm(torch.nn.Conv1d(4, 4, 3))
     hift.conv_post = torch.nn.Conv1d(4, 2, 3)
     hift.ups = torch.nn.ModuleList([torch.nn.ConvTranspose1d(4, 4, 3)])
@@ -32,6 +33,7 @@ def test_causal_hift_materializes_filters_before_cast(fp16):
         pitch = hift.f0_predictor.weight.clone()
         prepared = _prepare_hift(hift, hift_fp16=fp16)
     assert not torch.nn.utils.parametrize.is_parametrized(prepared.conv_pre, "weight")
+    torch.testing.assert_close(prepared.stft_window, hift.stft_window, rtol=0, atol=0)
     dtype = torch.half if fp16 else torch.float32
     assert prepared.ups[0].weight.dtype == prepared.conv_post.bias.dtype == dtype
     torch.testing.assert_close(prepared.conv_pre.weight, original.to(dtype), atol=0, rtol=0)

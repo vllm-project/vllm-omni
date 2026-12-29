@@ -28,12 +28,29 @@ def test_causal_flow_replay_keeps_independent_histories():
     pytest.importorskip("vllm_ascend")
     from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
 
-    decoder = SimpleNamespace(flow=_Flow(), device=torch.device("npu"), float16=False)
+    hift = torch.nn.Module()
+    hift.conv_pre = torch.nn.utils.parametrizations.weight_norm(torch.nn.Conv1d(4, 4, 3)).to("npu")
+    hift.stft_window = torch.hann_window(16)
+    decoder = SimpleNamespace(
+        flow=_Flow(),
+        device=torch.device("npu"),
+        float16=False,
+        hift=hift,
+        bounded_vocoder=SimpleNamespace(block_frames=16),
+    )
     eager = decoder.flow
+    weight = hift.conv_pre.weight.detach().clone()
     runner = enable_causal_flow_graphs(decoder, 1)
+    prepared = decoder.bounded_vocoder.model
+    assert not torch.nn.utils.parametrize.is_parametrized(prepared.conv_pre, "weight")
+    torch.testing.assert_close(prepared.conv_pre.weight, weight, rtol=0, atol=0)
+    torch.testing.assert_close(prepared.stft_window, hift.stft_window.to("npu"), rtol=0, atol=0)
+    assert decoder.bounded_vocoder.block_frames == 16
     token = torch.ones(4, device=decoder.device)
     initial = {"history": token * 3, "tail": token * 5}
     with torch.inference_mode():
+        decoder.flow.inference_chunk(token, token, initial, last_chunk=True)
+        assert runner.stats == {"captures": 0, "hits": 0, "failed": 0}
         decoder.flow.inference_chunk(token, token, initial)
         first, saved = decoder.flow.inference_chunk(token, token * 2, initial)
         second, other = decoder.flow.inference_chunk(token * 7, token, initial)

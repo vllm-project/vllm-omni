@@ -731,6 +731,9 @@ set `additional_config.tts_silence_prefix` to `false` on that stage.
 On Ascend, a deployment with an NPU-capable StepAudio2 decoder can enable
 `additional_config.code2wav_enable_npu_graph` on stage 2 to replay the
 causal Flow model for non-final chunks. This option defaults to `false`.
+When enabled, the decoder also prepares frozen HiFT convolution weights
+and moves the analysis window to the NPU once at setup. HiFT still runs
+in eager mode with its original precision and block size.
 `additional_config.code2wav_max_npu_graphs` limits the number of captured
 shapes per worker (default 8). Set it to 0 to disable capture. Each graph
 retains device buffers for the input and history. Unseen shapes beyond the
