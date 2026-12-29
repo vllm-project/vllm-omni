@@ -50,6 +50,7 @@ def _flashinfer_quantization(config: object | None) -> str | None:
 
 
 def _transformer_quant_config(config: object | None) -> object | None:
+    """Resolve the transformer config, rejecting component maps that change the expert-only scope."""
     from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
     if isinstance(config, ComponentQuantizationConfig):
@@ -97,6 +98,7 @@ def offline_fp8_block128_enabled(config: object | None) -> bool:
 
 
 def _offline_experts(config: object | None) -> str | None:
+    """Return the serialized expert format or None. Reject unsupported row-wise FP8 settings."""
     if offline_fp8_block128_enabled(config):
         return "fp8"
     transformer = _transformer_quant_config(config)

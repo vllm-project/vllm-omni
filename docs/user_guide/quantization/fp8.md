@@ -97,6 +97,11 @@ Copy or link the unchanged `text_encoder/`, `turbo_vae/`, `vae/` and
 Use native CUDA W8A16 without a block size. FlashInfer W8A8 and MUSA
 Block-128 use different formats.
 
+With distributed layerwise offload, set `--dlo-no-use-allgather`. The
+ordinary loader validates and copies each rank's expert rows and scales to
+host memory. Budget RAM for those tensors. This path does not use direct
+checkpoint mmap for staging.
+
 ## Hardware Support
 
 | Device | Support |
