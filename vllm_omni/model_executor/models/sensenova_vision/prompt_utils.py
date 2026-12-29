@@ -103,8 +103,10 @@ def build_prompt(modality: str, text: str, images: list[Any] | None = None) -> d
         count = 1 if task.min_images == 1 else len(images)
         result["multi_modal_data"] = {key: images[0] if count == 1 else images}
 
-    if task.mode == "caption_generate":
-        # Caption decoding starts from a bare BOS, not an assistant turn.
+    plain_understanding = modality in {"img2text", "dense_detection"}
+    if plain_understanding or task.mode == "caption_generate":
+        # Upstream starts decoding from a bare BOS after the question's EOS.
+        # Chat roles can change detection counts or end img2text early.
         text = text.replace("<image>", "").strip()
         prompt = f"{_IM_START}{text}{_IM_END}{_IM_START}"
     elif task.defaults.think:
@@ -118,7 +120,10 @@ def build_prompt(modality: str, text: str, images: list[Any] | None = None) -> d
         prompt = f"{_IM_START}{text}{_IM_END}"
 
     if understanding:
-        result["prompt"] = f"{prompt}{_IM_END}\n{_IM_START}assistant\n"
+        if plain_understanding:
+            result["prompt"] = f"<|image_pad|>{prompt}"
+        else:
+            result["prompt"] = f"{prompt}{_IM_END}\n{_IM_START}assistant\n"
         result["modalities"] = ["text"]
     else:
         result["prompt"] = "<|fim_middle|>" * count + prompt

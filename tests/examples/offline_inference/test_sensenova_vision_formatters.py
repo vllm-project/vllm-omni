@@ -190,9 +190,11 @@ def test_text2text_scaffold():
     assert p["prompt"].endswith(f"{_IM_END}\n{_IM_START}assistant\n")
 
 
-def test_img2text_scaffold():
+@pytest.mark.parametrize("question", ["describe", "<image> describe "])
+def test_img2text_scaffold(question):
     img = Image.new("RGB", (32, 32))
-    p = build_prompt("img2text", "describe", [img])
+    p = build_prompt("img2text", question, [img])
+    assert p["prompt"] == f"{_IMAGE_PAD}{_IM_START}describe{_IM_END}{_IM_START}"
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (1, 0)
 
@@ -221,9 +223,8 @@ def test_official_text_drops_only_the_image_placeholder():
     # The detection scaffold carries the FULL official <p>/<bbox> template.
     img = Image.new("RGB", (32, 32))
     p = build_prompt("dense_detection", official_det, [img])
-    assert "<image>" not in p["prompt"]
-    assert "in <bbox> format.<|im_end|>" in p["prompt"]
-    assert "<p>bird</p>, <p>boat</p>" in p["prompt"]
+    question = official_det.removeprefix("<image> ")
+    assert p["prompt"] == f"{_IMAGE_PAD}{_IM_START}{question}{_IM_END}{_IM_START}"
 
 
 def test_official_seg_template_passes_through_verbatim():
@@ -307,7 +308,10 @@ def test_client_task_contract(mocker, modality, mode, count, output, budget):
     assert payload["max_tokens"] == budget
     content = payload["messages"][0]["content"]
     assert len(content) == count + 1
-    if output == "text":
+    if modality in {"img2text", "dense_detection"}:
+        assert content[0]["text"] == "test"
+        assert offline["prompt"] == "<|image_pad|><|im_start|>test<|im_end|><|im_start|>"
+    elif output == "text":
         assert content[0]["text"] == "test"
         assert (
             offline["prompt"]
@@ -439,9 +443,10 @@ def test_think_img2img_keeps_conditioning_marker():
 # ---------------------------------------------------------------------------
 
 
-def test_processor_binds_single_image_understanding(tokenizer, info_ctx):
+@pytest.mark.parametrize("modality", ["img2text", "dense_detection"])
+def test_processor_binds_single_image_understanding(tokenizer, info_ctx, modality):
     img = Image.new("RGB", (64, 64))
-    p = build_prompt("img2text", "describe this image", [img])
+    p = build_prompt(modality, "describe this image", [img])
     _placeholders_bind_all_items(p, tokenizer, info_ctx)
 
 
