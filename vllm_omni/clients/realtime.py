@@ -49,7 +49,11 @@ try:
             return json.dumps(payload)
 
 except ImportError:  # lightweight standalone client
-    from json import dumps as json_dumps_text
+    import json as _stdlib_json
+
+    def json_dumps_text(payload: object) -> str:
+        return _stdlib_json.dumps(payload)
+
     from json import loads as json_loads
 
 _BACKEND_UNAVAILABLE_CODES = frozenset({"server_vad_unavailable", "semantic_vad_unavailable"})

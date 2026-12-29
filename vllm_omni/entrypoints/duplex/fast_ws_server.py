@@ -660,6 +660,7 @@ class FastWebSocketProtocol(asyncio.Protocol):
             if text is not None:
                 frame = _encode_server_frame(_OP_TEXT, text.encode("utf-8"))
             else:
+                assert data is not None
                 frame = _encode_server_frame(_OP_BINARY, bytes(data))
             self.transport.write(frame)
             return

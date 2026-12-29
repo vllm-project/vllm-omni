@@ -359,7 +359,7 @@ async def _serve_worker_socket(
             # A disconnected or stalled frontend must not keep the orchestrator
             # in loop teardown waiting for a transport flush.
             try:
-                async with asyncio.timeout(1):
+                async with asyncio.timeout(1):  # type: ignore[attr-defined]
                     await channel.writer.wait_closed()
             except TimeoutError:
                 channel.writer.transport.abort()
@@ -813,46 +813,46 @@ class _DirectDuplexProcessWorker(_DuplexProcessWorker):
                 )
                 self.buffers[session_id] = buffer
                 try:
-                    msg = OpenDuplexSessionMessage(
+                    open_msg = OpenDuplexSessionMessage(
                         control_id=uuid.uuid4().hex,
                         session_id=session_id,
                         session_config=config,
                         output_buffer=buffer,
                         trace_headers=capture_trace_headers(),
                     )
-                    result = await self._manager.execute_control_direct(msg, operation="open", timeout=timeout)
+                    result = await self._manager.execute_control_direct(open_msg, operation="open", timeout=timeout)
                     if not result.ok:
                         buffer.close()
                 except BaseException:
                     buffer.close()
                     raise
             elif operation == "close_session_async":
-                msg = CloseDuplexSessionMessage(
+                close_msg = CloseDuplexSessionMessage(
                     control_id=uuid.uuid4().hex,
                     session_id=args[0],
                     reason=kwargs.get("reason", "client_close"),
                 )
                 result = await self._manager.execute_control_direct(
-                    msg, operation="close", timeout=kwargs.get("timeout", 10.0)
+                    close_msg, operation="close", timeout=kwargs.get("timeout", 10.0)
                 )
             elif operation == "resume_session_async":
-                msg = ResumeDuplexSessionMessage(
+                resume_msg = ResumeDuplexSessionMessage(
                     control_id=kwargs.get("control_id") or uuid.uuid4().hex,
                     session_id=args[0],
                     expected_lease_generation=kwargs["expected_lease_generation"],
                 )
                 result = await self._manager.execute_control_direct(
-                    msg, operation="resume", timeout=kwargs.get("timeout", 10.0)
+                    resume_msg, operation="resume", timeout=kwargs.get("timeout", 10.0)
                 )
             elif operation == "touch_session_async":
-                msg = TouchDuplexSessionMessage(
+                touch_msg = TouchDuplexSessionMessage(
                     control_id=uuid.uuid4().hex,
                     session_id=args[0],
                     activity=kwargs["activity"],
                     expected_lease_generation=kwargs.get("expected_lease_generation"),
                 )
                 result = await self._manager.execute_control_direct(
-                    msg, operation="touch", timeout=kwargs.get("timeout", 10.0)
+                    touch_msg, operation="touch", timeout=kwargs.get("timeout", 10.0)
                 )
             elif operation == "check_health":
                 await self.runtime.check_health()
@@ -1066,7 +1066,7 @@ class ProcessDuplexEngineClient:
         try:
             # Lock.locked() is false during handoff to an older waiter. Always
             # acquire to preserve FIFO, even when put_nowait would succeed.
-            async with asyncio.timeout(30), self._send_lock:
+            async with asyncio.timeout(30), self._send_lock:  # type: ignore[attr-defined]
                 if self._channel is None:
                     assert self._start_task is not None
                     await asyncio.shield(self._start_task)
@@ -1095,7 +1095,7 @@ class ProcessDuplexEngineClient:
         try:
             await self._send((request_id, operation, args, kwargs))
             try:
-                async with asyncio.timeout(kwargs.get("timeout", 10)):
+                async with asyncio.timeout(kwargs.get("timeout", 10)):  # type: ignore[attr-defined]
                     return await future
             except TimeoutError as exc:
                 raise DuplexSessionError(f"{operation} IPC timeout", code="timeout", retryable=True) from exc

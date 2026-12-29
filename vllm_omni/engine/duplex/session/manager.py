@@ -511,7 +511,7 @@ class DuplexSessionManager:
             if task is not None:
                 task.add_done_callback(control_finished)
             try:
-                async with asyncio.timeout(timeout):
+                async with asyncio.timeout(timeout):  # type: ignore[attr-defined]
                     result = await future
             except TimeoutError as exc:
                 raise DuplexSessionError(

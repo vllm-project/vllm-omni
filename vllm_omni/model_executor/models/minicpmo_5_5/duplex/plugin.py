@@ -389,6 +389,18 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         opts, opts_full_dump, opts_sampling_dump = _parse_options_bundle(config, defaults)
         if config.extra_body.get("realtime_tools") and not opts.slot_protocol:
             raise DuplexRuntimeConfigError("Function calling requires the slot protocol")
+        if (
+            config.ref_audio is None
+            and "ref_audio" not in config.extra_body
+            and "tts_ref_audio" not in config.extra_body
+            and model_config is not None
+            and "audio" in self.deployment_capabilities(max_sessions=1).resolve_output_modalities(config.modalities)
+        ):
+            model_ref = getattr(model_config, "model", None)
+            if isinstance(model_ref, str) and model_ref:
+                uri = await _bundled_zh_ref(model_ref, self._bundled_zh_ref_cache, self._bundled_zh_ref_inflight)
+                if uri is not None:
+                    config = replace(config, ref_audio=uri)
         runtime = await super().prepare_runtime_config(config, model_config=model_config)
         return _apply_options(runtime, opts, full_dump=opts_full_dump, sampling_dump=opts_sampling_dump)
 

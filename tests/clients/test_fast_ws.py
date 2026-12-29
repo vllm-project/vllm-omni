@@ -154,7 +154,7 @@ async def _raw_peer(*, max_size=64, status=b"HTTP/1.1 101 Switching Protocols", 
     def connected(reader, writer):
         peer.set_result((reader, writer))
 
-    async with asyncio.timeout(5), await asyncio.start_server(connected, "127.0.0.1", 0) as server:
+    async with asyncio.timeout(5), await asyncio.start_server(connected, "127.0.0.1", 0) as server:  # type: ignore[attr-defined]
         url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
         task = asyncio.create_task(FastAsyncWebSocket.connect(url, max_size=max_size))
         reader, writer = await peer

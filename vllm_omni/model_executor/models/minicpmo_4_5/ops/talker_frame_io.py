@@ -44,7 +44,7 @@ def _upload_frame(
 def _upload_group(cursor, step_inputs, step_outputs):
     positions, slots, lengths = step_inputs
     out_positions, out_slots, out_lengths = step_outputs
-    with torch.cuda.device(positions.device):
+    with torch.accelerator.device_index(positions.device.index):
         _upload_frame[(positions.size(0),)](
             cursor,
             positions,
@@ -135,7 +135,7 @@ def collect_frame(
     """Store one frame in the original row/frame order; the cursor is unchanged."""
     if hidden.shape != hidden_frames[:, 0].shape or hidden.dtype != hidden_frames.dtype:
         raise ValueError("Talker hidden layout does not match the replay output buffer")
-    with torch.cuda.device(hidden.device):
+    with torch.accelerator.device_index(hidden.device.index):
         _collect_frame[(hidden.shape[0], triton.cdiv(hidden.shape[1], 256))](
             cursor,
             hidden,
@@ -236,7 +236,7 @@ def _select_frame_static_kernel(
 def _select_frame_static_group(frame: int, step_inputs, step_outputs) -> None:
     positions, slots, lengths = step_inputs
     out_positions, out_slots, out_lengths = step_outputs
-    with torch.cuda.device(positions.device):
+    with torch.accelerator.device_index(positions.device.index):
         _select_frame_static_kernel[(positions.size(0),)](
             positions,
             slots,
@@ -338,7 +338,7 @@ def _select_frame_and_embed_group(
     rows = int(positions.size(0))
     hidden_size = int(out_embeds.shape[1])
     block_d = 256
-    with torch.cuda.device(positions.device):
+    with torch.accelerator.device_index(positions.device.index):
         _select_frame_and_embed_kernel[(rows, triton.cdiv(hidden_size, block_d))](
             positions,
             slots,
@@ -447,7 +447,7 @@ def pack_unrolled_stops(stops: torch.Tensor, stop_out: torch.Tensor) -> bool:
     if int(stop_out.shape[0]) != total or total <= 0:
         return False
     block = 256
-    with torch.cuda.device(stops.device):
+    with torch.accelerator.device_index(stops.device.index):
         _pack_unrolled_stops_kernel[(triton.cdiv(total, block),)](
             stops,
             stop_out,
@@ -508,7 +508,7 @@ def pack_kstep_commit_i32(
     if total <= 0:
         return True
     block = 256
-    with torch.cuda.device(tokens.device):
+    with torch.accelerator.device_index(tokens.device.index):
         _pack_kstep_commit_i32_kernel[(triton.cdiv(total, block),)](
             tokens,
             emits,

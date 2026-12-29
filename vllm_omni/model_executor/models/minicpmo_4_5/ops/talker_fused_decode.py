@@ -648,7 +648,7 @@ class TalkerFusedDecodePlan:
             with torch.inference_mode(False):
                 out = torch.empty((self.rows, vocab), device=self.device, dtype=torch.float32)
             self._head_f32_bufs[vocab] = out
-        with torch.cuda.device(self.device):
+        with torch.accelerator.device_index(self.device.index):
             _smallm_dot_f32_out_kernel[(triton.cdiv(vocab, 64),)](
                 hidden,
                 weight,
@@ -667,7 +667,7 @@ class TalkerFusedDecodePlan:
         return out
 
     def forward(self, positions: torch.Tensor, inputs_embeds: torch.Tensor) -> torch.Tensor:
-        with torch.cuda.device(self.device):
+        with torch.accelerator.device_index(self.device.index):
             return self._forward_on_device(positions, inputs_embeds)
 
     def _forward_on_device(self, positions: torch.Tensor, inputs_embeds: torch.Tensor) -> torch.Tensor:

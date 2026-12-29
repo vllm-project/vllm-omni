@@ -95,7 +95,11 @@ def register_verified_f32_digest(
             if (_raw_bytes is not None and len(_raw_bytes) == numel * 4)
             else bytes(memoryview(tensor.detach().numpy()).cast("B"))
         )
-        wref = weakref.ref(tensor, lambda _r, oid=obj_id: _evict_verified_f32_digest(oid, _r))
+
+        def _on_tensor_gc(_ref: Any, oid: int = obj_id) -> None:
+            _evict_verified_f32_digest(oid, _ref)
+
+        wref = weakref.ref(tensor, _on_tensor_gc)
         owner = tensor if _owner is None else _owner
         owner_id = id(owner)
     except Exception:
@@ -109,7 +113,11 @@ def register_verified_f32_digest(
         owner_wref = _VERIFIED_F32_OWNER_WREFS.get(owner_id)
         if owner_wref is None or owner_wref() is not owner:
             try:
-                owner_wref = weakref.ref(owner, lambda _r, oid=owner_id: _evict_verified_f32_owner(oid, _r))
+
+                def _on_owner_gc(_ref: Any, oid: int = owner_id) -> None:
+                    _evict_verified_f32_owner(oid, _ref)
+
+                owner_wref = weakref.ref(owner, _on_owner_gc)
             except TypeError:
                 owner_wref = None
             if owner_wref is not None:
@@ -226,9 +234,10 @@ class SharedMemoryConnector(OmniConnectorBase):
         if lock is None:
             lock = self._atomic_digest_lock = threading.Lock()
         with lock:
-            cache = getattr(self, "_atomic_digest_cache", None)
+            cache: dict[str, str] | None = getattr(self, "_atomic_digest_cache", None)
             if cache is None:
-                cache = self._atomic_digest_cache = {}
+                cache = {}
+                self._atomic_digest_cache: dict[str, str] = cache
             digest = cache.get(key)
             if digest is None:
                 digest = hashlib.sha256(key.encode()).hexdigest()
@@ -250,10 +259,10 @@ class SharedMemoryConnector(OmniConnectorBase):
     def _shm_name(self, key: str) -> str:
         """Map a logical key to an OS segment name."""
         if self._atomic_dir:
-            base = getattr(self, "_atomic_basename", None)
+            base: str | None = getattr(self, "_atomic_basename", None)
             if base is None:
                 base = os.path.basename(self._atomic_dir)
-                self._atomic_basename = base
+                self._atomic_basename: str | None = base
             return f"{base}/{self.atomic_segment_digest(key)}"
         return key
 
@@ -326,9 +335,9 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._visibility_error: str | None = None
         self._publish_visibility()
         self._atomic_dir: str | None = None
-        self._atomic_basename: str | None = None
+        self._atomic_basename = None
         self._atomic_digest_lock = threading.Lock()
-        self._atomic_digest_cache: dict[str, str] = {}
+        self._atomic_digest_cache = {}
         self._blob_lock = threading.Lock()
         self._published_blobs: set[str] = set()
         self._blob_bytes_id_cache: OrderedDict[int, tuple[bytes, str]] = OrderedDict()
@@ -696,7 +705,7 @@ class SharedMemoryConnector(OmniConnectorBase):
         if is_struct:
             import msgspec
 
-            return msgspec.structs.replace(data, codes=msgspec.structs.replace(codes, ref=sentinel))
+            return msgspec.structs.replace(data, codes=msgspec.structs.replace(codes, ref=sentinel))  # type: ignore[type-var]
         new_codes = dict(codes)
         new_codes["ref"] = sentinel
         new_data = dict(data)

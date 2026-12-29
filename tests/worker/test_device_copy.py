@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from typing import Any
+
 import numpy as np
 import pytest
 import torch
@@ -179,7 +181,7 @@ def test_pinned_host_buffer_multi_slot_ring():
 def staging_events(monkeypatch):
     """Simulate independent stream completions without allocating on an accelerator."""
     sync_calls: list[int] = []
-    events = []
+    events: list[Any] = []
 
     class _FakeEvent:
         def __init__(self, device=None) -> None:

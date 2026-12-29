@@ -95,7 +95,7 @@ def test_fast_allocate_handles_num_decode_step_tokens_and_unknown_kwargs() -> No
     assert res is None
     assert fallback_calls == [1]
     with pytest.raises(TypeError, match="unknown_option"):
-        mgr.allocate_slots(req, 1, unknown_option=True)
+        mgr.allocate_slots(req, 1, unknown_option=True)  # type: ignore[call-arg]
 
 
 def test_same_float32_bytes_native_memoryview_semantics() -> None:

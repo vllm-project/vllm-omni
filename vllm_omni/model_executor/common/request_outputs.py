@@ -72,10 +72,10 @@ def coerce_int(value: object) -> int | None:
     if value is None:
         return None
     vtype = type(value)
-    if vtype is int:
-        return value
-    if vtype is bool:
+    if isinstance(value, bool):
         return int(value)
+    if isinstance(value, int):
+        return value
     if vtype in _NON_INT_CONTAINER_TYPES:
         return None
     if _is_plain_tensor(value):
@@ -90,12 +90,12 @@ def coerce_int(value: object) -> int | None:
             return raw if type(raw) is int else int(raw)
         except (AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError):
             return None
-    if vtype is float:
+    if isinstance(value, float):
         try:
             return int(value)
         except (TypeError, ValueError, OverflowError):
             return None
-    if vtype is str:
+    if isinstance(value, str):
         try:
             return int(value)
         except ValueError:
@@ -130,8 +130,7 @@ def coerce_int(value: object) -> int | None:
 def coerce_int_list(value: object) -> list[int]:
     if value is None:
         return []
-    vtype = type(value)
-    if vtype is list or vtype is tuple:
+    if isinstance(value, (list, tuple)) and type(value) in (list, tuple):
         if not value:
             return []
         if all(type(item) is int for item in value):

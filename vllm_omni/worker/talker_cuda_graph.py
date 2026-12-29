@@ -916,6 +916,7 @@ def begin_cuda_narrow_step(
     device = inputs_embeds.device
     replay_stream = torch.cuda.current_stream(device) if device.type == "cuda" else None
     aliases: dict[str, int] | None = None
+    key: tuple[Any, ...]
     if all_aliased:
         key = (
             rows,
@@ -1067,7 +1068,8 @@ def begin_cuda_narrow_step(
         narrow.step_positions.copy_(positions[: rows * frames].reshape(rows, frames))
         seq_offsets_cache = getattr(narrow, "_seq_offsets_cache", None)
         if seq_offsets_cache is None:
-            seq_offsets_cache = narrow._seq_offsets_cache = {}
+            seq_offsets_cache = {}
+            narrow._seq_offsets_cache = seq_offsets_cache  # type: ignore[union-attr]
         bindings = narrow._unique_step_bindings
         if bindings is not None:
             for name, item, slots, seq_lens in bindings:
@@ -1159,7 +1161,7 @@ def _precapture_request_state(owner: Any) -> Iterator[None]:
             workspace._bound_parameters = ()
         # Publish scratch storage only after the entire sweep succeeds.
         for name in ("_cuda_kstep_workspaces", "_cuda_kstep_generator_cache"):
-            previous = saved.pop(name)
+            previous: Any = saved.pop(name)
             if previous is not missing:
                 previous.update(getattr(owner, name))
                 setattr(owner, name, previous)

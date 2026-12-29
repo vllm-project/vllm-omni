@@ -58,7 +58,7 @@ async def _start_uvicorn(app, *, max_size: int = 16 * 1024 * 1024):
     )
     server = uvicorn.Server(cfg)
     task = asyncio.create_task(server.serve())
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(5):  # type: ignore[attr-defined]
         while not server.started:
             if task.done():
                 await task
@@ -183,7 +183,7 @@ async def test_fast_ws_server_protocol_errors_and_max_size():
         ]:
             reader, writer = await asyncio.open_connection("127.0.0.1", port)
             try:
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(5):  # type: ignore[attr-defined]
                     writer.write(_upgrade_request())
                     await reader.readuntil(b"\r\n\r\n")
                     writer.write(frame)
@@ -252,7 +252,7 @@ async def _protocol_connection(app, **options):
     transport, _ = await asyncio.get_running_loop().create_connection(lambda: protocol, sock=server)
     reader, writer = await asyncio.open_connection(sock=peer)
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(5):  # type: ignore[attr-defined]
             assert protocol in state.connections
             yield protocol, reader, writer
     finally:
@@ -425,8 +425,8 @@ async def test_fast_ws_server_local_close_waits_for_peer_and_resumes_reads():
 @pytest.mark.parametrize("shutdown", [False, True])
 async def test_fast_ws_server_disconnect_wakes_paused_send(shutdown):
     blocked = asyncio.Event()
-    errors = []
-    events = []
+    errors: list[Exception] = []
+    events: list[dict[str, object]] = []
 
     async def app(scope, receive, send):
         await receive()
@@ -598,7 +598,7 @@ async def test_fast_ws_server_length_boundaries(size):
 def test_duplex_ws_selection():
     from vllm_omni.entrypoints.openai.api_server import _configure_duplex_ws
 
-    options = {}
+    options: dict[str, object] = {}
     _configure_duplex_ws(options)
     assert options == {"ws_per_message_deflate": False, "ws": FastWebSocketProtocol}
     for explicit in (None, "auto", "wsproto"):
@@ -786,9 +786,9 @@ async def test_manager_sampling_params_cache_isolation():
     assert calls == 7
     s1.replace_runtime_config({"temp": 0.5})
     assert mgr.sampling_params_for(s1)[0].temperature == 0.5
-    for value in (float("nan"), {1, 2}, object()):
+    for uncached_value in (float("nan"), {1, 2}, object()):
         session = make_session("uncached", 0.5)
-        session.replace_runtime_config({"temp": 0.5, "extra": value})
+        session.replace_runtime_config({"temp": 0.5, "extra": uncached_value})
         mgr.sampling_params_for(session)
         assert session._cached_sampling_params is None
     for i in range(40):

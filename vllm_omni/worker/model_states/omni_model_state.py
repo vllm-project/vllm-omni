@@ -372,9 +372,10 @@ class OmniModelState(DefaultModelState):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         self._mm_inputs_embeds_refreshed_key = None
         is_duplex_dp = self._is_duplex_data_plane_request(new_req_data)
+        rope_state_cur: Any = getattr(self, "rope_state", None)
         skip_rope_init = (
             is_duplex_dp
-            and self.rope_state is not None
+            and rope_state_cur is not None
             and getattr(self.model, "uses_canvas_positions_for_duplex", False) is True
             and not new_req_data.mm_features
             and self.vllm_config.kv_transfer_config is None
@@ -382,7 +383,7 @@ class OmniModelState(DefaultModelState):
         if skip_rope_init:
             # Keep the Mamba and prompt-embedding admission hooks in the MRO.
             # run_preprocess supplies Canvas positions or a sequential error slice.
-            rope_state = self.rope_state
+            rope_state = rope_state_cur
             self.rope_state = None
             try:
                 self._super_add_request(req_index, new_req_data)

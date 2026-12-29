@@ -93,6 +93,7 @@ CHECK_IMPORTS = {
             "vllm_omni/model_executor/models/minicpmo_4_5/duplex/stage0.py",
             "vllm_omni/model_executor/models/personaplex/duplex/input.py",
             "vllm_omni/model_executor/models/personaplex/duplex/runtime_extension.py",
+            "vllm_omni/utils/base64_utils.py",
             "vllm_omni/model_executor/models/personaplex/duplex/stage0.py",
             "vllm_omni/model_executor/models/indextts2/tokenizer_v2_5.py",
             "vllm_omni/model_executor/models/qwen3_tts/prompt_embeds_builder.py",

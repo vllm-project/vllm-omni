@@ -1063,7 +1063,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             else set()
         )
         chunk_commits = getattr(self, "_pending_chunk_commits", [])
-        resume_chunk_receivers = getattr(self, "_resume_chunk_receivers", set())
+        resume_chunk_receivers: set[str] = getattr(self, "_resume_chunk_receivers", set())
         if base_data is None:
             dst["finished_requests_needing_kv_transfer"] = finished_requests_needing_kv_transfer or {}
             dst["pending_input_registrations"] = pending_input_registrations

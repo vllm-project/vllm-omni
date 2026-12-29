@@ -348,7 +348,7 @@ class DuplexSessionRunner:
         # continue_output). A real submission clears it.
         self._deferred_silence: _DeferredSilenceContinuation | None = None
         self._silence_defer_generation = 0
-        self._silence_commit_waiters: dict[asyncio.Timeout, _SilenceAnchor] = {}
+        self._silence_commit_waiters: dict[asyncio.Timeout, _SilenceAnchor] = {}  # type: ignore[name-defined]
         self._silence_jitter_bypassed_anchor: _SilenceAnchor | None = None
         self._worker: asyncio.Task[None] | None = None
         self._worker_stopped = False
@@ -3066,7 +3066,7 @@ class DuplexSessionRunner:
         )
         if delay > 0 and owner is not None and current is None:
             # Reschedule only this sleep. The context preserves external task cancellation.
-            timer = asyncio.timeout(None)
+            timer = asyncio.timeout(None)  # type: ignore[attr-defined]
             try:
                 async with timer:
                     self._silence_commit_waiters[timer] = owner

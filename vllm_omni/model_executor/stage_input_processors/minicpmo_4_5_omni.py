@@ -187,16 +187,17 @@ def _pack_native_runtime_ref_audio(data_plane_metadata) -> tuple[bytes, int] | N
         except (TypeError, ValueError):
             sample_rate = -1
         if sample_rate > 0:
-            key = (
+            key: str | bytes = (
                 audio_data
                 if len(audio_data) <= _NATIVE_REF_AUDIO_MAX_KEY_CHARS
                 else hashlib.sha256(audio_data.encode("utf-8")).digest()
             )
-            cache_key = (len(audio_data), key, sample_rate)
+            resolved_key: tuple[int, str | bytes, int] = (len(audio_data), key, sample_rate)
+            cache_key = resolved_key
             with _NATIVE_REF_AUDIO_PACK_CACHE_LOCK:
-                cached = _NATIVE_REF_AUDIO_PACK_CACHE.get(cache_key)
+                cached = _NATIVE_REF_AUDIO_PACK_CACHE.get(resolved_key)
                 if cached is not None:
-                    _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(cache_key)
+                    _NATIVE_REF_AUDIO_PACK_CACHE.move_to_end(resolved_key)
                     return cached
     ref_audio = _extract_native_runtime_ref_audio(data_plane_metadata)
     if ref_audio is None:
@@ -1808,7 +1809,7 @@ def llm2tts(
                 out_start = None
             if out_start is not None:
                 out_end = len(out_ids)
-                control_rows = []
+                control_rows: list[Any] = []
                 for idx_t in range(out_start, len(out_ids)):
                     token_id = out_ids[idx_t]
                     if token_id not in tts_end_ids:

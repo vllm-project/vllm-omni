@@ -50,7 +50,7 @@ class _PinnedInt64Ring:
             dst.shape != (n_rows, n_cols) or dst.dtype != torch.int64 or dst.device != device or not dst.is_contiguous()
         ):
             raise ValueError(f"dst must be contiguous CUDA int64 with shape {(n_rows, n_cols)} on {device}")
-        with torch.cuda.device(device):
+        with torch.accelerator.device_index(device.index):
             stream = torch.cuda.current_stream()
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Pinned RNG state staging must run outside CUDA graph capture")
@@ -61,7 +61,7 @@ class _PinnedInt64Ring:
             if event is not None:
                 event.synchronize()
             else:
-                with torch.cuda.device(device):
+                with torch.accelerator.device_index(device.index):
                     event = torch.cuda.Event()
                 self._done[slot] = event
             buf = self._host[slot]
@@ -228,7 +228,7 @@ def fill_exponential_rows(out: torch.Tensor, generators: list, rows: list[int] |
     table = [seeds, offsets] if rows is None else [seeds, offsets, list(rows)]
     state = _get_rng_pinned_ring(device).copy_rows_to(table, device)
     block = 1024
-    with torch.cuda.device(dev_idx):
+    with torch.accelerator.device_index(dev_idx):
         _generator_exponential_kernel[(len(generators), triton.cdiv(numel, block))](
             out,
             state[2] if rows is not None else state[0],
@@ -295,7 +295,7 @@ def fill_exponential_steps(out: torch.Tensor, generators: tuple[torch.Generator,
     state = _get_rng_pinned_ring(out.device).copy_rows_to((seeds, offsets), out.device)
     block = 1024
     dev_idx = out.device.index if out.device.index is not None else torch.accelerator.current_device_index()
-    with torch.cuda.device(dev_idx):
+    with torch.accelerator.device_index(dev_idx):
         _generator_exponential_kernel[(rows, triton.cdiv(vocab, block), steps)](
             out,
             state[0],

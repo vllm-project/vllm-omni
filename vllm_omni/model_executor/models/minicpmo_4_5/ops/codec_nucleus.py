@@ -58,7 +58,7 @@ def filter_codec_nucleus(logits: torch.Tensor, k: int, p: float) -> torch.Tensor
     invalid = torch.empty(rows, device=logits.device, dtype=torch.bool)
     block = triton.next_power_of_2(vocab)
     top_width = min(block, max(32, triton.next_power_of_2(k)))
-    with torch.cuda.device(logits.device):
+    with torch.accelerator.device_index(logits.device.index):
         _build_sorted_logits[(rows,)](logits, thresholds, ordered, invalid, vocab, k, block, top_width, num_warps=8)
         cumulative = ordered.softmax(-1).cumsum(-1)
         _mask_nucleus[(rows,)](logits, thresholds, ordered, cumulative, invalid, 1.0 - p, vocab, block, num_warps=8)
@@ -84,7 +84,7 @@ def draw_frame_noise(probabilities: torch.Tensor, noise: torch.Tensor, cursor: t
         raise ValueError("draw_frame_noise requires contiguous tensors")
     rows, vocab = probabilities.shape
     output = torch.empty(rows, device=probabilities.device, dtype=torch.long)
-    with torch.cuda.device(probabilities.device):
+    with torch.accelerator.device_index(probabilities.device.index):
         _draw_frame_noise[(rows,)](
             probabilities, noise, cursor, output, vocab, triton.next_power_of_2(vocab), num_warps=8
         )
@@ -217,7 +217,7 @@ def fused_nucleus_philox_draw(
     seeds = rng_state[0]
     offsets = rng_state[1]
     cursor_arg = cursor if cursor is not None else seeds
-    with torch.cuda.device(logits.device):
+    with torch.accelerator.device_index(logits.device.index):
         _fused_nucleus_philox_draw_kernel[(rows,)](
             logits,
             seeds,
@@ -339,7 +339,7 @@ def fused_softmax_philox_draw(
     offsets = rng_state[1]
     cursor_arg = cursor if cursor is not None else seeds
     best_arg = out_best if out_best is not None else logits
-    with torch.cuda.device(logits.device):
+    with torch.accelerator.device_index(logits.device.index):
         _fused_softmax_philox_draw_kernel[(rows,)](
             logits,
             seeds,

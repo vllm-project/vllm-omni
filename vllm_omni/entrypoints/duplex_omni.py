@@ -34,6 +34,7 @@ from functools import partial
 from typing import Any
 from uuid import uuid4
 
+import msgspec
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 
@@ -609,10 +610,15 @@ class DuplexOmni(AsyncOmni):
         finally:
             fence.disarm()
 
-    async def update_weights(self, update_info: dict) -> None:
+    async def update_weights(
+        self,
+        request: Any = msgspec.UNSET,
+        *,
+        update_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
         """Send one weight chunk behind the fence; a failure marks the fence dirty."""
         with self._weight_write("update_weights"):
-            await super().update_weights(update_info)
+            await super().update_weights(request, update_info=update_info)
 
     async def finish_weight_update(
         self, weight_version: str | None = None, update_id: str | None = None

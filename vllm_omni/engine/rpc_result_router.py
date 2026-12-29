@@ -195,7 +195,7 @@ class CorrelatedRpcClient:
         waiter = self._router.register_future(key, loop)
         future = waiter[1]
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout):  # type: ignore[attr-defined]
                 while not future.done():
                     try:
                         self._request_queue.put_nowait(message)

@@ -423,7 +423,7 @@ def _sample_cuda(probabilities: torch.Tensor, generator: torch.Generator | None)
         output = torch.empty(1, dtype=torch.long, device=probabilities.device)
         valid = torch.empty(1, dtype=torch.bool, device=probabilities.device)
         width = probabilities.shape[1]
-        with torch.cuda.device(probabilities.device):
+        with torch.accelerator.device_index(probabilities.device.index):
             _validate_argmax[(1,)](probabilities, ratios, output, valid, width, triton.next_power_of_2(width))
         torch._assert_async(valid, "probability tensor contains inf, nan or a negative value, or has zero mass")
         return output
@@ -620,7 +620,7 @@ class TalkerCudaKStepState:
         return {name: value for name, value in vars(self).items() if isinstance(value, torch.Tensor)}
 
     def _launch_native_prelude(self, logits: torch.Tensor, eos_token_id: int) -> torch.Tensor:
-        with torch.cuda.device(logits.device):
+        with torch.accelerator.device_index(logits.device.index):
             _cuda_codec_prelude_kernel[(self.history.shape[0], triton.cdiv(VOCAB_SIZE, _PRELUDE_BLOCK))](
                 logits,
                 self.history,
@@ -856,7 +856,7 @@ class TalkerCudaKStepState:
             and torch.version.hip is None
             and sampled.is_contiguous()
         ):
-            with torch.cuda.device(sampled.device):
+            with torch.accelerator.device_index(sampled.device.index):
                 _advance_codec_frame[(sampled.numel(),)](
                     sampled,
                     self.history,
@@ -1045,7 +1045,7 @@ def sample_kstep_controls_cuda(
     num_rejected = torch.empty((num_reqs,), dtype=seq_lens.dtype, device=device)
     block = triton.next_power_of_2(width)
     try:
-        with torch.cuda.device(device):
+        with torch.accelerator.device_index(device.index):
             _cuda_sample_kstep_controls_kernel[(num_reqs,)](
                 logits,
                 logits.stride(0),
@@ -1334,7 +1334,7 @@ def _cuda_censor_rep_pen_temp_fused(
     out = torch.empty_like(logits)
     grid = (batch, triton.cdiv(vocab, _PRELUDE_BLOCK))
     try:
-        with torch.cuda.device(logits.device):
+        with torch.accelerator.device_index(logits.device.index):
             _cuda_censor_rep_pen_temp_kernel[grid](
                 logits,
                 state.history,
@@ -1396,7 +1396,7 @@ def _cuda_codec_state_advance_fused(
     fin_out = torch.empty_like(state.finished)
     emit_out = torch.empty_like(state.finished)
     try:
-        with torch.cuda.device(sampled.device):
+        with torch.accelerator.device_index(sampled.device.index):
             _cuda_codec_state_advance_kernel[(1,)](
                 state.history,
                 state.history_len,

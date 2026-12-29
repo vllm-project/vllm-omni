@@ -903,7 +903,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             if prewarm_audio_slabs:
                 self._d2h_slab_ring.prewarm(2097152, torch.float32)
                 self._d2h_finite_ring.prewarm(64, torch.bool)
-            with torch.cuda.device(self.device), self._copy_event_pool_lock:
+            with torch.accelerator.device_index(self.device.index), self._copy_event_pool_lock:
                 while len(self._copy_event_pool) < 8:
                     self._copy_event_pool.append(torch.cuda.Event(blocking=True))
         torch.accelerator.synchronize()

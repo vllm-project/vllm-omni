@@ -95,9 +95,9 @@ def test_fp32_staged_histories_match_per_layer_bitwise(monkeypatch):
 
     monkeypatch.setattr(dit_fused, "update_layer_cnn_caches", record_update)
     # A list keeps the per-layer implementation used before FP32 staging.
-    expected = _run(blocks_forward_chunk_fused, estimator, **settings)
+    expected = _run(blocks_forward_chunk_fused, estimator, **settings)  # type: ignore[arg-type]
     assert not updates
-    actual = _run(stacked, estimator, **settings)
+    actual = _run(stacked, estimator, **settings)  # type: ignore[arg-type]
     assert updates == [(torch.float32, torch.float32)]
     for want, got in zip(expected, actual, strict=True):
         assert torch.equal(got.contiguous().view(torch.uint8), want.contiguous().view(torch.uint8))

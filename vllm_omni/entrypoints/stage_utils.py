@@ -63,7 +63,7 @@ def resolve_stage_physical_devices(
     device_list = _parse_device_list(devices)
     env_var = current_omni_platform.device_control_env_var
     visible_devices = os.environ.get(env_var) if visible_baseline is _LIVE_DEVICE_ENV else visible_baseline
-    if visible_devices is not None:
+    if isinstance(visible_devices, (str, int)):
         visible_device_list = _parse_device_list(visible_devices)
         device_list = _map_device_list(stage_id, device_list, visible_device_list)
     return ",".join(device_list)

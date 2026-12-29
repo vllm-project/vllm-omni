@@ -2325,9 +2325,10 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                         if stop_event is not None and stop_event.is_set():
                             raise RuntimeError("Connector stopped before enqueue")
                         req_ids = [self._register_external_req_id(request)[1] for request, _ in prepared]
-                        in_flight = getattr(self, "_inline_in_flight_reqs", None)
+                        in_flight: set[str] | None = getattr(self, "_inline_in_flight_reqs", None)
                         if in_flight is None:
-                            in_flight = self._inline_in_flight_reqs = set()
+                            in_flight = set()
+                            self._inline_in_flight_reqs = in_flight
                         if all(
                             self._pending_save_counts.get(req_id, 0) == 0 and req_id not in in_flight
                             for req_id in req_ids

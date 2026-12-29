@@ -510,7 +510,7 @@ def _gather_o_transpose_kernel(
     out_ptr,
     ob: tl.constexpr,
     oh: tl.constexpr,
-    ot: tl.constexpr,
+    o_t: tl.constexpr,
     od: tl.constexpr,
     heads: tl.constexpr,
     nq: tl.constexpr,
@@ -533,7 +533,7 @@ def _gather_o_transpose_kernel(
     if has_valid_q:
         vq = tl.load(valid_q_ptr + b) if valid_q_1d else tl.load(valid_q_ptr + b * nq + t)
         read_mask = mask & (vq != 0)
-    val = tl.load(o_src_ptr + src_b * ob + hs * oh + t * ot + ds * od, read_mask, 0.0)
+    val = tl.load(o_src_ptr + src_b * ob + hs * oh + t * o_t + ds * od, read_mask, 0.0)
     tl.store(out_ptr + ((b * nq + t) * heads + hs) * dim + ds, val, mask)
 
 

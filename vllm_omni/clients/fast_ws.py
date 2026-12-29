@@ -53,7 +53,7 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
     """Release the transport even on handshake failure, timeout, EOF, or cancellation."""
     writer.close()
     try:
-        async with asyncio.timeout(_CLOSE_TIMEOUT):
+        async with asyncio.timeout(_CLOSE_TIMEOUT):  # type: ignore[attr-defined]
             await writer.wait_closed()
     except (OSError, TimeoutError, asyncio.CancelledError) as exc:
         writer.transport.abort()
@@ -101,7 +101,7 @@ class FastAsyncWebSocket:
             if name.lower() != "host":
                 request.headers[name] = value
         req = request.serialize()
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(10):  # type: ignore[attr-defined]
             reader, writer = await asyncio.open_connection(uri.host, uri.port)
             try:
                 sock = writer.get_extra_info("socket")
@@ -176,7 +176,7 @@ class FastAsyncWebSocket:
     async def _fail(self, code: int) -> None:
         try:
             with suppress(ConnectionClosed, TimeoutError):
-                async with asyncio.timeout(_CLOSE_TIMEOUT):
+                async with asyncio.timeout(_CLOSE_TIMEOUT):  # type: ignore[attr-defined]
                     await self._send_close(struct.pack("!H", code))
         finally:
             await self._shutdown()
@@ -222,7 +222,7 @@ class FastAsyncWebSocket:
                     if self._sent is not None:
                         self._received_first = False
                     try:
-                        async with asyncio.timeout(_CLOSE_TIMEOUT):
+                        async with asyncio.timeout(_CLOSE_TIMEOUT):  # type: ignore[attr-defined]
                             await self._send_close(payload)
                     finally:
                         await self._shutdown()
@@ -267,7 +267,7 @@ class FastAsyncWebSocket:
         """Send Close once and let an active reader finish the bounded handshake."""
         try:
             with suppress(ConnectionClosed, TimeoutError):
-                async with asyncio.timeout(_CLOSE_TIMEOUT):
+                async with asyncio.timeout(_CLOSE_TIMEOUT):  # type: ignore[attr-defined]
                     await self._send_close(struct.pack("!H", 1000))
                     while not self._closed:
                         await self.recv()

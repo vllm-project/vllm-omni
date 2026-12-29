@@ -206,7 +206,7 @@ if HAS_TRITON:
         pw_ptr,
         pb_ptr,
         down_ptr,
-        pn_out_ptr,
+        prenorm_out_ptr,
         x_stride_n,
         x_stride_l,
         x_stride_d,
@@ -252,19 +252,19 @@ if HAS_TRITON:
 
         w0 = tl.load(pw_ptr + 0 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
         b0 = tl.load(pb_ptr + 0 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(pn_out_ptr + base + 0 * d_dim + offs, (d0 * inv * w0 + b0).to(r0.dtype), mask=mask)
+        tl.store(prenorm_out_ptr + base + 0 * d_dim + offs, (d0 * inv * w0 + b0).to(r0.dtype), mask=mask)
 
         w1 = tl.load(pw_ptr + 1 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
         b1 = tl.load(pb_ptr + 1 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(pn_out_ptr + base + 1 * d_dim + offs, (d1 * inv * w1 + b1).to(r0.dtype), mask=mask)
+        tl.store(prenorm_out_ptr + base + 1 * d_dim + offs, (d1 * inv * w1 + b1).to(r0.dtype), mask=mask)
 
         w2 = tl.load(pw_ptr + 2 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
         b2 = tl.load(pb_ptr + 2 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(pn_out_ptr + base + 2 * d_dim + offs, (d2 * inv * w2 + b2).to(r0.dtype), mask=mask)
+        tl.store(prenorm_out_ptr + base + 2 * d_dim + offs, (d2 * inv * w2 + b2).to(r0.dtype), mask=mask)
 
         w3 = tl.load(pw_ptr + 3 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
         b3 = tl.load(pb_ptr + 3 * d_dim + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(pn_out_ptr + base + 3 * d_dim + offs, (d3 * inv * w3 + b3).to(r0.dtype), mask=mask)
+        tl.store(prenorm_out_ptr + base + 3 * d_dim + offs, (d3 * inv * w3 + b3).to(r0.dtype), mask=mask)
 
     @triton.jit
     def _fused_add_layernorm_kernel(
@@ -500,7 +500,7 @@ def fused_vit_merger_uniform(
             return None
 
         down_res = torch.empty((n_win, dim), device=device, dtype=dtype)
-        pn_out = torch.empty((n_win, 4 * dim), device=device, dtype=dtype)
+        prenorm_out = torch.empty((n_win, 4 * dim), device=device, dtype=dtype)
         x_sn, x_sl, x_sd = x.stride()
         _win4_res_mean_prenorm_kernel[(n_win,)](
             res_win,
@@ -508,7 +508,7 @@ def fused_vit_merger_uniform(
             pre_norm.weight,
             pre_norm.bias,
             down_res,
-            pn_out,
+            prenorm_out,
             x_sn,
             x_sl,
             x_sd,
@@ -520,10 +520,10 @@ def fused_vit_merger_uniform(
         del res_win, x
 
         if act.approximate == "tanh":
-            h1 = torch._addmm_activation(linear_1.bias, pn_out, linear_1.weight.t(), use_gelu=True)
+            h1 = torch._addmm_activation(linear_1.bias, prenorm_out, linear_1.weight.t(), use_gelu=True)
         else:
-            h1 = act(linear_1(pn_out))
-        del pn_out
+            h1 = act(linear_1(prenorm_out))
+        del prenorm_out
         y = linear_2(h1)
         del h1
         return (y + down_res).view(batch_size, nh * nw, dim)

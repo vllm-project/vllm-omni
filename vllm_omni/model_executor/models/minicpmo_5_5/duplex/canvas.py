@@ -12,15 +12,15 @@ from vllm_omni.utils.device_copy import PinnedHostBuffer, get_canvas_pinned_buff
 from .geometry import merged_grid
 
 _CANVAS_PINNED_MIN_ELEMENTS = 3 * 8192
-_CANVAS_ARANGE_RAMP = torch.arange(65536, dtype=torch.long)
+_CANVAS_INDEX_RAMP = torch.arange(65536, dtype=torch.long)
 _CANVAS_GRID_OFFSET_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 _CANVAS_LAYOUT_CACHE: dict[tuple[int, tuple[tuple[int, int, int, int], ...]], tuple[torch.Tensor, int]] = {}
 
 
 def _canvas_arange(start: int, length: int) -> torch.Tensor:
     end = start + length
-    if 0 <= start and end <= _CANVAS_ARANGE_RAMP.numel():
-        return _CANVAS_ARANGE_RAMP[start:end]
+    if 0 <= start and end <= _CANVAS_INDEX_RAMP.numel():
+        return _CANVAS_INDEX_RAMP[start:end]
     return torch.arange(start, end, dtype=torch.long)
 
 

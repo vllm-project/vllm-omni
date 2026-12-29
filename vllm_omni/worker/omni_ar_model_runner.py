@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import UserList
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -138,6 +138,7 @@ def _has_device_tensor(value: Any) -> bool:
     """Detect leaves needing a device snapshot, including registered pytrees."""
     if isinstance(value, torch.Tensor):
         return value.device.type != "cpu"
+    items: Iterable[Any]
     if isinstance(value, dict):
         items = value.values()
     elif isinstance(value, (list, tuple, UserList)):

@@ -102,7 +102,7 @@ def test_configure_streaming_processor_skips_discarded_mel_clone() -> None:
     class MiniCPMOProcessor:
         def __init__(self) -> None:
             self.audio_processor = _FakeAudioProc()
-            self._streaming_mel_processor = _SentinelMel()
+            self._streaming_mel_processor: Any = _SentinelMel()
             self.reset_calls = 0
 
         def set_streaming_mode(self, **_kwargs) -> None:
