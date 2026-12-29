@@ -4102,6 +4102,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
                 pinned_h2d=getattr(config, "duplex_audio_encoder_pinned_h2d", False) is True,
                 isolated_pool=getattr(config, "duplex_overlap_encoders", False) is True,
                 cache_silent_start=getattr(config, "duplex_cache_silent_start", False) is True,
+                capture_chunk0=True,
             )
             wrapper.capture()
         except Exception:

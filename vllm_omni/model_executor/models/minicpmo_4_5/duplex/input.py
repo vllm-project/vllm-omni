@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import base64
 import binascii
 from dataclasses import dataclass
 
@@ -15,6 +14,23 @@ from vllm_omni.engine.duplex.pcm_reservation import (
     rollback_ordered_reservation,
 )
 from vllm_omni.engine.duplex.plugin import PcmAppendBuffer, PcmAppendReservation
+from vllm_omni.utils import base64_utils as _fast_base64
+
+_BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+_ONE_BYTE_TAIL = _BASE64_ALPHABET[::16]
+_TWO_BYTE_TAIL = _BASE64_ALPHABET[::4]
+
+
+def _canonical_base64(audio: str, raw_size: int) -> bool:
+    """After strict decoding, check encoded length and the unused bits in the last sextet."""
+    if len(audio) != 4 * ((raw_size + 2) // 3):
+        return False
+    tail = raw_size % 3
+    if tail == 1:
+        return audio.endswith("==") and audio[-3] in _ONE_BYTE_TAIL
+    if tail == 2:
+        return audio.endswith("=") and audio[-2] in _TWO_BYTE_TAIL
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +84,7 @@ class _QueuedVisionHold(PcmAppendReservation):
 
 class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
     __slots__ = (
+        "_account_image_bytes",
         "_active",
         "_owner",
         "_raw",
@@ -86,7 +103,7 @@ class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
         operation_id: str,
         payload: dict[str, object] | None,
         raw: bytes,
-        sample_rate_hz: int,
+        sample_rate_hz: int | None,
         spans: list[_PcmSpan] | None = None,
         turn_had_speech: bool = False,
         video_frames: list[str] | None = None,
@@ -144,7 +161,7 @@ def decode_native_ref_audio_from_config(session_config: dict[str, object]) -> ND
     if fmt != "pcm_f32le":
         raise ValueError(f"unsupported native duplex ref_audio_format: {fmt!r}")
     try:
-        raw = base64.b64decode(audio_data, validate=True)
+        raw = _fast_base64.b64decode(audio_data, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise ValueError("invalid native duplex ref_audio_data") from exc
     if len(raw) % 4:
@@ -284,7 +301,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             operation_id=operation_id,
             payload=payload,
             raw=b"",
-            sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int) else 0,
+            sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int) else None,
             turn_had_speech=bool(payload.get("is_speech", False)),
         )
         self._reservations.append(reservation)
@@ -302,10 +319,13 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
         fmt = payload.get("format")
         sample_rate_hz = payload.get("sample_rate_hz")
         audio = payload.get("audio", "")
-        if fmt != "pcm_f32le" or not isinstance(sample_rate_hz, int) or not isinstance(audio, str):
+        if isinstance(audio, (bytearray, memoryview)):
+            audio = bytes(audio)
+            payload = {**payload, "audio": audio}
+        if fmt != "pcm_f32le" or not isinstance(sample_rate_hz, int) or not isinstance(audio, (str, bytes)):
             return self._reserve_passthrough(payload, operation_id=operation_id)
         try:
-            raw = base64.b64decode(audio, validate=True)
+            raw = audio if isinstance(audio, bytes) else _fast_base64.b64decode(audio, validate=True)
         except (binascii.Error, ValueError):
             return self._reserve_passthrough(payload, operation_id=operation_id)
         if len(raw) % 4 != 0:
@@ -314,29 +334,28 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
         if self._sample_rate_hz is not None and self._sample_rate_hz != sample_rate_hz:
             raise ValueError("MiniCPM-o native duplex audio append sample_rate_hz changed within a session")
         self._sample_rate_hz = sample_rate_hz
-        self._buffer.extend(raw)
-        self._append_span(
-            _PcmSpan(
-                len(raw),
-                bool(payload.get("force_listen", False)),
-                bool(payload.get("is_speech", False)),
-            )
-        )
+        force_listen = bool(payload.get("force_listen", False))
+        is_speech = bool(payload.get("is_speech", False))
+        span = _PcmSpan(len(raw), force_listen, is_speech)
         frames_in = payload.get("video_frames")
+        frame_group = (
+            [frame for frame in frames_in if isinstance(frame, str) and frame] if isinstance(frames_in, list) else []
+        )
         just_queued: dict[str, object] | None = None
-        if isinstance(frames_in, list):
-            frame_group = [frame for frame in frames_in if isinstance(frame, str) and frame]
-            if frame_group:
-                if raw:
-                    if self._align_buffered_frames and not allow_emit:
-                        unit = max(1, sample_rate_hz * chunk_period_ms // 1000) * 4
-                        offset = (len(self._buffer) - len(raw)) // unit
-                        self._frame_queue.extend([] for _ in range(offset - len(self._frame_queue)))
-                    self._frame_queue.append(frame_group)
-                else:
-                    just_queued = dict(payload, audio="", video_frames=frame_group)
-                    self._vision_queue.append(just_queued)
-        self._turn_had_speech = self._turn_had_speech or bool(payload.get("is_speech", False))
+        if frame_group:
+            if raw:
+                if getattr(self, "_align_buffered_frames", False) and not allow_emit:
+                    unit = max(1, sample_rate_hz * chunk_period_ms // 1000) * 4
+                    offset = len(self._buffer) // unit
+                    self._frame_queue.extend([] for _ in range(offset - len(self._frame_queue)))
+                self._frame_queue.append(frame_group)
+            else:
+                just_queued = dict(payload, audio="", video_frames=frame_group)
+                self._vision_queue.append(just_queued)
+        self._turn_had_speech = self._turn_had_speech or is_speech
+        if not allow_emit or self._vision_queue:
+            self._buffer.extend(raw)
+            self._append_span(span)
         if not allow_emit:
             # A rejected frame-only append has to be able to leave the queue.
             # Audio-only buffering still has no reservation of its own.
@@ -364,32 +383,37 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             return reservation
 
         min_samples = max(1, int(sample_rate_hz * max(1, int(chunk_period_ms)) / 1000))
-        buffered_samples = len(self._buffer) // 4
-        if not flush and buffered_samples < min_samples:
-            return None
-
-        # Emit whole model chunks only: the engine reserves scheduler slots
-        # from the payload size and the worker consumes whole chunks per
-        # append, so partial chunks would turn into pad embeddings inside the
-        # model KV. On flush, the tail is zero-padded (silence) up to the
-        # chunk boundary instead.
-        if flush:
-            emit_samples = buffered_samples
-            remainder = emit_samples % min_samples
-            pad_samples = (min_samples - remainder) if remainder else 0
+        if (
+            not flush
+            and not self._buffer
+            and not self._spans
+            and len(raw) == min_samples * 4
+            and (isinstance(audio, bytes) or (type(audio) is str and _canonical_base64(audio, len(raw))))
+        ):
+            reserved_raw = raw
+            reserved_spans = [span]
+            encoded_audio: str | bytes = audio
         else:
-            emit_samples = min_samples
-            pad_samples = 0
-        emit_bytes = emit_samples * 4
-        reserved_raw = bytes(self._buffer[:emit_bytes])
-        reserved_spans = self._consume_spans(emit_bytes)
-        emit_raw = reserved_raw + b"\x00" * (pad_samples * 4)
-        del self._buffer[:emit_bytes]
+            self._buffer.extend(raw)
+            self._append_span(span)
+            buffered_samples = len(self._buffer) // 4
+            if not flush and buffered_samples < min_samples:
+                return None
+
+            # Only flush pads a partial unit. Rollback restores just the original PCM.
+            emit_samples = buffered_samples if flush else min_samples
+            pad_samples = -emit_samples % min_samples if flush else 0
+            emit_bytes = emit_samples * 4
+            reserved_raw = bytes(self._buffer[:emit_bytes])
+            reserved_spans = self._consume_spans(emit_bytes)
+            del self._buffer[:emit_bytes]
+            padded = reserved_raw + b"\x00" * (pad_samples * 4) if pad_samples else reserved_raw
+            encoded_audio = padded if isinstance(audio, bytes) else _fast_base64.b64encode(padded).decode("ascii")
 
         out = dict(payload)
         out.pop("force_speak", None)
         out.pop("video_frames", None)
-        out["audio"] = base64.b64encode(emit_raw).decode("ascii")
+        out["audio"] = encoded_audio
         out["sample_rate_hz"] = sample_rate_hz
         # Omni duplex: attach at most one queued frame *group* per emitted
         # model unit (official cadence: one ``frame_list`` per 1 s chunk). The
@@ -400,7 +424,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
         # group is what one client append carried (base frame + optional
         # stacked composite), so the composite never lags its base frame.
         attached_frames: list[str] = []
-        if emit_samples + pad_samples >= min_samples and self._frame_queue:
+        if reserved_raw and self._frame_queue:
             attached_frames = list(self._frame_queue.pop(0))
             out["video_frames"] = attached_frames
         out["force_listen"] = any(span.force_listen for span in reserved_spans)
@@ -490,7 +514,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
                 operation_id=operation_id,
                 payload=None,
                 raw=b"",
-                sample_rate_hz=self._sample_rate_hz or 0,
+                sample_rate_hz=self._sample_rate_hz,
                 turn_had_speech=had_speech,
             )
             self._reservations.append(reservation)
@@ -524,6 +548,8 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
         return reservation.payload
 
     def _commit_reservation(self, reservation: MiniCPMO45PcmAppendReservation) -> None:
+        if not reservation.active:
+            return
         commit_ordered_reservation(self._reservations, reservation, head_only=True)
         payload = reservation.payload
         if isinstance(payload, dict) and payload.get("first_audio_window"):

@@ -62,8 +62,17 @@ MINICPMO_5_5_AUDIO_PIPELINE = replace(
             async_chunk_process_next_stage_input_func=(
                 "vllm_omni.model_executor.stage_input_processors.minicpmo_5_5.tts2code2wav"
             ),
+            first_frame_connector_spec_func=(
+                "vllm_omni.model_executor.stage_input_processors.minicpmo_5_5.enable_atomic_shm_connector_spec"
+            ),
         ),
-        replace(MINICPMO_4_5_PIPELINE.stages[2], model_arch="MiniCPMO55Code2Wav"),
+        replace(
+            MINICPMO_4_5_PIPELINE.stages[2],
+            model_arch="MiniCPMO55Code2Wav",
+            first_frame_connector_spec_func=(
+                "vllm_omni.model_executor.stage_input_processors.minicpmo_5_5.enable_atomic_shm_connector_spec"
+            ),
+        ),
     ),
 )
 
