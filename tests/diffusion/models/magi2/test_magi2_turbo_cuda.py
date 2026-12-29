@@ -53,11 +53,19 @@ def test_turbo_norm_unsupported_inputs():
 
 
 @hardware_test(res=_CUDA, num_cards=1)
-@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize(
+    ("shape", "transposed", "max_squares_bytes"),
+    [
+        ((1, 256, 9, 128, 224), False, 64 << 20),
+        ((1, 256, 9, 128, 224), True, 64 << 20),
+        ((1, 256, 9, 128, 224), False, 8 << 20),
+        ((1, 256, 9, 128, 224), True, 8 << 20),
+        ((1, 128, 17, 512, 512), True, 64 << 20),
+    ],
+)
 @torch.inference_mode()
-def test_turbo_norm_chunked_bit_parity_and_bounded_memory(transposed):
-    """Chunking the FP32 squares workspace keeps bit-exact parity and bounds peak VRAM."""
-    data = torch.randn((1, 256, 9, 128, 224), dtype=torch.bfloat16, device="cuda")
+def test_turbo_norm_chunked_bit_parity_and_bounded_memory(shape, transposed, max_squares_bytes):
+    data = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
     x = data.transpose(1, 2).contiguous().transpose(1, 2) if transposed else data
     del data
     norm = _RMSNorm(1e-8)
@@ -66,30 +74,23 @@ def test_turbo_norm_chunked_bit_parity_and_bounded_memory(transposed):
     torch.accelerator.synchronize()
     base_mem = torch.accelerator.memory_allocated()
     torch.accelerator.reset_peak_memory_stats()
-    actual = try_rmsnorm_activation(x, norm.eps, nn.SiLU())
+    actual = try_rmsnorm_activation(x, norm.eps, nn.SiLU(), max_squares_bytes=max_squares_bytes)
     torch.accelerator.synchronize()
     peak_delta = torch.accelerator.max_memory_allocated() - base_mem
 
     assert actual is not None and actual.stride() == expected.stride()
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
-    # Full unchunked FP32 squares alone is 264 MiB (+ 132 MiB output = 396 MiB).
-    # Single bounded <= 64 MiB workspace keeps peak delta well under output + 80 MiB.
     output_bytes = x.numel() * x.element_size()
-    assert peak_delta < output_bytes + (80 << 20)
+    assert peak_delta <= output_bytes + max_squares_bytes + (16 << 20)
 
 
 @hardware_test(res=_CUDA, num_cards=1)
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 256, 3, 149, 149),  # pixels % 4 != 0 (odd spatial count)
-        (1, 512, 1, 64, 513),  # pixels % p_chunk == 64 < 128 (small tail rebalance)
-    ],
-)
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("shape", [(1, 256, 3, 149, 149), (1, 512, 1, 64, 513)])
 @torch.inference_mode()
-def test_turbo_norm_chunked_edge_shapes_bit_parity(shape):
-    """Non-vec4 pixel counts and small-tail BCTHW shapes stay bit-exact with eager."""
-    x = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+def test_turbo_norm_chunked_edge_shapes_bit_parity(shape, transposed):
+    data = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    x = data.transpose(1, 2).contiguous().transpose(1, 2) if transposed else data
     norm = _RMSNorm(1e-8)
     expected = norm(x, nn.SiLU())
     actual = try_rmsnorm_activation(x, norm.eps, nn.SiLU())

@@ -21,11 +21,8 @@ try:
 except ImportError:
     libdevice = None
 
-# Bound the temporary FP32 squares workspace to <= 64 MiB when chunking.
 _MAX_SQUARES_BYTES = 64 << 20
 _INT32_MAX_BYTES = (1 << 31) - 1
-# Minimum outer dimension (32 threads * vec4) so ATen Reduce.cuh selects the
-# same block_width=32 / block_height channel reduction tree as the full tensor.
 _MIN_CHUNK_PIXELS = 128
 
 
@@ -88,8 +85,11 @@ def _scale_chunk(
     tl.store(y + row * stride_y + pos, out, mask=mask)
 
 
-def _pixel_chunk_lengths(pixels: int, p_chunk: int) -> list[int]:
-    """Split ``pixels`` (a multiple of 4) into chunks with ``cur_p % 4 == 0`` and ``cur_p >= 128``."""
+def _pixel_chunk_lengths(pixels: int, channels: int, max_squares_bytes: int) -> list[int] | None:
+    max_p = (min(pixels, max_squares_bytes // (channels * 4)) // 4) * 4
+    if max_p < _MIN_CHUNK_PIXELS or max_p >= pixels:
+        return None
+    p_chunk = (max_p // 256) * 256 if max_p >= 256 else max_p
     full, rem = divmod(pixels, p_chunk)
     lengths = [p_chunk] * full
     if rem:
@@ -100,6 +100,27 @@ def _pixel_chunk_lengths(pixels: int, p_chunk: int) -> list[int]:
         else:
             lengths.append(rem)
     return lengths
+
+
+def _run_pixel_chunked(
+    x_2d: torch.Tensor,
+    out_2d: torch.Tensor,
+    ws: torch.Tensor,
+    lengths: list[int],
+    eps: float,
+    act: int,
+) -> None:
+    channels, pixels = x_2d.shape
+    max_chunk = ws.size(1)
+    p0 = 0
+    for cur_p in lengths:
+        sq = ws if cur_p == max_chunk else ws.view(-1)[: channels * cur_p].view(channels, cur_p)
+        _square_strided[(triton.cdiv(cur_p, 2048), channels)](x_2d[:, p0:], sq, pixels, cur_p, 2048, num_warps=4)
+        inv = torch.rsqrt(sq.mean(0, keepdim=True) + eps)
+        _scale_chunk[(triton.cdiv(cur_p, 2048), channels)](
+            x_2d[:, p0:], inv, out_2d[:, p0:], pixels, cur_p, pixels, cur_p, channels, 2048, act, num_warps=4
+        )
+        p0 += cur_p
 
 
 def try_rmsnorm_activation(
@@ -129,19 +150,17 @@ def try_rmsnorm_activation(
 
     channels = x.size(1)
     t_dim, h_dim, w_dim = x.size(2), x.size(3), x.size(4)
+    hw = h_dim * w_dim
     is_btchw = not x.is_contiguous()
 
-    # Physical BTCHW: chunk along T, reusing one bounded FP32 workspace.
-    # Guard h*w >= 128 so each frame's outer reduction matches ATen's block_height bit-for-bit.
-    if is_btchw and max_squares_bytes > 0 and h_dim * w_dim >= _MIN_CHUNK_PIXELS:
-        bytes_per_t = channels * h_dim * w_dim * 4
-        t_chunk = max(1, min(t_dim, max_squares_bytes // bytes_per_t, 65535 // channels))
-        if t_chunk < t_dim:
+    if is_btchw and max_squares_bytes > 0 and hw >= _MIN_CHUNK_PIXELS and hw % 4 == 0:
+        bytes_per_t = channels * hw * 4
+        t_chunk = min(t_dim, max_squares_bytes // bytes_per_t, 65535 // channels)
+        if 1 <= t_chunk < t_dim:
             out = torch.empty_like(x)
             ws = torch.empty((1, t_chunk, channels, h_dim, w_dim), dtype=torch.float32, device=x.device)
             x_bt = x.transpose(1, 2)
             out_bt = out.transpose(1, 2)
-            stride = h_dim * w_dim
             for t0 in range(0, t_dim, t_chunk):
                 cur_t = min(t_chunk, t_dim - t0)
                 x_part = x_bt[:, t0 : t0 + cur_t]
@@ -150,16 +169,24 @@ def try_rmsnorm_activation(
                 n = x_part.numel()
                 _square[(triton.cdiv(n, 2048),)](x_part, sq, n, 2048, num_warps=4)
                 inv = torch.rsqrt(sq.mean(2, keepdim=True) + eps)
-                _scale[(triton.cdiv(stride, 2048), cur_t * channels)](
-                    x_part, inv, out_part, stride, channels, 2048, act, num_warps=4
+                _scale[(triton.cdiv(hw, 2048), cur_t * channels)](
+                    x_part, inv, out_part, hw, channels, 2048, act, num_warps=4
                 )
             return out
+        if bytes_per_t > max_squares_bytes and bytes_per_t <= _INT32_MAX_BYTES and hw >= 2 * _MIN_CHUNK_PIXELS:
+            lengths = _pixel_chunk_lengths(hw, channels, max_squares_bytes)
+            if lengths is not None:
+                out = torch.empty_like(x)
+                x_bt = x.transpose(1, 2)
+                out_bt = out.transpose(1, 2)
+                ws = torch.empty((channels, max(lengths)), dtype=torch.float32, device=x.device)
+                for t_idx in range(t_dim):
+                    _run_pixel_chunked(
+                        x_bt[0, t_idx].view(channels, hw), out_bt[0, t_idx].view(channels, hw), ws, lengths, eps, act
+                    )
+                return out
 
-    # Contiguous BCTHW: chunk along flattened spatial-temporal pixels when the
-    # full FP32 tensor stays inside ATen's 32-bit reduction index range and
-    # pixels % 4 == 0 so ATen selects the exact same vec4 reduction tree
-    # (block_width=32, block_height=4) on every chunk as on the full tensor.
-    pixels = t_dim * h_dim * w_dim
+    pixels = t_dim * hw
     if (
         not is_btchw
         and max_squares_bytes > 0
@@ -167,38 +194,11 @@ def try_rmsnorm_activation(
         and pixels % 4 == 0
         and pixels >= 2 * _MIN_CHUNK_PIXELS
     ):
-        p_chunk = max(_MIN_CHUNK_PIXELS, min(pixels, max_squares_bytes // (channels * 4)))
-        if p_chunk < pixels:
-            p_chunk = max(_MIN_CHUNK_PIXELS, (p_chunk // 256) * 256)
-        if p_chunk < pixels:
-            lengths = _pixel_chunk_lengths(pixels, p_chunk)
-            max_chunk = max(lengths)
+        lengths = _pixel_chunk_lengths(pixels, channels, max_squares_bytes)
+        if lengths is not None:
             out = torch.empty_like(x)
-            x_2d = x.view(channels, pixels)
-            out_2d = out.view(channels, pixels)
-            ws = torch.empty((channels, max_chunk), dtype=torch.float32, device=x.device)
-            p0 = 0
-            for cur_p in lengths:
-                # Zero-allocation contiguous view into the single bounded workspace.
-                sq = ws if cur_p == max_chunk else ws.view(-1)[: channels * cur_p].view(channels, cur_p)
-                _square_strided[(triton.cdiv(cur_p, 2048), channels)](
-                    x_2d[:, p0:], sq, pixels, cur_p, 2048, num_warps=4
-                )
-                inv = torch.rsqrt(sq.mean(0, keepdim=True) + eps)
-                _scale_chunk[(triton.cdiv(cur_p, 2048), channels)](
-                    x_2d[:, p0:],
-                    inv,
-                    out_2d[:, p0:],
-                    pixels,
-                    cur_p,
-                    pixels,
-                    cur_p,
-                    channels,
-                    2048,
-                    act,
-                    num_warps=4,
-                )
-                p0 += cur_p
+            ws = torch.empty((channels, max(lengths)), dtype=torch.float32, device=x.device)
+            _run_pixel_chunked(x.view(channels, pixels), out.view(channels, pixels), ws, lengths, eps, act)
             return out
 
     stride = x.stride(1)
