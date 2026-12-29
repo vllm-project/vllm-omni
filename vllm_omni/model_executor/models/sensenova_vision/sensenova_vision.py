@@ -77,6 +77,7 @@ SENSENOVA_RECON3D_VIT_MAX_SIZE = 448
 SENSENOVA_VISION_VIT_MAX_SIZE = 980
 SENSENOVA_VISION_VIT_MIN_SIZE = 224
 SENSENOVA_VISION_VIT_STRIDE = 14
+SENSENOVA_CAMERA_VIT_SIZE = (560, 378, SENSENOVA_VISION_VIT_STRIDE)
 
 # Per-task image target side for recon3d generation output grid.
 RECON3D_VAE_SIDE = 512
@@ -122,12 +123,15 @@ def _sensenova_vit_patch_count(
     return (vit_h // SENSENOVA_VISION_VIT_STRIDE) * (vit_w // SENSENOVA_VISION_VIT_STRIDE)
 
 
-def _sensenova_understanding_patch_count(img_h: int, img_w: int) -> int:
+def _sensenova_understanding_patch_count(img_h: int, img_w: int, *, camera_pose: bool = False) -> int:
     """Aspect-aware ViT patch count for an original understanding image.
 
     Mirrors the model chain: VAE transform then ViT transform.
     """
     vae_h, vae_w = _sensenova_vae_resize_dims(int(img_h), int(img_w))
+    if camera_pose:
+        h, w = resized_dimensions(vae_h, vae_w, *SENSENOVA_CAMERA_VIT_SIZE)
+        return (h // SENSENOVA_VISION_VIT_STRIDE) * (w // SENSENOVA_VISION_VIT_STRIDE)
     return _sensenova_vit_patch_count(vae_h, vae_w)
 
 
@@ -188,7 +192,7 @@ class OmniSenseNovaVisionProcessor(OmniBagelProcessor):
         tokenizer = VLLMSenseNovaVisionTokenizer.from_pretrained(pretrained_model_name_or_path, **kwargs)
         return cls(image_processor=image_processor, tokenizer=tokenizer)
 
-    def __call__(self, text=None, images=None, **kwargs):
+    def __call__(self, text=None, images=None, *, camera_pose=False, **kwargs):
         is_img2img = kwargs.pop("is_img2img", False)
         for key in ("vae_max_size", "vae_stride", "vit_max_size", "vit_stride", "target_h", "target_w"):
             kwargs.pop(key, None)
@@ -213,6 +217,8 @@ class OmniSenseNovaVisionProcessor(OmniBagelProcessor):
             SENSENOVA_VISION_VIT_MIN_SIZE,
             SENSENOVA_VISION_VIT_STRIDE,
         )
+        if camera_pose and not is_img2img:
+            resize_vit = max_long_edge_resize(*SENSENOVA_CAMERA_VIT_SIZE)
         # ViT sees the already resized VAE image, including its uint8 rounding.
         vae_images = [resize_vae(to_pil_image(image)) for image in images]
         vit_pixels = [to_tensor(resize_vit(image)) for image in vae_images]
@@ -266,7 +272,12 @@ class OmniSenseNovaVisionMultiModalProcessor(OmniBagelMultiModalProcessor):
             def get_image_replacement(item_idx: int):
                 size = mm_items.get_items("image", ImageProcessorItems).get_image_size(item_idx)
                 # Markers + ViT patches after the official VAE->ViT chain.
-                count = _sensenova_understanding_patch_count(int(size.height), int(size.width)) + 2
+                count = (
+                    _sensenova_understanding_patch_count(
+                        int(size.height), int(size.width), camera_pose=bool(hf_processor_mm_kwargs.get("camera_pose"))
+                    )
+                    + 2
+                )
                 return [image_token_id] * count
 
             replacements.append(
@@ -398,16 +409,22 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
 
     def get_mrope_input_positions(self, input_tokens: list[int], mm_features: list) -> tuple[torch.Tensor, int]:
         positions, delta = super().get_mrope_input_positions(input_tokens, mm_features)
-        repeated = torch.zeros(len(input_tokens), dtype=torch.bool)
+        adjustments = torch.zeros(len(input_tokens), dtype=torch.long)
         for feature in mm_features:
+            if feature.modality == "image":
+                # BAGEL collapses consecutive image pads. Adjacent camera views
+                # each advance RoPE once, even without intervening text.
+                start = feature.mm_position.offset
+                if start and input_tokens[start - 1] == self._image_token_id:
+                    adjustments[start] = 1
             if feature.modality != "img2img":
                 continue
             (vae_start, _), (vit_start, vit_end) = feature.mm_position.extract_embeds_range()
             # The separator shares the VAE position. ViT starts a new block.
-            repeated[vae_start + 1 : vit_start] = True
-            repeated[vit_start + 1 : vit_end + 1] = True
-        positions -= repeated.cumsum(0)
-        return positions, delta - int(repeated.sum())
+            adjustments[vae_start + 1 : vit_start] = -1
+            adjustments[vit_start + 1 : vit_end + 1] = -1
+        positions += adjustments.cumsum(0)
+        return positions, delta + int(adjustments.sum())
 
     def _adjust_positions_for_img2img(
         self,

@@ -52,6 +52,11 @@ def tokenizer(tmp_path_factory) -> VLLMSenseNovaVisionTokenizer:
     return make_sensenova_tokenizer(tmp_path_factory.mktemp("sensenova"))
 
 
+def test_pose_tokens_survive_control_token_filtering(tokenizer):
+    ids = [149632, 149634, 149643, 150742, 149635, 149633, 151645]
+    assert tokenizer.decode(ids, skip_special_tokens=True) == "<frame><quat><-999><100></quat></frame>"
+
+
 def test_auto_tokenizer_registration(tokenizer, tmp_path):
     register_vllm_sensenova_vision_tokenizer()
     register_vllm_sensenova_vision_tokenizer()

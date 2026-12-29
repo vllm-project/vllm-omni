@@ -15,6 +15,10 @@ def make_sensenova_tokenizer(root: Path) -> VLLMSenseNovaVisionTokenizer:
     # Keep all byte values for round trips and a sparse subset of the real IDs.
     vocab = {char: idx for idx, char in bytes_to_unicode().items()}
     tokens = {
+        149632: "<frame>",
+        149633: "</frame>",
+        149634: "<quat>",
+        149635: "</quat>",
         149643: "<-999>",
         150742: "<100>",
         151643: "<|endoftext|>",
@@ -28,6 +32,7 @@ def make_sensenova_tokenizer(root: Path) -> VLLMSenseNovaVisionTokenizer:
     }
     config = {
         "tokenizer_class": "VLLMSenseNovaVisionTokenizer",
+        "additional_special_tokens": [text for idx, text in tokens.items() if idx < 151657],
         "added_tokens_decoder": {idx: {"content": text, "special": idx < 151657} for idx, text in tokens.items()},
     }
     (root / "vocab.json").write_text(json.dumps(vocab))

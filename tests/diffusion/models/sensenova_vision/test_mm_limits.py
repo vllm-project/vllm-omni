@@ -138,6 +138,19 @@ def test_understanding_positions_use_bagel_image_token():
     assert len(tokens) + delta == 5
 
 
+def test_adjacent_views_advance_once_per_image():
+    model = object.__new__(OmniSenseNovaVisionForConditionalGeneration)
+    model._image_token_id = 7
+    tokens = [7, 7, 7, 7, 7, 3, 7, 7, 4]
+    features = [
+        SimpleNamespace(modality="image", mm_position=PlaceholderRange(start, length))
+        for start, length in [(0, 3), (3, 2), (6, 2)]
+    ]
+    positions, delta = model.get_mrope_input_positions(tokens, features)
+    assert positions.tolist() == [[0, 0, 0, 1, 1, 2, 3, 3, 4]]
+    assert len(tokens) + delta == 5
+
+
 def test_img2img_caption_decode_continues_compressed_positions():
     model = object.__new__(OmniSenseNovaVisionForConditionalGeneration)
     model._img2img_token_id = 2
@@ -448,6 +461,16 @@ def _wire_embed_fakes(inst, calls: dict) -> None:
     inst.time_embedder = lambda t: torch.zeros(1, 4)
     inst._start_of_image_id = 151652
     inst._end_of_image_id = 151653
+
+
+def test_camera_pose_view_size_matches_placeholder(processor):
+    from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import _sensenova_understanding_patch_count
+
+    image = Image.new("RGB", (640, 480))
+    # One view may be processed alone on a partial encoder-cache hit.
+    pixels = processor(images=[image], camera_pose=True)["pixel_values"][0]
+    assert pixels.shape == (3, 420, 560)
+    assert _sensenova_understanding_patch_count(480, 640, camera_pose=True) == 30 * 40
 
 
 def test_transform_is_in_cache_key(mocker):

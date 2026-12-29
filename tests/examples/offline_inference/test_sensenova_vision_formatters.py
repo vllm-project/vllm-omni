@@ -155,7 +155,7 @@ def _placeholders_bind_all_items(prompt: dict, tokenizer, info_ctx) -> None:
         parsed["img2img"] = Img2ImgProcessorItems(img2imgs)
     mm_items = MultiModalDataItems(parsed)
 
-    updates = proc._get_prompt_updates(mm_items, {}, MultiModalKwargsItems())
+    updates = proc._get_prompt_updates(mm_items, prompt.get("mm_processor_kwargs", {}), MultiModalKwargsItems())
     mm_prompt_updates = proc._bind_and_group_updates(updates, mm_items.get_all_counts())
     new_ids, placeholders = proc._apply_prompt_updates(prompt_ids, mm_prompt_updates)
 
@@ -264,7 +264,9 @@ def test_img2dense_scaffold():
 
 def test_multi_img2text_one_pad_per_view():
     imgs = [Image.new("RGB", (32, 32)) for _ in range(3)]
-    p = build_prompt("multi-img2text", "camera pose", imgs)
+    p = build_prompt("multi-img2text", "<image>" * 3 + "camera pose", imgs)
+    assert p["prompt"] == _IMAGE_PAD * 3 + f"{_IM_START}camera pose{_IM_END}{_IM_START}"
+    assert p["mm_processor_kwargs"] == {"camera_pose": True}
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (3, 0)
 
@@ -308,9 +310,9 @@ def test_client_task_contract(mocker, modality, mode, count, output, budget):
     assert payload["max_tokens"] == budget
     content = payload["messages"][0]["content"]
     assert len(content) == count + 1
-    if modality in {"img2text", "dense_detection"}:
+    if modality in {"img2text", "dense_detection", "multi-img2text"}:
         assert content[0]["text"] == "test"
-        assert offline["prompt"] == "<|image_pad|><|im_start|>test<|im_end|><|im_start|>"
+        assert offline["prompt"] == "<|image_pad|>" * count + "<|im_start|>test<|im_end|><|im_start|>"
     elif output == "text":
         assert content[0]["text"] == "test"
         assert (

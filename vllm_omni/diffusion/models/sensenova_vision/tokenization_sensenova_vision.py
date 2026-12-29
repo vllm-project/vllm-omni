@@ -189,6 +189,15 @@ class VLLMSenseNovaVisionTokenizer(PythonBackend):
             self._added_tokens_decoder[int(idx)] = token
             self._added_tokens_encoder[str(token)] = int(idx)
 
+        # The checkpoint lists the pose tags and quantized values as special.
+        # Keep their IDs and atomic encoding, but preserve this output vocabulary
+        # when vLLM skips control tokens such as <|im_end|> during decoding.
+        for key in ("additional_special_tokens", "extra_special_tokens"):
+            if isinstance(kwargs.get(key), list):
+                kwargs[key] = [
+                    t for t in kwargs[key] if not 149632 <= self._added_tokens_encoder.get(str(t), -1) <= 151642
+                ]
+
         super().__init__(
             errors=errors,
             bos_token=bos_token,
