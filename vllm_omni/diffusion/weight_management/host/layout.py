@@ -460,8 +460,6 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
         digest += "/private"
     fallback_staging_bytes = 2 * 256 * 1024**2
     staging = max(request.staging_bytes, fallback_staging_bytes) if request.units else 0
-    replacements = sum(
-        _round_page(tensor.nbytes) for file in files for tensor in file.tensors if tensor.replaced_at_finalize
-    )
+    replacements = sum(_round_page(entries[name].nbytes) for name in selected if entries[name].replaced_at_finalize)
     transient = max(request.transient_bytes, replacements, max((entries[name].nbytes for name in selected), default=0))
     return HostLayout(digest, tuple(files), staging, transient, reason is None, reason, tuple(shards))

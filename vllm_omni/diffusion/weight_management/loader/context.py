@@ -12,7 +12,7 @@ import os
 from collections.abc import Callable
 from functools import wraps
 from threading import Lock
-from types import MemberDescriptorType, TracebackType
+from types import TracebackType
 from typing import Any, Literal
 
 import torch
@@ -20,6 +20,7 @@ from torch import nn
 from vllm.model_executor.parameter import SharedWeightParameter
 
 from ..errors import ConstructionError, LifecycleError
+from ..parameter import copy_parameter_metadata
 from .trap import ReadTrap, Violation, reset_after_fork
 
 _LOCK = Lock()
@@ -48,17 +49,7 @@ def swap_meta_parameter(parameter: nn.Parameter, dtype: torch.dtype | None = Non
     else:
         replacement = parameter_type.__new__(parameter_type, tensor)
         replacement.requires_grad_(parameter.requires_grad)
-    for cls in parameter_type.__mro__:
-        if cls is nn.Parameter:
-            break
-        for slot in vars(cls).values():
-            if isinstance(slot, MemberDescriptorType):
-                try:
-                    value = slot.__get__(parameter)
-                except AttributeError:
-                    continue
-                slot.__set__(replacement, value)
-    replacement.__dict__.update(parameter.__dict__)
+    copy_parameter_metadata(parameter, replacement)
     torch.utils.swap_tensors(parameter, replacement)
 
 

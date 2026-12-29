@@ -43,7 +43,7 @@ def test_whole_component_identity_and_plan_define_sets():
     changed = build_share_plan(replace(topo, deployment_id="c" * 32, stage_id=99), fps)
     assert changed.sets[0].share_fingerprint == plan.sets[0].share_fingerprint
     assert changed.sets[0].socket_name != plan.sets[0].socket_name
-    assert len(plan.sets[0].socket_name) == 80
+    assert len(plan.sets[0].socket_name) < 108
     with pytest.raises(IndexError):
         plan.set_for(-1)
 

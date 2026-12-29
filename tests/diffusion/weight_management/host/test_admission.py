@@ -13,7 +13,7 @@ from tests.diffusion.weight_management.host.test_local_storage import final_mani
 from vllm_omni.diffusion.weight_management.errors import HostCapacityError, LifecycleError
 from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
 from vllm_omni.diffusion.weight_management.host.admission import admit
-from vllm_omni.diffusion.weight_management.host.election import Election, ElectionRecord, SharePlan
+from vllm_omni.diffusion.weight_management.host.election import ElectionRecord, SharePlan
 from vllm_omni.diffusion.weight_management.host.layout import HostDemand
 from vllm_omni.diffusion.weight_management.host.record import LocalRecord
 from vllm_omni.diffusion.weight_management.host.share import ShareSet
@@ -176,16 +176,6 @@ def test_missing_duplicate_or_unordered_election_records_fail():
             admit(topo, plan(2), records)
 
 
-def test_private_plan_and_election_are_picklable_and_resource_free():
-    plan = SharePlan("a" * 32, False, (), (None,), ("private profile",))
-    assert plan.set_for(0) is None
-    decision = Election(election(0))
-    assert ForkingPickler.loads(ForkingPickler.dumps(decision.record())) == decision.record()
-    assert ForkingPickler.loads(ForkingPickler.dumps(plan)) == plan
-    decision.close()
-    decision.close()
-
-
 @pytest.mark.parametrize("nonempty", [True, False])
 def test_real_manager_private_startup_contract_and_cleanup(nonempty, monkeypatch):
     manager = HostWeightManagerImpl(make_startup_context())
@@ -194,15 +184,32 @@ def test_real_manager_private_startup_contract_and_cleanup(nonempty, monkeypatch
     entries = (Entry("encoder.a"),) if nonempty else ()
     expected = ExpectedManifest(1, entries)
     host_layout = manager.layout(HostPlan(req), expected)
+    with pytest.raises(LifecycleError, match="already computed"):
+        manager.layout(HostPlan(req), expected)
+    fingerprints = (RankFingerprints(0, {}, host_layout.plan_fingerprint, {}),)
+    with pytest.raises(LifecycleError, match="confirmed layout"):
+        manager.share_plan(topo, fingerprints)
     host_layout.bind_groups({})
-    plan = manager.share_plan(topo, (RankFingerprints(0, {}, host_layout.plan_fingerprint, {}),))
-    monkeypatch.setattr(manager, "local_record", lambda: topo.records[0])
+    plan = manager.share_plan(topo, fingerprints)
+    assert plan.set_for(0) is None
+    fresh = replace(topo.records[0], available_bytes=3 * 1024**3)
+    monkeypatch.setattr(manager, "local_record", lambda: fresh)
     elected = manager.elect(plan)
-    decisions = Elections(elected, (elected.record(),))
+    record = elected.record()
+    assert record.outcome == ("private" if nonempty else "none")
+    assert record.demand == host_layout.demand()
+    assert record.available_bytes == fresh.available_bytes
+    assert ForkingPickler.loads(ForkingPickler.dumps(record)) == record
+    assert ForkingPickler.loads(ForkingPickler.dumps(plan)) == plan
+    decisions = Elections(elected, (record,))
     with pytest.raises(LifecycleError, match="admission"):
         manager.allocate(host_layout, plan, decisions)
     manager.admit(topo, plan, decisions, host_layout)
     storage = manager.allocate(host_layout, plan, decisions)
+    elected.close()
+    elected.close()
+    with pytest.raises(LifecycleError, match="already created"):
+        manager.elect(plan)
     storage.connect_writer()
     tensors = {}
     for entry in entries:

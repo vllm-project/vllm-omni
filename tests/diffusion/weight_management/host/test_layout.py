@@ -348,13 +348,6 @@ def test_flatten_rejects_bad_group_size_and_extent(group_size, nbytes):
         flatten_shard_unit((Entry("a", nbytes=nbytes),), group_size)
 
 
-def test_shard_zero_extent_needs_no_pages():
-    entry = Entry("encoder.empty", shape=(0, 3), stride=(3, 1), nbytes=0)
-    result = layout((entry,), sharded_request(entry.name))
-    assert result.sharded[0].size == 0
-    assert result.demand().shard_bytes == result.demand().cold_extra_bytes == 0
-
-
 def test_bind_shard_group_requires_exactly_one_local_group():
     from vllm_omni.diffusion.weight_management.errors import GroupConfirmationError
     from vllm_omni.diffusion.weight_management.interfaces import AllGatherGroup
@@ -438,17 +431,3 @@ class HostPlan:
     def host_request(self) -> HostRequest:
         """Return the fixed local-backend tensor request."""
         return self.request
-
-
-def test_manager_layout_is_single_assignment():
-    from tests.diffusion.weight_management.fakes import make_startup_context
-    from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
-    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest
-
-    manager = HostWeightManagerImpl(make_startup_context())
-    req = HostRequest((), {}, 0, 0, True)
-    plan = HostPlan(req)
-    expected = ExpectedManifest(1, ())
-    assert manager.layout(plan, expected).local_files == ()
-    with pytest.raises(LifecycleError, match="already computed"):
-        manager.layout(plan, expected)

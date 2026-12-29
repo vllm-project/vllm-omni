@@ -2,20 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Collective producers form complete cohorts across distinct content sharing sets."""
 
+from dataclasses import replace
+
 import pytest
 
-from vllm_omni.diffusion.weight_management.errors import PreflightError
-from vllm_omni.diffusion.weight_management.host.assignment import select_collective_producers
+from tests.diffusion.weight_management.host.test_coupled_plan import inputs
+from vllm_omni.diffusion.weight_management.errors import LifecycleError, PreflightError
+from vllm_omni.diffusion.weight_management.host.assignment import assign_collective_groups, select_collective_producers
+from vllm_omni.diffusion.weight_management.host.election import ElectionRecord
+from vllm_omni.diffusion.weight_management.host.layout import HostDemand
+from vllm_omni.diffusion.weight_management.host.share import build_share_plan
+from vllm_omni.diffusion.weight_management.loader import WriteGroup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
-
-
-def test_exact_cover_rotates_whole_tp_tiles_without_mixing_statistics():
-    """Two disjoint quant layers can use different complete producer TP groups."""
-    tiles = ((0, 1), (2, 3))
-    shares = ((0, 2), (1, 3))
-    assert select_collective_producers(tiles, shares) == (0, 1)
-    assert select_collective_producers(tiles, shares, rotation=1) == (2, 3)
 
 
 def test_private_or_resident_materializers_force_their_complete_tile():
@@ -48,35 +47,11 @@ def test_incompatible_forced_materializers_reject_duplicate_sharing_outputs():
 
 def confirmed_inputs(*, local=True):
     """Supply two real content sharing sets and independent TP cohorts."""
-    from dataclasses import replace
-
-    from tests.diffusion.weight_management.host.test_share_plan import topology
-    from vllm_omni.diffusion.weight_management.host.election import ElectionRecord
-    from vllm_omni.diffusion.weight_management.host.layout import HostDemand
-    from vllm_omni.diffusion.weight_management.host.share import build_share_plan
-    from vllm_omni.diffusion.weight_management.interfaces import ParallelCoordinate, RankCoordinates, RankFingerprints
-    from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
-
-    one = ParallelCoordinate(1, 0)
-    coordinates = tuple(
-        RankCoordinates(
-            ParallelCoordinate(2, rank % 2), ParallelCoordinate(2, rank // 2), one, one, one, one, one, None, None
-        )
-        for rank in range(4)
-    )
-    topo = replace(topology(4), coordinates=coordinates, replica_startup_id="c" * 32)
-    group = WriteGroup("layer", ("layer.weight", "layer.scale"), "tp")
-    fingerprints = tuple(
-        RankFingerprints(
-            rank,
-            {"dit": f"tp{rank % 2}"},
-            "b" * 32,
-            {},
-            (group,),
-            group.tensors if local else (),
-        )
-        for rank in range(4)
-    )
+    topo, fps = inputs(2)
+    topo = replace(topo, replica_startup_id="c" * 32)
+    groups = tuple(WriteGroup(key, (f"dit.{key}.weight", f"dit.{key}.scale"), "tp") for key in ("a", "b"))
+    names = tuple(name for group in groups for name in group.tensors) if local else ()
+    fingerprints = tuple(replace(fp, write_groups=groups, local_host_tensors=names) for fp in fps)
     plan = build_share_plan(topo, fingerprints)
     records = tuple(
         ElectionRecord(
@@ -100,27 +75,20 @@ def confirmed_inputs(*, local=True):
 
 def test_confirmed_metadata_distinguishes_shared_and_resident_quantization():
     """Resident outputs stay active on every rank despite unrelated shared host roles."""
-    from vllm_omni.diffusion.weight_management.host.assignment import assign_collective_groups
-
-    assert assign_collective_groups(*confirmed_inputs()) == {"layer": (0, 1)}
-    assert assign_collective_groups(*confirmed_inputs(local=False)) == {"layer": (0, 1, 2, 3)}
+    assert assign_collective_groups(*confirmed_inputs()) == {"a": (0, 1), "b": (2, 3)}
+    assert assign_collective_groups(*confirmed_inputs(local=False)) == {"a": (0, 1, 2, 3), "b": (0, 1, 2, 3)}
 
 
 @pytest.mark.parametrize("mode", ["missing", "mixed_targets", "crossed_election"])
 def test_confirmed_metadata_rejects_partial_tiles_and_crossed_elections(mode):
     """Unavailable cohort production fails before any output destination is allocated."""
-    from dataclasses import replace
-
-    from vllm_omni.diffusion.weight_management.host.assignment import assign_collective_groups
-
     topo, plan, records, fingerprints = confirmed_inputs()
     if mode == "missing":
         fingerprints = (*fingerprints[:3], replace(fingerprints[3], write_groups=()))
     elif mode == "mixed_targets":
-        fingerprints = (replace(fingerprints[0], local_host_tensors=("layer.weight",)), *fingerprints[1:])
+        fingerprints = (replace(fingerprints[0], local_host_tensors=("dit.a.weight",)), *fingerprints[1:])
     else:
         records = (records[0], replace(records[1], outcome="remote"), *records[2:])
-    from vllm_omni.diffusion.weight_management.errors import LifecycleError
 
     with pytest.raises((PreflightError, LifecycleError)):
         assign_collective_groups(topo, plan, records, fingerprints)

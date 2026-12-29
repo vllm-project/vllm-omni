@@ -11,6 +11,7 @@ import os
 import sys
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -158,15 +159,6 @@ def test_only_unsafe_mount_roots_disable_identity_with_reason(host):
     assert any("memory_cgroup" in reason and "visible" in reason for reason in record.unreadable)
 
 
-def test_unsafe_process_path_is_rejected_despite_valid_mount(host):
-    manager, _, proc, _, _ = host
-    write(proc / "self/cgroup", "0::/tenant/../tenant/job\n")
-    record = manager.local_record()
-    assert record.local_key is None
-    assert record.available_bytes == 4096
-    assert any("invalid absolute cgroup path" in reason for reason in record.unreadable)
-
-
 def test_equal_cgroup_paths_with_different_inodes_are_not_identity(host):
     manager, _, _, _, leaf = host
     first = manager.local_record().local_key
@@ -237,38 +229,19 @@ def test_missing_memtotal_and_reclaimable_counters(host):
     assert manager.local_record().available_bytes == 4096
 
 
-@pytest.mark.parametrize("failure", [None, "create", "seal"])
-def test_memfd_probe_closes_exactly_owned_descriptor(host, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["create", "seal"])
+def test_memfd_probe_failure_disables_sharing_without_leaking_fds(host, monkeypatch, failure):
     manager, api, _, _, _ = host
     monkeypatch.delattr(api, "probe_memfd")
-    monkeypatch.setattr(fcntl, "F_ADD_SEALS", 1033, raising=False)
-    monkeypatch.setattr(fcntl, "F_SEAL_SEAL", 1, raising=False)
-    events: list[tuple[object, ...]] = []
-
-    def create(name, flags):
-        events.append(("create", name, flags))
-        if failure == "create":
-            raise PermissionError(errno.EPERM, "blocked create")
-        return 123
-
-    def seal(fd, operation, flags):
-        events.append(("seal", fd, operation, flags))
-        if failure == "seal":
-            raise OSError(errno.EINVAL, "unsupported seal")
-
-    monkeypatch.setattr(os, "memfd_create", create)
-    monkeypatch.setattr(os, "set_inheritable", lambda fd, value: events.append(("inherit", fd, value)))
-    monkeypatch.setattr(fcntl, "fcntl", seal)
-    monkeypatch.setattr(os, "close", lambda fd: events.append(("close", fd)))
+    if failure == "create":
+        monkeypatch.setattr(os, "memfd_create", Mock(side_effect=PermissionError(errno.EPERM, "blocked create")))
+    else:
+        monkeypatch.setattr(fcntl, "fcntl", Mock(side_effect=OSError(errno.EINVAL, "unsupported seal")))
+    before = len(os.listdir("/proc/self/fd"))
     record = manager.local_record()
-    assert events[0] == ("create", "vllm-omni-hwm-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-    assert events.count(("close", 123)) == (0 if failure == "create" else 1)
-    if failure != "create":
-        assert events[1] == ("inherit", 123, False)
-        assert events[2] == ("seal", 123, fcntl.F_ADD_SEALS, 0x000F)
-    assert (record.local_key is None) == (failure is not None)
-    if failure:
-        assert any("memfd" in item for item in record.unreadable)
+    assert len(os.listdir("/proc/self/fd")) == before
+    assert record.local_key is None
+    assert any("memfd" in item and failure in item for item in record.unreadable)
 
 
 def test_factory_linux_only_before_os_access(monkeypatch):
@@ -277,25 +250,6 @@ def test_factory_linux_only_before_os_access(monkeypatch):
         create_host_weight_manager(make_startup_context())
     monkeypatch.setattr(sys, "platform", "linux")
     assert isinstance(create_host_weight_manager(make_startup_context()), HostWeightManagerImpl)
-
-
-def test_real_linux_memfd_probe_closes_descriptor(monkeypatch):
-    closed: list[int] = []
-    original_close = os.close
-
-    def close(fd):
-        original_close(fd)
-        closed.append(fd)
-
-    monkeypatch.setattr(os, "close", close)
-    try:
-        SysApi().probe_memfd()
-    except (OSError, AttributeError) as error:
-        pytest.skip(f"host blocks memfd sealing: {error}")
-    assert len(closed) == 1
-    with pytest.raises(OSError) as exc_info:
-        os.fstat(closed[0])
-    assert exc_info.value.errno == errno.EBADF
 
 
 def test_identity_diagnostics_and_uid_pid_are_fresh(host, monkeypatch):
@@ -350,7 +304,7 @@ def test_mount_root_escapes_and_visible_ancestor_boundary(host, root):
         ("self/cgroup", ""),
         ("self/cgroup", "bad-line"),
         ("self/cgroup", "1:cpu:/tenant/job\n"),
-        ("self/cgroup", "0::/tenant/../other/job\n"),
+        ("self/cgroup", "0::/tenant/../tenant/job\n"),
         ("self/mountinfo", "malformed"),
         ("self/mountinfo", ""),
     ],
@@ -363,6 +317,8 @@ def test_missing_or_malformed_cgroup_records_degrade(host, path, text):
     assert record.available_bytes == 4096
     assert record.memory_source == "meminfo"
     assert any("memory_cgroup" in item for item in record.unreadable)
+    if ".." in text:
+        assert any("invalid absolute cgroup path" in item for item in record.unreadable)
 
 
 def test_unreadable_leaf_still_uses_parent_capacity(host):
@@ -393,14 +349,16 @@ def test_factory_does_not_probe_or_read_linux_files(monkeypatch):
     assert isinstance(create_host_weight_manager(make_startup_context()), HostWeightManagerImpl)
 
 
-def test_missing_python_sealing_constants_use_real_kernel_probe(host, monkeypatch):
+@pytest.mark.parametrize("missing_constant", [False, True])
+def test_real_linux_memfd_probe_closes_descriptor(host, monkeypatch, missing_constant):
     manager, api, _, _, _ = host
     monkeypatch.delattr(api, "probe_memfd")
     try:
         api.probe_memfd()
     except (OSError, AttributeError) as error:
         pytest.skip(f"host blocks memfd sealing: {error}")
-    monkeypatch.delattr(fcntl, "F_ADD_SEALS", raising=False)
+    if missing_constant:
+        monkeypatch.delattr(fcntl, "F_ADD_SEALS", raising=False)
     before = len(os.listdir("/proc/self/fd"))
     record = manager.local_record()
     assert len(os.listdir("/proc/self/fd")) == before

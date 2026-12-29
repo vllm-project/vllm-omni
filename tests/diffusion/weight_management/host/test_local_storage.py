@@ -19,6 +19,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 class InferenceParameter(torch.nn.Parameter):
     """A standard subclass whose inference flag must reach its constructor."""
 
+    __slots__ = ("weight_loader", "unset")
+
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int8])
 def test_rebind_inference_subclass_preserves_flags_identity_and_metadata(dtype):
@@ -163,6 +165,7 @@ def test_partial_allocation_releases_mappings_with_exception_traceback_retained(
     ("case", "count", "error"),
     [
         ("same_size", 6, None),
+        ("tied", 6, None),
         ("growth", 7, None),
         ("missing_alias", 6, "aliases"),
         ("oversized", PAGE, "mappings exceed admitted"),
@@ -184,6 +187,10 @@ def test_private_relayout_preserves_aliases_and_checks_budget_before_mapping(cas
         changed = torch.arange(count, dtype=torch.float32)
         unchanged = storage.view(fixed.name).detach()
         alias = changed.detach() if case != "wrong_live" else changed.clone()
+        if case == "tied":
+            changed = alias = InferenceParameter(changed, requires_grad=False)
+            loader = object()
+            changed.weight_loader = loader
         live = {original.name: (changed,), original.aliases[0]: (alias,), fixed.name: (unchanged,)}
         final = FinalManifest(
             1,
@@ -219,6 +226,9 @@ def test_private_relayout_preserves_aliases_and_checks_budget_before_mapping(cas
             return
         storage.seal(final)
         assert alias.data_ptr() == changed.data_ptr() != before
+        if case == "tied":
+            assert final.live(original.name)[0] is final.live(original.aliases[0])[0] is changed
+            assert changed.weight_loader is loader and not hasattr(changed, "unset")
         assert torch.equal(changed, torch.arange(count, dtype=torch.float32))
         assert torch.all(unchanged == 2)
     finally:

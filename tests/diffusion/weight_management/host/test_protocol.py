@@ -30,29 +30,31 @@ F_SEAL_WRITE = getattr(fcntl, "F_SEAL_WRITE", 0x0008)
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def test_descriptor_batches_preserve_metadata_and_cloexec():
+@pytest.mark.parametrize("grant", [None, (3, "groups")], ids=["handoff", "grant"])
+def test_descriptor_batches_preserve_metadata_and_cloexec(grant):
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     files = [
         (f"file{i:03}", os.memfd_create("protocol-test", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING), 4) for i in range(65)
     ]
-    receiver = HandoffReceiver(expected_file_count=65)
+    receiver = HandoffReceiver(expected_file_count=65, grant=grant)
     try:
         for _, fd, _ in files:
             os.write(fd, b"data")
-            fcntl.fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE)
-        packets = handoff_packets("digest", files)
-        assert len(packets) == 2
+            if grant is None:
+                fcntl.fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE)
+        packets = handoff_packets("digest", files) if grant is None else grant_packets(*grant, files)
+        assert [len(packet.fds) for packet in packets] == [64, 1]
         for packet in packets:
             send_packet(left, packet)
-            receiver.add(receive_packet(right))
+            receiver.receive(right)
         assert receiver.complete
-        assert receiver.final_digest == "digest"
+        assert receiver.final_digest == ("digest" if grant is None else grant[1])
         assert [key for key, _, _ in receiver.files] == [key for key, _, _ in files]
         for _, fd, size in receiver.files:
             assert size == os.fstat(fd).st_size == 4
             assert os.pread(fd, size, 0) == b"data"
             assert not os.get_inheritable(fd)
-            assert fcntl.fcntl(fd, F_GET_SEALS) & F_SEAL_WRITE
+            assert bool(fcntl.fcntl(fd, F_GET_SEALS) & F_SEAL_WRITE) == (grant is None)
     finally:
         receiver.close()
         for _, fd, _ in files:
@@ -87,27 +89,6 @@ def test_bad_packets_close_every_received_descriptor(bad):
             receive_packet(right)
         assert len(os.listdir("/proc/self/fd")) == before
     finally:
-        os.close(fd)
-        left.close()
-        right.close()
-
-
-def test_bad_sequence_releases_prior_and_current_batches():
-    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    fd = os.memfd_create("sequence", os.MFD_CLOEXEC)
-    receiver = HandoffReceiver(expected_file_count=65)
-    before = len(os.listdir("/proc/self/fd"))
-    try:
-        packets = handoff_packets("digest", [(f"f{i:03}", fd, 0) for i in range(65)])
-        send_packet(left, packets[0])
-        receiver.add(receive_packet(right))
-        send_packet(left, packets[0])
-        with pytest.raises(ProtocolError):
-            receiver.add(receive_packet(right))
-        assert len(os.listdir("/proc/self/fd")) == before
-        assert not receiver.complete
-    finally:
-        receiver.close()
         os.close(fd)
         left.close()
         right.close()
@@ -204,7 +185,7 @@ def test_empty_socket_respects_nonblocking_and_timeout_modes():
         assert right.gettimeout() == 0.02
 
 
-@pytest.mark.parametrize("fault", ["timeout", "digest", "duplicate"])
+@pytest.mark.parametrize("fault", ["timeout", "digest", "duplicate", "sequence"])
 def test_rejected_second_batch_cannot_complete_a_handoff(fault):
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     receiver = HandoffReceiver(128)
@@ -219,6 +200,8 @@ def test_rejected_second_batch_cannot_complete_a_handoff(fault):
                 right.settimeout(0.02)
                 with pytest.raises(TimeoutError):
                     receiver.receive(right)
+            elif fault == "sequence":
+                second = first
             elif fault == "digest":
                 second = handoff_packets("changed", files)[1]
             else:

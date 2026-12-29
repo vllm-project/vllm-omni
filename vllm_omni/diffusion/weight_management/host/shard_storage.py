@@ -10,12 +10,12 @@ and device transport remain outside this module.
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import chain
 from typing import TYPE_CHECKING
 
 import torch
 
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
-from ..interfaces import storage_span, valid_layout
 from .layout import (
     _PAGE_SIZE,
     HostLayout,
@@ -26,7 +26,17 @@ from .layout import (
     _round_page,
     place_shard_unit,
 )
-from .local_storage import Mapping, MemoryRange, Storage, mapping_views, rebind_live, release_mapping, validate_bindings
+from .local_storage import (
+    Mapping,
+    MemoryRange,
+    Storage,
+    final_replacements,
+    mapping_views,
+    rebind_live,
+    release_mapping,
+    validate_bindings,
+    validate_replacement_budget,
+)
 from .sysapi import HostMapping, SysApi
 
 if TYPE_CHECKING:
@@ -219,33 +229,18 @@ class ShardHostStorage(Storage):
         """Validate Loader-approved final bindings and retain only owned-covering pages."""
         self._require_writable()
         try:
-            entries = {entry.name: entry for entry in final_manifest.entries}
+            tensors = chain(self._layout.local_tensors.values(), self._tensors.values())
+            changed = final_replacements(tensors, final_manifest)
+            validate_replacement_budget(self._layout, changed)
             for component in tuple(self._components.values()):
-                final_tensors = []
-                changed = False
-                for tensor in component.tensors:
-                    entry = entries.get(tensor.name)
-                    if entry is None:
-                        raise FinalizeError("shard tensor missing from final manifest", where=tensor.name)
-                    metadata = (entry.shape, entry.dtype, entry.stride)
-                    if metadata != (tensor.shape, tensor.dtype, tensor.stride):
-                        if component.cold_start != "full_then_trim" or not tensor.replaced_at_finalize:
-                            raise FinalizeError("undeclared shard replacement", where=tensor.name)
-                        if not valid_layout(entry.shape, entry.stride):
-                            raise FinalizeError("invalid final shard shape/stride", where=tensor.name)
-                        nbytes = storage_span(entry.shape, entry.dtype, entry.stride)
-                        if nbytes > self._layout.transient_bytes:
-                            raise FinalizeError(
-                                "final shard tensor exceeds admitted transient bytes", where=tensor.name
-                            )
-                        tensor = replace(
-                            tensor, shape=entry.shape, dtype=entry.dtype, stride=entry.stride, nbytes=nbytes
-                        )
-                        changed = True
-                    final_tensors.append(tensor)
-                if changed:
-                    final = self._relayout(component, tuple(final_tensors))
-                    live = {t.name: final_manifest.live(t.name)[0] for t in final.tensors}
+                if any(t.name in changed for t in component.tensors):
+                    if component.cold_start != "full_then_trim":
+                        raise FinalizeError("thin shards cannot be repacked", component=component.component)
+                    final = self._relayout(component, tuple(changed.get(t.name, t) for t in component.tensors))
+                    live = {
+                        t.name: final_manifest.live(t.name)[0] if t.name in changed else self._views[t.name]
+                        for t in final.tensors
+                    }
                     validate_bindings({t.name: t for t in final.tensors}, final_manifest, live)
                     self._replace_component(component, final, final_manifest)
             validate_bindings(self._tensors, final_manifest, self._views)

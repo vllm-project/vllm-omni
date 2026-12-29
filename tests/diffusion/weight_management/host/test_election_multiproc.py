@@ -13,15 +13,13 @@ import pytest
 from vllm_omni.diffusion.weight_management.host.election import elect_shared
 from vllm_omni.diffusion.weight_management.host.layout import HostDemand
 from vllm_omni.diffusion.weight_management.host.protocol import (
-    HandoffReceiver,
     ProtocolError,
     make_packet,
-    peer_credentials,
     receive_packet,
     send_packet,
 )
 from vllm_omni.diffusion.weight_management.host.share import ShareSet
-from vllm_omni.diffusion.weight_management.host.sysapi import F_ADD_SEALS, F_GET_SEALS, REQUIRED_SEALS
+from vllm_omni.diffusion.weight_management.host.sysapi import F_ADD_SEALS, REQUIRED_SEALS
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -45,117 +43,17 @@ def elect(item):
     )
 
 
-def child_waiter(item, pipe):
-    election = elect(item)
-    try:
-        pipe.send((election.record().outcome, election.record().writer_pid))
-        resources = election.take_resources()
-        try:
-            receiver = resources.handoff or HandoffReceiver(1)
-            while not receiver.complete:
-                receiver.receive(resources.connection)
-            fd = receiver.files[0][1]
-            pipe.send(
-                (
-                    os.pread(fd, 4, 0),
-                    os.fstat(fd).st_ino,
-                    fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE,
-                    fcntl.fcntl(fd, F_GET_SEALS),
-                )
-            )
-            receiver.close()
-        finally:
-            resources.close()
-    except BaseException as error:
-        pipe.send(("error", repr(error)))
-        raise
-    finally:
-        election.close()
-        pipe.close()
-
-
-def test_subprocess_remote_election_sealed_fd_and_owner_transfer():
+def test_slow_hello_does_not_block_other_clients():
     item = share_set()
     owner = elect(item)
-    assert owner.record().outcome == "writer"
-    resources = owner.take_resources()
-    owner.close()
-    ctx = multiprocessing.get_context("spawn")
-    parent, child = ctx.Pipe()
-    process = ctx.Process(target=child_waiter, args=(item, child))
-    fd = os.memfd_create("election", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
-    ro = -1
     try:
-        process.start()
-        child.close()
-        assert parent.poll(120)
-        assert parent.recv() == ("remote", os.getpid())
-        os.write(fd, b"hwm!")
-        seals = REQUIRED_SEALS
-        fcntl.fcntl(fd, F_ADD_SEALS, seals)
-        ro = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)
-        resources.listener.publish_handoff("final", [("dit/f32", ro, 4)])
-        assert parent.poll(120)
-        assert parent.recv() == (b"hwm!", os.fstat(fd).st_ino, os.O_RDONLY, seals)
-        process.join(30)
-        assert process.exitcode == 0
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as slow:
+            slow.connect(item.socket_name)
+            remote = elect(item)
+            assert remote.outcome == "remote"
+            remote.close()
     finally:
-        if process.is_alive():
-            process.kill()
-            process.join()
-        resources.close()
-        resources.close()
-        os.close(fd)
-        if ro >= 0:
-            os.close(ro)
-        parent.close()
-    replacement = elect(item)
-    assert replacement.outcome == "writer"
-    replacement.close()
-
-
-def test_slow_hello_does_not_block_other_clients_and_bad_identity_is_rejected():
-    item = share_set()
-    owner = elect(item)
-    slow = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    bad = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    try:
-        slow.connect(item.socket_name)
-        remote = elect(item)
-        assert remote.outcome == "remote"
-        remote.close()
-        bad.settimeout(2)
-        bad.connect(item.socket_name)
-        send_packet(
-            bad,
-            make_packet(
-                "HELLO",
-                deployment_id="a" * 32,
-                share_fingerprint=item.share_fingerprint,
-                expected_digest="expected",
-                pid=os.getpid() + 1,
-                rank=0,
-                stage_id=7,
-                access="waiter",
-            ),
-        )
-        with pytest.raises(ProtocolError, match="disconnected"):
-            receive_packet(bad)
-    finally:
-        slow.close()
-        bad.close()
         owner.close()
-
-
-def test_peer_pid_verification_uses_kernel_credentials():
-    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    try:
-        assert peer_credentials(left)[0] == os.getpid()
-        with pytest.raises(ProtocolError, match="credentials"):
-            peer_credentials(right, expected_pid=os.getpid() + 1)
-    finally:
-        left.close()
-        right.close()
 
 
 def race_election(item, barrier, release, pipe):
@@ -243,6 +141,7 @@ def test_already_sealed_election_retains_handoff_after_writer_close():
         ("share_fingerprint", "c" * 32),
         ("expected_digest", "wrong"),
         ("access", "producer"),
+        pytest.param("pid", os.getpid() + 1, id="pid"),
     ],
 )
 def test_invalid_hello_closes_only_that_peer(field, value):

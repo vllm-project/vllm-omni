@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import secrets
 import weakref
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -42,7 +43,7 @@ class SpecialParameter(nn.Parameter):
     pass
 
 
-def manager_inputs(rank, count, deployment, *, sysapi=None, write_groups=()):
+def manager_inputs(rank, count, *, sysapi=None, write_groups=()):
     manager = HostWeightManagerImpl(replace(make_startup_context(), rank=rank, world_size=count), sysapi=sysapi)
     expected = ExpectedManifest(1, ENTRIES, write_groups)
     layout = manager.layout(HostPlan(request(*(entry.name for entry in ENTRIES))), expected)
@@ -151,16 +152,8 @@ def test_scoped_singleton_uses_memfd_and_rebinds_live_objects_to_sealed_readonly
 
     before = memory_report().host_bytes["shared"]
     deployment = secrets.token_hex(16)
-    manager, expected, layout, record = manager_inputs(0, 1, deployment)
-    topology = Topology(deployment, True, 0, 1, (record,), ())
-    sharing = manager.share_plan(topology, fingerprints(layout, 1))
-    election = manager.elect(sharing)
-    storage = None
-    try:
+    with singleton_storage(deployment) as (storage, expected, election):
         assert election.record().outcome == "writer"
-        elections = Elections(election, (election.record(),))
-        manager.admit(topology, sharing, elections, layout)
-        storage = manager.allocate(layout, sharing, elections)
         mapped_bytes = mmap.PAGESIZE
         assert memory_report().host_bytes["shared"] == before + mapped_bytes
         election.close()
@@ -179,16 +172,12 @@ def test_scoped_singleton_uses_memfd_and_rebinds_live_objects_to_sealed_readonly
         storage.close()
         assert memory_report().host_bytes["shared"] == before
         assert_values(tensors)
-    finally:
-        if storage is not None:
-            storage.close()
-        election.close()
 
 
 def child_member(rank, count, deployment, pipe, failure=None):
     storage = election = None
     try:
-        manager, expected, layout, record = manager_inputs(rank, count, deployment)
+        manager, expected, layout, record = manager_inputs(rank, count)
         pipe.send(("record", record))
         records = pipe.recv()
         topology = Topology(deployment, True, 0, count, records, ())
@@ -273,6 +262,7 @@ def test_two_parallel_producers_and_external_consumer_share_one_sealed_physical_
         parent.send((record,))
         remote = receive(parent, "election")[1]
         assert remote.outcome == "remote" and not remote.remote_sealed
+        assert remote.writer_pid == processes[0].pid
         parent.send((remote,))
         assert receive(parent, "ready")[1] == ()
         for pipe in parents:
@@ -287,27 +277,24 @@ def test_two_parallel_producers_and_external_consumer_share_one_sealed_physical_
             for process in processes:
                 process.join(30)
             assert [process.exitcode for process in processes] == [1, 73, 1]
-            manager, _, layout, record = manager_inputs(0, 1, deployment)
-            sharing = manager.share_plan(Topology(deployment, True, 0, 1, (record,), ()), fingerprints(layout, 1))
-            probe = manager.elect(sharing)
-            try:
-                assert probe.record().outcome == "writer"
-            finally:
-                probe.close()
-            return
-        sealed = [receive(pipe, "sealed") for pipe in parents]
-        assert len({message[1] for message in sealed}) == 1
-        assert len({message[3] for message in sealed[:2]}) == 2
-        parents[0].send("close")
-        processes[0].join(30)
-        assert processes[0].exitcode == 0
-        parents[2].send("verify")
-        receive(parents[2], "survived")
-        for pipe in parents[1:]:
-            pipe.send("close")
-        for process in processes[1:]:
-            process.join(30)
-            assert process.exitcode == 0
+        else:
+            sealed = [receive(pipe, "sealed") for pipe in parents]
+            assert len({message[1] for message in sealed}) == 1
+            assert len({message[3] for message in sealed[:2]}) == 2
+            parents[0].send("close")
+            processes[0].join(30)
+            assert processes[0].exitcode == 0
+            parents[2].send("verify")
+            receive(parents[2], "survived")
+            for pipe in parents[1:]:
+                pipe.send("close")
+            for process in processes[1:]:
+                process.join(30)
+                assert process.exitcode == 0
+        manager, _, layout, record = manager_inputs(0, 1)
+        sharing = manager.share_plan(Topology(deployment, True, 0, 1, (record,), ()), fingerprints(layout, 1))
+        with closing(manager.elect(sharing)) as probe:
+            assert probe.record().outcome == "writer"
     finally:
         for process in processes:
             if process.is_alive():
@@ -318,16 +305,8 @@ def test_two_parallel_producers_and_external_consumer_share_one_sealed_physical_
 
 
 def assert_late_consumer(deployment, inode):
-    manager, expected, layout, record = manager_inputs(0, 1, deployment)
-    topology = Topology(deployment, True, 0, 1, (record,), ())
-    sharing = manager.share_plan(topology, fingerprints(layout, 1))
-    election = manager.elect(sharing)
-    storage = None
-    try:
+    with singleton_storage(deployment) as (storage, expected, election):
         assert election.record().outcome == "remote" and election.record().remote_sealed
-        elections = Elections(election, (election.record(),))
-        manager.admit(topology, sharing, elections, layout)
-        storage = manager.allocate(layout, sharing, elections)
         election.close()
         storage.connect_writer()
         tensors, owned = targets(storage)
@@ -336,10 +315,6 @@ def assert_late_consumer(deployment, inode):
         storage.seal(final_manifest(expected, tensors, owned))
         assert mapping_evidence(storage) == inode
         assert_values(tensors)
-    finally:
-        if storage is not None:
-            storage.close()
-        election.close()
 
 
 class RecordingApi(SysApi):
@@ -374,15 +349,26 @@ class RecordingApi(SysApi):
         return super().seal_file(fd)
 
 
-def admitted_singleton(*, sysapi=None):
-    deployment = secrets.token_hex(16)
-    manager, expected, layout, record = manager_inputs(0, 1, deployment, sysapi=sysapi)
+def admitted_singleton(deployment=None, *, sysapi=None):
+    deployment = deployment or secrets.token_hex(16)
+    manager, expected, layout, record = manager_inputs(0, 1, sysapi=sysapi)
     topology = Topology(deployment, True, 0, 1, (record,), ())
     sharing = manager.share_plan(topology, fingerprints(layout, 1))
     election = manager.elect(sharing)
-    elections = Elections(election, (election.record(),))
-    manager.admit(topology, sharing, elections, layout)
+    try:
+        elections = Elections(election, (election.record(),))
+        manager.admit(topology, sharing, elections, layout)
+    except BaseException:
+        election.close()
+        raise
     return manager, expected, layout, sharing, election, elections
+
+
+@contextmanager
+def singleton_storage(deployment=None, *, sysapi=None):
+    manager, expected, layout, sharing, election, elections = admitted_singleton(deployment, sysapi=sysapi)
+    with closing(election), closing(manager.allocate(layout, sharing, elections)) as storage:
+        yield storage, expected, election
 
 
 def test_memfd_allocation_failure_releases_mappings_and_retains_election_owner(monkeypatch):
@@ -403,10 +389,8 @@ def test_memfd_allocation_failure_releases_mappings_and_retains_election_owner(m
 @pytest.mark.parametrize("failure", ["retained_view", "header", "readonly_mode"])
 def test_seal_failure_poisoning_rejects_retained_writable_views_and_reopen_faults(failure):
     api = RecordingApi(failure=failure)
-    manager, expected, layout, sharing, election, elections = admitted_singleton(sysapi=api)
-    storage = manager.allocate(layout, sharing, elections)
-    election.close()
-    try:
+    with singleton_storage(sysapi=api) as (storage, expected, election):
+        election.close()
         storage.connect_writer()
         retained = storage.view(ENTRIES[0].name).detach() if failure == "retained_view" else None
         tensors, owned = targets(storage)
@@ -421,9 +405,6 @@ def test_seal_failure_poisoning_rejects_retained_writable_views_and_reopen_fault
         tensors.clear()
         del retained
         gc.collect()
-    finally:
-        storage.close()
-        election.close()
 
 
 class ReceivingFaultApi(SysApi):
@@ -448,47 +429,34 @@ class ReceivingFaultApi(SysApi):
 
 @pytest.mark.parametrize("failure", ["uid", "size", "access", "seals", "cloexec", "digest"])
 def test_external_receiver_rejects_wrong_fd_observations_or_final_digest(failure):
-    manager, expected, layout, sharing, election, elections = admitted_singleton()
-    owner = manager.allocate(layout, sharing, elections)
-    consumer = remote_election = None
-    try:
+    deployment = secrets.token_hex(16)
+    with singleton_storage(deployment) as (owner, expected, _):
         owner.connect_writer()
         tensors, owned = targets(owner)
         write(owner, tensors)
         owner.seal(final_manifest(expected, tensors, owned))
-        remote, remote_expected, remote_layout, record = manager_inputs(
-            0, 1, sharing.deployment_id, sysapi=ReceivingFaultApi(failure)
-        )
-        topology = Topology(sharing.deployment_id, True, 0, 1, (record,), ())
-        remote_plan = remote.share_plan(topology, fingerprints(remote_layout, 1))
-        remote_election = remote.elect(remote_plan)
-        assert remote_election.record().outcome == "remote"
-        decisions = Elections(remote_election, (remote_election.record(),))
-        remote.admit(topology, remote_plan, decisions, remote_layout)
-        consumer = remote.allocate(remote_layout, remote_plan, decisions)
-        consumer.connect_writer()
-        waiting, owned = targets(consumer)
-        assert not owned
-        write(consumer, waiting)
-        manifest = final_manifest(remote_expected, waiting, owned)
-        if failure == "digest":
-            manifest = replace(manifest, version=2)
-        with pytest.raises(FinalizeError):
-            consumer.seal(manifest)
-    finally:
-        if consumer is not None:
-            consumer.close()
-        if remote_election is not None:
-            remote_election.close()
-        owner.close()
-        election.close()
+        with singleton_storage(deployment, sysapi=ReceivingFaultApi(failure)) as (
+            consumer,
+            remote_expected,
+            remote_election,
+        ):
+            assert remote_election.record().outcome == "remote"
+            consumer.connect_writer()
+            waiting, owned = targets(consumer)
+            assert not owned
+            write(consumer, waiting)
+            manifest = final_manifest(remote_expected, waiting, owned)
+            if failure == "digest":
+                manifest = replace(manifest, version=2)
+            with pytest.raises(FinalizeError):
+                consumer.seal(manifest)
 
 
 @pytest.mark.parametrize("mode", ["crossed", "private"])
 def test_manager_checks_collective_elections_before_any_memfd_allocation(mode):
     group = WriteGroup("opaque-tp", (ENTRIES[0].name, ENTRIES[1].name), "tp")
     api = RecordingApi()
-    manager, _, layout, record = manager_inputs(0, 2, secrets.token_hex(16), sysapi=api, write_groups=(group,))
+    manager, _, layout, record = manager_inputs(0, 2, sysapi=api, write_groups=(group,))
     one = ParallelCoordinate(1, 0)
     coordinates = tuple(
         RankCoordinates(ParallelCoordinate(2, rank), one, one, one, one, one, one, None, None) for rank in range(2)

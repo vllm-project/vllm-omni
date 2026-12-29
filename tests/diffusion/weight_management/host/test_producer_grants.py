@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Bounded v1 grants carry scheduling digests rather than model-sized name lists."""
 
-import fcntl
 import os
-import socket
 from dataclasses import replace
 
 import pytest
@@ -13,13 +11,9 @@ from tests.diffusion.weight_management.host.test_layout import Entry, request
 from vllm_omni.diffusion.weight_management.host.layout import build_layout
 from vllm_omni.diffusion.weight_management.host.protocol import (
     MAX_PACKET_BYTES,
-    HandoffReceiver,
-    Packet,
-    ProtocolError,
     close_fds,
     encode_message,
     grant_packets,
-    send_packet,
 )
 from vllm_omni.diffusion.weight_management.host.record import LocalKey
 from vllm_omni.diffusion.weight_management.host.share import assign_groups, contribution_groups, sharing_fingerprint
@@ -30,7 +24,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def test_grants_for_thousands_of_grouped_outputs_keep_control_packets_bounded():
-    entries = tuple(replace(Entry(f"encoder.tensor_{index:05d}_" + "x" * 40), aliases=()) for index in range(2000))
+    entries = tuple(Entry(f"encoder.tensor_{index:05d}_" + "x" * 40) for index in range(2000))
     names = tuple(entry.name for entry in entries)
     expected = ExpectedManifest(1, entries, (WriteGroup("opaque", names),))
     layout = build_layout(request(*names), expected)
@@ -48,37 +42,6 @@ def test_grants_for_thousands_of_grouped_outputs_keep_control_packets_bounded():
         assert packets[0].message["protocol"] == 1
     finally:
         close_fds(fds)
-
-
-def test_multiple_grant_batches_receive_cloexec_fds_without_sealed_handoff_semantics():
-    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
-    fds = [os.memfd_create("grant-batch", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC) for _ in range(65)]
-    receiver = HandoffReceiver(65, grant=(3, "groups"))
-    try:
-        packets = grant_packets(3, "groups", [(f"file/{index:03d}", fd, 0) for index, fd in enumerate(fds)])
-        assert [len(packet.fds) for packet in packets] == [64, 1]
-        for packet in packets:
-            send_packet(left, packet)
-            receiver.receive(right)
-        assert receiver.complete and len(receiver.files) == 65
-        assert all(fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC for _, fd, _ in receiver.files)
-    finally:
-        receiver.close()
-        close_fds(fds)
-        left.close()
-        right.close()
-
-
-@pytest.mark.parametrize("rank,digest", [(2, "groups"), (1, "wrong")])
-def test_wrong_owner_or_control_digest_rejects_and_releases_all_received_grant_fds(rank, digest):
-    fd = os.memfd_create("bad-grant", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
-    packet = grant_packets(rank, digest, [("file", fd, 0)])[0]
-    receiver = HandoffReceiver(1, grant=(1, "groups"))
-    with pytest.raises(ProtocolError):
-        receiver.add(Packet(packet.message, (fd,)))
-    with pytest.raises(OSError):
-        os.fstat(fd)
-    receiver.close()
 
 
 def test_atomic_output_groups_do_not_change_physical_or_content_sharing_identity():

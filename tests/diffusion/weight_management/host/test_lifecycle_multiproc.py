@@ -6,6 +6,8 @@ import ctypes
 import gc
 import mmap
 import os
+import secrets
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,14 +19,15 @@ from tests.diffusion.weight_management.host.test_shared_storage import (
     final_manifest,
     fingerprints,
     manager_inputs,
+    singleton_storage,
     targets,
     write,
 )
-from vllm_omni.diffusion.weight_management.errors import LifecycleError
+from vllm_omni.diffusion.weight_management.errors import FinalizeError, LifecycleError
 from vllm_omni.diffusion.weight_management.host.election import Election
 from vllm_omni.diffusion.weight_management.host.protocol import close_fds
 from vllm_omni.diffusion.weight_management.host.sysapi import SysApi
-from vllm_omni.diffusion.weight_management.interfaces import Elections, Topology
+from vllm_omni.diffusion.weight_management.interfaces import Topology
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -102,7 +105,7 @@ def test_inherited_private_storage_cannot_unmap_a_reused_dontfork_address():
 
 def remote_election(deployment: str) -> Election:
     """Connect a second public manager to the existing local writer."""
-    manager, _, layout, record = manager_inputs(0, 1, deployment)
+    manager, _, layout, record = manager_inputs(0, 1)
     topology = Topology(deployment, True, 0, 1, (record,), ())
     sharing = manager.share_plan(topology, fingerprints(layout, 1))
     return manager.elect(sharing)
@@ -359,7 +362,6 @@ def test_forks_during_listener_accept_and_peer_cleanup_release_all_hwm_sockets()
 
 def test_election_bind_failure_releases_the_new_socket(monkeypatch):
     import socket
-    from unittest.mock import Mock
 
     before = fd_links()
     monkeypatch.setattr(socket.socket, "bind", Mock(side_effect=RuntimeError("bind failed")))
@@ -370,10 +372,7 @@ def test_election_bind_failure_releases_the_new_socket(monkeypatch):
 
 def test_add_seals_fault_aborts_before_irreversible_kernel_seals(monkeypatch):
     """The exact seal fault boundary poisons storage and releases protocol owners."""
-    from vllm_omni.diffusion.weight_management.errors import FinalizeError
-
     manager, expected, layout, sharing, election, elections = admitted_singleton()
-    from unittest.mock import Mock
 
     monkeypatch.setattr(manager._sysapi, "seal_file", Mock(side_effect=OSError("seal failed")))
     storage = manager.allocate(layout, sharing, elections)
@@ -393,38 +392,22 @@ def test_add_seals_fault_aborts_before_irreversible_kernel_seals(monkeypatch):
 
 def test_waiter_bind_fault_releases_received_handoff_descriptors(monkeypatch):
     """A finalization failure after complete receipt leaves no waiter-owned backing."""
-    from vllm_omni.diffusion.weight_management.errors import FinalizeError
-
-    manager, expected, layout, sharing, election, elections = admitted_singleton()
-    storage = manager.allocate(layout, sharing, elections)
-    storage.connect_writer()
-    tensors, owned = targets(storage)
-    write(storage, tensors)
-    storage.seal(final_manifest(expected, tensors, owned))
-    waiter, other_expected, other_layout, record = manager_inputs(0, 1, sharing.deployment_id)
-    topology = Topology(sharing.deployment_id, True, 0, 1, (record,), ())
-    other_sharing = waiter.share_plan(topology, fingerprints(other_layout, 1))
-    other_election = waiter.elect(other_sharing)
-    other_elections = Elections(other_election, (other_election.record(),))
-    waiter.admit(topology, other_sharing, other_elections, other_layout)
-    received = waiter.allocate(other_layout, other_sharing, other_elections)
-    try:
-        received.connect_writer()
-        from unittest.mock import Mock
-
-        monkeypatch.setattr(received, "_adopt_files", Mock(side_effect=OSError("adoption failed")))
-        other_tensors, other_owned = targets(received)
-        write(received, other_tensors)
-        with pytest.raises(FinalizeError) as caught:
-            received.seal(final_manifest(other_expected, other_tensors, other_owned))
-        assert "adoption failed" in str(caught.value.__cause__)
-        with pytest.raises(LifecycleError):
-            received.view("encoder.a")
-    finally:
-        received.close()
-        other_election.close()
-        storage.close()
-        election.close()
+    deployment = secrets.token_hex(16)
+    with singleton_storage(deployment) as (storage, expected, _):
+        storage.connect_writer()
+        tensors, owned = targets(storage)
+        write(storage, tensors)
+        storage.seal(final_manifest(expected, tensors, owned))
+        with singleton_storage(deployment) as (received, other_expected, _):
+            received.connect_writer()
+            monkeypatch.setattr(received, "_adopt_files", Mock(side_effect=OSError("adoption failed")))
+            other_tensors, other_owned = targets(received)
+            write(received, other_tensors)
+            with pytest.raises(FinalizeError) as caught:
+                received.seal(final_manifest(other_expected, other_tensors, other_owned))
+            assert "adoption failed" in str(caught.value.__cause__)
+            with pytest.raises(LifecycleError):
+                received.view("encoder.a")
 
 
 def test_repeated_manager_creation_does_not_register_duplicate_fork_hooks(monkeypatch):

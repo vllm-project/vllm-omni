@@ -16,6 +16,7 @@ import torch
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from ..interfaces import storage_span, valid_layout
 from ..observability import record_host_mapping
+from ..parameter import copy_parameter_metadata
 from .layout import HostLayout, LocalFileLayout, TensorLayout, _round_page, pack_local_file
 from .sysapi import HostMapping
 
@@ -152,28 +153,12 @@ class PrivateHostStorage(Storage):
     def _relayout(self, manifest: FinalManifest) -> None:
         """Move declared changed-layout replacements into final anonymous storage."""
         old = self._layout.local_tensors
-        final = {entry.name: entry for entry in manifest.entries}
-        changed = [
-            name
-            for name, tensor in old.items()
-            if (tensor.shape, tensor.dtype, tensor.stride) != (final[name].shape, final[name].dtype, final[name].stride)
-        ]
+        changed = final_replacements(old.values(), manifest)
         if not changed:
             return
-        if any(not old[name].replaced_at_finalize for name in changed):
-            raise FinalizeError("undeclared host finalization replacement", where=", ".join(changed))
         grouped: dict[str, list[TensorLayout]] = {}
-        for name, tensor in old.items():
-            entry = final[name]
-            if not valid_layout(entry.shape, entry.stride):
-                raise FinalizeError("invalid final host tensor layout", where=name)
-            tensor = replace(
-                tensor,
-                shape=entry.shape,
-                dtype=entry.dtype,
-                stride=entry.stride,
-                nbytes=storage_span(entry.shape, entry.dtype, entry.stride),
-            )
+        for name, original in old.items():
+            tensor = changed.get(name, original)
             grouped.setdefault(f"{tensor.component}/{str(tensor.dtype).removeprefix('torch.')}", []).append(tensor)
         files = tuple(
             pack_local_file(key, tensors, manifest.digest(tensor.name for tensor in tensors))
@@ -182,9 +167,7 @@ class PrivateHostStorage(Storage):
         layout = replace(self._layout, local_files=files)
         if layout.local_mapping_bytes > self._layout.private_relayout_bytes:
             raise FinalizeError("final private mappings exceed admitted bounds")
-        tensors = layout.local_tensors
-        if sum(_round_page(tensors[name].nbytes) for name in changed) > self._layout.transient_bytes:
-            raise FinalizeError("final private replacements exceed admitted transient bytes")
+        validate_replacement_budget(self._layout, changed)
         sources = dict(self._views)
         for name in changed:
             live = manifest.live(name)
@@ -277,6 +260,36 @@ def validate_final(
     validate_bindings(declared, final_manifest, views)
 
 
+def final_replacements(tensors: Iterable[TensorLayout], manifest: FinalManifest) -> dict[str, TensorLayout]:
+    """Resolve declared layout changes before allocating any replacement mappings."""
+    entries = {entry.name: entry for entry in manifest.entries}
+    changed = {}
+    for tensor in tensors:
+        entry = entries.get(tensor.name)
+        if entry is None:
+            raise FinalizeError("host tensor missing from final manifest", where=tensor.name)
+        if (entry.shape, entry.dtype, entry.stride) == (tensor.shape, tensor.dtype, tensor.stride):
+            continue
+        if not tensor.replaced_at_finalize:
+            raise FinalizeError("undeclared host finalization replacement", where=tensor.name)
+        if not valid_layout(entry.shape, entry.stride):
+            raise FinalizeError("invalid final host tensor layout", where=tensor.name)
+        changed[tensor.name] = replace(
+            tensor,
+            shape=entry.shape,
+            dtype=entry.dtype,
+            stride=entry.stride,
+            nbytes=storage_span(entry.shape, entry.dtype, entry.stride),
+        )
+    return changed
+
+
+def validate_replacement_budget(layout: HostLayout, changed: dict[str, TensorLayout]) -> None:
+    """Each live replacement can occupy a separate allocation."""
+    if sum(_round_page(tensor.nbytes) for tensor in changed.values()) > layout.transient_bytes:
+        raise FinalizeError("final host replacements exceed admitted transient bytes")
+
+
 def validate_host_names(layout: HostLayout, final_manifest: FinalManifest) -> None:
     """Check the complete host partition once before any backend publishes bindings."""
     names = set(layout.local_tensors)
@@ -358,10 +371,11 @@ def rebind_to_view(obj: torch.Tensor, target: torch.Tensor, name: str) -> None:
             else:
                 replacement = obj.__class__.__new__(obj.__class__, target, requires_grad=obj.requires_grad)
                 replacement.requires_grad_(obj.requires_grad)
+            copy_parameter_metadata(obj, replacement)
         else:
             replacement = target.detach() if type(obj) is torch.Tensor else target.as_subclass(type(obj))
             replacement.requires_grad_(obj.requires_grad)
-        replacement.__dict__.update(obj.__dict__)
+            replacement.__dict__.update(obj.__dict__)
         torch.utils.swap_tensors(obj, replacement)
     except Exception as error:
         raise FinalizeError("host live object cannot be rebound", where=name) from error

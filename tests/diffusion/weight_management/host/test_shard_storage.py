@@ -28,7 +28,7 @@ from vllm_omni.diffusion.weight_management.errors import AllocationError, Finali
 from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
 from vllm_omni.diffusion.weight_management.host.record import LocalKey, LocalRecord
 from vllm_omni.diffusion.weight_management.host.shard_storage import ShardHostStorage
-from vllm_omni.diffusion.weight_management.host.sysapi import HostMapping, SysApi
+from vllm_omni.diffusion.weight_management.host.sysapi import HostMapping, SysApi, _mapping_api
 from vllm_omni.diffusion.weight_management.interfaces import (
     Elections,
     RankFingerprints,
@@ -62,9 +62,9 @@ def shard_layout(entries, *, cold="thin", count=4, rank=1, units=None):
     return result
 
 
-def allocate(entries, **kwargs):
+def allocate(entries, *, sysapi=None, **kwargs):
     plan = shard_layout(entries, **kwargs)
-    storage = ShardHostStorage(plan, SysApi())
+    storage = ShardHostStorage(plan, sysapi or SysApi())
     storage.connect_writer()
     return plan, storage
 
@@ -142,15 +142,14 @@ def test_global_threshold_duplicate_notifications_partial_writes_and_seal_bytes(
     assert resident_pages(storage) == 2
     tensors["b.weight"][:PAGE].fill_(23)
     assert resident_pages(storage) == 3
-    assert storage._pending_bytes == 0
     tensors["a.weight"].fill_(11)
     storage.note_written("a.weight")
-    assert storage._pending_bytes == 12 * PAGE and resident_pages(storage) == 17
+    assert resident_pages(storage) == 17
     storage.note_written("a.weight")
-    assert storage._pending_bytes == 12 * PAGE
+    assert resident_pages(storage) == 17
     tensors["b.weight"].fill_(23)
     storage.note_written("b.weight")
-    assert storage._pending_bytes == 0 and resident_pages(storage) == 6
+    assert resident_pages(storage) == 6
     assert private_bytes(storage) == 6 * PAGE
     storage.seal(final_manifest(entries, tensors))
     assert resident_pages(storage) == 6
@@ -335,7 +334,9 @@ def test_wholly_outside_targets_and_dtype_ranges_match_shared_flatten_order(cold
 @pytest.mark.parametrize("cold", ["thin", "full_then_trim"])
 def test_zero_only_component_never_reserves_and_has_no_ranges(cold):
     entries = (entry("a.empty", 0),)
-    _, storage = allocate(entries, cold=cold)
+    plan, storage = allocate(entries, cold=cold)
+    assert plan.sharded[0].size == 0
+    assert plan.demand().shard_bytes == plan.demand().cold_extra_bytes == 0
     tensor = storage.view("a.empty")
     assert tensor.numel() == 0 and tensor.is_meta == (cold == "thin")
     assert not storage._maps
@@ -394,9 +395,7 @@ def test_full_trim_relayout_copies_only_owned_final_span_and_rebinds_aliases():
             super().discard(mapping, offset, length)
 
     api = PeakApi()
-    plan = shard_layout((original,), cold="full_then_trim", count=4, rank=1)
-    storage = ShardHostStorage(plan, api)
-    storage.connect_writer()
+    plan, storage = allocate((original,), cold="full_then_trim", sysapi=api)
     storage.view("a.weight").fill_(7)
     old_address = storage._identities["a"].address
     final_entry = replace(original, shape=(2, PAGE), stride=(1, 2), nbytes=2 * PAGE)
@@ -427,6 +426,9 @@ def test_full_trim_accepts_final_tensor_growth_within_unchanged_unit_bounds(rank
         entry("a.b", 3 * PAGE, replaced_at_finalize=True),
     )
     plan, storage = allocate(entries, cold="full_then_trim", count=2, rank=rank)
+    demand = plan.demand()
+    assert demand.transient_bytes == 4 * PAGE
+    assert demand.cold_extra_bytes + demand.transient_bytes + demand.shard_bytes == 10 * PAGE
     final_entries = tuple(replace(e, shape=(2 * PAGE,), nbytes=2 * PAGE) for e in entries)
     tensors = {e.name: torch.full(e.shape, value, dtype=e.dtype) for e, value in zip(final_entries, (7, 13))}
     tensors["a.tied"] = torch.nn.Parameter(tensors["a.a"], requires_grad=False)
@@ -448,14 +450,48 @@ def test_full_trim_accepts_final_tensor_growth_within_unchanged_unit_bounds(rank
 def test_full_trim_rejects_growth_beyond_admitted_transient_before_second_reservation(mocker):
     entries = tuple(entry(f"a.{name}", PAGE, replaced_at_finalize=True) for name in "ab")
     plan, storage = allocate(entries, cold="full_then_trim", count=2, rank=0)
-    assert plan.demand().transient_bytes == PAGE
+    assert plan.demand().transient_bytes == 2 * PAGE
     reserve = mocker.spy(storage._sysapi, "reserve")
-    final_entries = (replace(entries[0], shape=(2 * PAGE,), nbytes=2 * PAGE), replace(entries[1], shape=(0,), nbytes=0))
+    final_entries = (entry("a.a", PAGE + 1), entry("a.b", PAGE - 1))
     tensors = {e.name: torch.zeros(e.shape, dtype=e.dtype) for e in final_entries}
     try:
         with pytest.raises(FinalizeError, match="transient"):
             storage.seal(final_manifest(final_entries, tensors))
-        assert storage._phase == "closed"
+        with pytest.raises(LifecycleError):
+            storage.view(entries[0].name)
+        reserve.assert_not_called()
+    finally:
+        storage.close()
+
+
+def test_full_trim_rejects_unrelated_rebinding_before_repacking(mocker):
+    entries = (entry("a.a", 2 * PAGE, replaced_at_finalize=True), entry("a.b", 2 * PAGE))
+    _, storage = allocate(entries, cold="full_then_trim", count=2, rank=1)
+    reserve = mocker.spy(storage._sysapi, "reserve")
+    storage.view("a.b").fill_(41)
+    tensors = {"a.a": torch.zeros(PAGE, dtype=torch.uint8), "a.b": torch.zeros_like(storage.view("a.b"))}
+    try:
+        with pytest.raises(FinalizeError, match="binding mismatch"):
+            storage.seal(final_manifest((entry("a.a", PAGE), entries[1]), tensors))
+        reserve.assert_not_called()
+    finally:
+        storage.close()
+
+
+def test_full_trim_counts_local_replacements_before_repacking_shards(mocker):
+    entries = tuple(entry(f"a.{name}", PAGE, replaced_at_finalize=True) for name in ("shard", "local"))
+    units = (
+        ShardUnitRequest("shard", "a", "sharded", ("a.shard",)),
+        ShardUnitRequest("local", "a", "local", ("a.local",)),
+    )
+    plan, storage = allocate(entries, cold="full_then_trim", count=2, rank=0, units=units)
+    reserve = mocker.spy(storage._sysapi, "reserve")
+    final_entries = (entry("a.shard", PAGE - 1), entry("a.local", PAGE + 1))
+    tensors = {e.name: torch.zeros(e.shape, dtype=e.dtype) for e in final_entries}
+    try:
+        assert plan.demand().transient_bytes == 2 * PAGE
+        with pytest.raises(FinalizeError, match="transient"):
+            storage.seal(final_manifest(final_entries, tensors))
         reserve.assert_not_called()
     finally:
         storage.close()
@@ -464,6 +500,8 @@ def test_full_trim_rejects_growth_beyond_admitted_transient_before_second_reserv
 @pytest.mark.parametrize("failure", ["unit_growth", "dtype_groups", "undeclared", "shape", "binding"])
 def test_relayout_rejects_growth_and_invalid_metadata_before_second_reservation(failure):
     entries = (entry("a.a", 256, replaced_at_finalize=True), entry("a.b", 512, replaced_at_finalize=True))
+    if failure == "undeclared":
+        entries = tuple(replace(e, replaced_at_finalize=False) for e in entries)
     _, storage = allocate(entries, cold="full_then_trim", count=2, rank=0)
     replacements = list(entries)
     tensors = {e.name: storage.view(e.name) for e in entries}
@@ -472,10 +510,6 @@ def test_relayout_rejects_growth_and_invalid_metadata_before_second_reservation(
     elif failure == "dtype_groups":
         replacements[1] = replace(entries[1], dtype=torch.float32, shape=(128,), nbytes=512)
     elif failure == "undeclared":
-        storage._components["a"] = replace(
-            storage._components["a"],
-            tensors=tuple(replace(t, replaced_at_finalize=False) for t in storage._tensors.values()),
-        )
         replacements[0] = replace(entries[0], shape=(128,), nbytes=128)
     elif failure == "shape":
         replacements[0] = replace(entries[0], shape=(128,), stride=(-1,), nbytes=128)
@@ -486,7 +520,8 @@ def test_relayout_rejects_growth_and_invalid_metadata_before_second_reservation(
             tensors[e.name] = torch.zeros(e.shape, dtype=e.dtype)
     with pytest.raises(FinalizeError):
         storage.seal(final_manifest(replacements, tensors))
-    assert storage._phase == "closed"
+    with pytest.raises(LifecycleError):
+        storage.view(entries[0].name)
 
 
 def test_shard_storage_and_mapping_reject_fork_without_touching_parent_pages():
@@ -510,33 +545,40 @@ def test_shard_storage_and_mapping_reject_fork_without_touching_parent_pages():
     storage.close()
 
 
+class ReservationApi(SysApi):
+    """Track the exported address and optionally fail a second reservation."""
+
+    def __init__(self, second_error=None):
+        super().__init__()
+        self.second_error = second_error
+        self.address = None
+
+    def reserve(self, size):
+        if self.address is not None and self.second_error:
+            raise OSError(self.second_error)
+        mapping = super().reserve(size)
+        self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping.buffer))
+        return mapping
+
+
 def test_partial_allocation_failure_releases_mapping_with_retained_exception():
-    class Failing(SysApi):
+    class RetainingApi(ReservationApi):
         def reserve(self, size):
-            if hasattr(self, "mapping"):
-                raise OSError("second reservation")
             self.mapping = super().reserve(size)
-            self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(self.mapping.buffer))
             return self.mapping
 
-    api = Failing()
+    api = RetainingApi("second reservation")
     plan = shard_layout((entry("a.weight", PAGE * 4), entry("b.weight", PAGE * 4)))
     with pytest.raises(AllocationError) as failure:
         ShardHostStorage(plan, api)
     assert isinstance(failure.value.__cause__, OSError)
-    assert not mapped(api.address)
+    assert api.address is not None and not mapped(api.address)
 
 
 def test_meta_view_failure_releases_already_exported_reservation(monkeypatch):
-    class Recording(SysApi):
-        def reserve(self, size):
-            mapping = super().reserve(size)
-            self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping.buffer))
-            return mapping
-
     entries = tuple(entry(f"a.{name}", PAGE) for name in "abc")
     plan = shard_layout(entries, count=3, rank=1)
-    api = Recording()
+    api = ReservationApi()
     original = torch.empty_strided
 
     def fail_meta(*args, **kwargs):
@@ -548,29 +590,20 @@ def test_meta_view_failure_releases_already_exported_reservation(monkeypatch):
     with pytest.raises(AllocationError) as failure:
         ShardHostStorage(plan, api)
     assert isinstance(failure.value.__cause__, RuntimeError)
-    assert not mapped(api.address)
+    assert api.address is not None and not mapped(api.address)
 
 
 def test_relayout_reservation_failure_reclaims_original_without_dangling_views():
-    class Failing(SysApi):
-        def reserve(self, size):
-            if hasattr(self, "address"):
-                raise OSError("replacement reservation")
-            mapping = super().reserve(size)
-            self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping.buffer))
-            return mapping
-
     original = entry("a.weight", PAGE * 4, replaced_at_finalize=True)
-    api = Failing()
-    storage = ShardHostStorage(shard_layout((original,), cold="full_then_trim"), api)
-    storage.connect_writer()
+    api = ReservationApi("replacement reservation")
+    _, storage = allocate((original,), cold="full_then_trim", sysapi=api)
     storage.view("a.weight").fill_(67)
     final = replace(original, shape=(PAGE * 2,), nbytes=PAGE * 2)
     tensor = torch.full(final.shape, 71, dtype=final.dtype)
     with pytest.raises(FinalizeError) as failure:
         storage.seal(final_manifest((final,), {final.name: tensor}))
     assert isinstance(failure.value.__cause__, OSError)
-    assert not mapped(api.address) and tensor.eq(71).all()
+    assert api.address is not None and not mapped(api.address) and tensor.eq(71).all()
 
 
 def test_checked_discard_rejects_invalid_pages_and_propagates_syscall_failure(monkeypatch):
@@ -585,12 +618,11 @@ def test_checked_discard_rejects_invalid_pages_and_propagates_syscall_failure(mo
     storage.note_written("a.weight")
     with pytest.raises(WriteError, match="reclamation"):
         storage.note_written("b.weight")
-    assert storage._phase == "closed"
+    with pytest.raises(LifecycleError):
+        storage.view(entries[0].name)
 
 
 def test_mapping_discard_checks_kernel_errno(monkeypatch):
-    from vllm_omni.diffusion.weight_management.host.sysapi import _mapping_api
-
     mapping = HostMapping(-1, PAGE, noreserve=True)
 
     def fail(*args):
@@ -607,8 +639,6 @@ def test_mapping_discard_checks_kernel_errno(monkeypatch):
 
 def test_nohuge_advice_failure_unmaps_before_export(monkeypatch):
     """Rejected shard advice propagates errno without a mapping or descriptor leak."""
-    from vllm_omni.diffusion.weight_management.host.sysapi import _mapping_api
-
     api = _mapping_api()
     original = api.madvise
     addresses = []
@@ -636,7 +666,6 @@ def test_nohuge_advice_failure_unmaps_before_export(monkeypatch):
 def test_nonshard_mapping_keeps_existing_advice(monkeypatch, kind):
     """Ordinary private and shared mappings retain their existing THP policy."""
     from vllm_omni.diffusion.weight_management.host.forksafe import close_fd
-    from vllm_omni.diffusion.weight_management.host.sysapi import _mapping_api
 
     api = _mapping_api()
     original = api.madvise
@@ -659,8 +688,6 @@ def test_nonshard_mapping_keeps_existing_advice(monkeypatch, kind):
 
 def test_zero_size_reservation_fails_without_advice_or_export(monkeypatch):
     """A zero-length mmap still fails before any advice or buffer export."""
-    from vllm_omni.diffusion.weight_management.host.sysapi import _mapping_api
-
     monkeypatch.setattr(_mapping_api(), "madvise", lambda *args: pytest.fail("zero mapping reached advice"))
     mapping = HostMapping.__new__(HostMapping)
     with pytest.raises(OSError):
@@ -721,7 +748,6 @@ def write_mixed(storage, expected):
 def test_manager_mixed_local_shard_and_shard_only_ownership(role):
     storage, expected = mixed_storage(secrets.token_hex(16), scoped=role != "private", local=role != "none")
     try:
-        assert storage._role == {"shared": "coordinator", "private": "private", "none": "none"}[role]
         tensors, _ = write_mixed(storage, expected)
         shard_range = storage.ranges(unit("a.shard", "a.shard"))[0]
         assert shard_range.mapping.kind == "shard" and shard_range.length == PAGE
@@ -745,7 +771,6 @@ def test_external_local_waiter_still_materializes_own_private_shard():
     try:
         writer_tensors, _ = write_mixed(writer, expected)
         waiter, expected = mixed_storage(deployment)
-        assert waiter._role == "waiter"
         assert waiter.view("a.local").is_meta and not waiter.view("a.shard").is_meta
         waiter_tensors, _ = write_mixed(waiter, expected)
         assert waiter_tensors["a.local"].eq(43).all()
@@ -761,12 +786,7 @@ def test_external_local_waiter_still_materializes_own_private_shard():
 
 
 def test_shared_allocation_failure_releases_preallocated_private_shard():
-    class Failing(SysApi):
-        def reserve(self, size):
-            mapping = super().reserve(size)
-            self.address = ctypes.addressof(ctypes.c_ubyte.from_buffer(mapping.buffer))
-            return mapping
-
+    class Failing(ReservationApi):
         def create_memfd(self, key, size):
             raise OSError("local allocation failed after shard reservation")
 
@@ -774,7 +794,7 @@ def test_shared_allocation_failure_releases_preallocated_private_shard():
     with pytest.raises(AllocationError) as failure:
         mixed_storage(secrets.token_hex(16), sysapi=api)
     assert isinstance(failure.value.__cause__, OSError)
-    assert not mapped(api.address)
+    assert api.address is not None and not mapped(api.address)
 
 
 @pytest.mark.parametrize("failure", ["missing", "extra", "duplicate", "binding"])
@@ -794,4 +814,5 @@ def test_composite_validates_complete_host_union_before_seal(failure):
         tensors["a.shard"] = tensors["a.shard"].clone()
     with pytest.raises(FinalizeError):
         storage.seal(manifest)
-    assert storage._phase == "closed"
+    with pytest.raises(LifecycleError):
+        storage.view("a.shard")
