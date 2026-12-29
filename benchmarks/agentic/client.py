@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""OpenAI-compatible image client for the agentic benchmark.
-
-Like ``benchmarks.accuracy.common.VllmOmniImageClient``, plus ``extra``: model-specific
-generation fields (e.g. ``true_cfg_scale``) passed through as-is. Named arguments win.
-"""
+"""OpenAI-compatible image client for the agentic benchmark."""
 
 from __future__ import annotations
 

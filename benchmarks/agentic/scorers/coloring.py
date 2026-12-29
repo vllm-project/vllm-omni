@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Programmatic checks for a coloring page.
-
-A coloring page is judged by what a child or a printer needs, not by aesthetics:
-black outlines on white paper, no color, no gray shading, no solid black fills,
-and enough closed regions to color in. Each check is a pure function of the
-pixels, so scores are reproducible and need no judge model.
-"""
+"""Programmatic checks for a coloring page."""
 
 from __future__ import annotations
 
@@ -20,17 +14,10 @@ INK_MAX = 96
 PAPER_MIN = 200
 REGION_SPLIT = 128
 
-# Minimum closed regions by the complexity the prompt asked for.
 MIN_REGIONS = {"simple": 5, "medium": 12, "detailed": 25}
 
-# Widest outline, in units of 1/512 of the short side, that is still a line
-# rather than a fill. "simple" prompts ask for very thick outlines; at 9 units
-# those read as solid fill.
 MAX_STROKE = {"simple": 14, "medium": 9, "detailed": 9}
 
-# Smallest closed region counted, as a fraction of the image; smaller pieces
-# are line noise. "detailed" prompts ask for many small areas, which the
-# default would discard.
 MIN_REGION_AREA = {"simple": 0.0005, "medium": 0.0005, "detailed": 0.0001}
 
 
@@ -40,10 +27,6 @@ class ColoringThresholds:
     max_shading_fraction: float = 0.03
     min_ink_fraction: float = 0.02
     max_ink_fraction: float = 0.35
-    # A solid blob over ~3% of the page is plainly wrong on a coloring page,
-    # while legitimate solid areas (pupils, small accents) stay well under 1%,
-    # so the bound sits between them. Still uncalibrated against real model
-    # outputs; see README.
     max_fill_fraction: float = 0.02
     max_aspect_error: float = 0.03
 
@@ -79,15 +62,13 @@ def _shading_fraction(lum: np.ndarray, ink: np.ndarray, radius: int) -> float:
 
 
 def _fill_fraction(ink: np.ndarray, stroke: int) -> float:
-    # Opening with a square wider than any outline stroke removes the lines and
-    # keeps only areas that are solid black.
     kept = ndimage.binary_opening(ink, structure=np.ones((stroke, stroke), dtype=bool))
     return float(kept.mean())
 
 
 def _closed_regions(lum: np.ndarray, min_area: float) -> int:
     paper = lum >= REGION_SPLIT
-    labels, n = ndimage.label(paper)  # 4-connectivity: a gap in a line leaks the region
+    labels, n = ndimage.label(paper)
     if n == 0:
         return 0
     border = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
@@ -105,11 +86,7 @@ def score_coloring_page(
     complexity: str = "medium",
     thresholds: ColoringThresholds | None = None,
 ) -> ColoringScore:
-    """Score one image. ``target_aspect`` is width / height as requested.
-
-    Keyword-only and free of ``Step`` so it can be exercised from a drawn
-    image in a unit test; ``score()`` below adapts it for the runner.
-    """
+    """Score one image. ``target_aspect`` is width / height as requested."""
     t = thresholds or ColoringThresholds()
     if complexity not in MIN_REGIONS:
         complexity = "medium"
@@ -118,7 +95,6 @@ def score_coloring_page(
     lum = _luminance(rgb)
     ink = lum < INK_MAX
 
-    # Scale the morphology to the image so a 2K page is judged like a 1K one.
     unit = max(1, round(min(h, w) / 512))
     colored = float(((rgb.max(axis=2) - rgb.min(axis=2)) > 40).mean())
     shading = _shading_fraction(lum, ink, radius=2 * unit)

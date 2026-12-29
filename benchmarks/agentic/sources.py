@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Source images for the built-in edit sample, drawn rather than shipped.
-
-An edit needs an input image. Drawing it keeps binaries out of the repository,
-lets an edit-only model run the sample with no text-to-image step, and gives
-the exact box the product occupies, so the preservation check is scored on the
-product and nothing else.
-"""
+"""Source images for the built-in edit sample, drawn rather than shipped."""
 
 from __future__ import annotations
 
@@ -26,7 +20,6 @@ COLORS = {
     "purple": (130, 60, 170),
 }
 
-# How each product is named in an instruction, given its colour.
 PRODUCTS = {
     "mug": "{color} ceramic mug",
     "gift_box": "{color} gift box with a white ribbon",
@@ -36,7 +29,6 @@ PRODUCTS = {
     "potted_plant": "potted plant in a {color} pot",
 }
 
-# Relative bounding box (left, top, right, bottom) each drawing fills.
 BOXES = {
     "mug": (0.38, 0.40, 0.66, 0.72),
     "gift_box": (0.34, 0.32, 0.66, 0.74),
@@ -46,7 +38,7 @@ BOXES = {
     "potted_plant": (0.36, 0.28, 0.64, 0.74),
 }
 
-BACKGROUND = ((238, 236, 232), (212, 208, 202))  # plain studio sweep, top to bottom
+BACKGROUND = ((238, 236, 232), (212, 208, 202))
 SOURCE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vllm-omni" / "agentic_sources"
 
 
@@ -119,7 +111,7 @@ def draw_product(
         d.rectangle(xy(0.475, 0.32, 0.525, 0.46), fill=c, outline=edge, width=line)
         d.rounded_rectangle(xy(0.43, 0.44, 0.57, 0.74), radius=w * 0.02, fill=c, outline=edge, width=line)
         d.rectangle(xy(0.43, 0.54, 0.57, 0.64), fill=white)
-        for x0 in (0.445, 0.47, 0.485, 0.51, 0.54):  # a barcode, so the label has structure across
+        for x0 in (0.445, 0.47, 0.485, 0.51, 0.54):
             d.rectangle(xy(x0, 0.565, x0 + 0.008, 0.615), fill=(40, 40, 40))
         d.rectangle(xy(0.47, 0.29, 0.53, 0.33), fill=(60, 60, 60))
     elif product == "potted_plant":
@@ -156,13 +148,12 @@ def product_mask(product: str, color: str, size: tuple[int, int] = (1024, 1024))
 
 
 def _write(stem: str, image: Image.Image) -> Path:
-    # Named by content, so a changed drawing never reuses a stale file.
     path = SOURCE_DIR / f"{stem}-{hashlib.sha1(image.tobytes()).hexdigest()[:10]}.png"
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(f".{id(path)}.tmp")
         image.save(tmp, format="PNG")
-        tmp.replace(path)  # atomic, so two runs starting together never read half a file
+        tmp.replace(path)
     return path
 
 

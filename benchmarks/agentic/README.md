@@ -248,7 +248,6 @@ skipped and counted, and the rest still runs.
 | `--gen-param K=V` | — | extra generation field; repeatable |
 | `--image-seed` `--seed` | 42, 0 | reproducibility; keep `--seed 0` to compare models on the same tasks |
 | `--gpu-hour-price` `--num-gpus` | —, 1 | enables cost per acceptable image |
-| `--smoke` | — | 10 images per category, for a quick check |
 
 ### Per-model settings
 

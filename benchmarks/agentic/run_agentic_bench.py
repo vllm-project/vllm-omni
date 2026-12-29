@@ -10,6 +10,5 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.agentic.bench import main
 
-
 if __name__ == "__main__":
     raise SystemExit(main())

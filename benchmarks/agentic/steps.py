@@ -1,14 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Synthetic benchmark steps shaped like agent image tool calls.
-
-Agents do not send short user prompts to an image tool. They write a long,
-specific English prompt (production median about 450 characters) that spells
-out style, layout and constraints, and they ask for a page format, not a pixel
-size. Steps here are expanded from templates with a fixed seed, so a given
-version of the benchmark is always the same set. No instance is derived from a
-real user prompt.
-"""
+"""Synthetic benchmark steps shaped like agent image tool calls."""
 
 from __future__ import annotations
 
@@ -17,8 +9,6 @@ from dataclasses import asdict, dataclass
 
 from benchmarks.agentic.sources import COLORS, PRODUCTS, keep_box, source_paths
 
-# Page formats agents ask for, with the closest size a diffusion model serves
-# well (multiples of 64, about 1 MP).
 PAGE_FORMATS = {
     "us_letter_portrait": {"aspect": 8.5 / 11, "size": (896, 1152), "label": "US Letter portrait (8.5x11 in)"},
     "a4_portrait": {"aspect": 210 / 297, "size": (768, 1088), "label": "A4 portrait"},
@@ -91,14 +81,7 @@ AUDIENCE_LABELS = {"toddler": "toddlers (ages 2-4)", "kids": "children (ages 5-9
 
 @dataclass
 class Step:
-    """One image request, and everything needed to score what comes back.
-
-    Only fields every category needs are named here; anything one category
-    cares about goes in ``meta``, which the scorer reads and the report groups
-    by. ``target_aspect`` is separate from ``width``/``height`` on purpose: a
-    model serves sizes that are multiples of 64, a request asks for a page
-    format, and the check has to be against what was asked for.
-    """
+    """One image request, and everything needed to score what comes back."""
 
     id: str
     subtype: str
@@ -114,13 +97,7 @@ class Step:
 
 @dataclass
 class Trajectory:
-    """One task's steps, in order: the unit everything above an image uses.
-
-    It is what a deliverable succeeds or fails as — every step has to pass —
-    and it is also the unit of work, which is what keeps those two from
-    drifting apart. A task whose steps happen not to depend on each other is
-    still one trajectory, because it is still delivered as one thing.
-    """
+    """One task's steps, in order: the unit everything above an image uses."""
 
     task: str
     steps: list[Step]
@@ -136,13 +113,7 @@ PAGES_PER_BOOK = 4
 
 
 def coloring_page_steps(n: int = 100, seed: int = 0) -> list[Step]:
-    """Coloring books adding up to at least ``n`` pages.
-
-    A book is one task: one theme, one audience, one page format, up to
-    ``PAGES_PER_BOOK`` different subjects from the theme. Books cycle evenly
-    over audience and format, and each (theme, audience, format) is used once
-    before any repeats, so no prompt repeats until the combinations run out.
-    """
+    """Coloring books adding up to at least ``n`` pages."""
     rng = random.Random(seed)
     audiences = list(AUDIENCES)
     formats = list(PAGE_FORMATS)
@@ -153,7 +124,6 @@ def coloring_page_steps(n: int = 100, seed: int = 0) -> list[Step]:
     while len(out) < n:
         audience = audiences[book % len(audiences)]
         fmt = formats[(book // len(audiences)) % len(formats)]
-        # An intricate pattern for toddlers is a contradiction, not a test.
         themes = [t for t in SUBJECTS if not (t == "patterns" and audience == "toddler")]
         rng.shuffle(themes)
         theme = min(themes, key=lambda t: (used.get((t, audience, fmt), 0), books_per_theme.get(t, 0)))
@@ -177,8 +147,6 @@ def coloring_page_steps(n: int = 100, seed: int = 0) -> list[Step]:
                     width=f["size"][0],
                     height=f["size"][1],
                     target_aspect=f["aspect"],
-                    # audience is left out: it maps one-to-one to complexity,
-                    # which the scorer reads, and would repeat its breakdown.
                     meta={
                         "task": task,
                         "step": page,
@@ -243,14 +211,7 @@ EDIT_ROUNDS = [
 
 
 def photo_edit_steps(n: int = 100, seed: int = 0) -> list[Step]:
-    """Edit trajectories adding up to at least ``n`` steps.
-
-    A trajectory is one drawn product photo edited three times, each round
-    editing the previous round's output. The source is drawn (see
-    ``sources.py``), so the box to keep is exact and an edit-only model can
-    run the sample. Each of the 36 product and colour pairs is used once
-    before any repeats, so no instruction repeats within 36 trajectories.
-    """
+    """Edit trajectories adding up to at least ``n`` steps."""
     rng = random.Random(seed)
     products, colors = list(PRODUCTS), list(COLORS)
     out: list[Step] = []
@@ -275,8 +236,6 @@ def photo_edit_steps(n: int = 100, seed: int = 0) -> list[Step]:
                 "product": product,
                 "edit": edit,
                 "keep_box": box,
-                # The product's own pixels: the box also holds background,
-                # which every round is allowed to change.
                 "keep_mask": str(mask),
             }
             if i == 1:
