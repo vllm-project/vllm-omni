@@ -300,3 +300,40 @@ def test_turbo_decoder_tile_path_bf16_forced_conv3d_chunking(monkeypatch, device
         actual = decoder.decode(latent)
         assert chunk_calls > 0
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("device_type", _available_test_devices())
+def test_causal_conv3d_default_dispatch_skips_npu_and_allows_explicit_budget(monkeypatch, device_type):
+    from vllm_omni.diffusion.models.magi2 import turbo_vae as turbo_vae_mod
+
+    torch.manual_seed(0)
+    device = torch.device(device_type)
+    conv = _CausalConv3d(4, 4, kernel_size=3).to(device=device, dtype=torch.bfloat16).eval()
+    x = torch.randn(1, 4, 5, 4, 4, device=device, dtype=torch.bfloat16)
+
+    calls = 0
+    orig = conv._forward_temporal_chunks
+
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(turbo_vae_mod, "_CONV3D_MAX_SLICE_BYTES", 1)
+    monkeypatch.setattr(conv, "_forward_temporal_chunks", spy)
+    with torch.inference_mode():
+        unchunked = conv(x, max_slice_bytes=0)
+        assert calls == 0
+
+        default_out = conv(x)
+        if device_type == "npu":
+            assert calls == 0
+            assert torch.equal(default_out, unchunked)
+        else:
+            assert calls == 1
+            torch.testing.assert_close(default_out, unchunked, rtol=2e-2, atol=2e-2)
+
+        calls = 0
+        explicit_out = conv(x, max_slice_bytes=1)
+        assert calls == 1
+        torch.testing.assert_close(explicit_out, unchunked, rtol=2e-2, atol=2e-2)

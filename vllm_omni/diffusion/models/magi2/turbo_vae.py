@@ -245,13 +245,16 @@ class _CausalConv3d(nn.Module):
         assert out is not None
         return out
 
-    def forward(self, x: torch.Tensor, *, max_slice_bytes: int = _CONV3D_MAX_SLICE_BYTES) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, max_slice_bytes: int | None = None) -> torch.Tensor:
         temporal_pad = (self.kernel_size[0] - 1) // 2
+        if max_slice_bytes is None:
+            max_slice_bytes = 0 if x.device.type == "npu" else _CONV3D_MAX_SLICE_BYTES
         if (
             temporal_pad
             and self.kernel_size[0] % 2 == 1
             and self.conv.stride[0] == 1
             and self.conv.dilation[0] == 1
+            and max_slice_bytes > 0
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         ):
