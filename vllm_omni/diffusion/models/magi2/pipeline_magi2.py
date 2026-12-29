@@ -40,6 +40,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
     enable_cross_card_experts,
     prepare_cross_card_context,
+    resolve_layout,
 )
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
@@ -379,13 +380,18 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             "Use layer offload instead: diffusion_offload_config={'mode': 'layer', "
             "'components': ['dit']}, or the legacy --enable-layerwise-offload."
         )
+    num_head_groups = int(getattr(od_config, "mh_moe_num_head_groups", 0) or 0)
     cross_card_layout = (
-        int(getattr(od_config, "mh_moe_num_head_groups", 0) or 0) > 0
+        num_head_groups > 0
         and current_omni_platform.is_npu()
         and tp_size == 1
         and dp_size == 1
         and cfg_size == 1
         and sp_size > 1
+        and resolve_layout(
+            MAGI2_PREVIEW_CONFIG.moe.num_heads, MAGI2_PREVIEW_CONFIG.moe.num_experts, sp_size, num_head_groups
+        ).cards_per_group
+        > 1
     )
     if layerwise_offload and configured_world_size != 1 and not cross_card_layout:
         raise ValueError(

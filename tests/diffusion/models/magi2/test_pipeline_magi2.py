@@ -447,6 +447,23 @@ def test_native_topology_accepts_multi_worker_layerwise_with_cross_card(monkeypa
     )
 
 
+def test_native_topology_rejects_multi_worker_layerwise_when_cross_card_degenerates(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_npu",
+        lambda: True,
+    )
+    with pytest.raises(ValueError, match="single-worker path unless cross-card"):
+        _validate_native_topology(
+            _topology_config(
+                enable_layerwise_offload=True,
+                mh_moe_num_head_groups=4,
+                sequence_parallel_size=4,
+                ulysses_degree=4,
+                additional_config={},
+            )
+        )
+
+
 def test_native_topology_rejects_multi_worker_layerwise_with_cross_card_on_cuda(monkeypatch):
     monkeypatch.setattr(
         "vllm_omni.diffusion.models.magi2.pipeline_magi2.current_omni_platform.is_npu",
