@@ -2233,3 +2233,456 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_during_closing_keeps_the_finished_item() -> None:
+    """#12880: a cancel landing while the closing events are still being sent
+    must not tear the finished item out of the conversation.
+
+    A websocket whose send blocks on the first closing event simulates the
+    slow-client window; the cancel handler sees the response as closing and
+    lets the remaining events finish, so response.done carries the full
+    output and the item stays in the session.
+    """
+
+    class _SlowCloseWebSocket(_FakeWebSocket):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def send_text(self, message: str) -> None:
+            data = json.loads(message)
+            if data.get("type") == "response.output_text.done":
+                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+            await super().send_text(message)
+
+    websocket = _SlowCloseWebSocket()
+    connection = _make_run_connection(websocket)
+    connection._response_task = asyncio.create_task(
+        _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
+    )
+
+    # Let generation finish and the closing events reach the blocking send.
+    await asyncio.sleep(0.2)
+    active = connection.session.active_response
+    assert active is not None and active.closing, "response should be in its closing phase"
+
+    cancel_task = asyncio.create_task(
+        connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+        )
+    )
+    await asyncio.sleep(0.2)
+    assert not connection._response_cancel_event.is_set()
+    assert connection.session.active_response is active
+
+    # The closing events complete: response.done carries the full output...
+    websocket.gate.set()
+    await asyncio.wait_for(connection._response_task, timeout=30.0)
+    await asyncio.wait_for(cancel_task, timeout=30.0)
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    assert [event["response"]["status"] for event in done] == ["completed"]
+    assert done[0]["response"]["output"], done[0]["response"]
+    # ...and the finished item stays in the conversation.
+    assert [
+        getattr(item, "id", None) for item in connection.session.items if getattr(item, "id", None) == active.item_id
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end_during_abort", [False, True])
+async def test_response_cancel_during_generation_still_cancels(end_during_abort: bool) -> None:
+    """Cancellation must not interrupt response.done if the generator exits during abort."""
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    sending_done = asyncio.Event()
+    release_done = asyncio.Event()
+
+    async def generate(**kwargs):
+        started.set()
+        await finish.wait()
+        yield _text_output("last", [1], finish_reason="stop")
+
+    class _GatedDoneSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            if end_during_abort and json.loads(message)["type"] == "response.done":
+                sending_done.set()
+                await asyncio.wait_for(release_done.wait(), timeout=5.0)
+            await super().send_text(message)
+
+    async def abort(_request_id: str) -> None:
+        if end_during_abort:
+            finish.set()
+            await asyncio.wait_for(sending_done.wait(), timeout=5.0)
+
+    websocket = _GatedDoneSocket()
+    connection = _make_run_connection(websocket)
+    connection.engine.abort = abort
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+        reasoning_effort=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    connection._response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(started.wait(), timeout=30.0)
+    assert not active.closing
+
+    await connection._handle_response_cancel(
+        types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+    )
+    if end_during_abort:
+        assert sending_done.is_set()
+        assert not connection._response_task.done()
+    release_done.set()
+    await asyncio.wait_for(connection._response_task, timeout=30.0)
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    assert [event["response"]["status"] for event in done] == ["cancelled"]
+    assert active.item_id in [getattr(item, "id", None) for item in connection.session.items]
+
+
+@pytest.mark.asyncio
+async def test_response_create_during_closing_waits_for_the_closing_task() -> None:
+    """#13056 follow-up: a response.create landing while the closing events are
+    still being sent must wait for them instead of replacing active_response
+    mid-flight.
+
+    Without the wait, the old task's _mark_terminal_response no longer
+    matches (first response.done lost), its exit clears active_response from
+    under the new response (second response never starts; later cancels hit
+    response_cancel_not_active), and the new prompt is built before the
+    finished item's content is committed.
+    """
+
+    class _SlowCloseWebSocket(_FakeWebSocket):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = asyncio.Event()
+
+        async def send_text(self, message: str) -> None:
+            data = json.loads(message)
+            if data.get("type") == "response.output_text.done":
+                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+            await super().send_text(message)
+
+    websocket = _SlowCloseWebSocket()
+    connection = _make_run_connection(websocket)
+    first_task = asyncio.create_task(
+        _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
+    )
+    connection._response_task = first_task
+
+    # Let generation finish and the closing events reach the blocking send.
+    await asyncio.sleep(0.2)
+    first_active = connection.session.active_response
+    assert first_active is not None and first_active.closing, "response should be in its closing phase"
+
+    # A new response.create lands inside the window; it must park on the
+    # closing task instead of replacing active_response.
+    connection.session.config.output_modalities = ["text"]
+    second_prompts: list[Any] = []
+
+    async def generate_second(**kwargs):
+        second_prompts.append(kwargs.get("prompt_token_ids"))
+        yield _text_output("Second reply", [2], finish_reason="stop")
+
+    create_task = asyncio.create_task(
+        connection._handle_response_create(
+            types.ResponseCreateEvent(type="response.create", event_id="evt_create2", response=None)
+        )
+    )
+    # While the create is parked, the old response must still be the active
+    # one and no response.created may have been sent for the new response.
+    await asyncio.sleep(0.2)
+    assert connection.session.active_response is first_active
+    assert not [event for event in _websocket_events(websocket) if event["type"] == "response.created"]
+    connection.engine.generate = generate_second
+
+    # The closing events complete; the create proceeds only afterwards.
+    websocket.gate.set()
+    await asyncio.wait_for(first_task, timeout=30.0)
+    await asyncio.wait_for(create_task, timeout=30.0)
+    assert connection._response_task is not first_task
+    await asyncio.wait_for(connection._response_task, timeout=30.0)
+
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    # Both responses get their terminal event, in order, with full output.
+    assert [event["response"]["status"] for event in done] == ["completed", "completed"]
+    assert done[0]["response"]["output"], done[0]["response"]
+    assert done[1]["response"]["output"], done[1]["response"]
+    assert len({event["response"]["id"] for event in done}) == 2
+    # The finished item stays in the conversation and the session is clean.
+    assert first_active.item_id in [getattr(item, "id", None) for item in connection.session.items]
+    assert connection.session.active_response is None
+    # The new response's prompt was built after the closing events, so it
+    # contains the finished first reply.
+    renderer_conversation = connection.chat_handler.renderer.conversations[-1]
+    assert any("Hello world" in text for text in _prompt_texts(renderer_conversation)), renderer_conversation
+    assert second_prompts, "the second response never generated"
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_during_generator_cleanup_keeps_the_finished_item() -> None:
+    """A cancel landing while the response task is suspended in the generator's
+    aclose() -- after the final delta was already sent -- must not tear the
+    finished item out: the closing flag is set before the cleanup await, so the
+    cancel waits for the closing events instead of cancelling the task."""
+
+    class _GatedAcloseGen:
+        def __init__(self, agen: Any, gate: asyncio.Event) -> None:
+            self._agen = agen
+            self.gate = gate
+            # Set as soon as aclose() is entered, so the test can wait for
+            # the task to be exactly in that window instead of sleeping.
+            self.entered = asyncio.Event()
+
+        def __aiter__(self):
+            return self._agen.__aiter__()
+
+        async def aclose(self) -> None:
+            self.entered.set()
+            await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+            await self._agen.aclose()
+
+    gate = asyncio.Event()
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    wrapped: dict[str, Any] = {}
+    generate_started = asyncio.Event()
+
+    def generate(**kwargs):
+        generate_started.set()
+
+        async def _agen():
+            yield _text_output("Hello world", [1], finish_reason="stop")
+
+        wrapped["gen"] = _GatedAcloseGen(_agen(), gate)
+        return wrapped["gen"]
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+        reasoning_effort=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    connection._response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+
+    # The final delta was sent; wait until the task is inside aclose().
+    await asyncio.wait_for(generate_started.wait(), timeout=30.0)
+    await asyncio.wait_for(wrapped["gen"].entered.wait(), timeout=30.0)
+    assert connection.session.active_response is active
+    assert active.closing, "the closing flag must be set before the generator cleanup await"
+
+    # The cancel lands while the task is suspended in aclose().
+    cancel_task = asyncio.create_task(
+        connection._handle_response_cancel(
+            types.ResponseCancelEvent(type="response.cancel", event_id=None, response_id=None)
+        )
+    )
+    await asyncio.sleep(0.2)
+    assert not connection._response_cancel_event.is_set()
+    assert connection.session.active_response is active
+
+    # Releasing the gate lets the closing events finish with the full output.
+    gate.set()
+    await asyncio.wait_for(connection._response_task, timeout=30.0)
+    await asyncio.wait_for(cancel_task, timeout=30.0)
+    events = _websocket_events(websocket)
+    done = [event for event in events if event["type"] == "response.done"]
+    assert [event["response"]["status"] for event in done] == ["completed"]
+    assert done[0]["response"]["output"], done[0]["response"]
+    assert active.item_id in [getattr(item, "id", None) for item in connection.session.items]
+
+
+@pytest.mark.asyncio
+async def test_stalled_closing_send_does_not_block_disconnect() -> None:
+    """A closing send stuck on a client that stopped reading must not block
+    the receive loop: the dispatcher's wait for the closing task is bounded, a
+    replacement response.create is rejected without starting, and a queued
+    disconnect still reaches cleanup, which cancels the stuck send."""
+
+    class _GatedSendWebSocket(_ScriptedWebSocket):
+        def __init__(self, incoming: list[str]) -> None:
+            super().__init__(incoming)
+            self.gate = asyncio.Event()
+            self.parked = asyncio.Event()
+            self.session_created = asyncio.Event()
+            self.allow_receive = asyncio.Event()
+            self.allow_disconnect = asyncio.Event()
+            self._first_receive = True
+
+        async def receive_text(self) -> str:
+            if self.incoming:
+                # Hold the replacement create back until the closing turn is
+                # parked, so the dispatch lands exactly in the stuck window.
+                if self._first_receive:
+                    self._first_receive = False
+                    await self.allow_receive.wait()
+                return self.incoming.pop(0)
+            await self.allow_disconnect.wait()
+            raise WebSocketDisconnect()
+
+        async def send_text(self, message: str) -> None:
+            data = json.loads(message)
+            if data.get("type") == "session.created":
+                self.session_created.set()
+            if data.get("type") == "response.output_text.done":
+                self.parked.set()
+                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+            await super().send_text(message)
+
+    websocket = _GatedSendWebSocket([json.dumps({"type": "response.create"})])
+    connection = _make_run_connection(websocket)
+    connection._closing_drain_timeout = 0.2
+    generate_calls: list[Any] = []
+
+    async def generate(**kwargs):
+        generate_calls.append(kwargs)
+        yield _text_output("Hello world", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+        reasoning_effort=None,
+    )
+
+    # The receive loop starts first: the connection handshake completes
+    # while the send lock is still free, then parks on the gated receive.
+    connection_task = asyncio.create_task(connection.handle_connection())
+    await asyncio.wait_for(websocket.session_created.wait(), timeout=30.0)
+
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    connection._response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+
+    # The closing events reach the gated send and park there.
+    await asyncio.wait_for(websocket.parked.wait(), timeout=30.0)
+    assert active.closing
+
+    # A replacement create followed by a disconnect flow through the real
+    # receive loop; the bounded wait rejects the create and lets the
+    # disconnect in, so cleanup runs without the gate being released.
+    websocket.allow_receive.set()
+    websocket.allow_disconnect.set()
+    await asyncio.wait_for(connection_task, timeout=30.0)
+
+    assert not websocket.gate.is_set()
+    assert not connection._connected
+    assert connection._response_cancel_event.is_set()
+    assert connection._response_task.done()
+    # No second prompt reached the engine with incomplete history.
+    assert len(generate_calls) == 1
+    # The rejected create never announced a response of its own. Its
+    # best-effort "still finishing" error may or may not be deliverable:
+    # the client has disconnected by the time the stuck send's lock frees.
+    assert not [event for event in _websocket_events(websocket) if event["type"] == "response.created"]
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_during_stalled_closing_does_not_block_disconnect() -> None:
+    """A response.cancel landing while a closing send is stuck must not park
+    the receive loop: the cancel returns immediately (the turn finishes on
+    its own), so a queued disconnect is read right away and its cleanup
+    cancels the stuck send -- well before the closing drain timeout."""
+
+    class _GatedSendWebSocket(_ScriptedWebSocket):
+        def __init__(self, incoming: list[str]) -> None:
+            super().__init__(incoming)
+            self.gate = asyncio.Event()
+            self.parked = asyncio.Event()
+            self.session_created = asyncio.Event()
+            self.allow_receive = asyncio.Event()
+            self.allow_disconnect = asyncio.Event()
+            self._first_receive = True
+
+        async def receive_text(self) -> str:
+            if self.incoming:
+                if self._first_receive:
+                    self._first_receive = False
+                    await self.allow_receive.wait()
+                return self.incoming.pop(0)
+            await self.allow_disconnect.wait()
+            raise WebSocketDisconnect()
+
+        async def send_text(self, message: str) -> None:
+            data = json.loads(message)
+            if data.get("type") == "session.created":
+                self.session_created.set()
+            if data.get("type") == "response.output_text.done":
+                self.parked.set()
+                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+            await super().send_text(message)
+
+    websocket = _GatedSendWebSocket([json.dumps({"type": "response.cancel"})])
+    connection = _make_run_connection(websocket)
+
+    async def generate(**kwargs):
+        yield _text_output("Hello world", [1], finish_reason="stop")
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+        reasoning_effort=None,
+    )
+
+    # The receive loop starts first, completes the handshake, then parks on
+    # the gated receive while the closing turn grabs the send lock.
+    connection_task = asyncio.create_task(connection.handle_connection())
+    await asyncio.wait_for(websocket.session_created.wait(), timeout=30.0)
+
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    connection._response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(websocket.parked.wait(), timeout=30.0)
+    assert active.closing
+
+    # response.cancel followed by a disconnect: the cancel dispatch must
+    # return promptly, the disconnect is read, and cleanup tears the stuck
+    # send down -- without releasing the gate and without ever waiting the
+    # full closing drain timeout.
+    websocket.allow_receive.set()
+    websocket.allow_disconnect.set()
+    await asyncio.wait_for(connection_task, timeout=5.0)
+
+    assert not websocket.gate.is_set()
+    assert not connection._connected
+    assert connection._response_cancel_event.is_set()
+    assert connection._response_task.done()
