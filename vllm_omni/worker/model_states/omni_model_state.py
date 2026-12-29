@@ -1124,37 +1124,18 @@ class OmniModelState(DefaultModelState):
             req_indices = [int(input_batch.idx_mapping_np[i]) for i in range(input_batch.num_reqs)]
             buffers = [self.intermediate_buffer.buffers[req_idx] for req_idx in req_indices]
             if all(buf and "req_id" in buf and not is_warmup_request(buf["req_id"]) for buf in buffers):
-                query_start_loc = getattr(input_batch, "query_start_loc", None)
-                row_starts: torch.Tensor | None = None
-                if (
-                    isinstance(query_start_loc, torch.Tensor)
-                    and query_start_loc.device == hidden_states.device
-                    and query_start_loc.shape[0] >= input_batch.num_reqs + 1
-                ):
-                    row_starts = query_start_loc[: input_batch.num_reqs]
-                    last_token_indices = query_start_loc[1 : input_batch.num_reqs + 1] - 1
+                n = input_batch.num_reqs
+                starts = getattr(input_batch, "query_start_loc", None)
+                if isinstance(starts, torch.Tensor) and starts.device == hidden_states.device and len(starts) > n:
+                    row_starts = starts[:n]
+                    last_token_indices = starts[1 : n + 1] - 1
                 else:
-                    last_token_indices = torch.as_tensor(
-                        [
-                            int(input_batch.query_start_loc_np[i]) + int(input_batch.num_scheduled_tokens[i]) - 1
-                            for i in range(input_batch.num_reqs)
-                        ],
-                        device=hidden_states.device,
-                        dtype=torch.long,
-                    )
+                    bounds = torch.as_tensor(self._request_token_spans(input_batch), device=hidden_states.device)
+                    row_starts = bounds[:, 0]
+                    last_token_indices = bounds[:, 1] - 1
                 if num_rejected is not None:
-                    if row_starts is None:
-                        row_starts = torch.as_tensor(
-                            [int(input_batch.query_start_loc_np[i]) for i in range(input_batch.num_reqs)],
-                            device=hidden_states.device,
-                            dtype=last_token_indices.dtype,
-                        )
-                    rejected = num_rejected[: input_batch.num_reqs].to(
-                        device=last_token_indices.device,
-                        dtype=last_token_indices.dtype,
-                    )
                     last_token_indices = torch.clamp(
-                        last_token_indices - rejected,
+                        last_token_indices - num_rejected[:n].to(last_token_indices),
                         min=row_starts,
                         max=last_token_indices,
                     )
@@ -1193,20 +1174,15 @@ class OmniModelState(DefaultModelState):
                         keepdim=False,
                     )
                 return
-        rejected_list: list[int] | None = (
-            num_rejected[: input_batch.num_reqs].tolist() if num_rejected is not None else None
-        )
-        for i in range(input_batch.num_reqs):
+        spans = self._request_token_spans(input_batch, num_rejected)
+        for i, (start, end) in enumerate(spans):
             req_idx = int(input_batch.idx_mapping_np[i])
             buf = self.intermediate_buffer.buffers[req_idx]
             if not buf or "req_id" not in buf:
                 continue
             if is_warmup_request(buf["req_id"]):
                 continue
-            start = int(input_batch.query_start_loc_np[i])
-            n_tok = int(input_batch.num_scheduled_tokens[i])
-            kept_tok = n_tok if rejected_list is None else min(max(1, n_tok - int(rejected_list[i])), n_tok)
-            h_slice = hidden_states[start : start + kept_tok]
+            h_slice = hidden_states[start:end]
             info = {key: value for key, value in buf.items() if isinstance(key, str) and key != "hidden_states"}
             if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
                 info["multimodal_outputs"] = multimodal_outputs
@@ -1261,11 +1237,30 @@ class OmniModelState(DefaultModelState):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _request_token_spans(input_batch: InputBatch) -> list[tuple[int, int]]:
-        """``(start, end)`` token rows of each request, built with NumPy instead of a per-row loop."""
+    def _request_token_spans(
+        input_batch: InputBatch, num_rejected: torch.Tensor | None = None
+    ) -> list[tuple[int, int]]:
+        """Host spans for models that consume per-request slices."""
         n = input_batch.num_reqs
-        starts = np.asarray(input_batch.query_start_loc_np[:n], dtype=np.int64)
-        ends = starts + np.asarray(input_batch.num_scheduled_tokens[:n], dtype=np.int64)
+        offsets = np.asarray(input_batch.query_start_loc_np[: n + 1])
+        scheduled = np.asarray(input_batch.num_scheduled_tokens[:n])
+        device_offsets = getattr(input_batch, "query_start_loc", None)
+        rejected = None
+        if isinstance(device_offsets, torch.Tensor) and len(device_offsets) > n:
+            if num_rejected is not None:
+                # Scalar hooks already need one host read. Include the actual
+                # query boundaries in it, since CPU widths may be upper bounds.
+                snapshot = torch.cat((device_offsets[: n + 1], num_rejected[:n])).cpu().numpy()
+                offsets, rejected = snapshot[: n + 1], snapshot[n + 1 :]
+            elif getattr(input_batch, "num_draft_tokens", 0) and len(offsets) > n and offsets[n] < scheduled.sum():
+                # A compacted batch can redistribute the draft budget on device.
+                offsets = device_offsets[: n + 1].cpu().numpy()
+        if num_rejected is not None and rejected is None:
+            rejected = num_rejected[:n].cpu().numpy()
+        starts = offsets[:n]
+        ends = offsets[1:] if len(offsets) > n else starts + scheduled
+        if rejected is not None:
+            ends = np.clip(ends - rejected, starts + 1, ends)
         return list(zip(starts.tolist(), ends.tolist()))
 
     def postprocess_model_output(

@@ -52,12 +52,21 @@ Opting out omits hidden-state output copies, while logits and sampling continue
 to receive the original hidden states. Models without the flag retain the
 existing hidden-state payload behavior.
 
-When speculative decoding verifies draft tokens on an AR stage, `OmniAsyncOutput`
-publishes only the `num_scheduled_tokens - num_rejected` accepted leading rows
-for each request across hidden states, batch-flat token tensors, and
-request-scoped token-aligned payload lists (`codes.*`, `hidden_states.*`,
-`latent*`, `meta.codec_frame_valid`), while preserving static conditioning and
-client media axes (`codes.ref`, `meta.*`, waveforms). Full-payload stages
+During speculative verification, each request keeps the leading
+`query_start_loc[i + 1] - query_start_loc[i] - num_rejected[i]` rows.
+Adaptive verification can redistribute drafts on device. The CPU schedule is
+an upper bound and CPU offsets can reflect a different split. The runner saves
+the device offsets with the rejection counts before reusing the input buffers.
+`OmniAsyncOutput` reads that snapshot after the copy event for both full
+payloads and async chunks.
+
+The same spans apply to hidden states, batch-flat token tensors and request
+lists of token deltas such as `codes.mel`, `hidden_states.latent` and the
+latent position ledger. A request-local `codes.audio` tensor carries token
+rows when paired with a token-aligned `meta.codec_frame_valid` vector.
+Without that ledger it can be a cumulative snapshot whose consumer reads
+only the new tail. Preserve that history, static conditioning and client
+media even when their lengths equal the query width. Full-payload stages
 snapshot pre-step `req_states.num_computed_tokens.gpu` before
 `postprocess_sampled()` advances device progress so `full_payload_token_ranges`
 remain aligned across draft rejections. Models using base

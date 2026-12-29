@@ -2176,6 +2176,9 @@ def test_run_postprocess_excludes_rejected_draft_rows(batched: bool, use_gpu_qsl
     batch.num_scheduled_tokens = [5, 4, 4]
     batch.query_start_loc_np = np.array([0, 5, 9, 13], dtype=np.int32)
     if use_gpu_qsl:
+        # Adaptive verification distributes the budget differently on device.
+        batch.num_scheduled_tokens = [5, 5, 5]
+        batch.query_start_loc_np = np.array([0, 5, 8, 13], dtype=np.int32)
         batch.query_start_loc = torch.tensor([0, 5, 9, 13], dtype=torch.long)
 
     seen_slices: list[torch.Tensor] = []
