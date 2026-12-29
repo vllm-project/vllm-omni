@@ -21,7 +21,7 @@ from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import (
 
 pytestmark = [
     pytest.mark.core_model,
-    *hardware_marks(res={"cuda": ["L4", "H100", "H200"]}),
+    *hardware_marks(res={"cuda": ["L4", "H200"]}),
     pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA"),
     pytest.mark.nvidia_only,
 ]

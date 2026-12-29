@@ -116,6 +116,63 @@ def test_a_changed_flag_captures_its_own_graph(platform):
     assert runner.stats()["captures"] == 2
 
 
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [("KJ", True), ("JJ", False), ("KCKJJJK", True), ("JCJKKKK", False)],
+)
+def test_replay_window_requires_the_original_entry(platform, route, expected):
+    runner = build_denoise_graph_runner(_od_config(), _affine, "T")
+    assert runner is not None
+
+    def run(key, value):
+        x = torch.full((3 if key == "C" else 2,), float(value))
+        torch.testing.assert_close(runner(variant="K" if key == "C" else key, x=x), _affine(x=x))
+
+    target = {"x": torch.ones(2)}
+    run("K", 1)
+    run("J", 2)
+    before = runner.replay_snapshot(target, variant="K")
+    for i, key in enumerate(route, 3):
+        run(key, i)
+    after = runner.replay_snapshot(target, variant="K")
+    assert runner.replays == 2 + len(route)
+    assert runner.evictions == (0 if len(route) == 2 else 2)
+    assert cuda_graph_mod.evaluate_graph_replay_window(before, after) is expected
+
+
+def test_replay_window_rejects_cold_missing_and_eager(platform):
+    runner = build_denoise_graph_runner(_od_config(), _affine, "T")
+    assert runner is not None
+    inputs = {"x": torch.ones(2)}
+    check = cuda_graph_mod.evaluate_graph_replay_window
+    assert runner.replay_snapshot(inputs) is None
+    runner(**inputs)
+    warm = runner.replay_snapshot(inputs)
+    assert not check(None, warm) and not check(warm, warm)
+    platform.outer_capture = True
+    runner(**inputs)
+    platform.outer_capture = False
+    runner(**inputs)
+    assert not check(warm, runner.replay_snapshot(inputs))
+    runner.clear()
+    assert not check(warm, runner.replay_snapshot(inputs))
+
+
+def test_replay_snapshot_is_non_owning_and_runner_local(platform):
+    inputs = {"x": torch.ones(2)}
+    runner = build_denoise_graph_runner(_od_config(), _affine, "T")
+    peer = build_denoise_graph_runner(_od_config(), _affine, "T")
+    assert runner is not None and peer is not None
+    runner(**inputs)
+    entry = weakref.ref(next(iter(runner._entries.values())))
+    warm = runner.replay_snapshot(inputs)
+    runner.clear()
+    assert entry() is None
+    peer(**inputs)
+    peer(**inputs)
+    assert not cuda_graph_mod.evaluate_graph_replay_window(warm, peer.replay_snapshot(inputs))
+
+
 def test_list_inputs_and_outputs_replay_per_item(platform):
     # Z-Image's step takes and returns per-sample lists, which may differ in length.
     runner = build_denoise_graph_runner(_od_config(), lambda *, xs: [x * 2 for x in xs], "T")

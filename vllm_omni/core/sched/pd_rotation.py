@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Local prefill/decode phase rotation for the MiniCPM-o 4.5 duplex Thinker."""
+"""Local prefill/decode phase rotation for MiniCPM-o duplex Thinkers."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ logger = init_logger(__name__)
 # A held request is never decode-eligible during that schedule() call.
 _HELD_DECODE_STEP = sys.maxsize
 _ROTATION_CONFIG_KEY = "minicpmo_duplex_split_prefill_decode"
-_MINICPMO45_ARCH = "MiniCPMO45OmniForConditionalGeneration"
+_ADMISSION_CONFIG_KEY = "minicpmo_duplex_max_prefill_admissions"
 
 
 class LocalPDRotator:
@@ -34,8 +34,9 @@ class LocalPDRotator:
     the running list or any waiting queue bypass rotation for that step.
     """
 
-    def __init__(self, *, decode_next: bool = True) -> None:
+    def __init__(self, *, decode_next: bool = True, max_prefill_admissions: int | None = None) -> None:
         self.decode_next = decode_next
+        self.max_prefill_admissions = max_prefill_admissions
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> LocalPDRotator | None:
@@ -46,20 +47,27 @@ class LocalPDRotator:
         if not split_prefill_decode:
             return None
         model = getattr(vllm_config, "model_config", None)
+        supports_rotation = getattr(model, "supports_local_pd_rotation", None)
+        if supports_rotation is None:
+            from vllm_omni.config.pipeline_registry import legacy_pipeline_capabilities
+
+            supports_rotation = legacy_pipeline_capabilities(getattr(model, "model_arch", None)).local_pd_rotation
         eligible = (
-            model is not None
-            and getattr(model, "model_arch", None) == _MINICPMO45_ARCH
+            supports_rotation
             and getattr(model, "model_stage", None) == "llm"
             and getattr(model, "session_mode", None) == "duplex"
         )
         if not eligible:
             logger.warning_once(
-                "%s applies only to the MiniCPM-o 4.5 native-duplex Thinker "
+                "%s applies only to the MiniCPM-o 4.5 or 5.5 native-duplex Thinker "
                 "(model_stage='llm', session_mode='duplex'); ignoring option.",
                 _ROTATION_CONFIG_KEY,
             )
             return None
-        return cls()
+        limit = vllm_config.additional_config.get(_ADMISSION_CONFIG_KEY)
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError(f"{_ADMISSION_CONFIG_KEY} must be a positive integer")
+        return cls(max_prefill_admissions=limit)
 
     def _first_prefill_chunk_size(self, scheduler: OmniARScheduler, request: Request) -> int | None:
         """Match the upstream waiting budget when the running decodes are held.
@@ -104,7 +112,7 @@ class LocalPDRotator:
             num_new_tokens = min(num_new_tokens, threshold)
         if not config.enable_chunked_prefill and num_new_tokens > budget:
             return None
-        return max(0, scheduler._reserve_prefill_lookahead(request, computed, min(num_new_tokens, budget)))
+        return max(0, scheduler._clip_prefill_chunk_end(request, computed, min(num_new_tokens, budget)))
 
     @staticmethod
     def _has_free_slot(scheduler: OmniARScheduler) -> bool:
@@ -262,6 +270,13 @@ class LocalPDRotator:
             saved_max_num_active_reqs = scheduler.max_num_active_reqs
             saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
             scheduler.max_num_active_reqs = 0
+        elif next_decode is True and self.max_prefill_admissions is not None:
+            active = len(scheduler.running) + scheduler.num_waiting_for_streaming_input
+            limit = active + self.max_prefill_admissions
+            if limit < scheduler.max_num_active_reqs:
+                saved_max_num_active_reqs = scheduler.max_num_active_reqs
+                saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
+                scheduler.max_num_active_reqs = limit
         try:
             yield
             if next_decode is not None:

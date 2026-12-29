@@ -10,17 +10,9 @@ from vllm_omni.model_executor.models.higgs_audio_v2.delay_pattern_mask import ma
 
 pytestmark = [
     pytest.mark.core_model,
+    *hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=1),
     pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA mask kernel"),
 ]
-
-
-_cuda_cases = pytest.mark.parametrize(
-    "_gpu",
-    [
-        pytest.param("L4", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
-        pytest.param("H100", marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)),
-    ],
-)
 
 
 def _reference(logits, states, bos, eos):
@@ -46,8 +38,7 @@ def _reference(logits, states, bos, eos):
 @pytest.mark.parametrize("q,v", [(2, 8), (8, 1026)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("strided", [False, True])
-@_cuda_cases
-def test_delay_mask_matches_original(_gpu, q, v, dtype, strided):
+def test_delay_mask_matches_original(q, v, dtype, strided):
     states = [(delay, remaining) for delay in range(q) for remaining in range(-1, q + 1)]
     raw = torch.randn((len(states), q, v * (2 if strided else 1)), dtype=dtype, device="cuda")
     logits = raw[..., ::2] if strided else raw
@@ -63,16 +54,14 @@ def test_delay_mask_matches_original(_gpu, q, v, dtype, strided):
         torch.testing.assert_close(raw[..., 1::2].cpu(), padding, atol=0, rtol=0)
 
 
-@_cuda_cases
-def test_empty_audio_batch(_gpu):
+def test_empty_audio_batch():
     logits = torch.empty((0, 8, 1026), device="cuda", dtype=torch.bfloat16)
     mask_audio_logits_(logits, [], 1024, 1025)
     assert logits.shape == (0, 8, 1026)
 
 
 @pytest.mark.parametrize("q", [2, 5, 8])
-@_cuda_cases
-def test_delay_update_matches_host(_gpu, q):
+def test_delay_update_matches_host(q):
     from vllm_omni.model_executor.models.higgs_audio_v2.delay_pattern_mask import advance_delay_
 
     bos, eos = 30, 31
@@ -102,8 +91,7 @@ def test_delay_update_matches_host(_gpu, q):
     assert torch.equal(counters, before)
 
 
-@_cuda_cases
-def test_device_history_matches_reordered_host_rows(_gpu):
+def test_device_history_matches_reordered_host_rows():
     from vllm_omni.model_executor.models.higgs_audio_v2.configuration_higgs_audio_v2 import HiggsAudioV2Config
     from vllm_omni.model_executor.models.higgs_audio_v2.higgs_audio_v2_talker import (
         HiggsAudioV2TalkerForConditionalGeneration,
