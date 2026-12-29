@@ -530,6 +530,10 @@ class OmniEngineBase:
         """Capacity of the engine's request queue; subclasses may size it for concurrency."""
         return _REQUEST_QUEUE_MAXSIZE
 
+    def _create_orchestrator_event_loop(self) -> asyncio.AbstractEventLoop:
+        """Create the orchestrator thread's event loop; subclasses may opt into uvloop."""
+        return asyncio.new_event_loop()
+
     def _bootstrap_orchestrator(
         self,
         stage_init_timeout: int,
@@ -537,12 +541,7 @@ class OmniEngineBase:
     ) -> None:
         """Create loop, initialize stages, then run Orchestrator."""
 
-        try:
-            import uvloop
-
-            loop = uvloop.new_event_loop()
-        except (ImportError, OSError, NotImplementedError):
-            loop = asyncio.new_event_loop()
+        loop = self._create_orchestrator_event_loop()
         asyncio.set_event_loop(loop)
 
         async def _run_orchestrator() -> None:

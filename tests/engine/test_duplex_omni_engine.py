@@ -506,3 +506,36 @@ async def test_closed_janus_request_queue_raises_typed_async_engine_error() -> N
     finally:
         client.close()
         await requests.wait_closed()
+
+
+def test_orchestrator_event_loop_scopes_uvloop_to_duplex_engine(monkeypatch) -> None:
+    import builtins
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+
+    base_loop = object()
+    uv_loop = object()
+    monkeypatch.setattr(asyncio, "new_event_loop", lambda: base_loop)
+    monkeypatch.setitem(sys.modules, "uvloop", SimpleNamespace(new_event_loop=lambda: uv_loop))
+
+    # Non-duplex AsyncOmniEngine keeps the unchanged asyncio default even when uvloop is installed.
+    async_engine = AsyncOmniEngine.__new__(AsyncOmniEngine)
+    assert async_engine._create_orchestrator_event_loop() is base_loop
+
+    # DuplexOmniEngine opts into uvloop when available...
+    duplex_engine = DuplexOmniEngine.__new__(DuplexOmniEngine)
+    assert duplex_engine._create_orchestrator_event_loop() is uv_loop
+
+    # ...and falls back to asyncio when uvloop is unavailable.
+    monkeypatch.delitem(sys.modules, "uvloop", raising=False)
+    real_import = builtins.__import__
+
+    def _no_uvloop(name, *args, **kwargs):
+        if name == "uvloop":
+            raise ImportError("uvloop not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_uvloop)
+    assert duplex_engine._create_orchestrator_event_loop() is base_loop

@@ -149,6 +149,15 @@ class DuplexOmniEngine(AsyncOmniEngine):
         max_sessions = int(getattr(cfg, "max_sessions", 0) or 0)
         return max(super()._request_queue_maxsize(), min(4096, max_sessions * 64))
 
+    def _create_orchestrator_event_loop(self) -> asyncio.AbstractEventLoop:
+        """Prefer uvloop on the duplex orchestrator thread; fall back to asyncio."""
+        try:
+            import uvloop
+
+            return uvloop.new_event_loop()
+        except (ImportError, OSError, NotImplementedError):
+            return super()._create_orchestrator_event_loop()
+
     def direct_orchestrator_transport(self) -> tuple[asyncio.AbstractEventLoop, Any] | None:
         """Expose ``(orchestrator_loop, DuplexOrchestrator)`` for same-loop process workers."""
         loop = getattr(self, "orchestrator_loop", None)
