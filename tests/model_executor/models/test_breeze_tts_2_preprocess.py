@@ -160,6 +160,19 @@ def test_replaced_upload_or_transcript_is_encoded_again(cloning_talker):
     assert encode.call_count == 3
 
 
+def test_one_batch_keeps_transcripts_of_the_same_voice_apart(cloning_talker):
+    model, encode = cloning_talker
+    transcripts = ((1, 2), (4, 5))
+    expected = [_prefill(model, _clone_info("inline", reference_ids=ids))[0] for ids in transcripts]
+    encode.reset_mock()
+    results = _prefill(
+        model, *(_clone_info(f"r{i}", voice="clara", reference_ids=ids) for i, ids in enumerate(transcripts))
+    )
+    assert encode.call_count == 1 and len(encode.call_args.args[0]) == 2
+    for embeds, inline in zip(results, expected, strict=True):
+        torch.testing.assert_close(embeds, inline, rtol=0, atol=0)
+
+
 def test_inline_references_are_not_cached(cloning_talker):
     model, encode = cloning_talker
     _prefill(model, _clone_info("a"))
