@@ -22,6 +22,7 @@ from vllm_omni.model_extras import (
     get_output_tensor_range,
     get_video_generation_defaults,
 )
+from vllm_omni.model_extras.registry import has_request_video_generation_defaults
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
@@ -226,10 +227,17 @@ def parse_extra_body(value: str) -> dict[str, Any]:
     try:
         body = json.loads(value)
     except json.JSONDecodeError as e:
-        raise argparse.ArgumentTypeError(f"--extra-body must be valid JSON: {e}") from e
+        raise argparse.ArgumentTypeError(f"expected valid JSON: {e}") from e
     if not isinstance(body, dict):
-        raise argparse.ArgumentTypeError("--extra-body must be a JSON object")
+        raise argparse.ArgumentTypeError("expected a JSON object")
     return body
+
+
+def _media_path(value: str) -> str:
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise argparse.ArgumentTypeError(f"Media file not found: {path}")
+    return str(path.resolve())
 
 
 def parse_args() -> argparse.Namespace:
@@ -255,8 +263,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional deploy config YAML to use for pipeline-backed runs.",
     )
+    parser.add_argument("--custom-pipeline-args", type=parse_extra_body, help="JSON object passed to pipeline setup.")
     parser.add_argument("--prompt", default="A serene lakeside sunrise with mist over the water.", help="Text prompt.")
     parser.add_argument("--negative-prompt", default=None, help="Negative prompt. Default: model-specific.")
+    media = parser.add_mutually_exclusive_group()
+    media.add_argument("--image", type=_media_path, help="MAGI-2 first-frame image.")
+    media.add_argument("--video", type=_media_path, nargs="+", help="MAGI-2 videos in ref_1, ref_2, ... order.")
     parser.add_argument(
         "--extra-body",
         type=parse_extra_body,
@@ -535,9 +547,19 @@ def main():
     args = parse_args()
     model_class_name = args.model_class_name
     resolved_model_class_name = model_class_name or resolve_model_class_name(args.model)
-    video_defaults = get_video_generation_defaults(resolved_model_class_name, args.extra_body, model=args.model)
-
-    preset = _detect_preset(args.model, resolved_model_class_name, args.extra_body)
+    if (args.image or args.video) and resolved_model_class_name != "Magi2VideoPipeline":
+        raise ValueError("This example supports --image and --video only for Magi2VideoPipeline")
+    video_defaults = get_video_generation_defaults(
+        resolved_model_class_name, args.extra_body, model=args.model, request_params=vars(args)
+    )
+    native_grid = has_request_video_generation_defaults(resolved_model_class_name)
+    if native_grid and video_defaults is not None:
+        args.num_frames = video_defaults.num_frames
+    preset = (
+        video_defaults.cli_defaults()
+        if video_defaults is not None
+        else _detect_preset(args.model, resolved_model_class_name, args.extra_body)
+    )
     for key, default_val in preset.items():
         if getattr(args, key.replace("-", "_"), None) is None:
             setattr(args, key.replace("-", "_"), default_val)
@@ -591,6 +613,8 @@ def main():
         init_timeout=args.init_timeout,
         stage_init_timeout=args.stage_init_timeout,
     )
+    if args.custom_pipeline_args is not None:
+        omni_kwargs["custom_pipeline_args"] = args.custom_pipeline_args
     if args.deploy_config:
         omni_kwargs["deploy_config"] = args.deploy_config
     if args.boundary_ratio is not None:
@@ -667,6 +691,10 @@ def main():
         # Preserve the historical empty-prompt behavior for non-LTX examples.
         negative_prompt = ""
     prompt_dict = build_text_to_video_prompt(args.prompt, negative_prompt)
+    if args.image:
+        prompt_dict["multi_modal_data"] = {"image": args.image}
+    elif args.video:
+        prompt_dict["multi_modal_data"] = {"video": args.video}
 
     extra_args = {}
     if lora_request:
@@ -699,6 +727,9 @@ def main():
         apply_declared_extra_args(sampling_params, declared_extra_body_params, extra_body)
     elif extra_body:
         sampling_params.extra_args.update({k: v for k, v in extra_body.items() if v is not None})
+    if args.num_frames == 1 and native_grid:
+        if "seconds" not in sampling_params.extra_args and "duration" not in sampling_params.extra_args:
+            sampling_params.extra_args["seconds"] = 1 / args.fps
 
     generation_start = time.perf_counter()
     frames = omni.generate(

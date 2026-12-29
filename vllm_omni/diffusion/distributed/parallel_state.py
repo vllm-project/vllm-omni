@@ -63,6 +63,7 @@ _CFG: GroupCoordinator | None = None
 _DP: GroupCoordinator | None = None
 _FS: GroupCoordinator | None = None  # Fully Sharded (HSDP shard dimension)
 _HSDP_REPLICATE: GroupCoordinator | None = None  # HSDP replica dimension
+_VAE_ENCODER_GROUP: GroupCoordinator | None = None
 _TEXT_ENCODER_TP: GroupCoordinator | None = None  # generic HF text-encoder TP
 
 # Rank-layout metadata for expert parallelism. This is not a process group;
@@ -381,6 +382,26 @@ def is_dp_last_group():
 
 
 # * SET
+
+
+def get_vae_encoder_group(size: int) -> GroupCoordinator:
+    """Contiguous groups of ranks tiling the same input, created once by all workers."""
+    global _VAE_ENCODER_GROUP
+    world = get_world_group()
+    if size < 2 or world.world_size % size or (_DP is not None and _DP.world_size > 1):
+        raise ValueError("Parallel VAE encoding needs equal groups in a single request replica")
+    if size == world.world_size:
+        return world
+    if _VAE_ENCODER_GROUP is None:
+        _VAE_ENCODER_GROUP = init_model_parallel_group(
+            group_ranks=[world.ranks[i : i + size] for i in range(0, world.world_size, size)],
+            local_rank=world.local_rank,
+            backend=torch.distributed.get_backend(world.device_group),
+            parallel_mode="tensor",
+        )
+    if _VAE_ENCODER_GROUP.world_size != size:
+        raise ValueError("The VAE encoder group size cannot change within a worker")
+    return _VAE_ENCODER_GROUP
 
 
 def get_text_encoder_tp_group(tp_size: int) -> GroupCoordinator:
@@ -1320,6 +1341,10 @@ def destroy_model_parallel():
         _HSDP_REPLICATE.destroy()
     _HSDP_REPLICATE = None
 
+    global _VAE_ENCODER_GROUP
+    if _VAE_ENCODER_GROUP is not None:
+        _VAE_ENCODER_GROUP.destroy()
+    _VAE_ENCODER_GROUP = None
     if _TEXT_ENCODER_TP:
         _TEXT_ENCODER_TP.destroy()
     _TEXT_ENCODER_TP = None

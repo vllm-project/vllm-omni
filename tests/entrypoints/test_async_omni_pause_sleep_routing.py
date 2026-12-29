@@ -364,25 +364,33 @@ def test_sleep_waits_for_in_flight_generate_admission():
 @pytest.mark.cpu
 @pytest.mark.parametrize(("level", "stage_ids"), [(1, [0]), (2, None)])
 @pytest.mark.parametrize("legacy", [False, True])
-def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy):
+@pytest.mark.parametrize(
+    ("pipeline", "source", "flag"),
+    [
+        ("MiniMaxH3ImagePipeline", "additional_config", "minimax_h3_retain_resident_cores"),
+        ("Magi2VideoPipeline", "custom_pipeline_args", "magi2_dlo_retain_resident"),
+        ("Magi2VideoPipeline", "additional_config", "magi2_dlo_retain_resident"),
+    ],
+)
+def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy, pipeline, source, flag):
     from vllm_omni.config.config_factory import StageConfigFactory
 
     async def run() -> None:
         omni = _make_omni(stage_types=["diffusion", "llm"])
         options = {
-            "model_class_name": "MiniMaxH3ImagePipeline",
-            "additional_config": {"minimax_h3_retain_resident_cores": True},
+            "model_class_name": pipeline,
+            source: {flag: True},
         }
         if legacy:
             # Legacy stages can leave the pipeline class for the worker to resolve.
-            omni.engine.stage_configs[0].engine_args = {"additional_config": options["additional_config"]}
+            omni.engine.stage_configs[0].engine_args = {source: options[source]}
         else:
             stage = StageConfigFactory.create_typed_default_diffusion("unused", options).stage_by_id(0)
             omni.engine.stage_configs[0] = stage
 
         pending = asyncio.get_running_loop().create_future()
         omni._pending_submits = {"queued": pending}
-        with pytest.raises(ValueError, match="minimax_h3_retain_resident_cores.*sleep"):
+        with pytest.raises(ValueError, match=f"{flag}.*sleep"):
             await omni.sleep(level=level, stage_ids=stage_ids)
 
         assert omni._generation_admission_ready()

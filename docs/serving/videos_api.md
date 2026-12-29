@@ -49,6 +49,8 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `/v1/videos/{video_id}/content` | `GET` | Download generated content; `variant=video` (default) returns the MP4, `variant=lidar` returns a job's numeric LiDAR file when its record carries a `lidar` descriptor |
 | `/v1/videos/{video_id}` | `DELETE` | Delete a video job and stored output |
 
+Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a single API worker. Restarting the server clears the job records, so status and download requests for previous IDs return HTTP 404. MiniMax H3 can still use or delete persisted continuation sources when `latent_cache_dir` is set.
+
 ### Request Parameters
 
 `POST /v1/videos` and `POST /v1/videos/sync` accept `multipart/form-data`.
@@ -78,15 +80,15 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `image_reference` | string | null | JSON-encoded reference image payload; do not combine with `input_reference` or `video_reference` |
 | `video_reference` | string | null | JSON-encoded reference video payload; do not combine with `input_reference` or `image_reference` |
 | `audio_reference` | string | null | JSON-encoded audio reference for speech-to-video: `{"audio_url": "..."}` — supports HTTP(s) URLs or base64 data URLs |
-| `source_video` | file | null | MiniMax H3 latent-edit or IC refinement source video (`.mp4` or `.mov`, up to 512 MiB) |
+| `source_video` | file | null | Source for MiniMax H3 or MAGI-2 latent editing, or H3 IC refinement (`.mp4` or `.mov`, up to 512 MiB) |
 | `output_size` | string | 2560x1440 | [Regenerate IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) delivery dimensions. Use `size` for the input canvas. |
-| `source_audio` | file | null | Optional MiniMax H3 latent-edit source audio (`.wav` or `.mp3`, up to 512 MiB) |
-| `video_noise_mask` | file | null | UTF-8 JSON MiniMax H3 video mask; `0` preserves and `1` regenerates a token |
-| `audio_noise_mask` | file | null | UTF-8 JSON MiniMax H3 audio mask; `0` preserves and `1` regenerates a token |
+| `source_audio` | file | null | Optional source audio for MiniMax H3 or MAGI-2 latent editing (`.wav` or `.mp3`, up to 512 MiB) |
+| `video_noise_mask` | file | null | MiniMax H3 or MAGI-2 video mask in UTF-8 JSON. `0` preserves and `1` regenerates a token |
+| `audio_noise_mask` | file | null | MiniMax H3 or MAGI-2 audio mask in UTF-8 JSON. `0` preserves and `1` regenerates a token |
 | `width` | integer | model default | Output video width |
 | `height` | integer | model default | Output video height |
 | `num_frames` | integer | 1 | Number of generated frames |
-| `fps` | integer | model default | Output frames per second |
+| `fps` | number | model default | Output frames per second. MAGI-2 supports 25 and 12.5. |
 | `num_inference_steps` | integer | model default | Number of diffusion steps |
 | `guidance_scale` | number | null | CFG guidance scale for the low-noise stage |
 | `guidance_scale_2` | number | null | CFG guidance scale for the high-noise stage |
@@ -135,16 +137,21 @@ Successful steps do not force device synchronization for cancellation.
 Parallel ranks agree before stopping; independent requests sharing a distributed
 AllGather offload wave can stop that wave early only when all its requests are
 cancelled, so a cancelled request cannot strand its live peers in a collective.
-In step execution mode, cancellation is handled by the scheduler between steps;
-the request-mode component-boundary checks do not apply within an active step.
-Other pipelines may still drain their current request batch.
+The step scheduler handles queued requests and cancellations between steps.
+MAGI-2 also checks for cancellation before and after denoising work and
+before decoding, in both request and step execution. This lets a cancellation
+during the last denoising step skip both video and audio decoding. A decoder
+already in progress may finish. Other pipelines may still drain their current
+request batch.
 The job is then re-read so a completed save is not orphaned.
 
 ### Synchronous Response
 
 `POST /v1/videos/sync` blocks until generation finishes and returns raw video
 bytes. It is useful for benchmarks and simple scripts that do not need job
-storage or polling.
+storage or polling. Disconnecting from this endpoint cancels the generation
+task and triggers a bounded engine abort for an active request. Asynchronous
+jobs created with `POST /v1/videos` continue until completion or deletion.
 
 ### Storage Expiration
 
@@ -428,6 +435,140 @@ The server streams source files to temporary request-scoped storage and removes
 them after synchronous or asynchronous generation finishes. Models that do not
 declare latent-mask editing support reject these fields.
 
+### MAGI-2 generation
+
+MAGI-2 defaults to 720p, 16:9, 25 fps and 10 seconds. Set `fps` to
+`12.5` or `25` and select `540p` or `720p` independently in `extra_params`.
+Alternatively, specify `size` using one of the
+[native dimensions](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#output-sizes-and-timing).
+For example, `size=896x512` selects 540p at 16:9. The same options apply
+to text, first-frame and mixed-reference requests.
+
+Prepare [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) and its encoders
+using the [checkpoint instructions](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#prepare-the-checkpoint).
+Start the [MAGI-2 server on eight B300s](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving).
+In Bash with `curl` and `jq`, define this helper once for generation and
+editing. It submits `POST /v1/videos`, polls `GET /v1/videos/{id}` and
+downloads `GET /v1/videos/{id}/content` only when the job completes.
+On failure it prints the server response and returns a nonzero status.
+
+```bash
+url=http://127.0.0.1:8000/v1/videos
+magi2_video() {
+  local output=$1 job id
+  shift
+  job=$(curl -sS "$url" "$@") || return 1
+  id=$(jq -er '.id' <<< "$job") || { printf '%s\n' "$job" >&2; return 1; }
+  printf 'Job %s\n' "$id" >&2
+  while true; do
+    job=$(curl -sS "$url/$id") || return 1
+    case $(jq -r '.status' <<< "$job") in
+      queued|in_progress) sleep 3 ;;
+      completed) curl -fsS "$url/$id/content" -o "$output"; return ;;
+      *) printf '%s\n' "$job" >&2; return 1 ;;
+    esac
+  done
+}
+
+magi2_video heron.mp4 \
+  -F 'prompt=A heron takes flight. Water ripples and reeds rustle.' \
+  -F 'seconds=10' -F 'fps=12.5' -F 'seed=42' \
+  -F 'extra_params={"resolution":"540p","aspect_ratio":"16:9"}'
+```
+
+This request returns 125 frames and 44.1 kHz stereo audio. At 25 fps, the
+same duration gives 249 decoded frames plus one copy of the last frame.
+At 12.5 fps, the model omits the extra copy.
+
+### MAGI-2 local editing (experimental)
+
+Use the [`magi2_video` helper](#magi-2-generation) with a single request
+replica. Describe the **desired scene** in a MAGI-2 caption. The example
+below asks the model to redraw the upper right of a four-second clip and keeps
+the source soundtrack. The model can redraw unrelated details inside the mask
+or ignore the requested object. This uses the base checkpoint and no ControlNet.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+mask = [[int(1 <= y < 26 and 49 <= x < 79) for x in range(80)] for y in range(45)]
+Path("sky.json").write_text(json.dumps(mask))
+Path("keep-audio.json").write_text("0")
+PY
+magi2_video edited.mp4 \
+  --form-string "prompt=$(cat caption.json)" \
+  -F 'seconds=4' -F 'size=1280x720' -F 'seed=42' \
+  -F 'extra_params={"edit_feather_px":16}' \
+  -F 'source_video=@source.mp4;type=video/mp4' \
+  -F 'video_noise_mask=@sky.json;type=application/json' \
+  -F 'audio_noise_mask=@keep-audio.json;type=application/json'
+```
+
+Upload at least one JSON mask (up to 8 MiB per file). Zero protects the source,
+one generates from noise, and fractions allow partial denoising. A missing mask
+or an all-one mask leaves that stream on the usual generation path.
+
+- Video preservation requires `source_video` and cannot be combined with a
+  locked first frame. The server samples at the requested frame rate, scales
+  to cover the chosen canvas, center-crops and pads short videos with the
+  last frame. Draw masks relative to this canvas. A scalar applies
+  everywhere, `[h,w]` repeats over
+  time, and `[F,h,w]` specifies a mask per frame. Extra slices are trimmed and
+  the last slice repeats when short. Masks are area-resized to the latent grid.
+- A mask matching `[T,H/16,W/16]` takes precedence over frame-space interpretation.
+  Flat vectors of exactly this many values use time, row, column order.
+  `T = max(1, 1 + ceil((fps * seconds - 1 - tail) / 4))`, where `tail` is
+  one at 25 fps and zero at 12.5 fps. Frame zero occupies the first latent.
+  Each following latent takes the maximum over four frames. At 25 fps, the
+  repeated final frame shares the last latent. The four-second example returns
+  102 frames with a `[26,45,80]` grid. At 12.5 fps it would return 53 frames
+  with a `[14,45,80]` grid.
+- Audio preservation uses `source_audio` if supplied, else the video soundtrack.
+  Use a scalar or a length-`ceil((F / fps) * 44100 / 1024)` vector for the actual
+  output frame count `F` (176 rows here). Each row controls both channels.
+  Hops entirely beyond the source are generated.
+- After decoding, zero-valued pixels and samples are copied back from the
+  aligned source. The guarantee applies before any lossy video or audio encoding.
+- Optional `edit_feather_px` blends the generated RGB with the source just
+  inside the mask. It defaults to zero. Leave room between the object and the
+  edge of the mask when using this option. It does not affect protected pixels,
+  denoising, or audio.
+
+#### Magnify a small subject for editing
+
+Set `extra_params.edit_region` to `[left, top, width, height]` in integer pixels
+of the final canvas. Supply both `source_video` and `video_noise_mask`. The model
+processes the same rectangle throughout the clip in the closest native aspect
+ratio for the requested resolution, with edge padding as needed. After decoding,
+the pipeline scales the result back into the rectangle. The returned video
+keeps the requested canvas and frame rate. This option uses OpenCV for resizing.
+
+Draw the mask **relative to the rectangle**. A scalar `1` redraws the rectangle
+and keeps everything outside it. Describe what is visible in this closer view.
+In the following example the 416 × 560 rectangle is processed at 832 × 1120.
+
+```bash
+magi2_video detail.mp4 \
+  --form-string "prompt=$(cat detail-caption.json)" \
+  -F 'seconds=4' -F 'size=1280x720' -F 'seed=42' \
+  -F 'extra_params={"edit_region":[384,64,416,560],"edit_feather_px":4}' \
+  -F 'source_video=@source.mp4;type=video/mp4' \
+  -F 'video_noise_mask=@detail.json;type=application/json' \
+  -F 'audio_noise_mask=@keep-audio.json;type=application/json'
+```
+
+For precise edges, the same mask file can instead contain a JSON object
+with `noise` and `alpha` arrays, for example
+`{"noise":[[1,1],[1,1]],"alpha":[[0,0.5],[1,0]]}`. The usual noise mask
+controls denoising. An independent `alpha` in `[0,1]` controls the fraction of
+decoded RGB to keep, before optional feathering. It accepts a static `[h,w]`
+or moving `[frames,h,w]` array and uses nearest-neighbor scaling. Use a wider
+noise mask for context and a tighter alpha following the subject. Zero noise
+always protects the source, even where alpha is positive. Provide the masks
+yourself, including any motion tracking. The server does not infer outlines.
+
 ### MiniMax H3 Regenerate
 
 A server started with the
@@ -534,10 +675,10 @@ first=$(curl -s http://localhost:8091/v1/videos \
   -F 'prompt=A lighthouse keeper climbs the stairs at dusk.' \
   -F 'input_reference=@keeper.png;type=image/png' -F 'num_frames=124' | jq -r .id)
 # ...poll until completed...
-curl -s http://localhost:8091/v1/videos \
+second=$(curl -s http://localhost:8091/v1/videos \
   -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
   -F 'num_frames=124' \
-  -F "extra_params={\"continue_from\":\"$first\"}"
+  -F "extra_params={\"continue_from\":\"$first\"}" | jq -r .id)
 ```
 
 - The tail rides as a frame-0 timeline guide. The FL2VA checkpoint (T2VA and
@@ -550,7 +691,7 @@ curl -s http://localhost:8091/v1/videos \
   prediction is replaced by the cached latents. `video` holds the video rows and
   leaves the overlap audio to the guide; `all` holds the audio rows too, except
   a last overlap audio latent that runs past the overlap's final frame, which
-  the window regenerates. It requires `continue_from` or
+  the window regenerates. It requires `continue_from`, `continue_into` or
   `long_video_mode=continuation`, cannot be combined with latent-mask editing
   or `--kv-isolate`, and `all` cannot be combined with `audio_mode=lock_source`.
 - `continue_return_overlap: true` returns the hidden overlap instead of
@@ -569,6 +710,51 @@ curl -s http://localhost:8091/v1/videos \
     -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
     -F 'num_frames=124' \
     -F "extra_params={\"continue_from\":\"$first\",\"continuation_pin\":\"video\",\"continue_return_overlap\":true}"
+  ```
+
+- `continue_into` regenerates one clip of a chain in place. Repeat the replaced
+  clip's request (its `continue_from`, or none for a chain's first clip, its
+  length and `continue_overlap_frames`) with `continue_into` set to the id of
+  the job that continued it. The last `continue_overlap_frames` frames of the
+  sampled window then reproduce that job's hidden overlap: its cached latents
+  ride as a second AV timeline guide at that frame, the window's video rows
+  there are held to them at every step as with `continuation_pin` (the audio
+  rows too with `continuation_pin=all`), and the clip ends with exactly those
+  latents, so the next job can be continued from the new clip unchanged. The
+  returned clip keeps those last frames. The next job must be a completed job
+  of this server on the same canvas, continued with the same
+  `continue_overlap_frames`, that starts where the window's last overlap starts
+  on the chain's timeline. FL2VA keyframes and timeline guides must end before
+  those last frames: a last-frame keyframe (`frame_indices` `[-1]` or
+  `[0, -1]`, the default for two images) or a guide whose frames or audio reach
+  them is refused.
+  The window minus the overlap must be a multiple of 3 frames and longer than
+  any hidden overlap, so that new frames separate the two overlaps (with the
+  default overlap and 4 to 15 seconds: a first clip of 124, 175, 226, 277 or
+  328 frames, or a `continue_from` clip of 102, 153, 204, 255 or 306 frames). It
+  samples one window in request execution and cannot be combined with
+  `long_video_mode=continuation`, step execution, control, `keep_steps`,
+  `latent_refine`, regenerate, latent-mask editing, `audio_mode=lock_source` or
+  `--kv-isolate`. Its tail guide has the sampling limits of a timeline guide:
+  it needs `quality=lossless` and base H3 weights or FastH3 Omni, and cache
+  acceleration and an active LoRA under startup-merge refuse it. Latent upscale
+  is accepted; as with `continue_from`, the clip is cached before the upscale.
+  With `continue_return_overlap`, the clip also starts with its hidden overlap,
+  so it returns both overlaps. Holding both ends does not make the new frames
+  continuous with the held tail: a clip regenerated with another prompt, or
+  with some few-step adapters even with the same prompt, can change abruptly
+  where the held tail starts. Once the second request above has completed, the
+  request below regenerates the first clip with another seed, and the second
+  clip stays a valid continuation of the new one. The second clip itself cannot
+  be regenerated: its window minus the overlap is 119 frames, so request
+  `num_frames=102` for a clip you may regenerate.
+
+  ```bash
+  curl -s http://localhost:8091/v1/videos \
+    -F 'prompt=A lighthouse keeper climbs the stairs at dusk.' \
+    -F 'input_reference=@keeper.png;type=image/png' -F 'num_frames=124' \
+    -F 'seed=7' -F 'quality=lossless' \
+    -F "extra_params={\"continue_into\":\"$second\"}"
   ```
 
 - The returned length is the requested length rounded to whole 17-frame groups
@@ -598,22 +784,27 @@ curl -s http://localhost:8091/v1/videos \
   the job stays `failed` until a `DELETE` does. For an id the server no
   longer holds, such as one from before a restart, it removes them only when
   `<id>.done` exists and returns 404 otherwise. An id is accepted as
-  `continue_from` only while both files exist, before and after a restart.
-  The API server and every DiT rank must see the same directory. When storage
-  expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files
-  go with it. The server refuses to start with `latent_cache_dir` under
-  rank-local data parallelism (`data_parallel_size > 1` with
-  `hsdp_data_parallel` or an allgather layerwise offload), where each DP rank
-  runs its own request.
+  `continue_from` or `continue_into` only while both files exist, before and
+  after a restart. The `/v1/realtime/video` WebSocket endpoint rejects
+  both, since it does not run these checks. The API server and every DiT
+  rank must see the same
+  directory. When storage expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`)
+  deletes a video, both files go with it. The server refuses to start with
+  `latent_cache_dir` under rank-local data parallelism
+  (`data_parallel_size > 1` with `hsdp_data_parallel` or an allgather
+  layerwise offload), where each DP rank runs its own request.
 - The API server bounds `latent_cache_dir` with three `--additional-config`
   keys, in seconds:
     - `latent_cache_ttl` (default `86400`): a completed clip is removed this
       long after its last use, which is its completion or the last request that
-      named it as `continue_from` (accepting such a request touches
-      `<id>.done`). An expired id is refused as `continue_from` with 400 (`...
-      is unknown, expired or has not completed.`) from its deadline on; the
-      video itself stays until `DELETE` or storage expiration. `0` or `null`
-      keeps completed clips until they are deleted.
+      named it as `continue_from` or `continue_into` (accepting such a request
+      touches `<id>.done`; a request the API server refuses because one of
+      its ids is unknown, expired or not completed touches neither). An
+      expired id is refused as `continue_from` or
+      `continue_into` with 400 (`... is unknown, expired or has not
+      completed.`) from its deadline on; the video itself stays until `DELETE`
+      or storage expiration. `0` or `null` keeps completed clips until they
+      are deleted.
     - `latent_cache_sweep_interval` (default `300`): how often the API server
       removes expired clips and orphans. It also sweeps once at startup.
     - `latent_cache_orphan_age` (default `3600`): a `.pending`, a `.pt` without
@@ -621,8 +812,8 @@ curl -s http://localhost:8091/v1/videos \
       than this is removed, such as the files of a job whose server was killed.
       Set it above the longest job, since another API server may share the
       directory. The files of a `POST /v1/videos` job this server holds as
-      queued or in progress, and the clip such a job continues from, are never
-      removed.
+      queued or in progress, and the clips such a job names as `continue_from`
+      or `continue_into`, are never removed.
 
   A sweep removes a clip's files in the order `DELETE` uses, so a file it
   cannot remove is retried by the next sweep. The server refuses to start when

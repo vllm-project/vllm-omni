@@ -42,15 +42,17 @@ import regex as re
 from fastapi import File, Form, HTTPException, Request, UploadFile
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
-from vllm.entrypoints.launchers.launcher import terminate_if_errored
-from vllm.entrypoints.serve import create_error_response
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
-from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.diffusion.models.interface import ReferenceVideoDecodeSpec
+from vllm_omni.entrypoints.openai import stores
 from vllm_omni.entrypoints.openai.app_state import Omnivideo
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
+from vllm_omni.entrypoints.openai.generation_jobs import (
+    run_generation_job,
+    save_job_output,
+)
 from vllm_omni.entrypoints.openai.protocol.videos import (
     SecondStr,
     SizeStr,
@@ -68,11 +70,11 @@ from vllm_omni.entrypoints.openai.serving_video import (
     ReferenceAudio,
     ReferenceImage,
     ReferenceVideo,
+    ResolvedVideoParams,
     TimelineGuideInput,
     _stage_diffusion_model_class_name,
 )
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER
-from vllm_omni.entrypoints.openai.stores import VIDEO_STORE
 from vllm_omni.entrypoints.openai.utils import get_stage_type, resolve_diffusion_od_config
 from vllm_omni.entrypoints.openai.video_api_utils import (
     VideoFrames,
@@ -82,8 +84,9 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     decode_input_reference,
     validate_control_media_file,
 )
-from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUE_FROM,
+    CONTINUE_INTO,
     LATENT_SOURCE_DONE,
     LATENT_SOURCE_PENDING,
     persisted_clip_path,
@@ -97,6 +100,7 @@ _T = TypeVar("_T")
 _LATENT_FILES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="latent_files")
 _LATENT_TEMP_FILE = re.compile(r"\.(.+\.pt)\.\d+\.tmp")
 _LIVE_JOB_STATUSES = (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS)
+_CONTINUE_INTO_SOURCES: dict[str, str] = {}
 
 
 def _new_latent_files_after_fork() -> None:
@@ -321,7 +325,15 @@ def video_response_from_request(
     model_name: str, req: VideoGenerationRequest, video_params: VideoParams
 ) -> VideoResponse:
     duration_s = None
-    if req.seconds is not None:
+    size = req.output_size or req.size
+    seconds = req.seconds
+    if isinstance(video_params, ResolvedVideoParams):
+        size = video_params.size
+        duration_s = video_params.num_frames / video_params.fps
+        extra = req.extra_params or {}
+        requested = float(req.seconds or extra.get("seconds") or extra.get("duration") or duration_s)
+        seconds = str(max(1, round(requested)))
+    elif req.seconds is not None:
         duration_s = float(req.seconds)
     elif video_params.num_frames is not None and video_params.fps is not None:
         duration_s = video_params.num_frames / video_params.fps
@@ -329,60 +341,15 @@ def video_response_from_request(
     resp = VideoResponse(
         model=model_name,
         status=VideoGenerationStatus.QUEUED,
-        size=req.output_size or req.size,
+        size=size,
         prompt=req.prompt,
         quality=req.quality or "default",
         fps=video_params.fps,
         num_frames=video_params.num_frames,
         duration_s=duration_s,
     )
-    resp.seconds = str(req.seconds or resp.seconds)
+    resp.seconds = str(seconds or resp.seconds)
     return resp
-
-
-def _status_code_for_video_failure(error: VideoError | None) -> int:
-    if error is None:
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    if isinstance(error.code, int):
-        if 400 <= error.code < 600:
-            return error.code
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    if error.code == "HTTPException":
-        status_text, _, _ = error.message.partition(":")
-        try:
-            status_code = int(status_text)
-        except ValueError:
-            return HTTPStatus.INTERNAL_SERVER_ERROR.value
-        if 400 <= status_code < 600:
-            return status_code
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    if error.code == "EngineDeadError":
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-    if error.code == "EngineGenerateError":
-        return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-    return HTTPStatus.INTERNAL_SERVER_ERROR.value
-
-
-def _video_error_from_exception(exc: Exception) -> VideoError:
-    if isinstance(exc, HTTPException):
-        message = str(exc.detail) if exc.detail else str(exc)
-        return VideoError(code=exc.status_code, message=message)
-
-    if isinstance(exc, OmniClientError):
-        return VideoError(code=exc.status_code, message=exc.message)
-
-    if isinstance(exc, (EngineGenerateError, EngineDeadError)):
-        err = create_error_response(exc)
-        return VideoError(code=err.error.code, message=err.error.message)
-
-    return VideoError(
-        code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
-        message=str(exc),
-    )
 
 
 def _lidar_storage_key(video_id: str) -> str:
@@ -434,17 +401,15 @@ async def _run_video_generation_job(
     app_state: Any | None = None,
     latent_edit_input: LatentEditInput | None = None,
 ) -> None:
-    job = await VIDEO_STORE.get(video_id)
-    if job is None:
+    job = await stores.JOB_STORE.get(video_id)
+    if not isinstance(job, VideoResponse):
         logger.warning("Video job %s missing before generation task started; skipping", video_id)
         resources.cleanup()
         return
 
-    started_at = time.perf_counter()
-    try:
-
+    async def generate_and_save() -> dict[str, Any]:
         async def _mark_started() -> None:
-            await VIDEO_STORE.update_fields(video_id, {"status": VideoGenerationStatus.IN_PROGRESS})
+            await stores.JOB_STORE.update_fields(video_id, {"status": VideoGenerationStatus.IN_PROGRESS})
 
         await _on_latent_files(_reserve_latent_source, handler, video_id)
         result = await handler.generate_video_bytes(
@@ -463,71 +428,40 @@ async def _run_video_generation_job(
                 file_name=_lidar_storage_key(video_id),
                 **result.lidar_metadata,
             )
-
-        save_context = await STORAGE_MANAGER.save(result.video_bytes, video_id)
+        saved = await save_job_output(STORAGE_MANAGER, result.video_bytes, video_id)
         if result.lidar_bytes is not None:
-            await STORAGE_MANAGER.save(result.lidar_bytes, _lidar_storage_key(video_id))
-        logger.info("Video request %s persisted %s output file.", video_id, save_context.key)
-
-        updated_fields = {
-            "status": VideoGenerationStatus.COMPLETED,
-            "progress": 100,
+            await save_job_output(STORAGE_MANAGER, result.lidar_bytes, _lidar_storage_key(video_id))
+        fields = {
             "file_name": f"{video_id}.{job.file_extension}",
-            "completed_at": save_context.created_at,
-            "inference_time_s": time.perf_counter() - started_at,
+            "completed_at": saved.created_at,
             "stage_durations": result.stage_durations,
             "peak_memory_mb": result.peak_memory_mb,
             "action": result.action,
             "lidar": lidar,
         }
-        updated_fields.update({key: value for key, value in result.video_metadata.items() if value is not None})
-        if save_context.expires_at is not None:
-            updated_fields["expires_at"] = save_context.expires_at
-
+        fields.update({key: value for key, value in result.video_metadata.items() if value is not None})
+        if saved.expires_at is not None:
+            fields["expires_at"] = saved.expires_at
         await _on_latent_files(_mark_latent_source, handler, video_id)
-        await VIDEO_STORE.update_fields(video_id, updated_fields)
-    except (EngineGenerateError, EngineDeadError) as exc:
-        logger.exception("Video generation failed (engine error) for id=%s", video_id)
+        return fields
 
-        await _cleanup_video(video_id)
-        await _on_latent_files(_discard_latent_source, handler, video_id)
-        await VIDEO_STORE.update_fields(
-            video_id,
-            {
-                "status": VideoGenerationStatus.FAILED,
-                "completed_at": int(time.time()),
-                "error": _video_error_from_exception(exc),
-                "inference_time_s": time.perf_counter() - started_at,
-            },
-        )
-        # Background tasks can't propagate exceptions to FastAPI handlers.
-        # Actively signal shutdown when the engine is dead.
-        if app_state is not None and isinstance(exc, EngineDeadError):
-            terminate_if_errored(
-                server=app_state.server,
-                engine=app_state.engine_client,
-            )
-    except Exception as exc:
-        logger.exception("Video generation failed for id=%s", video_id)
+    async def cleanup_output(job_id: str) -> bool:
+        await _cleanup_video(job_id)
+        return await _on_latent_files(_discard_latent_source, handler, job_id)
 
-        await _cleanup_video(video_id)
-        await _on_latent_files(_discard_latent_source, handler, video_id)
-        await VIDEO_STORE.update_fields(
-            video_id,
-            {
-                "status": VideoGenerationStatus.FAILED,
-                "completed_at": int(time.time()),
-                "error": _video_error_from_exception(exc),
-                "inference_time_s": time.perf_counter() - started_at,
-            },
-        )
-    except asyncio.CancelledError:
-        await _cleanup_video(video_id)
-        if await _on_latent_files(_discard_latent_source, handler, video_id):
-            await VIDEO_STORE.pop(video_id)
-        raise
-    finally:
-        resources.cleanup()
+    await run_generation_job(job, generate_and_save, cleanup_output, app_state, resources.cleanup)
+
+
+def _hold_continue_into_source(video_id: str, request: VideoGenerationRequest) -> None:
+    """Record the ``continue_into`` id of job ``video_id``; the sweep keeps it while the job is queued or running."""
+    source = (request.extra_params or {}).get(CONTINUE_INTO)
+    if isinstance(source, str):
+        _CONTINUE_INTO_SOURCES[video_id] = source
+
+
+def _release_continue_into_source(video_id: str) -> None:
+    """Forget the ``continue_into`` id of job ``video_id``; a no-op for a job without one."""
+    _CONTINUE_INTO_SOURCES.pop(video_id, None)
 
 
 async def _persist_uploaded_video_references(uploads: list[UploadFile], resources: VideoRequestResources) -> list[str]:
@@ -635,51 +569,103 @@ async def validate_latent_continuation_source(
     handler: OmniOpenAIServingVideo,
     request: VideoGenerationRequest,
 ) -> str | None:
-    """Return ``extra_params["continue_from"]`` once it names a completed job of this server."""
-    source = (request.extra_params or {}).get("continue_from")
-    if source is None:
-        return None
+    """Return ``extra_params["continue_from"]`` once it and any ``continue_into`` name completed jobs of this server."""
+    extra = request.extra_params or {}
+    sources = {key: extra[key] for key in (CONTINUE_FROM, CONTINUE_INTO) if extra.get(key) is not None}
+    for key, source in sources.items():
+        await _require_latent_source(handler, key, source)
+    if sources and handler.latent_cache_dir is not None:
+        stale = await _on_latent_files(_renew_latent_sources, handler, list(sources.values()))
+        if stale is not None:
+            raise _unavailable_latent_source(next(key for key, source in sources.items() if source == stale), stale)
+    return sources.get(CONTINUE_FROM)
+
+
+async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, source: object) -> None:
+    """Refuse ``source`` as ``extra_params[key]`` unless it names a completed job this server can continue.
+
+    Checks only; ``_renew_latent_sources`` renews ``<id>.done`` once every
+    source of the request has passed.
+
+    Raises:
+        HTTPException: 400 when the model has no latent continuation, ``source``
+            is not a non-empty string, or the job is unknown, expired or has not
+            completed.
+    """
     if not handler.supports_latent_continuation:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from is not supported by this model.",
+            detail=f"{key} is not supported by this model.",
         )
     if not isinstance(source, str) or not source:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from must be a video id returned by POST /v1/videos.",
+            detail=f"{key} must be a video id returned by POST /v1/videos.",
         )
     if not await _latent_source_completed(handler, source):
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"continue_from video {source!r} is unknown, expired or has not completed.",
-        )
-    return source
+        raise _unavailable_latent_source(key, source)
+
+
+def _unavailable_latent_source(key: str, source: str) -> HTTPException:
+    """The 400 for an ``extra_params[key]`` id that is unknown, expired or has not completed."""
+    return HTTPException(
+        status_code=HTTPStatus.BAD_REQUEST.value,
+        detail=f"{key} video {source!r} is unknown, expired or has not completed.",
+    )
 
 
 async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
-    job = await VIDEO_STORE.get(source)
-    if job is not None and job.status != VideoGenerationStatus.COMPLETED:
+    """Whether ``source`` is a completed job and, with ``latent_cache_dir``, its unexpired files exist.
+
+    With ``latent_cache_dir`` a job the store no longer holds, such as one from
+    before a restart, counts by its files alone. Renews nothing.
+    """
+    job = await stores.JOB_STORE.get(source)
+    if job is not None and (not isinstance(job, VideoResponse) or job.status != VideoGenerationStatus.COMPLETED):
         return False
     if handler.latent_cache_dir is None:
         return job is not None
-    return await _on_latent_files(_renew_latent_source, handler, source)
+    return await _on_latent_files(_latent_source_marker, handler, source) is not None
 
 
-def _renew_latent_source(handler: OmniOpenAIServingVideo, source: str) -> bool:
+def _latent_source_marker(handler: OmniOpenAIServingVideo, source: str) -> Path | None:
+    """The ``<id>.done`` of ``source`` while its ``.pt`` and ``.done`` exist and its TTL has not passed, else ``None``.
+
+    Runs on the latent-file thread and changes no file.
+    """
     directory, ttl = handler.latent_cache_dir, handler.latent_cache_retention.ttl
     clip, done = (persisted_clip_path(directory, source, suffix) for suffix in (".pt", LATENT_SOURCE_DONE))
     if clip is None or done is None or not clip.is_file() or not done.is_file():
-        return False
-    if ttl is None:
-        return True
-    try:
-        if done.stat().st_mtime + ttl <= time.time():
-            return False
-        os.utime(done)
-    except FileNotFoundError:
-        return False
-    return True
+        return None
+    if ttl is not None:
+        try:
+            if done.stat().st_mtime + ttl <= time.time():
+                return None
+        except FileNotFoundError:
+            return None
+    return done
+
+
+def _renew_latent_sources(handler: OmniOpenAIServingVideo, sources: list[str]) -> str | None:
+    """Touch the ``<id>.done`` of every source once all are live; return the first refused id, else ``None``.
+
+    Runs on the latent-file thread, and touches nothing when
+    ``latent_cache_ttl`` is ``0`` or ``null``. A source refused by the check
+    renews none; one whose marker is removed before its renewal is returned
+    after the earlier markers were touched.
+    """
+    markers = []
+    for source in sources:
+        if (done := _latent_source_marker(handler, source)) is None:
+            return source
+        markers.append((source, done))
+    if handler.latent_cache_retention.ttl is not None:
+        for source, done in markers:
+            try:
+                os.utime(done)
+            except FileNotFoundError:
+                return source
+    return None
 
 
 def _on_latent_files(function: Callable[..., _T], *args: Any, **kwargs: Any) -> asyncio.Future[_T]:
@@ -793,9 +779,11 @@ def _sweep_latent_files(handler: OmniOpenAIServingVideo, live: set[str]) -> None
 
 
 async def _sweep_latent_sources(handler: OmniOpenAIServingVideo) -> None:
-    jobs = await VIDEO_STORE.list_values()
+    """Sweep ``latent_cache_dir``, keeping the files of live jobs and of the clips they continue from or into."""
+    jobs = [job for job in await stores.JOB_STORE.list_values() if isinstance(job, VideoResponse)]
     live = {job.id for job in jobs if job.status in _LIVE_JOB_STATUSES}
     live |= {job.remixed_from_video_id for job in jobs if job.id in live and job.remixed_from_video_id}
+    live |= {source for video_id, source in _CONTINUE_INTO_SOURCES.items() if video_id in live}
     await _on_latent_files(_sweep_latent_files, handler, live)
 
 
@@ -824,11 +812,15 @@ async def _latent_source_sweep(handler: OmniOpenAIServingVideo | None) -> AsyncI
 
 def _video_expiry(handler: OmniOpenAIServingVideo | None) -> Callable[[list[str]], Awaitable[None]]:
     if not getattr(handler, "supports_latent_continuation", False) or not getattr(handler, "latent_cache_dir", None):
-        return VIDEO_STORE.remove_many
+        return stores.JOB_STORE.remove_many
 
     async def expire(video_ids: list[str]) -> None:
         expired = []
         for video_id in video_ids:
+            job = await stores.JOB_STORE.get(video_id)
+            if job is not None and not isinstance(job, VideoResponse):
+                expired.append(video_id)
+                continue
             if await _on_latent_files(_discard_latent_source, handler, video_id):
                 expired.append(video_id)
                 continue
@@ -836,8 +828,8 @@ def _video_expiry(handler: OmniOpenAIServingVideo | None) -> Callable[[list[str]
                 code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
                 message="This video expired, but its persisted latents could not be removed. Delete it to retry.",
             )
-            await VIDEO_STORE.update_fields(video_id, {"status": VideoGenerationStatus.FAILED, "error": error})
-        await VIDEO_STORE.remove_many(expired)
+            await stores.JOB_STORE.update_fields(video_id, {"status": VideoGenerationStatus.FAILED, "error": error})
+        await stores.JOB_STORE.remove_many(expired)
 
     return expire
 
