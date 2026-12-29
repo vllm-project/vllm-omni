@@ -634,13 +634,13 @@ async def test_forced_tool_choice_routes_qwen3_omni_hermes_format_via_tool_parse
     assert _finish_reasons(chunks) == [finish_reason]
 
 
-@pytest.mark.parametrize("complete_finish", ["stop", "length"])
-def test_nonstreaming_required_tool_choice_isolates_truncated_choice(mocker, complete_finish):
+@pytest.mark.parametrize(("engine_finish", "complete_finish"), [("stop", "tool_calls"), ("length", "length")])
+def test_nonstreaming_required_tool_choice_isolates_truncated_choice(mocker, engine_finish, complete_finish):
     serving = build_serving_chat(enable_auto_tools=False)
     request = _request(n=2)
     request.stream = False
     result = make_text_omni_output(
-        text='[{"name":"get_weather","parameters":{"city":"Paris"}}]', finish_reason=complete_finish
+        text='[{"name":"get_weather","parameters":{"city":"Paris"}}]', finish_reason=engine_finish
     )
     truncated = make_text_omni_output(
         text='[{"name":"get_time","parameters":{"city":"Ro', index=1, finish_reason="length"
