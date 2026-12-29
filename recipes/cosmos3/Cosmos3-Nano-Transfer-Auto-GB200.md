@@ -389,8 +389,9 @@ count, parallel topology, steps, cold/warm latency and peak memory.
   [SageAttention 2.2](../../docs/user_guide/diffusion/attention_backends/sage.md#sage_attn)
   and the output differs from the default kernel. Servers that already set
   `SAGE_ATTN` through the flag or `DIFFUSION_ATTENTION_BACKEND` pick this up
-  too. SageAttention 2.2 has no Blackwell kernel, so the setting fails at load
-  time on GB200.
+  too. On B200 and GB200 (SM 100), model loading rejects `SAGE_ATTN` even
+  when selected only for `cosmos3.gen`. SageAttention 2.2 has no SM 100 kernel.
+  On Hopper, install SageAttention 2.2 before selecting this backend.
 - Compilation: the pipeline's `setup_compile()` hook compiles the GEN layers
   statically and regionally, so they specialize per output geometry.
   `--diffusion-compile-dynamic` and its negative form do not change this;

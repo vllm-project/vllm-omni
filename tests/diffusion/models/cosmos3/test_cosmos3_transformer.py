@@ -2388,6 +2388,50 @@ def test_cosmos3_exact_roles_preserve_legacy_self_category(monkeypatch, override
     assert tuple(layer.attn_backend.get_name() for layer in layers) == expected
 
 
+@pytest.mark.parametrize(
+    ("major", "error", "message"),
+    [
+        (9, ImportError, "sageattention package is not available"),
+        (10, ValueError, "does not provide a kernel for sm_100"),
+    ],
+    ids=["hopper-missing-sageattention", "b200-gb200"],
+)
+def test_multiview_rejects_unavailable_generation_only_sage_at_init(monkeypatch, major, error, message):
+    import sys
+
+    from vllm.platforms.interface import DeviceCapability
+
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+    from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
+
+    monkeypatch.setitem(sys.modules, "sageattention", None)
+    monkeypatch.setattr(CudaOmniPlatform, "get_device_capability", lambda: DeviceCapability(major, 0))
+    monkeypatch.setattr(
+        current_omni_platform, "resolve_diffusion_attn_backend", CudaOmniPlatform.resolve_diffusion_attn_backend
+    )
+    config = _tiny_cosmos3_config(
+        num_hidden_layers=1,
+        backbone_type="cosmos3_multiview",
+        multiview=_tiny_multiview_deployment(),
+    )
+    cfg = OmniDiffusionConfig(
+        model=None,
+        tf_model_config=TransformerConfig.from_dict(config),
+        diffusion_attention_config=AttentionConfig(
+            default={"backend": "TORCH_SDPA"}, per_role={"cosmos3.gen": {"backend": "SAGE_ATTN"}}
+        ),
+    )
+    selector._cached_get_backend_cls.cache_clear()
+    try:
+        with set_current_diffusion_config(cfg), pytest.raises(error, match=message):
+            Cosmos3MultiviewVFMTransformer(cfg)
+    finally:
+        selector._cached_get_backend_cls.cache_clear()
+
+
 def test_shard_gen_prep_rejects_inputs_already_in_execution_layout(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
 
