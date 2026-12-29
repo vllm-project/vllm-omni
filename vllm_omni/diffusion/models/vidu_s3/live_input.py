@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 from abc import abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -278,8 +279,10 @@ def _fit_portrait(data: bytes, size: tuple[int, int] | None) -> tuple[bytes, tup
     width, height = size
     if portrait.width * height == portrait.height * width:
         return data, portrait.size
-    scale = max(1, min(portrait.width // width, portrait.height // height))
-    fitted = ImageOps.fit(portrait, (width * scale, height * scale), method=Image.Resampling.BICUBIC)
+    gcd = math.gcd(width, height)
+    aspect_w, aspect_h = width // gcd, height // gcd
+    scale = max(1, min(portrait.width // aspect_w, portrait.height // aspect_h))
+    fitted = ImageOps.fit(portrait, (aspect_w * scale, aspect_h * scale), method=Image.Resampling.BICUBIC)
     encoded = io.BytesIO()
     fitted.save(encoded, format="PNG")
     return encoded.getvalue(), fitted.size

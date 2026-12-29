@@ -52,7 +52,14 @@ def validate_live_start(request: VideoGenerationRequest, live_input: type[LiveIn
 
 
 async def handle_input_message(
-    websocket: WebSocketTransport, message: Mapping[str, Any], live: LiveInput, *, timeout: float
+    websocket: WebSocketTransport,
+    message: Mapping[str, Any],
+    live: LiveInput,
+    *,
+    timeout: float,
+    interaction_event_ids: set[str] | None = None,
+    max_interaction_history: int = 4096,
+    chunk_gate: asyncio.Lock | None = None,
 ) -> dict[str, object]:
     """Apply one ``session.input.*`` message and return its reply; ``ValueError`` rejects it."""
     kind = message["type"].removeprefix(INPUT_MESSAGE_PREFIX)
@@ -72,19 +79,45 @@ async def handle_input_message(
         raise ValueError("event_id must be a non-empty string of at most 128 characters")
     if kind == "reference" and num_binary > live.max_references:
         raise ValueError(f"this deployment takes at most {live.max_references} reference images")
+    if kind in ("reference", "reset"):
+        required_id = _required_event_id(kind, event_id)
+        if interaction_event_ids is not None:
+            if required_id in interaction_event_ids:
+                raise ValueError("event_id_conflict")
+            if len(interaction_event_ids) >= max_interaction_history:
+                raise ValueError("interaction history is full; start a new session")
 
     if kind == "append":
         reply = await live.append(data[0])
     elif kind == "commit":
         reply = live.commit()
     elif kind == "clear":
-        reply = live.clear()
+        if chunk_gate is not None:
+            async with chunk_gate:
+                reply = live.clear()
+        else:
+            reply = live.clear()
     elif kind == "cancel":
-        reply = live.cancel()
+        live.abort_rollout()
+        if chunk_gate is not None:
+            async with chunk_gate:
+                reply = live.cancel()
+        else:
+            reply = live.cancel()
     elif kind == "reference":
-        reply = await live.set_references(_required_event_id(kind, event_id), data)
+        required_id = _required_event_id(kind, event_id)
+        reply = await live.set_references(required_id, data)
+        if interaction_event_ids is not None:
+            interaction_event_ids.add(required_id)
     elif kind == "reset":
-        reply = live.reset(_required_event_id(kind, event_id))
+        required_id = _required_event_id(kind, event_id)
+        if chunk_gate is not None:
+            async with chunk_gate:
+                reply = live.reset(required_id)
+        else:
+            reply = live.reset(required_id)
+        if interaction_event_ids is not None:
+            interaction_event_ids.add(required_id)
     elif kind == "finish":
         reply = live.finish()
     else:

@@ -274,13 +274,19 @@ class FragmentedMP4Muxer:
         audio_sample_rate: int | None = None,
         audio_channels: int = 2,
         audio_codec: str = "aac",
+        frag_duration_us: int = 100_000,
     ) -> None:
+        if frag_duration_us <= 0:
+            raise ValueError("frag_duration_us must be positive")
         self._buf = io.BytesIO()
         self._closed = False
         muxer_options = {"movflags": "+frag_every_frame+empty_moov+default_base_moof"}
         if audio_sample_rate is not None:
             # Short A/V fragments avoid duplicate AAC timestamps from per-frame cuts.
-            muxer_options = {"movflags": "+empty_moov+delay_moov+default_base_moof", "frag_duration": "100000"}
+            muxer_options = {
+                "movflags": "+empty_moov+delay_moov+default_base_moof",
+                "frag_duration": str(int(frag_duration_us)),
+            }
         self._container = av.open(
             self._buf,
             mode="w",

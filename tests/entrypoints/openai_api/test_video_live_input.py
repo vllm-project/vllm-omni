@@ -8,13 +8,19 @@ import base64
 import io
 from collections import deque
 
+import av
 import numpy as np
 import pytest
 from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from vllm_omni.diffusion.data import STREAM_UNIT_CONDITION_KEY, STREAM_UNIT_PREPARED_KEY
+from vllm_omni.diffusion.data import (
+    DIFFUSION_REQUEST_LIFECYCLE_KEY,
+    DIFFUSION_REQUEST_STARTED,
+    STREAM_UNIT_CONDITION_KEY,
+    STREAM_UNIT_PREPARED_KEY,
+)
 from vllm_omni.diffusion.models.vidu_s3.live_input import (
     MAX_BUFFERED_FRAMES,
     MAX_BUFFERED_SPEECH_SECONDS,
@@ -80,6 +86,11 @@ class _Engine:
         updates: list[dict] = []
         opened = False
         try:
+            if sampling_params_list[0].emit_request_lifecycle:
+                yield self._output(
+                    request_id,
+                    custom_output={DIFFUSION_REQUEST_LIFECYCLE_KEY: DIFFUSION_REQUEST_STARTED},
+                )
             while (unit := await queue.get()) is not None:
                 if "prepare" in unit:
                     condition = self._prepare(unit, updates) if opened else None
@@ -161,13 +172,16 @@ class _Session:
         self.ws = ws
         self.engine = engine
         self.chunks: list[dict] = []
+        self.media_bytes = bytearray()
         self.num_bytes = 0
         self.replies: deque[dict] = deque()
 
     def _receive(self) -> None:
         message = self.ws.receive_json()
         if message["type"] == "video.chunk_metadata":
-            self.num_bytes += len(self.ws.receive_bytes())
+            payload = self.ws.receive_bytes()
+            self.media_bytes.extend(payload)
+            self.num_bytes += len(payload)
             if message["kind"] == "media":
                 self.chunks.append(message)
         else:
@@ -432,7 +446,107 @@ def test_a_new_portrait_is_cropped_to_the_aspect_ratio_of_the_video(avatar):
     avatar.send("append", _pcm(1))
     avatar.wait_for_chunks(2)
     (portrait,) = avatar.engine.controls
-    assert Image.open(io.BytesIO(portrait["reference_images"][0])).size == (192, 144)
+    assert Image.open(io.BytesIO(portrait["reference_images"][0])).size == (200, 150)
+
+
+def test_a_smaller_portrait_is_not_upscaled_to_a_large_opening_portrait():
+    engine = _Engine("avatar")
+    with (
+        TestClient(_app(engine, ViduS3AvatarInput)) as client,
+        client.websocket_connect("/v1/realtime/video") as ws,
+    ):
+        assert _start(ws, _image(1, size=(1200, 1600)))["type"] == "video.start"
+        session = _Session(ws, engine)
+        session.send("append", _pcm(1))
+        session.wait_for_chunks(1)
+        session.send("reference", _image(7, size=(512, 512)), event_id="r1")
+        session.send("append", _pcm(1))
+        session.wait_for_chunks(2)
+    (portrait,) = engine.controls
+    assert Image.open(io.BytesIO(portrait["reference_images"][0])).size == (384, 512)
+
+
+def test_paused_avatar_stream_flushes_low_latency_fragments_before_finish(avatar):
+    avatar.send("append", _pcm(1000, 2 * UNIT))
+    avatar.wait_for_chunks(2)
+    with av.open(io.BytesIO(avatar.media_bytes), format="mp4") as container:
+        decoded_frames = sum(1 for _ in container.decode(video=0))
+    with av.open(io.BytesIO(avatar.media_bytes), format="mp4") as container:
+        decoded_samples = sum(frame.samples for frame in container.decode(audio=0))
+    # 20 ms fragment duration keeps at most 1 video frame buffered while paused.
+    assert decoded_frames >= 23
+    assert decoded_samples >= 44_000
+
+
+def test_concurrent_live_session_is_rejected_with_server_busy_and_cannot_hijack_cancel():
+    engine = _Engine("avatar")
+    with TestClient(_app(engine, ViduS3AvatarInput)) as client:
+        with client.websocket_connect("/v1/realtime/video") as ws1:
+            assert _start(ws1, _image(1))["type"] == "video.start"
+            session1 = _Session(ws1, engine)
+            session1.send("append", _pcm(1))
+            session1.wait_for_chunks(1)
+
+            with client.websocket_connect("/v1/realtime/video") as ws2:
+                busy = _start(ws2, _image(2))
+                assert busy["type"] == "error" and busy["code"] == "server_busy"
+
+            session1.send("cancel")
+            session1.send("append", _pcm(3))
+            session1.wait_for_chunks(2)
+            session1.send("finish")
+            assert session1.reply()["type"] == "session.done"
+
+        with client.websocket_connect("/v1/realtime/video") as ws3:
+            assert _start(ws3, _image(4))["type"] == "video.start"
+
+
+def test_pipelined_prompt_and_cancel_preserve_wire_order_and_stop_aborts_reopened_rollout(avatar):
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(1)
+    # Send prompt + cancel + append back-to-back without awaiting intermediate replies.
+    avatar.ws.send_json(
+        {"type": "session.interaction", "interaction": {"event_id": "p-fast", "event": {"prompt": "smile"}}}
+    )
+    avatar.ws.send_json({"type": "session.input.cancel", "event_id": "c-fast"})
+    avatar.ws.send_json({"type": "session.input.append"})
+    avatar.ws.send_bytes(_pcm(2))
+    assert avatar.reply()["type"] == "session.interaction.queued"
+    assert avatar.reply()["type"] == "session.input.cancelled"
+    assert avatar.reply()["type"] == "session.input.appended"
+    avatar.wait_for_chunks(2)
+    assert avatar.engine.openings[-1]["prompt"] == "smile"
+    assert avatar.chunks[1]["completed_event_ids"] == ["p-fast"]
+
+    # Stopping on the second rollout must abort the active rollout ID (-1), not the initial ID.
+    avatar.hold_rendering()
+    avatar.send("append", _pcm(3))
+    avatar.ws.send_json({"type": "session.stop"})
+    done = avatar.reply()
+    assert done["type"] == "session.done" and done["stopped"]
+    assert avatar.engine.aborted[-1].endswith("-1")
+
+
+def test_duplicate_event_ids_and_post_finish_prompts_are_rejected(avatar):
+    assert avatar.send("reset", event_id="dup")["type"] == "session.input.reset.queued"
+    conflict = avatar.send("reference", _image(2), event_id="dup")
+    assert conflict["code"] == "input_rejected" and "event_id_conflict" in conflict["message"]
+    avatar.ws.send_json(
+        {"type": "session.interaction", "interaction": {"event_id": "dup", "event": {"prompt": "wave"}}}
+    )
+    assert avatar.reply()["code"] == "event_id_conflict"
+
+    avatar.send("finish")
+    assert avatar.reply()["type"] == "session.done"
+
+
+def test_idle_consecutive_updates_are_coalesced_before_next_chunk(avatar):
+    avatar.send("reference", _image(5), event_id="r1")
+    avatar.send("reference", _image(6), event_id="r2")
+    avatar.send("append", _pcm(1))
+    avatar.wait_for_chunks(1)
+    assert avatar.chunks[0]["completed_event_ids"] == ["r2"]
+    assert avatar.chunks[0]["coalesced_event_ids"] == ["r1"]
 
 
 @pytest.mark.parametrize("kind", ["prompt", "reference"])
@@ -537,6 +651,42 @@ def test_editing_waits_for_a_reference_sent_after_the_start():
         assert session.wait_for_chunks(1)[0]["completed_event_ids"] == ["r1"]
         session.send("finish")
         assert session.reply()["type"] == "session.done"
+
+
+def test_editing_accepts_two_references_in_session_start_and_pipelines_on_lifecycle():
+    engine = _Engine("editing")
+    refs = [
+        {"image_url": "data:image/png;base64," + base64.b64encode(_image(11)).decode()},
+        {"image_url": "data:image/png;base64," + base64.b64encode(_image(22)).decode()},
+    ]
+    with (
+        TestClient(_app(engine, ViduS3EditingInput)) as client,
+        client.websocket_connect("/v1/realtime/video") as ws,
+    ):
+        ws.send_json(
+            {
+                "type": "session.start",
+                "prompt": "edit scene",
+                "image_reference": refs,
+                "extra_params": {"live_input": True},
+            }
+        )
+        assert ws.receive_json()["type"] == "video.start"
+        session = _Session(ws, engine)
+        session.hold_rendering()
+        _append_frames(session, range(10, 15))
+        # While chunk 0 is still blocked on render, lifecycle start has already pipelined unit 1 (4 frames).
+        deadline = 0
+        while not engine.units and deadline < 40:
+            ws.portal.call(asyncio.sleep, 0.005)
+            deadline += 1
+        assert len(engine.units) == 1 and len(engine.units[0]["video_frames"]) == 4
+        session.render()
+        session.wait_for_chunks(2)
+        session.send("finish")
+        assert session.reply()["type"] == "session.done"
+
+    assert [_level(img) for img in engine.openings[0]["reference_images"]] == [11, 22]
 
 
 def test_unusable_camera_frames_are_refused(editing):

@@ -69,6 +69,7 @@ class LiveInput(ABC):
     fps: ClassVar[int]
     max_references: ClassVar[int]
     media_unit: ClassVar[str]
+    max_sessions_per_replica: ClassVar[int] = 1
 
     def __init__(self, prompt: str, *, report_failure: Callable[[str, str], None]) -> None:
         self._report_failure = report_failure
@@ -76,7 +77,7 @@ class LiveInput(ABC):
         self._confirmed = self._wanted
         self._pending: dict[int, PendingUpdate] = {}
         self._revision = 0
-        self._completed_event_ids: list[str] = []
+        self._settled: list[tuple[str, str]] = []
         self._coalesced_event_ids: list[str] = []
         self._rollout: LiveRollout | None = None
         self._changed = asyncio.Event()
@@ -160,6 +161,14 @@ class LiveInput(ABC):
         self._drop_buffered()
         return {"type": "session.input.cleared", **discarded, "next_chunk_index": self._units_submitted}
 
+    def abort_rollout(self) -> None:
+        """Signal the running rollout to stop immediately without advancing session state yet."""
+        if self._rollout is not None:
+            self._rollout.ended.set()
+
+    def is_active_rollout(self, rollout: LiveRollout) -> bool:
+        return self._rollout is rollout and not rollout.ended.is_set()
+
     def cancel(self) -> dict[str, object]:
         """End the running rollout with its unfinished chunks; the next one opens from the latest conditions."""
         self._require_open_input()
@@ -188,6 +197,7 @@ class LiveInput(ABC):
         return {"type": "session.input.reference.queued"}
 
     def set_prompt(self, event_id: str, prompt: str) -> None:
+        self._require_open_input()
         self._update(PROMPT, event_id, replace(self._wanted, prompt=prompt))
 
     def finish(self) -> dict[str, object]:
@@ -224,7 +234,8 @@ class LiveInput(ABC):
     def on_chunk(self, metadata: Mapping[str, object]) -> dict[str, object]:
         """Account for one rendered chunk and return the stream metadata the client sees."""
         self._on_updates(metadata)
-        event_ids, self._completed_event_ids = self._completed_event_ids, []
+        event_ids = [event_id for _, event_id in self._settled]
+        self._settled = []
         coalesced, self._coalesced_event_ids = self._coalesced_event_ids, []
         index = self._units_rendered
         self._units_rendered += 1
@@ -260,13 +271,24 @@ class LiveInput(ABC):
         self._revision += 1
         self._rollout.outbox.put_nowait({"event_id": f"live-input-{self._revision}", "event": self._event(unit)})
 
+    def _record_settled(self, kind: str, event_id: str) -> None:
+        if kind != RESET:
+            kept: list[tuple[str, str]] = []
+            for old_kind, old_event_id in self._settled:
+                if old_kind == kind:
+                    self._coalesced_event_ids.append(old_event_id)
+                else:
+                    kept.append((old_kind, old_event_id))
+            self._settled = kept
+        self._settled.append((kind, event_id))
+
     def _update(self, kind: str, event_id: str, conditions: Conditions) -> None:
         if len(self._pending) >= MAX_PENDING_UPDATES:
             raise ValueError("too many pending updates; wait for the next chunk")
         self._wanted = conditions
         if self._rollout is None:
             # Nothing runs yet: the rollout opens with the update.
-            self._completed_event_ids.append(event_id)
+            self._record_settled(kind, event_id)
         else:
             self._revision += 1
             update = PendingUpdate(kind, event_id, conditions)
@@ -284,7 +306,7 @@ class LiveInput(ABC):
         latest = {update.kind: update for update in updates}
         for update in updates:
             if update.kind == RESET or latest[update.kind] is update:
-                self._completed_event_ids.append(update.event_id)
+                self._record_settled(update.kind, update.event_id)
             else:
                 self._coalesced_event_ids.append(update.event_id)
             if update.kind == PROMPT:
