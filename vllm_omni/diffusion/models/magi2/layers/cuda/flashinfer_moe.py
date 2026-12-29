@@ -71,9 +71,9 @@ class _ExpertPair(nn.Module):
         for name, weight in zip(self._names, packed.experts):
             self.register_buffer(name, weight, persistent=False)
         if precision == "nvfp4" and bank.local_heads > 2:
-            # The last expert buffer is one FP32 gate bound. Layer offload
-            # flattens buffers by dtype. Align the following pair to 16 bytes.
-            self.register_buffer("_padding", packed.experts[-1].new_zeros(3), persistent=False)
+            gate_bound = packed.experts[-1]
+            padding = (-gate_bound.numel()) % (16 // gate_bound.element_size())
+            self.register_buffer("_gate_bound_padding", gate_bound.new_zeros(padding), persistent=False)
         if storage != device:
             self.to(storage)
 

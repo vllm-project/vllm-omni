@@ -135,9 +135,11 @@ def test_flashinfer_requires_immutable_weights(monkeypatch):
     for size in (1, 2, 4, 8):
         config.parallel_config.ulysses_degree = config.parallel_config.sequence_parallel_size = size
         weight_loading.validate_flashinfer_moe(config)
-    config.parallel_config.ulysses_degree = 4
-    with pytest.raises(ValueError, match="Ulysses"):
-        weight_loading.validate_flashinfer_moe(config)
+    for ulysses, sequence in ((4, 8), (3, 3)):
+        config.parallel_config.ulysses_degree = ulysses
+        config.parallel_config.sequence_parallel_size = sequence
+        with pytest.raises(ValueError, match="Ulysses"):
+            weight_loading.validate_flashinfer_moe(config)
 
 
 @pytest.mark.parametrize(
