@@ -72,6 +72,7 @@ def test_attention_with_sinks_matches_the_reference_block():
     torch.testing.assert_close(fused.float(), reference.float(), atol=2e-2, rtol=2e-2)
     assert not fused[valid:].any()
 
+
 @hardware_test(res={"rocm": "MI300"}, num_cards=1)
 def test_model_attention_uses_aiter_and_deterministic_mode_keeps_the_reference(monkeypatch):
     q, k, v = (tensor.cuda() for tensor in _qkv(300, 300, 8, 2, 128, seed=2))
