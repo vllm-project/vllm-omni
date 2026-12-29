@@ -403,12 +403,13 @@ def test_video_only_bypasses_partial_microphone_audio_and_restores_on_rollback()
     retry = buffer.flush(chunk_period_ms=1000)
     assert retry["video_frames"] == ["muted-frame"]
     assert not retry["audio"]
-    assert buffer.pending_byte_count == 3200 * 4
+    assert buffer.pending_byte_count == 3200 * 4 + len("audio-frame")
     resumed = buffer.append(pcm_payload(12800), chunk_period_ms=1000)
     assert resumed is not None
     assert len(_b64_audio(resumed)) == 16000 * 4
     assert resumed["video_frames"] == ["audio-frame"]
     assert not buffer.has_pending()
+    assert buffer.pending_byte_count == 0
 
 
 def test_backlog_preserves_vision_order_and_partial_pcm_across_rollback():

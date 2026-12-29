@@ -1,0 +1,6 @@
+base_config: invoker_render_streaming_4gpu.yaml
+stages:
+  - stage_id: 0
+    cache_config:
+      invoker_render_recent_latents: 4
+      minimax_h3_adaln_offload: false

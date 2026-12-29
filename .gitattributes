@@ -44,3 +44,7 @@
 *.ai binary
 *.psd binary
 *.xcf binary
+
+# Upstream MAGI-2 prompt templates, kept byte-identical (see .agents/skills/MAGI2-SOURCES.md)
+.agents/skills/magi2-prompt-writing/references/t2v.md -whitespace
+.agents/skills/magi2-prompt-writing/references/i2v.md -whitespace

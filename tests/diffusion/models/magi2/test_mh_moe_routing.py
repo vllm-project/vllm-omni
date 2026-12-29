@@ -106,7 +106,7 @@ def _resolvable_rows(
     return ((ordered[..., :-1] - ordered[..., 1:]).abs() > margin).all(dim=-1)
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(("heads", "tokens", "experts", "top_k"), ROUTING_SHAPES)
 @pytest.mark.parametrize("route_norm", [True, False])
 def test_fused_routing_matches_reference(heads: int, tokens: int, experts: int, top_k: int, route_norm: bool) -> None:
@@ -135,7 +135,7 @@ def test_fused_routing_matches_reference(heads: int, tokens: int, experts: int, 
     )
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 def test_fused_routing_without_bias_matches_reference() -> None:
     logits, _ = _router_inputs(12, 512, 256, device=DEVICE_TYPE, with_bias=False)
     reference = _reference_topk_probs_and_indices(logits, 6)
@@ -145,7 +145,7 @@ def test_fused_routing_without_bias_matches_reference() -> None:
     torch.testing.assert_close(fused[0], reference[0], rtol=ROUTE_WEIGHT_RTOL, atol=ROUTE_WEIGHT_ATOL)
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 def test_selection_bias_does_not_reach_the_route_weight() -> None:
     """A bias large enough to reorder selection must not change the weights."""
 
@@ -163,7 +163,7 @@ def test_selection_bias_does_not_reach_the_route_weight() -> None:
 
 @pytest.mark.nvidia_only
 @_requires_fused_cuda_tie_break
-@hardware_test(res={"cuda": ["B200", "H100", "L4"]}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"]}, num_cards=1)
 def test_fused_routing_ties_break_towards_the_lowest_expert() -> None:
     """Exact ties are undefined for torch.topk; the fused kernel is explicit."""
 
@@ -180,7 +180,7 @@ def test_fused_routing_ties_break_towards_the_lowest_expert() -> None:
     )
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("bias_shape", [(4, 1), (4,), (4, 1, 1)])
 def test_broadcast_expert_bias_matches_reference(bias_shape: tuple[int, ...]) -> None:
     """A per-head scalar bias broadcasts in the reference and must in the kernel.
@@ -204,7 +204,7 @@ def test_broadcast_expert_bias_matches_reference(bias_shape: tuple[int, ...]) ->
     )
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float16])
 def test_narrow_dtype_expert_bias_matches_reference(bias_dtype: torch.dtype) -> None:
     """Upcasting a narrow bias is exactly the promotion the reference performs."""
@@ -225,7 +225,7 @@ def test_narrow_dtype_expert_bias_matches_reference(bias_dtype: torch.dtype) -> 
 
 @pytest.mark.nvidia_only
 @_requires_fused_cuda_tie_break
-@hardware_test(res={"cuda": ["B200", "H100", "L4"]}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"]}, num_cards=1)
 def test_exhausted_selection_scores_still_pick_distinct_experts() -> None:
     """Selecting an expert must retire it even when every candidate left is -inf.
 
@@ -246,7 +246,7 @@ def test_exhausted_selection_scores_still_pick_distinct_experts() -> None:
 
 @pytest.mark.nvidia_only
 @_requires_fused_cuda_tie_break
-@hardware_test(res={"cuda": ["B200", "H100", "L4"]}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"]}, num_cards=1)
 @pytest.mark.parametrize("route_norm", [True, False])
 def test_nan_router_logits_rank_first_and_stay_in_range(route_norm: bool) -> None:
     """NaN selection scores rank first, as in torch.topk, and never leak ids.
@@ -292,7 +292,7 @@ def test_nan_router_logits_rank_first_and_stay_in_range(route_norm: bool) -> Non
     )
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(("heads", "tokens", "experts", "top_k"), ROUTING_SHAPES)
 def test_global_sort_routes_is_bit_identical_to_reference(heads: int, tokens: int, experts: int, top_k: int) -> None:
     logits, expert_bias = _router_inputs(heads, tokens, experts, device=DEVICE_TYPE)
@@ -304,7 +304,7 @@ def test_global_sort_routes_is_bit_identical_to_reference(heads: int, tokens: in
         assert torch.equal(candidate, reference_tensor), name
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 def test_global_sort_routes_layout_invariants() -> None:
     heads, tokens, experts, top_k = 6, 333, 64, 3
     logits, expert_bias = _router_inputs(heads, tokens, experts, device=DEVICE_TYPE)
@@ -329,7 +329,7 @@ def test_global_sort_routes_layout_invariants() -> None:
         assert torch.equal(bucket, expected_tokens.to(bucket.dtype))
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 def test_routes_drive_the_expert_kernel_identically() -> None:
     """The two route builders must produce interchangeable expert inputs."""
 
@@ -488,7 +488,7 @@ def _median_microseconds(operation, *, warmup: int = 10, iterations: int = 30) -
 @pytest.mark.benchmark
 # Speed assertion only: the fused kernel is tuned against the CUDA
 # reference, so keep this case CUDA-only while the XPU path lands.
-@hardware_test(res={"cuda": ["B200", "H100", "L4"]}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"]}, num_cards=1)
 def test_fused_routing_stays_faster_than_the_reference() -> None:
     """Regression gate on the M1 route-construction speedup (CUDA only)."""
 

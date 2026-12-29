@@ -232,8 +232,28 @@ class Qwen3TTSTokenizerV2CausalTransConvNet(nn.Module):
         self.left_pad = 0
         self.right_pad = int(pad)
 
-    def forward(self, hidden_state):
-        hidden_state = self.conv(hidden_state)
+    NPU_PADDED_BATCH_SIZE = 4
+    NPU_UPSAMPLE_LENGTHS = (37 * 640, 73 * 640)
+
+    def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        if (
+            hidden_state.device.type == "npu"
+            and hidden_state.dtype == torch.bfloat16
+            and not self.training
+            and not torch.is_grad_enabled()
+            and hidden_state.ndim == 3
+            and hidden_state.shape[0] in (2, 3)
+            and hidden_state.shape[1] == 192
+            and hidden_state.shape[2] in self.NPU_UPSAMPLE_LENGTHS
+            and self.conv.out_channels == 96
+            and self.conv.kernel_size == (6,)
+            and self.conv.stride == (3,)
+        ):
+            rows = hidden_state.shape[0]
+            padding = hidden_state[: self.NPU_PADDED_BATCH_SIZE - rows]
+            hidden_state = self.conv(torch.cat((hidden_state, padding), dim=0))[:rows]
+        else:
+            hidden_state = self.conv(hidden_state)
         if self.right_pad > 0:
             hidden_state = hidden_state[..., : hidden_state.shape[-1] - self.right_pad]
         return hidden_state.contiguous()
@@ -1021,8 +1041,24 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             self._npu_incremental = None
         return super()._apply(fn, recurse=recurse)
 
-    def _conv_decode(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Pre-transformer output ``[B, T, latent]`` -> unclamped waveform ``[B, 1, T * total_upsample]``."""
+    def compute_first_frame_conv_lengths(self) -> tuple[int, ...]:
+        """Minimum trailing input lengths for each upsampling block and final activation."""
+        need = int(self.total_upsample) + self.decoder[-1].padding
+        lengths = [need]
+        for i in range(len(self.decoder) - 3, 0, -1):
+            layer = self.decoder[i]
+            up = layer.block[1]
+            for j in range(2, len(layer.block)):
+                unit = layer.block[j]
+                need += unit.conv1.padding + unit.conv2.padding
+            stride = up.conv.stride[0]
+            need = (need + up.right_pad + stride - 1) // stride
+            lengths.append(need)
+        alignment = 16
+        return tuple((length + alignment - 1) // alignment * alignment for length in reversed(lengths))
+
+    def _conv_decode(self, hidden: torch.Tensor, *, keep: tuple[int, ...] = ()) -> torch.Tensor:
+        """Decode latent frames to an unclamped waveform, optionally discarding unused history."""
         if self._time_major_stack is not None:
             return self._time_major_stack(hidden)
         hidden = hidden.permute(0, 2, 1)
@@ -1030,8 +1066,10 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             for block in blocks:
                 hidden = block(hidden)
         wav = hidden
-        for block in self.decoder:
+        for i, block in enumerate(self.decoder):
             wav = block(wav)
+            if i < len(keep):
+                wav = wav[..., -keep[i] :]
         return wav
 
     def enable_cudagraph(
@@ -1097,14 +1135,16 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
 
     def _decode_icl_first_chunk(
         self,
-        codes,
-        caches,
-        prefix_frames,
-        prefix_cache=None,
-        prefix_hidden_mask=None,
-        prefix_attention_mask=None,
-        suffix_attention_mask=None,
-    ):
+        codes: torch.Tensor,
+        caches: dict[str, object],
+        prefix_frames: int,
+        prefix_cache: Cache | None = None,
+        prefix_hidden_mask: torch.Tensor | None = None,
+        prefix_attention_mask: torch.Tensor | None = None,
+        suffix_attention_mask: torch.Tensor | None = None,
+        *,
+        trim_first_audio: bool = False,
+    ) -> torch.Tensor:
         # The CUDA graph path may left-pad a shorter request prefix to the
         # captured sliding-window length.  Keep the decoder's physical layout
         # separate from the request metadata so eager fallbacks slice the
@@ -1155,6 +1195,9 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         caches.update({"past_key_values": prefix_cache})
         caches.update({"prefix_hidden": prefix_hidden})
 
+        if trim_first_audio:
+            wav = self._conv_decode(hidden, keep=self.compute_first_frame_conv_lengths())
+            return wav[..., -self.total_upsample :].clamp(min=-1, max=1)
         return self._conv_decode(hidden).clamp(min=-1, max=1)
 
     def _decode_xvec_first_chunk(self, codes: torch.Tensor, caches: dict) -> torch.Tensor:
@@ -1549,6 +1592,14 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             prefix_hidden_mask=hidden_mask,
             prefix_attention_mask=prefix_mask,
             suffix_attention_mask=suffix_mask,
+            trim_first_audio=(
+                batched_codes.device.type == "npu"
+                and not self.training
+                and self._time_major_stack is None
+                and prefix_length == self.config.sliding_window == 72
+                and initial_chunk_frames == 1
+                and self.total_upsample == 1920
+            ),
         )
         outputs: list[torch.Tensor] = []
         for row, (cache, prefix_pad) in enumerate(zip(request_caches, prefix_pads, strict=True)):
