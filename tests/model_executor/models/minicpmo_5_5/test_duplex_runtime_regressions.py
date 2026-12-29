@@ -137,6 +137,90 @@ def test_stage0_ref_audio_cache_honors_explicit_false_and_bundled_only_default(m
     assert getattr(rt_lora, "_last_custom_ref_raw", None) is None
     assert getattr(rt_lora, "_last_custom_session_context", None) is None
 
+    # Switching from ordinary session A to tool sessions B/C must not retain A's raw string.
+    assert not hasattr(rt_aa, "_last_ref_raw_key")
+    rt_tool = _run_sequence([b64_a, b64_a], cfg_cache_ref=True, bundled=False)[3]
+    for clip in (np.full(1600, 0.5, dtype=np.float32), np.full(1600, 0.75, dtype=np.float32)):
+        st = _MiniCPMO45Stage0SessionState(session_id="tool")
+        rt_tool._stage_ref_audio_embeddings(clip, state=st)
+    assert getattr(rt_tool, "_last_custom_ref_raw", None) is None
+    assert getattr(rt_tool, "_last_custom_session_context", None) is None
+    assert not hasattr(rt_tool, "_last_ref_raw_key")
+
+    # Bundled context cache stays bounded by total retained bytes across distinct prompts.
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0 as stage0_mod
+
+    rt_cap = _run_sequence([b64_a], cfg_cache_ref=True, cfg_cache_default=True, bundled=True)[3]
+    orig_max = stage0_mod._SESSION_CONTEXT_CACHE_MAX_BYTES
+    orig_entry = stage0_mod._SESSION_CONTEXT_CACHE_MAX_ENTRY_BYTES
+    try:
+        stage0_mod._SESSION_CONTEXT_CACHE_MAX_BYTES = 128
+        stage0_mod._SESSION_CONTEXT_CACHE_MAX_ENTRY_BYTES = 128
+        for i in range(6):
+            st = _MiniCPMO45Stage0SessionState(session_id=f"p-{i}")
+            rt_cap._prepare_session_context(
+                st,
+                {"instructions": f"prompt-{i}"},
+                runtime_config={
+                    "instructions": f"prompt-{i}",
+                    "duplex_default_reference": True,
+                    "ref_audio_data": b64_a,
+                    "ref_audio_format": "pcm_f32le",
+                    OPTIONS_KEY: {"slot_protocol": False},
+                },
+            )
+        total_bytes = sum(
+            c.embeddings.numel() * c.embeddings.element_size() for c in rt_cap._session_context_cache.values()
+        )
+        assert total_bytes <= 128
+        assert rt_cap._session_context_cache_bytes == total_bytes
+    finally:
+        stage0_mod._SESSION_CONTEXT_CACHE_MAX_BYTES = orig_max
+        stage0_mod._SESSION_CONTEXT_CACHE_MAX_ENTRY_BYTES = orig_entry
+
+    # Cold bundled reference shares one immutable tensor across PCM, raw-key, and 5.5 last-ref caches,
+    # while session copies remain writable/isolated and clear_reference_cache evicts all three.
+    rt_shared = _run_sequence([b64_a], cfg_cache_ref=True, cfg_cache_default=True, bundled=True)[3]
+    pcm_t = next(iter(rt_shared._reference_embed_cache.values()))
+    raw_t = next(iter(rt_shared._ref_raw_embed_cache.values()))
+    assert rt_shared._last_ref is not None
+    assert pcm_t is raw_t and pcm_t is rt_shared._last_ref[1]
+    st_mut = _MiniCPMO45Stage0SessionState(session_id="mut")
+    rt_shared._prepare_session_context(
+        st_mut,
+        {"instructions": "mut"},
+        runtime_config={
+            "instructions": "mut",
+            "duplex_default_reference": True,
+            "ref_audio_data": b64_a,
+            "ref_audio_format": "pcm_f32le",
+            OPTIONS_KEY: {"slot_protocol": False},
+        },
+    )
+    orig_val = pcm_t.clone()
+    for emb in st_mut.context_embeds:
+        emb.zero_()
+    assert torch.equal(pcm_t, orig_val)
+    rt_shared.clear_reference_cache()
+    assert rt_shared._reference_embed_cache == {}
+    assert rt_shared._ref_raw_embed_cache == {}
+    assert rt_shared._last_ref is None
+
+
+def test_recv_poll_timeout_respects_connector_get_sleep_s() -> None:
+    """Connector config connector_get_sleep_s opts into shorter local polling without changing default."""
+    from types import SimpleNamespace
+
+    from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_payload_transport as transport_mod
+
+    mixin = object.__new__(transport_mod.OmniConnectorPayloadTransport)
+    mixin._omni_connector = SimpleNamespace(config={})
+    assert mixin._recv_poll_timeout_s() == transport_mod._RECV_POLL_S == 0.005
+    mixin._omni_connector = SimpleNamespace(config={"connector_get_sleep_s": 0.001})
+    assert mixin._recv_poll_timeout_s() == 0.001
+    mixin._omni_connector = SimpleNamespace(config={"connector_get_sleep_s": 0.5})
+    assert mixin._recv_poll_timeout_s() == transport_mod._RECV_POLL_S
+
 
 def test_streaming_audio_encoder_imports_without_minicpmv4_6(monkeypatch) -> None:
     """Audio-only imports must not depend on MiniCPM-V 4.6 / 5.5 vision modules."""

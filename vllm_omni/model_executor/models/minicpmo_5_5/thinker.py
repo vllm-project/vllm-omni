@@ -836,9 +836,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     def process_weights_after_loading(self) -> None:
         """Invalidate cached reference state and vision graphs when weights change."""
         super().process_weights_after_loading()
-        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-        if helper is not None and hasattr(helper, "clear_weight_caches"):
-            helper.clear_weight_caches()
         cache = getattr(self.thinker, "_duplex_vision_graph_cache", None)
         if cache is not None and hasattr(cache, "clear"):
             cache.clear()

@@ -132,6 +132,8 @@ async def test_bundled_reference_matches_vocoder(tmp_path, monkeypatch, english)
     model.model_path = str(tmp_path)
     model._prompt_wav_override = None
     assert model._default_prompt_wav == str(assets / ("ref_audio_en.wav" if english else "ref_audio_zh.wav"))
+    model._prompt_wav_override = ""
+    assert model._default_prompt_wav == ""
     model._prompt_wav_override = "custom.wav"
     assert model._default_prompt_wav == "custom.wav"
     assert default_prompt_wav(str(tmp_path)) == str(assets / "HT_ref_audio.wav")

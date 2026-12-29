@@ -326,7 +326,8 @@ async def test_inline_reference_cancellation_is_session_local(monkeypatch, cance
     assert other["ref_audio_data"] == result["ref_audio_data"]
     assert -123 not in other["duplex_window_suffix_token_ids"]
     assert other["duplex_boundary_token_ids"]
-    assert calls == 1
+    assert not plugin._data_ref_audio_cache
+    assert calls == 2
 
 
 @pytest.mark.asyncio
@@ -351,11 +352,13 @@ async def test_reference_retry_and_mutable_uri_bypass(monkeypatch):
     errors = await asyncio.gather(prepare(inline), prepare(inline), return_exceptions=True)
     assert all(isinstance(error, ValueError) for error in errors)
     assert not plugin._data_ref_audio_inflight and not plugin._data_ref_audio_cache
-    await prepare(inline)
+    first_inline, second_inline = await asyncio.gather(prepare(inline), prepare(inline))
+    assert first_inline["ref_audio_data"] == second_inline["ref_audio_data"]
+    assert not plugin._data_ref_audio_inflight and not plugin._data_ref_audio_cache
     for uri in ("http://example.org/a.wav", "file:///a.wav"):
         first, second = await asyncio.gather(prepare(uri), prepare(uri))
         assert first["ref_audio_data"] != second["ref_audio_data"]
-    assert list(plugin._data_ref_audio_cache) == [inline]
+    assert not plugin._data_ref_audio_cache
     assert len(calls) == 6
 
 

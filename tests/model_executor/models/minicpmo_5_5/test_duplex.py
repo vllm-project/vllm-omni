@@ -505,14 +505,16 @@ def test_slot_boundaries_preserve_embeddings(ids, expected):
     runtime.unit_token_id, runtime.unit_end_token_id = 1, 2
     runtime.image_start_token_id, runtime.image_end_token_id = 3, 4
     runtime.slot_ids = DuplexSlotTokenIds(11, 12, 13, 14, 15, 16)
+    runtime._batch_embed_cache_verified = True
     runtime._embed_token = lambda token: torch.tensor([[token]])
-    embeds = torch.tensor(ids).view(-1, 1)
-    state = SimpleNamespace(prepared_inputs_embeds=embeds, prepared_result={})
-    result = runtime._insert_slot_tokens({"input_token_ids": ids, "inputs_embeds": embeds}, state)
-    assert result["input_token_ids"] == expected == state.prepared_input_token_ids
-    assert result["inputs_embeds"].flatten().tolist() == expected
-    assert state.prepared_inputs_embeds is result["inputs_embeds"]
-    assert state.prepared_result["num_input_tokens"] == len(expected)
+    state = SimpleNamespace(options=SimpleNamespace(slot_protocol=True), tools_enabled=False)
+    # Exercise multi-part pre-concatenation splicing across repeated appends.
+    split_at = len(ids) // 2
+    parts = [torch.tensor(ids[:split_at]).view(-1, 1), torch.tensor(ids[split_at:]).view(-1, 1)]
+    for _ in range(2):
+        out_parts, out_ids = runtime._finalize_prefill_embed_parts(parts, list(ids), state)
+        assert out_ids == expected
+        assert torch.cat(out_parts, dim=0).flatten().tolist() == expected
 
 
 @pytest.mark.parametrize("legacy", [False, True])

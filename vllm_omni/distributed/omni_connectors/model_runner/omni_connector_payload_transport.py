@@ -42,16 +42,16 @@ def _is_full_payload_row_tensor(key: str, value: Any) -> bool:
 
 # No-progress recheck for connectors without a change notification (SHM polls).
 def _recv_poll_seconds() -> float:
-    """Resolve a finite positive poll interval, defaulting to 1 ms for low-latency serving."""
-    raw = os.environ.get("VLLM_OMNI_CONNECTOR_RECV_POLL_MS", "1")
+    """Resolve a finite positive poll interval, defaulting to 5 ms."""
+    raw = os.environ.get("VLLM_OMNI_CONNECTOR_RECV_POLL_MS", "5")
     try:
         value = float(raw) / 1000
         if math.isfinite(value) and value > 0:
             return value
     except ValueError:
         pass
-    logger.warning("Invalid VLLM_OMNI_CONNECTOR_RECV_POLL_MS=%r; using 1 ms", raw)
-    return 0.001
+    logger.warning("Invalid VLLM_OMNI_CONNECTOR_RECV_POLL_MS=%r; using 5 ms", raw)
+    return 0.005
 
 
 _RECV_POLL_S = _recv_poll_seconds()
@@ -1140,13 +1140,29 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             if not self._stop_event.is_set():
                 self._wait_for_next_payload(generation)
 
+    def _recv_poll_timeout_s(self) -> float:
+        """Allow a deployment connector config to opt into a shorter local poll interval."""
+        timeout = _RECV_POLL_S
+        connector = self._omni_connector
+        cfg = getattr(connector, "config", None) if connector is not None else None
+        raw = cfg.get("connector_get_sleep_s") if isinstance(cfg, dict) else None
+        if raw is not None:
+            try:
+                configured = float(raw)
+                if math.isfinite(configured) and 0 < configured < timeout:
+                    return configured
+            except (TypeError, ValueError):
+                pass
+        return timeout
+
     def _wait_for_next_payload(self, generation: int | None) -> None:
         """Block until a new payload arrives, or until the recheck interval."""
+        timeout = self._recv_poll_timeout_s()
         wait_for_change = getattr(self._omni_connector, "wait_for_change", None)
         if generation is not None and callable(wait_for_change):
-            wait_for_change(generation, timeout=_RECV_POLL_S)
+            wait_for_change(generation, timeout=timeout)
             return
-        self._work_available.wait(timeout=_RECV_POLL_S)
+        self._work_available.wait(timeout=timeout)
         self._work_available.clear()
 
     _MAX_SEND_RETRIES = 3

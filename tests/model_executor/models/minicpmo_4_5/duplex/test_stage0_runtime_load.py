@@ -106,9 +106,13 @@ def test_dedicated_npu_duplex_preparation(monkeypatch, additional_config, mrv2, 
 
 @torch.no_grad()
 def test_kernel_weight_reload_invalidates_duplex_audio_caches() -> None:
+    import numpy as np
     from vllm.model_executor.model_loader.reload.inplace import reload_weights_from_iterator
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
+        MiniCPMO45Stage0DuplexRuntime,
+        _MiniCPMO45Stage0SessionState,
+    )
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
         MiniCPMO45OmniLLMForConditionalGeneration,
     )
@@ -126,7 +130,26 @@ def test_kernel_weight_reload_invalidates_duplex_audio_caches() -> None:
     graph._silent_start = object()
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
     model._minicpmo45_duplex_data_plane_helper = runtime
-    runtime._default_reference = (b"prompt", torch.ones(1, 1))
+    encode_calls = 0
+
+    def _encode_ref(samples):
+        nonlocal encode_calls
+        encode_calls += 1
+        return torch.full((1, 2), float(thinker.audio_projection_layer.weight.item()))
+
+    runtime.stage_model = model
+    runtime.thinker = thinker
+    runtime.processor = SimpleNamespace(process_audio=lambda refs: refs[0])
+    thinker.get_audio_hidden_states = _encode_ref
+    runtime._reference_embed_cache = {}
+    runtime._ref_raw_embed_cache = {(8, b"raw-key"): torch.ones(1, 2)}
+    samples = np.array([1.0, 2.0], dtype=np.float32)
+    state = _MiniCPMO45Stage0SessionState(session_id="reload-test")
+    first = runtime._default_reference_embeddings(samples, state)
+    assert first is not None and torch.equal(first, torch.ones(1, 2))
+    assert encode_calls == 1
+    assert len(runtime._reference_embed_cache) == 1
+    assert len(runtime._ref_raw_embed_cache) == 1
 
     # Kernel-format updates copy the tensors without calling either model's load_weights.
     config = SimpleNamespace(
@@ -136,5 +159,9 @@ def test_kernel_weight_reload_invalidates_duplex_audio_caches() -> None:
         config, model, [("thinker.audio_projection_layer.weight", torch.full((1, 1), 2.0))], is_checkpoint_format=False
     )
     assert thinker.audio_projection_layer.weight.item() == 2
-    assert runtime._default_reference is None
+    assert runtime._reference_embed_cache == {}
+    assert runtime._ref_raw_embed_cache == {}
     assert graph._silent_start is None
+    second = runtime._default_reference_embeddings(samples, state)
+    assert second is not None and torch.equal(second, torch.full((1, 2), 2.0))
+    assert encode_calls == 2

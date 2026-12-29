@@ -258,18 +258,34 @@ class OmniMsgpackDecoder:
         result = self.decoder.decode(data)
         return self._post_process_inplace(result)
 
+    def _decode_marked_dict(self, obj: dict[str, Any]) -> Any | None:
+        if obj.get(_TENSOR_MARKER):
+            return self._decode_tensor(obj)
+        if obj.get(_NDARRAY_MARKER):
+            return self._decode_ndarray(obj)
+        if obj.get(_PIL_IMAGE_MARKER):
+            return self._decode_pil_image(obj)
+        return None
+
+    def _reconstruct_output_dict(self, obj: dict[str, Any]) -> Any:
+        # Check OmniRequestOutput before RequestOutput since it shares fields.
+        if "finished" in obj and self._is_omni_request_output(obj):
+            return self._decode_omni_request_output(obj)
+        if "outputs" in obj and _REQUEST_OUTPUT_KEYS.issubset(obj.keys()):
+            return self._decode_request_output(obj)
+        if "token_ids" in obj and _COMPLETION_OUTPUT_KEYS.issubset(obj.keys()):
+            return self._decode_completion_output(obj)
+        return obj
+
     def _post_process_inplace(self, obj: Any) -> Any:
         """Recursively restore encoded markers in place on a freshly decoded msgpack graph."""
         if type(obj) in _PASSTHROUGH_SCALAR_TYPES:
             return obj
 
         if type(obj) is dict:
-            if _TENSOR_MARKER in obj and obj[_TENSOR_MARKER]:
-                return self._decode_tensor(obj)
-            if _NDARRAY_MARKER in obj and obj[_NDARRAY_MARKER]:
-                return self._decode_ndarray(obj)
-            if _PIL_IMAGE_MARKER in obj and obj[_PIL_IMAGE_MARKER]:
-                return self._decode_pil_image(obj)
+            marked = self._decode_marked_dict(obj)
+            if marked is not None:
+                return marked
 
             for k, v in obj.items():
                 if type(v) not in _PASSTHROUGH_SCALAR_TYPES:
@@ -277,13 +293,7 @@ class OmniMsgpackDecoder:
                     if new_v is not v:
                         obj[k] = new_v
 
-            if "finished" in obj and self._is_omni_request_output(obj):
-                return self._decode_omni_request_output(obj)
-            if "outputs" in obj and _REQUEST_OUTPUT_KEYS.issubset(obj.keys()):
-                return self._decode_request_output(obj)
-            if "token_ids" in obj and _COMPLETION_OUTPUT_KEYS.issubset(obj.keys()):
-                return self._decode_completion_output(obj)
-            return obj
+            return self._reconstruct_output_dict(obj)
 
         if type(obj) is list:
             for i, item in enumerate(obj):
@@ -301,31 +311,12 @@ class OmniMsgpackDecoder:
             return obj
 
         if isinstance(obj, dict):
-            # Check for type markers first
-            if obj.get(_TENSOR_MARKER):
-                return self._decode_tensor(obj)
-            if obj.get(_NDARRAY_MARKER):
-                return self._decode_ndarray(obj)
-            if obj.get(_PIL_IMAGE_MARKER):
-                return self._decode_pil_image(obj)
+            marked = self._decode_marked_dict(obj)
+            if marked is not None:
+                return marked
 
-            # Process values recursively first
             processed = {k: self._post_process(v) for k, v in obj.items()}
-
-            # Check if this looks like an OmniRequestOutput (check before RequestOutput
-            # since OmniRequestOutput may also have some RequestOutput-like fields)
-            if self._is_omni_request_output(processed):
-                return self._decode_omni_request_output(processed)
-
-            # Check if this looks like a RequestOutput
-            if _REQUEST_OUTPUT_KEYS.issubset(processed.keys()):
-                return self._decode_request_output(processed)
-
-            # Check if this looks like a CompletionOutput
-            if _COMPLETION_OUTPUT_KEYS.issubset(processed.keys()):
-                return self._decode_completion_output(processed)
-
-            return processed
+            return self._reconstruct_output_dict(processed)
 
         if isinstance(obj, list):
             if type(obj) is list and all(type(item) in _PASSTHROUGH_SCALAR_TYPES for item in obj):
@@ -413,8 +404,7 @@ class OmniMsgpackDecoder:
         dtype = obj["dtype"]
         shape = obj["shape"]
         data = obj["data"]
-        buffer = bytearray(data) if isinstance(data, (bytes, memoryview)) else data
-        return np.frombuffer(buffer, dtype=dtype).reshape(shape)
+        return np.frombuffer(data, dtype=dtype).reshape(shape)
 
     def _decode_pil_image(self, obj: dict[str, Any]) -> Image.Image:
         """Decode dict to PIL.Image."""

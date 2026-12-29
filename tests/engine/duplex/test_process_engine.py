@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import os
 import socket
 from dataclasses import dataclass
@@ -18,7 +17,6 @@ import pytest
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
-from vllm_omni.engine.duplex import process_engine as ipc
 from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, ClearOutputAudio, UpdateSession
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
@@ -297,95 +295,23 @@ def test_transport_abandoned_send_is_not_delivered(monkeypatch, cancel):
 
 
 @pytest.mark.asyncio
-async def test_interned_open_admission_and_fifo_across_a_split_close_barrier(monkeypatch):
-    monkeypatch.setattr(ipc, "_WRITE_BATCH_MAX_ITEMS", 1)
-    monkeypatch.setattr(ipc, "_QUEUE_SIZE", 1)
-    client = ProcessDuplexEngineClient.__new__(ProcessDuplexEngineClient)
-    client._closed = False
-    client._failure = None
-    client._ids = itertools.count()
-    client._pending = {}
-    client._send_lock = asyncio.Lock()
-    client._start_task = asyncio.get_running_loop().create_future()
-    client._start_task.set_result(None)
-    uri = "data:audio/wav;base64," + "A" * 2048
-    config = DuplexSessionConfig(ref_audio=uri)
-    wire = []
-
-    class Writer:
-        def write(self, data):
-            wire.append(msgspec.msgpack.decode(data))
-
-        async def drain(self):
-            if wire[-1][1] == "close_session_async":
-                await client._send((3, "open_session_async", ("hit", config), {}))
-                await client._send((4, "shutdown", (), {}))
-            if wire[-1][1] == "shutdown":
-                channel.close()
-
-        def close(self):
-            pass
-
-    channel = client._channel = _MessageSocket(asyncio.StreamReader(), Writer())
-    await client._send((0, "close_session_async", ("old",), {}))
-    blocked = asyncio.create_task(client._send((1, "open_session_async", ("cancel", config), {})))
-    await asyncio.sleep(0)
-    assert not blocked.done() and client._send_lock.locked()
-    blocked.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await blocked
-    assert not client._ref_audio_intern_slots
-    monkeypatch.setattr(ipc, "_QUEUE_SIZE", 8)
-    with pytest.raises(DuplexSessionError, match="IPC timeout"):
-        await client._rpc("open_session_async", ("store", config), {"timeout": 0})
-    await asyncio.wait_for(channel.write(), 2)
-    assert [msg[1] for msg in wire] == ["close_session_async", "open_session_async", "open_session_async", "shutdown"]
-    assert wire[1][3] == {"timeout": 0, ipc._REF_AUDIO_STORE_KEY: 0}
-    assert wire[2][3] == {ipc._REF_AUDIO_LOAD_KEY: 0}
-    assert wire[2][2][1]["ref_audio"] is None
-    worker = _DuplexProcessWorker.__new__(_DuplexProcessWorker)
-    for _, _, args, kwargs in wire[1:3]:
-        worker._resolve_interned_ref_audio(args, kwargs)
-        assert msgspec.convert(args[1], type=DuplexSessionConfig) == config
-        assert kwargs.keys() <= {"timeout"}
-
-
-@pytest.mark.asyncio
-async def test_invalid_intern_slots_fail_only_the_correlated_open():
+async def test_process_ipc_retains_no_custom_ref_audio_across_opens_and_rejections():
     reader = asyncio.StreamReader()
     channel = _MessageSocket(reader, None)
     worker = _DuplexProcessWorker(fake_factory("fake", {}), channel)
-    load, store = ipc._REF_AUDIO_LOAD_KEY, ipc._REF_AUDIO_STORE_KEY
-    invalid = [
-        {load: 0},
-        {store: -1},
-        {store: ipc._REF_AUDIO_INTERN_SLOTS},
-        {load: False},
-        {load: "0"},
-        {load: 0, store: 0},
-        {store: 0},
-    ]
-    for request_id, kwargs in enumerate(invalid):
-        reader.feed_data(channel.entry((request_id, "open_session_async", ("bad", DuplexSessionConfig()), kwargs)))
-    uri = "data:audio/wav;base64," + "A" * 2048
-    other = "data:audio/wav;base64," + "B" * 2048
-    for request_id, ref, key in ((96, uri, store), (97, None, load), (98, other, store)):
-        args = (str(request_id), DuplexSessionConfig(ref_audio=ref))
-        reader.feed_data(channel.entry((request_id, "open_session_async", args, {key: 0, "timeout": 5})))
-    reader.feed_data(channel.entry((99, "check_health", (), {})))
-    reader.feed_data(channel.entry((100, "shutdown", (), {})))
+    uri_a = "data:audio/wav;base64," + "A" * 2048
+    uri_b = "data:audio/wav;base64," + "B" * 2048
+    for idx, uri in enumerate((uri_a, uri_b, uri_a)):
+        args = (f"s-{idx}", DuplexSessionConfig(ref_audio=uri))
+        reader.feed_data(channel.entry((idx, "open_session_async", args, {"timeout": 5})))
+    reader.feed_data(channel.entry((99, "shutdown", (), {})))
     dispatched = []
-
     worker.tasks = SimpleNamespace(
         start_soon=lambda fn, *args: dispatched.append(args), cancel_scope=SimpleNamespace(cancel=lambda: None)
     )
     await worker.read_requests()
-    replies = [msgspec.msgpack.decode(data) for data in channel.priority_queue]
-    assert [msg[:3] for msg in replies] == [["result", i, False] for i in range(len(invalid))]
-    assert dispatched[-1] == (99, "check_health", [], {})
-    assert [args[1]["ref_audio"] for _, _, args, _ in dispatched[:-1]] == [uri, uri, other]
-    assert all(kwargs == {"timeout": 5} for _, _, _, kwargs in dispatched[:-1])
-    assert worker._ref_audio_intern_slots == {0: other}
+    assert [args[1]["ref_audio"] for _, _, args, _ in dispatched] == [uri_a, uri_b, uri_a]
+    assert not hasattr(worker, "_ref_audio_intern_slots")
 
 
 def test_transport_rejects_oversized_message():

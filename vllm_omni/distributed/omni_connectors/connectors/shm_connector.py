@@ -19,7 +19,7 @@ from vllm_omni.entrypoints.stage_utils import shm_read_bytes, shm_write_bytes
 
 from ..utils.logging import get_connector_logger
 from ..utils.serialization import OmniSerde
-from .base import OmniConnectorBase, PermanentTransferError
+from .base import OmniConnectorBase
 
 logger = get_connector_logger(__name__)
 
@@ -376,11 +376,6 @@ class SharedMemoryConnector(OmniConnectorBase):
                     if fd is not None:
                         os.close(fd)
 
-    def wake_receiver(self, to_stage: Any) -> None:
-        """Notify receiver stage(s) that queued shared-memory payloads are ready."""
-        self._wake_receiver(to_stage)
-        self.reap_consumed(max_keys=16)
-
     def _close_wakeups(self) -> None:
         with self._wake_lock:
             self._wake_closed = True
@@ -400,10 +395,8 @@ class SharedMemoryConnector(OmniConnectorBase):
                     # Other receivers may still own FIFOs in this deployment.
                     pass
 
-    def _write_and_link_tmpfile(
-        self, directory: str, path: str, payload: memoryview, *, ignore_exists: bool = False
-    ) -> None:
-        fd = os.open(directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
+    def _publish_atomic(self, name: str, payload: memoryview) -> None:
+        fd = os.open(self.shm_directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
         try:
             mv = payload
             while mv:
@@ -411,16 +404,9 @@ class SharedMemoryConnector(OmniConnectorBase):
                 if not n:
                     raise OSError("Short write to shared memory")
                 mv = mv[n:]
-            try:
-                os.link(f"/proc/self/fd/{fd}", path, src_dir_fd=fd, follow_symlinks=True)
-            except FileExistsError:
-                if not ignore_exists:
-                    raise
+            os.link(f"/proc/self/fd/{fd}", f"{self.shm_directory}/{name}", src_dir_fd=fd, follow_symlinks=True)
         finally:
             os.close(fd)
-
-    def _publish_atomic(self, name: str, payload: memoryview) -> None:
-        self._write_and_link_tmpfile(self.shm_directory, f"{self.shm_directory}/{name}", payload)
 
     def _consume_atomic(self, key: str) -> tuple[Any, int] | None:
         path = f"{self.shm_directory}/{self._shm_name(key)}"
@@ -432,7 +418,7 @@ class SharedMemoryConnector(OmniConnectorBase):
             try:
                 os.unlink(path)
             except FileNotFoundError:
-                pass
+                return None
             with self._pending_keys_lock:
                 self._pending_keys.pop(key, None)
             with self._atomic_digest_lock:
@@ -442,7 +428,7 @@ class SharedMemoryConnector(OmniConnectorBase):
             obj = self._serde.deserialize(raw)
         except Exception as exc:
             logger.error("SharedMemoryConnector atomic get failed for %s: %s", key, exc)
-            raise PermanentTransferError(f"SharedMemoryConnector atomic get failed for {key}: {exc}") from exc
+            return None
         finally:
             os.close(fd)
         return obj, len(raw)
@@ -453,8 +439,6 @@ class SharedMemoryConnector(OmniConnectorBase):
         to_stage: str,
         put_key: str,
         data: Any,
-        *,
-        wake: bool = True,
     ) -> tuple[bool, int, dict[str, Any] | None]:
         try:
             if not self._peer_visible(to_stage):
@@ -466,12 +450,8 @@ class SharedMemoryConnector(OmniConnectorBase):
                 return False, 0, None
             # Drain small queues on the next send, and sweep every send above
             # the high watermark so cleanup can catch up with consumption.
-            # Defer per-item sweeps across wake=False cohort publishes until
-            # wake_receiver() (unless pending reaches the safety cap).
             pending = len(self._pending_keys)
-            if pending and (
-                pending >= 128 or (wake and (pending <= 4 or pending > 32 or (self._metrics["puts"] & 7) == 0))
-            ):
+            if pending and (pending <= 4 or pending > 32 or (self._metrics["puts"] & 7) == 0):
                 self.reap_consumed(max_keys=4)
             buffer = self._thread_encode_buffer()
             size = self._serde.serialize_into(data, buffer)
@@ -492,8 +472,7 @@ class SharedMemoryConnector(OmniConnectorBase):
             metadata = {"shm": meta, "size": size}
             with self._pending_keys_lock:
                 self._pending_keys[put_key] = None
-            if wake:
-                self._wake_receiver(to_stage)
+            self._wake_receiver(to_stage)
 
             self._metrics["puts"] += 1
             self._metrics["bytes_transferred"] += size

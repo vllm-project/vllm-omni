@@ -1921,8 +1921,7 @@ class WholeEulerCFMGraphWrapper:
         self._max_companions = max(0, int(max_companions))
         self._capture_stream = None
         self._capture_pool = None
-        self._slot_index_host_ring = [PinnedHostBuffer() for _ in range(16)]
-        self._slot_index_host_cursor = 0
+        self._slot_index_host_ring = PinnedHostBuffer(slots=16)
         self._slot_lengths_stager = DeviceStager(dtype=torch.int64, slots=32, group=8, capacity=256)
         self._ragged_accepts_qi = False
         if self.ragged_body is not None:
@@ -2922,38 +2921,10 @@ class WholeEulerCFMGraphWrapper:
 
         device = x_cap.device
         if device.type == "cuda" and torch.version.hip is None:
-            ring = self._slot_index_host_ring
-            n_ring = len(ring)
-            start_idx = self._slot_index_host_cursor
             needed = rows_cfg * cols
             max_query = max(self.query_widths) if self.query_widths else max(query_cap, self.slot_pool_min_query_frames)
             min_elements = max(needed, 2 * max(32, pool.slots) * (1 + max_query + pool.frames))
-            chosen_idx = -1
-            # Prefer an already-allocated free slot large enough to avoid live cudaHostAlloc.
-            for off in range(n_ring):
-                cand_idx = (start_idx + off) % n_ring
-                buf = ring[cand_idx]
-                hbuf = buf._host
-                done = buf._done
-                if (
-                    hbuf is not None
-                    and hbuf.dtype == torch.int64
-                    and hbuf.numel() >= needed
-                    and (done is None or done.query())
-                ):
-                    chosen_idx = cand_idx
-                    break
-            if chosen_idx < 0:
-                chosen_idx = start_idx
-                for off in range(n_ring):
-                    cand_idx = (start_idx + off) % n_ring
-                    done = ring[cand_idx]._done
-                    if done is None or done.query():
-                        chosen_idx = cand_idx
-                        break
-            host_buf = ring[chosen_idx]
-            self._slot_index_host_cursor = (chosen_idx + 1) % n_ring
-            with host_buf.stage(host_shape, torch.int64, device, min_elements=min_elements) as staged:
+            with self._slot_index_host_ring.stage(host_shape, torch.int64, device, min_elements=min_elements) as staged:
                 _fill_slot_host(staged.numpy())
                 index = torch.empty(host_shape, dtype=torch.int64, device=device)
                 index.copy_(staged, non_blocking=True)
@@ -3104,9 +3075,7 @@ class WholeEulerCFMGraphWrapper:
             return
         max_query = max(self.query_widths) if self.query_widths else max(self.slot_pool_min_query_frames, 64)
         min_elements = 2 * max(32, pool.slots) * (1 + max_query + pool.frames)
-        for buf in self._slot_index_host_ring:
-            with buf.stage((1,), torch.int64, self.device, min_elements=min_elements):
-                pass
+        self._slot_index_host_ring.prewarm(min_elements, torch.int64, self.device, count=16)
         stager = getattr(self, "_slot_lengths_stager", None)
         if stager is not None:
             for _ in range(stager._slots):

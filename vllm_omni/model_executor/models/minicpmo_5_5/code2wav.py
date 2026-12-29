@@ -1727,6 +1727,7 @@ def _batched_vocode_step1_padded(
     ref_dev = mels[0].device
     widths: list[int] = []
     prefix_ref: tuple[int, int, int, int, int, int] | None = None
+    geoms: list[tuple[int, int, int, int, int, int, int, tuple[int, int, int, int, int, int]]] = []
     for mel, cache in zip(mels, caches, strict=True):
         if (
             mel.ndim != 3
@@ -1744,7 +1745,8 @@ def _batched_vocode_step1_padded(
         ):
             return None
         w = int(mel.shape[2])
-        if _vocode_process_shape(bounded_vocoder, cache, w, finalize=False) is None:
+        geom = _vocode_row_geometry(bounded_vocoder, cache, w, finalize=False)
+        if geom is None:
             return None
         pkey = _vocode_step1_prefix_key(bounded_vocoder, cache)
         if pkey is None:
@@ -1754,6 +1756,7 @@ def _batched_vocode_step1_padded(
         elif pkey != prefix_ref:
             return None
         widths.append(w)
+        geoms.append(geom)
 
     pad_w = max(widths)
     pad_shape = _vocode_process_shape(bounded_vocoder, caches[0], pad_w, finalize=False)
@@ -1762,10 +1765,7 @@ def _batched_vocode_step1_padded(
     pad_f0_in_len, pad_f0_delta, pad_f0_slice, pad_dec_in_len, pad_dec_emit, pad_sp_delta = pad_shape
 
     meta: list[tuple[int, int, int, int, int, int, int, int, int, int]] = []
-    for w, cache in zip(widths, caches, strict=True):
-        geom = _vocode_row_geometry(bounded_vocoder, cache, w, finalize=False)
-        if geom is None:
-            return None
+    for geom in geoms:
         mel_offset, source_offset, source_end, emitted, f0_start, dec_start, _, shape = geom
         true_f0_delta, true_sp_delta = shape[1], shape[5]
         true_src_end = source_end + true_f0_delta
@@ -2155,52 +2155,17 @@ class _ActiveDecodeRow:
 
 
 class _PinnedH2DRing:
-    """Reusable ring of pinned int64 host staging buffers synchronized by CUDA events.
-
-    Eliminates per-step ``cudaHostAlloc`` / ``cudaFreeHost`` calls (which serialize
-    CUDA work) while guaranteeing no host write overwrites an in-flight async H2D DMA.
-    """
+    """Reusable multi-slot pinned int64 host staging buffer synchronized by CUDA events."""
 
     def __init__(self, num_slots: int = 32) -> None:
-        self._slots = [PinnedHostBuffer() for _ in range(max(1, num_slots))]
-        self._cursor = 0
-
-    def _acquire_slot(self, needed: int = 0) -> PinnedHostBuffer:
-        slots = self._slots
-        n = len(slots)
-        start = self._cursor
-        # Prefer an already-allocated free slot large enough to avoid live cudaHostAlloc.
-        for offset in range(n):
-            idx = (start + offset) % n
-            slot = slots[idx]
-            hbuf = slot._host
-            done = slot._done
-            if (
-                hbuf is not None
-                and hbuf.dtype == torch.long
-                and hbuf.numel() >= needed
-                and (done is None or done.query())
-            ):
-                self._cursor = (idx + 1) % n
-                return slot
-        for offset in range(n):
-            idx = (start + offset) % n
-            slot = slots[idx]
-            done = slot._done
-            if done is None or done.query():
-                self._cursor = (idx + 1) % n
-                return slot
-        slot = slots[start]
-        self._cursor = (start + 1) % n
-        return slot
+        self._num_slots = max(1, int(num_slots))
+        self._buffer = PinnedHostBuffer(slots=self._num_slots)
 
     def prewarm(self, device: torch.device, *, min_elements: int = 2048) -> None:
         """Pre-allocate all pinned slots at startup so live H2D copies never call cudaHostAlloc."""
         if device.type != "cuda" or not torch.cuda.is_available() or torch.version.hip is not None:
             return
-        for slot in self._slots:
-            with slot.stage((1,), torch.long, device, min_elements=min_elements):
-                pass
+        self._buffer.prewarm(min_elements, torch.long, device, count=self._num_slots)
 
     def copy_rows_to_device(
         self,
@@ -2233,9 +2198,8 @@ class _PinnedH2DRing:
         min_elements = max(needed, 2048)
         with ExitStack() as stack:
             if pinned:
-                slot = self._acquire_slot(needed)
                 try:
-                    host = stack.enter_context(slot.stage(shape, torch.long, device, min_elements=min_elements))
+                    host = stack.enter_context(self._buffer.stage(shape, torch.long, device, min_elements=min_elements))
                 except torch.OutOfMemoryError:
                     pinned = False
             if zero_pad:
@@ -3822,16 +3786,6 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
         if wave.ndim != 1:
             raise ValueError("Expected a mono or channels-first reference waveform")
         return wave.contiguous(), sample_rate
-
-    @property
-    def _default_prompt_wav(self) -> str:
-        base = super()._default_prompt_wav
-        if getattr(self, "_prompt_wav_override", None) or Path(base).is_file():
-            return base
-        zh_default = Path(self.model_path) / "assets" / "ref_audio_zh.wav"
-        if zh_default.is_file():
-            return str(zh_default)
-        return base
 
     def _build_backend(self) -> None:
         if self.backend is None:

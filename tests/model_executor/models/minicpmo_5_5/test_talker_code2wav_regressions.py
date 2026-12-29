@@ -15,10 +15,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.distributed.omni_connectors.connectors.shm_connector import (
-    PermanentTransferError,
-    SharedMemoryConnector,
-)
+from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import _u8_bytes_equal
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
@@ -43,8 +40,8 @@ def test_minicpmo55_tts2code2wav_exports_update_streaming_prompt_for_condition()
 
 
 @pytest.mark.cpu
-def test_shm_corrupt_atomic_raises() -> None:
-    """Corrupt unlinked atomic SHM payloads must raise PermanentTransferError."""
+def test_shm_corrupt_atomic_returns_none() -> None:
+    """Corrupt unlinked atomic SHM payloads must return None without counting as a get."""
     with tempfile.TemporaryDirectory() as tmpdir:
         conn = SharedMemoryConnector({})
         conn._atomic_dir = tmpdir
@@ -55,26 +52,26 @@ def test_shm_corrupt_atomic_raises() -> None:
             os.makedirs(os.path.dirname(bad_path), exist_ok=True)
             with open(bad_path, "wb") as f:
                 f.write(b"not-valid-serialized-payload")
-            with pytest.raises(PermanentTransferError):
-                conn._consume_atomic(bad_key)
+            assert conn._consume_atomic(bad_key) is None
+            assert conn.health()["gets"] == 0
             assert not os.path.exists(bad_path)
         finally:
             conn.close()
 
 
 @pytest.mark.cpu
-def test_serialization_writable_ndarray_and_datetime64() -> None:
-    """Deserialized ndarrays must remain writable and datetime64 must round-trip cleanly."""
-    arr = np.arange(16, dtype=np.float32)
-    raw = OmniSerializer.serialize(arr)
-    decoded = OmniSerializer.deserialize(raw)
-    assert decoded.flags.writeable
-    decoded[0] = 42.0
-    assert decoded[0] == 42.0
+def test_serialization_readonly_av_roundtrip_and_datetime64() -> None:
+    """Decoded ndarrays stay zero-copy read-only for diffusion A/V, and datetime64 round-trips."""
+    video = np.arange(4 * 8 * 8 * 3, dtype=np.uint8).reshape(4, 8, 8, 3)
+    audio = np.linspace(-0.5, 0.5, 64, dtype=np.float32)
+    decoded = OmniSerializer.deserialize(OmniSerializer.serialize({"video": video, "audio": audio}))
+    assert not decoded["video"].flags.writeable
+    assert not decoded["audio"].flags.writeable
+    assert np.array_equal(decoded["video"], video)
+    assert np.array_equal(decoded["audio"], audio)
 
     dt = np.array(["2026-12-29", "2026-12-30"], dtype="datetime64[D]")
-    dt_raw = OmniSerializer.serialize(dt)
-    dt_decoded = OmniSerializer.deserialize(dt_raw)
+    dt_decoded = OmniSerializer.deserialize(OmniSerializer.serialize(dt))
     assert np.array_equal(dt_decoded, dt)
 
 

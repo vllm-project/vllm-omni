@@ -71,6 +71,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
     MiniCPMO45DataPlaneSession,
     _lookup_special_token_id,
+    _special_token_ids,
     is_last_tts_chunk,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
@@ -516,37 +517,6 @@ def _span_observation(payload: object) -> tuple[bytes, float]:
 
 
 # ---- engine policy helpers: listen decision ----
-
-
-def _special_token_ids(
-    metadata: dict[str, object],
-    *,
-    skip: dict[str, int] | None = None,
-) -> dict[str, int]:
-    token_ids: dict[str, int] = {}
-    for source_key in ("special_token_ids", "meta"):
-        source = metadata.get(source_key)
-        if not isinstance(source, dict):
-            continue
-        require_suffix = source_key == "meta"
-        for key, value in source.items():
-            if not isinstance(key, str) or (require_suffix and not key.endswith("_token_id")):
-                continue
-            if skip is not None and key in skip:
-                continue
-            token_id = _coerce_int(value)
-            if token_id is not None and token_id >= 0:
-                token_ids[key] = token_id
-    for key, value in metadata.items():
-        if not isinstance(key, str) or not key.startswith("meta.") or not key.endswith("_token_id"):
-            continue
-        short_key = key[5:]
-        if skip is not None and short_key in skip:
-            continue
-        token_id = _coerce_int(value)
-        if token_id is not None and token_id >= 0:
-            token_ids[short_key] = token_id
-    return token_ids
 
 
 def _completion_token_ids(completion: object | None) -> list[int]:
@@ -1351,7 +1321,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         flight.waiters += 1
         try:
             result = await asyncio.shield(flight.task)
-            if should_cache is None or should_cache(result):
+            if max_entries > 0 and (should_cache is None or should_cache(result)):
                 cache[key] = result
                 if len(cache) > max_entries:
                     cache.popitem(last=False)
@@ -1371,13 +1341,14 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         # Never reuse mutable resources or bypass a session's media access checks.
         if not isinstance(uri, str) or not uri.startswith("data:"):
             return await decode()
+        # Custom data: URIs use in-flight deduplication only so no custom audio
+        # persists on the shared plugin after opens complete, fail, or opt out.
         return await self._single_flight_ref_cache(
             uri,
             self._data_ref_audio_cache,
             self._data_ref_audio_inflight,
             decode,
-            max_entries=64,
-            should_cache=lambda result: len(uri) + len(result[0]) <= 2 * 1024 * 1024,
+            max_entries=0,
         )
 
     async def _encode_default_reference_cached(

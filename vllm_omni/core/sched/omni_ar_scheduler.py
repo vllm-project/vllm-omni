@@ -1443,31 +1443,21 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         parked_running = self._parked_running_requests()
         running = self.running
         has_running = bool(running) or bool(parked_running)
-        seeded_running = False
-        for r in running:
-            if request_is_seeded(getattr(r, "sampling_params", None)):
-                seeded_running = True
-                break
-        if not seeded_running:
-            for r in parked_running:
-                if request_is_seeded(getattr(r, "sampling_params", None)):
-                    seeded_running = True
-                    break
-        if seeded_running:
-            return True, False
-        seeded_waiting = False
-        for r in self.waiting:
-            if request_is_seeded(getattr(r, "sampling_params", None)) and self._request_is_runnable(r):
-                seeded_waiting = True
-                break
-        if not seeded_waiting:
-            for r in self.kv_holding_waiting:
-                if request_is_seeded(getattr(r, "sampling_params", None)) and self._request_is_runnable(r):
-                    seeded_waiting = True
-                    break
+        seeded_running = any(
+            request_is_seeded(getattr(r, "sampling_params", None)) for queue in (running, parked_running) for r in queue
+        )
+        seeded_waiting = (
+            False
+            if seeded_running
+            else any(
+                request_is_seeded(getattr(r, "sampling_params", None)) and self._request_is_runnable(r)
+                for queue in (self.waiting, self.kv_holding_waiting)
+                for r in queue
+            )
+        )
         return isolation_plan(
             has_running=has_running,
-            seeded_running=False,
+            seeded_running=seeded_running,
             seeded_waiting=seeded_waiting,
         )
 
@@ -3004,23 +2994,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     def _minicpmo45_output_cache_trims(self) -> bool:
         """Whether the stage-0 output prefix cache drops rows it counts as delivered."""
         kv_cache_manager = getattr(self, "kv_cache_manager", None)
-        vllm_config = getattr(self, "vllm_config", None)
-        model_config = getattr(vllm_config, "model_config", None)
-        signature = (
-            id(kv_cache_manager),
-            bool(getattr(kv_cache_manager, "enable_caching", False)),
-            id(vllm_config),
-            getattr(model_config, "model_stage", None),
-            getattr(model_config, "session_mode", None),
-            getattr(vllm_config, "speculative_config", None) is None,
-        )
-        cached = getattr(self, "_minicpmo45_output_cache_trims_cache", None)
-        if not isinstance(cached, tuple) or cached[0] != signature:
-            from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
+        if not bool(getattr(kv_cache_manager, "enable_caching", False)):
+            return False
+        from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
 
-            value = bool(getattr(kv_cache_manager, "enable_caching", False)) and caches_turn_outputs(vllm_config)
-            cached = self._minicpmo45_output_cache_trims_cache = (signature, value)
-        return cached[1]
+        return caches_turn_outputs(getattr(self, "vllm_config", None))
 
     def _hold_minicpmo45_terminal_steps(self) -> list[tuple[Request, int]]:
         """Keep terminal forwards draft-free and never schedule one twice.

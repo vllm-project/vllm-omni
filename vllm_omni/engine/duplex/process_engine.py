@@ -22,9 +22,9 @@ import uuid
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Protocol, TypeGuard
+from typing import Any, Protocol
 
 import anyio
 import msgpack
@@ -61,21 +61,6 @@ _SOCKET_BUF_BYTES = 4 * 1024 * 1024
 _WRITE_BATCH_BYTES = 512 * 1024
 _WRITE_BATCH_MAX_ITEMS = 64
 _PRIORITY_OPERATIONS = frozenset({"open_session_async", "check_health"})
-_REF_AUDIO_INTERN_SLOTS = 64
-_REF_AUDIO_INTERN_MIN_BYTES = 1024
-_REF_AUDIO_INTERN_MAX_BYTES = 2 * 1024 * 1024
-_REF_AUDIO_STORE_KEY = "_ipc_ref_audio_store"
-_REF_AUDIO_LOAD_KEY = "_ipc_ref_audio_load"
-
-
-def _internable_ref_audio(uri: object) -> TypeGuard[str]:
-    """Limit the intern table to plain ASCII data URIs within the byte budget."""
-    return (
-        type(uri) is str
-        and _REF_AUDIO_INTERN_MIN_BYTES <= len(uri) <= _REF_AUDIO_INTERN_MAX_BYTES
-        and uri.startswith("data:")
-        and uri.isascii()
-    )
 
 
 def _tune_ipc_socket(sock: socket.socket) -> None:
@@ -605,7 +590,6 @@ class _DuplexProcessWorker:
         self.runtime, self.engine, self.channel = runtime, runtime.engine, channel
         self.loop = asyncio.get_running_loop()
         self.buffers: dict[str, DuplexOutputBuffer] = {}
-        self._ref_audio_intern_slots: dict[int, str] = {}
         self.tasks: TaskGroup
 
     async def run(self) -> None:
@@ -695,34 +679,6 @@ class _DuplexProcessWorker:
         except Exception as exc:
             await self.channel.send(("result", request_id, False, _error(exc)), priority=priority)
 
-    def _resolve_interned_ref_audio(self, args: list[Any], kwargs: dict[str, Any]) -> None:
-        """Maintain the FIFO-ordered inline ``data:`` ``ref_audio`` intern table on receive."""
-        if not isinstance(kwargs, dict) or not isinstance(args, list):
-            raise ValueError("Invalid duplex open arguments")
-        storing = _REF_AUDIO_STORE_KEY in kwargs
-        if not storing and _REF_AUDIO_LOAD_KEY not in kwargs:
-            return
-        if (storing and _REF_AUDIO_LOAD_KEY in kwargs) or len(args) < 2 or not isinstance(args[1], dict):
-            raise ValueError("Invalid interned ref_audio request")
-        slot = kwargs.pop(_REF_AUDIO_STORE_KEY if storing else _REF_AUDIO_LOAD_KEY)
-        if type(slot) is not int or not 0 <= slot < _REF_AUDIO_INTERN_SLOTS:
-            raise ValueError("Unknown interned ref_audio slot")
-        slots = getattr(self, "_ref_audio_intern_slots", None)
-        if slots is None:
-            slots = {}
-            self._ref_audio_intern_slots = slots
-        raw_ref = args[1].get("ref_audio")
-        if storing:
-            if not _internable_ref_audio(raw_ref):
-                raise ValueError("Invalid interned ref_audio value")
-            slots[slot] = raw_ref
-        elif raw_ref is not None:
-            raise ValueError("Cannot load an interned ref_audio slot with an inline value")
-        elif slot not in slots:
-            raise ValueError(f"Unknown interned ref_audio slot: {slot}")
-        else:
-            args[1]["ref_audio"] = slots[slot]
-
     async def _submit_command(self, session_id: str, command: commands.DuplexCommand) -> None:
         await self.engine.submit_command_async(session_id, command)
 
@@ -754,12 +710,6 @@ class _DuplexProcessWorker:
                             ),
                         )
                 elif operation in _CONTROLS or operation == "check_health":
-                    if operation == "open_session_async":
-                        try:
-                            self._resolve_interned_ref_audio(args, kwargs)
-                        except ValueError as exc:
-                            await self.channel.send(("result", request_id, False, _error(exc)), priority=True)
-                            continue
                     self.tasks.start_soon(self.control, request_id, operation, args, kwargs)
                     scheduled_controls = True
                 else:
@@ -886,9 +836,6 @@ class ProcessDuplexEngineClient:
         # False during open, True once admitted, absent after any command or control.
         self._awaiting_first_command: dict[str, bool] = {}
         self._send_lock = asyncio.Lock()
-        self._ref_audio_intern_slots: dict[str, int] = {}
-        self._ref_audio_intern_ring: list[str | None] = [None] * _REF_AUDIO_INTERN_SLOTS
-        self._ref_audio_intern_next = 0
         self._invalidated: dict[str, dict[str, int]] = {}
         self._outputs: asyncio.Queue[DuplexSessionEventMessage] = asyncio.Queue()
         self._failure: str | None = None
@@ -1002,51 +949,12 @@ class ProcessDuplexEngineClient:
             buffer.close()
         self._buffers.clear()
         self._awaiting_first_command.clear()
-        slots = getattr(self, "_ref_audio_intern_slots", None)
-        if slots is not None:
-            slots.clear()
-            self._ref_audio_intern_ring = [None] * _REF_AUDIO_INTERN_SLOTS
-            self._ref_audio_intern_next = 0
         self._invalidated.clear()
 
     def _forget_session(self, session_id: str) -> None:
         self._buffers.pop(session_id, None)
         self._awaiting_first_command.pop(session_id, None)
         self._invalidated.pop(session_id, None)
-
-    def _prepare_open_ref_audio(self, message: tuple[Any, ...]) -> tuple[tuple[Any, ...], tuple[int, str] | None]:
-        """Deduplicate immutable inline ``data:`` ``ref_audio`` URIs across FIFO open RPCs."""
-        if len(message) != 4 or message[1] != "open_session_async":
-            return message, None
-        request_id, operation, args, kwargs = message
-        if _REF_AUDIO_STORE_KEY in kwargs or _REF_AUDIO_LOAD_KEY in kwargs:
-            raise ValueError("Interned ref_audio keys are reserved for duplex IPC")
-        if not isinstance(args, tuple) or len(args) < 2 or not isinstance(args[1], DuplexSessionConfig):
-            return message, None
-        config = args[1]
-        uri = config.ref_audio
-        if not _internable_ref_audio(uri):
-            return message, None
-        slots = getattr(self, "_ref_audio_intern_slots", None)
-        if slots is None:
-            slots = {}
-            self._ref_audio_intern_slots = slots
-            self._ref_audio_intern_ring = [None] * _REF_AUDIO_INTERN_SLOTS
-            self._ref_audio_intern_next = 0
-        slot = slots.get(uri)
-        if slot is not None:
-            compact_args = (args[0], replace(config, ref_audio=None), *args[2:])
-            return (request_id, operation, compact_args, {**kwargs, _REF_AUDIO_LOAD_KEY: slot}), None
-        slot = self._ref_audio_intern_next
-        return (request_id, operation, args, {**kwargs, _REF_AUDIO_STORE_KEY: slot}), (slot, uri)
-
-    def _commit_interned_ref_audio(self, slot: int, uri: str) -> None:
-        evicted = self._ref_audio_intern_ring[slot]
-        if evicted is not None:
-            self._ref_audio_intern_slots.pop(evicted, None)
-        self._ref_audio_intern_ring[slot] = uri
-        self._ref_audio_intern_slots[uri] = slot
-        self._ref_audio_intern_next = (slot + 1) % _REF_AUDIO_INTERN_SLOTS
 
     async def _send(self, message: tuple[Any, ...], *, priority: bool = False) -> None:
         """Order admission through startup and capacity waits, never holding the lock for a reply."""
@@ -1055,7 +963,7 @@ class ProcessDuplexEngineClient:
         operation = message[1]
         is_priority = priority or operation in _PRIORITY_OPERATIONS
         is_barrier = operation in ("close_session_async", "shutdown")
-        entry = None if operation == "open_session_async" else _MessageSocket.entry(message)
+        entry = _MessageSocket.entry(message)
         if self._channel is None:
             self.start()
         try:
@@ -1068,13 +976,7 @@ class ProcessDuplexEngineClient:
                 if self._closed:
                     raise DuplexSessionError("engine closed", code="engine_dead")
                 assert self._channel is not None
-                pending_store = None
-                if entry is None:
-                    wire_message, pending_store = self._prepare_open_ref_audio(message)
-                    entry = _MessageSocket.entry(wire_message)
                 await self._channel.send_entry(entry, priority=is_priority, barrier=is_barrier)
-                if pending_store is not None:
-                    self._commit_interned_ref_audio(*pending_store)
         except TimeoutError as exc:
             raise DuplexSessionError("Duplex IPC queue is full", code="engine_backpressure", retryable=True) from exc
 
@@ -1339,9 +1241,10 @@ class ProcessDuplexEngineClient:
                 loop.call_soon_threadsafe(self._cancel_frontend_tasks)
         if self._process.pid is None:
             return
-        if caller is not None:
-            # Reap an already exiting child inline, but never shorten the grace
-            # period for runtime.shutdown() just because the caller owns a loop.
+        if caller is not None and timeout is not None and timeout <= 0:
+            # Non-blocking SIGTERM hook on the event loop: reap an already
+            # exiting child inline, or hand the grace period to a join thread
+            # that aclose() awaits.
             self._process.join(timeout=0.05)
             if self._process.is_alive():
                 self._join_thread = threading.Thread(target=self._join_worker, args=(timeout,), daemon=False)

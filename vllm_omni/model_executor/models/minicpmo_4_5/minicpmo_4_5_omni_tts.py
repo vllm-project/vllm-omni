@@ -4068,7 +4068,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             projection_index = projection_indices[index]
             if batched is not None:
                 samples, packed_host, histories = batched
-                sampled_id, finished, emit = packed_host[projection_index]
+                sampled_id, finished = packed_host[projection_index]
+                emit = int(not finished)
                 sampled_1d = samples[projection_index : projection_index + 1]
                 codes = histories[projection_index]
                 for cache in (
@@ -4432,7 +4433,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         checked = sampled.masked_fill(~torch.isfinite(best) | (best <= 0), -1)
         # Validate on the single host readback. A NaN, 0/0 or infinite ratio
         # must never silently select an arbitrary (possibly masked) code.
-        packed_host = torch.stack((checked, finished.long(), (~finished).long()), dim=1).cpu().tolist()
+        packed_host = torch.stack((checked, finished.long()), dim=1).cpu().tolist()
         if any(row[0] < 0 for row in packed_host):
             raise RuntimeError("Invalid codec probability distribution or exponential draw")
         return sampled, packed_host, histories

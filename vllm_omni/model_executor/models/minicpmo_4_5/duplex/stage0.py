@@ -338,6 +338,11 @@ class _MiniCPMO45AudioEncodeRequest:
 _PrefillSteps = Generator[_MiniCPMO45AudioEncodeRequest, "torch.Tensor | None", dict[str, object]]
 
 
+_SESSION_CONTEXT_CACHE_MAX_ENTRIES = 64
+_SESSION_CONTEXT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_SESSION_CONTEXT_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class _SessionContext:
     """Private packed template. All views in a session share its own writable copy."""
@@ -883,11 +888,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         if (cache_bundled_ref or cache_custom_ref) and isinstance(raw_str, str):
             fmt = rt.get("ref_audio_format") or "pcm_f32le"
             if fmt == "pcm_f32le" and "ref_audio_path" not in rt and "tts_ref_audio_path" not in rt:
-                last_ref = getattr(self, "_last_ref_raw_key", None)
-                if last_ref is not None and type(raw_str) is str and last_ref[0] == raw_str:
-                    raw_ref_cache_key = last_ref[1]
-                else:
-                    raw_ref_cache_key = (len(raw_str), hashlib.sha256(raw_str.encode("utf-8")).digest())
+                raw_ref_cache_key = (len(raw_str), hashlib.sha256(raw_str.encode("utf-8")).digest())
                 if cache_bundled_ref:
                     raw_cache = getattr(self, "_ref_raw_embed_cache", None)
                     if isinstance(raw_cache, dict) and raw_ref_cache_key in raw_cache:
@@ -901,16 +902,12 @@ class MiniCPMO45Stage0DuplexRuntime:
                         cached_ref_embeds = last_custom[1]
         if cached_ref_embeds is None:
             ref_audio = self._decode_ref_audio_from_session_config(rt)
-        if raw_ref_cache_key is not None and type(raw_str) is str:
-            self._last_ref_raw_key = (raw_str, raw_ref_cache_key)
         has_ref_audio = cached_ref_embeds is not None or ref_audio is not None
         if cache_custom_ref and has_ref_audio and cached_ref_embeds is None:
             # Strict single-entry custom voice retention: a new custom clip evicts
             # any previously cached raw reference embedding and packed context.
             self._last_custom_ref_raw = None
             self._last_custom_session_context = None
-            if raw_ref_cache_key is None:
-                self._last_ref_raw_key = None
         # Matches MiniCPMODuplex.prepare() in the released checkpoint's
         # modeling_minicpmo.py: the <|audio_start|>/<|audio_end|> markers are
         # only present when reference audio is embedded between them. The
@@ -940,6 +937,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                     cached_ctx = last_custom_ctx[1]
             elif isinstance(ctx_cache, dict) and ctx_cache_key in ctx_cache:
                 cached_ctx = ctx_cache[ctx_cache_key]
+                del ctx_cache[ctx_cache_key]
+                ctx_cache[ctx_cache_key] = cached_ctx
         if cached_ctx is not None:
             cached_ctx.install(state)
             if isinstance(initial_user_text, str) and initial_user_text:
@@ -965,17 +964,21 @@ class MiniCPMO45Stage0DuplexRuntime:
                 ref_audio_embeds = cached_ref_embeds.clone()
             else:
                 assert ref_audio is not None
+                shared_cached_ref: torch.Tensor | None = None
                 try:
                     if cache_bundled_ref:
-                        ref_audio_embeds = self._default_reference_embeddings(ref_audio, state)
+                        shared_cached_ref = self._default_reference_cached_tensor(ref_audio, state)
+                        ref_audio_embeds = None if shared_cached_ref is None else shared_cached_ref.clone()
                     else:
                         ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
                 except EncoderRequestError as exc:
                     state.encoder_error = str(exc)
                     return
                 if ref_audio_embeds is not None and raw_ref_cache_key is not None:
-                    detached_ref = ref_audio_embeds.detach().clone()
                     if cache_bundled_ref:
+                        detached_ref = (
+                            shared_cached_ref if shared_cached_ref is not None else ref_audio_embeds.detach().clone()
+                        )
                         raw_cache = getattr(self, "_ref_raw_embed_cache", None)
                         if not isinstance(raw_cache, dict):
                             raw_cache = {}
@@ -984,6 +987,15 @@ class MiniCPMO45Stage0DuplexRuntime:
                         while len(raw_cache) > 64:
                             raw_cache.pop(next(iter(raw_cache)))
                     elif cache_custom_ref:
+                        last_ref = getattr(self, "_last_ref", None)
+                        if (
+                            isinstance(last_ref, tuple)
+                            and len(last_ref) == 2
+                            and last_ref[0] == self._ref_audio_cache_key(ref_audio)
+                        ):
+                            detached_ref = last_ref[1]
+                        else:
+                            detached_ref = ref_audio_embeds.detach().clone()
                         self._last_custom_ref_raw = (raw_ref_cache_key, detached_ref)
             if ref_audio_embeds is not None:
                 ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
@@ -1019,11 +1031,28 @@ class MiniCPMO45Stage0DuplexRuntime:
                 if use_custom_ctx_cache:
                     self._last_custom_session_context = (ctx_cache_key, context)
                 else:
-                    if not isinstance(ctx_cache, dict):
-                        ctx_cache = self._session_context_cache = {}
-                    ctx_cache[ctx_cache_key] = context
-                    while len(ctx_cache) > 64:
-                        ctx_cache.pop(next(iter(ctx_cache)))
+                    entry_bytes = int(packed.numel() * packed.element_size())
+                    if entry_bytes <= _SESSION_CONTEXT_CACHE_MAX_ENTRY_BYTES:
+                        if not isinstance(ctx_cache, dict):
+                            ctx_cache = self._session_context_cache = {}
+                        prev = ctx_cache.pop(ctx_cache_key, None)
+                        cached_bytes = int(getattr(self, "_session_context_cache_bytes", 0))
+                        if prev is not None:
+                            cached_bytes = max(
+                                0, cached_bytes - int(prev.embeddings.numel() * prev.embeddings.element_size())
+                            )
+                        ctx_cache[ctx_cache_key] = context
+                        cached_bytes += entry_bytes
+                        while ctx_cache and (
+                            len(ctx_cache) > _SESSION_CONTEXT_CACHE_MAX_ENTRIES
+                            or cached_bytes > _SESSION_CONTEXT_CACHE_MAX_BYTES
+                        ):
+                            evicted = ctx_cache.pop(next(iter(ctx_cache)))
+                            cached_bytes = max(
+                                0,
+                                cached_bytes - int(evicted.embeddings.numel() * evicted.embeddings.element_size()),
+                            )
+                        self._session_context_cache_bytes = cached_bytes
         if isinstance(initial_user_text, str) and initial_user_text:
             # Seeded text is pending user content just like a speech append.
             # Otherwise the turn-ended latch forces its silent input clock to
@@ -1130,12 +1159,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 self._stage_prefill_steps(state, audio, defer_fbank=defer_fbank, **kwargs)
                 for state, audio, kwargs in appends
             ]
-            has_vision = streams is not None or any(
-                bool(kwargs.get("video_frames") or kwargs.get("prepared_frames") or kwargs.get("encoded_frames"))
-                for _, _, kwargs in appends
-            )
             for (state, _, kwargs), result in zip(
-                appends, self._run_prefill_steps(steps, streams=streams, has_vision=has_vision), strict=True
+                appends, self._run_prefill_steps(steps, streams=streams), strict=True
             ):
                 identity = (kwargs.get("epoch"), kwargs["seq"])
                 if not result.get("success") or state.prepared_append_identity == identity:
@@ -1205,7 +1230,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         steps: list[_PrefillSteps],
         *,
         streams: tuple[torch.Stream, torch.Stream] | None = None,
-        has_vision: bool = False,
     ) -> list[dict[str, object]]:
         """Drive prefills to completion, encoding each round's pending units together."""
         results: list[dict[str, object] | None] = [None] * len(steps)
@@ -2726,10 +2750,9 @@ class MiniCPMO45Stage0DuplexRuntime:
 
     def clear_reference_cache(self) -> None:
         """Invalidate cached speaker and token embeddings before a weight reload."""
-        self._default_reference = None
-        self._last_ref_raw_key = None
         self._last_custom_ref_raw = None
         self._last_custom_session_context = None
+        self._session_context_cache_bytes = 0
         self._context_embedding_signature = None
         for attr in (
             "_reference_embed_cache",
@@ -2742,6 +2765,11 @@ class MiniCPMO45Stage0DuplexRuntime:
             if isinstance(cache, dict):
                 cache.clear()
 
+    @staticmethod
+    def _ref_audio_cache_key(ref_audio: NDArray[np.float32]) -> tuple[bytes, tuple[int, ...], str]:
+        arr = np.ascontiguousarray(ref_audio)
+        return (hashlib.sha256(arr).digest(), tuple(arr.shape), str(arr.dtype))
+
     def _reference_is_stateless(self) -> bool:
         """Only offline reference encoders can skip per-session mel and KV updates on cache hits."""
         if getattr(getattr(self.stage_model, "vllm_config", None), "lora_config", None) is not None:
@@ -2752,34 +2780,46 @@ class MiniCPMO45Stage0DuplexRuntime:
             for method in ("get_audio_embedding", "get_audio_hidden_states")
         )
 
-    def _default_reference_embeddings(
+    def _default_reference_cached_tensor(
         self, ref_audio: NDArray[np.float32], state: _MiniCPMO45Stage0SessionState
     ) -> torch.Tensor | None:
-        """Reuse immutable reference-audio embeddings via a 64-entry SHA-256 LRU cache."""
+        """Return a private immutable cached reference tensor for bundled clips (64-entry LRU)."""
         if not self._reference_is_stateless():
             return self._stage_ref_audio_embeddings(ref_audio, state=state)
 
-        arr = np.ascontiguousarray(ref_audio)
-        digest = hashlib.sha256(arr).digest()
+        cache_key = self._ref_audio_cache_key(ref_audio)
         cache = getattr(self, "_reference_embed_cache", None)
         if not isinstance(cache, dict):
             cache = {}
             self._reference_embed_cache = cache
-        cache_key = (digest, tuple(arr.shape), str(arr.dtype))
         cached_embed = cache.get(cache_key)
         if cached_embed is not None:
             # Refresh LRU recency.
             del cache[cache_key]
             cache[cache_key] = cached_embed
             logger.info_once("MiniCPM-o reused cached reference audio embeddings")
-            return cached_embed.clone()
+            return cached_embed
         embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
         if embeds is not None:
-            stored = embeds.detach().clone()
+            last_ref = getattr(self, "_last_ref", None)
+            if isinstance(last_ref, tuple) and len(last_ref) == 2 and last_ref[0] == cache_key:
+                stored = last_ref[1]
+            else:
+                stored = embeds.detach().clone()
             cache[cache_key] = stored
             while len(cache) > 64:
                 cache.pop(next(iter(cache)))
-        return embeds
+            return stored
+        return None
+
+    def _default_reference_embeddings(
+        self, ref_audio: NDArray[np.float32], state: _MiniCPMO45Stage0SessionState
+    ) -> torch.Tensor | None:
+        """Reuse immutable reference-audio embeddings via a 64-entry SHA-256 LRU cache."""
+        if not self._reference_is_stateless():
+            return self._stage_ref_audio_embeddings(ref_audio, state=state)
+        stored = self._default_reference_cached_tensor(ref_audio, state)
+        return None if stored is None else stored.clone()
 
     def _stage_ref_audio_embeddings(
         self,

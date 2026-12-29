@@ -300,6 +300,15 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Complete a materialized batch inline on the caller's background worker when safe."""
         self._publish_output(output, inline_complete=True)
 
+    def _is_local_atomic_shm_sender(self) -> bool:
+        """True when outgoing transfers use the local atomic SharedMemoryConnector."""
+        connector = getattr(self, "_omni_connector", None)
+        if connector is None or not getattr(connector, "_atomic_dir", None):
+            return False
+        from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+        return type(connector) is SharedMemoryConnector and "put" not in vars(connector)
+
     def _publish_output(self, output: OmniModelRunnerOutput, *, inline_complete: bool) -> None:
         inter_stage_outputs = getattr(output, "inter_stage_outputs", None)
         req_ids = list(output.req_ids)
@@ -333,7 +342,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             and getattr(self.enqueue_outputs, "__func__", None) is OmniRunnerDataPlane.enqueue_outputs
             and getattr(self, "_native_complete_lock", None) is not None
             and hasattr(self, "_native_output_queue")
-            and not self._can_send
+            and (not self._can_send or self._is_local_atomic_shm_sender())
         ):
             self._raise_output_error()
             if self._native_output_closed:

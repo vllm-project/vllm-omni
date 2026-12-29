@@ -22,8 +22,6 @@ connectors:
     name: SharedMemoryConnector
     extra:
       connector_get_sleep_s: 0.001
-      connector_get_max_wait_first_chunk: 3000
-      connector_get_max_wait: 300
       # Keep the vocoder in FP32. A nonempty MINICPMO_CODE2WAV_TF32 overrides the YAML.
       token2wav_allow_tf32: false
       cfm_float16: false

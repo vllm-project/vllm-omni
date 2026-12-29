@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import astuple, dataclass
@@ -128,7 +127,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
     def clear_weight_caches(self) -> None:
         self._marker_embeddings.clear()
         self._last_ref = None
-        self._last_ref_raw_key = None
         self._last_custom_ref_raw = None
         self._last_custom_session_context = None
         if self._silent_prefix is not None:
@@ -223,12 +221,13 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             and callable(getattr(self.thinker, "get_audio_embedding", None))
         ):
             return super()._stage_ref_audio_embeddings(ref_audio, state=state)
-        key = (ref_audio.dtype.str, ref_audio.shape, hashlib.sha256(ref_audio.tobytes()).digest())
+        key = self._ref_audio_cache_key(ref_audio)
         if self._last_ref is not None and self._last_ref[0] == key:
             return self._last_ref[1].clone()
         embeds = super()._stage_ref_audio_embeddings(ref_audio, state=state)
         if embeds is not None:
-            self._last_ref = (key, embeds.clone())
+            stored = embeds.detach().clone()
+            self._last_ref = (key, stored)
             self._last_custom_ref_raw = None
             self._last_custom_session_context = None
         return embeds
@@ -522,23 +521,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             ins_idx += 1
         return out_parts, out_ids
 
-    def _stage_prefill_steps(self, state, audio_waveform, **kwargs: Any):
-        """Only a fresh rollback returns before the normal pre-concatenation splice."""
-        identity = (kwargs.get("epoch"), kwargs.get("seq"))
-        cached = state.prepared_append_identity == identity and state.prepared_inputs_embeds is not None
-        result = yield from super()._stage_prefill_steps(state, audio_waveform, **kwargs)
-        window = kwargs.get("stage0_window")
-        if (
-            not cached
-            and kwargs.get("interruption")
-            and isinstance(window, dict)
-            and isinstance(window.get("tail_rollback"), dict)
-            and result.get("success")
-            and state.options.slot_protocol
-        ):
-            return self._insert_slot_tokens(result, state, len(kwargs.get("text_token_ids") or ()))
-        return result
-
     def _slot_insertions(
         self, ids: list[int], slot: DuplexSlotTokenIds, *, tools_enabled=False, event_count=0
     ) -> Iterator[tuple[int, int]]:
@@ -609,34 +591,3 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
                 cached = cached.to(device=ref_embeds.device, dtype=ref_embeds.dtype)
             cache[key] = cached
         return cached
-
-    def _insert_slot_tokens(self, result: dict, state, event_count=0) -> dict:
-        """Splice markers into both token IDs and embeddings once per append."""
-        ids = list(result["input_token_ids"])
-        embeds = result["inputs_embeds"]
-        if self.slot_ids is None or not ids or len(embeds) != len(ids):
-            raise ValueError("Invalid MiniCPM-o 5.5 slot prefill")
-        out_ids: list[int] = []
-        parts = []
-        cursor = 0
-        for offset, token in self._slot_insertions(
-            ids, self.slot_ids, tools_enabled=getattr(state, "tools_enabled", False), event_count=event_count
-        ):
-            if offset > cursor:
-                out_ids.extend(ids[cursor:offset])
-                parts.append(embeds[cursor:offset])
-            out_ids.append(token)
-            parts.append(self._cached_slot_embed(token, embeds))
-            cursor = offset
-        new_embeds = torch.cat(parts, dim=0)
-        updated = dict(result)
-        updated["inputs_embeds"] = new_embeds
-        updated["input_token_ids"] = out_ids
-        updated["num_input_tokens"] = int(new_embeds.shape[0])
-        if state is not None and getattr(state, "prepared_inputs_embeds", None) is not None:
-            state.prepared_inputs_embeds = new_embeds
-            state.prepared_input_token_ids = list(out_ids)
-            prepared = getattr(state, "prepared_result", None)
-            if isinstance(prepared, dict):
-                prepared["num_input_tokens"] = updated["num_input_tokens"]
-        return updated

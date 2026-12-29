@@ -1188,10 +1188,13 @@ def _special_token_ids(
     mm_output: dict[str, object],
     *,
     keys: tuple[str, ...] | None = None,
+    skip: dict[str, int] | None = None,
 ) -> dict[str, int]:
     if keys is not None:
         out: dict[str, int] = {}
         for key in keys:
+            if skip is not None and key in skip:
+                continue
             token_id = _lookup_special_token_id(mm_output, key)
             if token_id is not None:
                 out[key] = token_id
@@ -1205,15 +1208,20 @@ def _special_token_ids(
         for key, value in source.items():
             if not isinstance(key, str) or (require_suffix and not key.endswith("_token_id")):
                 continue
+            if skip is not None and key in skip:
+                continue
             token_id = coerce_int(value)
             if token_id is not None and token_id >= 0:
                 out[key] = token_id
     for key, value in mm_output.items():
         if not isinstance(key, str) or not key.startswith("meta.") or not key.endswith("_token_id"):
             continue
+        short_key = key[5:]
+        if skip is not None and short_key in skip:
+            continue
         token_id = coerce_int(value)
         if token_id is not None and token_id >= 0:
-            out[key[5:]] = token_id
+            out[short_key] = token_id
     return out
 
 

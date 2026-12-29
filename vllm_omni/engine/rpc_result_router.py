@@ -59,8 +59,7 @@ class RpcResultRouter:
         )
         self._thread.start()
 
-    def register(self, key: RpcCorrelationKey) -> RpcWaiter:
-        waiter: RpcWaiter = queue.Queue(maxsize=1)
+    def _register_waiter(self, key: RpcCorrelationKey, waiter: _PendingRpcWaiter) -> None:
         with self._lock:
             if self._stopped.is_set():
                 raise RuntimeError("RPC result router is closed")
@@ -69,18 +68,15 @@ class RpcResultRouter:
             if key in self._pending:
                 raise RuntimeError(f"duplicate pending RPC correlation key: {key!r}")
             self._pending[key] = waiter
+
+    def register(self, key: RpcCorrelationKey) -> RpcWaiter:
+        waiter: RpcWaiter = queue.Queue(maxsize=1)
+        self._register_waiter(key, waiter)
         return waiter
 
     def register_future(self, key: RpcCorrelationKey, loop: asyncio.AbstractEventLoop) -> _AsyncRpcWaiter:
         waiter: _AsyncRpcWaiter = (loop, loop.create_future())
-        with self._lock:
-            if self._stopped.is_set():
-                raise RuntimeError("RPC result router is closed")
-            if self._terminal_error is not None:
-                raise RuntimeError(self._terminal_error.error)
-            if key in self._pending:
-                raise RuntimeError(f"duplicate pending RPC correlation key: {key!r}")
-            self._pending[key] = waiter
+        self._register_waiter(key, waiter)
         return waiter
 
     def unregister(self, key: RpcCorrelationKey, waiter: _PendingRpcWaiter) -> None:
