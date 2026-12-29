@@ -3,6 +3,7 @@
 
 import math
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -19,7 +20,13 @@ from vllm.distributed import (
 from vllm.distributed.utils import get_pp_indices
 from vllm.logger import init_logger
 from vllm.model_executor.layers.conv import Conv3dLayer
-from vllm.model_executor.layers.linear import ColumnParallelLinear, LinearBase, QKVParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    LinearBase,
+    QKVParallelLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -33,6 +40,13 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
+from vllm_omni.diffusion.data import (
+    AttentionConfig,
+    AttentionSpec,
+    AttnQuantSpec,
+    validate_kv_cache_dtype_vs_attention_specs,
+)
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_pipeline_parallel_world_size,
     is_pipeline_first_stage,
@@ -47,7 +61,8 @@ from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
 from vllm_omni.platforms import current_omni_platform
-from vllm_omni.quantization.mxfp4_config import NPUMxfp4LinearMethod
+from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config, NPUMxfp4LinearMethod
+from vllm_omni.quantization.mxfp8_config import NPUMxfp8LinearMethod
 
 logger = init_logger(__name__)
 
@@ -422,6 +437,28 @@ class WanSelfAttention(nn.Module):
 
         self.rotary_embedding = RotaryEmbeddingWan(is_neox_style=False, half_head_dim=True)
 
+        self.attention_recipe = (
+            quant_config.attention_quant_types.get(prefix) if isinstance(quant_config, DiffusionMXFP4Config) else None
+        )
+        spec = None
+        if self.attention_recipe:
+            precision = "mxfp4" if self.attention_recipe == "mxfp4_fouroversix" else self.attention_recipe
+            spec = AttentionSpec(backend="FLASH_ATTN", quant=AttnQuantSpec(precision=precision))
+            config = get_current_diffusion_config_or_none()
+            if config is not None and config.diffusion_kv_cache_dtype:
+                validate_kv_cache_dtype_vs_attention_specs(
+                    config.diffusion_kv_cache_dtype, AttentionConfig(default=spec)
+                )
+            options = config.diffusion_attention_config if config is not None else None
+            if options is not None:
+                requested, _ = options.resolve_with_source(role="self")
+                if isinstance(requested, AttentionSpec):
+                    requested = replace(requested, backend=requested.backend.upper())
+                if requested is not None and requested != spec:
+                    raise ValueError(f"Attention override conflicts with checkpoint {prefix} ({self.attention_recipe})")
+            self.q_rot = nn.Parameter(torch.empty(head_dim, head_dim), requires_grad=False)
+            self.k_rot = nn.Parameter(torch.empty(head_dim, head_dim), requires_grad=False)
+
         # Unified attention layer
         self.attn = Attention(
             num_heads=self.num_heads,
@@ -432,6 +469,7 @@ class WanSelfAttention(nn.Module):
             role="self",
             qkv_layout="BSND",
             prefix=prefix,
+            _attention_spec=spec,
         )
 
         # FastVideo VSA checkpoints may add a learned projection that gates
@@ -494,7 +532,16 @@ class WanSelfAttention(nn.Module):
             query = self.rotary_embedding(query, freqs_cos, freqs_sin)
             key = self.rotary_embedding(key, freqs_cos, freqs_sin)
 
-        # Compute attention using unified attention layer
+        if self.attention_recipe:
+            attn_metadata = attn_metadata or AttentionMetadata()
+            attn_metadata = replace(
+                attn_metadata,
+                extra={
+                    **attn_metadata.extra,
+                    "quant_attention_rotations": (self.q_rot, self.k_rot),
+                    "fouroversix_qk": self.attention_recipe == "mxfp4_fouroversix",
+                },
+            )
         hidden_states = self.attn(query, key, value, attn_metadata)
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.type_as(query)
@@ -922,6 +969,12 @@ class WanTransformer3DModel(nn.Module):
         layer_pp_world: int | None = None,
     ):
         super().__init__()
+        if isinstance(quant_config, DiffusionMXFP4Config) and quant_config.attention_quant_types:
+            valid = {f"blocks.{i}.attn1" for i in range(num_layers)}
+            unknown = quant_config.attention_quant_types.keys() - valid
+            if unknown:
+                raise ValueError(f"attention_quant_types requires Wan blocks.N.attn1 paths, got {sorted(unknown)}")
+
         # Store config for compatibility
         self.config = type(
             "Config",
@@ -1084,10 +1137,15 @@ class WanTransformer3DModel(nn.Module):
             return
         modules = dict(self.named_modules())
         local_layers = self._local_w4a8_fallback_layers
-        selected_layers = [
-            name for name in local_layers if getattr(modules[name].quant_method, "is_w4a8_fallback_layer", False)
-        ]
-        bf16_overrides = [name for name in local_layers if name not in selected_layers]
+        selected_layers, bf16_overrides, mxfp8_overrides = [], [], []
+        for name in local_layers:
+            method = modules[name].quant_method
+            if getattr(method, "is_w4a8_fallback_layer", False):
+                selected_layers.append(name)
+            elif isinstance(method, NPUMxfp8LinearMethod):
+                mxfp8_overrides.append(name)
+            elif isinstance(method, UnquantizedLinearMethod):
+                bf16_overrides.append(name)
         processed = [
             name
             for name in selected_layers
@@ -1104,13 +1162,14 @@ class WanTransformer3DModel(nn.Module):
             return [f"{component_name}.{name}" for name in names]
 
         logger.info(
-            "Wan W4A8 post-load summary: component=%s; selected=%d %s; BF16 overrides=%d %s; "
+            "Wan W4A8 post-load summary: component=%s; selected=%d %s; BF16 overrides=%d %s;%s "
             "weight/A8 processing state=%s (%d/%d selected layers processed); other PP ranks=%d",
             component_name,
             len(selected_layers),
             qualified(selected_layers),
             len(bf16_overrides),
             qualified(bf16_overrides),
+            f" MXFP8 overrides={len(mxfp8_overrides)} {qualified(mxfp8_overrides)};" if mxfp8_overrides else "",
             processing_state,
             len(processed),
             len(selected_layers),

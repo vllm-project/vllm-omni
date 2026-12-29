@@ -15,12 +15,12 @@ of 32 K-dimension elements share a single `float8_e8m0fnu` exponent scale.
 On Ascend, single-scale MXFP4 also supports Universal Optimal Scaling
 (UOS, `Qmax=7.25`), described in the single-scale scaling section below.
 
-The following methods provide single-scale and dual-scale quantization.
+vLLM-Omni provides three quantization methods with different scale structures:
 
 | Method | Scale structure | Mode | Use case |
 | -------- | ---------------- | ------ | ---------- |
 | `mxfp4` | Single-scale (per-32 fine only) | Online + pre-quantized single-scale weights | Online baseline, or an existing single-scale checkpoint in the layout below |
-| `mxfp4_fouroversix` | Single-scale, adaptive per 32 values | Online + pre-quantized FourOverSix weights | Wan2.2 T2V A14B on Ascend A5 with MindIE SD |
+| `mxfp4_fouroversix` | Single-scale, adaptive per 32 values | Online + Offline | W4A4 with per-block scale selection for weights, activations or both |
 | `mxfp4_dualscale` | Dual-scale (fine per-32 + coarse per-512 + per-channel `mul_scale`) | Online + Offline | W4A4 with dual-level scales; offline mode loads calibrated Smooth tensors |
 
 !!! tip "Existing W4A4-only DualScale deployments"
@@ -30,7 +30,8 @@ The following methods provide single-scale and dual-scale quantization.
     calibration recipe and BF16 fallback policy; evaluate the checkpoint against
     your quality target before deployment.
 
-    W4A8 layer/step fallback requires single-scale `mxfp4`, online or offline.
+    W4A8 layer/step fallback supports single-scale `mxfp4` in both modes
+    and `mxfp4_fouroversix` in online mode.
     DualScale supports W4A4 and BF16 routing only.
 
 !!! warning "Online single-scale ≠ Offline dual-scale"
@@ -138,24 +139,20 @@ pre-quantized checkpoints are served as AutoRound MXFP4 through the INC path
 
 | Model | Online | Offline | Notes |
 | ------- | -------- | --------- | ------- |
-| Wan2.2-T2V-A14B | `mxfp4` / `mxfp4_fouroversix` / `mxfp4_dualscale` | Same methods | Each expert resolves its own metadata. FourOverSix offline tests cover synthetic tensors. A full converted checkpoint still needs validation. |
+| Wan2.2-T2V-A14B | `mxfp4` / `mxfp4_fouroversix` / `mxfp4_dualscale` | `mxfp4` / `mxfp4_fouroversix` / `mxfp4_dualscale` | Cascade experts resolve checkpoint metadata independently; explicit global runtime policy applies to both |
 | Wan2.2-I2V-A14B | `mxfp4` / `mxfp4_dualscale` | `mxfp4` / `mxfp4_dualscale` | Per-expert configuration uses the same interface as T2V; validate I2V checkpoints separately |
 | Wan2.2-TI2V-5B | Requires validation | Requires validation | This guide does not establish checkpoint compatibility or generation quality for TI2V-5B |
 
-Single-scale and dual-scale methods can be integrated with single-transformer and cascade models.
+Both methods can be integrated with single-transformer and cascade models.
 This alone does not establish support or quality for every model variant:
 
 - `mxfp4`: single-scale; online and pre-quantized weights, with optional W4A8 fallback on NPU
-- `mxfp4_fouroversix` uses adaptive scaling for both weights and activations on A5.
+- `mxfp4_fouroversix` uses adaptive scaling for both weights and activations on NPU.
 - `mxfp4_dualscale`: dual-scale; online and offline, with BF16 fallback
 
-The existing `merge_mxfp4_dualscale_checkpoint.py` produces **offline
-`mxfp4_dualscale`** checkpoints. Single-scale weights must satisfy the separate
-layout described below; changing a DualScale checkpoint's method name to
-`mxfp4` does not convert its weights. Prepare single-scale checkpoints with
-external tooling. Real exported checkpoint compatibility and model quality
-require validation of that checkpoint; the synthetic tests do not establish
-UOS export or video acceptance.
+The converter defaults to DualScale. Pass `--weight-recipe` for
+single-scale msModelSlim exports. A DualScale checkpoint's coarse scales
+are incompatible with single-scale MXFP4.
 
 !!! note "Per-layer BF16 fallback in offline cascade models"
     An A14B offline DualScale checkpoint uses `quant_method: mxfp4_dualscale`. Most
@@ -166,55 +163,6 @@ UOS export or video acceptance.
     and resolves the storage format and BF16 layer policy independently.
 
 ## Configuration
-
-### FourOverSix for Wan2.2 T2V A14B on Ascend A5
-
-Install MindIE SD with the `quant_four_over_six_a5` custom operator (tested
-with MindIE SD 3.3.4). Start a fresh process so CANN can register the
-operator before the first device operation. Use BF16 and a tensor parallel
-size that leaves each local input width divisible by 32.
-
-For a BF16 Diffusers checkpoint, use the same option in serving and offline inference.
-
-```bash
-vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --dtype bfloat16 --quantization mxfp4_fouroversix
-
-python examples/offline_inference/text_to_video/text_to_video.py \
-    --model Wan-AI/Wan2.2-T2V-A14B-Diffusers --quantization mxfp4_fouroversix
-```
-
-In Python, pass `quantization="mxfp4_fouroversix"` to `Omni`. Each selected
-Linear in both DiT experts quantizes its weights once at load time and its
-activations on every forward pass. Each group of 32 values selects the
-lower-error scaling candidate (4 or 6) and stores one E8M0 scale. Both
-operands use E2M1. This recipe excludes UOS and W4A8 fallback overrides.
-
-For an exported FourOverSix checkpoint, pass the converted model directory
-as the model. Each expert declares its own storage format in
-`transformer/config.json` and `transformer_2/config.json`.
-
-```json
-{
-  "quantization_config": {
-    "quant_method": "mxfp4",
-    "mxfp4_recipe": "fouroversix",
-    "is_checkpoint_mxfp4_serialized": true,
-    "ignored_layers": []
-  }
-}
-```
-
-```bash
-vllm serve /path/to/converted-wan --omni --dtype bfloat16
-```
-
-The equivalent `"quant_method": "mxfp4_fouroversix"` also selects this
-recipe. Both forms accept `method` in place of `quant_method`.
-Keep the serialized flag and use the single-scale tensor layout
-described below. The loader packs numeric FP4 weights and reuses their
-stored scales. Only activations need dynamic quantization. A plain serialized
-`mxfp4` checkpoint without the recipe conflicts with an explicit FourOverSix
-request. Use the matching export or load the original BF16 model.
 
 ### MiniMax-H3 native transformer checkpoints
 
@@ -275,7 +223,8 @@ generation quality still require the delivered weights.
 
 ### W4A8 fallback at selected layers and denoising steps (Ascend NPU)
 
-For single-scale `mxfp4`, set `w4a8_fallback_steps` to a list of zero-based
+For single-scale `mxfp4` or online `mxfp4_fouroversix`, set
+`w4a8_fallback_steps` to a list of zero-based
 request denoising loop indices (not scheduler timestep values).
 Set `w4a8_fallback_layers` to exact runtime Linear paths, for example
 `["blocks.10.attn1.to_qkv", "blocks.12.ffn.net_2"]`. A selected layer uses W4A8
@@ -299,7 +248,7 @@ omni = Omni(
 )
 ```
 
-Both policies also work with offline single-scale `mxfp4`. Any nonempty
+Both policies also work with ordinary offline single-scale `mxfp4`. Any nonempty
 W4A8 list with `mxfp4_dualscale`, online or offline, raises an explicit error
 at configuration construction. Empty lists preserve its existing W4A4 path.
 Each expert's checkpoint still determines its serialized
@@ -354,7 +303,7 @@ that context raises an error instead of silently ignoring the list.
 
 Single-scale W4A4 and W4A8 reuse the same prepared `weight` and `weight_scale`.
 Online loading quantizes the original BF16/FP16 weight once; offline loading
-packs the numeric FP4 values and reshapes the saved E8M0 scale without
+packs numeric FP4 values or reuses packed bytes and reshapes the saved E8M0 scale without
 requantizing the weight. Only activation precision changes during forward.
 There is no DualScale decoding, second W4 representation or `w4a8_weight` /
 `w4a8_weight_scale` cache. No weight quantization runs inside the denoising loop.
@@ -390,6 +339,7 @@ Each quantized Linear must provide tensors under its model parameter name:
 | Tensor | Checkpoint layout | Meaning |
 | -------- | ------------------- | --------- |
 | `weight` | `(N, K)` numeric FP4 values | Packed to FP4 after loading |
+| `weight` with `mxfp4_packed=true` | `(N, K / 2)`, `uint8` | Two E2M1 values per byte, local K divisible by 32 |
 | `weight_scale` | `(N, ceil(K / 32))`, `uint8` | Raw E8M0 exponent bytes, required |
 | `mul_scale` | `(K,)`, FP32 | Smooth pre-scale, required when declared above |
 
@@ -648,20 +598,155 @@ omni = Omni(model="/path/to/Wan2.2-T2V-A14B-MXFP4-DualScale")
     script injects `quantization_config` into each `transformer/config.json`,
     which vLLM-Omni reads automatically to activate the correct offline path.
 
+### `mxfp4_fouroversix` — FourOverSix Online Mode
+
+FourOverSix chooses the lower-error scale from two candidates for each
+group of 32 values. Online mode quantizes BF16 weights once at load time
+and activations on each forward pass. Both operands use FourOverSix by
+default. FP4 weight ties round away from zero to match msModelSlim.
+Activation ties round to even.
+
+Use an Ascend A5 NPU, BF16 inputs and MindIE SD with
+`quant_four_over_six_a5`. Each Linear layer's local K must be divisible by
+32 after tensor parallel partitioning. Start in a fresh process.
+
+```python
+from vllm_omni import Omni
+
+omni = Omni(model="/path/to/bf16-diffusers", quantization="mxfp4_fouroversix")
+```
+
+```bash
+# Offline inference with online weight quantization
+python examples/offline_inference/text_to_video/text_to_video.py \
+    --model /path/to/bf16-diffusers --quantization mxfp4_fouroversix
+
+# Online serving
+vllm serve /path/to/bf16-diffusers --omni --dtype bfloat16 --quantization mxfp4_fouroversix
+```
+
+To select the weight and activation recipes independently, use
+`--diffusion-quantization-config` for serving or `--quantization-config`
+for the text-to-video example.
+
+| Weight | Activation | Serving option |
+| --- | --- | --- |
+| FourOverSix | FourOverSix | `--quantization mxfp4_fouroversix` |
+| FourOverSix | Ordinary MXFP4 | `--diffusion-quantization-config '{"method":"mxfp4_fouroversix","mxfp4_activation_recipe":"default"}'` |
+| Ordinary MXFP4 | FourOverSix | `--diffusion-quantization-config '{"method":"mxfp4","mxfp4_activation_recipe":"fouroversix"}'` |
+
+For [W4A8 fallback](#w4a8-fallback-at-selected-layers-and-denoising-steps-ascend-npu),
+set `method` to `mxfp4_fouroversix` in the fallback example. Selected
+layers or steps use MXFP8 activations and reuse the prepared W4 weights
+and scales.
+
+### `mxfp4_fouroversix` — FourOverSix Offline Mode
+
+Offline mode loads pre-quantized FP4 weights and their E8M0 scales.
+Activations are still quantized at runtime. The same NPU, BF16 and local
+K requirements apply. FourOverSix checkpoints do not support W4A8 fallback.
+
+#### Step 1 — Export single-scale weights
+
+Use the [msModelSlim FourOverSix weight recipe](https://github.com/Ascend/msmodelslim/blob/4920c839a0c87419201986c57eea99e16500d9a6/docs/zh/knowledge_base/quantization_algorithm/fouroversix/usage_fouroversix.md)
+for the transformer block Linear layers. Set `linear_quant.qconfig.weight`
+as shown below, use MXFP4 activations and save with `mindie_format_saver`.
+
+```yaml
+weight:
+  scope: per_block
+  dtype: mxfp4
+  symmetric: true
+  method: fouroversix
+```
+
+For a two-expert export, both `high_noise_model/` and `low_noise_model/`
+must contain `quant_model_description*.json` and `quant_model_weight*.safetensors`.
+Each packed W4 matrix has shape `(N, K / 2)` with one E8M0 scale per 32 values.
+All self-attention Q/K/V projections in a fused layer must share a precision.
+
+#### Step 2 — Convert the checkpoint
+
+Set `MODEL_TYPE` to the matching variant listed by the converter's `--help`.
+The converter merges the export with the original BF16 model, preserves
+excluded layers and writes `quantization_config` to each transformer's
+`config.json`.
+
+```bash
+python vllm_omni/quantization/tools/merge_mxfp4_dualscale_checkpoint.py \
+    --model-type "$MODEL_TYPE" --original-model /path/to/bf16-diffusers \
+    --quant-path /path/to/export --output-path /path/to/converted-model \
+    --weight-recipe fouroversix
+```
+
+The generic `W4A4_MXFP4` tag can describe either weight algorithm. Set
+`--weight-recipe` to match the export. Explicit `W4A4_MXFP4_FOUROVERSIX`
+tensor tags require the same `model_quant_type`. The converter detects
+that recipe and rejects a conflicting weight option.
+
+For floating weights, an omitted recipe preserves the requested weight
+algorithm. A serialized `mxfp4` checkpoint without `mxfp4_recipe` declares
+ordinary MXFP4 weights. Requesting FourOverSix weights in that case fails
+before loading. The activation recipe can still be selected independently.
+A saved FourOverSix activation policy must use `mxfp4_scale_alg=0` and
+no W4A8 fallback, even if a runtime option overrides the activation recipe.
+
+`--activation-recipe` defaults to the weight recipe. Add
+`--activation-recipe default` for ordinary MXFP4 activations. Linear
+activation settings leave attention quantization unchanged.
+
+#### Step 3 — Load the converted model
+
+Pass the converted directory as the model path. vLLM-Omni reads the
+recipe from each transformer's metadata, so omit `--quantization`.
+A runtime activation override must preserve the checkpoint's weight recipe.
+
+```bash
+python examples/offline_inference/text_to_video/text_to_video.py --model /path/to/converted-model
+
+vllm serve /path/to/converted-model --omni --dtype bfloat16 --enforce-eager
+```
+
+If CANN reports `EZ1008` for `EagleFusedInferAttentionScore`, prepare the
+MindIE SD operator path in the launching shell and restart the process.
+
+```bash
+opp_path="$(python -c 'import os, mindiesd; print(os.environ["ASCEND_CUSTOM_OPP_PATH"])' | tail -n 1)"
+test -n "$opp_path" && export ASCEND_CUSTOM_OPP_PATH="$opp_path"
+```
+
 ## Parameters
 
 ### `mxfp4` (single-scale, online + offline)
 
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
-| `method` | str | — | `"mxfp4"` or `"mxfp4_fouroversix"` (selects the FourOverSix recipe) |
-| `mxfp4_recipe` | str | `"default"` | `"default"` for OCP/UOS, `"mxfp4_c7"` for [Native C7](#native-c7-on-ascend) with floating merged weights, or `"fouroversix"` for adaptive W4A4 on Ascend A5 |
-| `mxfp4_scale_alg` | int | `0` | The default recipe accepts `0` for OCP MX or `2` for UOS (`Qmax=7.25`, NPU only). It affects W4 and A4 online and only A4 offline. C7 and FourOverSix require `0`. A8 uses OCP MXFP8. |
+| `method` | str | — | `"mxfp4"` or `"mxfp4_fouroversix"` |
+| `mxfp4_recipe` | str | `"default"` | `"default"` for OCP/UOS, `"fouroversix"` for adaptive scaling on A5, or `"mxfp4_c7"` for [native C7](#native-c7-on-ascend) with floating merged weights |
+| `mxfp4_activation_recipe` | str | Inherit `mxfp4_recipe` | For ordinary MXFP4 or FourOverSix weights, select `"default"` or `"fouroversix"` independently. |
+| `mxfp4_scale_alg` | int | `0` | Default recipe: `0` OCP MX, `2` UOS (`Qmax=7.25`, NPU only). Online: W4 and A4; offline: A4 only. C7 requires `0`; A8 remains OCP MXFP8 |
 | `is_checkpoint_mxfp4_serialized` | bool | `false` | Load pre-quantized single-scale weights and scales; declared in checkpoint `config.json` |
+| `mxfp4_packed` | bool | `false` | Load packed E2M1 bytes from a serialized checkpoint |
 | `require_smooth_scale` | bool | `false` | Require calibrated Smooth tensors for offline single-scale weights |
-| `ignored_layers` | list[str] | `[]` | Exact runtime Linear module paths to keep in BF16 |
-| `w4a8_fallback_layers` | list[str] | `[]` | Exact runtime Linear paths that always use A8 on NPU. Unsupported with FourOverSix. |
-| `w4a8_fallback_steps` | list[int] | `[]` | Zero-based denoise steps that use A8 on NPU. Unsupported with FourOverSix. |
+| `ignored_layers` | list[str] | `[]` | Exact runtime Linear paths to keep in BF16. Offline mode reads them from each checkpoint. |
+| `w4a8_fallback_layers` | list[str] | `[]` | Exact runtime Linear paths that always use A8; NPU only |
+| `w4a8_fallback_steps` | list[int] | `[]` | Zero-based denoise steps that use A8; NPU only |
+| `mxfp8_layers` | list[str] | `[]` | Packed checkpoints only. Exported `W8A8_MXFP8` layers require complete scales. |
+| `attention_quant_types` | dict | `{}` | Packed checkpoints only. Maps self-attention layers to `fp8`, `mxfp4` or `mxfp4_fouroversix`. |
+
+The `mxfp4_fouroversix` shortcut sets `mxfp4_recipe="fouroversix"` and rejects
+a different weight recipe. Converted checkpoints record `quant_method="mxfp4"`
+with the weight recipe and set both `is_checkpoint_mxfp4_serialized` and
+`mxfp4_packed` to `true`. When either operand uses FourOverSix,
+`mxfp4_scale_alg` must be `0` and W4A8 layer and step fallbacks are online only.
+
+For each exported `blocks.N.self_attn.quant_type`, provide BF16 `q_rot`
+and `k_rot` matrices. The converter accepts `FP8_DYNAMIC`, `MXFP4_DYNAMIC`
+and `MXFP4_FOUROVERSIX_DYNAMIC`. The last type requires A5 even when
+the Linear layers use ordinary MXFP4. It applies FourOverSix to Q/K
+and ordinary sequence-axis MXFP4 to V. The converter writes runtime
+paths such as `blocks.0.attn1` to `attention_quant_types`. Wan rejects
+export names such as `blocks.0.self_attn` and out-of-range indices there.
 
 ### `mxfp4_dualscale` (dual-scale, online + offline)
 
@@ -692,7 +777,7 @@ unless they appear in `ignored_layers`.
    load time using `npu_dynamic_mx_quant`. No calibration `mul_scale` is
    available — all output partitions receive an identity pre-scale. Native
    C7 uses its own encoder, described [below](#native-c7-on-ascend). Offline
-   single-scale checkpoints use the canonical numeric FP4 layout above.
+   single-scale checkpoints use either of the FP4 layouts above.
 
 2. **Online dual-scale (`mxfp4_dualscale`, `is_checkpoint_serialized=False`)**
    quantizes BF16 weights using `npu_dynamic_dual_level_mx_quant` (fine + coarse
@@ -909,11 +994,11 @@ reject the load. Rejection occurs before parsing the adapter, evicting a
 cached adapter or changing weights. Ordinary dense H3 LoRA remains supported.
 
 The shared checkpoint resolver preserves an active MXFP4 recipe when it
-rebuilds the configuration, including Wan's expert-loading path. Floating
-weights can inherit the active recipe. Serialized FourOverSix weights must
-declare the recipe or use the dedicated method. Explicit recipe conflicts
-raise an error. With no active config, the resolver can construct the recipe
-from disk metadata. C7 still rejects serialized MX weights after a rebuild.
+rebuilds the configuration, including Wan's expert-loading path. Omitted disk
+recipe metadata inherits the active recipe; an explicitly different disk
+recipe raises an error. With no active config, the resolver can construct the
+recipe from disk metadata. C7 still rejects serialized MX weights after a
+rebuild, rather than silently switching to the default recipe.
 
 H3 also validates the disk recipe when explicit native C7 uses floating
 training weights. A declared different `mxfp4_recipe` raises an error; omitting

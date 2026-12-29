@@ -37,6 +37,7 @@ def runtime(monkeypatch):
         fp8_fa_mode=None,
         mxfp4_scale_alg=None,
         mxfp4_dst_type_max=None,
+        qk_quant_fn=None,
     ):
         return q
 
@@ -122,6 +123,28 @@ def test_exact_runtime_layout_scale_and_rotation(runtime, method, layout):
 
     assert kwargs["q_rot"] is kwargs["k_rot"]
     torch.testing.assert_close(kwargs["q_rot"], get_quant_attention_rotation(q.device, q.dtype, 64))
+
+
+@pytest.mark.parametrize("four,a5", [(False, False), (True, False), (True, True)])
+def test_fouroversix_exported_attention(runtime, monkeypatch, four, a5):
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda: a5)
+    op = Mock()
+    monkeypatch.setitem(sys.modules, "mindiesd.layers._custom_ops", SimpleNamespace(quant_four_over_six_a5=op))
+    q = torch.randn(1, 128, 2, 64, dtype=torch.bfloat16)
+    qr, kr = torch.eye(64), torch.eye(64)
+    metadata = AttentionMetadata(
+        extra={"kv_cache_dtype": "mxfp4", "quant_attention_rotations": (qr, kr), "fouroversix_qk": four}
+    )
+    if four and not a5:
+        with pytest.raises(NotImplementedError, match="A5"):
+            flash().forward_npu(q, q, q, metadata)
+        runtime.quant_attention.assert_not_called()
+        return
+    assert flash().forward_npu(q, q, q, metadata) is q
+    kwargs = runtime.quant_attention.call_args.kwargs
+    assert kwargs["q_rot"] is qr and kwargs["k_rot"] is kr
+    assert kwargs.get("qk_quant_fn") is (op if four else None)
+    assert "v_quant_fn" not in kwargs
 
 
 @pytest.mark.parametrize(

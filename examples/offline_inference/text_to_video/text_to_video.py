@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import argparse
+import importlib
 import json
 import time
 from pathlib import Path
@@ -533,8 +534,27 @@ def _extract_peak_memory_mb(result: Any) -> float:
         return 0.0
 
 
+def _needs_mindiesd_mxfp4(args: argparse.Namespace) -> bool:
+    """Check runtime and checkpoint recipes before the first NPU generator is created."""
+
+    from vllm_omni.quantization.mxfp4_config import mxfp4_requires_mindiesd as needs_ops
+
+    config = args.quantization_config
+    if needs_ops(args.quantization) or needs_ops(config):
+        return True
+    if isinstance(config, dict) and any(needs_ops(config.get(k)) for k in ("transformer", "transformer_2", "default")):
+        return True
+    for expert in ("transformer", "transformer_2"):
+        path = Path(args.model) / expert / "config.json"
+        if path.is_file() and needs_ops(json.loads(path.read_text(encoding="utf-8")).get("quantization_config")):
+            return True
+    return False
+
+
 def main():
     args = parse_args()
+    if current_omni_platform.device_type == "npu" and _needs_mindiesd_mxfp4(args):
+        importlib.import_module("mindiesd")
     model_class_name = args.model_class_name
     resolved_model_class_name = model_class_name or resolve_model_class_name(args.model)
     video_defaults = get_video_generation_defaults(resolved_model_class_name, args.extra_body, model=args.model)

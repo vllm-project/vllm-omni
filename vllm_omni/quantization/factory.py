@@ -154,18 +154,19 @@ def _build_mxfp4(**kw: Any) -> QuantizationConfig:
     """Lazy import for W4A4 MXFP4 diffusion config (NPU only)."""
     from .mxfp4_config import DiffusionMXFP4Config
 
-    _normalize_serialized_mxfp4_layer_policy("mxfp4", kw)
     return DiffusionMXFP4Config(**kw)
 
 
-def _fouroversix_kwargs(kw: dict[str, Any]) -> dict[str, Any]:
-    if kw.get("mxfp4_recipe", "fouroversix") != "fouroversix":
+def _set_fouroversix_recipe(kw: dict[str, Any]) -> None:
+    """Expand the shortcut without overwriting an explicit conflicting weight recipe."""
+    if kw.setdefault("mxfp4_recipe", "fouroversix") != "fouroversix":
         raise ValueError("mxfp4_fouroversix requires mxfp4_recipe='fouroversix'")
-    return {**kw, "mxfp4_recipe": "fouroversix"}
 
 
 def _build_mxfp4_fouroversix(**kw: Any) -> QuantizationConfig:
-    return _build_mxfp4(**_fouroversix_kwargs(kw))
+    """Build the single-scale config with the FourOverSix weight recipe."""
+    _set_fouroversix_recipe(kw)
+    return _build_mxfp4(**kw)
 
 
 def _build_mxfp4_fake(**kw: Any) -> QuantizationConfig:
@@ -370,15 +371,20 @@ def _build_modelopt_from_config(method: str, config: Mapping[str, Any]) -> Quant
     return config_cls.from_config(normalized_config)
 
 
+def _is_mxfp4_spec(spec: Mapping[str, Any]) -> bool:
+    """Limit dual-key checks to single-scale MXFP4 and its recipe shortcut."""
+    return bool(spec.get("is_checkpoint_mxfp4_serialized")) or any(
+        _normalize_method_name(spec.get(key)) in ("mxfp4", "mxfp4_fouroversix") for key in ("method", "quant_method")
+    )
+
+
 def _pop_method_name(spec: dict[str, Any]) -> str | None:
+    if spec.get("method") is not None and "quant_method" in spec and _is_mxfp4_spec(spec):
+        if _normalize_method_name(spec.pop("quant_method")) != _normalize_method_name(spec["method"]):
+            raise ValueError("Conflicting method and quant_method for MXFP4")
     method = spec.pop("method", None)
-    quant_method = spec.pop("quant_method", None)
     if method is None:
-        return quant_method
-    if quant_method is not None and _normalize_quant_method_alias(method) != _normalize_quant_method_alias(
-        quant_method
-    ):
-        raise ValueError(f"Conflicting method={method!r} and quant_method={quant_method!r}")
+        method = spec.pop("quant_method", None)
     return method
 
 
@@ -601,19 +607,23 @@ def resolve_quant_config_from_disk(
         return quant_config
 
     if isinstance(disk_qc, str):
-        qc_method: str | None = disk_qc
+        qc_method = disk_qc
         qc_kwargs: dict[str, Any] = {}
-    else:
-        if not isinstance(disk_qc, Mapping):
-            return quant_config
+    elif isinstance(disk_qc, Mapping) and _is_mxfp4_spec(disk_qc):
         qc_kwargs = dict(disk_qc)
-        qc_method = _pop_method_name(qc_kwargs)
+        method = _pop_method_name(qc_kwargs)
+        if method is None:
+            raise ValueError("Serialized MXFP4 requires method or quant_method")
+        qc_method = method
+    else:
+        if not isinstance(disk_qc, Mapping) or "quant_method" not in disk_qc:
+            return quant_config
+        qc_method = disk_qc["quant_method"]
+        qc_kwargs = {k: v for k, v in disk_qc.items() if k != "quant_method"}
 
-    if qc_method is None:
-        return quant_config
-    if _normalize_quant_method_alias(qc_method) == "mxfp4_fouroversix":
+    if _normalize_method_name(qc_method) == "mxfp4_fouroversix":
+        _set_fouroversix_recipe(qc_kwargs)
         qc_method = "mxfp4"
-        qc_kwargs = _fouroversix_kwargs(qc_kwargs)
     _normalize_serialized_mxfp4_layer_policy(qc_method, qc_kwargs)
 
     if quant_config is None:
@@ -636,14 +646,12 @@ def resolve_quant_config_from_disk(
     if isinstance(disk_qc, str) and not qc_kwargs:
         return quant_config
 
-    if getattr(quant_config, "mxfp4_recipe", None) == "fouroversix":
-        from .mxfp4_config import validate_fouroversix_policy
+    rebuild_mxfp4 = False
+    if active_method == "mxfp4" and qc_kwargs.get("is_checkpoint_mxfp4_serialized"):
+        from .mxfp4_config import DiffusionMXFP4Config
 
-        validate_fouroversix_policy(
-            qc_kwargs.get("mxfp4_scale_alg", 0),
-            qc_kwargs.get("w4a8_fallback_steps"),
-            qc_kwargs.get("w4a8_fallback_layers"),
-        )
+        if isinstance(quant_config, DiffusionMXFP4Config):
+            rebuild_mxfp4 = quant_config.reconcile_serialized_policy(qc_kwargs)
 
     # Serialized checkpoint metadata owns storage and BF16 layer routing. The
     # active config owns runtime step/layer policies, including explicit empty
@@ -653,15 +661,15 @@ def resolve_quant_config_from_disk(
             qc_kwargs[policy] = list(getattr(quant_config, policy))
     if active_method == "mxfp4" and hasattr(quant_config, "mxfp4_recipe"):
         recipe = quant_config.mxfp4_recipe
-        serialized = qc_kwargs.get("is_checkpoint_mxfp4_serialized", False)
-        default_recipe = "default" if serialized and recipe == "fouroversix" else recipe
-        disk_recipe = qc_kwargs.get("mxfp4_recipe", default_recipe)
+        disk_recipe = qc_kwargs.get("mxfp4_recipe", recipe)
         if disk_recipe != recipe:
             raise ValueError(
                 f"Checkpoint mxfp4_recipe={disk_recipe!r} conflicts with the active mxfp4_recipe={recipe!r}. "
                 "Use a matching recipe or omit the runtime configuration for auto-detection."
             )
         qc_kwargs["mxfp4_recipe"] = recipe
+        if hasattr(quant_config, "mxfp4_activation_recipe"):
+            qc_kwargs["mxfp4_activation_recipe"] = quant_config.mxfp4_activation_recipe
     if hasattr(quant_config, "mxfp4_scale_alg"):
         # Runtime activation policy is independent of how offline W4 was made.
         qc_kwargs["mxfp4_scale_alg"] = quant_config.mxfp4_scale_alg
@@ -686,6 +694,10 @@ def resolve_quant_config_from_disk(
             "config.json marks checkpoint as serialized; switching to offline %s mode.",
             qc_method,
         )
+        return build_quant_config(qc_method, **qc_kwargs)
+
+    if rebuild_mxfp4:
+        logger.info("Rebuilding MXFP4 quant_config from serialized checkpoint metadata.")
         return build_quant_config(qc_method, **qc_kwargs)
 
     if (

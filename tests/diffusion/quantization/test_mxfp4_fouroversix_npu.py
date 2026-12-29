@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Exercise both FourOverSix operands and the single-scale Wan checkpoint layout on A5."""
 
+import json
+
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 
 from tests.diffusion.quantization.test_mxfp4_c7_packed import unpack
 from tests.helpers.mark import hardware_marks
 from vllm_omni.quantization import build_quant_config
-from vllm_omni.quantization.factory import resolve_quant_config_from_disk
 from vllm_omni.quantization.mxfp4_config import NPUMxfp4LinearMethod, NPUMxfp4OnlineLinearMethod
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"npu": "A5"}, num_cards=1)]
@@ -28,10 +30,69 @@ def test_fouroversix_selects_both_scales():
     torch.testing.assert_close(method.apply(layer, x.npu()).cpu(), expected, rtol=0, atol=0)
 
 
+@torch.inference_mode()
+@pytest.mark.parametrize("rows", [1, 1280])
+def test_fouroversix_midpoint_rounding(rows):
+    x = torch.tensor([0.25, 1.25, 2.5, 5.0, -0.25, -1.25, -2.5, -5.0], dtype=torch.bfloat16).repeat(rows, 128)
+    method = NPUMxfp4OnlineLinearMethod(build_quant_config("mxfp4_fouroversix"))
+    layer = torch.nn.Linear(x.shape[1], rows, bias=False, dtype=x.dtype, device="npu").requires_grad_(False)
+    layer.weight.copy_(x)
+    method.process_weights_after_loading(layer)
+    xq, xs = method._quantize_activation(x.npu())
+
+    weight = unpack(layer.weight.cpu(), layer.weight_scale.cpu().flatten(1), torch.float32)
+    activation = unpack(xq.cpu(), xs.cpu().flatten(1), torch.float32)
+    expected_w = torch.tensor([0.5, 1.5, 3.0, 6.0, -0.5, -1.5, -3.0, -6.0])
+    expected_x = torch.tensor([0.0, 1.0, 2.0, 4.0, 0.0, -1.0, -2.0, -4.0])
+    assert torch.equal(weight, expected_w.repeat(rows, 128))
+    assert torch.equal(activation, expected_x.repeat(rows, 128))
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("by_layer", [False, True])
+def test_fouroversix_online_w4a8_fallback(by_layer):
+    from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
+
+    prefix = "blocks.0.attn1.to_qkv"
+    config = build_quant_config(
+        "mxfp4_fouroversix",
+        w4a8_fallback_layers=[prefix] if by_layer else [],
+        w4a8_fallback_steps=[] if by_layer else [1],
+    )
+    method = NPUMxfp4OnlineLinearMethod(config, prefix=prefix)
+    layer = torch.nn.Linear(128, 64, bias=False, dtype=torch.bfloat16, device="npu").requires_grad_(False)
+    layer.weight.fill_(1)
+    method.process_weights_after_loading(layer)
+    pointers = layer.weight.data_ptr(), layer.weight_scale.data_ptr()
+    x = torch.zeros(16, 128, dtype=torch.bfloat16)
+    x[:, ::32] = 4
+    x[:, 1::32] = 1.25
+    x = x.npu()
+    outputs = []
+    for step in range(3):
+        with override_forward_context(ForwardContext(denoise_step_idx=step)):
+            outputs.append(method.apply(layer, x).cpu())
+    assert torch.all(outputs[1] == 21)
+    assert torch.equal(outputs[0], outputs[2])
+    assert torch.equal(outputs[0], outputs[1]) == by_layer
+    assert (layer.weight.data_ptr(), layer.weight_scale.data_ptr()) == pointers
+
+
 @pytest.mark.parametrize("shape", [(5, 96), (2, 3, 128)])
-def test_fouroversix_online_and_serialized_matmul(shape):
-    online = NPUMxfp4OnlineLinearMethod(build_quant_config("mxfp4_fouroversix"))
+@pytest.mark.parametrize("weight_recipe", ["default", "fouroversix"])
+@pytest.mark.parametrize("activation_recipe", ["default", "fouroversix"])
+def test_fouroversix_online_and_serialized_matmul(shape, weight_recipe, activation_recipe):
+    active = build_quant_config("mxfp4", mxfp4_recipe=weight_recipe, mxfp4_activation_recipe=activation_recipe)
+    online = NPUMxfp4OnlineLinearMethod(active)
+    import torch_npu
     from mindiesd.layers._custom_ops import quant_four_over_six_a5
+
+    def reference(tensor, recipe, *, round_mode="rint"):
+        if recipe == "fouroversix":
+            return quant_four_over_six_a5(tensor, round_mode=round_mode)
+        return torch_npu.npu_dynamic_mx_quant(
+            tensor, dst_type=torch_npu.float4_e2m1fn_x2, axis=-1, block_size=32, round_mode="rint", scale_alg=0
+        )
 
     torch.manual_seed(42)
     k = shape[-1]
@@ -42,8 +103,8 @@ def test_fouroversix_online_and_serialized_matmul(shape):
     layer.weight.copy_(w)
     online.process_weights_after_loading(layer)
     online.process_weights_after_loading(layer)
-    wq, ws = quant_four_over_six_a5(w)
-    xq, xs = quant_four_over_six_a5(x.reshape(-1, k))
+    wq, ws = reference(w, weight_recipe, round_mode="round")
+    xq, xs = reference(x.reshape(-1, k), activation_recipe)
     groups = k // 32
     scales = ws.cpu().flatten(1)[:, :groups]
     torch.testing.assert_close(layer.weight.cpu(), wq.cpu(), rtol=0, atol=0)
@@ -56,9 +117,10 @@ def test_fouroversix_online_and_serialized_matmul(shape):
     result = online.apply(layer, x, bias)
     torch.testing.assert_close(result.cpu(), expected, rtol=0.01, atol=0.03125)
 
-    config = resolve_quant_config_from_disk(
-        None, {"quant_method": "mxfp4", "mxfp4_recipe": "fouroversix", "is_checkpoint_mxfp4_serialized": True}
-    )
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import resolve_wan_transformer_quant_config
+
+    metadata = {"quant_method": "mxfp4", "mxfp4_recipe": weight_recipe, "is_checkpoint_mxfp4_serialized": True}
+    config = resolve_wan_transformer_quant_config({"quantization_config": metadata}, active, "transformer")
     offline = NPUMxfp4LinearMethod(config)
     serialized = torch.nn.Module()
     serialized.orig_dtype = x.dtype
@@ -71,8 +133,11 @@ def test_fouroversix_online_and_serialized_matmul(shape):
 
 
 @torch.inference_mode()
-def test_wan_fouroversix_experts():
-    active = build_quant_config("mxfp4_fouroversix")
+@pytest.mark.parametrize(
+    "weight,activation", [("fouroversix", "fouroversix"), ("default", "fouroversix"), ("fouroversix", "default")]
+)
+def test_wan_fouroversix_experts(tmp_path, weight, activation):
+    active = build_quant_config("mxfp4", mxfp4_recipe=weight, mxfp4_activation_recipe=activation)
 
     from vllm.config import get_current_vllm_config
     from vllm.utils.network_utils import get_file_store_init_method
@@ -115,9 +180,7 @@ def test_wan_fouroversix_experts():
                         methods.append(name)
                         assert layer.weight.dtype == torch.uint8
                         scales = layer.weight_scale.cpu().flatten(1)
-                        offline_weights[name + ".weight"] = unpack(
-                            layer.weight.cpu(), torch.full_like(scales, 127), torch.bfloat16
-                        )
+                        offline_weights[name + ".weight"] = layer.weight.cpu()
                         offline_weights[name + ".weight_scale"] = scales
                 assert len(methods) == 8, methods
                 timestep = torch.tensor([t], dtype=torch.long)
@@ -125,17 +188,27 @@ def test_wan_fouroversix_experts():
                 assert torch.isfinite(y).all() and y.abs().max() > 0
                 metadata = {
                     "quant_method": "mxfp4",
-                    "mxfp4_recipe": "fouroversix",
+                    "mxfp4_recipe": weight,
+                    "mxfp4_activation_recipe": activation,
+                    "mxfp4_packed": True,
                     "is_checkpoint_mxfp4_serialized": True,
                 }
+                directory = tmp_path / component
+                directory.mkdir()
+                path = directory / "diffusion_pytorch_model.safetensors"
+                save_file(offline_weights, path)
+                config_path = directory / "config.json"
+                config_path.write_text(json.dumps({**config, "quantization_config": metadata}))
                 offline = create_transformer_from_config(
-                    {**config, "quantization_config": metadata}, component=component
+                    json.loads(config_path.read_text()), component=component
                 ).eval()
-                assert offline.load_weights(offline_weights.items()) == set(offline_weights)
+                assert offline.load_weights(load_file(path).items()) == set(offline_weights)
                 for name in methods:
                     layer = offline.get_submodule(name)
                     assert type(layer.quant_method) is NPUMxfp4LinearMethod
                     layer.quant_method.process_weights_after_loading(layer)
+                    assert torch.equal(layer.weight.cpu(), offline_weights[name + ".weight"])
+                    assert torch.equal(layer.weight_scale.cpu().flatten(1), offline_weights[name + ".weight_scale"])
                 torch.testing.assert_close(offline(latents, timestep, text, return_dict=False)[0], y, rtol=0, atol=0)
     finally:
         destroy_model_parallel()
