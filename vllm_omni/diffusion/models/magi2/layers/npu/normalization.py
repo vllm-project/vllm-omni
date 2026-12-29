@@ -5,11 +5,28 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch_npu
 
 from ...common_layers import ModalityDispatcher
 from ..native.normalization import MultiModalityRMSNorm as NativeMultiModalityRMSNorm
+
+_RMS_NORM_WORKSPACE_BYTES = 64 << 20
+
+
+def _rms_norm_chunk_rows(x: torch.Tensor, max_workspace_bytes: int | None = None) -> int:
+    rows = x.shape[0]
+    if rows <= 1 or torch.compiler.is_compiling():
+        return max(1, rows)
+    cap = _RMS_NORM_WORKSPACE_BYTES if max_workspace_bytes is None else max_workspace_bytes
+    row_elems = math.prod(x.shape[1:])
+    rstd_bytes = math.prod(x.shape[1:-1]) * 4
+    row_workspace_bytes = row_elems * (4 if x.dtype == torch.float32 and x.is_contiguous() else 8) + rstd_bytes
+    if cap <= 0 or row_workspace_bytes <= 0:
+        return rows
+    return max(1, cap // row_workspace_bytes)
 
 
 class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
@@ -54,12 +71,24 @@ class MultiModalityRMSNorm(NativeMultiModalityRMSNorm):
         weights = weight.view(-1, x.shape[-1]).float()
         if not x.shape[0]:
             return x.to(out_dtype)
-        if len(weights) == 1:
+        chunk = _rms_norm_chunk_rows(x)
+        if len(weights) == 1 and x.shape[0] <= chunk:
             return torch_npu.npu_rms_norm(x.float(), gamma=weights[0], epsilon=eps)[0].to(out_dtype)
         out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
-        for rows, target, gamma in zip(x.split(sizes), out.split(sizes), weights, strict=True):
-            if rows.shape[0]:
-                target.copy_(torch_npu.npu_rms_norm(rows.float(), gamma=gamma, epsilon=eps)[0])
+        parts = (
+            ((x, out, weights[0]),)
+            if len(weights) == 1
+            else zip(x.split(sizes), out.split(sizes), weights, strict=True)
+        )
+        for rows, target, gamma in parts:
+            n = rows.shape[0]
+            for start in range(0, n, chunk):
+                stop = min(n, start + chunk)
+                part_fp32 = rows[start:stop].float()
+                normed = torch_npu.npu_rms_norm(part_fp32, gamma=gamma, epsilon=eps)[0]
+                del part_fp32
+                target[start:stop].copy_(normed)
+                del normed
         return out
 
 
