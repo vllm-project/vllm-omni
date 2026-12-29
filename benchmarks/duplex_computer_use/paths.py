@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import deque
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
@@ -93,7 +92,7 @@ class World:
         return row
 
     def capture(self, source: str) -> tuple[bytes, dict[str, object]] | None:
-        """Capture the current layout unless the final target has closed."""
+        """Capture a frame only if a target remains after expiring elapsed deadlines."""
         now = time.monotonic()
         self.episode.tick(now)
         if self.episode.done:
@@ -139,7 +138,7 @@ class Microphone:
         return chunk.ljust(samples * 2, b"\0")
 
 
-class _TraceClient(DuplexClient):
+class _TrialClient(DuplexClient):
     """Mark tool arrival at subscriber dispatch, before the reader can run."""
 
     def __init__(self, options: PathOptions, config: SessionConfig, world: World, connect: object) -> None:
@@ -152,8 +151,11 @@ class _TraceClient(DuplexClient):
             connect=connect,
         )
         self._world = world
+        self.vad_error: ErrorEvent | None = None
 
     async def _after_dispatch(self, event: DuplexEvent, data: dict[str, object]) -> None:
+        if isinstance(event, ErrorEvent) and event.code == "server_vad_unavailable" and self.vad_error is None:
+            self.vad_error = event
         if self._world.recording:
             self._world.note("server_event", event=_loggable(event))
             if (call := _function_call(event)) is not None and call.get("call_id"):
@@ -180,16 +182,16 @@ class DuplexPath:
     def __init__(self, options: PathOptions, world: World, *, connect: object = None) -> None:
         self.options = options
         self.world = world
-        self.client = _TraceClient(options, self.session_config(), world, connect)
+        self.client = _TrialClient(options, self.session_config(), world, connect)
         self._background_error: asyncio.Future[None] | None = None
-        self._sending_result = False
-        self._stop_after_result = False
+        self._reply_done = asyncio.Event()
+        self._reply_done.set()
         self._text: dict[str, str] = {}
         self._text_clicks: dict[str, int] = {}
         self._audio_bytes: dict[str, int] = {}
         self._frames: dict[object, dict[str, object]] = {}
         self._consumed: dict[str, object] | None = None
-        self._unattributed: dict[str, deque[dict[str, object] | None]] = {"speak": deque(), "delegate": deque()}
+        self._unattributed: dict[str, list[dict[str, object]]] = {"speak": [], "delegate": []}
 
     def session_config(self) -> SessionConfig:
         return SessionConfig(
@@ -210,7 +212,8 @@ class DuplexPath:
         """Play one trial.
 
         Targets time out on the microphone's clock, which stops if an append never returns, so the
-        whole session has a limit too.
+        whole session has a limit too. A click can close the episode before its reply reaches
+        the server. Finish that reply and read errors and receipts through session close.
         """
         async with asyncio.timeout(self.world.episode.longest_s + _SESSION_MARGIN_S), self.client:
             self.world.note("session_started", session_id=self.client.session_id)
@@ -218,6 +221,7 @@ class DuplexPath:
             self._background_error = asyncio.get_running_loop().create_future()
             reader = asyncio.create_task(self._read())
             speaker = asyncio.create_task(self._stream(voice))
+            stopping = False
             try:
                 done, _ = await asyncio.wait(
                     {reader, speaker, self._background_error}, return_when=asyncio.FIRST_COMPLETED
@@ -226,13 +230,16 @@ class DuplexPath:
                     task.result()
                 if not self.world.episode.done:
                     raise RuntimeError("the session ended before the task did")
-                if self._sending_result:
-                    self._stop_after_result = True
-                    async with asyncio.timeout(_TOOL_REPLY_TIMEOUT_S):
-                        await reader
+                async with asyncio.timeout(_TOOL_REPLY_TIMEOUT_S):
+                    await self._reply_done.wait()
+                self.world.note("session_stopping")
+                stopping = True
+                await self.client.close()
+                await reader
             finally:
                 self.world.recording = False
-                self.world.note("session_stopping")
+                if not stopping:
+                    self.world.note("session_stopping")
                 await self.stop()
                 self._background_error.cancel()
                 for task in (reader, speaker):
@@ -241,6 +248,13 @@ class DuplexPath:
 
     async def stop(self) -> None:
         """Cancel whatever the path itself started."""
+
+    async def _answer(self, call: Mapping[str, object]) -> None:
+        self._reply_done.clear()
+        try:
+            await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
+        finally:
+            self._reply_done.set()
 
     def _spawn(self, work: Coroutine[object, object, None]) -> asyncio.Task[None]:
         """Start work beside the session; its failure fails the trial instead of looking like a silent model."""
@@ -315,8 +329,6 @@ class DuplexPath:
             if self.world.episode.done and event.type not in ("error", "input_audio_buffer.unit_done"):
                 continue
             await self.on_event(event)
-            if self._stop_after_result:
-                return
 
     async def on_event(self, event: DuplexEvent) -> None:
         response_id = event.response_id or ""
@@ -362,14 +374,12 @@ class DuplexPath:
         waiting = self._unattributed.get(str(receipt.get("decision")))
         if not waiting:
             return
-        units = [waiting.popleft()] if receipt.get("decision") == "delegate" else list(waiting)
-        if receipt.get("decision") == "speak":
-            waiting.clear()
-        for click in units:
-            if click is not None and self._consumed is not None:
+        for click in waiting:
+            if self._consumed is not None and self._consumed["at_s"] <= click["at_s"]:
                 click["unit_frame"] = self._consumed["id"]
                 click["unit_frame_layout"] = self._consumed["layout"]
                 click["unit_frame_age_s"] = click["at_s"] - self._consumed["at_s"]
+        waiting.clear()
 
 
 class SagePath(DuplexPath):
@@ -405,8 +415,9 @@ class SagePath(DuplexPath):
         except ValueError:
             decoded = None
         query = decoded.get("query") if isinstance(decoded, dict) else None
-        self._unattributed["delegate"].append(self.on_delegate(str(query or "")))
-        await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
+        click = self.on_delegate(str(query or ""))
+        self._unattributed["delegate"] = [click] if click is not None else []
+        await self._answer(call)
 
     def on_text_click(self, point: tuple[float, float]) -> None:
         self.world.note("unusable_action", text=f"spoken click at {point}")
@@ -526,11 +537,7 @@ class _ClickToolPath(DuplexPath):
             row = self.world.note("unusable_action", call_id=call_id, text=str(call.get("arguments")))
         else:
             row = self.world.click(point, "tool", call_id=call_id)
-        self._sending_result = True
-        try:
-            await self.client.send_function_call_output(call_id, CALL_RESULT)
-        finally:
-            self._sending_result = False
+        await self._answer(call)
         sent = self.world.note("tool_result_sent", for_call_id=call_id, moved_to_layout=row.get("moved_to_layout"))
         row["result_sent_at_s"] = sent["at_s"]
 
@@ -584,6 +591,11 @@ class QwenVadPath(_ClickToolPath):
         self._busy = False
         self._called = False
         self._next: asyncio.Task[None] | None = None
+
+    async def run(self, voice: Mapping[str, Mapping[str, bytes]]) -> None:
+        await super().run(voice)
+        if error := self.client.vad_error:
+            raise error.to_exception()
 
     def session_config(self) -> SessionConfig:
         return SessionConfig(
@@ -646,10 +658,11 @@ class QwenVadPath(_ClickToolPath):
             await super().on_event(event)
 
     def _disarm(self) -> None:
-        """Drop the planned request, unless it is already on its way."""
-        if self._next is not None and not self._requested:
+        """Retire both the planned request and its timeout when a turn supersedes it."""
+        if self._next is not None:
             self._next.cancel()
         self._next = None
+        self._requested = False
 
     def _arm(self, delay_s: float) -> None:
         self._disarm()
@@ -680,8 +693,6 @@ class QwenVadPath(_ClickToolPath):
                 return
             self._requested = False
             self.world.note("request_unanswered")
-            if self._next is not asyncio.current_task():
-                return
             delay_s = self.options.reprompt_s
 
     async def stop(self) -> None:

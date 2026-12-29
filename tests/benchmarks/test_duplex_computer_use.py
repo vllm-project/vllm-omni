@@ -451,6 +451,22 @@ def test_native_paths_hit_every_target_and_name_the_frame(path, act, frame_mode,
 
 
 @pytest.mark.parametrize("frame_mode", ["paired", "standalone"])
+@pytest.mark.parametrize(("path", "act"), [("minicpmo", _click_in_text), ("sage", _click_in_delegate)])
+def test_missing_receipt_does_not_assign_a_future_frame(path, act, frame_mode, monkeypatch):
+    class MissingReceipt(_NativeServer):
+        def emit(self, type_, **fields):
+            if type_ == "input_audio_buffer.unit_done" and fields.get("audio_end_us") == 600_000:
+                return
+            super().emit(type_, **fields)
+
+    world, summary = _play(path, MissingReceipt(act), monkeypatch, frame_mode=frame_mode)
+    hits = [row for row in world.trace if row.get("outcome") == "hit"]
+    assert [hit.get("unit_frame_layout") for hit in hits] == [None, 1, 2, 3]
+    assert all(hit["unit_frame_age_s"] >= 0 for hit in hits[1:])
+    assert summary["clicks"]["made_on_an_older_layout"] == 0
+
+
+@pytest.mark.parametrize("frame_mode", ["paired", "standalone"])
 def test_native_tool_path_clicks_with_calls_and_never_prompts_the_model(frame_mode, monkeypatch):
     server = _NativeServer(_click_with_tool)
     world, summary = _play("native-tools", server, monkeypatch, frame_mode=frame_mode)
@@ -535,6 +551,65 @@ def test_planner_clicks_on_its_own_frames_and_a_new_delegate_replaces_the_task(m
     assert {row["source"] for row in world.trace if row["kind"] == "click"} == {"planner"}
 
 
+def _open_last_target(world):
+    episode = world.episode
+    episode.speak(ends_at=paths.time.monotonic())
+    world.click(episode.screen.centres[episode.target], "test")
+    world.click(episode.screen.centres[episode.target], "test")
+    episode.speak(ends_at=paths.time.monotonic())
+
+
+@pytest.mark.parametrize(
+    ("path", "mode"), [("sage", "paired"), ("sage", "standalone"), ("qwen-vad", "paired"), ("sage-planner", "paired")]
+)
+async def test_no_frame_when_the_last_target_expires_at_capture(path, mode, monkeypatch):
+    world = World(Episode(7, follow_ups=(1, 0)))
+    _open_last_target(world)
+    world.episode.opportunities[-1].deadline = 0
+    options = PathOptions(url="ws://test", model="m", frame_mode=mode)
+    if path == "sage-planner":
+        planner = paths.SagePlannerPath(options, world, planner=object())
+        await planner._plan("click")
+        assert not any(row["kind"] == "planner_error" for row in world.trace)
+    else:
+        session = PATHS[path](options, world)
+
+        async def audio(pcm, *, video_frames=None):
+            assert not video_frames
+
+        monkeypatch.setattr(session.client, "append_audio", audio)
+        await session.send_input(bytes(6400), end_us=1_000_000, frame=True)
+    assert world.episode.done and world.frames == 0
+
+
+async def test_qwen_speech_interrupts_an_upload_before_response_create(monkeypatch):
+    path = paths.QwenVadPath(PathOptions(url="ws://test", model="m"), World(Episode(7)))
+    uploading, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    async def send(message):
+        if message["type"] == "conversation.item.create":
+            uploading.set()
+            await release.wait()
+        elif message["type"] == "response.create":
+            requests.append(message)
+
+    monkeypatch.setattr(path.client, "send", send)
+    path._arm(0)
+    interrupted = path._next
+    try:
+        await asyncio.wait_for(uploading.wait(), 2)
+        await path.on_event(paths.DuplexEvent({"type": "input_audio_buffer.speech_started"}))
+        release.set()
+        await asyncio.sleep(0)
+        assert not requests
+        assert not path._requested
+    finally:
+        interrupted.cancel()
+        await asyncio.gather(interrupted, return_exceptions=True)
+        await path.stop()
+
+
 def test_qwen_path_loops_on_fresh_images_and_counts_reprompts(monkeypatch):
     server = _TurnServer()
     _, summary = _play("qwen-vad", server, monkeypatch)
@@ -586,6 +661,101 @@ def test_qwen_fails_the_trial_when_server_vad_is_unavailable(tmp_path, monkeypat
     assert summary["failed_trials"] == summary["errors"] == 1
     trial = json.loads((tmp_path / "trial-0.json").read_text())
     assert "missing VAD backend" in trial["failure"]
+
+
+@pytest.mark.parametrize(
+    ("path", "error", "failure"),
+    [
+        ("sage", None, None),
+        ("native-tools", None, None),
+        ("qwen-vad", "server_vad_unavailable", "missing VAD backend"),
+        ("qwen-vad", "marker", None),
+        ("sage", "stalled", "TimeoutError"),
+        ("native-tools", "send_failed", "broken reply"),
+    ],
+)
+def test_shutdown_finishes_the_last_reply_and_checks_errors(path, error, failure, tmp_path, monkeypatch):
+    server = _ScriptedServer()
+    sending = asyncio.Event()
+    replies = []
+
+    async def stream(self, voice):
+        _open_last_target(self.world)
+        episode = self.world.episode
+        x, y = episode.screen.centres[episode.target]
+        args = {"x": x * 1000 / WIDTH, "y": y * 1000 / HEIGHT}
+        if path == "sage":
+            server.respond(call=("delegate", {"query": f"click({args['x']}, {args['y']})"}))
+        else:
+            server.respond(call=("click", args))
+        await asyncio.wait_for(sending.wait(), 2)
+        assert episode.done
+
+    async def reply(self, call_id, result):
+        sending.set()
+        if error == "stalled":
+            await asyncio.Event().wait()
+        if path == "qwen-vad":
+            server.emit("error", error={"code": error, "message": "missing VAD backend"})
+        server.respond(call=("click", {"x": 0, "y": 0}))
+        await asyncio.sleep(0.05)
+        if error == "send_failed":
+            raise ConnectionError("broken reply")
+        replies.append((call_id, result))
+
+    monkeypatch.setattr(cli, "_FOLLOW_UPS", (1, 0))
+    monkeypatch.setattr(cli, "load_voice", lambda _: (_voice(), {}))
+    monkeypatch.setattr(cli, "reference_audio_data_url", lambda _: None)
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: server.connect(url))
+    monkeypatch.setattr(paths.DuplexClient, "send_function_call_output", reply)
+    monkeypatch.setattr(paths.DuplexPath, "_stream", stream)
+    if error == "server_vad_unavailable":
+        monkeypatch.setattr("vllm_omni.clients.duplex._MAX_BUFFERED_EVENTS", 3)
+    if error == "stalled":
+        monkeypatch.setattr(paths, "_TOOL_REPLY_TIMEOUT_S", 0.1, raising=False)
+    args = ["run", "--path", path, "--model", "m", "--output-dir", str(tmp_path), "--ref-audio", "mock"]
+    assert cli.main([*args, "--trials", "1", "--warmup", "0"]) == int(failure is not None)
+    trial = json.loads((tmp_path / "trial-0.json").read_text())
+    summary = json.loads((tmp_path / "result.json").read_text())["summary"]
+    assert summary["failed_trials"] == int(failure is not None)
+    if failure:
+        assert failure in trial["failure"]
+    if path == "qwen-vad":
+        assert summary["errors"] == 1
+    assert [r["outcome"] for r in trial["trace"] if r["kind"] == "click"] == ["hit"] * 3
+    assert replies == ([] if error in ("stalled", "send_failed") else [("cr1", "ok")])
+
+
+@pytest.mark.parametrize("code", ["server_vad_unavailable", "marker"])
+def test_qwen_records_close_error_once_without_extending_overlap(tmp_path, monkeypatch, code):
+    class Transport(_ScriptedServer):
+        async def send(self, raw):
+            if json.loads(raw)["type"] == "session.close":
+                self.emit("error", error={"code": code, "message": "close marker"})
+            await super().send(raw)
+
+    server = Transport()
+
+    async def stream(self, voice):
+        self.world.note("microphone_started")
+        _open_last_target(self.world)
+        episode = self.world.episode
+        episode.tick(episode.opportunities[-1].deadline)
+        assert episode.done
+
+    monkeypatch.setattr(cli, "_FOLLOW_UPS", (1, 0))
+    monkeypatch.setattr(cli, "load_voice", lambda _: (_voice(), {}))
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: server.connect(url))
+    monkeypatch.setattr(paths.DuplexPath, "_stream", stream)
+    args = ["run", "--path", "qwen-vad", "--model", "mock", "--output-dir", str(tmp_path)]
+    fatal = code == "server_vad_unavailable"
+    assert cli.main([*args, "--trials", "1", "--warmup", "0"]) == int(fatal)
+    summary = json.loads((tmp_path / "result.json").read_text())["summary"]
+    trace = json.loads((tmp_path / "trial-0.json").read_text())["trace"]
+    assert summary["errors"] == 1 and summary["failed_trials"] == int(fatal)
+    stops = [i for i, row in enumerate(trace) if row["kind"] == "session_stopping"]
+    errors = [i for i, row in enumerate(trace) if row.get("event", {}).get("type") == "error"]
+    assert len(stops) == len(errors) == 1 and stops[0] < errors[0]
 
 
 @pytest.mark.parametrize("path", ["sage", "native-tools"])
