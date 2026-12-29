@@ -19,6 +19,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "Mammothmoda2Qwen2_5_VLConfig": "vllm_omni.transformers_utils.configs.mammoth_moda2",
     "Mammothmoda2Qwen2_5_VLTextConfig": "vllm_omni.transformers_utils.configs.mammoth_moda2",
     "Mammothmoda2Qwen2_5_VLVisionConfig": "vllm_omni.transformers_utils.configs.mammoth_moda2",
+    "FishAtdConfig": "vllm_omni.transformers_utils.configs.fish_atd",
     "FishOmniConfig": "vllm_omni.transformers_utils.configs.fish_omni",
     "FishSpeechConfig": "vllm_omni.transformers_utils.configs.fish_speech",
     "FishSpeechSlowARConfig": "vllm_omni.transformers_utils.configs.fish_speech",
@@ -62,6 +63,7 @@ __all__ = [
     "Mammothmoda2Qwen2_5_VLConfig",
     "Mammothmoda2Qwen2_5_VLTextConfig",
     "Mammothmoda2Qwen2_5_VLVisionConfig",
+    "FishAtdConfig",
     "FishOmniConfig",
     "FishSpeechConfig",
     "FishSpeechSlowARConfig",
@@ -110,11 +112,21 @@ def __dir__():
 
 # Eagerly import all config modules so their AutoConfig.register() side-effects
 # run as soon as `vllm_omni.transformers_utils.configs` is imported.
+# vLLM added its own LFM3 config classes: `lfm3_audio` in 0.34 and `lfm3_omni`
+# in 0.35. In an Omni process the LFM3-Audio and LFM3-Omni architectures
+# resolve to the Omni models, which build their layers from the checkpoint's
+# modeling code and need the checkpoint's config classes, so vLLM's entries
+# are never the right ones here. This runs at import because the first
+# `get_config` call (pipeline resolution) comes before any model-load hook and
+# registers the class with AutoConfig for the rest of the process.
+from vllm.transformers_utils.config import _CONFIG_REGISTRY  # noqa: E402
+
 from vllm_omni.transformers_utils.configs import audio8_tts as _audio8_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import auk as _auk  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import chatterbox as _chatterbox  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import confucius4_tts as _confucius4_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import cosyvoice3 as _cosyvoice3  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import fish_atd as _fish_atd  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import fish_omni as _fish_omni  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import fish_speech as _fish_speech  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import glm_tts as _glm_tts  # noqa: F401, E402
@@ -134,3 +146,6 @@ from vllm_omni.transformers_utils.configs import vibevoice as _vibevoice  # noqa
 from vllm_omni.transformers_utils.configs import voxcpm2 as _voxcpm2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxtral_tts as _voxtral_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import yue2 as _yue2  # noqa: F401, E402
+
+for _model_type in ("lfm3_audio", "lfm3_omni"):
+    _CONFIG_REGISTRY.pop(_model_type, None)

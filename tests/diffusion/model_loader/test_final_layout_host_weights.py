@@ -1252,7 +1252,7 @@ def test_reduced_minimax_h3_satisfies_real_tensor_ownership_contract(
     monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _FakeH3Linear)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeH3Linear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeH3Linear)
-    monkeypatch.setattr(blocks, "Attention", _FakeH3Attention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeH3Attention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
     transformer = h3.MiniMaxH3DiTModel(_small_h3_config(), quant_config=None)

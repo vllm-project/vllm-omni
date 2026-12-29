@@ -7,26 +7,29 @@ Step-Audio2 is a two-stage model:
   - Stage 0 (Thinker): Audio understanding -> Text + Audio tokens
   - Stage 1 (Token2Wav): Audio tokens -> Waveform (24kHz)
 
-Usage examples:
-  # Start server first:
-  vllm serve stepfun-ai/Step-Audio-2-mini --omni --port 8092 \
-      --chat-template vllm_omni/transformers_utils/chat_templates/step_audio2.jinja \
-      --trust-remote-code \
-      --stage-overrides '{"0":{"enforce_eager":true},"1":{"enforce_eager":true}}'
+Recommended checkpoint per task (matching upstream Step-Audio2):
+  - ASR / S2TT / S2ST: stepfun-ai/Step-Audio-2-mini (step_audio_2.yaml + step_audio2.jinja)
+  - Verbatim TTS: stepfun-ai/Step-Audio-2-mini-Base via /v1/audio/speech (openai_speech_client.py)
+  - Deep-thinking speech dialogue: stepfun-ai/Step-Audio-2-mini-Think (step_audio_2_think.yaml + step_audio2.jinja)
 
-  # Audio to text (ASR)
+Usage examples:
+  # Audio to text (ASR, Step-Audio-2-mini)
   python openai_chat_completion_client.py --query-type audio_to_text
 
-  # Text to audio (TTS)
-  python openai_chat_completion_client.py --query-type text_to_audio --text "Hello world"
-
-  # Audio to audio (Voice conversion)
+  # Audio to audio (S2ST, Step-Audio-2-mini)
   python openai_chat_completion_client.py --query-type audio_to_audio --audio-path input.wav
+
+  # Two-pass deep-thinking speech dialogue (Step-Audio-2-mini-Think)
+  python openai_chat_completion_client.py --query-type think --audio-path input.wav
+
+  # Text to audio via Chat Completions (Step-Audio-2-mini; for verbatim TTS, prefer openai_speech_client.py with Base)
+  python openai_chat_completion_client.py --query-type text_to_audio --text "你好呀，我是你的AI助手，很高兴认识你！"
 """
 
 import base64
 import logging
 import os
+from urllib.parse import quote
 
 import requests
 from openai import OpenAI
@@ -37,6 +40,23 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 SEED = 42
+
+DEFAULT_MODELS = {
+    "audio_to_text": "stepfun-ai/Step-Audio-2-mini",
+    "text_to_audio": "stepfun-ai/Step-Audio-2-mini",
+    "audio_to_audio": "stepfun-ai/Step-Audio-2-mini",
+    "think": "stepfun-ai/Step-Audio-2-mini-Think",
+}
+
+DEFAULT_THINK_AUDIO_URL = "https://raw.githubusercontent.com/stepfun-ai/Step-Audio2/main/assets/" + quote(
+    "multi-turn-round1-听说荡口古镇从下个月开始取消门票了，你知道这事吗。.wav"
+)
+
+THINK_SYSTEM_PROMPT = (
+    "你的名字叫小跃，你是由阶跃星辰(StepFun)公司训练出来的语音大模型，"
+    "你能听见用户的声音特征并在思维过程中描述出来，"
+    "请激活深度思考模式，通过逐步分析、逻辑推理来解决用户的问题。"
+)
 
 
 def encode_base64_content_from_file(file_path: str) -> str:
@@ -105,14 +125,14 @@ def get_audio_to_text_query(
 def get_text_to_audio_query(
     text: str | None = None,
     custom_prompt: str | None = None,
-) -> dict:
+) -> list[dict]:
     """Build query for Text-to-Audio (TTS) mode.
 
     Returns a list of messages: user message + assistant message with <tts_start>.
     The assistant message triggers TTS mode and must be used with
     continue_final_message=True so the chat template does not append <|EOT|>.
     """
-    text_to_speak = text or "Hello, this is a test of Step Audio 2 text to speech."
+    text_to_speak = text or "你好呀，我是你的AI助手，很高兴认识你！"
 
     return [
         {
@@ -129,7 +149,7 @@ def get_text_to_audio_query(
 def get_audio_to_audio_query(
     audio_path: str | None = None,
     custom_prompt: str | None = None,
-) -> dict:
+) -> list[dict]:
     """Build query for Audio-to-Audio (S2ST) mode.
 
     Returns a list of messages: user message (with audio) + assistant message
@@ -151,12 +171,29 @@ def get_audio_to_audio_query(
     ]
 
 
+def get_think_query(
+    audio_path: str | None = None,
+    custom_prompt: str | None = None,
+) -> dict:
+    """Build one user turn for Step-Audio-2-mini-Think two-pass reasoning."""
+    audio_url = get_audio_url(audio_path or DEFAULT_THINK_AUDIO_URL)
+
+    return {
+        "role": "user",
+        "content": [
+            {"type": "audio_url", "audio_url": {"url": audio_url}},
+        ],
+    }
+
+
 def get_system_prompt(query_type: str, custom_prompt: str | None = None) -> dict:
     """Get system prompt based on query type."""
     if query_type == "audio_to_text":
         system_text = "请记录下你所听到的语音内容。"
     elif query_type == "text_to_audio":
         system_text = "以自然的语速读出下面的文字。"
+    elif query_type == "think":
+        system_text = THINK_SYSTEM_PROMPT
     else:  # audio_to_audio
         system_text = "You are an audio processing assistant. Listen and repeat the audio content."
 
@@ -170,7 +207,81 @@ QUERY_MAP = {
     "audio_to_text": get_audio_to_text_query,
     "text_to_audio": get_text_to_audio_query,
     "audio_to_audio": get_audio_to_audio_query,
+    "think": get_think_query,
 }
+
+
+def run_think_step_audio2(client: OpenAI, args, model_name: str, max_tokens: int) -> None:
+    """Run upstream two-pass reasoning + speech dialogue for Step-Audio-2-mini-Think.
+
+    Follows upstream ``think_test_vllm`` in ``examples-think.py``:
+      1. Pass 1: open ``<think>`` assistant turn, ``modalities=["text"]``, ``stop=["</think>"]``.
+      2. Pass 2: append ``think_text + "</think>\\n\\n<tts_start>"`` and synthesize speech
+         (stopping at ``<|EOT|>`` via the ``step_audio_2_think`` pipeline's
+         ``stop_token_ids=[151665]`` constraint).
+      3. Strip ``<think>...</think>`` from history before the next round.
+    """
+    audio_paths = [args.audio_path, *(args.extra_audio_paths or [])]
+    history: list[dict] = [get_system_prompt("think", args.prompt)]
+
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    for round_idx, audio_path in enumerate(audio_paths):
+        logger.info("Think round %d: sending Pass 1 (reasoning)...", round_idx)
+        history.append(get_think_query(audio_path=audio_path))
+        history.append({"role": "assistant", "content": "<think>"})
+
+        pass1 = client.chat.completions.create(
+            messages=history,
+            model=model_name,
+            temperature=0.7,
+            max_tokens=max_tokens,
+            seed=SEED,
+            stop=["</think>"],
+            extra_body={
+                "modalities": ["text"],
+                "continue_final_message": True,
+                "add_generation_prompt": False,
+            },
+        )
+        choice = pass1.choices[0]
+        stop_reason = getattr(choice, "stop_reason", None)
+        if choice.finish_reason != "stop" or stop_reason != "</think>":
+            raise RuntimeError(
+                f"Round {round_idx} reasoning did not reach </think>: "
+                f"finish_reason={choice.finish_reason!r}, stop_reason={stop_reason!r}"
+            )
+        think_text = choice.message.content or ""
+        logger.info("Round %d reasoning (<think>...): %s", round_idx, think_text)
+
+        logger.info("Think round %d: sending Pass 2 (spoken response)...", round_idx)
+        history[-1]["content"] += think_text + "</think>\n\n<tts_start>"
+        pass2 = client.chat.completions.create(
+            messages=history,
+            model=model_name,
+            temperature=0.7,
+            max_tokens=max_tokens,
+            seed=SEED,
+            extra_body={
+                "continue_final_message": True,
+                "add_generation_prompt": False,
+            },
+        )
+
+        msg = pass2.choices[0].message
+        if msg.content:
+            logger.info("Round %d text output: %s", round_idx, msg.content)
+        if msg.audio and msg.audio.data:
+            audio_file = os.path.join(args.output_dir, f"round_{round_idx}_audio.wav")
+            with open(audio_file, "wb") as f:
+                f.write(base64.b64decode(msg.audio.data))
+            logger.info("Round %d audio saved to: %s", round_idx, audio_file)
+        else:
+            logger.warning("Round %d received no audio output. Check server logs for details.", round_idx)
+
+        history[-1] = {"role": "assistant", "content": msg.content or ""}
+
+    logger.info("Done!")
 
 
 def run_step_audio2(args) -> None:
@@ -182,17 +293,33 @@ def run_step_audio2(args) -> None:
         base_url=args.api_base,
     )
 
-    model_name = args.model
+    model_name = args.model or DEFAULT_MODELS[args.query_type]
+    max_tokens = args.max_tokens if args.max_tokens is not None else (2048 if args.query_type == "think" else 1024)
+
+    logger.info("Query type: %s", args.query_type)
+    logger.info("Model: %s", model_name)
+
+    if args.query_type == "think":
+        run_think_step_audio2(client, args, model_name, max_tokens)
+        return
+
+    if args.query_type == "text_to_audio":
+        logger.info(
+            "Tip: for verbatim TTS matching upstream examples-base.py, prefer /v1/audio/speech "
+            "(openai_speech_client.py) with stepfun-ai/Step-Audio-2-mini-Base."
+        )
 
     # Sampling parameters for each stage
+    repetition_penalty = 1.1 if args.query_type != "audio_to_text" else 1.05
+
     thinker_sampling_params = {
         "temperature": 0.7,
         "top_p": 0.9,
         "top_k": -1,
-        "max_tokens": args.max_tokens,
+        "max_tokens": max_tokens,
         "seed": SEED,
         "detokenize": True,
-        "repetition_penalty": 1.1 if args.query_type != "audio_to_text" else 1.05,
+        "repetition_penalty": repetition_penalty,
     }
 
     token2wav_sampling_params = {
@@ -220,8 +347,6 @@ def run_step_audio2(args) -> None:
 
     system_message = get_system_prompt(args.query_type, args.prompt)
 
-    logger.info(f"Query type: {args.query_type}")
-    logger.info(f"Model: {model_name}")
     logger.info("Sending request to server...")
 
     # Build messages list.
@@ -259,12 +384,12 @@ def run_step_audio2(args) -> None:
             audio_file = os.path.join(args.output_dir, f"audio_{audio_count}.wav")
             with open(audio_file, "wb") as f:
                 f.write(audio_data)
-            logger.info(f"Audio saved to: {audio_file}")
+            logger.info("Audio saved to: %s", audio_file)
             audio_count += 1
 
         if choice.message.content:
             # Text response
-            logger.info(f"Text output: {choice.message.content}")
+            logger.info("Text output: %s", choice.message.content)
 
     if audio_count == 0 and args.query_type != "audio_to_text":
         logger.warning("No audio output received. Check server logs for details.")
@@ -281,7 +406,7 @@ def parse_args():
         type=str,
         default="audio_to_text",
         choices=QUERY_MAP.keys(),
-        help="Query type: audio_to_text (ASR), text_to_audio (TTS), audio_to_audio",
+        help="Query type: audio_to_text (ASR), text_to_audio (TTS), audio_to_audio (S2ST), think (2-pass reasoning)",
     )
     parser.add_argument(
         "--audio-path",
@@ -289,6 +414,13 @@ def parse_args():
         type=str,
         default=None,
         help="Path to input audio file (local path or URL)",
+    )
+    parser.add_argument(
+        "--extra-audio-paths",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Additional audio inputs for multi-turn think mode",
     )
     parser.add_argument(
         "--text",
@@ -308,8 +440,11 @@ def parse_args():
         "--model",
         "-m",
         type=str,
-        default="stepfun-ai/Step-Audio-2-mini",
-        help="Model name",
+        default=None,
+        help=(
+            "Model name. Defaults to stepfun-ai/Step-Audio-2-mini-Think for think, "
+            "or stepfun-ai/Step-Audio-2-mini otherwise."
+        ),
     )
     parser.add_argument(
         "--api-base",
@@ -320,8 +455,8 @@ def parse_args():
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=1024,
-        help="Maximum tokens for Thinker stage",
+        default=None,
+        help="Maximum tokens for Thinker stage (default: 2048 for think, 1024 otherwise)",
     )
     parser.add_argument(
         "--output-dir",

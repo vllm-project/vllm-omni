@@ -22,8 +22,6 @@ stages:
     trust_remote_code: true
     enable_prefix_caching: false
     devices: "0"
-    default_sampling_params:
-      seed: 52
 
 platforms:
   xpu:

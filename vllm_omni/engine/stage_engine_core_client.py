@@ -36,12 +36,23 @@ from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_client import StageClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.errors import OmniClientError
+from vllm_omni.utils.vllm_compat import resolve_collect_stats as _resolve_collect_stats
 
 if TYPE_CHECKING:
     from vllm.renderers import BaseRenderer
     from vllm.v1.engine import EngineCoreOutput
 
     from vllm_omni.inputs.data import OmniTokensPrompt
+
+    class _StageClientBase(StageClientBase, AsyncMPClient):
+        """Typing-only view of the mixin's cooperative MRO.
+
+        Both concrete clients place an ``AsyncMPClient`` after the mixin, so
+        the mixin may use its attributes and ``super()`` methods.
+        """
+
+else:
+    _StageClientBase = StageClientBase
 
 logger = init_logger(__name__)
 
@@ -76,7 +87,7 @@ def _default_process_engine_inputs(
     ]
 
 
-class StageEngineCoreClientBase(StageClientBase):
+class StageEngineCoreClientBase(_StageClientBase):
     """Shared stage-aware behavior for async EngineCore clients.
 
     The concrete transport/load-balancing behavior is supplied by the
@@ -97,7 +108,7 @@ class StageEngineCoreClientBase(StageClientBase):
     def make_async_mp_client(
         vllm_config: Any,
         executor_class: type,
-        log_stats: bool = False,
+        collect_stats: bool | None = None,
         metadata: StageMetadata | None = None,
         client_addresses: dict[str, str] | None = None,
         engine_manager: Any = None,
@@ -105,13 +116,39 @@ class StageEngineCoreClientBase(StageClientBase):
         client_count: int = 1,
         client_index: int = 0,
         renderer: BaseRenderer | None = None,
+        *,
+        log_stats: bool | None = None,
     ) -> StageEngineCoreClient | DPLBStageEngineCoreClient:
-        """Create the appropriate stage async client for the DP mode."""
+        """Create the appropriate stage async client for the DP mode.
+
+        ``collect_stats`` is upstream's name (vLLM 0.35) for Omni's ``log_stats``
+        flag and keeps upstream's third positional slot. ``log_stats`` remains a
+        keyword alias for Omni callers that were not ported yet; see
+        ``_resolve_collect_stats`` for the precedence, which is the same here and
+        in ``StageEngineCoreClientBase.__init__``.
+
+        Unlike upstream's ``EngineCoreClient.make_async_mp_client``, the fourth
+        positional parameter is ``metadata``, not ``client_addresses``; passing
+        the stage's addresses there is rejected rather than silently used as
+        stage metadata.
+        """
+        collect_stats = _resolve_collect_stats(
+            collect_stats,
+            log_stats,
+            owner="StageEngineCoreClientBase.make_async_mp_client",
+            default=False,
+        )
+        if metadata is not None and not hasattr(metadata, "stage_id"):
+            raise TypeError(
+                "make_async_mp_client() got "
+                f"{type(metadata).__name__} for 'metadata'; pass client_addresses by keyword "
+                "(this signature keeps 'metadata' in upstream's client_addresses slot)."
+            )
         parallel_config = vllm_config.parallel_config
         client_args = dict(
             vllm_config=vllm_config,
             executor_class=executor_class,
-            log_stats=log_stats,
+            collect_stats=collect_stats,
             metadata=metadata,
             client_addresses=client_addresses,
             engine_manager=engine_manager,
@@ -140,13 +177,13 @@ class StageEngineCoreClientBase(StageClientBase):
                     timeout = configured
         # Both concrete clients place an upstream MPClient after this mixin
         # in their MRO; StageClientBase itself has no process manager.
-        super().shutdown(timeout=timeout)  # type: ignore[misc]
+        super().shutdown(timeout=timeout)
 
     def __init__(
         self,
         vllm_config: Any,
         executor_class: type,
-        log_stats: bool = False,
+        collect_stats: bool | None = None,
         client_addresses: dict[str, str] | None = None,
         client_count: int = 1,
         client_index: int = 0,
@@ -155,6 +192,7 @@ class StageEngineCoreClientBase(StageClientBase):
         metadata: StageMetadata | None = None,
         engine_manager: Any = None,
         coordinator: Any = None,
+        log_stats: bool | None = None,
     ):
         """Create an async EngineCore client for a single stage.
 
@@ -165,7 +203,21 @@ class StageEngineCoreClientBase(StageClientBase):
 
         The subprocess lifecycle is owned by the engine manager attached to
         vLLM's background resources, not by this client directly.
+
+        ``collect_stats`` is upstream's name (vLLM 0.35) for Omni's ``log_stats``
+        flag and keeps upstream's third positional slot (matching
+        ``AsyncMPClient.__init__``, whose first seven positional parameters this
+        signature mirrors); ``log_stats`` stays a keyword-only alias for Omni
+        callers that were not ported yet, resolved with the same precedence as
+        in ``make_async_mp_client``.
         """
+        collect_stats = _resolve_collect_stats(
+            collect_stats,
+            log_stats,
+            owner=f"{type(self).__name__}.__init__",
+            default=False,
+        )
+
         # -------- Stage metadata (public fields used at runtime) --------
         self.replica_id = 0
         self._stage_shutdown_timeout = getattr(getattr(metadata, "runtime_cfg", None), "shutdown_timeout", None)
@@ -218,14 +270,14 @@ class StageEngineCoreClientBase(StageClientBase):
         )
 
         try:
-            # Concrete clients place AsyncMPClient next in the cooperative MRO;
-            # the mixin's declared base exposes only object.__init__ to mypy.
+            # Concrete clients place AsyncMPClient next in the cooperative MRO
+            # (declared to mypy through the typing-only ``_StageClientBase``).
             # vLLM v0.35 renamed the upstream parameter to ``collect_stats``;
-            # Omni's own ``log_stats`` name is translated at this call.
-            super().__init__(  # type: ignore[call-arg]
+            # Omni's legacy ``log_stats`` keyword is resolved above.
+            super().__init__(
                 vllm_config,
                 executor_class,
-                collect_stats=log_stats,
+                collect_stats=collect_stats,
                 client_addresses=client_addresses,
                 client_count=client_count,
                 client_index=client_index,
@@ -321,7 +373,7 @@ class StageEngineCoreClientBase(StageClientBase):
             if not address:
                 continue
             host = urlparse(address).hostname
-            if host in {None, "", "*", "0.0.0.0", "::"}:
+            if not host or host in {"*", "0.0.0.0", "::"}:
                 continue
             if _is_loopback_host(host):
                 detected = self._detect_local_ip()

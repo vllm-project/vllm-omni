@@ -233,7 +233,7 @@ def test_cuda_mxfp8_rejects_native_offline(mocker: MockerFixture, monkeypatch: p
         DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=True).get_quant_method(layer, "linear")
 
 
-@pytest.mark.parametrize("capability", [None, (9, 0), (12, 0)])
+@pytest.mark.parametrize("capability", [None, (9, 0), (8, 0)])
 def test_cuda_mxfp8_rejects_unsupported_device(monkeypatch: pytest.MonkeyPatch, capability):
     from vllm.platforms.interface import DeviceCapability
 
@@ -245,8 +245,20 @@ def test_cuda_mxfp8_rejects_unsupported_device(monkeypatch: pytest.MonkeyPatch, 
         "get_device_capability",
         lambda: DeviceCapability(*capability) if capability else None,
     )
-    with pytest.raises(NotImplementedError, match="SM100, SM103 or SM107"):
+    with pytest.raises(NotImplementedError, match="SM100, SM103, SM107, SM120 or SM121"):
         mxfp8_cuda.CUDAMxfp8OnlineLinearMethod()
+
+
+@pytest.mark.parametrize("capability", [(12, 0), (12, 1)])
+def test_cuda_mxfp8_accepts_sm12x(monkeypatch: pytest.MonkeyPatch, capability):
+    from vllm.platforms.interface import DeviceCapability
+
+    from vllm_omni.quantization import mxfp8_cuda
+
+    monkeypatch.setattr(mxfp8_cuda.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(mxfp8_cuda.current_platform, "get_device_capability", lambda: DeviceCapability(*capability))
+    monkeypatch.setattr(mxfp8_cuda.VllmMxfp8OnlineLinearMethod, "__init__", lambda self: None)
+    assert isinstance(mxfp8_cuda.CUDAMxfp8OnlineLinearMethod(), mxfp8_cuda.VllmMxfp8OnlineLinearMethod)
 
 
 def test_get_quant_method_ignored_layer(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
