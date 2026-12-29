@@ -1,13 +1,13 @@
 {
-  "status": "unselected",
-  "calibration_notes": "No accuracy floors have been selected. Calibrate direct 1024x1024 text-to-image on each device profile and 2048x2048 single-reference editing on H100 before enabling H3_IMAGE_CALIBRATE=0.",
+  "status": "selected",
+  "calibration_notes": "Per device and task, round the lowest observed SSIM down to 0.001 and PSNR down to 0.1 dB. See tests/e2e/online_serving/minimax_h3_image_ci.md for builds and measured values.",
   "t2i": {
-    "default": {"ssim": null, "psnr": null},
-    "H100": {"ssim": null, "psnr": null},
-    "A3": {"ssim": null, "psnr": null}
+    "H100": {"ssim": 0.975, "psnr": 29.2},
+    "A3": {"ssim": 0.988, "psnr": 34.5},
+    "gfx942": {"ssim": 0.982, "psnr": 31.1}
   },
   "edit": {
-    "default": {"ssim": null, "psnr": null},
-    "H100": {"ssim": null, "psnr": null}
+    "H100": {"ssim": 0.973, "psnr": 31.9},
+    "gfx942": {"ssim": 0.978, "psnr": 32.0}
   }
 }
