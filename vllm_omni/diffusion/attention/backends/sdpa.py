@@ -100,22 +100,19 @@ def _packed_flash_attention(
     """Attend all requests in one FlashAttention call, each over its own tokens.
 
     With ``num_splits=1``, a request gets the same bits whatever else is in the batch.
-    The valid tokens of all requests are packed to the front, and ``ends`` marks where
-    each request stops. The outputs of padded tokens are zero.
+    The padding comes before the valid tokens of a request and is a sequence of its
+    own, so no token has to move.
     """
     from torch.nn.attention.varlen import varlen_attn
 
-    batch, length, heads, dim = query.shape
-    query, key, value = (tensor.reshape(-1, heads, dim) for tensor in (query, key, value))
-    if valid is None:
-        valid = torch.ones(batch, length, dtype=torch.bool, device=query.device)
-    ends = torch.nn.functional.pad(valid.sum(1).cumsum(0), (1, 0)).int()
-    valid = valid.flatten()
-    position = torch.where(valid, valid.cumsum(0) - 1, ends[-1] + (~valid).cumsum(0) - 1)
-    query, key, value = (torch.empty_like(tensor).index_copy(0, position, tensor) for tensor in (query, key, value))
+    batch, length = query.shape[:2]
+    ends = torch.arange(0, (batch + 1) * length, length, device=query.device, dtype=torch.int32)
+    if valid is not None:
+        starts = ends[1:] - valid.sum(1, dtype=torch.int32)
+        ends = torch.cat((torch.stack((ends[:-1], starts), dim=1).flatten(), ends[-1:]))
+    query, key, value = (tensor.flatten(0, 1) for tensor in (query, key, value))
     output = varlen_attn(query, key, value, ends, ends, length, length, scale=scale, num_splits=1)
-    output = output.index_select(0, position).masked_fill(~valid[:, None, None], 0)
-    return output.view(batch, length, heads, dim)
+    return output.unflatten(0, (batch, length))
 
 
 if not hasattr(torch.ops.vllm_omni, "sdpa_gqa_attention"):
@@ -380,7 +377,7 @@ class SDPAImpl(AttentionImpl):
         is_padding = False
         if attn_metadata:
             attention_mask = _maybe_reshape_attn_mask(query, key, attn_metadata.attn_mask, mask_mode=mask_mode)
-            is_padding = attn_metadata.extra.get("attention_mask_mode") == "padding"
+            is_padding = attn_metadata.extra.get("attention_mask_mode") == "left_padding"
 
         can_pack = attention_mask is None or is_padding
         if is_batch_invariant() and can_pack and query.shape == key.shape and not self.causal:

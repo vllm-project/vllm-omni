@@ -29,12 +29,11 @@ def test_sdpa_row_is_bit_identical_alone_and_in_a_batch(monkeypatch, seq_len, nu
     shape = (3, 4, seq_len, num_heads, 128)
     query, key, value = torch.randn(shape, generator=generator, device="cuda").bfloat16().unbind(0)
     mask = torch.ones(4, seq_len, dtype=torch.bool, device="cuda")
-    mask[:3, 13 : 13 + padding] = False
-    metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "padding"}) if padding else None
+    mask[:3, :padding] = False
+    metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "left_padding"}) if padding else None
 
     batched = impl.forward_cuda(query, key, value, metadata)
 
-    assert not batched[~mask].any()
     for row, valid in enumerate(mask):
         alone = impl.forward_cuda(*(x[row : row + 1, valid] for x in (query, key, value)))
         assert torch.equal(batched[row : row + 1, valid], alone)
@@ -51,7 +50,7 @@ def test_sdpa_compiles_once_for_every_batch_size(monkeypatch):
         for batch_size in range(2, 12):
             query, key, value = torch.randn(3, batch_size, 32, 4, 64, device="cuda").bfloat16().unbind(0)
             mask = torch.ones(batch_size, 32, dtype=torch.bool, device="cuda")
-            mask[0, 3 : 3 + batch_size] = False
-            metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "padding"})
+            mask[0, :batch_size] = False
+            metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "left_padding"})
             assert torch.equal(compiled(query, key, value, metadata), impl.forward_cuda(query, key, value, metadata))
     assert counter.frame_count == 1

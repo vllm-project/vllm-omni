@@ -116,10 +116,29 @@ def tiny_transformer(monkeypatch):
     return model.eval(), config
 
 
+def test_text_padding_moves_to_the_front_with_its_rope_rows():
+    text = torch.tensor([[1, 2, 3], [4, 0, 0]])[..., None]
+    mask = torch.tensor([[1, 1, 1], [1, 0, 0]], dtype=torch.bool)
+    table = torch.arange(5).repeat(2)[:, None]
+
+    text, mask, table = qwen._move_text_padding_to_front(text, mask, table)
+
+    assert text[..., 0].tolist() == [[1, 2, 3], [0, 0, 4]]
+    assert mask.tolist() == [[True] * 3, [False, False, True]]
+    assert table[:, 0].tolist() == [0, 1, 2, 3, 4, 1, 2, 0, 3, 4]
+
+
 @pytest.mark.parametrize("enabled", [False, True])
-def test_transformer_marks_its_joint_mask_as_padding_when_enabled(tiny_transformer, monkeypatch, enabled):
-    """The attention backend packs a request's own tokens only when it knows the mask is padding."""
+def test_transformer_moves_and_labels_the_text_padding_when_enabled(tiny_transformer, monkeypatch, enabled):
+    """The attention backend packs a request's own tokens only when they are contiguous."""
     monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
+    monkeypatch.setattr(qwen, "_packed_qk_norm_rope_table", lambda *_args: torch.zeros(2 * 19, 16))
+    monkeypatch.setattr(qwen, "_fused_cuda_supported", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        qwen,
+        "fused_joint_qkv_norm_rope",
+        lambda *args: tuple(torch.cat((args[i], args[i + 3]), dim=1) for i in range(3)),
+    )
     model, config = tiny_transformer
     seen = []
 
@@ -138,8 +157,9 @@ def test_transformer_marks_its_joint_mask_as_padding_when_enabled(tiny_transform
             txt_seq_lens=[3, 1],
         )
 
-    mask = [[True] * 19, [True, False, False] + [True] * 16]
-    assert seen == [(mask, {"attention_mask_mode": "padding"} if enabled else {})] * 2
+    short_prompt = [False, False, True] if enabled else [True, False, False]
+    mask = [[True] * 19, short_prompt + [True] * 16]
+    assert seen == [(mask, {"attention_mask_mode": "left_padding"} if enabled else {})] * 2
 
 
 @pytest.mark.parametrize("enabled", [False, True])

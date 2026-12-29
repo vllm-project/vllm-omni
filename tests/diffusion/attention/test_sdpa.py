@@ -189,22 +189,22 @@ def test_packed_flash_attention_matches_each_request_alone(monkeypatch, padded):
     query, key, value = torch.randn(3, 3, 9, 2, 8).unbind(0)
     mask = torch.ones(3, 9, dtype=torch.bool)
     if padded:
-        mask[1, 2:5] = False
-        mask[2, 4:5] = False
+        mask[1, :3] = False
+        mask[2, :1] = False
 
     output = sdpa_backend._packed_flash_attention(query, key, value, mask if padded else None, 8**-0.5)
 
-    assert calls == [([0, 9, 15, 23] if padded else [0, 9, 18, 27], 1)]
+    assert calls == [([0, 0, 9, 12, 18, 19, 27] if padded else [0, 9, 18, 27], 1)]
     for row, valid in enumerate(mask):
         q, k, v = (tensor[row, valid].transpose(0, 1) for tensor in (query, key, value))
         alone = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=8**-0.5)
         torch.testing.assert_close(output[row, valid], alone.transpose(0, 1))
-        assert not output[row, ~valid].any()
 
 
 @pytest.mark.parametrize(
     "case",
     [
+        "left_padding",
         "padding",
         "no_mask",
         "switch_off",
@@ -213,7 +213,7 @@ def test_packed_flash_attention_matches_each_request_alone(monkeypatch, padded):
         "unlabelled_mask",
     ],
 )
-def test_sdpa_packs_only_padded_self_attention_with_the_switch_on(monkeypatch, mocker, case):
+def test_sdpa_packs_only_left_padded_self_attention_with_the_switch_on(monkeypatch, mocker, case):
     monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", case != "switch_off")
     packed = mocker.patch.object(sdpa_backend, "_packed_flash_attention", side_effect=lambda query, *_: query)
     mocker.patch.object(sdpa_backend, "_sdpa_attention", side_effect=lambda query, *_: query)
@@ -223,14 +223,16 @@ def test_sdpa_packs_only_padded_self_attention_with_the_switch_on(monkeypatch, m
         query = torch.empty(2, 6, 2, 8, dtype=torch.bfloat16, device="cuda")
         key = query[:, :, :1] if case == "gqa" else query
         mask = torch.ones(2, 6, dtype=torch.bool, device="cuda")
-        metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "padding"})
+        metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "left_padding"})
         if case == "no_mask":
             metadata = None
         elif case == "unlabelled_mask":
             metadata = AttentionMetadata(attn_mask=mask)
+        elif case == "padding":
+            metadata = AttentionMetadata(attn_mask=mask, extra={"attention_mask_mode": "padding"})
         impl.forward_cuda(query, key, key, metadata)
 
-    assert packed.called is (case in ("padding", "no_mask"))
+    assert packed.called is (case in ("left_padding", "no_mask"))
 
 
 @pytest.mark.parametrize("enabled,path", [(False, "sdpa_equal_heads"), (True, "sdpa_unverified")])

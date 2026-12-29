@@ -124,6 +124,20 @@ def _packed_qk_norm_rope_table(
     )
 
 
+def _move_text_padding_to_front(
+    text: torch.Tensor, mask: torch.Tensor, table: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Move each row's padding before its prompt, so that prompt and image are contiguous.
+
+    The text-first RoPE ``table`` moves along, so every token keeps its position.
+    """
+    order = mask.int().argsort(dim=1, stable=True)
+    rows = torch.arange(len(order), device=order.device)[:, None]
+    text_table, image_table = table.unflatten(0, (len(order), -1)).tensor_split((order.shape[1],), dim=1)
+    table = torch.cat((text_table[rows, order], image_table), dim=1).flatten(0, 1)
+    return text[rows, order], mask[rows, order], table
+
+
 def _tensor_version(tensor: torch.Tensor) -> int | None:
     try:
         return tensor._version
@@ -1081,7 +1095,7 @@ class QwenImageCrossAttention(nn.Module):
                         )
                     )
                 joint_mask = torch.cat(mask_list, dim=1) if len(mask_list) > 1 else mask_list[0]
-                extra = {"attention_mask_mode": "padding"} if is_batch_invariant() else {}
+                extra = {"attention_mask_mode": "left_padding"} if is_batch_invariant() and use_fused_joint else {}
                 attn_metadata = AttentionMetadata(attn_mask=joint_mask, extra=extra)
 
             joint_hidden_states = self.attn(joint_query, joint_key, joint_value, attn_metadata)
@@ -1535,7 +1549,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
                     zero_cond_t=zero_cond_t,
                     quant_config=quant_config,
                     prefix=f"transformer_blocks.{i}",
-                    reference_eager=od_config.enforce_eager and od_config.dtype == torch.bfloat16,
+                    reference_eager=od_config.enforce_eager
+                    and od_config.dtype == torch.bfloat16
+                    and not is_batch_invariant(),
                     reference_layered=reference_layered,
                 )
                 for i in range(num_layers)
@@ -1742,6 +1758,10 @@ class QwenImageTransformer2DModel(CachedTransformer):
         if not self.reference_precision:
             qk_norm_rope_table = _packed_qk_norm_rope_table(
                 image_rotary_emb[0], image_rotary_emb[1], hidden_states.shape[0], hidden_states.dtype
+            )
+        if is_batch_invariant() and qk_norm_rope_table is not None and encoder_hidden_states_mask is not None:
+            encoder_hidden_states, encoder_hidden_states_mask, qk_norm_rope_table = _move_text_padding_to_front(
+                encoder_hidden_states, encoder_hidden_states_mask, qk_norm_rope_table
             )
         if qk_norm_rope_table is not None:
             attention_kwargs = {**(attention_kwargs or {}), QK_NORM_ROPE_TABLE_KEY: qk_norm_rope_table}
