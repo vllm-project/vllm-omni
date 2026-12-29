@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import sys
 from types import ModuleType
 from unittest.mock import Mock
@@ -19,6 +21,7 @@ from vllm_omni.diffusion.models.magi2.turbo_vae import (
     _ResNetBlock3d,
     _RMSNorm,
     _temporal_chunk_sizes,
+    _TurboDecoder3d,
     extract_turbo_decoder_state_dict,
     turbo_unpatchify,
 )
@@ -183,7 +186,7 @@ def test_causal_conv3d_temporal_chunking_matches_unchunked(monkeypatch, kernel_s
     assert calls >= 1
 
 
-def test_causal_conv3d_chunking_skips_grad_pointwise_and_strided(monkeypatch):
+def test_causal_conv3d_chunking_skips_grad_compile_pointwise_and_strided(monkeypatch):
     conv_k1 = _CausalConv3d(4, 4, kernel_size=1).eval()
     conv_s2 = _CausalConv3d(4, 4, kernel_size=3, stride=(2, 1, 1)).eval()
     conv_k3 = _CausalConv3d(4, 4, kernel_size=3).eval()
@@ -194,6 +197,12 @@ def test_causal_conv3d_chunking_skips_grad_pointwise_and_strided(monkeypatch):
     with torch.inference_mode():
         assert conv_k1(x, max_slice_bytes=1).shape == (1, 4, 5, 3, 3)
         assert conv_s2(x, max_slice_bytes=1).shape == (1, 4, 3, 3, 3)
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert conv_k3(x, max_slice_bytes=1).shape == (1, 4, 5, 3, 3)
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            conv_k3, "_forward_temporal_chunks", Mock(side_effect=AssertionError("unexpected chunking"))
+        )
     with torch.enable_grad():
         out = conv_k3(x, max_slice_bytes=1)
         out.sum().backward()
@@ -202,7 +211,7 @@ def test_causal_conv3d_chunking_skips_grad_pointwise_and_strided(monkeypatch):
 
 @pytest.mark.parametrize(("in_ch", "out_ch"), [(4, 4), (4, 6)])
 @pytest.mark.parametrize("modified", [False, True])
-def test_resnet_block3d_preserves_input_and_supports_autograd(in_ch, out_ch, modified):
+def test_resnet_block3d_preserves_input_and_supports_autograd(monkeypatch, in_ch, out_ch, modified):
     torch.manual_seed(0)
     block = _ResNetBlock3d(in_ch, out_ch, is_upsampler_modified=modified).eval()
     x = torch.randn(1, in_ch, 4, 3, 3)
@@ -212,9 +221,82 @@ def test_resnet_block3d_preserves_input_and_supports_autograd(in_ch, out_ch, mod
         out_inf = block(x)
     assert torch.equal(x, x_orig)
 
+    with torch.inference_mode():
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        out_compile = block(x)
+    torch.testing.assert_close(out_compile, out_inf, rtol=0, atol=0)
+    monkeypatch.undo()
+
     x_grad = x_orig.clone().requires_grad_(True)
     with torch.enable_grad():
         out_grad = block(x_grad)
         out_grad.sum().backward()
     torch.testing.assert_close(out_inf, out_grad.detach(), rtol=1e-5, atol=1e-5)
     assert x_grad.grad is not None
+
+
+def _available_test_devices() -> list[str]:
+    devices = ["cpu"]
+    if importlib.util.find_spec("torch_npu") is not None:
+        importlib.import_module("torch_npu")
+    if torch.accelerator.is_available():
+        acc = torch.accelerator.current_accelerator()
+        if acc is not None:
+            devices.append(acc.type)
+    return devices
+
+
+@pytest.mark.parametrize("device_type", _available_test_devices())
+def test_turbo_decoder_tile_path_bf16_forced_conv3d_chunking(monkeypatch, device_type):
+    torch.manual_seed(0)
+    device = torch.device(device_type)
+    dtype = torch.bfloat16
+
+    tiny_decoder = (
+        _TurboDecoder3d(
+            latent_channels=4,
+            out_channels=3,
+            block_out_channels=(4, 8),
+            layers_per_block=(1, 1, 1),
+            spatio_temporal_scaling=(False, True),
+            spatio_only=(False, False),
+            patch_size=2,
+            decoder_causal=False,
+            use_unpatchify=True,
+        )
+        .to(device=device, dtype=dtype)
+        .eval()
+    )
+
+    decoder = object.__new__(Magi2TurboVAEDecoder)
+    nn.Module.__init__(decoder)
+    decoder.z_dim = 4
+    decoder.first_chunk_size = 3
+    decoder.step_size = 2
+    decoder.temporal_compression_ratio = 2
+    decoder.decoder = tiny_decoder
+    decoder.use_tiling = False
+    decoder.register_buffer("latent_mean", torch.zeros(4, dtype=torch.float32, device=device), persistent=False)
+    decoder.register_buffer("latent_std", torch.ones(4, dtype=torch.float32, device=device), persistent=False)
+    decoder.register_buffer("latent_inv_std", None, persistent=False)
+
+    latent = torch.randn(1, 4, 5, 4, 4, device=device, dtype=dtype)
+    orig_forward = _CausalConv3d.forward
+    chunk_calls = 0
+    orig_chunk_fn = _CausalConv3d._forward_temporal_chunks
+
+    def spy_chunk(self, x, temporal_pad, chunk_sizes):
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return orig_chunk_fn(self, x, temporal_pad, chunk_sizes)
+
+    monkeypatch.setattr(_CausalConv3d, "_forward_temporal_chunks", spy_chunk)
+    with torch.inference_mode():
+        monkeypatch.setattr(_CausalConv3d, "forward", lambda self, inp: orig_forward(self, inp, max_slice_bytes=0))
+        expected = decoder.decode(latent)
+        assert chunk_calls == 0
+
+        monkeypatch.setattr(_CausalConv3d, "forward", lambda self, inp: orig_forward(self, inp, max_slice_bytes=1))
+        actual = decoder.decode(latent)
+        assert chunk_calls > 0
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
