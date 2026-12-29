@@ -31,6 +31,7 @@ from vllm.sampling_params import RequestOutputKind
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.resolver import resolve_omni_config
+from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.engine.omni_engine_base import _derive_supported_tasks
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import media_input
@@ -974,15 +975,23 @@ def test_multistage_generate_makes_x_request_id_safe_for_stage_transfer(async_om
         headers={"X-Request-Id": header},
     )
     assert response.status_code == 200
-    assert async_omni_test_client.app.state.engine_client.captured_request_id == expected
+    request_id = async_omni_test_client.app.state.engine_client.captured_request_id
+    assert request_id == expected
+
+    connector = SharedMemoryConnector({})
+    key = f"omni_0_to_1_kv_cache_{AsyncOmni._get_unique_request_id(request_id)}"
+    ok, size, metadata = connector.put("0", "1", key, {"step": 1})
+    assert ok
+    assert connector.get("0", "1", key, metadata) == ({"step": 1}, size)
 
 
-def test_multistage_generate_without_x_request_id_uses_random_id(async_omni_test_client):
-    """Without the header, two requests still get distinct ``img_gen-`` ids."""
+@pytest.mark.parametrize("headers", [None, {"X-Request-Id": ""}])
+def test_multistage_generate_without_x_request_id_uses_random_id(async_omni_test_client, headers):
+    """Without a header value, two requests still get distinct ``img_gen-`` ids."""
     engine = async_omni_test_client.app.state.engine_client
     request_ids = []
     for _ in range(2):
-        response = async_omni_test_client.post("/v1/images/generations", json={"prompt": "a cat"})
+        response = async_omni_test_client.post("/v1/images/generations", json={"prompt": "a cat"}, headers=headers)
         assert response.status_code == 200
         request_ids.append(engine.captured_request_id)
 

@@ -200,6 +200,12 @@ _IMAGE_REQUEST_LOG_FIELDS = (
 _DEFAULT_PROMPT_LOG_LEN = 200
 
 
+def _truncate_prompt_for_log(prompt: str, log_prefix: str, max_log_len: int | None) -> str:
+    """Cut the prompt so that it fits ``max_log_len`` (200 when unset) together with the log prefix."""
+    cap = max_log_len if isinstance(max_log_len, int) else _DEFAULT_PROMPT_LOG_LEN
+    return prompt[: max(cap - len(log_prefix), 0)]
+
+
 def _is_loggable_number(value: Any) -> bool:
     """Return True for an int within int64 range or a float (bools excluded)."""
     if isinstance(value, bool):
@@ -4011,10 +4017,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if not logger.isEnabledFor(level):
             return
         if request_logger is not None:
-            max_log_len = request_logger.max_log_len
-            cap = max_log_len if isinstance(max_log_len, int) else _DEFAULT_PROMPT_LOG_LEN
-            base_len = len(f"Request {request_id} details: prompt: ")
-            logger.debug("Request %s details: prompt: %r.", request_id, prompt[: max(cap - base_len, 0)])
+            log_prefix = f"Request {request_id} details: prompt: "
+            text = _truncate_prompt_for_log(prompt, log_prefix, request_logger.max_log_len)
+            logger.debug("Request %s details: prompt: %r.", request_id, text)
         params = [
             {name: value for name in _IMAGE_REQUEST_LOG_FIELDS if _is_loggable_number(value := getattr(sp, name, None))}
             for sp in sampling_params_list
@@ -4350,10 +4355,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             )
             _rl = getattr(self, "request_logger", None)
             if _rl:
-                base_len = len(f"Diffusion chat request {request_id}: prompt=")
-                raw_max = getattr(_rl, "max_log_len", None)
-                cap = raw_max if isinstance(raw_max, int) else 200
-                text = prompt[: max(cap - base_len, 0)]
+                log_prefix = f"Diffusion chat request {request_id}: prompt="
+                text = _truncate_prompt_for_log(prompt, log_prefix, getattr(_rl, "max_log_len", None))
                 logger.debug("Diffusion chat request %s: prompt=%r", request_id, text)
 
             # Decode reference images if provided
