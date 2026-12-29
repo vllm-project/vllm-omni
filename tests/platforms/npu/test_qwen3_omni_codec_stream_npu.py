@@ -113,6 +113,32 @@ class _FakeNPUGraph:
             raise self.reset_error
 
 
+class _FakeNPUGraphContext:
+    def __init__(self, npu_mod: "_FakeNPUModule", graph: _FakeNPUGraph, *, stream, pool):
+        self._npu = npu_mod
+        self._graph = graph
+        self._stream = stream
+        self._pool = pool
+        self._prev_stream: _FakeStream | None = None
+
+    def __enter__(self) -> None:
+        self._npu.graph_calls.append({"graph": self._graph, "stream": self._stream, "pool": self._pool})
+        self._prev_stream = self._npu._current_stream
+        if self._stream is not None:
+            self._npu._current_stream = self._stream
+        if self._npu.graph_enter_hook is not None:
+            self._npu.graph_enter_hook(len(self._npu.graph_calls))
+        self._npu.in_capture = True
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        del exc_type, exc_val, exc_tb
+        self._npu.in_capture = False
+        if self._npu.graph_exit_hook is not None:
+            self._npu.graph_exit_hook(len(self._npu.graph_calls))
+        if self._prev_stream is not None:
+            self._npu._current_stream = self._prev_stream
+
+
 class _FakeNPUModule:
     def __init__(self):
         self.config = _FakeNPUConfig()
@@ -121,12 +147,15 @@ class _FakeNPUModule:
         self.empty_cache_calls = 0
         self.pool = object()
         self.default_stream = _FakeStream("npu:0")
+        self._current_stream = self.default_stream
         self.created_streams: list[_FakeStream] = []
         self.created_graphs: list[_FakeNPUGraph] = []
         self.graph_calls: list[dict[str, object]] = []
         self.sync_calls = 0
         self.in_capture = False
         self.sync_hook: Callable[[int], None] | None = None
+        self.graph_enter_hook: Callable[[int], None] | None = None
+        self.graph_exit_hook: Callable[[int], None] | None = None
 
     def set_compile_mode(self, *, jit_compile: bool) -> None:
         self.compile_modes.append(jit_compile)
@@ -148,11 +177,16 @@ class _FakeNPUModule:
         return stream
 
     def current_stream(self):
-        return self.default_stream
+        return self._current_stream
 
     @contextmanager
-    def stream(self, _stream):
-        yield
+    def stream(self, target_stream):
+        prev = self._current_stream
+        self._current_stream = target_stream
+        try:
+            yield
+        finally:
+            self._current_stream = prev
 
     def synchronize(self) -> None:
         self.sync_calls += 1
@@ -164,14 +198,8 @@ class _FakeNPUModule:
         self.created_graphs.append(graph)
         return graph
 
-    @contextmanager
     def graph(self, graph, *, stream=None, pool=None):
-        self.graph_calls.append({"graph": graph, "stream": stream, "pool": pool})
-        self.in_capture = True
-        try:
-            yield
-        finally:
-            self.in_capture = False
+        return _FakeNPUGraphContext(self, graph, stream=stream, pool=pool)
 
 
 @pytest.mark.core_model
@@ -369,6 +397,53 @@ def test_codec_stream_warmup_resets_active_graph_on_capture_failure(monkeypatch,
     expected_msg = "boom inside capture" if failure_point == "in_capture" else "boom on post-capture sync"
     with pytest.raises(RuntimeError, match=expected_msg):
         stream.warmup(model, [1])
+    assert not stream.graphs
+    assert not stream.tables
+    assert len(fake_npu.created_graphs) == 2
+    assert fake_npu.created_graphs[0].reset_calls == 1
+    assert fake_npu.created_graphs[1].reset_calls == 1
+    assert fake_npu.current_stream() is fake_npu.default_stream
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("failure_point", ["graph_enter", "graph_exit"])
+def test_codec_stream_warmup_restores_caller_stream_on_graph_context_failure(monkeypatch, failure_point):
+    from vllm_omni.model_executor.models.qwen3_omni import codec_stream
+    from vllm_omni.platforms.npu.models import code2wav_graph
+
+    fake_npu = _FakeNPUModule()
+    monkeypatch.delenv("ASCEND_LAUNCH_BLOCKING", raising=False)
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(code2wav_graph, "prepare_code2wav_graph_runtime", Mock())
+    real_zeros = torch.zeros
+    real_arange = torch.arange
+    monkeypatch.setattr(codec_stream.torch, "zeros", lambda *a, device=None, **kw: real_zeros(*a, **kw))
+    monkeypatch.setattr(codec_stream.torch, "arange", lambda *a, device=None, **kw: real_arange(*a, **kw))
+
+    def fail_on_second_graph(call_count: int) -> None:
+        if call_count == 2:
+            raise RuntimeError(f"boom on {failure_point}")
+
+    if failure_point == "graph_enter":
+        fake_npu.graph_enter_hook = fail_on_second_graph
+    else:
+        fake_npu.graph_exit_hook = fail_on_second_graph
+
+    stream = CodecStream(capacity=2, first=4, steady=5)
+    monkeypatch.setattr(stream, "decode", lambda _model, codes, _slots, _starts, _cold: codes.float())
+    model = _FakeCodecModel(
+        code_offset=_FakeCodeOffset(device=_FakeDevice("npu")),
+        config=_FakeCodecConfig(num_quantizers=2),
+    )
+
+    with pytest.raises(RuntimeError, match=f"boom on {failure_point}"):
+        stream.warmup(model, [1])
+
+    capture_stream = fake_npu.created_streams[0]
+    assert fake_npu.current_stream() is fake_npu.default_stream
+    assert capture_stream not in capture_stream.waited
+    assert fake_npu.default_stream.waited == [capture_stream] * 4
     assert not stream.graphs
     assert not stream.tables
     assert len(fake_npu.created_graphs) == 2

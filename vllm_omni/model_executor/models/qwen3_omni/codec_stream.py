@@ -266,7 +266,10 @@ class CodecStream:
                         graph = npu.NPUGraph()
                         active_graph = graph
                         try:
-                            with npu.graph(graph, stream=capture_stream, pool=pool):
+                            with (
+                                npu.stream(capture_stream),
+                                npu.graph(graph, stream=capture_stream, pool=pool),
+                            ):
                                 out = self.decode(model, codes, slots, starts, cold)
                         finally:
                             npu.current_stream().wait_stream(capture_stream)
