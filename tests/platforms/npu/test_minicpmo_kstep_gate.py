@@ -159,13 +159,14 @@ def test_static_shape_backend_blocks_talker_fused_frame_without_tnd_pse_shift():
 
     impl = object.__new__(OmniStaticShapeAttentionBackendImpl)
     impl._omni_capacity = 4096
-    impl.use_bnsd_kv_cache = False
+    cache_config = Mock(kv_cache_layout="LBNHC")
+    impl.vllm_config = Mock(cache_config=cache_config)
     assert impl.supports_tnd_pse_shift is True
 
-    impl.use_bnsd_kv_cache = True
+    cache_config.kv_cache_layout = "LBHNC"
     assert impl.supports_tnd_pse_shift is False
 
-    impl.use_bnsd_kv_cache = False
+    cache_config.kv_cache_layout = "LBNHC"
     impl._omni_capacity = 0
     assert impl.supports_tnd_pse_shift is False
 
