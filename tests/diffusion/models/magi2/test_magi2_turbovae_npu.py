@@ -46,7 +46,9 @@ def test_wan_upsample_npu_bit_exact(mode, dtype, shape, non_contiguous):
 
 
 @torch.inference_mode()
-def test_wan_upsample_npu_non_nearest_keeps_fp32_path(monkeypatch):
+def test_wan_upsample_npu_guards_keep_fp32_path(monkeypatch):
+    from vllm_omni.platforms import npu as npu_platform
+
     seen_dtypes: list[torch.dtype] = []
     orig_forward = nn.Upsample.forward
 
@@ -61,11 +63,25 @@ def test_wan_upsample_npu_non_nearest_keeps_fp32_path(monkeypatch):
     up_bilinear = turbo_vae._WanUpsample(scale_factor=(2.0, 2.0), mode="bilinear")
     _ = up_nearest(x)
     _ = up_bilinear(x)
-    assert seen_dtypes == [torch.bfloat16, torch.float32]
+    with monkeypatch.context() as patch:
+        patch.setattr(npu_platform, "is_a5", lambda *_a, **_kw: False)
+        _ = up_nearest(x)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.compiler, "is_compiling", lambda: True)
+        _ = up_nearest(x)
+    with torch.enable_grad():
+        _ = up_nearest(x)
+
+    expected_first = torch.bfloat16 if npu_platform.is_a5(x.device) else torch.float32
+    assert seen_dtypes == [expected_first, torch.float32, torch.float32, torch.float32, torch.float32]
 
 
 @torch.inference_mode()
 def test_wan_upsample_npu_bounds_peak_memory():
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        pytest.skip("Direct BF16 nearest-exact upsampling is scoped to Ascend A5")
     up = turbo_vae._WanUpsample(scale_factor=(2.0, 2.0), mode="nearest-exact")
     x = torch.randn((16, 128, 180, 320), device="npu", dtype=torch.bfloat16)
 

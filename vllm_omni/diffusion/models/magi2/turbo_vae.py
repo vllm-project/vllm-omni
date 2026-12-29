@@ -284,10 +284,15 @@ class _WanUpsample(nn.Upsample):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             x.device.type == "npu"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
             and self.mode in ("nearest", "nearest-exact")
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
-            return super().forward(x)
+            from vllm_omni.platforms.npu import is_a5
+
+            if is_a5(x.device):
+                return super().forward(x)
         return super().forward(x.float()).type_as(x)
 
 
