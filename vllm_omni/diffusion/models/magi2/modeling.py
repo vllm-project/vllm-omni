@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
     from vllm_omni.diffusion.data import DiffusionParallelConfig
 
+    from .layers.cuda.nvfp4_stream import NVFP4Stream
     from .layers.musa.offline_int4 import Magi2Int4Checkpoint
 
 
@@ -892,6 +893,18 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router.weight = nn.Parameter(torch.empty(self.router_rows, self.d_head, dtype=torch.float32))
         self.router.register_buffer("expert_bias", torch.zeros(self.router_rows, dtype=torch.float32))
         self.online_fp8 = config.online_fp8
+        self.online_mxfp8 = config.online_mxfp8
+        self.nvfp4_stream: NVFP4Stream | None = None
+        if config.stream_nvfp4:
+            if (self.local_heads, self.num_heads, self.num_experts, self.d_head, self.d_expert) != (
+                16,
+                16,
+                256,
+                512,
+                2048,
+            ):
+                raise ValueError("Streamed MAGI-2 NVFP4 requires all 16 heads on one device")
+            return
         dtype = (
             torch.float8_e4m3fn
             if (self.online_fp8 or config.online_mxfp8 or config.offline_fp8_block128)
@@ -915,7 +928,6 @@ class Magi2MultiHeadMoE(nn.Module):
             from .layers.musa.offline_fp8 import setup_offline_expert_scales
 
             setup_offline_expert_scales(self, sharded=self.ep_group.world_size > 1 or tp.world_size > 1)
-        self.online_mxfp8 = config.online_mxfp8
         self._xpu_moe = None
         if self.ep_group.world_size > 1 or tp.world_size > 1:
             self.W_gate_up.mmap_weight_transform = self._slice_expert_bank
@@ -974,6 +986,10 @@ class Magi2MultiHeadMoE(nn.Module):
         return gate_up[:f].t(), gate_up[f:].t(), down.t()
 
     def _local_experts(self, x: torch.Tensor) -> torch.Tensor:
+        if self.nvfp4_stream is not None:
+            if not _optimized_kernels_enabled(x):
+                raise RuntimeError("Streamed MAGI-2 NVFP4 requires non-deterministic eager CUDA execution")
+            return self.nvfp4_stream.forward(self.stream_layer, self, x)
         if self.flashinfer is not None:
             if not _optimized_kernels_enabled(x):
                 raise RuntimeError("FlashInfer MAGI-2 experts require non-deterministic eager CUDA execution")
@@ -1520,6 +1536,7 @@ class Magi2Transformer(nn.Module):
     """Native MAGI-2 DiT with the released checkpoint hierarchy."""
 
     int4_checkpoint: Magi2Int4Checkpoint | None = None
+    nvfp4_stream: NVFP4Stream | None = None
 
     def __init__(
         self, config: Magi2Config | None = None, *, parallel_config: DiffusionParallelConfig | None = None
@@ -1747,6 +1764,8 @@ class Magi2Transformer(nn.Module):
         missing = set(targets) - loaded
         if missing:
             raise ValueError(f"MAGI-2 checkpoint is missing {len(missing)} weights: {sorted(missing)[:8]}")
+        if self.nvfp4_stream is not None and self.nvfp4_stream.config.preload:
+            self.nvfp4_stream.preload()
         return loaded
 
 

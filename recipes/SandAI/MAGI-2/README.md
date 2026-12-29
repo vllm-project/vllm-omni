@@ -8,6 +8,10 @@ For `sand-ai/MAGI-2-preview`, use the [Preview guides](../MAGI-2-preview/README.
 
 ## Choose a server configuration
 
+For [single-GPU NVFP4 streaming](MAGI-2-single-GPU.md), see the
+[RTX 5090](MAGI-2-RTX-5090.md) or
+[RTX PRO 6000](MAGI-2-RTX-PRO-6000.md#single-gpu-nvfp4-streaming) settings.
+
 | Platform | Start here |
 | --- | --- |
 | NVIDIA | [Recommended setup and Docker](MAGI-2-CUDA.md#recommended-setup) · [H100](MAGI-2-H100.md) · [H200](MAGI-2-H200.md) · [B200](MAGI-2-B200.md) · [B300](MAGI-2-B300.md) · [RTX PRO 6000](MAGI-2-RTX-PRO-6000.md) |
