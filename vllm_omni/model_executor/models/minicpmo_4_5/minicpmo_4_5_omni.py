@@ -744,12 +744,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             external_encoder = getattr(self.thinker, "uses_encoder_engine", False) is True
             if external_encoder:
                 self.create_omni_model_state = self._create_encoder_model_state
+            prefetch_enabled = getattr(
+                helper,
+                "vision_cpu_prefetch_enabled",
+                bool(getattr(helper, "_vision_prefetch_workers", 0)),
+            )
             if (
                 self._colocated_npu_duplex
                 or self._duplex_early_cpu_preprocessing
                 or external_encoder
-                or helper.vision_cpu_prefetch_enabled
-            ) and helper.vision_cpu_prefetch_enabled:
+                or (not current_omni_platform.is_npu())
+            ) and prefetch_enabled:
                 self.early_input_prefetch = helper.prefetch_vision_cpu
             if external_encoder and getattr(helper, "pipelines_audio", False) is True:
                 self.input_ready = helper.input_ready

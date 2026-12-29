@@ -213,7 +213,7 @@ def test_recv_poll_timeout_respects_connector_get_sleep_s() -> None:
 
     from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_payload_transport as transport_mod
 
-    mixin = object.__new__(transport_mod.OmniConnectorPayloadTransport)
+    mixin = object.__new__(transport_mod._OmniConnectorPayloadTransportMixin)
     mixin._omni_connector = SimpleNamespace(config={})
     assert mixin._recv_poll_timeout_s() == transport_mod._RECV_POLL_S == 0.005
     mixin._omni_connector = SimpleNamespace(config={"connector_get_sleep_s": 0.001})
