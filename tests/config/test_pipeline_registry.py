@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tests for out of tree registration to OMNI_PIPELINES."""
 
+from dataclasses import replace
+
 import pytest
 from transformers import PretrainedConfig
 
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, register_pipeline
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, legacy_pipeline_capabilities, register_pipeline
 from vllm_omni.config.stage_config import (
     DiffusionStageRole,
+    PipelineCapabilities,
     PipelineConfig,
     StagePipelineConfig,
     load_deploy_config,
@@ -98,6 +101,15 @@ def custom_resolver():
         return build_fake_pipeline_config("resolved_type")
 
     return custom_resolver
+
+
+def test_legacy_capabilities_do_not_guess_between_pipelines(clean_pipeline_registry):
+    base = replace(build_fake_pipeline_config("first"), model_arch="SharedArch")
+    opted_in = replace(base, capabilities=PipelineCapabilities(local_pd_rotation=True))
+    register_pipeline(opted_in)
+    assert legacy_pipeline_capabilities(base.model_arch) == opted_in.capabilities
+    register_pipeline(base, "second")
+    assert legacy_pipeline_capabilities(base.model_arch) == PipelineCapabilities()
 
 
 def test_register_pipeline_config(clean_pipeline_registry):

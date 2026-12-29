@@ -13,6 +13,7 @@ from vllm.config import CompilationConfig, DeviceConfig, KernelConfig, KVTransfe
 from vllm.config.lora import LoRAConfig
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config
+from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -163,6 +164,11 @@ class _DiffusionVllmModelConfig:
 
     def get_head_size(self) -> int:
         return self._require_attention_geometry()[2]
+
+    def get_num_experts(self) -> int:
+        # Ascend's A2 MoE policy queries the global expert count before the
+        # diffusion worker runs its first layer.
+        return ModelArchConfigConvertorBase(self.hf_config, self.hf_text_config).get_num_experts()
 
     def get_total_num_kv_heads(self) -> int:
         assert self.hf_text_config is not None

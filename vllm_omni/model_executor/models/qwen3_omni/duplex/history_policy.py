@@ -12,7 +12,7 @@ import importlib
 import json
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from typing import Literal
 
@@ -74,26 +74,32 @@ def visual_metadata_only(memory: str) -> bool:
 
 @dataclass(frozen=True, kw_only=True)
 class HistoryLimits:
-    """Positive per-request and per-session strategy limits; not a total RSS cap."""
+    """Per-request and per-session strategy limits, excluding total RSS.
 
-    # Trigger and retention. Token targets take precedence over message counts.
-    compression_trigger_tokens: int | None = None
-    recent_messages: int = 8
-    keep_recent_dialogue_tokens: int | None = None
-    keep_recent_image_tokens: int | None = None
+    Use ``HistoryLimits.from_options()`` for partial deployment overrides.
+    Direct construction validates the supplied budgets without resolving overrides.
+    """
+
+    # Trigger and retention budgets for unsummarized input.
+    compression_trigger_tokens: int | None = 15360
+    keep_recent_dialogue_tokens: int | None = 8192
+    keep_recent_image_tokens: int | None = 2048
 
     # Dialogue includes original audio. A single turn can exceed the input target.
     dialogue_input_tokens_per_summary: int | None = None
-    chunk_messages: int = 8
-    summary_target_tokens: int | None = None
-    max_dialogue_summary_tokens: int = 512
+    summary_target_tokens: int | None = 768
+    max_dialogue_summary_tokens: int = 4096
 
     # Frame summaries and consolidation of earlier visual notes.
     max_images_per_summary: int = 100
     max_visual_summary_tokens: int = 4096
     visual_summary_repetition_penalty: float = 1.05
-    visual_summaries_per_merge: int = 5
+    visual_summaries_per_merge: int = 3
     max_long_term_visual_summaries: int = 15
+
+    # Optional message window and whole-turn batch size.
+    recent_messages: int | None = None
+    chunk_messages: int | None = None
 
     # Media retained for preparation, independent of Session admission.
     max_audio_items: int = 64
@@ -107,6 +113,32 @@ class HistoryLimits:
     max_session_images: int = 200
     max_session_image_bytes: int = 32 * 1024 * 1024
 
+    @classmethod
+    def from_options(cls, options: Mapping[str, object]) -> HistoryLimits:
+        """Resolve alternate window and batch controls before validating the limits."""
+        values = dict(options)
+        if (
+            values.get("recent_messages") is not None
+            and values.get("keep_recent_dialogue_tokens") is None
+            and values.get("keep_recent_image_tokens") is None
+        ):
+            values.setdefault("compression_trigger_tokens", None)
+        if values.get("compression_trigger_tokens", cls.compression_trigger_tokens) is None:
+            values.setdefault("keep_recent_dialogue_tokens", None)
+            values.setdefault("keep_recent_image_tokens", None)
+        if values.get("dialogue_input_tokens_per_summary") is not None:
+            values.setdefault("keep_recent_dialogue_tokens", None)
+
+        # Leave room for the model to finish when the default target is close to the cap.
+        cap = values.get("max_dialogue_summary_tokens")
+        if type(cap) is int and cls.summary_target_tokens is not None and cap * 3 // 4 < cls.summary_target_tokens:
+            values.setdefault("summary_target_tokens", None)
+        return cls(**values)
+
+    @property
+    def dialogue_target_tokens(self) -> int:
+        return self.summary_target_tokens or max(1, self.max_dialogue_summary_tokens * 3 // 4)
+
     @property
     def uses_token_targets(self) -> bool:
         return self.compression_trigger_tokens is not None or self.dialogue_input_tokens_per_summary is not None
@@ -119,20 +151,32 @@ class HistoryLimits:
     def exceeds_message_batch(self, size: int) -> bool:
         return (
             self.dialogue_input_tokens_per_summary is None
-            and self.keep_recent_dialogue_tokens is None
+            and self.chunk_messages is not None
             and size > self.chunk_messages
         )
 
     def message_cutoff(self, size: int) -> int:
         """Upper bound before the worker measures tokens or checks media pressure."""
-        return size if self.compression_trigger_tokens is not None else max(0, size - self.recent_messages)
+        if self.compression_trigger_tokens is not None:
+            return size
+        if self.recent_messages is None:
+            return 0
+        return max(0, size - self.recent_messages)
 
     def __post_init__(self) -> None:
         """Validate token/media budgets and visual decoding settings."""
         for option in fields(self):
             name = option.name
             value = getattr(self, name)
-            if value is None and option.default is None:
+            if value is None and name in (
+                "compression_trigger_tokens",
+                "keep_recent_dialogue_tokens",
+                "keep_recent_image_tokens",
+                "recent_messages",
+                "chunk_messages",
+                "dialogue_input_tokens_per_summary",
+                "summary_target_tokens",
+            ):
                 continue
             if name == "visual_summary_repetition_penalty":
                 if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -143,7 +187,11 @@ class HistoryLimits:
         if self.keep_recent_image_tokens is not None and (
             self.compression_trigger_tokens is None or self.keep_recent_image_tokens >= self.compression_trigger_tokens
         ):
-            raise ValueError("keep_recent_image_tokens must be below compression_trigger_tokens")
+            raise ValueError(
+                f"keep_recent_image_tokens={self.keep_recent_image_tokens} must be below "
+                f"compression_trigger_tokens={self.compression_trigger_tokens}. "
+                "Set a smaller image target or use null to disable it."
+            )
         if self.keep_recent_dialogue_tokens is not None:
             if self.dialogue_input_tokens_per_summary is not None:
                 raise ValueError(
@@ -153,7 +201,12 @@ class HistoryLimits:
                 self.keep_recent_dialogue_tokens + (self.keep_recent_image_tokens or 0)
                 >= self.compression_trigger_tokens
             ):
-                raise ValueError("compression_trigger_tokens must exceed the combined retention targets")
+                raise ValueError(
+                    f"compression_trigger_tokens={self.compression_trigger_tokens} must exceed the combined "
+                    f"retention targets keep_recent_dialogue_tokens={self.keep_recent_dialogue_tokens} "
+                    f"and keep_recent_image_tokens={self.keep_recent_image_tokens}. "
+                    "Set smaller targets or use null to disable them."
+                )
         if self.summary_target_tokens is not None and self.summary_target_tokens >= self.max_dialogue_summary_tokens:
             raise ValueError("history policy summary_target_tokens must be below max_dialogue_summary_tokens")
 
@@ -307,6 +360,8 @@ class TokenWindow:
         end, count = self.proposed.start, 0
         for start, stop, tokens in self.turns:
             if start >= cutoff or stop > self.proposed.end:
+                break
+            if end > self.proposed.start and self.limits.exceeds_message_batch(stop - self.proposed.start):
                 break
             end = stop
             count += tokens
@@ -471,7 +526,7 @@ _VISUAL_INSTRUCTIONS = (
 
 
 def _dialogue_instructions(limits: HistoryLimits, batch: Sequence[CompressionMessage]) -> str:
-    target_tokens = limits.summary_target_tokens or max(1, limits.max_dialogue_summary_tokens * 3 // 4)
+    target_tokens = limits.dialogue_target_tokens
     tool_facts = ""
     if any(message.tool_calls or message.tool_call_id for message in batch):
         tool_facts = (
@@ -522,7 +577,12 @@ class IncrementalHistoryPolicy(QwenHistoryPolicy):
                 continue
             if start >= cutoff or stop > state.completed_end:
                 break
-            if end > state.processed and limits.exceeds_message_batch(stop - state.processed):
+            # TokenWindow caps dialogue after visual planning has the full candidate range.
+            if (
+                limits.compression_trigger_tokens is None
+                and end > state.processed
+                and limits.exceeds_message_batch(stop - state.processed)
+            ):
                 break
             end = stop
         return (state.processed, end) if end > state.processed else None
