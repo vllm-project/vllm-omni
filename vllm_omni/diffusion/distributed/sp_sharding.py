@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project and The HuggingFace Team
 """Sequence Parallelism sharding utilities.
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import cast
 
 import torch
 from vllm.logger import init_logger
@@ -72,10 +74,19 @@ def sp_shard(
     return tensor.tensor_split(world_size, dim=dim)[rank]
 
 
+def sp_shard_sizes(seq_len: int) -> list[int]:
+    """Return tensor_split lengths in SP rank order without a device sync."""
+    world_size = get_sequence_parallel_world_size()
+    base, extra = divmod(seq_len, world_size)
+    return [base + (rank < extra) for rank in range(world_size)]
+
+
 def sp_gather(
     tensor: torch.Tensor,
     dim: int,
     validate: bool = True,
+    *,
+    shard_sizes: list[int] | None = None,
 ) -> torch.Tensor:
     """Gather a tensor along the specified dimension from all sequence parallel ranks.
 
@@ -86,6 +97,8 @@ def sp_gather(
         dim: The dimension along which to gather.
         validate: If True, shards are expected to have equal sizes. If False,
             gather uneven shards as produced by ``sp_shard(..., validate=False)``.
+        shard_sizes: Known lengths in rank order, identical on all ranks.
+            Overrides validate and avoids exchanging sizes.
 
     Returns:
         The full tensor gathered from all ranks.
@@ -100,12 +113,15 @@ def sp_gather(
         return tensor
 
     sp_group = get_sp_group()
-    if validate:
-        return sp_group.all_gather(tensor, dim=dim)
-
     local_size = tensor.size(dim)
-    size_tensor = torch.tensor([local_size], dtype=torch.long, device=tensor.device)
-    shard_sizes = sp_group.all_gather(size_tensor, dim=0).tolist()
+    if shard_sizes is None:
+        if validate:
+            return sp_group.all_gather(tensor, dim=dim)
+        size_tensor = torch.tensor([local_size], dtype=torch.long, device=tensor.device)
+        shard_sizes = cast(torch.Tensor, sp_group.all_gather(size_tensor, dim=0)).tolist()
+    elif len(shard_sizes) != world_size or shard_sizes[get_sequence_parallel_rank()] != local_size:
+        raise ValueError("shard_sizes must match the SP world size and local shard length")
+
     max_size = max(shard_sizes)
     if local_size < max_size:
         pad_shape = list(tensor.shape)
@@ -113,7 +129,7 @@ def sp_gather(
         padding = tensor.new_zeros(pad_shape)
         tensor = torch.cat((tensor, padding), dim=dim)
 
-    gathered = sp_group.all_gather(tensor, dim=dim)
+    gathered = cast(torch.Tensor, sp_group.all_gather(tensor, dim=dim))
     if all(size == max_size for size in shard_sizes):
         return gathered
 

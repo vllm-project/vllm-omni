@@ -54,7 +54,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutputType,
     SequenceParallelPartialInput,
 )
-from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
+from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard, sp_shard_sizes
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 
 logger = init_logger(__name__)
@@ -155,6 +155,25 @@ def _unwrap_module(module: nn.Module) -> nn.Module:
     return module
 
 
+@dataclass
+class _SplitBoundary:
+    """Only plain splits with a common global length have a predictable layout."""
+
+    sharded: bool = False
+    all_padded: bool = True
+    plain_seq_len: int | None = None
+
+    def record(self, tensor: torch.Tensor, spec: SequenceParallelInput | SequenceParallelPartialInput) -> None:
+        padded = isinstance(spec, SequenceParallelInput) and spec.auto_pad
+        self.all_padded &= padded
+        length = tensor.size(spec.split_dim) if isinstance(spec, SequenceParallelInput) and not padded else None
+        if not self.sharded:
+            self.plain_seq_len = length
+        elif self.plain_seq_len != length:
+            self.plain_seq_len = None
+        self.sharded = True
+
+
 class SequenceParallelSplitHook(ModelHook):
     """Hook for splitting inputs before a module's forward pass.
 
@@ -199,8 +218,7 @@ class SequenceParallelSplitHook(ModelHook):
         from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 
         args_list = list(args)
-        actually_sharded = False
-        equal_rank_seq_lens = True
+        boundary = _SplitBoundary()
         # Clear text length cache for this forward pass
         self._text_len_cache.clear()
         ctx = get_forward_context() if is_forward_context_available() else None
@@ -237,8 +255,7 @@ class SequenceParallelSplitHook(ModelHook):
                     original = input_val
                     input_val = self._prepare_sp_input(input_val, spm, args_list, kwargs)
                     if input_val is not original:
-                        actually_sharded = True
-                        equal_rank_seq_lens &= isinstance(spm, SequenceParallelInput) and spm.auto_pad
+                        boundary.record(original, spm)
                 elif isinstance(input_val, (list, tuple)):
                     # Handle list/tuple of tensors with per-element config
                     if not isinstance(spm, (list, tuple)):
@@ -255,10 +272,7 @@ class SequenceParallelSplitHook(ModelHook):
                             original = x
                             x = self._prepare_sp_input(x, input_spec, args_list, kwargs)
                             if x is not original:
-                                actually_sharded = True
-                                equal_rank_seq_lens &= (
-                                    isinstance(input_spec, SequenceParallelInput) and input_spec.auto_pad
-                                )
+                                boundary.record(original, input_spec)
                         sharded_input_val.append(x)
                     input_val = type(input_val)(sharded_input_val)
                 else:
@@ -287,9 +301,10 @@ class SequenceParallelSplitHook(ModelHook):
             raise
 
         if ctx is not None and prev_padding is not None:
-            if actually_sharded:
+            if boundary.sharded:
                 ctx._sp_shard_depth += 1
-                ctx._sp_equal_pad_stack.append(equal_rank_seq_lens)
+                ctx._sp_equal_pad_stack.append(boundary.all_padded)
+                ctx._sp_plain_seq_len_stack.append(boundary.plain_seq_len)
                 ctx._sp_padding_stack.append(prev_padding)
             else:
                 ctx.sp_original_seq_len, ctx.sp_padding_size = prev_padding
@@ -309,8 +324,7 @@ class SequenceParallelSplitHook(ModelHook):
             return output
 
         output_list = [output] if is_tensor else list(output)
-        actually_sharded = False
-        equal_rank_seq_lens = True
+        boundary = _SplitBoundary()
         ctx = get_forward_context() if is_forward_context_available() else None
         prev_padding = (ctx.sp_original_seq_len, ctx.sp_padding_size) if ctx is not None else None
         if ctx is not None:
@@ -329,8 +343,7 @@ class SequenceParallelSplitHook(ModelHook):
                 original = output_list[index]
                 output_list[index] = self._prepare_sp_input(original, spm)
                 if output_list[index] is not original:
-                    actually_sharded = True
-                    equal_rank_seq_lens &= isinstance(spm, SequenceParallelInput) and spm.auto_pad
+                    boundary.record(original, spm)
 
         except BaseException:
             if ctx is not None and prev_padding is not None:
@@ -338,9 +351,10 @@ class SequenceParallelSplitHook(ModelHook):
             raise
 
         if ctx is not None and prev_padding is not None:
-            if actually_sharded:
+            if boundary.sharded:
                 ctx._sp_shard_depth += 1
-                ctx._sp_equal_pad_stack.append(equal_rank_seq_lens)
+                ctx._sp_equal_pad_stack.append(boundary.all_padded)
+                ctx._sp_plain_seq_len_stack.append(boundary.plain_seq_len)
                 ctx._sp_padding_stack.append(prev_padding)
             else:
                 ctx.sp_original_seq_len, ctx.sp_padding_size = prev_padding
@@ -619,11 +633,15 @@ class SequenceParallelGatherHook(ModelHook):
         if len(output) != len(self.metadata):
             raise ValueError(f"Expected {len(self.metadata)} outputs, got {len(output)}.")
 
+        ctx = get_forward_context() if is_forward_context_available() else None
         equal_lengths = get_ulysses_mode(default="strict") == "strict" or (
-            is_forward_context_available()
-            and bool(get_forward_context()._sp_equal_pad_stack)
-            and get_forward_context()._sp_equal_pad_stack[-1]
+            ctx is not None and bool(ctx._sp_equal_pad_stack) and ctx._sp_equal_pad_stack[-1]
         )
+        shard_sizes = None
+        if not equal_lengths and ctx is not None and ctx._sp_plain_seq_len_stack:
+            seq_len = ctx._sp_plain_seq_len_stack[-1]
+            if seq_len is not None:
+                shard_sizes = sp_shard_sizes(seq_len)
 
         actually_gathered = False
 
@@ -639,12 +657,11 @@ class SequenceParallelGatherHook(ModelHook):
                 continue
 
             # Gather from all ranks
-            gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths)
+            gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths, shard_sizes=shard_sizes)
 
             # Remove padding if it was applied
             original_seq_len = None
-            if is_forward_context_available():
-                ctx = get_forward_context()
+            if ctx is not None:
                 if spm.shard_group is None:
                     original_seq_len = ctx.sp_original_seq_len
                 else:
@@ -659,11 +676,12 @@ class SequenceParallelGatherHook(ModelHook):
             actually_gathered = True
 
         # Mark SP as inactive only if at least one tensor was actually gathered
-        if actually_gathered and is_forward_context_available():
-            ctx = get_forward_context()
+        if actually_gathered and ctx is not None:
             ctx._sp_shard_depth = max(0, ctx._sp_shard_depth - 1)
             if ctx._sp_equal_pad_stack:
                 ctx._sp_equal_pad_stack.pop()
+            if ctx._sp_plain_seq_len_stack:
+                ctx._sp_plain_seq_len_stack.pop()
             if ctx._sp_padding_stack:
                 ctx.sp_original_seq_len, ctx.sp_padding_size = ctx._sp_padding_stack.pop()
             for spm in self.metadata:

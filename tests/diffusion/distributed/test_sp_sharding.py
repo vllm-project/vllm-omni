@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
 
@@ -172,7 +172,7 @@ def test_wan_s2v_audio_injection_uses_single_collective_per_block(monkeypatch):
 
 
 class TestSequenceParallelGatherHookCollectives:
-    """Verify the live SP split/gather hooks keep the 1-collective fast path when lengths are equal."""
+    """Check collective counts and exact reconstruction for known and ambiguous boundaries."""
 
     def _make_split_hook(self, world_size: int, *, auto_pad: bool) -> SequenceParallelSplitHook:
         sp_config = SequenceParallelConfig(ulysses_degree=world_size, ring_degree=1)
@@ -235,6 +235,7 @@ class TestSequenceParallelGatherHookCollectives:
                 assert ctx._sp_shard_depth == 0
                 assert ctx._sp_equal_pad_stack == []
                 assert ctx._sp_padding_stack == []
+                assert ctx._sp_plain_seq_len_stack == []
                 assert ctx.sp_original_seq_len is None
                 assert ctx.sp_padding_size == 0
             call_counts.append(group.calls)
@@ -264,17 +265,40 @@ class TestSequenceParallelGatherHookCollectives:
         )
         assert counts == [1, 1, 1, 1]
 
-    def test_uneven_hook_under_advanced_uaa_gathers_all_ranks(self, monkeypatch):
-        full = torch.arange(15.0).reshape(1, 5, 3)
+    @pytest.mark.parametrize("seq_len", [5, 8])
+    def test_plain_uaa_hook_uses_single_collective(self, monkeypatch, seq_len):
+        full = torch.arange(seq_len * 3.0).reshape(1, seq_len, 3)
         counts = self._run_hook_round_trip(
             monkeypatch,
             full=full,
             world_size=4,
             ulysses_mode="advanced_uaa",
             auto_pad=False,
-            expect_length_exchange=True,
+            expect_length_exchange=False,
         )
-        assert counts == [2, 2, 2, 2]
+        assert counts == [1, 1, 1, 1]
+
+    @pytest.mark.parametrize("other_len", [5, 7])
+    def test_list_input_uses_known_length_only_when_unambiguous(self, monkeypatch, other_len):
+        config = SequenceParallelConfig(ulysses_degree=2, ring_degree=1)
+        spec = SequenceParallelInput(split_dim=1, expected_dims=3, auto_pad=False)
+        split = SequenceParallelSplitHook({"input": [spec, spec]}, config)
+        module = nn.Identity()
+        split.initialize_hook(module)
+        gather = SequenceParallelGatherHook(SequenceParallelOutput(gather_dim=1, expected_dims=3), config)
+        full = torch.arange(15.0).reshape(1, 5, 3)
+        other = torch.zeros(1, other_len, 3)
+        shards = list(full.tensor_split(2, dim=1))
+        exchange = other_len != full.size(1)
+        for rank in range(2):
+            _patch_sp_rank(monkeypatch, 2, rank)
+            group = _FakeSPGroup(shards, dim=1, rank=rank, expect_length_exchange=exchange)
+            monkeypatch.setattr(sp_sharding, "get_sp_group", lambda group=group: group)
+            with set_forward_context(omni_diffusion_config=_make_od_config(2, "advanced_uaa")):
+                args, _ = split.pre_forward(module, [full, other])
+                assert torch.equal(gather.post_forward(module, args[0][0]), full)
+                assert group.calls == (2 if exchange else 1)
+                assert get_forward_context()._sp_plain_seq_len_stack == []
 
     @pytest.mark.parametrize("world_size", [2, 3, 4])
     @pytest.mark.parametrize("outer_auto_pad", [False, True])
@@ -332,14 +356,15 @@ class TestSequenceParallelGatherHookCollectives:
                     outer_shards,
                     dim=1,
                     rank=rank,
-                    expect_length_exchange=not outer_auto_pad,
+                    expect_length_exchange=False,
                 )
                 monkeypatch.setattr(sp_sharding, "get_sp_group", lambda: outer_group)
                 outer_gathered = gather_hook.post_forward(nn.Identity(), outer_local)
                 assert torch.equal(outer_gathered, outer_full)
-                assert outer_group.calls == (1 if outer_auto_pad else 2)
+                assert outer_group.calls == 1
                 assert ctx._sp_shard_depth == 0
                 assert ctx._sp_equal_pad_stack == []
                 assert ctx._sp_padding_stack == []
+                assert ctx._sp_plain_seq_len_stack == []
                 assert ctx.sp_original_seq_len is None
                 assert ctx.sp_padding_size == 0
