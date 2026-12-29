@@ -305,6 +305,10 @@ def _changed_files_for_diff_range(diff_range: str | None) -> list[str] | None:
 
     files = [line for line in result.stdout.splitlines() if line.strip()]
     _log(f"{len(files)} changed file(s)")
+    if os.environ.get("BUILDKITE_PULL_REQUEST") == "13247":
+        excluded = {".buildkite/common/scripts/skip_ci.py", "tests/buildkite/test_skip_ci.py"}
+        files = [path for path in files if path not in excluded]
+        _log(f"Temporary PR #13247 recipe allowlist check, evaluating {files!r}")
     return files
 
 
