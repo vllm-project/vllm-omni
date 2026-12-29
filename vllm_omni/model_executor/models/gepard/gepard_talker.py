@@ -151,10 +151,13 @@ class GepardTalkerForConditionalGeneration(nn.Module):
         self._max_model_len: int = int(vllm_config.model_config.max_model_len or 0)
 
         self._active_states: dict[str, _GepardState] = {}
-        # These queues stay index-aligned across preprocess -> forward ->
+        # _results_queue stays index-aligned across preprocess -> forward ->
         # compute_logits: preprocess appends in input_batch.req_ids order.
-        # (req_id, span, samples_frame, is_last_token)
-        self._pending_requests: list[tuple[str, int, bool, bool]] = []
+        # _pending_requests is keyed by req_id instead: postprocess takes one
+        # exact entry per request, so the runner's per-request hook order
+        # cannot mispair rows even in a large batch.
+        # req_id -> (samples_frame, is_last_token)
+        self._pending_requests: dict[str, tuple[bool, bool]] = {}
         # (req_id, head0, do_stop); head0 < 0 marks a discarded placeholder row.
         self._results_queue: list[tuple[str, int, bool]] = []
         self._audio_queue: list[tuple[str, torch.Tensor | None]] = []
@@ -416,7 +419,7 @@ class GepardTalkerForConditionalGeneration(nn.Module):
                 embeds = torch.zeros(1, hidden, device=dev, dtype=self.null_prefix.dtype)
 
         is_last_token = self._is_last_output_token(info, span=span, samples_frame=samples_frame)
-        self._pending_requests.append((req_id, span, samples_frame, is_last_token))
+        self._pending_requests[req_id] = (samples_frame, is_last_token)
         return input_ids, embeds, {}
 
     def forward(
@@ -451,25 +454,22 @@ class GepardTalkerForConditionalGeneration(nn.Module):
         if req_id is None:
             # A missing id would silently route one request's bookkeeping into
             # another's state, so fail fast instead of guessing.
-            raise KeyError(
-                "gepard postprocess requires 'req_id' in hook kwargs; "
-                f"got keys {sorted(kwargs)}"
-            )
+            raise KeyError(f"gepard postprocess requires 'req_id' in hook kwargs; got keys {sorted(kwargs)}")
         req_id = str(req_id)
-        pending = next(
-            (entry for entry in self._pending_requests if entry[0] == req_id),
-            None,
-        )
-        if pending is not None:
-            self._pending_requests.remove(pending)
-        # The miss branch is unreachable under the runner contract: preprocess
-        # and postprocess see the same rows (the runner skips exactly the
-        # no-buffer and warmup rows on both sides), so every append has a
-        # matching remove within the same step and the list is empty at every
-        # step boundary. If it is ever hit defensively, fall through as a
-        # partial prefill chunk: the row's sampled token becomes the discarded
-        # placeholder, which is what base did for such rows.
-        _req_id, _span, samples_frame, is_last_token = pending if pending is not None else (req_id, 1, False, False)
+        # Exact take: the runner's per-request postprocess loop covers exactly
+        # the rows preprocess saw (both hooks skip the same no-buffer and
+        # warmup rows), so every append has a matching pop within the same
+        # step and the dict is empty at every step boundary. A miss would
+        # mean the hooks desynced; guessing here would route one request's
+        # bookkeeping into another's state, so fail fast instead.
+        pending = self._pending_requests.pop(req_id, None)
+        if pending is None:
+            raise KeyError(
+                "gepard postprocess saw no preprocess entry for req_id "
+                f"{req_id!r} this step; the preprocess/postprocess hooks are "
+                f"desynced (leftover entries: {sorted(self._pending_requests)})"
+            )
+        samples_frame, is_last_token = pending
 
         state = self._get_or_create_state(req_id)
         if samples_frame:
