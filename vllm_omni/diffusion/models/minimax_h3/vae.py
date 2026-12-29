@@ -66,9 +66,21 @@ logger = init_logger(__name__)
 @contextmanager
 def _minimax_h3_keyframe_encode_context(
     device: torch.device,
+    *,
+    cudnn_tf32: bool | None = None,
 ) -> Iterator[None]:
+    """Set the cuDNN flags for one keyframe image encode on a CUDA ``device``; other devices are left unchanged.
+
+    ``cudnn_tf32=None`` keeps the default policy: deterministic algorithms on CUDA (not ROCm), without TF32 on
+    compute capability 9.x. A bool enables cuDNN with benchmark and deterministic mode off and
+    ``allow_tf32=cudnn_tf32``.
+    """
     if device.type != "cuda":
         yield
+        return
+    if cudnn_tf32 is not None:
+        with torch.backends.cudnn.flags(enabled=True, benchmark=False, deterministic=False, allow_tf32=cudnn_tf32):
+            yield
         return
 
     # Deterministic cuDNN algorithms can still use reduced-precision TF32.
@@ -333,6 +345,14 @@ def _load_audio_vae_encoder(
     return component_cls(model)
 
 
+def _install_offline_native_vae(model: nn.Module, checkpoint: OfflineComponentCheckpoint, device: torch.device) -> None:
+    from .native_int import install_native_int_vae
+    from .native_mx import install_native_mx_vae
+
+    fn = install_native_int_vae if checkpoint.execution_mode == "native_int" else install_native_mx_vae
+    fn(model, checkpoint, device)
+
+
 def _load_offline_audio_vae(
     component_path: str,
     config: dict[str, Any],
@@ -451,9 +471,14 @@ class _VideoVAEPartProxy(nn.Module):
 
 
 class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
-    """Adapter around the checkpoint's native parallel-tiled video VAE."""
+    """Adapter around the checkpoint's native parallel-tiled video VAE.
+
+    ``keyframe_encode_cudnn_tf32`` sets the cuDNN TF32 flag of keyframe image encodes; ``None`` keeps the
+    default policy of ``_minimax_h3_keyframe_encode_context``.
+    """
 
     decode_dtype: torch.dtype = torch.float16
+    keyframe_encode_cudnn_tf32: bool | None = None
     _pixel_transform: Callable[[torch.Tensor], torch.Tensor] | None = None
     stack_decode_tiles: bool = True
     # Upper bound on the tiles one stacked decoder call takes, so a one-rank
@@ -473,12 +498,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
         quantization_config: QuantizationConfig | None = None,
+        keyframe_encode_cudnn_tf32: bool | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
         build_fp32: bool = False,
         offline_checkpoint: OfflineComponentCheckpoint | None = None,
     ) -> None:
         super().__init__()
+        self.keyframe_encode_cudnn_tf32 = keyframe_encode_cudnn_tf32
         self._device_target = device
         self.stack_decode_tiles = bool(stack_decode_tiles)
         self._pin_memory = pin_memory
@@ -543,10 +570,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # weights may be materialized in FP16 because reference decode casts
         # those same tensors through CUDA autocast on every tile.
         initial_device = load_device or device
-        offline_native_mx = offline_checkpoint is not None and offline_checkpoint.execution_mode == "native_mx"
+        offline_native = getattr(offline_checkpoint, "execution_mode", None) in {"native_mx", "native_int"}
         weight_device = (
             torch.device("cpu")
-            if decoder_path is not None or decoder_quant is not None or offline_native_mx
+            if decoder_path is not None or decoder_quant is not None or offline_native
             else initial_device
         )
         self.remote.eval().to(device=weight_device, dtype=torch.float32)
@@ -633,10 +660,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             logger.info(
                 "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s", len(_linears), device
             )
-        if offline_checkpoint is not None and offline_native_mx:
-            from .native_mx import install_native_mx_vae
-
-            install_native_mx_vae(self.remote.model, offline_checkpoint, device)
+        if offline_checkpoint is not None and offline_native:
+            _install_offline_native_vae(self.remote.model, offline_checkpoint, device)
             if initial_device != weight_device:
                 self.remote.to(device=initial_device)
         self.model = self.remote.model
@@ -1212,7 +1237,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     with self.device_module.device(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 with (
-                    _minimax_h3_keyframe_encode_context(parameter.device),
+                    _minimax_h3_keyframe_encode_context(parameter.device, cudnn_tf32=self.keyframe_encode_cudnn_tf32),
                     self._fast_encode_options(parameter.device),
                 ):
                     latent = self.model.encode_images(
@@ -1696,13 +1721,11 @@ class MiniMaxH3AudioVAE(nn.Module):
         # The checkpoint's audio VAE contract is FP32 for both reference
         # encoding and waveform decoding.
         initial_device = load_device or device
-        offline_native_mx = offline_checkpoint is not None and offline_checkpoint.execution_mode == "native_mx"
-        weight_device = torch.device("cpu") if offline_native_mx else initial_device
+        offline_native = getattr(offline_checkpoint, "execution_mode", None) in {"native_mx", "native_int"}
+        weight_device = torch.device("cpu") if offline_native else initial_device
         self.remote.eval().to(device=weight_device, dtype=torch.float32)
-        if offline_checkpoint is not None and offline_native_mx:
-            from .native_mx import install_native_mx_vae
-
-            install_native_mx_vae(self.remote.model, offline_checkpoint, device)
+        if offline_checkpoint is not None and offline_native:
+            _install_offline_native_vae(self.remote.model, offline_checkpoint, device)
             if initial_device != weight_device:
                 self.remote.to(device=initial_device)
         self.model = self.remote.model

@@ -161,6 +161,10 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert config.session_mode == "duplex"
     assert config.duplex_session.max_sessions == 16
     assert all(s.yaml_engine_args["duplex_max_sessions"] == 16 for s in stages)
+    expected = ["dspark", None, None]
+    assert [s.yaml_engine_args.get("duplex_verifier_method") for s in stages] == expected
+    structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
+    assert [s.model_config.duplex_verifier_method for s in structured.stage_configs] == expected
     thinker = stages[0].yaml_engine_args
     assert thinker["speculative_config"]["prompt_lookup_min"] == 1
     assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"

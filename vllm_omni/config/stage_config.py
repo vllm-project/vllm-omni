@@ -46,6 +46,7 @@ _STAGE_RUNNER_FIELDS = (
     "use_v2_model_runner",
     "supports_native_mrv2_data_plane",
     "supports_duplex_mrv2",
+    "duplex_verifier_method",
     "supports_resumable_speech",
     "supports_live_sessions",
 )
@@ -55,6 +56,7 @@ _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset(
         "requires_full_payload_input",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
+        "supports_local_pd_rotation",
     }
 )
 
@@ -500,6 +502,7 @@ class StagePipelineConfig:
     sync_process_input_func: str | None = None
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     # Sampling keys this stage's V2 runner does not
     # support. Checked against ``default_sampling_params`` at deploy-merge time
@@ -581,6 +584,18 @@ class StagePipelineConfig:
 
 
 @dataclass(frozen=True)
+class PipelineCapabilities:
+    """Scheduler and chat behavior declared by the selected pipeline."""
+
+    local_pd_rotation: bool = False
+    chat_reference_audio_key: str | None = None
+    completion_audio_handoff: bool = False
+
+    def allows_pd_rotation(self, stage: StagePipelineConfig) -> bool:
+        return self.local_pd_rotation and stage.model_stage == "llm"
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Complete pipeline topology for a model (frozen)."""
 
@@ -639,6 +654,7 @@ class PipelineConfig:
     deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
     stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
     startup_lora_stage_id: int | None = None
+    capabilities: PipelineCapabilities = PipelineCapabilities()
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -1953,6 +1969,8 @@ def _build_engine_args(
         )
     )
     engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    if deploy.session_mode == "duplex" and ps.duplex_verifier_method:
+        engine_args["duplex_verifier_method"] = ps.duplex_verifier_method
     engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if ps.omni_kv_config:
         engine_args["omni_kv_config"] = dict(ps.omni_kv_config)
@@ -1961,6 +1979,7 @@ def _build_engine_args(
         engine_args["supports_running_prefix_cache_reset"] = False
     if ps.execution_type is StageExecutionType.LLM_AR and ps.recompute_preemption != "allow":
         engine_args["recompute_preemption"] = ps.recompute_preemption
+    engine_args["supports_local_pd_rotation"] = pipeline.capabilities.allows_pd_rotation(ps)
     engine_args["scheduling_metadata_adapter"] = ps.scheduling_metadata_adapter
     if ps.scheduler_window_policy is not None:
         engine_args["scheduler_window_policy"] = ps.scheduler_window_policy
@@ -2213,6 +2232,10 @@ def merge_pipeline_deploy(
                 yaml_extras=extras,
             )
         )
+    if pipeline.model_type == "minimax_h3_disaggregated_decode":
+        from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_legacy_component_offload
+
+        distribute_legacy_component_offload(result, cli_overrides or {})
     return result
 
 

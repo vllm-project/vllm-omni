@@ -10,8 +10,8 @@ import torch
 from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
 
 
-def configure_strategy_test(monkeypatch, device, role):
-    if device == "cuda":
+def configure_strategy_test(monkeypatch, device, role, *, parallel=False, use_flashinfer=False):
+    if device == "cuda" and not use_flashinfer:
         if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
             pytest.skip("Requires Hopper SM90")
         pytest.importorskip("flash_attn.cute")
@@ -27,10 +27,12 @@ def configure_strategy_test(monkeypatch, device, role):
     for module in (linear, parameter):
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kw: NoParallelAttention())
-    # Substitute just the CUDA provider with CPU numerical attention. Preserve
-    # the real model, layout selection, metadata, weights and compiler.
+    if not parallel:
+        monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kw: NoParallelAttention())
     if device == "cpu":
+        from vllm.model_executor.layers.utils import default_unquantized_gemm
+
+        monkeypatch.setattr(linear, "dispatch_unquantized_gemm", lambda *args, **kwargs: default_unquantized_gemm)
         monkeypatch.setattr(
             layer_mod, "get_attn_backend_for_role", lambda **kw: (SDPABackend, kw["attention_config"].default)
         )
@@ -42,7 +44,11 @@ def configure_strategy_test(monkeypatch, device, role):
             "config": {
                 "block_size": [64, 64],
                 "selection": {"name": "block_topk", "config": {"target_sparsity": 0.5}},
-                "backend": {"require": "FLASH_ATTN", "implementation": "auto"},
+                "backend": (
+                    {"require": "FLASHINFER_ATTN", "implementation": "fa2"}
+                    if use_flashinfer
+                    else {"require": "FLASH_ATTN", "implementation": "auto"}
+                ),
             },
         }
     )
