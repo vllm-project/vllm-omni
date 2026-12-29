@@ -875,33 +875,27 @@ class Qwen2_5OmniForConditionalGeneration(
             mask_multimodal_tokens=False,
         )
 
+        reply_conditioning = torch.cat(
+            [
+                reply_conditioning,
+                self.embed_text_eos_token.to(reply_conditioning),
+                self.embed_text_pad_token.to(reply_conditioning),
+            ],
+            dim=0,
+        )
         req_input_ids, req_embeds = self._thinker_to_talker_prefill(
             speaker=resolve_speaker(payload.get("speaker")),
             output_prompt_embeds=reply_conditioning,
-            output_token_ids=thinker_output_token_ids,
             thinker_prompt_embeds=prompt_conditioning,
             prompt_token_ids=prompt_token_ids,
         )
-
-        if reply_conditioning.shape[0] > 0:
-            terminal_conditioning = torch.cat(
-                [
-                    self.embed_text_eos_token.to(dtype=input_embeds.dtype, device=reply_conditioning.device),
-                    self.embed_text_pad_token.to(dtype=input_embeds.dtype, device=reply_conditioning.device),
-                ],
-                dim=0,
-            )
-            update_dict.setdefault("embed", {})["thinker_reply"] = (
-                torch.cat([reply_conditioning[1:], terminal_conditioning], dim=0).detach().to("cpu").contiguous()
-            )
-
+        update_dict["embed"] = {"thinker_reply": reply_conditioning[1:].detach().to("cpu").contiguous()}
         return req_input_ids, req_embeds, update_dict
 
     def _thinker_to_talker_prefill(
         self,
         speaker: str,
         output_prompt_embeds,
-        output_token_ids,
         thinker_prompt_embeds,
         prompt_token_ids,
     ):
@@ -909,8 +903,6 @@ class Qwen2_5OmniForConditionalGeneration(
         if hasattr(talker_hf_config, "talker_config"):
             talker_hf_config = talker_hf_config.talker_config
 
-        # if len(output.outputs[0].token_ids) == 2:
-        # issue request
         prompt_embeds = torch.cat(
             [
                 thinker_prompt_embeds,
@@ -920,26 +912,11 @@ class Qwen2_5OmniForConditionalGeneration(
             dim=0,
         )
 
-        prompt_token_ids_processed = prompt_token_ids + [
+        codec_ids = [talker_hf_config.tts_codec_mask_token_id] * len(prompt_token_ids) + [
             talker_hf_config.tts_codec_pad_token_id,
-            output_token_ids[0],
+            talker_hf_config.tts_codec_start_token_id,
         ]
-        input_tokens_len = len(prompt_token_ids_processed)
-        # the code below is from model runner in Qwen, may need to further discuss later
-        if input_tokens_len > 2:
-            prompt_token_ids_processed = [self.talker_config.tts_codec_mask_token_id] * (input_tokens_len - 2) + [
-                self.talker_config.tts_codec_pad_token_id,
-                self.talker_config.tts_codec_start_token_id,
-            ]
-        else:
-            prompt_token_ids_processed = [
-                self.talker_config.tts_codec_pad_token_id,
-                self.talker_config.tts_codec_start_token_id,
-            ][-input_tokens_len:]
-        if isinstance(prompt_token_ids_processed, list):
-            prompt_token_ids_processed = (
-                torch.Tensor(prompt_token_ids_processed).to(torch.int64).to(self._module_device(self.talker))
-            )
+        prompt_token_ids_processed = torch.tensor(codec_ids, dtype=torch.long, device=self._module_device(self.talker))
         return prompt_token_ids_processed, prompt_embeds
 
     def thinker_to_talker_decode(self, input_ids, input_embeds, thinker_reply, offset: int):
