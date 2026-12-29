@@ -21,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.duplex_computer_use import cli, paths, voice  # noqa: E402
+from benchmarks.duplex_computer_use.baselines import simulate  # noqa: E402
 from benchmarks.duplex_computer_use.episode import CORRECTION, FIRST, FOLLOW_UP, Episode  # noqa: E402
 from benchmarks.duplex_computer_use.paths import PATHS, PathOptions, World  # noqa: E402
 from benchmarks.duplex_computer_use.report import aggregate, markdown  # noqa: E402
@@ -118,12 +119,47 @@ def test_episode_names_every_click_and_times_out():
     ]
 
 
-def test_a_late_click_after_the_deadline_does_not_rescue_the_target():
+def test_a_late_click_after_the_deadline_does_not_rescue_the_target(monkeypatch):
     episode = Episode(1, timeout_s=2.0, follow_ups=FOLLOW_UPS)
+    world = World(episode)
     episode.speak(ends_at=0.0)
     target = episode.screen.centres[episode.first_colour]
-    assert episode.click(*target, 2.5) == "stale_position"
+    monkeypatch.setattr(paths, "time", SimpleNamespace(monotonic=lambda: 2.5))
+    click = world.click(target, "planner")
+    assert click["outcome"] == "stale_position"
+    assert click["layout"] == episode.opportunities[1].layout == 1
     assert not episode.opportunities[0].hit
+    click["unit_frame_layout"] = 0
+    trial = cli._trial(1, world, None)
+    assert aggregate([trial], follow_ups=FOLLOW_UPS)["clicks"]["made_on_an_older_layout"] == 1
+    hit = world.click(episode.screen.centres[episode.first_colour], "planner")
+    assert (hit["outcome"], hit["layout"], episode.screen.layout) == ("hit", 1, 2)
+
+
+def test_late_tick_expires_all_elapsed_targets_and_waits_for_the_correction():
+    episode = Episode(1, timeout_s=2.0, follow_ups=(2, 1))
+    episode.speak(ends_at=1.0)
+    episode.tick(5.5)
+    assert [(t.opened_at, t.closed_at) for t in episode.opportunities] == [(1, 3), (3, 5), (5, None)]
+    assert episode.screen.layout == 2
+    episode.tick(20.0)
+    assert episode.opportunities[-1].closed_at == 7.0
+    assert episode.wants_speech == episode.second_colour
+
+
+def test_simulation_advances_at_deadlines_between_clicks():
+    world = World(Episode(9, timeout_s=10.0, follow_ups=FOLLOW_UPS))
+    simulate("random", world, click_interval_s=6.0, seed=9)
+    first, follow_up = world.episode.opportunities[:2]
+    assert not first.hit and first.closed_at == first.deadline == follow_up.opened_at
+    assert follow_up.hit and follow_up.closed_at - follow_up.opened_at == 2.0
+
+
+def test_simulation_processes_multiple_timeouts_before_the_next_click():
+    world = World(Episode(0, timeout_s=1.0, follow_ups=FOLLOW_UPS))
+    simulate("oracle", world, click_interval_s=10.0, seed=0)
+    assert not world.trace
+    assert [(t.opened_at, t.closed_at) for t in world.episode.opportunities] == [(3, 4), (4, 5), (8, 9), (9, 10)]
 
 
 def _baseline(name: str, tmp_path: Path, trials: int) -> dict:
@@ -182,6 +218,14 @@ def test_recordings_are_reused_and_a_foreign_one_has_no_text(tmp_path, monkeypat
 def test_a_run_cannot_lose_its_scored_trials(option, count, tmp_path):
     with pytest.raises(SystemExit):
         cli.main(["run", "--path", "oracle", option, count, "--output-dir", str(tmp_path)])
+
+
+@pytest.mark.parametrize("option", ["--timeout-s", "--click-interval-s"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf"])
+def test_run_rejects_invalid_timing_arguments(option, value, tmp_path):
+    with pytest.raises(SystemExit) as error:
+        cli._parser().parse_args(["run", "--path", "oracle", f"{option}={value}", "--output-dir", str(tmp_path)])
+    assert error.value.code == 2
 
 
 def _find(jpeg_base64: str, colour: str) -> tuple[int, int]:
@@ -340,6 +384,39 @@ def _voice() -> dict[str, dict[str, bytes]]:
     return {"first": tone, "correction": tone}
 
 
+async def test_delayed_append_does_not_backdate_the_correction(monkeypatch):
+    now = 0.0
+    world = World(Episode(1, follow_ups=(0, 0)))
+    session = paths.DuplexPath(PathOptions(url="ws://test", model="m"), world)
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+
+    async def send_input(pcm, *, end_us, frame):
+        nonlocal now
+        episode = world.episode
+        if end_us == 600_000:
+            now += 0.5
+            assert world.click(episode.screen.centres[episode.first_colour], "text")["outcome"] == "hit"
+            now += 0.1
+        elif end_us == 800_000:
+            assert any(pcm)
+            assert world.click(episode.screen.centres[episode.second_colour], "text")["outcome"] == "during_speech"
+        elif end_us == 1_000_000:
+            assert world.click(episode.screen.centres[episode.second_colour], "text")["outcome"] == "hit"
+
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.0)
+    monkeypatch.setattr(paths, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(paths.asyncio, "sleep", sleep)
+    monkeypatch.setattr(session, "send_input", send_input)
+    await session._stream(_voice())
+    correction = next(row for row in world.trace if row.get("utterance") == "correction")
+    assert correction["at_s"] == pytest.approx(1.2)
+    assert correction["ends_at_s"] == pytest.approx(1.5)
+    assert world.episode.opportunities[-1].closed_at == pytest.approx(1.6)
+
+
 def _play(path: str, server: _ScriptedServer, monkeypatch, *, timeout_s: float = 3.0, **kwargs) -> tuple[World, dict]:
     monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
     options = PathOptions(
@@ -470,6 +547,44 @@ def test_qwen_path_asks_again_when_the_server_drops_a_request(monkeypatch):
     _, summary = _play("qwen-vad", _TurnServer(drop_request=2), monkeypatch)
     assert [row["hits"] for row in summary["kinds"].values()] == [1, 2, 1]
     assert summary["errors"] == 1
+
+
+@pytest.mark.parametrize("with_tool", [False, True])
+def test_qwen_applies_only_published_clicks_in_a_text_reply(with_tool, monkeypatch):
+    class OneReply(_TurnServer):
+        def handle(self, message):
+            if not self.responses:
+                super().handle(message)
+
+        def respond(self, *, text=None, call=None):
+            assert self.colour is not None
+            x, y = _find(list(self.images.values())[-1], self.colour)
+            tool = ("click", {"x": x, "y": y}) if with_tool else None
+            super().respond(text=f"I would click({x}, {y})", call=tool)
+
+    world, summary = _play("qwen-vad", OneReply(), monkeypatch, timeout_s=0.3)
+    assert summary["unusable_actions"] == 1
+    assert summary["clicks"]["total"] == summary["kinds"][FIRST]["hits"] == int(with_tool)
+    assert all(row["source"] == "tool" for row in world.trace if row["kind"] == "click")
+
+
+def test_qwen_fails_the_trial_when_server_vad_is_unavailable(tmp_path, monkeypatch):
+    class NoVad(_ScriptedServer):
+        def handle(self, message):
+            if message["type"] == "input_audio_buffer.append" and not self.audio_us:
+                self.hear(message)
+                self.emit("error", error={"code": "server_vad_unavailable", "message": "missing VAD backend"})
+
+    server = NoVad()
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.0)
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: server.connect(url))
+    argv = ["run", "--path", "qwen-vad", "--model", "m", "--output-dir", str(tmp_path), "--trials", "1"]
+    assert cli.main([*argv, "--warmup", "0", "--timeout-s", "0.05"]) == 1
+    summary = json.loads((tmp_path / "result.json").read_text())["summary"]
+    assert summary["failed_trials"] == summary["errors"] == 1
+    trial = json.loads((tmp_path / "trial-0.json").read_text())
+    assert "missing VAD backend" in trial["failure"]
 
 
 @pytest.mark.parametrize("path", ["sage", "native-tools"])

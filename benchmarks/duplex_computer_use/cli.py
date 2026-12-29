@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 from collections.abc import Callable
 from pathlib import Path
 
@@ -31,6 +32,13 @@ def _at_least(minimum: int) -> Callable[[str], int]:
     return count
 
 
+def _positive_seconds(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("expected a finite, positive number of seconds")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m benchmarks.duplex_computer_use", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -42,7 +50,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--trials", type=_at_least(1), default=15)
     run.add_argument("--warmup", type=_at_least(0), default=1, help="unscored trials first, on screens of their own")
     run.add_argument("--seed", type=int, default=0, help="seed of the first trial; each trial adds one")
-    run.add_argument("--timeout-s", type=float, default=10.0, help="time to hit a target before it counts as missed")
+    run.add_argument(
+        "--timeout-s", type=_positive_seconds, default=10.0, help="time to hit a target before it counts as missed"
+    )
     run.add_argument(
         "--frame-mode",
         choices=("paired", "standalone"),
@@ -54,7 +64,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--ref-audio", help="speaker WAV; Sage-Interaction has no default voice")
     run.add_argument("--planner-url", help="OpenAI-compatible base URL of the planner, for sage-planner")
     run.add_argument("--planner-model")
-    run.add_argument("--click-interval-s", type=float, default=1.0, help="baselines: time between clicks")
+    run.add_argument("--click-interval-s", type=_positive_seconds, default=1.0, help="baselines: time between clicks")
     run.add_argument(
         "--note", action="append", default=[], metavar="KEY=VALUE", help="recorded as is: revisions, card, deploy file"
     )

@@ -22,12 +22,18 @@ def simulate(name: str, world: World, *, click_interval_s: float, seed: int) -> 
     now = 0.0
     while not episode.done:
         if episode.wants_speech is not None:
-            episode.speak(ends_at=now + _SPEECH_S)
             now += _SPEECH_S
-        now += click_interval_s
-        episode.tick(now)
-        if episode.done or episode.wants_speech is not None:
+            episode.speak(ends_at=now)
+        next_click = now + click_interval_s
+        if next_click <= now:
+            raise ValueError("click interval is too small to advance simulated time")
+        episode.tick(next_click)
+        if episode.done:
+            break
+        if episode.wants_speech is not None:
+            now = episode.opportunities[-1].deadline
             continue
+        now = next_click
         episode.frame_sent(now)
         colour = episode.target if name == "oracle" else choices.choice(sorted(COLOURS))
         layout, point = episode.screen.layout, episode.screen.centres[colour]
