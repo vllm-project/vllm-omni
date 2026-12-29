@@ -657,7 +657,10 @@ class SequenceParallelGatherHook(ModelHook):
                 continue
 
             # Gather from all ranks
-            gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths, shard_sizes=shard_sizes)
+            if shard_sizes is None:
+                gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths)
+            else:
+                gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths, shard_sizes=shard_sizes)
 
             # Remove padding if it was applied
             original_seq_len = None
