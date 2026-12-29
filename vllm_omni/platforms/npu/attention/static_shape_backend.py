@@ -250,7 +250,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
             draft_attn_metadatas,
         )
 
-    def _static_shape_applies(self, attn_metadata, block_table, block_size) -> bool:
+    def _static_shape_applies(self, attn_metadata, block_table, block_size, capacity: int) -> bool:
         """Whether this layer can capture a decode step with constant host args."""
         if not self._omni_capacity:
             return False
@@ -268,9 +268,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
             return False
         if _EXTRA_CTX.is_draft_model:
             return False
-        capacity = static_shape_decode.current_capacity()
-        assert capacity is not None
-        if capacity is None or capacity not in self._omni_buckets:
+        if capacity not in self._omni_buckets:
             return False
         if block_size * block_table.shape[1] < capacity:
             return False
@@ -316,6 +314,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         block_table: torch.Tensor,
         block_size: int,
         num_tokens: int,
+        capacity: int,
     ):
         """Capture one attention layer with no updatable task attached to it.
 
@@ -324,8 +323,6 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         sequence length arrives through ``pse_shift``, a device tensor the
         graph refreshes for itself.
         """
-        capacity = static_shape_decode.current_capacity()
-        assert capacity is not None
         rows = len(attn_metadata.actual_seq_lengths_q)
         q_len = self._uniform_query_len(attn_metadata) or 1
         pse_all = static_shape_decode.get_pse_buffer(
@@ -474,9 +471,9 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
     def full_graph_fia(self, query, key, value, attn_metadata, output, layer=None):
         if getattr(attn_metadata, "static_shape_prefill_bucket", None) is not None:
             return self._static_shape_prefill_fia(query, key, value, attn_metadata, output)
-        if self._omni_capacity:
+        if self._omni_capacity and (capacity := static_shape_decode.current_capacity()) is not None:
             fixed_key, fixed_value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata)
-            if self._static_shape_applies(attn_metadata, block_table, block_size):
+            if self._static_shape_applies(attn_metadata, block_table, block_size, capacity):
                 return self._static_shape_graph_fia(
                     query,
                     fixed_key,
@@ -486,6 +483,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
                     block_table,
                     block_size,
                     attn_metadata.actual_seq_lengths_q[-1],
+                    capacity,
                 )
         # `_get_fia_params` only reshapes cache views, so recomputing it in the
         # base implementation costs nothing beyond two `view` calls, and only on

@@ -110,6 +110,47 @@ def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
     assert run.call_args.kwargs["run_model"] is replay
 
 
+@pytest.mark.parametrize("capacity", [None, 256, 512])
+def test_static_shape_decode_uses_only_the_selected_bucket(monkeypatch, capacity):
+    import torch
+
+    from vllm_omni.platforms.npu.attention import static_shape_backend as backend
+
+    impl = object.__new__(backend.OmniStaticShapeAttentionBackendImpl)
+    impl._omni_capacity = 512
+    impl._omni_buckets = (512,)
+    impl._omni_q_lens = (1,)
+    impl._omni_max_rows = 1
+    impl.sinks = impl.sliding_window = None
+    impl.enable_c8_quant = impl.enable_hamming_sparse = False
+    meta = types.SimpleNamespace(
+        static_shape_decode_step=True,
+        causal=True,
+        fia_inputs_persistent=True,
+        seq_lens_device=torch.ones(1, dtype=torch.int32),
+        actual_seq_lengths_q=[1],
+    )
+    table = torch.zeros((1, 4), dtype=torch.int32)
+    monkeypatch.setattr(backend, "_EXTRA_CTX", types.SimpleNamespace(is_draft_model=False))
+    selected = Mock(return_value=capacity)
+    monkeypatch.setattr(backend.static_shape_decode, "current_capacity", selected)
+    monkeypatch.setattr(impl, "_get_fia_params", Mock(return_value=(None, None, 128, table, None)))
+    fallback, fixed = Mock(), Mock()
+    monkeypatch.setattr(backend.AscendAttentionBackendImpl, "full_graph_fia", fallback)
+    monkeypatch.setattr(impl, "_static_shape_graph_fia", fixed)
+
+    result = impl.full_graph_fia(None, None, None, meta, None)
+
+    selected.assert_called_once_with()
+    if capacity == 512:
+        assert result is fixed.return_value
+        fixed.assert_called_once_with(None, None, None, meta, None, table, 128, 1, capacity)
+        fallback.assert_not_called()
+    else:
+        assert result is fallback.return_value
+        fixed.assert_not_called()
+
+
 def test_static_shape_backend_blocks_talker_fused_frame_without_tnd_pse_shift():
     import torch
 
