@@ -40,6 +40,47 @@ until `close_weight_runtime()` releases the model, catalog and offload runtime.
 Startup errors derive from `WeightManagementError` and use the
 `[weight-management]` prefix. The existing rendezvous keys are unchanged.
 
+## Component ownership and tensor manifests
+
+`declare_components()` describes component roots on a pipeline. In the absence
+of declarations, `build_catalog()` uses the pipeline's discovery methods and
+conventional module attributes. It walks parameters and buffers, carves nested
+roots out of their parents, and groups aliases of the same tensor. A rank with
+no local tensors for a component omits that component from its entries.
+
+Tensor sources follow object identity across aliases. Quantization must cover
+all bindings of a replaced tensor. Repeated blocks and fixed adapter targets
+belong to their declaring component after carving. An explicit LoRA scan
+root can span multiple owners without taking ownership of their weights.
+
+Call `require_complete()` before allocation to reject missing or ambiguous
+owners and incompatible dtypes together. `catalog(pipeline)` retrieves the
+registered catalog. In unified mode, component and repeated-block queries
+use that catalog. In legacy mode they evaluate the caller's original callback.
+The registry uses weak keys so its lifetime follows the pipeline. Pipelines
+must support weak references, as standard `nn.Module` instances do.
+A catalog is a snapshot. Call `invalidate_catalog(pipeline)` before structural
+edits outside planned loading, then rebuild it. Each `build_catalog()` retires
+the previous snapshot before validation, preserving component declarations.
+A retired catalog cannot produce a new expected manifest.
+
+Aliases require the same tensor object. Distinct views sharing storage have
+separate records. All source paths for an object must agree on its binding.
+Quantization outputs must name the canonical replacement module. An FP8 weight
+and its FP32 scale can coexist. `require_complete()` checks reported dtype
+violations, without requiring a uniform component or tensor-kind dtype.
+Layout digests sort entries by canonical name and use the qualified PyTorch
+dtype spelling, such as `torch.float8_e4m3fn`.
+
+`expected_manifest()` describes the layout before allocation. A strided
+tensor's storage span includes gaps and is zero for an empty dimension.
+Write groups describe which tensors must be written together. Digests compare
+metadata without reading tensor payloads. A `FinalManifest` also carries live
+tensor references and cannot be serialized.
+
+See `tests/diffusion/weight_management/loader/test_catalog.py`,
+`test_query_api.py` and `test_manifest.py` for ownership, lookup and layout cases.
+
 ## Candidate invariants
 
 ### WM-INV-001: Explicit ownership chain
