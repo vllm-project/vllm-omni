@@ -149,6 +149,10 @@ def residual_layer_norm(
         frames = int(y.shape[1]) - (taps - 1)
     if y is not None:
         _check_rows("y", y, rows, frames + taps - 1, taps * channels)
+    if y_bias is not None:
+        if y_bias.shape != (channels,) or y_bias.device != reference.device:
+            raise ValueError("residual_layer_norm: y_bias must match the input channels and device")
+        y_bias = y_bias.contiguous()
     if residual_out is not None:
         _check_rows("residual_out", residual_out, rows, frames, channels)
     if out is None:

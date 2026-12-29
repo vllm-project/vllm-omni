@@ -15,11 +15,15 @@ Pipeline:
 from __future__ import annotations
 
 import random
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
+from threading import Lock
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
+import msgspec
 import numpy as np
 import torch
 import torch.nn as nn
@@ -52,6 +56,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     unpack_handoff_tensor,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
+    _HAS_TRITON,
     HISTORY_WINDOW,
     TalkerCodecDeviceState,
     TalkerCodecSampleResult,
@@ -60,10 +65,13 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     codec_sample_result,
     draw_seeded_codec_ids,
     greedy_codec_sample,
+    is_homogeneous_fused_philox_draw,
     make_device_state,
     prepare_codec_logits,
+    sample_kstep_controls_cuda,
     warmup_fused_prelude,
     warmup_fused_tail,
+    warmup_kstep_controls,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     VOCAB_SIZE as _CODEC_VOCAB_SIZE,
@@ -74,22 +82,34 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
-from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
-from vllm_omni.utils.seeded_exponential import fill_exponential_rows, fill_exponential_steps
+from vllm_omni.utils.device_copy import DeviceStager, PinnedHostBuffer, index_to_device, to_device_nonblocking
+from vllm_omni.utils.seeded_exponential import (
+    fill_exponential_rows,
+    fill_exponential_steps,
+    stage_exponential_seeds_offsets,
+)
 from vllm_omni.worker.omni_sampler import OmniSampler
 from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
+_DEFAULT_GET_NUM_SAMPLED_AND_REJECTED = get_num_sampled_and_rejected
+_EMPTY_CPU_LONG = torch.empty(0, dtype=torch.long, device="cpu")
 
 
-def _request_key(info: Any, index: int) -> str:
-    """Stable request key across runner and connector buffer layouts."""
+def _request_id(info: Any) -> str | None:
+    """Prefer the runner ID over connector metadata, without assuming a row index is stable."""
     identifier = None
     if isinstance(info, dict):
         identifier = info.get("req_id")
         if identifier is None:
             identifier = info.get("request_id")
-    return str(identifier) if identifier is not None else str(index)
+    return str(identifier) if identifier is not None else None
+
+
+def _request_key(info: Any, index: int) -> str:
+    """Stable request key across runner and connector buffer layouts."""
+    identifier = _request_id(info)
+    return identifier if identifier is not None else str(index)
 
 
 # Codec-sampling fallbacks the multi-frame path reads directly. The deploy YAML
@@ -311,6 +331,37 @@ def _native_duplex_row_meta(info_dict: Mapping[str, Any]) -> tuple[bool, int, in
     )
 
 
+_DUPLEX_META_BOOL = (torch.tensor(False, dtype=torch.bool), torch.tensor(True, dtype=torch.bool))
+_DUPLEX_META_EMPTY_U8 = torch.empty(0, dtype=torch.uint8)
+_DUPLEX_META_LONG_CACHE = {i: torch.tensor(i, dtype=torch.long) for i in range(-1, 65)}
+_DUPLEX_META_UTF8_CACHE: OrderedDict[str, torch.Tensor] = OrderedDict()
+_DUPLEX_META_UTF8_LOCK = Lock()
+_DUPLEX_META_UTF8_CACHE_MAX = 256
+
+
+def _cached_meta_utf8(text: str) -> torch.Tensor:
+    with _DUPLEX_META_UTF8_LOCK:
+        cached = _DUPLEX_META_UTF8_CACHE.get(text)
+        if cached is not None:
+            _DUPLEX_META_UTF8_CACHE.move_to_end(text)
+            return cached
+    raw_utf8 = text.encode("utf-8")
+    with torch.inference_mode(False):
+        tensor = torch.frombuffer(bytearray(raw_utf8), dtype=torch.uint8)
+    if len(raw_utf8) <= 4096:
+        with _DUPLEX_META_UTF8_LOCK:
+            _DUPLEX_META_UTF8_CACHE[text] = tensor
+            _DUPLEX_META_UTF8_CACHE.move_to_end(text)
+            while len(_DUPLEX_META_UTF8_CACHE) > _DUPLEX_META_UTF8_CACHE_MAX:
+                _DUPLEX_META_UTF8_CACHE.popitem(last=False)
+    return tensor
+
+
+def _cached_meta_long(value: int) -> torch.Tensor:
+    cached = _DUPLEX_META_LONG_CACHE.get(value)
+    return cached if cached is not None else torch.tensor(value, dtype=torch.long)
+
+
 def _native_duplex_output_metadata(infos: Sequence[object]) -> dict[str, list[torch.Tensor]]:
     """One copy of the native fence and text fields for each request in the output."""
     native_duplex_flags: list[torch.Tensor] = []
@@ -321,19 +372,24 @@ def _native_duplex_output_metadata(infos: Sequence[object]) -> dict[str, list[to
     turn_end_flags: list[torch.Tensor] = []
     speech_flush_flags: list[torch.Tensor] = []
     text_without_audio_flags: list[torch.Tensor] = []
+    bool_cache = _DUPLEX_META_BOOL
+    empty_u8 = _DUPLEX_META_EMPTY_U8
     for info in infos:
         info_dict = info if isinstance(info, dict) else {}
         native_duplex, epoch, turn_id, segment_text, turn_end = _native_duplex_row_meta(info_dict)
-        native_duplex_flags.append(torch.tensor(native_duplex, dtype=torch.bool))
-        duplex_epochs.append(torch.tensor(epoch, dtype=torch.long))
-        duplex_turn_ids.append(torch.tensor(turn_id, dtype=torch.long))
+        native_duplex_flags.append(bool_cache[1 if native_duplex else 0])
+        duplex_epochs.append(_cached_meta_long(epoch))
+        duplex_turn_ids.append(_cached_meta_long(turn_id))
         meta_info = info_dict.get("meta") if isinstance(info_dict.get("meta"), Mapping) else {}
         condition_seq = meta_info.get("streaming_condition_seq")
-        condition_seqs.append(torch.tensor(condition_seq if isinstance(condition_seq, int) else -1, dtype=torch.long))
-        segment_texts_utf8.append(torch.tensor(list(segment_text.encode("utf-8")), dtype=torch.uint8))
-        turn_end_flags.append(torch.tensor(turn_end, dtype=torch.bool))
-        speech_flush_flags.append(torch.tensor(bool(meta_info.get(SPEECH_FLUSH_KEY)), dtype=torch.bool))
-        text_without_audio_flags.append(torch.tensor(bool(meta_info.get(TEXT_WITHOUT_AUDIO_KEY)), dtype=torch.bool))
+        condition_seqs.append(_cached_meta_long(condition_seq if isinstance(condition_seq, int) else -1))
+        if segment_text:
+            segment_texts_utf8.append(_cached_meta_utf8(segment_text))
+        else:
+            segment_texts_utf8.append(empty_u8)
+        turn_end_flags.append(bool_cache[1 if turn_end else 0])
+        speech_flush_flags.append(bool_cache[1 if meta_info.get(SPEECH_FLUSH_KEY) else 0])
+        text_without_audio_flags.append(bool_cache[1 if meta_info.get(TEXT_WITHOUT_AUDIO_KEY) else 0])
 
     return {
         "native_duplex": native_duplex_flags,
@@ -561,29 +617,161 @@ class _CudaKStepRequestBank:
         workspace: TalkerCudaKStepState,
         slots: tuple[int, ...],
         refresh: list[tuple[int, tuple, list[int]]],
+        cuda_history_refresh: list[tuple[int, torch.Tensor]] = (),
+        *,
+        stage_i64: Any = None,
     ) -> torch.Tensor:
+        use_stager = (
+            stage_i64 is not None
+            and self.device.type == "cuda"
+            and torch.version.hip is None
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
+        def _to_dev_i64(values: list[int]) -> torch.Tensor:
+            if use_stager:
+                return stage_i64(values, self.device)
+            return index_to_device(values, self.device)
+
         if refresh:
-            updated_slots = index_to_device([slot for slot, _, _ in refresh], self.device)
-            values = {
-                "history": [[-1] * (HISTORY_WINDOW - len(history)) + history for _, _, history in refresh],
-                "steps": [signature[0] for _, signature, _ in refresh],
-                "finished": [signature[1] for _, signature, _ in refresh],
-                "last_tokens": [history[-1] if history else 0 for _, _, history in refresh],
-            }
-            for name, data in values.items():
-                tensor = self.tensors[name]
-                tensor.index_copy_(0, updated_slots, index_to_device(data, self.device, dtype=tensor.dtype))
+            if len(refresh) == 1:
+                slot, signature, history = refresh[0]
+                self.tensors["steps"][slot].fill_(signature[0])
+                self.tensors["finished"][slot].fill_(bool(signature[1]))
+                if not cuda_history_refresh or cuda_history_refresh[0][0] != slot:
+                    hist_row = [-1] * (HISTORY_WINDOW - len(history)) + history
+                    hist_t = self.tensors["history"]
+                    self.tensors["history"][slot].copy_(
+                        _to_dev_i64(hist_row).to(dtype=hist_t.dtype)
+                        if use_stager
+                        else index_to_device(hist_row, self.device, dtype=hist_t.dtype)
+                    )
+                    self.tensors["last_tokens"][slot].fill_(history[-1] if history else 0)
+            else:
+                n_ref = len(refresh)
+                cuda_slot_set = {slot for slot, _ in cuda_history_refresh}
+                if use_stager:
+                    packed_meta = _to_dev_i64(
+                        [slot for slot, _, _ in refresh]
+                        + [int(signature[0]) for _, signature, _ in refresh]
+                        + [1 if signature[1] else 0 for _, signature, _ in refresh]
+                    )
+                    updated_slots = packed_meta[:n_ref]
+                    steps_t = self.tensors["steps"]
+                    fin_t = self.tensors["finished"]
+                    steps_t.index_copy_(0, updated_slots, packed_meta[n_ref : 2 * n_ref].to(dtype=steps_t.dtype))
+                    fin_t.index_copy_(0, updated_slots, packed_meta[2 * n_ref :].to(dtype=fin_t.dtype))
+                else:
+                    updated_slots = index_to_device([slot for slot, _, _ in refresh], self.device)
+                    scalar_values = {
+                        "steps": [signature[0] for _, signature, _ in refresh],
+                        "finished": [signature[1] for _, signature, _ in refresh],
+                    }
+                    for name, data in scalar_values.items():
+                        tensor = self.tensors[name]
+                        tensor.index_copy_(0, updated_slots, index_to_device(data, self.device, dtype=tensor.dtype))
+                cpu_hist_refresh = [(slot, history) for slot, _, history in refresh if slot not in cuda_slot_set]
+                if cpu_hist_refresh:
+                    cpu_slots = (
+                        updated_slots
+                        if len(cpu_hist_refresh) == n_ref
+                        else _to_dev_i64([slot for slot, _ in cpu_hist_refresh])
+                    )
+                    hist_t = self.tensors["history"]
+                    last_t = self.tensors["last_tokens"]
+                    if use_stager:
+                        n_ch = len(cpu_hist_refresh)
+                        flat_hist: list[int] = []
+                        for _, history in cpu_hist_refresh:
+                            flat_hist.extend([-1] * (HISTORY_WINDOW - len(history)))
+                            flat_hist.extend(history)
+                        last_vals = [history[-1] if history else 0 for _, history in cpu_hist_refresh]
+                        hist_len = len(flat_hist)
+                        packed_hist = _to_dev_i64(flat_hist + last_vals)
+                        hist_t.index_copy_(
+                            0,
+                            cpu_slots,
+                            packed_hist[:hist_len].view(n_ch, HISTORY_WINDOW).to(dtype=hist_t.dtype),
+                        )
+                        last_t.index_copy_(0, cpu_slots, packed_hist[hist_len:].to(dtype=last_t.dtype))
+                    else:
+                        hist_values = {
+                            "history": [
+                                [-1] * (HISTORY_WINDOW - len(history)) + history for _, history in cpu_hist_refresh
+                            ],
+                            "last_tokens": [history[-1] if history else 0 for _, history in cpu_hist_refresh],
+                        }
+                        for name, data in hist_values.items():
+                            tensor = self.tensors[name]
+                            tensor.index_copy_(0, cpu_slots, index_to_device(data, self.device, dtype=tensor.dtype))
+        if cuda_history_refresh:
+            hist_tensor = self.tensors["history"]
+            last_tensor = self.tensors["last_tokens"]
+            hist_dtype = hist_tensor.dtype
+            last_dtype = last_tensor.dtype
+            if len(cuda_history_refresh) >= 2:
+                trimmed = [(slot, tail.reshape(-1)[-HISTORY_WINDOW:]) for slot, tail in cuda_history_refresh]
+                lens = {int(t.numel()) for _, t in trimmed}
+                if len(lens) == 1:
+                    n_el = next(iter(lens))
+                    slot_idx = _to_dev_i64([slot for slot, _ in trimmed])
+                    if n_el == 0:
+                        rows_buf = torch.full((len(trimmed), HISTORY_WINDOW), -1, dtype=hist_dtype, device=self.device)
+                        hist_tensor.index_copy_(0, slot_idx, rows_buf)
+                        last_tensor.index_copy_(
+                            0, slot_idx, torch.zeros((len(trimmed),), dtype=last_dtype, device=self.device)
+                        )
+                    else:
+                        stacked = torch.stack([t for _, t in trimmed], dim=0)
+                        if n_el < HISTORY_WINDOW:
+                            rows_buf = torch.full(
+                                (len(trimmed), HISTORY_WINDOW), -1, dtype=hist_dtype, device=self.device
+                            )
+                            rows_buf[:, HISTORY_WINDOW - n_el :].copy_(stacked.to(dtype=hist_dtype))
+                            hist_tensor.index_copy_(0, slot_idx, rows_buf)
+                        else:
+                            hist_tensor.index_copy_(0, slot_idx, stacked.to(dtype=hist_dtype))
+                        last_tensor.index_copy_(0, slot_idx, stacked[:, -1].to(dtype=last_dtype))
+                    trimmed = []
+            else:
+                trimmed = None
+            if trimmed is None or trimmed:
+                for slot, tail in cuda_history_refresh:
+                    tail_1d = tail.reshape(-1)[-HISTORY_WINDOW:]
+                    n_el = int(tail_1d.numel())
+                    row = hist_tensor[slot]
+                    if n_el == 0:
+                        row.fill_(-1)
+                        last_tensor[slot].fill_(0)
+                    else:
+                        if n_el < HISTORY_WINDOW:
+                            row[: HISTORY_WINDOW - n_el].fill_(-1)
+                        row[HISTORY_WINDOW - n_el :].copy_(tail_1d.to(dtype=hist_dtype))
+                        last_tensor[slot].copy_(tail_1d[-1].to(dtype=last_dtype))
 
         indices = self.indices.get(slots)
         if indices is None:
             if len(self.indices) >= 16:
                 self.indices.clear()
             indices = self.indices[slots] = index_to_device(slots, self.device)
-        for name, tensor in self.tensors.items():
-            torch.index_select(tensor, 0, indices, out=getattr(workspace, name))
+        if len(slots) == 1:
+            slot0 = slots[0]
+            self._last_single_gather = (indices, slot0)
+            for name, tensor in self.tensors.items():
+                getattr(workspace, name).copy_(tensor[slot0 : slot0 + 1])
+        else:
+            self._last_single_gather = None
+            for name, tensor in self.tensors.items():
+                torch.index_select(tensor, 0, indices, out=getattr(workspace, name))
         return indices
 
     def scatter(self, workspace: TalkerCudaKStepState, indices: torch.Tensor) -> None:
+        single = getattr(self, "_last_single_gather", None)
+        if single is not None and single[0] is indices:
+            slot0 = single[1]
+            for name, tensor in self.tensors.items():
+                tensor[slot0 : slot0 + 1].copy_(getattr(workspace, name))
+            return
         for name, tensor in self.tensors.items():
             tensor.index_copy_(0, indices, getattr(workspace, name))
 
@@ -610,7 +798,53 @@ def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple
             if uniform:
                 target.zero_()
                 if values[0]:
-                    target[:, list(values[0])] = True
+                    if len(values[0]) == 1:
+                        target[:, values[0][0]].fill_(True)
+                    else:
+                        target[:, list(values[0])] = True
+            elif target.is_cuda:
+                bufs = getattr(workspace, "_param_host_bufs", None)
+                if bufs is None:
+                    bufs = workspace._param_host_bufs = {}
+                slot_entry = bufs.get(target.dtype)
+                if slot_entry is None:
+                    slot_entry = bufs[target.dtype] = [[PinnedHostBuffer() for _ in range(16)], 0]
+                ring, cursor = slot_entry
+                n_ring = len(ring)
+                needed_elems = int(target.numel())
+                min_elems = max(
+                    needed_elems, max(int(target.shape[0]), 32) * (needed_elems // max(int(target.shape[0]), 1))
+                )
+                chosen = -1
+                for off in range(n_ring):
+                    cand = (cursor + off) % n_ring
+                    cbuf = ring[cand]
+                    hbuf = cbuf._host
+                    done = cbuf._done
+                    if (
+                        hbuf is not None
+                        and hbuf.dtype == target.dtype
+                        and hbuf.numel() >= needed_elems
+                        and (done is None or done.query())
+                    ):
+                        chosen = cand
+                        break
+                if chosen < 0:
+                    chosen = cursor
+                    for off in range(n_ring):
+                        cand = (cursor + off) % n_ring
+                        done = ring[cand]._done
+                        if done is None or done.query():
+                            chosen = cand
+                            break
+                buf = ring[chosen]
+                slot_entry[1] = (chosen + 1) % n_ring
+                with buf.stage(target.shape, target.dtype, target.device, min_elements=min_elems) as staged:
+                    staged.zero_()
+                    for row, stop_ids in enumerate(values):
+                        if stop_ids:
+                            staged[row, list(stop_ids)] = True
+                    target.copy_(staged, non_blocking=True)
             else:
                 mask = torch.zeros(target.shape, dtype=target.dtype, device="cpu")
                 for row, stop_ids in enumerate(values):
@@ -619,22 +853,65 @@ def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple
                 target.copy_(mask, non_blocking=True)
         elif uniform:
             target.fill_(values[0])
+        elif target.is_cuda:
+            bufs = getattr(workspace, "_param_host_bufs", None)
+            if bufs is None:
+                bufs = workspace._param_host_bufs = {}
+            slot_entry = bufs.get(target.dtype)
+            if slot_entry is None:
+                slot_entry = bufs[target.dtype] = [[PinnedHostBuffer() for _ in range(16)], 0]
+            ring, cursor = slot_entry
+            n_ring = len(ring)
+            needed_elems = int(target.numel())
+            min_elems = max(
+                needed_elems, max(int(target.shape[0]), 32) * (needed_elems // max(int(target.shape[0]), 1))
+            )
+            chosen = -1
+            for off in range(n_ring):
+                cand = (cursor + off) % n_ring
+                cbuf = ring[cand]
+                hbuf = cbuf._host
+                done = cbuf._done
+                if (
+                    hbuf is not None
+                    and hbuf.dtype == target.dtype
+                    and hbuf.numel() >= needed_elems
+                    and (done is None or done.query())
+                ):
+                    chosen = cand
+                    break
+            if chosen < 0:
+                chosen = cursor
+                for off in range(n_ring):
+                    cand = (cursor + off) % n_ring
+                    done = ring[cand]._done
+                    if done is None or done.query():
+                        chosen = cand
+                        break
+            buf = ring[chosen]
+            slot_entry[1] = (chosen + 1) % n_ring
+            with buf.stage(target.shape, target.dtype, target.device, min_elements=min_elems) as staged:
+                staged.numpy()[...] = values
+                target.copy_(staged, non_blocking=True)
         else:
             target.copy_(torch.tensor(values, dtype=target.dtype, device="cpu"), non_blocking=True)
     workspace._bound_parameters = rows
 
 
-def _cuda_kstep_pinned_buffer(model: Any, frames: int, rows: int) -> torch.Tensor:
-    """Pinned landing buffer per (frames, rows); the shapes recur each step."""
+def _cuda_kstep_pinned_buffer(model: Any, frames: int, rows: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+    """Reusable contiguous pinned landing view per (frames, dtype) to avoid per-rows cudaHostAlloc."""
     cache = getattr(model, "_cuda_kstep_pinned", None)
     if cache is None:
         cache = model._cuda_kstep_pinned = {}
-    key = (frames, rows)
-    pinned = cache.get(key)
-    if pinned is None:
-        pinned = torch.empty(frames, rows, 3, dtype=torch.long, pin_memory=True)
-        cache[key] = pinned
-    return pinned
+    needed = int(frames) * int(rows) * 3
+    key = (int(frames), dtype)
+    buf = cache.get(key)
+    if buf is None or buf.numel() < needed:
+        alloc = max(needed, int(frames) * 32 * 3)
+        with torch.inference_mode(False):
+            buf = torch.empty(alloc, dtype=dtype, pin_memory=True)
+        cache[key] = buf
+    return buf[:needed].view(int(frames), int(rows), 3)
 
 
 def _apply_cuda_kstep_host_frames(
@@ -663,6 +940,7 @@ def _apply_cuda_kstep_host_frames(
             continue
         emitted: list[int] = []
         was_finished = bool(state.get("finished", False))
+        step = _codec_int_param(state, "step", 0)
         draws = 0
         for frame in range(frames):
             sampled, emit, finished = host[frame][row]
@@ -671,9 +949,11 @@ def _apply_cuda_kstep_host_frames(
             draws += 1
             if emit:
                 emitted.append(int(sampled))
-            state["step"] = _codec_int_param(state, "step", 0) + 1
-            state["finished"] = bool(finished)
+            step += 1
             was_finished = bool(finished)
+        if draws:
+            state["step"] = step
+            state["finished"] = was_finished
         generator = generators[row]
         if rng_increment:
             request_generators[row].set_offset(rng_offsets[row] + draws * rng_increment)
@@ -709,8 +989,67 @@ def _apply_cuda_kstep_host_frames(
             entry.signature = _cuda_kstep_host_signature(model, request_id, state)
 
 
-def _flush_cuda_kstep_host_pending(model: Any) -> None:
-    """Wait for the packed D2H copy and apply its deferred host bookkeeping."""
+_PREFILL_ASYNC_RING_SLOTS = 8
+
+
+def _apply_prefill_kstep_async_entry(model: Any, entry: tuple[Any, ...]) -> None:
+    event, host_view, rows, validate_nonneg = entry[:4]
+    if not event.query():
+        event.synchronize()
+    packed_host = host_view.tolist()
+    if validate_nonneg and any(row[0] < 0 for row in packed_host):
+        raise RuntimeError("Invalid codec probability distribution or exponential draw")
+    deferred_cleanup = getattr(model, "_deferred_cleanup_ids", ())
+    audio_states = getattr(model, "_request_audio_states", {})
+    for (request_id, state, info, sampled_1d), (sampled_id, finished, emit) in zip(rows, packed_host, strict=True):
+        if request_id in deferred_cleanup or audio_states.get(request_id) is not state:
+            continue
+        model._commit_kstep_sample(request_id, state, info, int(sampled_id), sampled_1d, finished, emit)
+
+
+def _flush_prefill_kstep_async(model: Any, request_ids: tuple[str | None, ...] | None = None) -> None:
+    """Complete deferred single-frame CUDA prefill D2H copies and commit host mirrors."""
+    legacy = getattr(model, "_kstep_pending_async", None)
+    queue: deque | None = getattr(model, "_kstep_pending_async_queue", None)
+    if legacy is not None and (queue is None or legacy not in queue):
+        if queue is None:
+            queue = deque()
+            model._kstep_pending_async_queue = queue
+        queue.appendleft(legacy)
+    if not queue:
+        model._kstep_pending_async = None
+        return
+    if request_ids is None:
+        pending_list = list(queue)
+        queue.clear()
+        model._kstep_pending_async = None
+        for entry in pending_list:
+            _apply_prefill_kstep_async_entry(model, entry)
+        return
+    # Drain any already-completed front entries opportunistically; if any queued
+    # entry overlaps request_ids (or an unknown None id), flush up through the
+    # last overlapping entry in FIFO order to preserve commit ordering.
+    req_set = {rid for rid in request_ids if rid is not None}
+    flush_all = any(rid is None for rid in request_ids)
+    last_overlap = -1
+    if flush_all:
+        last_overlap = len(queue) - 1
+    else:
+        for idx, entry in enumerate(queue):
+            prefill_ids = entry[4] if len(entry) >= 5 else {row[0] for row in entry[2]}
+            if not prefill_ids or (req_set and not req_set.isdisjoint(prefill_ids)):
+                last_overlap = idx
+    flushed = 0
+    while queue and (flushed <= last_overlap or queue[0][0].query()):
+        entry = queue.popleft()
+        flushed += 1
+        model._kstep_pending_async = queue[-1] if queue else None
+        _apply_prefill_kstep_async_entry(model, entry)
+    model._kstep_pending_async = queue[-1] if queue else None
+
+
+def _flush_cuda_kstep_only(model: Any) -> None:
+    """Wait for the packed K-step D2H copy and apply its deferred host bookkeeping."""
     pending = getattr(model, "_cuda_kstep_pending", None)
     if pending is None:
         return
@@ -720,6 +1059,25 @@ def _flush_cuda_kstep_host_pending(model: Any) -> None:
     _apply_cuda_kstep_host_frames(
         model, pinned.tolist(), frames, states, request_ids, generators, request_generators, rng_offsets, rng_increment
     )
+
+
+def _flush_cuda_kstep_host_pending(model: Any) -> None:
+    """Wait for all deferred prefill and K-step D2H copies and apply host bookkeeping."""
+    _flush_prefill_kstep_async(model)
+    _flush_cuda_kstep_only(model)
+
+
+def _flush_cuda_kstep_host_pending_for_requests(model: Any, request_ids: Iterable[str | None] | None) -> None:
+    """Defer host feedback only when every reader is known to be disjoint."""
+    req_ids = None if request_ids is None else tuple(request_ids)
+    if getattr(model, "_kstep_pending_async", None) is not None or getattr(model, "_kstep_pending_async_queue", None):
+        _flush_prefill_kstep_async(model, req_ids)
+    pending = getattr(model, "_cuda_kstep_pending", None)
+    if pending is None:
+        return
+    pending_ids = set(pending[4] or ())
+    if not pending_ids or req_ids is None or any(rid is None or rid in pending_ids for rid in req_ids):
+        _flush_cuda_kstep_only(model)
 
 
 def _apply_codec_window_penalty_gpu(
@@ -1063,6 +1421,24 @@ class MiniCPMO45TalkerSampler(OmniSampler):
 
     def _sample_kstep_controls(self, logits: torch.Tensor, input_batch: InputBatch) -> Mrv2SamplerOutput:
         width = int(self.talker._k_step_frames)
+        if logits.is_cuda and get_num_sampled_and_rejected is _DEFAULT_GET_NUM_SAMPLED_AND_REJECTED:
+            fused = sample_kstep_controls_cuda(
+                logits,
+                input_batch.cu_num_logits,
+                input_batch.seq_lens,
+                input_batch.idx_mapping,
+                self.req_states.prefill_len.gpu,
+                width,
+            )
+            if fused is not None:
+                packed, num_sampled, num_rejected = fused
+                return Mrv2SamplerOutput(
+                    sampled_token_ids=packed,
+                    logprobs_tensors=None,
+                    num_nans=None,
+                    num_sampled=num_sampled,
+                    num_rejected=num_rejected,
+                )
         starts = input_batch.cu_num_logits[:-1].long()
         lengths = input_batch.cu_num_logits[1:] - input_batch.cu_num_logits[:-1]
         positions = torch.arange(width, device=logits.device)
@@ -1150,7 +1526,9 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed = logits if logits.dtype == torch.float32 else logits.float()
             sampler.sampling_states.apply_temperature(processed, expanded, idx_np)
             sampler.sampling_states.apply_min_p(processed, expanded, idx_np)
-        top_k, top_p = sampler.sampling_states.get_top_k_top_p(expanded, idx_np)
+        top_k, top_p, has_topp_only_rows = sampler.sampling_states.get_top_k_top_p(
+            expanded, idx_np, processed.shape[-1]
+        )
         temperature = sampler.sampling_states.temperature.gpu.index_select(0, expanded.long())
         # One logit row per request here, so expanded_idx_mapping equals the
         # host-side idx_mapping_np and the slot ids need no device read.
@@ -1175,6 +1553,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed,
             top_k=top_k,
             top_p=top_p,
+            has_topp_only_rows=has_topp_only_rows,
             temperature=temperature,
             # The host copy is the source of temperature.gpu. Only add_request
             # writes it, before this step's apply_staged_writes, and the next
@@ -1295,6 +1674,41 @@ class MiniCPMO45TalkerRejectionSampler(RejectionSampler):
         return super().__call__(logits, input_batch, draft_logits)
 
 
+@dataclass
+class _TalkerPrefillRow:
+    """Local handoff tensors, optionally staged and embedded by MRv2."""
+
+    token_ids: torch.Tensor
+    hidden_states: torch.Tensor
+    text_embeds: torch.Tensor | None = None
+    condition_embeds: torch.Tensor | None = None
+    full_condition_embeds: torch.Tensor | None = None
+    recompute_code_embeds: torch.Tensor | None = None
+    recompute_code_ids: torch.Tensor | None = None
+    recompute_host_codes: tuple[int, ...] | None = None
+    recompute_full_embeds: torch.Tensor | None = None
+
+    @classmethod
+    def from_info(cls, info: dict[str, Any]) -> _TalkerPrefillRow:
+        """Normalize local tensors, list payloads and packed turn handoffs."""
+        token_ids, hidden_states = get_tts_handoff(info)
+        hidden_states = unpack_handoff_tensor(hidden_states)
+        if isinstance(token_ids, (list, tuple)):
+            token_ids = torch.as_tensor(token_ids, dtype=torch.long, device="cpu")
+        if isinstance(hidden_states, (list, tuple)):
+            hidden_states = torch.as_tensor(hidden_states, dtype=torch.float32, device="cpu")
+        if not isinstance(token_ids, torch.Tensor) or not isinstance(hidden_states, torch.Tensor):
+            available = sorted(key for key in info if not key.startswith("_"))
+            raise ValueError(
+                "MiniCPM-o Talker requires tensor tts_token_ids and "
+                "tts_hidden_states conditioning; "
+                f"received token_ids={type(token_ids).__name__}, "
+                f"hidden_states={type(hidden_states).__name__}, "
+                f"available_keys={available}"
+            )
+        return cls(token_ids, hidden_states)
+
+
 class _MiniCPMTTSProjector(nn.Module):
     """Checkpoint-compatible hidden-state projector used by MiniCPMTTS."""
 
@@ -1325,11 +1739,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         self.vllm_config = vllm_config
         self._enforce_eager = vllm_config.model_config.enforce_eager
         self._native_backbone_graphs = None
-        if (
-            not self._enforce_eager
-            and getattr(config, "duplex_talker_backbone_graph", False) is True
-            and current_omni_platform.is_cuda()
-        ):
+        duplex = self._mrv2_duplex_session()
+        if duplex and config is not None and getattr(config, "duplex_talker_nonterminal_graph", None) is None:
+            # Startup precapture reads owner.config before the first prepare_cuda_kstep call.
+            self.config = copy(config)
+            self.config.duplex_talker_nonterminal_graph = True
+        backbone_flag = getattr(config, "duplex_talker_backbone_graph", None)
+        use_backbone_graph = duplex if backbone_flag is None else backbone_flag is True
+        if not self._enforce_eager and use_backbone_graph and current_omni_platform.is_cuda():
             from .duplex.talker_backbone import NativeTalkerGraphs
 
             self._native_backbone_graphs = NativeTalkerGraphs(vllm_config.scheduler_config.max_num_seqs)
@@ -1517,10 +1934,40 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         )
         self.make_empty_intermediate_tensors = self.tts_model.make_empty_intermediate_tensors
 
+    def _can_slice_emb_text_weight(self) -> bool:
+        """Only bypass ordinary lookups with no forward side effects."""
+        emb = self.emb_text
+        return (
+            type(emb) is nn.Embedding
+            and emb.max_norm is None
+            and emb.padding_idx is None
+            and "forward" not in vars(emb)
+            and not emb._forward_hooks
+            and not emb._forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+        )
+
+    def _audio_bos_embedding(self) -> torch.Tensor:
+        """Embed ``<audio_bos>`` without host-to-device index transfers when backed by ``nn.Embedding``."""
+        if self._can_slice_emb_text_weight() and 0 <= self._tts_bos_id < self.emb_text.weight.shape[0]:
+            return self.emb_text.weight.narrow(0, self._tts_bos_id, 1).clone()
+        return self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
+
     def _boundary_embeddings(self) -> torch.Tensor:
         """Embed the ``<text_eos><audio_bos>`` tail every condition ends with."""
+        if self._can_slice_emb_text_weight() and min(self._text_eos_id, self._tts_bos_id) >= 0:
+            w = self.emb_text.weight
+            return torch.stack((w[self._text_eos_id], w[self._tts_bos_id]), dim=0)
         ids = index_to_device([self._text_eos_id, self._tts_bos_id], self.emb_text.weight.device)
         return self.emb_text(ids)
+
+    def _zero_prefix_embeddings(self, prefix_len: int) -> torch.Tensor:
+        """Materialize ``prefix_len`` zero-token embeddings without allocating index buffers."""
+        if self._can_slice_emb_text_weight():
+            return self.emb_text.weight[0:1].expand(prefix_len, -1).clone()
+        placeholder_ids = torch.zeros(prefix_len, dtype=torch.long, device=self.emb_text.weight.device)
+        return self.emb_text(placeholder_ids)
 
     def _build_condition_embeddings(
         self,
@@ -1529,6 +1976,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         *,
         native_duplex: bool = False,
         close_text: bool = False,
+        text_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if tts_token_ids.numel() == 0 or tts_hidden_states.numel() == 0:
             # The thinker can legally emit an empty speech segment (<|tts_bos|>
@@ -1540,21 +1988,41 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         device = self.emb_text.weight.device
         dtype = self.emb_text.weight.dtype
         # Pinned, non-blocking H2D: a pageable copy would stall every row in the step.
-        token_ids = to_device_nonblocking(tts_token_ids, device).to(dtype=torch.long).reshape(-1)
         hidden = to_device_nonblocking(tts_hidden_states, device).to(dtype=dtype)
-        if hidden.shape[0] != token_ids.shape[0] and token_ids.shape[0] != 1:
+        if hidden.shape[0] != tts_token_ids.numel() and tts_token_ids.numel() != 1:
             raise ValueError(
                 "MiniCPM-o Talker condition length mismatch: "
-                f"token_ids={token_ids.shape[0]} hidden_states={hidden.shape[0]}"
+                f"token_ids={tts_token_ids.numel()} hidden_states={hidden.shape[0]}"
             )
-        text_embeds = self.emb_text(token_ids)
+        if text_embeds is None:
+            token_ids = to_device_nonblocking(tts_token_ids, device).to(dtype=torch.long).reshape(-1)
+            text_embeds = self.emb_text(token_ids)
         hidden_embeds = self.projector_semantic(hidden)
         if self._normalize:
             hidden_embeds = F.normalize(hidden_embeds, p=2, dim=-1)
-        audio_bos = self.emb_text(index_to_device([self._tts_bos_id], device))
-        condition = text_embeds + hidden_embeds
+        return self._append_condition_boundaries(text_embeds + hidden_embeds, native_duplex, close_text)
+
+    _default_build_condition_embeddings = _build_condition_embeddings
+
+    def _append_condition_boundaries(
+        self, condition: torch.Tensor, native_duplex: bool, close_text: bool
+    ) -> torch.Tensor:
+        if self._can_slice_emb_text_weight():
+            w = self.emb_text.weight
+            if native_duplex and not close_text:
+                if 0 <= self._tts_bos_id < w.shape[0]:
+                    # Match MiniCPMTTS.generate_chunk's streaming condition without extra clone.
+                    return torch.cat([condition, w.narrow(0, self._tts_bos_id, 1)], dim=0)
+            elif 0 <= self._text_eos_id < w.shape[0] and 0 <= self._tts_bos_id < w.shape[0]:
+                # Offline and turn-end condition: append <text_eos><audio_bos> directly via cat.
+                return torch.cat(
+                    [condition, w.narrow(0, self._text_eos_id, 1), w.narrow(0, self._tts_bos_id, 1)],
+                    dim=0,
+                )
+        # Preserve the original lookup sequence for hooks, max_norm and
+        # custom embeddings, including the standalone BOS lookup at turn end.
+        audio_bos = self._audio_bos_embedding()
         if native_duplex and not close_text:
-            # Match MiniCPMTTS.generate_chunk's streaming condition.
             return torch.cat([condition, audio_bos], dim=0)
         # Offline, and the turn-end condition of a native-duplex turn whose text
         # ends a sentence: <text_eos> tells the Talker no more text follows, as
@@ -1593,6 +2061,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         request_id: str,
         info_dict: Mapping[str, Any],
         meta: Mapping[str, Any],
+        recompute_code_embeds: torch.Tensor | None = None,
+        recompute_code_ids: torch.Tensor | None = None,
+        recompute_host_codes: tuple[int, ...] | None = None,
+        recompute_full_embeds: torch.Tensor | None = None,
+        _owns_current_condition: bool = False,
+        _owns_condition_slice: bool = False,
     ) -> torch.Tensor:
         """Return the official one-previous-chunk sliding-recompute window."""
         condition_seq = meta.get("streaming_condition_seq")
@@ -1603,6 +2077,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # the persistent async-chunk lifecycle, so they need no window state.
             return current_condition
 
+        def _snapshot_condition(cond: torch.Tensor) -> torch.Tensor:
+            if _owns_current_condition and (
+                cond._base is None or (_owns_condition_slice and cond.untyped_storage().nbytes() <= 2 * 1024 * 1024)
+            ):
+                return cond.detach()
+            return cond.detach().clone()
+
         turn_start = bool(meta.get("turn_start"))
         recompute = meta.get("streaming_prompt_recompute") is True
         states = self._request_condition_states
@@ -1612,7 +2093,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 raise ValueError("streaming prompt recompute cannot cross a native duplex turn boundary")
             states[request_id] = {
                 "condition_seq": condition_seq,
-                "condition": current_condition.detach().clone(),
+                "condition": _snapshot_condition(current_condition),
                 "base_recent_codes": (),
             }
             return current_condition
@@ -1622,7 +2103,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 raise ValueError("streaming prompt recompute is missing the previous Talker condition")
             states[request_id] = {
                 "condition_seq": condition_seq,
-                "condition": current_condition.detach().clone(),
+                "condition": _snapshot_condition(current_condition),
                 "base_recent_codes": (),
             }
             return current_condition
@@ -1661,7 +2142,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                         raise ValueError("streaming Talker condition lost its frozen codec history")
                 states[request_id] = {
                     "condition_seq": condition_seq,
-                    "condition": current_condition.detach().clone(),
+                    "condition": _snapshot_condition(current_condition),
                     "base_recent_codes": base_recent_codes,
                 }
                 return current_condition
@@ -1685,57 +2166,84 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if not isinstance(previous_condition, torch.Tensor):
             raise ValueError("streaming prompt recompute lost the previous Talker condition")
 
-        ids = info_dict.get("ids")
-        previous_codes = ids.get("streaming_prompt_previous_codes") if isinstance(ids, Mapping) else None
-        if not isinstance(previous_codes, (torch.Tensor, list, tuple)):
-            raise ValueError("streaming prompt recompute is missing confirmed codec ids")
-        count = previous_codes.numel() if isinstance(previous_codes, torch.Tensor) else len(previous_codes)
-        if count >= _DUPLEX_TURN_END_CODEC_TOKENS:
-            raise ValueError(f"streaming prompt recompute has too many codec ids: {count}")
-        if self._k_step_frames > 0 and count:
-            # K-step: the scheduler's confirmed slice carries the 0/1 control
-            # rows the two-wide head emits, not codec ids -- feeding them to
-            # emb_code would silently rebuild the prompt from continue/stop
-            # markers (both have valid embeddings and pass the range check
-            # below). The model recorded the real frame it confirmed at each
-            # of those positions, one row per forwarded frame, so swap the
-            # values in. The slice only ever covers the frames confirmed
-            # since the current prompt, i.e. the tail of that history.
-            codec_history = getattr(self, "_request_codec_history", {}).get(request_id)
-            if codec_history is None or len(codec_history) < count:
-                raise ValueError(
-                    "K-step streaming prompt recompute is missing confirmed codec frames: "
-                    f"history={len(codec_history) if codec_history is not None else 0}, "
-                    f"confirmed={count}"
-                )
-            previous_codes = codec_history[-count:]
-        if isinstance(previous_codes, torch.Tensor):
-            code_ids = previous_codes.to(device=self.emb_code[0].weight.device, dtype=torch.long).reshape(-1)
-        else:
-            code_ids = torch.as_tensor(previous_codes, device=self.emb_code[0].weight.device, dtype=torch.long)
-        if code_ids.numel() and bool(((code_ids < 0) | (code_ids >= self._codec_eos_id)).any()):
-            raise ValueError("streaming prompt recompute codec ids include an invalid or terminal token")
-
         parts = [previous_condition]
-        if code_ids.numel():
-            parts.append(self.emb_code[0](code_ids))
+        if recompute_code_embeds is not None and recompute_host_codes is not None:
+            host_codes = recompute_host_codes
+            code_ids = recompute_code_ids
+            if recompute_code_embeds.shape[0]:
+                parts.append(recompute_code_embeds)
+        else:
+            ids = info_dict.get("ids")
+            previous_codes = ids.get("streaming_prompt_previous_codes") if isinstance(ids, Mapping) else None
+            if not isinstance(previous_codes, (torch.Tensor, list, tuple)):
+                raise ValueError("streaming prompt recompute is missing confirmed codec ids")
+            count = previous_codes.numel() if isinstance(previous_codes, torch.Tensor) else len(previous_codes)
+            if count >= _DUPLEX_TURN_END_CODEC_TOKENS:
+                raise ValueError(f"streaming prompt recompute has too many codec ids: {count}")
+            if self._k_step_frames > 0 and count:
+                # K-step: the scheduler's confirmed slice carries the 0/1 control
+                # rows the two-wide head emits, not codec ids -- feeding them to
+                # emb_code would silently rebuild the prompt from continue/stop
+                # markers (both have valid embeddings and pass the range check
+                # below). The model recorded the real frame it confirmed at each
+                # of those positions, one row per forwarded frame, so swap the
+                # values in. The slice only ever covers the frames confirmed
+                # since the current prompt, i.e. the tail of that history.
+                codec_history = getattr(self, "_request_codec_history", {}).get(request_id)
+                if codec_history is None or len(codec_history) < count:
+                    raise ValueError(
+                        "K-step streaming prompt recompute is missing confirmed codec frames: "
+                        f"history={len(codec_history) if codec_history is not None else 0}, "
+                        f"confirmed={count}"
+                    )
+                previous_codes = codec_history[-count:]
+            device = self.emb_code[0].weight.device
+            host_codes = None
+            if isinstance(previous_codes, torch.Tensor) and previous_codes.device.type != "cpu":
+                code_ids = previous_codes.to(device=device, dtype=torch.long).reshape(-1)
+                if code_ids.numel() and bool(((code_ids < 0) | (code_ids >= self._codec_eos_id)).any()):
+                    raise ValueError("streaming prompt recompute codec ids include an invalid or terminal token")
+            else:
+                if isinstance(previous_codes, torch.Tensor):
+                    host_codes = tuple(previous_codes.to(dtype=torch.long).reshape(-1).tolist())
+                else:
+                    host_codes = tuple(int(c) for c in previous_codes)
+                if any(c < 0 or c >= self._codec_eos_id for c in host_codes):
+                    raise ValueError("streaming prompt recompute codec ids include an invalid or terminal token")
+                if not host_codes:
+                    code_ids = torch.empty(0, dtype=torch.long, device=device)
+                elif (
+                    device.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing()
+                ):
+                    code_ids = self._stage_i64(host_codes, device)
+                else:
+                    # Own the pinned transfer even if the caller reuses a pinned view immediately.
+                    code_ids = index_to_device(host_codes, device)
+            if code_ids.numel():
+                parts.append(self.emb_code[0](code_ids))
         parts.append(current_condition)
-        full_embeddings = torch.cat(parts, dim=0)
+        if recompute_full_embeds is not None and recompute_code_embeds is not None and recompute_host_codes is not None:
+            full_embeddings = recompute_full_embeds
+        else:
+            full_embeddings = torch.cat(parts, dim=0)
         previous_base_codes = state.get("base_recent_codes")
         if not isinstance(previous_base_codes, (tuple, torch.Tensor)):
             raise ValueError("streaming Talker condition lost its frozen codec history")
+        if isinstance(previous_base_codes, torch.Tensor):
+            assert code_ids is not None
+            recent = torch.cat([previous_base_codes, code_ids])[-_CODEC_PENALTY_WINDOW:]
+        else:
+            if host_codes is None:
+                assert code_ids is not None
+                host_codes = tuple(code_ids.tolist())
+            recent = (*previous_base_codes, *host_codes)[-_CODEC_PENALTY_WINDOW:]
         states[request_id] = {
             "condition_seq": condition_seq,
-            "condition": current_condition.detach().clone(),
-            "active_embeddings": full_embeddings.detach().clone(),
-            # Official generate_with_buffer keeps all_generated_tokens across
-            # sliding recomputes, so the first sample in this chunk still sees
-            # the previous chunk's repetition-penalty window.
-            "base_recent_codes": (
-                torch.cat([previous_base_codes, code_ids])[-_CODEC_PENALTY_WINDOW:]
-                if isinstance(previous_base_codes, torch.Tensor)
-                else (*previous_base_codes, *(int(code_id) for code_id in code_ids.tolist()))[-_CODEC_PENALTY_WINDOW:]
-            ),
+            "condition": _snapshot_condition(current_condition),
+            # full_embeddings is freshly allocated by torch.cat above and never mutated in place.
+            "active_embeddings": full_embeddings.detach(),
+            # Preserve the previous chunk's penalty window across sliding recomputes.
+            "base_recent_codes": recent,
         }
         return full_embeddings
 
@@ -1748,8 +2256,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         """Build request-local prefill/decode embeddings for the vLLM runner."""
         # Prefill/chunk-boundary recompute reads the codec history mirror; a
         # fused commit may have deferred its host bookkeeping one step back.
-        _flush_cuda_kstep_host_pending(self)
+        _flush_cuda_kstep_host_pending_for_requests(self, (_request_id(info_dict),))
         del input_embeds
+        return self._preprocess_row(input_ids, info_dict)
+
+    def _preprocess_row(
+        self,
+        input_ids: torch.Tensor,
+        info_dict: dict[str, Any],
+        prepared: _TalkerPrefillRow | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        """Apply the same prompt slicing, recompute and request state transitions on both paths."""
         span_len = int(input_ids.shape[0])
         is_prefill = bool(info_dict.get("_omni_is_prefill", False))
         state = info_dict.get("audio_state")
@@ -1761,6 +2278,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         request_id = _request_key(info_dict, 0)
 
         if is_prefill or first_call:
+            if request_id in getattr(self, "_deferred_cleanup_ids", ()):
+                self._flush_deferred_cleanup()
             live = info_dict.get("minicpmo_live")
             live_budget: tuple[int, int] | None = None
             unit_aligned = False
@@ -1774,24 +2293,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 meta = info_dict.get("meta")
                 drain_kind = _DRAIN_NONE
             else:
-                token_ids, hidden_states = get_tts_handoff(info_dict)
-                hidden_states = unpack_handoff_tensor(hidden_states)
-                # Cross-process stage transport serializes CPU tensors as lists.
-                # Normalize both local tensor handoffs and transported payloads
-                # before validating/building the Talker condition.
-                if isinstance(token_ids, (list, tuple)):
-                    token_ids = torch.as_tensor(token_ids, dtype=torch.long)
-                if isinstance(hidden_states, (list, tuple)):
-                    hidden_states = torch.as_tensor(hidden_states, dtype=torch.float32)
-                if not isinstance(token_ids, torch.Tensor) or not isinstance(hidden_states, torch.Tensor):
-                    available = sorted(key for key in info_dict if not key.startswith("_"))
-                    raise ValueError(
-                        "MiniCPM-o Talker requires tensor tts_token_ids and "
-                        "tts_hidden_states conditioning; "
-                        f"received token_ids={type(token_ids).__name__}, "
-                        f"hidden_states={type(hidden_states).__name__}, "
-                        f"available_keys={available}"
-                    )
+                row = prepared if prepared is not None else _TalkerPrefillRow.from_info(info_dict)
+                token_ids, hidden_states = row.token_ids, row.hidden_states
                 # An empty condition means the thinker chose not to speak: finish the
                 # request up front so it emits zero audio codes instead of killing
                 # the stage engine.
@@ -1808,22 +2311,37 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     )
                 drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
                 if speech_flush or (unit_aligned and empty):
-                    full_embeds = self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
+                    full_embeds = self._audio_bos_embedding()
+                    owns_current_condition = False
                 else:
-                    full_embeds = self._build_condition_embeddings(
-                        token_ids,
-                        hidden_states,
-                        native_duplex=native_duplex,
-                        close_text=(unit_aligned and bool(meta.get("turn_end"))) or drain_kind == _DRAIN_UNTIL_SILENT,
-                    )
+                    close_text = (unit_aligned and bool(meta.get("turn_end"))) or drain_kind == _DRAIN_UNTIL_SILENT
+                    if row.full_condition_embeds is not None:
+                        full_embeds = row.full_condition_embeds
+                    elif row.condition_embeds is not None:
+                        full_embeds = self._append_condition_boundaries(row.condition_embeds, native_duplex, close_text)
+                    else:
+                        full_embeds = self._build_condition_embeddings(
+                            token_ids,
+                            hidden_states,
+                            native_duplex=native_duplex,
+                            close_text=close_text,
+                            text_embeds=row.text_embeds,
+                        )
+                    owns_current_condition = True
             if native_duplex:
                 full_embeds = self._build_streaming_recompute_embeddings(
                     full_embeds,
                     request_id=request_id,
                     info_dict=info_dict,
                     meta=meta if isinstance(meta, Mapping) else {},
+                    recompute_code_embeds=row.recompute_code_embeds if not isinstance(live, Mapping) else None,
+                    recompute_code_ids=row.recompute_code_ids if not isinstance(live, Mapping) else None,
+                    recompute_host_codes=row.recompute_host_codes if not isinstance(live, Mapping) else None,
+                    recompute_full_embeds=row.recompute_full_embeds if not isinstance(live, Mapping) else None,
+                    _owns_current_condition=owns_current_condition if not isinstance(live, Mapping) else False,
+                    _owns_condition_slice=(not isinstance(live, Mapping) and row.full_condition_embeds is not None),
                 )
-            retained_codes: list[int] = []
+            retained_codes: list[int] | torch.Tensor = []
             condition_seq = meta.get("streaming_condition_seq") if isinstance(meta, Mapping) else None
             if (
                 native_duplex
@@ -1854,12 +2372,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     )
             prefix_len = target_len - full_embeds.shape[0]
             if prefix_len > 0:
-                placeholder_ids = torch.zeros(
-                    prefix_len,
-                    dtype=torch.long,
-                    device=self.emb_text.weight.device,
-                )
-                full_embeds = torch.cat([self.emb_text(placeholder_ids), full_embeds], dim=0)
+                full_embeds = torch.cat([self._zero_prefix_embeddings(prefix_len), full_embeds], dim=0)
             embeds = full_embeds[offset : offset + span_len]
             if embeds.shape[0] != span_len:
                 raise ValueError(
@@ -1916,7 +2429,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 codec_inputs = getattr(self, "_request_codec_device_inputs", None)
                 if isinstance(codec_inputs, dict):
                     codec_inputs.pop(request_id, None)
-            empty_codes = torch.empty(0, dtype=torch.long, device="cpu")
             return (
                 input_ids,
                 embeds,
@@ -1924,7 +2436,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     "audio_state": state,
                     # Prefill has no previous codec id. vLLM samples the first
                     # code after this forward; the next decode emits it.
-                    "codes": {"audio": empty_codes},
+                    "codes": {"audio": _EMPTY_CPU_LONG},
                 },
             )
 
@@ -1936,8 +2448,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # eligible. The sampler is forced to EOS; any shape-correct
             # embedding is enough for these leftover decode rows.
             weight = self.emb_code[0].weight
-            empty_codes = torch.empty(0, dtype=torch.long, device="cpu")
-            return input_ids, weight.new_zeros((span_len, weight.shape[1])), {"codes": {"audio": empty_codes}}
+            return input_ids, weight.new_zeros((span_len, weight.shape[1])), {"codes": {"audio": _EMPTY_CPU_LONG}}
 
         # Decode: vLLM's previous sampled codec id is this step's input.
         # Embed it with the codec table (not the 32k Llama embed_tokens) and
@@ -1974,7 +2485,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 state["finished"] = True
             elif stored is None:
                 self._request_audio_states[request_id] = {"finished": True, "step": 0}
-            delta = torch.empty(0, dtype=torch.long, device="cpu")
+            delta = _EMPTY_CPU_LONG
         else:
             # The runner and connector consume CPU IDs; reuse the scalar
             # already read for EOS instead of copying the same token again.
@@ -2006,8 +2517,446 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         return int(getattr(self, "_k_step_frames", 0) or 0) <= 1
 
     @property
+    def mrv2_preprocess_overwrites_embeds(self) -> bool:
+        """K>1 Talker steps overwrite every active embedding row in preprocess/rewrite."""
+        return int(getattr(self, "_k_step_frames", 0) or 0) > 1
+
+    @property
     def logits_vocab_size(self) -> int:
         return int(self._num_audio_tokens)
+
+    def prewarm_cuda_host_buffers(
+        self,
+        device: torch.device,
+        *,
+        max_rows: int = 32,
+        frames: int = 25,
+    ) -> None:
+        """Pre-allocate Talker pinned staging buffers and UVA stagers at startup."""
+        if device.type != "cuda" or torch.version.hip is not None or torch.cuda.is_current_stream_capturing():
+            return
+        max_r = max(int(max_rows), 32)
+        n_frames = max(int(frames), 1)
+        i64_stager = getattr(self, "_tts_i64_stager", None)
+        if i64_stager is None:
+            i64_stager = self._tts_i64_stager = DeviceStager(dtype=torch.int64, slots=128, group=8, capacity=2048)
+        for _ in range(i64_stager._slots):
+            i64_stager([0], device)
+        f32_stager = getattr(self, "_tts_f32_stager", None)
+        if f32_stager is None:
+            f32_stager = self._tts_f32_stager = DeviceStager(dtype=torch.float32, slots=64, group=8, capacity=256)
+        for _ in range(f32_stager._slots):
+            f32_stager([0.0], device)
+        _cuda_kstep_pinned_buffer(self, n_frames, max_r, dtype=torch.int32)
+        ring = getattr(self, "_kstep_prefill_async_ring", None)
+        if ring is None:
+            ring = self._kstep_prefill_async_ring = [None] * _PREFILL_ASYNC_RING_SLOTS
+            self._kstep_prefill_async_cursor = 0
+        for i in range(len(ring)):
+            buf = ring[i]
+            if buf is None or buf.shape[0] < max_r or buf.dtype != torch.int32:
+                with torch.inference_mode(False):
+                    ring[i] = torch.empty((max_r, 3), dtype=torch.int32, pin_memory=True)
+        pending_pinned = getattr(self, "_kstep_pending_pinned", None)
+        if pending_pinned is None or pending_pinned.shape[0] < max_r or pending_pinned.dtype != torch.int32:
+            with torch.inference_mode(False):
+                self._kstep_pending_pinned = torch.empty((max_r, 3), dtype=torch.int32, pin_memory=True)
+        projector = getattr(self, "projector_semantic", None)
+        first_layer = getattr(projector, "linear1", projector)
+        hidden_dim = int(getattr(first_layer, "in_features", 0) or 0)
+        if hidden_dim > 0:
+            h_ring = getattr(self, "_tts_hidden_pin_ring", None)
+            if h_ring is None:
+                h_ring = self._tts_hidden_pin_ring = [PinnedHostBuffer() for _ in range(16)]
+                self._tts_hidden_pin_cursor = 0
+            min_elems = max(128, max_r * 4) * hidden_dim
+            # Stage 0 handoff hidden states arrive as float32; prewarm float32
+            # across all ring slots so live C=32 prefills avoid cudaHostAlloc.
+            for hbuf in h_ring:
+                with hbuf.stage((1, hidden_dim), torch.float32, device, min_elements=min_elems):
+                    pass
+        from .talker_codec_sample import prewarm_scalar_i32_pinned_buffers
+
+        prewarm_scalar_i32_pinned_buffers(device)
+        from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import prewarm_codec_delta_d2h_pin
+
+        prewarm_codec_delta_d2h_pin()
+
+    def _stage_i64(self, values: np.ndarray | Sequence[int], device: torch.device) -> torch.Tensor:
+        if device.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing():
+            stager = getattr(self, "_tts_i64_stager", None)
+            if stager is None:
+                stager = self._tts_i64_stager = DeviceStager(dtype=torch.int64, slots=128, group=8, capacity=2048)
+            return stager(values, device)
+        return index_to_device(values, device, dtype=torch.long)
+
+    def _stage_f32(self, values: np.ndarray | Sequence[float], device: torch.device) -> torch.Tensor:
+        if device.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing():
+            stager = getattr(self, "_tts_f32_stager", None)
+            if stager is None:
+                stager = self._tts_f32_stager = DeviceStager(dtype=torch.float32, slots=64, group=8, capacity=256)
+            return stager(values, device)
+        return index_to_device(values, device, dtype=torch.float32)
+
+    def _stage_hidden_rows_h2d(
+        self,
+        group: list[_TalkerPrefillRow],
+        device: torch.device,
+        *,
+        _reuse_dev_buf: bool = False,
+    ) -> torch.Tensor:
+        if device.type == "cuda" and torch.version.hip is None and not torch.cuda.is_current_stream_capturing():
+            ring = getattr(self, "_tts_hidden_pin_ring", None)
+            if ring is None:
+                ring = self._tts_hidden_pin_ring = [PinnedHostBuffer() for _ in range(16)]
+                self._tts_hidden_pin_cursor = 0
+            cursor = getattr(self, "_tts_hidden_pin_cursor", 0)
+            total_rows = sum(int(row.hidden_states.shape[0]) for row in group)
+            hidden_dim = int(group[0].hidden_states.shape[1])
+            dtype = group[0].hidden_states.dtype
+            needed = total_rows * hidden_dim
+            min_elements = max(needed, 128 * hidden_dim)
+            n_ring = len(ring)
+            chosen = -1
+            for off in range(n_ring):
+                cand = (cursor + off) % n_ring
+                cbuf = ring[cand]
+                hbuf = cbuf._host
+                done = cbuf._done
+                if (
+                    hbuf is not None
+                    and hbuf.dtype == dtype
+                    and hbuf.numel() >= needed
+                    and (done is None or done.query())
+                ):
+                    chosen = cand
+                    break
+            if chosen < 0:
+                chosen = cursor
+                for off in range(n_ring):
+                    cand = (cursor + off) % n_ring
+                    done = ring[cand]._done
+                    if done is None or done.query():
+                        chosen = cand
+                        break
+            host_buf = ring[chosen]
+            self._tts_hidden_pin_cursor = (chosen + 1) % n_ring
+            with host_buf.stage((total_rows, hidden_dim), dtype, device, min_elements=min_elements) as staged_host:
+                offset = 0
+                for row in group:
+                    n_rows = int(row.hidden_states.shape[0])
+                    staged_host[offset : offset + n_rows].copy_(row.hidden_states)
+                    offset += n_rows
+                if _reuse_dev_buf:
+                    dev_cache = getattr(self, "_tts_hidden_dev_bufs", None)
+                    if dev_cache is None:
+                        dev_cache = self._tts_hidden_dev_bufs = {}
+                    buf_key = (device, dtype, hidden_dim)
+                    dev_buf = dev_cache.get(buf_key)
+                    if dev_buf is None or int(dev_buf.shape[0]) < total_rows:
+                        with torch.inference_mode(False):
+                            dev_buf = torch.empty((max(total_rows, 128), hidden_dim), dtype=dtype, device=device)
+                        dev_cache[buf_key] = dev_buf
+                    staged_dev = dev_buf[:total_rows]
+                else:
+                    staged_dev = torch.empty((total_rows, hidden_dim), dtype=dtype, device=device)
+                staged_dev.copy_(staged_host, non_blocking=True)
+            return staged_dev
+        packed = torch.cat([row.hidden_states for row in group])
+        return to_device_nonblocking(packed, device)
+
+    def preprocess_prefill_rows_mrv2(
+        self,
+        *,
+        entries: list[tuple[int, int, dict[str, Any]]],
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor,
+    ) -> list[dict[str, Any] | None]:
+        """Batch MRv2 handoff copies and text gathers, leaving unsupported rows untouched.
+
+        Keep projection and normalization at their original per-request shapes.
+        Changing the reduction kernels can change both FP32 and BF16 conditions.
+        A None result leaves the row for the runner's ordinary preprocess call.
+        """
+        results: list[dict[str, Any] | None] = [None] * len(entries)
+        if len(entries) < 2 or not self._can_slice_emb_text_weight():
+            return results
+        weight = self.emb_text.weight
+        device = weight.device
+        if (
+            input_embeds.device != device
+            or input_embeds.dtype != weight.dtype
+            or input_embeds.ndim != 2
+            or input_embeds.shape[1] != weight.shape[1]
+        ):
+            return results
+
+        projector = self.projector_semantic
+        first_layer = projector.linear1 if isinstance(projector, _MiniCPMTTSProjector) else projector
+        hidden_width = getattr(first_layer, "in_features", None)
+        rows: dict[int, _TalkerPrefillRow] = {}
+        text_groups: dict[torch.device, list[_TalkerPrefillRow]] = {}
+        host_groups: dict[torch.dtype, list[_TalkerPrefillRow]] = {}
+        for idx, (start, span, info) in enumerate(entries):
+            if (
+                span <= 0
+                or start < 0
+                or start + span > min(input_ids.shape[0], input_embeds.shape[0])
+                or isinstance(info.get("minicpmo_live"), Mapping)
+                or (not info.get("_omni_is_prefill") and isinstance(info.get("audio_state"), dict))
+            ):
+                continue
+            try:
+                row = _TalkerPrefillRow.from_info(info)
+            except (TypeError, ValueError, RuntimeError, OverflowError, msgspec.DecodeError):
+                # Preserve the serial validator and its request-specific diagnostic.
+                continue
+            tokens, hidden = row.token_ids, row.hidden_states
+            meta = info.get("meta")
+            flush = info.get("native_duplex") and isinstance(meta, Mapping) and meta.get(SPEECH_FLUSH_KEY)
+            if not flush and tokens.numel() and hidden.numel():
+                if (
+                    hidden.ndim != 2
+                    or hidden.shape[1] != hidden_width
+                    or tokens.numel() not in (1, hidden.shape[0])
+                    or tokens.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+                    or tokens.layout != torch.strided
+                    or hidden.layout != torch.strided
+                    or (tokens.device.type != "cpu" and tokens.device != device)
+                    or (hidden.device.type != "cpu" and hidden.device != device)
+                ):
+                    continue
+                row.token_ids = tokens.reshape(-1).long()
+                if tokens.device.type == "cpu" and any(i < 0 or i >= weight.shape[0] for i in row.token_ids.tolist()):
+                    continue
+                text_groups.setdefault(tokens.device, []).append(row)
+                if device.type != "cpu" and hidden.device.type == "cpu" and hidden.is_contiguous():
+                    host_groups.setdefault(hidden.dtype, []).append(row)
+            rows[idx] = row
+
+        if len(rows) < 2:
+            return results
+
+        _flush_cuda_kstep_host_pending_for_requests(self, (_request_id(entries[idx][2]) for idx in rows))
+        for src_dev, group in text_groups.items():
+            ids = torch.cat([row.token_ids for row in group])
+            if (
+                src_dev.type == "cpu"
+                and device.type == "cuda"
+                and torch.version.hip is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                ids_dev = self._stage_i64(ids.numpy(), device)
+            else:
+                ids_dev = to_device_nonblocking(ids, device)
+            text = self.emb_text(ids_dev)
+            sizes = [row.token_ids.numel() for row in group]
+            for row, part in zip(group, text.split(sizes), strict=True):
+                row.text_embeds = part
+
+        # A custom builder may inspect the original handoff dtype. Projector
+        # hooks may reuse output storage, so consume their results row by row.
+        batch_condition = (
+            getattr(self._build_condition_embeddings, "__func__", None)
+            is MiniCPMO45OmniTTSForConditionalGeneration._default_build_condition_embeddings
+            and type(projector) is _MiniCPMTTSProjector
+            and not any(
+                module._forward_hooks or module._forward_pre_hooks or "forward" in vars(module)
+                for module in projector.modules()
+            )
+        )
+        for group in host_groups.values():
+            staged = self._stage_hidden_rows_h2d(group, device, _reuse_dev_buf=True)
+            if batch_condition:
+                staged = staged.to(dtype=weight.dtype)
+            sizes = [row.hidden_states.shape[0] for row in group]
+            for row, part in zip(group, staged.split(sizes), strict=True):
+                row.hidden_states = part
+
+        if batch_condition:
+            # Only nonempty, non-flush rows have a text gather. Keep the GEMM
+            # and reduction shapes unchanged, including under autocast.
+            cond_entries = [
+                (idx, row)
+                for idx, row in rows.items()
+                if row.text_embeds is not None and row.hidden_states.device == device
+            ]
+            if len(cond_entries) >= 2:
+                text_parts = []
+                proj_parts = []
+                for _, row in cond_entries:
+                    assert row.text_embeds is not None
+                    h_in = row.hidden_states
+                    if h_in.dtype != weight.dtype:
+                        h_in = h_in.to(dtype=weight.dtype)
+                    part = projector(h_in)
+                    if self._normalize:
+                        part = F.normalize(part, p=2, dim=-1)
+                    proj_parts.append(part)
+                    text_parts.append(row.text_embeds.expand(part.shape[0], -1))
+                cond_all = torch.cat(text_parts) + torch.cat(proj_parts)
+                sizes = [part.shape[0] for part in proj_parts]
+                for (_, row), part in zip(cond_entries, cond_all.split(sizes), strict=True):
+                    row.condition_embeds = part
+                # Coalesce per-row boundary appends (<audio_bos> / <text_eos><audio_bos>)
+                # into a single GPU cat across the batch (strict 0-ULP identity).
+                if 0 <= self._tts_bos_id < weight.shape[0] and 0 <= self._text_eos_id < weight.shape[0]:
+                    bos_row = weight.narrow(0, self._tts_bos_id, 1)
+                    eos_row = weight.narrow(0, self._text_eos_id, 1)
+                    bound_parts: list[torch.Tensor] = []
+                    bound_sizes: list[int] = []
+                    for idx, row in cond_entries:
+                        c = row.condition_embeds
+                        assert c is not None
+                        info = entries[idx][2]
+                        native_duplex = bool(info.get("native_duplex", False))
+                        meta = info.get("meta")
+                        unit_aligned = native_duplex and isinstance(meta, Mapping) and bool(meta.get("unit_aligned"))
+                        drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
+                        close_text = (unit_aligned and bool(meta.get("turn_end"))) or drain_kind == _DRAIN_UNTIL_SILENT
+                        if native_duplex and not close_text:
+                            bound_parts.append(c)
+                            bound_parts.append(bos_row)
+                            bound_sizes.append(int(c.shape[0]) + 1)
+                        else:
+                            bound_parts.append(c)
+                            bound_parts.append(eos_row)
+                            bound_parts.append(bos_row)
+                            bound_sizes.append(int(c.shape[0]) + 2)
+                    bound_all = torch.cat(bound_parts, dim=0)
+                    for (_, row), full_c in zip(cond_entries, bound_all.split(bound_sizes), strict=True):
+                        row.full_condition_embeds = full_c
+
+        # Coalesce H2D staging + emb_code[0] lookup + recompute concat across
+        # streaming-recompute continuation rows (0-ULP independent per token).
+        deferred_ids = getattr(self, "_deferred_cleanup_ids", ())
+        if deferred_ids and any(_request_key(entries[idx][2], 0) in deferred_ids for idx in rows):
+            self._flush_deferred_cleanup()
+        cond_states = self._request_condition_states
+        codec_histories = getattr(self, "_request_codec_history", {})
+        code_device = self.emb_code[0].weight.device
+        req_key_counts: dict[str, int] = {}
+        for idx in rows:
+            rk = _request_key(entries[idx][2], 0)
+            req_key_counts[rk] = req_key_counts.get(rk, 0) + 1
+        recompute_batch: list[tuple[_TalkerPrefillRow, tuple[int, ...], torch.Tensor, bool]] = []
+        for idx, row in rows.items():
+            info = entries[idx][2]
+            if not info.get("native_duplex"):
+                continue
+            meta = info.get("meta")
+            if not isinstance(meta, Mapping) or meta.get("streaming_prompt_recompute") is not True:
+                continue
+            if meta.get("turn_start"):
+                continue
+            condition_seq = meta.get("streaming_condition_seq")
+            if not isinstance(condition_seq, int) or isinstance(condition_seq, bool):
+                continue
+            req_key = _request_key(info, 0)
+            state = cond_states.get(req_key)
+            if not isinstance(state, dict) or state.get("condition_seq") != condition_seq - 1:
+                continue
+            prev_cond = state.get("condition")
+            if not isinstance(prev_cond, torch.Tensor):
+                continue
+            ids = info.get("ids")
+            prev_codes = ids.get("streaming_prompt_previous_codes") if isinstance(ids, Mapping) else None
+            if not isinstance(prev_codes, (torch.Tensor, list, tuple)):
+                continue
+            count = prev_codes.numel() if isinstance(prev_codes, torch.Tensor) else len(prev_codes)
+            if count <= 0 or count >= _DUPLEX_TURN_END_CODEC_TOKENS:
+                continue
+            if self._k_step_frames > 0:
+                hist = codec_histories.get(req_key)
+                if hist is None or len(hist) < count:
+                    continue
+                prev_codes = hist[-count:]
+            if isinstance(prev_codes, torch.Tensor):
+                if prev_codes.device.type != "cpu":
+                    continue
+                host_codes = tuple(prev_codes.to(dtype=torch.long).reshape(-1).tolist())
+            else:
+                host_codes = tuple(int(c) for c in prev_codes)
+            if any(c < 0 or c >= self._codec_eos_id for c in host_codes):
+                continue
+            recompute_batch.append((row, host_codes, prev_cond, req_key_counts.get(req_key, 0) == 1))
+        if len(recompute_batch) >= 2:
+            flat_codes: list[int] = []
+            sizes: list[int] = []
+            for _, host_codes, _, _ in recompute_batch:
+                flat_codes.extend(host_codes)
+                sizes.append(len(host_codes))
+            if (
+                code_device.type == "cuda"
+                and torch.version.hip is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                all_ids = self._stage_i64(flat_codes, code_device)
+            else:
+                all_ids = index_to_device(flat_codes, code_device)
+            all_embeds = self.emb_code[0](all_ids)
+            coalesced_recomp: list[tuple[_TalkerPrefillRow, list[torch.Tensor], int]] = []
+            for (row, host_codes, prev_cond, unique_req), id_part, emb_part in zip(
+                recompute_batch, all_ids.split(sizes), all_embeds.split(sizes), strict=True
+            ):
+                row.recompute_host_codes = host_codes
+                row.recompute_code_ids = id_part
+                row.recompute_code_embeds = emb_part
+                full_c = row.full_condition_embeds
+                if (
+                    unique_req
+                    and full_c is not None
+                    and prev_cond.device == full_c.device
+                    and prev_cond.dtype == full_c.dtype
+                    and (
+                        emb_part.shape[0] == 0 or (emb_part.device == full_c.device and emb_part.dtype == full_c.dtype)
+                    )
+                ):
+                    row_parts = [prev_cond, emb_part, full_c] if emb_part.shape[0] else [prev_cond, full_c]
+                    row_len = sum(int(p.shape[0]) for p in row_parts)
+                    coalesced_recomp.append((row, row_parts, row_len))
+            if len(coalesced_recomp) >= 2:
+                recomp_flat: list[torch.Tensor] = []
+                recomp_sizes: list[int] = []
+                for _, row_parts, row_len in coalesced_recomp:
+                    recomp_flat.extend(row_parts)
+                    recomp_sizes.append(row_len)
+                # A split view keeps the whole coalesced buffer alive through
+                # active_embeddings. Fall back to the ordinary per-row cat when
+                # that shared storage would exceed the 4 MiB retention cap.
+                total_bytes = sum(recomp_sizes) * int(recomp_flat[0].shape[1]) * recomp_flat[0].element_size()
+                if total_bytes <= 4 * 1024 * 1024:
+                    recomp_all = torch.cat(recomp_flat, dim=0)
+                    for (row, _, _), full_part in zip(coalesced_recomp, recomp_all.split(recomp_sizes), strict=True):
+                        row.recompute_full_embeds = full_part
+
+        can_cat = not torch.is_grad_enabled() and not input_embeds.requires_grad and input_embeds.is_contiguous()
+        parts: list[torch.Tensor] = []
+        run_start = run_end = 0
+
+        def write_run() -> None:
+            if len(parts) == 1:
+                input_embeds[run_start:run_end].copy_(parts[0])
+            elif parts:
+                torch.cat(parts, dim=0, out=input_embeds[run_start:run_end])
+            parts.clear()
+
+        for idx, row in rows.items():
+            start, span, info = entries[idx]
+            _, embeds, updates = self._preprocess_row(input_ids[start : start + span], info, row)
+            results[idx] = updates
+            exact = can_cat and not embeds.requires_grad and embeds.dtype == weight.dtype and embeds.device == device
+            if parts and (start != run_end or not exact):
+                write_run()
+            if not exact:
+                input_embeds[start : start + span].copy_(embeds)
+                continue
+            if not parts:
+                run_start = start
+            parts.append(embeds)
+            run_end = start + span
+        write_run()
+        return results
 
     def preprocess_decode_batch_mrv2(
         self,
@@ -2025,10 +2974,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             return input_ids, input_embeds, empty, empty, updates
 
         weight = self.emb_code[0].weight
-        codes = input_ids.reshape(-1).to(device=weight.device, dtype=torch.long).clone()
-        empty_codes = torch.empty(0, dtype=torch.long, device="cpu")
+        empty_codes = _EMPTY_CPU_LONG
         request_states = self._request_audio_states
         scalar_rows: list[tuple[int, int]] = []
+        device_rows: list[tuple[int, torch.Tensor]] = []
         for row, info in enumerate(req_infos):
             state = info.get("audio_state")
             stored = request_states.get(_request_key(info, row))
@@ -2039,18 +2988,45 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 continue
             device_last = state.get("_kstep_last_code")
             if isinstance(device_last, torch.Tensor):
-                codes[row : row + 1].copy_(device_last)
+                device_rows.append((row, device_last.reshape(1)))
             else:
                 last = state.get("last_code")
                 if isinstance(last, int) and last >= 0:
                     scalar_rows.append((row, last))
             updates[row] = {"codes": {"audio": empty_codes}}
-        if scalar_rows:
-            codes.index_copy_(
-                0,
-                index_to_device([row for row, _ in scalar_rows], codes.device),
-                torch.tensor([code for _, code in scalar_rows], dtype=torch.long, device=weight.device),
-            )
+        all_device_rows = (
+            not scalar_rows
+            and len(device_rows) == num_rows
+            and num_rows > 0
+            and int(input_ids.numel()) == num_rows
+            and all(r == i for i, (r, _) in enumerate(device_rows))
+        )
+        if all_device_rows:
+            if num_rows == 1:
+                codes = device_rows[0][1].to(device=weight.device, dtype=torch.long)
+            else:
+                codes = torch.cat(
+                    [t.to(device=weight.device, dtype=torch.long) for _, t in device_rows],
+                    dim=0,
+                )
+        else:
+            codes = input_ids.reshape(-1).to(device=weight.device, dtype=torch.long).clone()
+            if device_rows:
+                if len(device_rows) == 1:
+                    row0, t0 = device_rows[0]
+                    codes[row0 : row0 + 1].copy_(t0)
+                else:
+                    stacked_dev = torch.cat(
+                        [t.to(device=codes.device, dtype=codes.dtype) for _, t in device_rows], dim=0
+                    )
+                    codes.index_copy_(0, self._stage_i64([r for r, _ in device_rows], codes.device), stacked_dev)
+            if scalar_rows:
+                n_sc = len(scalar_rows)
+                packed_sc = self._stage_i64(
+                    [row for row, _ in scalar_rows] + [code for _, code in scalar_rows],
+                    weight.device,
+                )
+                codes.index_copy_(0, packed_sc[:n_sc], packed_sc[n_sc:])
         embeds = self.emb_code[0](codes)
         return input_ids, embeds, empty, empty, updates
 
@@ -2167,11 +3143,22 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
         hidden = model_outputs
-        _flush_cuda_kstep_host_pending(self)
+        num_reqs = int(input_batch.num_reqs)
+        if len(model_intermediate_buffer) < num_reqs:
+            missing = num_reqs - len(model_intermediate_buffer)
+            model_intermediate_buffer = [*model_intermediate_buffer, *({} for _ in range(missing))]
+        prefill_rows = (
+            np.flatnonzero(input_batch.is_prefilling_np[:num_reqs]).tolist() if input_batch.has_prefill else []
+        )
+        if num_reqs and len(prefill_rows) == num_reqs:
+            _flush_cuda_kstep_host_pending_for_requests(
+                self, (_request_id(model_intermediate_buffer[row]) for row in prefill_rows)
+            )
+        else:
+            _flush_cuda_kstep_host_pending(self)
         empty_speech = self._mrv2_empty_speech
         if empty_speech is None:
             raise RuntimeError("MiniCPM-o Talker MRv2 output requires its MRv2 sampler (mrv2_custom_sampler)")
-        num_reqs = int(input_batch.num_reqs)
         device = hidden.device
         if input_batch.has_prefill:
             # Prefill rows only: record whether the Thinker handed over an
@@ -2179,7 +3166,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             slots: list[int] = []
             flags: list[bool] = []
             histories: list[list[int]] = []
-            for row in np.flatnonzero(input_batch.is_prefilling_np[:num_reqs]).tolist():
+            for row in prefill_rows:
                 info = model_intermediate_buffer[row]
                 state = info.get("audio_state") if isinstance(info, dict) else None
                 flags.append(bool(state.get("finished")) if isinstance(state, dict) else False)
@@ -2237,7 +3224,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 raise NotImplementedError("MiniCPM-o duplex/Live Talker does not verify draft codes")
             limits, minimums, drains = [], [], []
             for i in range(num_reqs):
-                info = model_intermediate_buffer[i] if i < len(model_intermediate_buffer) else {}
+                info = model_intermediate_buffer[i]
                 info_dict = info if isinstance(info, dict) else {}
                 live = info_dict.get("minicpmo_live")
                 if isinstance(live, Mapping):
@@ -2254,11 +3241,24 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     limits.append(_OFFLINE_CODEC_MAX_NEW_TOKENS - 1)
                     minimums.append(0)
                     drains.append(_DRAIN_NONE)
-            device_limits = index_to_device(limits, device, dtype=torch.long)
+            stage_i64 = getattr(self, "_stage_i64", None)
+            if (
+                stage_i64 is not None
+                and device.type == "cuda"
+                and torch.version.hip is None
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                packed_b = stage_i64(limits + drains + minimums, device)
+                device_limits = packed_b[:num_reqs]
+                drain = packed_b[num_reqs : 2 * num_reqs]
+                device_minimums = packed_b[2 * num_reqs :]
+            else:
+                device_limits = index_to_device(limits, device, dtype=torch.long)
+                drain = index_to_device(drains, device, dtype=torch.long)
+                device_minimums = index_to_device(minimums, device, dtype=torch.long)
             limit = torch.minimum(torch.clamp(remaining - 1, min=0), device_limits)
-            drain = index_to_device(drains, device, dtype=torch.long)
             forced = empty | eos_input | (step >= limit)
-            masked = (step < index_to_device(minimums, device, dtype=torch.long)) | (
+            masked = (step < device_minimums) | (
                 (drain == _DRAIN_BOUNDARY_MASK)
                 & (step >= _DUPLEX_CODEC_FRAMES_PER_CHUNK)
                 & (step % _DUPLEX_CODEC_FRAMES_PER_CHUNK < _DUPLEX_TURN_END_BOUNDARY_MASK_STEPS)
@@ -2413,6 +3413,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             warmup_frame_io(
                 target, dtype, frames, self._hidden_size, self._codec_eos_id, self._codec_fused_prelude, max_rows
             )
+            warmup_kstep_controls(target, int(frames))
         # The exponential fill draws on throwaway generators: warming it must not
         # advance the RNG stream a real request depends on. Its state table is
         # packed (3, rows), so an odd row count leaves the offset pointer off the
@@ -2429,10 +3430,56 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             steps = torch.empty((frames, rows, _CODEC_VOCAB_SIZE), dtype=torch.float32, device=target)
             fill_exponential_steps(steps, tuple(generators))
             if rows == 1:
-                from .ops.codec_nucleus import draw_frame_noise
+                from .ops.codec_nucleus import draw_frame_noise, fused_nucleus_philox_draw
 
                 scores = _truncate_codec_logits(torch.zeros_like(steps[0]), top_k=32, top_p=0.5)
-                draw_frame_noise(scores.softmax(-1), steps, torch.zeros((), dtype=torch.long, device=target))
+                cursor = torch.zeros((), dtype=torch.long, device=target)
+                draw_frame_noise(scores.softmax(-1), steps, cursor)
+                if target.type == "cuda" and torch.version.hip is None:
+                    rng_state = torch.zeros((2, rows), dtype=torch.int64, device=target)
+                    stage_exponential_seeds_offsets(rng_state, tuple(generators), _CODEC_VOCAB_SIZE)
+                    fused_nucleus_philox_draw(torch.zeros_like(steps[0]), 25, 0.85, rng_state, cursor=cursor)
+                    fused_nucleus_philox_draw(torch.zeros_like(steps[0]), 25, 0.85, rng_state, cursor=None, frame=0)
+        # Warm single-row prefill/sampling kernels (prelude, tail, multinomial,
+        # text embedding, projector_semantic, F.normalize, head_code) so the
+        # first live Talker prefill avoids cold Triton/cuBLAS compilation stalls.
+        warmup_fused_prelude(target, enabled=self._codec_fused_prelude)
+        warmup_fused_tail(target, enabled=self._codec_fused_tail)
+        try:
+            if target.type == "cuda":
+                with torch.inference_mode():
+                    dummy_probs = torch.full((1, int(_CODEC_VOCAB_SIZE)), 1.0 / _CODEC_VOCAB_SIZE, device=target)
+                    torch.multinomial(dummy_probs, num_samples=1, generator=torch.Generator(device=target))
+                    emb_text = getattr(self, "emb_text", None)
+                    projector = getattr(self, "projector_semantic", None)
+                    head_code = getattr(self, "head_code", None)
+                    if (
+                        isinstance(emb_text, nn.Embedding)
+                        and emb_text.weight.device == target
+                        and emb_text.num_embeddings > 0
+                    ):
+                        dummy_text = emb_text(torch.zeros((3,), dtype=torch.long, device=target))
+                        _ = F.normalize(dummy_text, p=2, dim=-1)
+                    if projector is not None:
+                        first_lin = projector.linear1 if isinstance(projector, _MiniCPMTTSProjector) else projector
+                        in_f = getattr(first_lin, "in_features", None)
+                        p_w = getattr(first_lin, "weight", None)
+                        if (
+                            isinstance(in_f, int)
+                            and in_f > 0
+                            and isinstance(p_w, torch.Tensor)
+                            and p_w.device == target
+                        ):
+                            proj_out = projector(torch.zeros((3, in_f), dtype=p_w.dtype, device=target))
+                            _ = F.normalize(proj_out, p=2, dim=-1)
+                    if head_code is not None and len(head_code) > 0:
+                        hc0 = head_code[0]
+                        hw = getattr(hc0, "weight", None)
+                        in_h = getattr(hc0, "in_features", None)
+                        if isinstance(in_h, int) and in_h > 0 and isinstance(hw, torch.Tensor) and hw.device == target:
+                            _ = hc0(torch.zeros((1, in_h), dtype=hw.dtype, device=target)).float()
+        except Exception:
+            logger.debug("Optional Stage 1 prefill/sampler kernel warmup skipped", exc_info=True)
 
     kstep_continue_token_id = CONTINUE_TOKEN_ID
 
@@ -2536,15 +3583,37 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             info.get("sampling_params") if isinstance(info, dict) else None for info in active_buffers
         ]
         # A codec EOS may be in the first (bonus) row of a drafted span.
+        # Skip the synchronous GPU scan when every row is either a prefill
+        # (prompt ids are never sampled codec ids) or a native_duplex K-step
+        # decode past step 0 (runner input_ids only carry 0/1 control tokens,
+        # never codec_eos).
         codec_eos = self._codec_eos_id
-        if codec_eos is not None and int(codec_eos) > 0 and ib_ids is not None and logits_idx is not None:
+        has_prefill_flags = prefilling is not None and len(prefilling) >= num_reqs
+        all_skip_eos_scan = (
+            num_reqs > 0
+            and len(active_buffers) >= num_reqs
+            and all(
+                (has_prefill_flags and bool(prefilling[i]))
+                or (
+                    self._k_step_frames > 1
+                    and isinstance(active_buffers[i], dict)
+                    and active_buffers[i].get("native_duplex") is True
+                    and isinstance(active_buffers[i].get("audio_state"), dict)
+                    and int(active_buffers[i]["audio_state"].get("step", 0)) > 0
+                )
+                for i in range(num_reqs)
+            )
+        )
+        if (
+            codec_eos is not None
+            and int(codec_eos) > 0
+            and ib_ids is not None
+            and logits_idx is not None
+            and not all_skip_eos_scan
+        ):
             try:
                 last_ids = ib_ids.index_select(0, logits_idx[:num_reqs].long())
-                bonus_rows = torch.tensor(
-                    [int(span[0]) for span in spans[:num_reqs]],
-                    device=ib_ids.device,
-                    dtype=torch.long,
-                )
+                bonus_rows = index_to_device([int(span[0]) for span in spans[:num_reqs]], ib_ids.device)
                 bonus_ids = ib_ids.index_select(0, bonus_rows)
                 eos_rows = (
                     ((last_ids == int(codec_eos)) | (bonus_ids == int(codec_eos)))
@@ -2573,6 +3642,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     ) -> None:
         """Condition the first row on the last committed codec; later frames feed back their own codes."""
         infos = extra.get("model_intermediate_buffer") or []
+        req_ids_for_flush = [_request_id(info) for info in infos] if infos else None
+        _flush_cuda_kstep_host_pending_for_requests(self, req_ids_for_flush)
         if not infos or not spans or inputs_embeds is None:
             return
         embedding = self.emb_code[0]
@@ -2632,26 +3703,51 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             row_infos.append(info)
         if not rows:
             return
-        tokens = torch.tensor(codes, device=inputs_embeds.device, dtype=torch.long).unsqueeze(1)
-        vectors = embedding(tokens).to(inputs_embeds.dtype).reshape(len(rows), -1)
-        inputs_embeds[rows] = vectors
+        can_slice_code = (
+            type(embedding) is nn.Embedding
+            and embedding.max_norm is None
+            and embedding.padding_idx is None
+            and "forward" not in vars(embedding)
+            and not embedding._forward_hooks
+            and not embedding._forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+        )
+        if len(rows) == 1 and can_slice_code and 0 <= codes[0] < emb_rows:
+            row0 = rows[0]
+            code0 = codes[0]
+            vec = embedding.weight.narrow(0, code0, 1)
+            if vec.dtype != inputs_embeds.dtype:
+                vec = vec.to(inputs_embeds.dtype)
+            inputs_embeds[row0 : row0 + 1].copy_(vec)
+            if input_ids is not None:
+                input_ids[row0].fill_(code0)
+        else:
+            tokens_1d = index_to_device(codes, inputs_embeds.device, dtype=torch.long)
+            vectors = embedding(tokens_1d.unsqueeze(1)).to(inputs_embeds.dtype).reshape(len(rows), -1)
+            row_idx = index_to_device(rows, inputs_embeds.device, dtype=torch.long)
+            inputs_embeds.index_copy_(0, row_idx, vectors)
+            if input_ids is not None:
+                input_ids.index_copy_(0, row_idx, tokens_1d.to(input_ids.dtype))
         for code, info in zip(codes, row_infos, strict=True):
             state = info["audio_state"]
             state["_kstep_last_code"] = code
             state["last_code"] = code
-        if input_ids is not None:
-            input_ids[rows] = tokens.view(-1).to(input_ids.dtype)
 
     def flush_cuda_kstep_feedback(self) -> None:
         """Make the latest confirmed codec available to the next forward."""
         _flush_cuda_kstep_host_pending(self)
 
+    def flush_cuda_kstep_feedback_for_requests(self, request_ids: Iterable[str | None] | None) -> None:
+        """Flush deferred K-step/prefill feedback only if it overlaps ``request_ids``."""
+        _flush_cuda_kstep_host_pending_for_requests(self, request_ids)
+
     def prepare_cuda_kstep(self, hidden: torch.Tensor, frames: int, **kwargs: Any) -> TalkerCudaKStepState | None:
         """Bind a decode batch outside capture; unsupported sampling uses the native path."""
-        _flush_cuda_kstep_host_pending(self)
+        infos = kwargs.get("model_intermediate_buffer") or []
+        _flush_cuda_kstep_host_pending_for_requests(self, (_request_id(info) for info in infos) if infos else None)
         if getattr(self, "_enforce_eager", False):
             return None
-        infos = kwargs.get("model_intermediate_buffer") or []
         spans = kwargs.get("request_token_spans") or []
         eligible = kwargs.get("request_sample_eligible", [True] * len(infos))
         backbone = getattr(self, "_native_backbone_graphs", None)
@@ -2666,11 +3762,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if not all(isinstance(info, dict) for info in infos):
             return None
         native = any(info.get("native_duplex") for info in infos)
-        if native and not (
-            getattr(getattr(self, "config", None), "duplex_talker_nonterminal_graph", False) is True
-            and all(info.get("native_duplex") is True for info in infos)
-        ):
-            return None
+        if native:
+            enabled = getattr(getattr(self, "config", None), "duplex_talker_nonterminal_graph", None)
+            if enabled is None:
+                model_config = getattr(getattr(self, "vllm_config", None), "model_config", None)
+                enabled = getattr(model_config, "session_mode", None) == "duplex"
+            if enabled is not True or not all(info.get("native_duplex") is True for info in infos):
+                return None
         if any(int(end) - int(start) != 1 for start, end in spans):
             return None
         params = kwargs.get("request_sampling_params")
@@ -2703,10 +3801,20 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             ):
                 return None
             if native_valid_counts is not None:
+                # During a continuation every sampled stop ID is masked up to
+                # the floor. The only possible stop in this block is therefore
+                # the known condition ceiling, whose final token does not emit.
+                # Unit-aligned rows (MiniCPM-o 5.5, _DRAIN_NONE, both turn_start
+                # and turn_end) stop via standard EOS inside the fused K-step
+                # kernel, crop emitted codes via ``meta.codec_frame_valid``, and
+                # rewind RNG offsets in ``_apply_cuda_kstep_host_frames``.
                 step = _codec_int_param(state, "step", 0)
                 ceiling = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
                 floor = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
                 meta = info.get("meta") if isinstance(info.get("meta"), Mapping) else {}
+                is_turn_end = _native_duplex_row_meta(info)[-1]
+                unit_aligned = bool(meta.get("unit_aligned"))
+                crosses_floor = min(step + frames, ceiling) > floor
                 if (
                     state.get("finished")
                     or step + 1 >= ceiling
@@ -2714,12 +3822,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     or meta.get(TEXT_WITHOUT_AUDIO_KEY)
                 ):
                     return None
-                turn_end = _native_duplex_row_meta(info)[-1]
-                if turn_end or min(step + frames, ceiling) > floor:
-                    if (
-                        not meta.get("unit_aligned")
-                        or getattr(self.config, "duplex_talker_unit_graph", False) is not True
-                    ):
+                if is_turn_end or crosses_floor:
+                    if not unit_aligned or getattr(self.config, "duplex_talker_unit_graph", True) is False:
                         return None
                     native_valid_counts.append(None)
                 else:
@@ -2729,7 +3833,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if native_valid_counts:
             if None in native_valid_counts:
                 logger.info_once("MiniCPM-o native duplex Talker admitted a variable-length codec block")
-            elif min(native_valid_counts) < frames:
+            else:
+                logger.info_once("MiniCPM-o native duplex Talker admitted a fixed-width codec block")
+            if any(c is not None and c < frames for c in native_valid_counts):
                 logger.info_once("MiniCPM-o native duplex Talker admitted a block ending at its condition ceiling")
         key = (len(infos), int(frames), hidden.device, hidden.dtype)
         cache = getattr(self, "_cuda_kstep_workspaces", None)
@@ -2741,10 +3847,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             cache[key] = workspace
         workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
         device = hidden.device
-        workspace.tokens.zero_()
-        workspace.emits.zero_()
-        workspace.stops.zero_()
-        workspace.uniforms.fill_(0.5)
         bank = getattr(self, "_cuda_kstep_request_bank", None)
         if bank is None or bank.device != device:
             scheduler_config = getattr(getattr(self, "vllm_config", None), "scheduler_config", None)
@@ -2752,6 +3854,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             bank = self._cuda_kstep_request_bank = _CudaKStepRequestBank(workspace, capacity)
         slots: list[int] = []
         refresh: list[tuple[int, tuple, list[int]]] = []
+        same_device_history_refresh: list[tuple[int, torch.Tensor]] = []
+        cuda_history_slices: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
         row_params = []
         sampling = []
         for index, (request_id, state) in enumerate(zip(request_ids, states)):
@@ -2760,6 +3864,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             slots.append(entry.slot)
             if entry.signature != signature:
                 history = list(signature[2])
+                cuda_slice: torch.Tensor | None = None
                 if native or not history:
                     codes = state.get("codes")
                     if native and not isinstance(codes, torch.Tensor):
@@ -2769,8 +3874,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                         # previous streaming condition as well as this request.
                         history = []
                     if isinstance(codes, torch.Tensor) and codes.numel():
-                        history = codes.reshape(-1)[-HISTORY_WINDOW:].tolist()
+                        tail = codes.reshape(-1)[-HISTORY_WINDOW:]
+                        if tail.device.type == "cpu":
+                            history = tail.tolist()
+                        elif tail.device == bank.device:
+                            same_device_history_refresh.append((entry.slot, tail.detach()))
+                        else:
+                            cuda_slice = tail.detach().to(dtype=torch.long)
+                refresh_idx = len(refresh)
                 refresh.append((entry.slot, signature, [int(token) for token in history]))
+                if cuda_slice is not None:
+                    cuda_history_slices.setdefault(cuda_slice.device, []).append((refresh_idx, cuda_slice))
                 entry.signature = signature
             temperature = _codec_float_param(state, "codec_temperature", self._codec_temperature)
             row_top_k = _codec_int_param(state, "codec_top_k", self._codec_top_k)
@@ -2788,22 +3902,50 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 )
             )
             sampling.append((temperature, row_top_k, row_top_p, stop_ids))
+        for dev_slices in cuda_history_slices.values():
+            combined = torch.cat([t for _, t in dev_slices]).cpu().tolist()
+            offset = 0
+            for refresh_idx, t in dev_slices:
+                n_el = int(t.numel())
+                slot, sig, _ = refresh[refresh_idx]
+                refresh[refresh_idx] = (slot, sig, [int(tok) for tok in combined[offset : offset + n_el]])
+                offset += n_el
         _set_cuda_kstep_parameters(workspace, row_params)
-        self._cuda_kstep_bank_indices = bank.gather(workspace, tuple(slots), refresh)
+        self._cuda_kstep_bank_indices = bank.gather(
+            workspace,
+            tuple(slots),
+            refresh,
+            same_device_history_refresh,
+            stage_i64=getattr(self, "_stage_i64", None),
+        )
         sampling = tuple(sampling)
         generators = tuple(
             self._request_generator(request_id, hidden.device) if config[0] else None
             for request_id, config in zip(request_ids, sampling)
         )
         rng_increment = 0
+        use_fused_nucleus = False
         if hidden.is_cuda and current_omni_platform.is_cuda() and all(g is not None for g in generators):
-            if workspace.exponential_noise is None:
-                workspace.exponential_noise = torch.empty(
-                    (frames, len(infos), _CODEC_VOCAB_SIZE), dtype=torch.float32, device=device
-                )
-            rng_increment = fill_exponential_steps(workspace.exponential_noise, generators)
+            fused_prelude_ready = workspace._native_prelude_eos == self._codec_eos_id
+            if (
+                torch.version.hip is None
+                and _HAS_TRITON
+                and workspace.rng_state is not None
+                and is_homogeneous_fused_philox_draw(sampling, fused_prelude=fused_prelude_ready)
+            ):
+                rng_increment = stage_exponential_seeds_offsets(workspace.rng_state, generators, _CODEC_VOCAB_SIZE)
+                use_fused_nucleus = True
+            else:
+                if workspace.exponential_noise is None:
+                    workspace.exponential_noise = torch.empty(
+                        (frames, len(infos), _CODEC_VOCAB_SIZE), dtype=torch.float32, device=device
+                    )
+                rng_increment = fill_exponential_steps(workspace.exponential_noise, generators)
             graph_generators = (None,) * len(states)
         else:
+            pending_kstep = getattr(self, "_cuda_kstep_pending", None)
+            if pending_kstep is not None and any(g is not None for g in (pending_kstep[5] or ())):
+                _flush_cuda_kstep_host_pending(self)
             generator_cache = getattr(self, "_cuda_kstep_generator_cache", None)
             if generator_cache is None:
                 generator_cache = self._cuda_kstep_generator_cache = {}
@@ -2831,6 +3973,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     graph_generator.set_offset(request_generator.get_offset())
         self._cuda_kstep_sampling = sampling
         self._cuda_kstep_rng_increment = rng_increment
+        self._cuda_kstep_fused_nucleus = use_fused_nucleus
+        if not use_fused_nucleus or not getattr(workspace, "_uniforms_half", False):
+            workspace.uniforms.fill_(0.5)
+            workspace._uniforms_half = True
         self._cuda_kstep_request_generators = generators
         self._cuda_kstep_generators = tuple(
             graph_generator if request_generator is not None else None
@@ -2885,17 +4031,39 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if device_budgets is not None:
                 device_budgets.pop(request_id, None)
         frames = workspace.tokens.shape[0]
-        packed = torch.stack((workspace.tokens, workspace.emits.long(), workspace.stops.long()), dim=-1)
+        rows_count = workspace.tokens.shape[1]
+        packed = None
+        if workspace.tokens.is_cuda and torch.version.hip is None:
+            from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_io import pack_kstep_commit_i32
+
+            pack_cache = getattr(self, "_cuda_kstep_commit_pack_bufs", None)
+            if pack_cache is None:
+                pack_cache = self._cuda_kstep_commit_pack_bufs = {}
+            pack_key = (frames, rows_count, workspace.tokens.device)
+            pack_buf = pack_cache.get(pack_key)
+            if pack_buf is None:
+                with torch.inference_mode(False):
+                    pack_buf = torch.empty((frames, rows_count, 3), dtype=torch.int32, device=workspace.tokens.device)
+                pack_cache[pack_key] = pack_buf
+            if pack_kstep_commit_i32(workspace.tokens, workspace.emits, workspace.stops, pack_buf):
+                packed = pack_buf
+        if packed is None:
+            packed = torch.stack(
+                (workspace.tokens.to(torch.int32), workspace.emits.to(torch.int32), workspace.stops.to(torch.int32)),
+                dim=-1,
+            )
         native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         variable = native_valid_counts is not None and None in native_valid_counts
-        if packed.is_cuda and not variable:
+        if packed.is_cuda:
             if getattr(self, "_cuda_kstep_pending", None) is not None:
                 # Every host-state reader flushes first, so this only fires
                 # when a step somehow skipped them; apply before overwriting.
                 _flush_cuda_kstep_host_pending(self)
-            pinned = _cuda_kstep_pinned_buffer(self, frames, len(states))
+            pinned = _cuda_kstep_pinned_buffer(self, frames, len(states), dtype=torch.int32)
             pinned.copy_(packed, non_blocking=True)
-            event = torch.cuda.Event()
+            event = getattr(self, "_cuda_kstep_event", None)
+            if event is None:
+                event = self._cuda_kstep_event = torch.cuda.Event()
             event.record()
             self._cuda_kstep_pending = (
                 event,
@@ -2929,22 +4097,66 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         valids = list(emits.unbind())
         finished_flags = list(workspace.finished.clone().split(1))
         last_codes = workspace.last_tokens.clone().split(1)
+        batched_codes: dict[int, torch.Tensor] = {}
+        if frames < HISTORY_WINDOW and len(infos) >= 2:
+            same_len_groups: dict[int, list[tuple[int, torch.Tensor]]] = {}
+            tok_dev = tokens.device
+            tok_dtype = tokens.dtype
+            for row, state in enumerate(states):
+                vc = None if native_valid_counts is None else native_valid_counts[row]
+                if vc is not None and vc != frames:
+                    continue
+                old_codes = state.get("codes")
+                if isinstance(old_codes, torch.Tensor) and old_codes.device == tok_dev and old_codes.dtype == tok_dtype:
+                    trimmed_old = old_codes.reshape(-1)[-HISTORY_WINDOW:]
+                    same_len_groups.setdefault(int(trimmed_old.numel()), []).append((row, trimmed_old))
+            for old_len, grp in same_len_groups.items():
+                if len(grp) < 2:
+                    continue
+                if old_len == 0:
+                    for row_idx, _ in grp:
+                        batched_codes[row_idx] = tokens[row_idx]
+                    continue
+                if len(grp) == len(infos):
+                    tok_part = tokens
+                else:
+                    stage_i64 = getattr(self, "_stage_i64", None)
+                    row_idx_t = (
+                        stage_i64([r for r, _ in grp], tok_dev)
+                        if stage_i64 is not None
+                        else index_to_device([r for r, _ in grp], tok_dev)
+                    )
+                    tok_part = tokens.index_select(0, row_idx_t)
+                merged = torch.cat((torch.stack([t for _, t in grp], dim=0), tok_part), dim=1)[:, -HISTORY_WINDOW:]
+                for (row_idx, _), updated_row in zip(grp, merged.unbind(0), strict=True):
+                    batched_codes[row_idx] = updated_row
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
             # blocking read of the replay just launched.
             delta = deltas[row]
-            old_codes = state.get("codes")
-            if not isinstance(old_codes, torch.Tensor):
-                old_codes = hidden.new_empty((0,), dtype=torch.long)
-            # Full-width mirror; only the host-side ``_request_codec_history``
-            # (flushed one step later) is exact, and it is the one readers use.
-            # Prefill seeds ``codes`` on the host. Trim before transferring
-            # the retained window to the device that emits ``delta``.
-            old_codes = old_codes.reshape(-1)[-HISTORY_WINDOW:].to(delta.device, non_blocking=True)
-            current = delta if native_valid_counts is None else delta[: native_valid_counts[row]]
+            # For a native continuation the emitted prefix length is known before
+            # replay. Padded tokens must not seed a later condition's penalty.
+            valid_count = None if native_valid_counts is None else native_valid_counts[row]
+            current = delta if valid_count is None else delta[:valid_count]
             current = current.reshape(-1)
-            state["codes"] = torch.cat((old_codes, current))[-HISTORY_WINDOW:]
+            updated_codes = batched_codes.get(row)
+            if updated_codes is not None:
+                state["codes"] = updated_codes
+            elif int(current.numel()) >= HISTORY_WINDOW:
+                state["codes"] = current[-HISTORY_WINDOW:]
+            else:
+                old_codes = state.get("codes")
+                if not isinstance(old_codes, torch.Tensor):
+                    old_codes = hidden.new_empty((0,), dtype=torch.long)
+                # Full-width mirror; only the host-side ``_request_codec_history``
+                # (flushed one step later) is exact, and it is the one readers use.
+                # Prefill seeds ``codes`` on the host. Trim before transferring
+                # the retained window to the device that emits ``delta``.
+                old_codes = old_codes.reshape(-1)[-HISTORY_WINDOW:]
+                if old_codes.device != delta.device:
+                    old_codes = old_codes.to(delta.device, non_blocking=True)
+                state["codes"] = torch.cat((old_codes, current))[-HISTORY_WINDOW:]
             # ``last_tokens`` keeps the pre-step id when nothing emits, so the
             # unconditional snapshot matches the host loop's ``if emitted``
             # without a device->host read.
@@ -2952,8 +4164,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             info["audio_state"] = state
             info["audio_codes"] = {"current": current, "accumulated": state["codes"]}
         # compute_logits expects request-major [B*K, 2] control rows.
-        stop = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
-        self.batch_stop_logits = hidden.new_full((stop.shape[0], 2), float("-inf")).scatter_(1, stop, 0.0)
+        precomputed_stops = getattr(self, "_cuda_kstep_precomputed_stops", None)
+        if precomputed_stops is not None:
+            self.batch_stop_logits = precomputed_stops
+        else:
+            stop = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
+            self.batch_stop_logits = hidden.new_full((stop.shape[0], 2), float("-inf")).scatter_(1, stop, 0.0)
         meta_outputs: dict[str, Any] = {"finished": finished_flags, "codec_frame_valid": valids}
         if infos and infos[0].get("native_duplex") is True:
             meta_outputs.update(_native_duplex_output_metadata(infos))
@@ -2977,11 +4193,20 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
         hidden = model_outputs
-        # Non-fused paths (K-step frame loop, single-frame decode) read the
-        # step/finished/history mirrors below; a fused commit from the
-        # previous step may still hold them back.
-        _flush_cuda_kstep_host_pending(self)
         infos = kwargs.get("model_intermediate_buffer") or []
+        # Non-fused paths (K-step frame loop, single-frame decode) read the
+        # step/finished/history mirrors below; flush only when this batch
+        # overlaps an in-flight async K-step or prefill commit so disjoint
+        # prefill batches do not stall on an unrelated 25-frame K-step.
+        if infos:
+            _flush_cuda_kstep_host_pending_for_requests(
+                self,
+                [_request_key(info, idx) if isinstance(info, dict) else None for idx, info in enumerate(infos)],
+            )
+        else:
+            _flush_cuda_kstep_host_pending(self)
+        if getattr(self, "_kstep_pending_packed", None):
+            self.flush_kstep_pending()
         spans = kwargs.get("request_token_spans")
         if spans is None or len(spans) != len(infos):
             raise RuntimeError("MiniCPM-o continuous Talker requires one request_token_span per request")
@@ -3043,13 +4268,22 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # bookkeeping survives across frames and steps: a fresh state
                 # every frame keeps step below min_tokens forever, masks codec
                 # EOS and runs the utterance to the max-token ceiling.
-                state = dict(info.get("audio_state", {}) or {})
+                seed = info.get("audio_state")
+                state = dict(seed) if isinstance(seed, Mapping) else {}
                 request_states[request_id] = state
+            self._merge_request_codec_params(
+                state,
+                request_sampling_params[index] if request_sampling_params is not None else None,
+                max_tokens_remaining=(
+                    request_max_tokens_remaining[index] if request_max_tokens_remaining is not None else None
+                ),
+            )
             info["audio_state"] = state
             if state.get("finished") or not sample_eligible[index]:
                 continue
             confirmed = getattr(self, "_request_codec_history", {}).get(request_id) or []
             if self._kstep_quiet_run_closes(state, confirmed):
+                state["finished"] = True
                 continue
             projection_indices[index] = len(projection_rows)
             projection_rows.append(end - 1)
@@ -3064,7 +4298,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if len(projection_rows) == 1:
                 projected_hidden = hidden[first_row : first_row + 1]
             elif (
-                hidden.device.type == "npu"
+                hidden.device.type in ("npu", "cuda")
                 and 0 <= first_row <= last_row < hidden.shape[0]
                 and row_stride > 0
                 and all(row == first_row + index * row_stride for index, row in enumerate(projection_rows))
@@ -3073,39 +4307,96 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # A view avoids uploading a host-built index tensor every frame.
                 projected_hidden = hidden[first_row : last_row + 1 : row_stride]
             else:
-                frame_rows = torch.tensor(projection_rows, device=hidden.device, dtype=torch.long)
+                frame_rows = index_to_device(projection_rows, hidden.device, dtype=torch.long)
                 projected_hidden = hidden.index_select(0, frame_rows)
             head_logits_all = self.head_code[0](projected_hidden).float()
             if host_sampling:
                 # Each NumPy sampler consumes a distinct row of this host buffer.
                 # Copy all logits at once so the frame waits for the device once.
                 head_logits_all = head_logits_all.detach().cpu()
+
+        can_defer_prefill = (
+            hidden.is_cuda
+            and not host_sampling
+            and emit_duplex_metadata
+            and bool(projection_rows)
+            and all(
+                isinstance(infos[i], dict)
+                and infos[i].get("native_duplex") is True
+                and not (st := infos[i].get("audio_state") or {}).get("codec_repetition_detection")
+                and int(st.get("turn_end_drain") or _DRAIN_NONE) != _DRAIN_UNTIL_SILENT
+                for i in projection_indices
+            )
+        )
+        batched = None
+        batched_async = None
+        if (
+            not host_sampling
+            and head_logits_all is not None
+            and len(projection_rows) >= 2
+            and hidden.is_cuda
+            and _HAS_TRITON
+            and current_omni_platform.is_cuda()
+            and self._codec_fused_prelude
+            and head_logits_all.shape[-1] == _CODEC_VOCAB_SIZE
+        ):
+            if can_defer_prefill:
+                batched_async = self._try_batched_cuda_make_omni_output_async(
+                    head_logits_all, infos, projection_indices
+                )
+            else:
+                batched = self._try_batched_cuda_make_omni_output(head_logits_all, infos, projection_indices)
+
+        codec_valids: list[torch.Tensor] | None = [] if can_defer_prefill else None
+        async_rows: list[tuple[str, dict, dict, torch.Tensor]] = []
+        async_packed: list[torch.Tensor] = []
+        async_ba_indices: list[int] = []
+        ba_deltas: torch.Tensor | None = None
+        ba_stop_rows: torch.Tensor | None = None
+        ba_packed_all: torch.Tensor | None = None
+        ba_all_stop_rows_contiguous = batched_async is not None
+        if batched_async is not None:
+            _ba_samples, _ba_checked, _ba_finished, _ba_emit, _ba_histories = batched_async
+            ba_deltas = _ba_samples.reshape(-1, 1, 1)
+            ba_stop_rows = torch.where(_ba_finished.unsqueeze(1), row_stop.unsqueeze(0), row_continue.unsqueeze(0))
+            ba_packed_all = torch.stack(
+                (_ba_checked.to(torch.int32), _ba_finished.to(torch.int32), _ba_emit.to(torch.int32)),
+                dim=1,
+            )
+
         for index, info in enumerate(infos):
             if not isinstance(info, dict):
+                ba_all_stop_rows_contiguous = False
                 stop_rows.append(row_continue)
                 codec_deltas.append(empty_delta)
                 terminal_flags.append(flag_false)
+                if codec_valids is not None:
+                    codec_valids.append(empty_delta.reshape(-1).bool())
                 continue
             start, end = spans[index]
             end = min(int(end), int(hidden.shape[0]))
             if int(start) >= end:
+                ba_all_stop_rows_contiguous = False
                 stop_rows.append(row_continue)
                 codec_deltas.append(empty_delta)
                 terminal_flags.append(flag_false)
+                if codec_valids is not None:
+                    codec_valids.append(empty_delta.reshape(-1).bool())
                 continue
             request_id = _request_key(info, index)
-            state = request_states.get(request_id)
-            if not isinstance(state, dict):
-                state = dict(info.get("audio_state", {}) or {})
-                request_states[request_id] = state
-            self._merge_request_codec_params(
-                state,
-                request_sampling_params[index] if request_sampling_params is not None else None,
-                max_tokens_remaining=(
-                    request_max_tokens_remaining[index] if request_max_tokens_remaining is not None else None
-                ),
-            )
+            state = info["audio_state"]
+            if (batched is not None or batched_async is not None) and (
+                request_id in getattr(self, "_deferred_cleanup_ids", ()) or request_states.get(request_id) is not state
+            ):
+                ba_all_stop_rows_contiguous = False
+                stop_rows.append(row_continue)
+                codec_deltas.append(empty_delta)
+                terminal_flags.append(flag_false)
+                if codec_valids is not None:
+                    codec_valids.append(empty_delta.reshape(-1).bool())
+                continue
             if state.get("finished"):
+                ba_all_stop_rows_contiguous = False
                 # Keep the terminal flag high for every row this finished
                 # request still occupies (until vLLM's sampler finishes it and
                 # the row disappears): the stop frame first raises it in
@@ -3114,60 +4405,70 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 stop_rows.append(row_stop)
                 codec_deltas.append(empty_delta)
                 terminal_flags.append(flag_true)
+                if codec_valids is not None:
+                    codec_valids.append(empty_delta.reshape(-1).bool())
                 continue
             if not sample_eligible[index]:
+                ba_all_stop_rows_contiguous = False
                 # vLLM computes a logit row for incomplete chunked prefills but
                 # discards its sampled token. Advancing codec/RNG state here
                 # would make output depend on prefill chunking and compaction.
                 stop_rows.append(row_continue)
                 codec_deltas.append(empty_delta)
                 terminal_flags.append(flag_false)
+                if codec_valids is not None:
+                    codec_valids.append(empty_delta.reshape(-1).bool())
                 continue
-            codes = state.get("codes")
-            if not isinstance(codes, torch.Tensor):
-                codes = (info.get("audio_codes", {}) or {}).get("accumulated")
-            history_device = torch.device("cpu") if host_sampling else hidden.device
-            if not isinstance(codes, torch.Tensor):
-                codes = torch.empty(0, dtype=torch.long, device=history_device)
-            else:
-                codes = codes.to(device=history_device, dtype=torch.long).reshape(-1)
-            step = _codec_int_param(state, "step", 0)
-            # Note: a turn-end chunk drains the way state["turn_end_drain"]
-            # says (see _DRAIN_*), with the same criteria the single-frame
-            # path's mask_eos_rows / force_eos_rows apply. _DRAIN_BOUNDARY_MASK
-            # masks codec EOS within 5 steps after each 25-frame cadence
-            # boundary (see _turn_end_boundary_eos_masked;
-            # MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS is 4 chunks, so the window
-            # lands on steps 25-29 / 50-54 / 75-79 / 100-104). _DRAIN_UNTIL_SILENT
-            # masks it until this condition ends in two silent codes and stops
-            # the chunk after a run of quiet ones. The EOS masking lives in the
-            # sampling core (talker_codec_sample.prepare_codec_logits /
-            # greedy_codec_sample), so it rides along as the eos_window_masked
-            # flag below.
-            min_tokens = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
-            max_tokens = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
-            drain = int(state.get("turn_end_drain") or _DRAIN_NONE)
-            eos_window_masked = drain == _DRAIN_BOUNDARY_MASK and _turn_end_boundary_eos_masked(step)
-            if drain == _DRAIN_UNTIL_SILENT:
-                # The confirmed-frame record (below) is host-side and gains one
-                # code per confirmed frame, so its last ``step`` codes are this
-                # condition's without a device sync.
-                confirmed = getattr(self, "_request_codec_history", {}).get(request_id) or []
-                silent_run, quiet_run = _trailing_code_runs(
-                    step, confirmed[-step:] if step > 0 else [], self.silent_codec_ids, self.quiet_codec_ids
-                )
-                if quiet_run >= _TURN_END_QUIET_STOP_FRAMES:
-                    # The single-frame path forces this frame's sample to EOS;
-                    # finish the chunk here the same way, without sampling.
-                    state["finished"] = True
-                    info["audio_state"] = state
-                    stop_rows.append(row_stop)
-                    codec_deltas.append(empty_delta)
-                    terminal_flags.append(flag_true)
-                    continue
-                eos_window_masked = silent_run < _TURN_END_SILENT_FRAMES
             assert head_logits_all is not None
             projection_index = projection_indices[index]
+            if batched_async is not None:
+                samples, _checked_t, finished_t, emit_t, histories = batched_async
+                assert ba_deltas is not None and ba_stop_rows is not None
+                sampled_1d = samples[projection_index : projection_index + 1]
+                emit_row = emit_t[projection_index : projection_index + 1]
+                codes = histories[projection_index]
+                for cache in (
+                    self._request_codec_device_states,
+                    self._request_codec_device_inputs,
+                    self._request_codec_device_budgets,
+                ):
+                    cache.pop(request_id, None)
+                state["step"] = _codec_int_param(state, "step", 0) + 1
+                state["_kstep_last_code"] = sampled_1d
+                info["audio_codes"] = {"current": sampled_1d, "accumulated": codes}
+                codec_deltas.append(ba_deltas[projection_index])
+                assert codec_valids is not None
+                codec_valids.append(emit_row)
+                terminal_flags.append(finished_t[projection_index])
+                stop_rows.append(ba_stop_rows[projection_index])
+                if projection_index != len(stop_rows) - 1:
+                    ba_all_stop_rows_contiguous = False
+                async_rows.append((request_id, state, info, sampled_1d))
+                async_ba_indices.append(projection_index)
+                continue
+            if batched is not None:
+                samples, packed_host, histories = batched
+                sampled_id, finished, emit = packed_host[projection_index]
+                sampled_1d = samples[projection_index : projection_index + 1]
+                codes = histories[projection_index]
+                for cache in (
+                    self._request_codec_device_states,
+                    self._request_codec_device_inputs,
+                    self._request_codec_device_budgets,
+                ):
+                    cache.pop(request_id, None)
+                state["step"] = _codec_int_param(state, "step", 0) + 1
+                info["audio_codes"] = {"current": sampled_1d, "accumulated": codes}
+                stop = self._commit_kstep_sample(request_id, state, info, sampled_id, sampled_1d, finished, emit)
+                codec_deltas.append(sampled_1d.reshape(1, 1) if emit else empty_delta)
+                terminal_flags.append(flag_true if stop else flag_false)
+                stop_rows.append(row_stop if stop else row_continue)
+                continue
+            codes = self._codec_frame_history(info, state, torch.device("cpu") if host_sampling else hidden.device)
+            step = _codec_int_param(state, "step", 0)
+            min_tokens = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
+            max_tokens = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
+            eos_window_masked = self._codec_eos_window_masked(request_id, state, step)
             frame_logits = head_logits_all[projection_index : projection_index + 1]
             if host_sampling:
                 # NPU: host-side codec sampling (PR #9990's path). The host
@@ -3216,6 +4517,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                         codec_history = []
                         histories[request_id] = codec_history
                     codec_history.append(sampled_id)
+                    del codec_history[:-_DUPLEX_TURN_END_CODEC_TOKENS]
                 else:
                     delta = empty_delta
                 state["codes"] = codes
@@ -3262,6 +4564,33 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # The kernel ABI is int32, while the existing connector/audio-code
                 # payload is int64.  Keep the compatibility cast outside the fused op.
                 sampled = sample_result.sampled_token.to(torch.long).reshape(())
+                finished = sample_result.state.finished.reshape(()).to(torch.bool)
+                if can_defer_prefill:
+                    sampled_1d = sampled.reshape(1)
+                    emit_row = sample_result.emit.reshape(1).to(torch.bool)
+                    state["step"] = _codec_int_param(state, "step", 0) + 1
+                    state["_kstep_last_code"] = sampled_1d
+                    info["audio_state"] = state
+                    info["audio_codes"] = {
+                        "current": sampled_1d,
+                        "accumulated": codes,
+                    }
+                    codec_deltas.append(sampled_1d.reshape(1, 1))
+                    assert codec_valids is not None
+                    codec_valids.append(emit_row)
+                    terminal_flags.append(torch.where(finished, flag_true, flag_false))
+                    stop_rows.append(torch.where(finished, row_stop, row_continue))
+                    async_rows.append((request_id, state, info, sampled_1d))
+                    async_packed.append(
+                        torch.stack(
+                            (
+                                sample_result.sampled_token.reshape(()).to(torch.int32),
+                                finished.to(torch.int32),
+                                sample_result.emit.reshape(()).to(torch.int32),
+                            )
+                        )
+                    )
+                    continue
                 # Review P2-3: the host needs sampled_id plus the device
                 # finished/emit decision every frame; pack the three scalars
                 # into one D2H transfer so a K-frame step costs one device
@@ -3306,7 +4635,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 )
                 codec_deltas.append(empty_delta)
                 state["step"] = _codec_int_param(state, "step", 0) + 1
-                finished = sample_result.state.finished.reshape(()).to(torch.bool)
                 info["audio_state"] = state
                 info["audio_codes"] = {
                     "current": sampled.reshape(1),
@@ -3315,11 +4643,64 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 terminal_flags.append(torch.where(finished, flag_true, flag_false))
                 stop_rows.append(torch.where(finished, row_stop, row_continue))
 
+        if async_rows:
+            # Multi-slot pinned ring avoids stalling back-to-back disjoint prefills
+            # while still draining completed entries and fencing when full.
+            queue = getattr(self, "_kstep_pending_async_queue", None)
+            if queue is None:
+                queue = self._kstep_pending_async_queue = deque()
+            legacy_pending = getattr(self, "_kstep_pending_async", None)
+            if legacy_pending is not None and legacy_pending not in queue:
+                _flush_prefill_kstep_async(self)
+            while queue and queue[0][0].query():
+                _apply_prefill_kstep_async_entry(self, queue.popleft())
+            if len(queue) >= _PREFILL_ASYNC_RING_SLOTS:
+                _apply_prefill_kstep_async_entry(self, queue.popleft())
+            if ba_packed_all is not None and not async_packed:
+                if len(async_ba_indices) == int(ba_packed_all.shape[0]) and all(
+                    row_i == idx for idx, row_i in enumerate(async_ba_indices)
+                ):
+                    stacked_async = ba_packed_all
+                else:
+                    stacked_async = ba_packed_all.index_select(0, self._stage_i64(async_ba_indices, hidden.device))
+            else:
+                stacked_async = async_packed[0].unsqueeze(0) if len(async_packed) == 1 else torch.stack(async_packed)
+            n_async = int(stacked_async.shape[0])
+            ring = getattr(self, "_kstep_prefill_async_ring", None)
+            if ring is None:
+                ring = self._kstep_prefill_async_ring = [None] * _PREFILL_ASYNC_RING_SLOTS
+                self._kstep_prefill_async_cursor = 0
+            slot = getattr(self, "_kstep_prefill_async_cursor", 0)
+            while any(len(entry) >= 6 and entry[5] == slot for entry in queue):
+                _apply_prefill_kstep_async_entry(self, queue.popleft())
+            self._kstep_prefill_async_cursor = (slot + 1) % _PREFILL_ASYNC_RING_SLOTS
+            pinned_async = ring[slot]
+            if pinned_async is None or pinned_async.shape[0] < n_async or pinned_async.dtype != torch.int32:
+                pinned_async = torch.empty((max(n_async, 32), 3), dtype=torch.int32, pin_memory=True)
+                ring[slot] = pinned_async
+            host_view = pinned_async[:n_async]
+            host_view.copy_(stacked_async, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record()
+            entry = (
+                event,
+                host_view,
+                async_rows,
+                batched_async is not None,
+                frozenset(row[0] for row in async_rows),
+                slot,
+            )
+            queue.append(entry)
+            self._kstep_pending_async = entry
         # Flush before the stop rows freeze into batch_stop_logits: a
         # repetition/quiet-drain stop revealed by the host readback must
         # rewrite this step's stop row, not the next frame's.
-        self.flush_kstep_pending()
-        self.batch_stop_logits = torch.stack(stop_rows, dim=0) if stop_rows else hidden.new_empty((0, 2))
+        if getattr(self, "_kstep_pending_packed", None):
+            self.flush_kstep_pending()
+        if ba_all_stop_rows_contiguous and ba_stop_rows is not None and len(stop_rows) == int(ba_stop_rows.shape[0]):
+            self.batch_stop_logits = ba_stop_rows
+        else:
+            self.batch_stop_logits = torch.stack(stop_rows, dim=0) if stop_rows else hidden.new_empty((0, 2))
         # Lists are deliberate: the runner routes element i to request i,
         # preserving compaction alignment while emitting only this step's code.
         # Eager sampling already drops non-emitted frames. Still publish a
@@ -3327,9 +4708,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # also runs CUDA graph steps, which retain masked padding rows.
         meta_outputs = {
             "finished": terminal_flags,
-            "codec_frame_valid": [
-                torch.ones(delta.shape[0], dtype=torch.bool, device=delta.device) for delta in codec_deltas
-            ],
+            "codec_frame_valid": (
+                codec_valids
+                if codec_valids is not None
+                else [torch.ones(delta.shape[0], dtype=torch.bool, device=delta.device) for delta in codec_deltas]
+            ),
             **self._live_output_meta(infos),
         }
         meta_outputs.update(duplex_meta)
@@ -3341,6 +4724,191 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             text_hidden_states=hidden,
             multimodal_outputs=multimodal_outputs,
         )
+
+    @staticmethod
+    def _codec_frame_history(info: dict, state: dict, device: torch.device) -> torch.Tensor:
+        """Resolve the same flat, int64 codec history for both frame samplers."""
+        codes = state.get("codes")
+        if not isinstance(codes, torch.Tensor):
+            audio_codes = info.get("audio_codes")
+            codes = audio_codes.get("accumulated") if isinstance(audio_codes, Mapping) else None
+        if not isinstance(codes, torch.Tensor):
+            return torch.empty(0, dtype=torch.long, device=device)
+        return codes.to(device=device, dtype=torch.long).reshape(-1)
+
+    def _codec_eos_window_masked(self, request_id: str, state: dict, step: int) -> bool:
+        """Mask all stop IDs at cadence boundaries or until two silent codes."""
+        drain = int(state.get("turn_end_drain") or _DRAIN_NONE)
+        if drain == _DRAIN_UNTIL_SILENT:
+            confirmed = getattr(self, "_request_codec_history", {}).get(request_id) or []
+            silent_run, _ = _trailing_code_runs(
+                step, confirmed[-step:] if step > 0 else [], self.silent_codec_ids, self.quiet_codec_ids
+            )
+            return silent_run < _TURN_END_SILENT_FRAMES
+        return drain == _DRAIN_BOUNDARY_MASK and _turn_end_boundary_eos_masked(step)
+
+    def _try_batched_cuda_make_omni_output_async(
+        self,
+        logits: torch.Tensor,
+        infos: Sequence[Any],
+        projection_indices: dict[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]] | None:
+        """Device-only peer of ``_try_batched_cuda_make_omni_output`` with deferred host check."""
+        device = logits.device
+        n = len(projection_indices)
+        request_ids = [_request_key(infos[i], i) for i in projection_indices]
+        if len(set(request_ids)) != n or any(rid in getattr(self, "_deferred_cleanup_ids", ()) for rid in request_ids):
+            return None
+        steps: list[int] = []
+        floors: list[int] = []
+        limits: list[int] = []
+        penalties: list[float] = []
+        temperatures: list[float] = []
+        histories: list[torch.Tensor] = []
+        extra_stops: list[tuple[int, int]] = []
+        filters: tuple[int, float] | None = None
+        for i, request_id in zip(projection_indices, request_ids, strict=True):
+            state = self._request_audio_states[request_id]
+            temperature = _codec_float_param(state, "codec_temperature", self._codec_temperature)
+            row_filters = (
+                _codec_int_param(state, "codec_top_k", self._codec_top_k),
+                _codec_float_param(state, "codec_top_p", self._codec_top_p),
+            )
+            if (
+                temperature <= 0.0
+                or _codec_float_param(state, "codec_min_p", 0.0) > 0.0
+                or _codec_float_param(state, "codec_frequency_penalty", 0.0) != 0.0
+                or _codec_float_param(state, "codec_presence_penalty", 0.0) != 0.0
+                or _codec_bool_param(state, "codec_ignore_eos", False)
+                or (filters is not None and row_filters != filters)
+            ):
+                return None
+            filters = row_filters
+            step = _codec_int_param(state, "step", 0)
+            floor = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
+            steps.append(step)
+            floors.append(max(floor, step + 1) if self._codec_eos_window_masked(request_id, state, step) else floor)
+            limits.append(_codec_int_param(state, "max_tokens", self._codec_max_tokens))
+            penalties.append(_codec_float_param(state, "codec_repetition_penalty", self._codec_repetition_penalty))
+            temperatures.append(temperature)
+            histories.append(self._codec_frame_history(infos[i], state, device))
+            extra_stops.extend(
+                (projection_indices[i], sid) for sid in _codec_stop_ids(state) if sid != self._codec_eos_id
+            )
+
+        hist_cache = getattr(self, "_batched_prefill_hist_buf", None)
+        if hist_cache is None or hist_cache.device != device or hist_cache.shape[0] < n:
+            with torch.inference_mode(False):
+                hist_cache = torch.zeros((max(n, 32), HISTORY_WINDOW), dtype=torch.long, device=device)
+            self._batched_prefill_hist_buf = hist_cache
+            self._batched_prefill_hist_dirty = False
+        if getattr(self, "_batched_prefill_hist_dirty", True):
+            hist_cache.zero_()
+            self._batched_prefill_hist_dirty = False
+        history = hist_cache[:n]
+        lengths = []
+        for row, codes in enumerate(histories):
+            tail = codes[-HISTORY_WINDOW:]
+            t_len = int(tail.numel())
+            lengths.append(t_len)
+            if t_len:
+                history[row, :t_len].copy_(tail)
+                self._batched_prefill_hist_dirty = True
+        fin_cache = getattr(self, "_batched_prefill_fin_buf", None)
+        if fin_cache is None or fin_cache.device != device or fin_cache.shape[0] < n:
+            with torch.inference_mode(False):
+                fin_cache = torch.zeros(max(n, 32), device=device, dtype=torch.bool)
+            self._batched_prefill_fin_buf = fin_cache
+        packed_i64 = self._stage_i64(lengths + steps + limits + floors, device)
+        packed_f32 = self._stage_f32(temperatures + penalties, device)
+        batch = TalkerCodecDeviceState(
+            history=history,
+            history_len=packed_i64[:n],
+            step=packed_i64[n : 2 * n],
+            max_tokens=packed_i64[2 * n : 3 * n],
+            finished=fin_cache[:n],
+        )
+        minimum = packed_i64[3 * n :]
+        stop_mask = None
+        if extra_stops:
+            stop_mask = torch.zeros_like(logits, dtype=torch.bool)
+            rows, ids = zip(*extra_stops, strict=True)
+            stop_mask[index_to_device(rows, device), index_to_device(ids, device)] = True
+            logits = logits.masked_fill(stop_mask & (batch.step < minimum)[:, None], -torch.inf)
+
+        assert filters is not None
+        filtered = prepare_codec_logits(
+            logits,
+            batch,
+            minimum,
+            packed_f32[:n],
+            packed_f32[n:],
+            eos_token_id=self._codec_eos_id,
+            top_k=filters[0],
+            top_p=filters[1],
+            fused_prelude=self._codec_fused_prelude,
+            fused_tail=self._codec_fused_tail,
+        )
+        generators = [self._request_generator(rid, device) for rid in request_ids]
+        if (
+            filters[0] <= 0
+            and filters[1] == 1.0
+            and filtered.is_cuda
+            and torch.version.hip is None
+            and filtered.dtype == torch.float32
+            and _HAS_TRITON
+            and all(isinstance(g, torch.Generator) for g in generators)
+            and len({id(g) for g in generators}) == n
+        ):
+            from vllm_omni.model_executor.models.minicpmo_4_5.ops.codec_nucleus import (
+                fused_softmax_philox_draw,
+            )
+
+            filtered_c = filtered if filtered.is_contiguous() else filtered.contiguous()
+            rng_cache = getattr(self, "_batched_prefill_rng_buf", None)
+            if rng_cache is None or rng_cache.device != device or rng_cache.ndim != 1 or rng_cache.numel() < 2 * n:
+                with torch.inference_mode(False):
+                    rng_cache = torch.empty((2 * max(n, 32),), dtype=torch.int64, device=device)
+                self._batched_prefill_rng_buf = rng_cache
+            rng_state = rng_cache[: 2 * n].view(2, n)
+            inc = stage_exponential_seeds_offsets(rng_state, tuple(generators), int(filtered_c.shape[-1]))
+            for gen in generators:
+                gen.set_offset(gen.get_offset() + inc)
+            best_cache = getattr(self, "_batched_prefill_best_buf", None)
+            if best_cache is None or best_cache.device != device or best_cache.numel() < n:
+                with torch.inference_mode(False):
+                    best_cache = torch.empty((max(n, 32),), device=device, dtype=torch.float32)
+                self._batched_prefill_best_buf = best_cache
+            best = best_cache[:n]
+            sampled = fused_softmax_philox_draw(filtered_c, rng_state, out_best=best)
+        else:
+            probs = filtered.softmax(dim=-1)
+            draws = torch.empty_like(probs)
+            fill_exponential_rows(draws, generators, list(range(n)))
+            best, sampled = (probs / draws).max(dim=-1)
+        finished = (sampled == self._codec_eos_id) | (batch.step + 1 >= batch.max_tokens)
+        if stop_mask is not None:
+            finished |= stop_mask.gather(1, sampled[:, None]).squeeze(1)
+        checked = sampled.masked_fill(~torch.isfinite(best) | (best <= 0), -1)
+        return sampled, checked, finished, ~finished, histories
+
+    def _try_batched_cuda_make_omni_output(
+        self,
+        logits: torch.Tensor,
+        infos: Sequence[Any],
+        projection_indices: dict[int, int],
+    ) -> tuple[torch.Tensor, list[list[int]], list[torch.Tensor]] | None:
+        """Sample projected rows in order, declining unsupported batches before touching RNG or sampler caches."""
+        result = self._try_batched_cuda_make_omni_output_async(logits, infos, projection_indices)
+        if result is None:
+            return None
+        sampled, checked, finished, emit, histories = result
+        # Validate on the single host readback. A NaN, 0/0 or infinite ratio
+        # must never silently select an arbitrary (possibly masked) code.
+        packed_host = torch.stack((checked, finished.long(), emit.long()), dim=1).cpu().tolist()
+        if any(row[0] < 0 for row in packed_host):
+            raise RuntimeError("Invalid codec probability distribution or exponential draw")
+        return sampled, packed_host, histories
 
     # This model always emits exactly one codec frame per query position, which
     # is what makes a multi-frame step decomposable into per-frame calls.
@@ -3547,11 +5115,24 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if ceiling < current:
                 state["max_tokens"] = ceiling
 
+    @staticmethod
+    def _generator_device_key(device: torch.device) -> tuple[str, int | None]:
+        idx = device.index
+        if idx is None and device.type == "cuda":
+            idx = torch.accelerator.current_device_index()
+        return (device.type, idx)
+
     def _request_generator(self, request_id: str, device: torch.device) -> torch.Generator:
         generator = self._request_generators.get(request_id)
         if generator is None:
             request_state = getattr(self, "_request_audio_states", {}).get(request_id, {})
-            generator = torch.Generator(device=device)
+            pool_by_dev = getattr(self, "_retired_generators", None)
+            dev_key = self._generator_device_key(device)
+            dev_pool = pool_by_dev.get(dev_key) if isinstance(pool_by_dev, dict) else None
+            if dev_pool:
+                generator = dev_pool.pop()
+            else:
+                generator = torch.Generator(device=device)
             generator.manual_seed(_codec_int_param(request_state, "codec_seed", self._codec_seed))
             self._request_generators[request_id] = generator
         return generator
@@ -3616,15 +5197,34 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             self._request_codec_device_inputs = device_inputs_by_request
         device_inputs = device_inputs_by_request.get(request_id)
         if device_inputs is None:
-            device_inputs = (
-                torch.tensor([min_tokens], dtype=torch.int32, device=hidden_state.device),
-                torch.tensor([temperature], dtype=torch.float32, device=hidden_state.device),
-                torch.tensor(
-                    [_codec_float_param(request_state, "codec_repetition_penalty", self._codec_repetition_penalty)],
-                    dtype=torch.float32,
-                    device=hidden_state.device,
-                ),
-            )
+            penalty = _codec_float_param(request_state, "codec_repetition_penalty", self._codec_repetition_penalty)
+            shared_inputs = getattr(self, "_shared_codec_device_inputs", None)
+            if shared_inputs is None:
+                shared_inputs = {}
+                self._shared_codec_device_inputs = shared_inputs
+            input_key = (int(min_tokens), float(temperature), float(penalty), hidden_state.device)
+            device_inputs = shared_inputs.get(input_key)
+            if device_inputs is None:
+                if len(shared_inputs) >= 64:
+                    shared_inputs.clear()
+                if hidden_state.is_cuda:
+                    flt = index_to_device(
+                        [float(temperature), float(penalty)],
+                        hidden_state.device,
+                        dtype=torch.float32,
+                    )
+                    device_inputs = (
+                        index_to_device([int(min_tokens)], hidden_state.device, dtype=torch.int32),
+                        flt[0:1],
+                        flt[1:2],
+                    )
+                else:
+                    device_inputs = (
+                        torch.tensor([min_tokens], dtype=torch.int32, device=hidden_state.device),
+                        torch.tensor([temperature], dtype=torch.float32, device=hidden_state.device),
+                        torch.tensor([penalty], dtype=torch.float32, device=hidden_state.device),
+                    )
+                shared_inputs[input_key] = device_inputs
             device_inputs_by_request[request_id] = device_inputs
         # Compile the codec prelude kernel before this request decodes, so a
         # compile failure latches the eager chain outside any graph capture.
@@ -4064,7 +5664,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if isinstance(codec_histories, dict):
                 codec_histories.pop(request_id, None)
             if isinstance(request_generators, dict):
-                request_generators.pop(request_id, None)
+                retired_gen = request_generators.pop(request_id, None)
+                if isinstance(retired_gen, torch.Generator):
+                    pool_by_dev = getattr(self, "_retired_generators", None)
+                    if pool_by_dev is None:
+                        pool_by_dev = self._retired_generators = {}
+                    dev_pool = pool_by_dev.setdefault(self._generator_device_key(retired_gen.device), [])
+                    if len(dev_pool) < 64:
+                        dev_pool.append(retired_gen)
             host_codec_states = getattr(self, "_request_host_codec_states", None)
             if isinstance(host_codec_states, dict):
                 host_codec_states.pop(request_id, None)
@@ -4162,11 +5769,23 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
 
     def flush_kstep_pending(self) -> None:
         """Commit sampled rows before the next frame reads host-side state."""
+        _flush_prefill_kstep_async(self)
         pending = getattr(self, "_kstep_pending_packed", None)
         if not pending:
             return
         self._kstep_pending_packed = []
-        packed_host = torch.stack([item.packed for item in pending]).cpu().tolist()
+        stacked = torch.stack([item.packed for item in pending])
+        if stacked.is_cuda:
+            n_rows = int(stacked.shape[0])
+            pinned = getattr(self, "_kstep_pending_pinned", None)
+            if pinned is None or pinned.shape[0] < n_rows or pinned.dtype != stacked.dtype:
+                pinned = torch.empty((max(n_rows, 32), 3), dtype=stacked.dtype, pin_memory=True)
+                self._kstep_pending_pinned = pinned
+            host_view = pinned[:n_rows]
+            host_view.copy_(stacked, non_blocking=False)
+            packed_host = host_view.tolist()
+        else:
+            packed_host = stacked.cpu().tolist()
         for item, (sampled_id, finished, emit) in zip(pending, packed_host):
             request_id = item.request_id
             state = item.state
@@ -4183,83 +5802,54 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 or self._request_audio_states.get(request_id) is not state
             ):
                 continue
-            sampled_id = int(sampled_id)
-            full_ids = state.get("codec_full_ids")
-            if isinstance(full_ids, list):
-                full_ids.append(sampled_id)
-            stop = bool(finished) or _codec_repetition_detected(state)
-            state["finished"] = stop
-            if not bool(emit):
-                continue
-            codes = state.get("codes")
-            if not isinstance(codes, torch.Tensor):
-                # First committed frame of a request whose state arrived without a
-                # history tensor (MRv2 never seeds ``codes`` at prefill). Seeding
-                # here is what makes the penalty window grow at all: the old
-                # extend-only form skipped the update forever, so every frame was
-                # sampled with an empty window and some texts never stopped.
-                seed = None
-                if isinstance(info, dict):
-                    accumulated = (info.get("audio_codes") or {}).get("accumulated")
-                    if isinstance(accumulated, torch.Tensor):
-                        seed = accumulated.to(dtype=torch.long).reshape(-1)
-                if seed is not None and seed.numel() > 0:
-                    codes = torch.cat([seed[-(HISTORY_WINDOW - 1) :], seed.new_tensor([sampled_id])])
-                else:
-                    codes = torch.tensor([sampled_id], dtype=torch.long)
-                state["codes"] = codes
-            else:
-                state["codes"] = torch.cat([codes[-(HISTORY_WINDOW - 1) :], codes.new_tensor([sampled_id])])
-            # K-step: the rows vLLM schedules for the next step carry
-            # placeholder continue ids, so the real previous codec id is kept
-            # here for the decode preprocess and for the confirmed-frame
-            # history streaming prompt recompute rebuilds its window from.
-            state["last_code"] = sampled_id
-            # Fill the deferred per-request delta from this same readback:
-            # new_tensor keeps the placeholder's device so the runner's row
-            # concat stays on one device.
-            placeholder = deltas[index] if deltas is not None else None
-            if isinstance(placeholder, torch.Tensor):
-                deltas[index] = placeholder.new_tensor([[sampled_id]], dtype=torch.long)
-            # The device-side shadow stays emit-gated (the fused commit path
-            # matches this with torch.where over the emit mask): a suppressed
-            # stop/EOS sample must not become the next frame's "previous
-            # frame" id. Keep it on the delta's device -- the frame loop's
-            # preprocess copies it straight into a device row, so a host
-            # tensor here would add an H2D copy per row per step.
-            if isinstance(placeholder, torch.Tensor):
-                state["_kstep_last_code"] = deltas[index].reshape(1)
-            elif isinstance(codes, torch.Tensor):
-                state["_kstep_last_code"] = codes.new_tensor([sampled_id])
-            else:
-                state["_kstep_last_code"] = torch.tensor([sampled_id], dtype=torch.long)
-            # state["codes"] was just re-created by the cat above, so the
-            # "accumulated" view captured before the flush is one frame
-            # stale for this row.
-            if info is not None and isinstance(info.get("audio_codes"), dict) and "codes" in state:
-                info["audio_codes"]["accumulated"] = state["codes"]
-            histories = getattr(self, "_request_codec_history", None)
-            if not isinstance(histories, dict):
-                histories = {}
-                self._request_codec_history = histories
-            codec_history = histories.get(request_id)
-            if codec_history is None:
-                codec_history = []
-                histories[request_id] = codec_history
-            codec_history.append(sampled_id)
-            # The frame-loop drain check above reads the confirmed-frame
-            # history as of the *previous* flush, so a turn-end chunk whose
-            # quiet run only completes with this frame would sample a full
-            # extra frame -- and at a duplex turn boundary the next row may
-            # never be scheduled, leaving the request unfinished. Re-check
-            # with this frame's code committed and rewrite this step's stop
-            # row so the stop id reaches vLLM's sampler in the same step.
-            if not stop and self._kstep_quiet_run_closes(state, codec_history):
-                stop = True
-                state["finished"] = True
-            if stop:
+            sampled_1d = item.packed[:1]
+            stop = self._commit_kstep_sample(request_id, state, info, int(sampled_id), sampled_1d, finished, emit)
+            if emit and deltas is not None:
+                deltas[index] = sampled_1d.reshape(1, 1)
+            if emit and stop and stop_rows is not None and terminal_flags is not None:
                 stop_rows[stop_slot] = row_stop
                 terminal_flags[stop_slot] = flag_true
+
+    def _commit_kstep_sample(
+        self,
+        request_id: str,
+        state: dict,
+        info: dict | None,
+        sampled_id: int,
+        sampled_1d: torch.Tensor,
+        finished: int,
+        emit: int,
+    ) -> bool:
+        """Commit a validated sample. A host-side stop still emits the detecting frame."""
+        full_ids = state.get("codec_full_ids")
+        if isinstance(full_ids, list):
+            full_ids.append(sampled_id)
+        stop = bool(finished) or _codec_repetition_detected(state)
+        state["finished"] = stop
+        if not emit:
+            return stop
+
+        audio_codes = info.get("audio_codes") if info is not None else None
+        codes = audio_codes.get("accumulated") if isinstance(audio_codes, dict) else None
+        if not isinstance(codes, torch.Tensor):
+            codes = self._codec_frame_history(info or {}, state, sampled_1d.device)
+        elif codes.device != sampled_1d.device or codes.dtype != torch.long or codes.ndim != 1:
+            codes = codes.to(device=sampled_1d.device, dtype=torch.long).reshape(-1)
+        state["codes"] = torch.cat((codes[-(HISTORY_WINDOW - 1) :], sampled_1d))
+        state["last_code"] = sampled_id
+        state["_kstep_last_code"] = sampled_1d
+        if isinstance(audio_codes, dict):
+            audio_codes["accumulated"] = state["codes"]
+        histories = getattr(self, "_request_codec_history", None)
+        if not isinstance(histories, dict):
+            histories = self._request_codec_history = {}
+        confirmed = histories.setdefault(request_id, [])
+        confirmed.append(sampled_id)
+        del confirmed[:-_DUPLEX_TURN_END_CODEC_TOKENS]
+        if not stop and self._kstep_quiet_run_closes(state, confirmed):
+            state["finished"] = True
+            return True
+        return stop
 
     @staticmethod
     def finalize_multimodal_outputs_from_cpu_snapshot(outputs):

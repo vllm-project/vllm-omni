@@ -29,7 +29,7 @@ class _BackboneBucket:
 
 class NativeTalkerGraphs:
     def __init__(self, max_num_seqs: int = 8) -> None:
-        self.max_buckets = min(max_num_seqs, 16)
+        self.max_buckets = min(max_num_seqs, 32)
         self.buckets: OrderedDict[tuple, _BackboneBucket] = OrderedDict()
         self.current: _BackboneBucket | None = None
         self.pending: torch.Tensor | None = None
