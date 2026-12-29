@@ -1,9 +1,29 @@
-# MAGI-2 Base — NPU online serving
+# MAGI-2 on Ascend NPUs
 
-## Summary
+## Interactive recipe
 
-Serve [SandAI MAGI-2 Base](https://huggingface.co/sand-ai/MAGI-2) with
-`Magi2BasePipeline`. One server handles [T2V](#online-t2v) from a prompt,
+Start with the [Ascend installation guide](../../../docs/getting_started/installation/npu.md)
+and check which pipeline your vLLM-Omni build provides.
+The interactive recipe uses `Magi2VideoPipeline` with BF16 weights. Select
+your eight-device profile to generate the launch command.
+
+| Hardware | Host memory settings |
+| --- | --- |
+| [Ascend 950DT](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950dt) | Reserve 16 GiB of pinned cache per worker, in addition to weights and staging. |
+| [Ascend 910B](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910b) and [950PR](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950pr_8x) | Use unpinned staging and 16,384-row MoE chunks. Leave `magi2_dlo_cache_gib` unset. |
+
+All three profiles request text TP8 and VAE8 with rank-local offload.
+These combinations still need end-to-end validation. Start with the
+[asynchronous text request](MAGI-2-requests.md#text) and
+[download the result](MAGI-2-requests.md#poll-and-download).
+
+## Builds with Magi2BasePipeline
+
+The rest of this guide applies to [MAGI-2](https://huggingface.co/sand-ai/MAGI-2)
+builds that register `Magi2BasePipeline`. The [MX examples](#quantization-config)
+also require NPU MX support.
+
+One server handles [T2V](#online-t2v) from a prompt,
 [I2V](#online-i2v) from a first frame and [Ref2V](#online-ref2v) from
 ordered reference videos. Send one request at a time.
 
@@ -63,8 +83,8 @@ python -m pip install --no-build-isolation --no-deps --force-reinstall \
 ## Checkpoint and setup
 
 Use an existing Base checkpoint or follow the
-[weight download commands](MAGI-2-B300.md#prepare-the-checkpoint) to assemble
-one. Allow about 955 GB of disk space. The checkpoint directory should
+[weight download commands](README.md#prepare-the-checkpoint) to assemble
+one. Allow about 955 GiB of disk space. The checkpoint directory should
 contain the following subdirectories.
 
 | Directory | Contents |
