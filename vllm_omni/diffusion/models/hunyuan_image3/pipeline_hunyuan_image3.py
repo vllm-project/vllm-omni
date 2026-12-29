@@ -2501,6 +2501,15 @@ class HunyuanImage3Pipeline(
             state.extra[_STEP_MODEL_KWARGS] = next_kwargs
             state.extra[_STEP_INPUT_IDS] = None
 
+    @staticmethod
+    def _resolve_meanflow_timestep_r(state: "StepRequestState", device: torch.device) -> torch.Tensor:
+        assert state.timesteps is not None
+        if state.step_index + 1 < state.total_steps:
+            next_t = state.timesteps[state.step_index + 1]
+        else:
+            next_t = state.timesteps.new_zeros(())
+        return next_t.reshape(1).to(device=device)
+
     def _denoise_step_group(self, states: list["StepRequestState"]) -> torch.Tensor | None:
         first_step, cfg_factor = self._validate_step_group_states(states)
         row_state_indexes, row_branches = self._step_row_order(states, cfg_factor)
@@ -2530,7 +2539,7 @@ class HunyuanImage3Pipeline(
         if _config_flag(self.hf_config, "use_meanflow"):
             model_kwargs["timesteps_r"] = torch.cat(
                 [
-                    state.scheduler.get_timestep_r(state.current_timestep).reshape(1).to(device=latents.device)
+                    self._resolve_meanflow_timestep_r(state, latents.device)
                     for _ in range(cfg_factor)
                     for state in states
                 ],

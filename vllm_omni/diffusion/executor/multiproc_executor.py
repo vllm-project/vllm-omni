@@ -313,26 +313,45 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             )
 
     @staticmethod
-    def _unwrap_rpc_result_envelope(response: Any) -> Any:
+    def _unwrap_rpc_result_envelope(response: Any, *, expected_num_ranks: int | None = None) -> Any:
         if not (isinstance(response, dict) and response.get("type") == DIFFUSION_RPC_RESULT_ENVELOPE):
             return response
 
-        rank_statuses = response.get("rank_statuses") or []
-        failed = [status for status in rank_statuses if not status.get("ok", False)]
+        method = response.get("method", "<unknown>")
+        rank_statuses = response.get("rank_statuses")
+        if not isinstance(rank_statuses, list):
+            rank_statuses = []
+        failed = [status for status in rank_statuses if not (isinstance(status, dict) and status.get("ok") is True)]
         if failed:
             details = "; ".join(
                 f"rank {status.get('rank')}: {status.get('error_type') or 'Error'}: {status.get('error')}"
+                if isinstance(status, dict)
+                else repr(status)
                 for status in failed
             )
             tracebacks = "\n\n".join(
                 f"rank {status.get('rank')} traceback:\n{status['traceback']}"
                 for status in failed
-                if status.get("traceback")
+                if isinstance(status, dict) and status.get("traceback")
             )
             if tracebacks:
                 details = f"{details}\n\n{tracebacks}"
-            method = response.get("method", "<unknown>")
             raise RuntimeError(f"RPC '{method}' failed on worker rank(s): {details}")
+        if expected_num_ranks is not None:
+            ranks = {
+                rank
+                for status in rank_statuses
+                if isinstance(status, dict)
+                and isinstance((rank := status.get("rank")), int)
+                and not isinstance(rank, bool)
+            }
+            expected_ranks = set(range(expected_num_ranks))
+            if len(rank_statuses) != expected_num_ranks or ranks != expected_ranks:
+                raise RuntimeError(
+                    f"RPC '{method}' returned incomplete rank statuses: "
+                    f"got {len(rank_statuses)} entries (ranks={sorted(ranks)}), "
+                    f"expected ranks 0..{expected_num_ranks - 1}."
+                )
 
         result = response.get("result")
         if isinstance(result, bool):
@@ -346,9 +365,11 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         return result
 
     @staticmethod
-    def _handle_rpc_response(response: Any) -> Any:
+    def _handle_rpc_response(response: Any, *, expected_num_ranks: int | None = None) -> Any:
         MultiprocDiffusionExecutor._raise_for_rpc_error_dict(response)
-        response = MultiprocDiffusionExecutor._unwrap_rpc_result_envelope(response)
+        response = MultiprocDiffusionExecutor._unwrap_rpc_result_envelope(
+            response, expected_num_ranks=expected_num_ranks
+        )
         # After unwrapping, a worker method result may itself be the same
         # {"status": "error"} shape produced by worker_busy_loop transport
         # failures. Preserve the pre-envelope error handling for that case.
@@ -364,21 +385,42 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         deadline: float | None,
         method: str,
         result_mq: MessageQueue | None = None,
+        *,
+        require_envelope: bool = False,
     ) -> Any:
         """Discard stale RPC responses from a previous wave."""
         discards = 0
         while discards < self._MAX_STALE_DISCARDS:
-            if not isinstance(response, dict):
-                return response
-            resp_wave_id = response.get("wave_id")
-            if resp_wave_id is None or resp_wave_id == expected_wave_id:
-                return response
-            logger.warning(
-                "Discarding stale RPC response (wave_id=%s, expected=%s, method=%s)",
-                resp_wave_id,
-                expected_wave_id,
-                method,
-            )
+            if require_envelope:
+                if isinstance(response, dict) and response.get("wave_id") == expected_wave_id:
+                    self._raise_for_rpc_error_dict(response)
+                if (
+                    isinstance(response, dict)
+                    and response.get("type") == DIFFUSION_RPC_RESULT_ENVELOPE
+                    and response.get("wave_id") == expected_wave_id
+                    and response.get("method") == method
+                ):
+                    return response
+                logger.warning(
+                    "Discarding unexpected RPC response while awaiting envelope "
+                    "(type=%s, wave_id=%s, expected=%s, method=%s)",
+                    response.get("type") if isinstance(response, dict) else type(response).__name__,
+                    response.get("wave_id") if isinstance(response, dict) else None,
+                    expected_wave_id,
+                    method,
+                )
+            else:
+                if not isinstance(response, dict):
+                    return response
+                resp_wave_id = response.get("wave_id")
+                if resp_wave_id is None or resp_wave_id == expected_wave_id:
+                    return response
+                logger.warning(
+                    "Discarding stale RPC response (wave_id=%s, expected=%s, method=%s)",
+                    resp_wave_id,
+                    expected_wave_id,
+                    method,
+                )
             discards += 1
             response = self._dequeue_one_with_failure_polling(deadline, method, result_mq)
         raise TimeoutError(
@@ -820,7 +862,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             raise RuntimeError(f"Unexpected response type for execute_batch: {type(result)!r}")
         return result
 
-    def execute_step(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
+    def execute_step(
+        self,
+        scheduler_output: DiffusionSchedulerOutput,
+        *,
+        timeout: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> BaseRunnerOutput:
         """Forward step-mode scheduler output to worker execute_stepwise RPC."""
         from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 
@@ -828,10 +876,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         parallel_config = getattr(self.od_config, "parallel_config", None)
         pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
         step_pp = getattr(self.od_config, "step_execution", False) and pipeline_parallel_size > 1
+        effective_timeout = _DLO_DP_WAVE_TIMEOUT_S if timeout is None else timeout
         try:
             if step_pp:
-                deadline = time.monotonic() + _DLO_DP_WAVE_TIMEOUT_S
-                step_done = self.submit_step(scheduler_output, timeout=_DLO_DP_WAVE_TIMEOUT_S).step_done
+                deadline = time.monotonic() + effective_timeout
+                step_done = self.submit_step(
+                    scheduler_output, timeout=effective_timeout, stop_event=stop_event
+                ).step_done
                 remaining = max(0.0, deadline - time.monotonic())
                 result = step_done.result(timeout=remaining)
             else:
@@ -840,7 +891,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     args=(scheduler_output,),
                     unique_reply_rank=0,
                     exec_all_ranks=True,
-                    timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                    timeout=effective_timeout,
+                    stop_event=stop_event,
                 )
         except TimeoutError as exc:
             if step_pp:
@@ -903,6 +955,20 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         if self._is_failed:
             raise EngineDeadError("DiffusionExecutor has failed.")
 
+        parallel_config = getattr(self.od_config, "parallel_config", None)
+        pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+        if pipeline_parallel_size <= 1:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            if timeout is not None and timeout <= 0:
+                raise TimeoutError("Timed out submitting step batch.")
+            result = self.execute_step(scheduler_output, timeout=timeout, stop_event=stop_event)
+            pp0_done: concurrent.futures.Future = concurrent.futures.Future()  # type: ignore[type-arg]
+            step_done: concurrent.futures.Future = concurrent.futures.Future()  # type: ignore[type-arg]
+            pp0_done.set_result(None)
+            step_done.set_result(result)
+            return PipelineStepFutures(pp0_done=pp0_done, step_done=step_done)
+
         ids = {"entry": self._next_rpc_id(), "result": self._next_rpc_id()}
         futs: dict[str, concurrent.futures.Future] = {  # type: ignore[type-arg]
             role_id: concurrent.futures.Future() for role_id in ids.values()
@@ -955,6 +1021,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         kwargs: dict | None = None,
         unique_reply_rank: int | None = None,
         exec_all_ranks: bool = False,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> Any:
         self._ensure_open()
 
@@ -1009,7 +1077,20 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
 
         try:
             # Broadcast RPC request to all workers via unified message queue
-            self._broadcast_mq.enqueue(rpc_request)  # pyright: ignore[reportOptionalMemberAccess] MQ is not None before shutdown
+            parallel_config = getattr(self.od_config, "parallel_config", None)
+            pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+            if (
+                deadline is not None
+                and getattr(self.od_config, "step_execution", False)
+                and (pipeline_parallel_size > 1 or method == "execute_stepwise")
+            ):
+                self._enqueue_broadcast_bounded(
+                    rpc_request,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    stop_event=stop_event,
+                )
+            else:
+                self._broadcast_mq.enqueue(rpc_request)  # pyright: ignore[reportOptionalMemberAccess] MQ is not None before shutdown
 
             # Determine number of responses to collect:
             # - unique_reply_rank=None + exec_all_ranks=True: all DP ranks reply
@@ -1063,16 +1144,28 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 tagged.sort(key=lambda x: x[0])
                 responses = [r for _, r in tagged]
             else:
+                require_envelope = (
+                    collect_rank_status
+                    and getattr(self.od_config, "step_execution", False)
+                    and pipeline_parallel_size > 1
+                )
+                expected_num_ranks = (
+                    max(1, int(getattr(self.od_config, "num_gpus", 1) or 1)) if require_envelope else None
+                )
                 for _ in range(num_responses):
                     response = self._dequeue_one_with_failure_polling(deadline, method)
-                    response = self._validate_wave_id(response, wave_id, deadline, method)
+                    response = self._validate_wave_id(
+                        response, wave_id, deadline, method, require_envelope=require_envelope
+                    )
 
                     try:
                         unpack_diffusion_output_shm(response)
                     except Exception as e:
                         logger.warning("SHM unpack failed (data may already be inline): %s", e)
 
-                    response = MultiprocDiffusionExecutor._handle_rpc_response(response)
+                    response = MultiprocDiffusionExecutor._handle_rpc_response(
+                        response, expected_num_ranks=expected_num_ranks
+                    )
 
                     responses.append(response)
 

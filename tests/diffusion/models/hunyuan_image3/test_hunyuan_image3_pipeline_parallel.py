@@ -278,6 +278,71 @@ def test_scheduler_uses_request_state_and_preserves_dtype(monkeypatch, pp_size, 
     assert sent_dtypes == ([torch.bfloat16] * (state.total_steps - 1) if pp_size > 1 else [])
 
 
+def test_meanflow_timesteps_r_advances_on_first_pp_stage(monkeypatch):
+    from vllm_omni.diffusion.distributed import pipeline_parallel as pp_module
+
+    captured_timesteps_r: list[float] = []
+
+    class FirstGroup:
+        is_first_rank = True
+        is_last_rank = False
+        world_size = 2
+
+        def irecv_tensor(self, tensor, src):
+            return []
+
+    pipeline = torch.nn.Module.__new__(HunyuanImage3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.od_config = SimpleNamespace(step_execution=True)
+    pipeline.hf_config = SimpleNamespace(use_meanflow=True, cfg_distilled=False)
+    monkeypatch.setattr(HunyuanImage3Pipeline, "device", property(lambda self: torch.device("cpu")))
+    pipeline._uses_scheduler_paged_kv = lambda: False
+    pipeline._merge_step_model_inputs = lambda states, *a: (torch.ones((1, 2), dtype=torch.long), {})
+    pipeline._restore_injected_ar_kv = lambda *a: None
+    pipeline._restore_prompt_kv_cache = lambda *a: None
+    pipeline._capture_prompt_kv_cache = lambda *a: None
+    pipeline._maybe_scale_step_latents = lambda latents, *a: latents
+    pipeline._update_model_kwargs_for_generation = lambda _out, kwargs, **k: kwargs
+    pipeline._split_merged_kwargs_to_states = lambda *a, **k: None
+
+    def capture_prepare(input_ids, images, timestep, **model_kwargs):
+        captured_timesteps_r.append(float(model_kwargs["timesteps_r"].item()))
+        return {"input_ids": input_ids, "images": images, "timestep": timestep, **model_kwargs}
+
+    pipeline.prepare_inputs_for_generation = capture_prepare
+    pipeline.predict_noise_maybe_with_cfg = lambda **kwargs: None
+
+    monkeypatch.setattr(pipeline_module, "get_pipeline_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(pipeline_module, "set_forward_context_denoise_step_idx", lambda idx: None)
+    monkeypatch.setattr(pp_module, "get_pipeline_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(pp_module, "get_pp_group", FirstGroup)
+
+    scheduler = pipeline_module.HunyuanImage3FlowMatchEulerDiscreteScheduler()
+    scheduler.set_timesteps(3)
+    timesteps = torch.tensor([900.0, 600.0, 300.0], dtype=torch.float32)
+    scheduler.timesteps = timesteps
+    state = StepRequestState(
+        request_id="mf-pp",
+        sampling=OmniDiffusionSamplingParams(),
+        timesteps=timesteps,
+        scheduler=scheduler,
+        latents=torch.zeros(1, 4, 2, 2, dtype=torch.bfloat16),
+        extra={
+            pipeline_module._STEP_CFG_FACTOR: 1,
+            pipeline_module._STEP_GUIDANCE_SCALE: 0.0,
+            pipeline_module._STEP_MODEL_KWARGS: {"num_image_tokens": 4},
+            pipeline_module._STEP_AR_KV: None,
+            pipeline_module._STEP_INPUT_IDS: torch.ones((1, 2), dtype=torch.long),
+            pipeline_module._STEP_PROMPT_KV: None,
+        },
+    )
+    for _ in range(3):
+        pipeline._denoise_step_group([state])
+        pipeline.step_scheduler(state, None)
+
+    assert captured_timesteps_r == [600.0, 300.0, 0.0]
+
+
 @pytest.mark.parametrize("first_stage", [False, True], ids=["sender", "receiver"])
 @pytest.mark.parametrize("step_index", [0, 1], ids=["continuation", "terminal"])
 def test_hunyuan_posts_feedback_only_when_another_step_needs_it(monkeypatch, first_stage, step_index):

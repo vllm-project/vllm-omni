@@ -208,7 +208,7 @@ def test_release_clears_and_drains_remaining_pp_sends_on_error(pending_feedback,
     assert trailing_send.waits == 1
 
 
-def test_last_stage_prunes_completed_feedback_without_waiting(monkeypatch):
+def test_last_stage_prunes_completed_feedback_and_surfaces_errors(monkeypatch):
     class Pipeline(PipelineParallelMixin, CFGParallelMixin):
         supports_step_pipeline_parallel = True
 
@@ -230,14 +230,109 @@ def test_last_stage_prunes_completed_feedback_without_waiting(monkeypatch):
     monkeypatch.setattr(pp_module, "get_pp_group", LastGroup)
     pipeline = Pipeline()
     pipeline.od_config = SimpleNamespace(step_execution=True)
-    for _ in range(3):
+    for i in range(3):
         if works:
             works[-1].completed = True
         pipeline.scheduler_step_maybe_with_cfg(
             torch.ones(1), torch.tensor(1.0), torch.zeros(1), False, per_request_scheduler=Scheduler()
         )
         assert pipeline._pp_send_work == [works[-1]]
-        assert all(work.waits == 0 for work in works)
+        assert works[-1].waits == 0
+        assert all(work.waits == 1 for work in works[:-1])
+
+    # A completed send that failed must surface its error while keeping the new feedback handle tracked.
+    failing = works[-1]
+    failing.completed = True
+    monkeypatch.setattr(failing, "wait", lambda: (_ for _ in ()).throw(RuntimeError("feedback send boom")))
+    with pytest.raises(RuntimeError, match="feedback send boom"):
+        pipeline.scheduler_step_maybe_with_cfg(
+            torch.ones(1), torch.tensor(1.0), torch.zeros(1), False, per_request_scheduler=Scheduler()
+        )
+    assert pipeline._pp_send_work == [works[-1]]
+    assert works[-1].waits == 0
+
+
+def test_dit_any_rank_failed_reduces_across_active_pp_group(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
+
+    seen_groups = []
+
+    def fake_all_reduce(tensor, op, group):
+        seen_groups.append(group)
+        tensor.fill_(1)
+
+    fake_cpu_group = object()
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=2, cpu_group=fake_cpu_group))
+    monkeypatch.setattr(parallel_state, "get_sp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(parallel_state, "get_cfg_group", lambda: SimpleNamespace(world_size=1))
+
+    assert runner_module._dit_any_rank_failed(False) is True
+    assert fake_cpu_group in seen_groups
+
+
+def test_stepwise_peak_memory_rank_uses_last_pp_stage_leader(monkeypatch):
+    from vllm.distributed import parallel_state as vllm_parallel_state
+
+    from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr("vllm_omni.diffusion.worker.diffusion_model_runner.is_pp_group_initialized", lambda: True)
+    monkeypatch.setattr("vllm_omni.diffusion.worker.diffusion_model_runner.get_pipeline_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm_parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_classifier_free_guidance_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_data_parallel_rank", lambda: 0)
+
+    monkeypatch.setattr(parallel_state, "is_pipeline_last_stage", lambda: False)
+    assert DiffusionModelRunner._is_stepwise_peak_memory_rank() is False
+
+    monkeypatch.setattr(parallel_state, "is_pipeline_last_stage", lambda: True)
+    assert DiffusionModelRunner._is_stepwise_peak_memory_rank() is True
+
+
+def test_worker_execute_stepwise_flashinfer_tuning_error_and_cleanup():
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.data import DiffusionOutput
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+
+    worker = object.__new__(DiffusionWorker)
+    worker._step_lora_state = {"req-err": (None, 1.0), "req-ok": (None, 1.0), "req-abort": (None, 1.0)}
+    worker.lora_manager = None
+    worker._get_profiler = lambda: None
+    worker._flashinfer_autotune_context = lambda *a, **k: nullcontext()
+    worker._flashinfer_tuned_signatures = set()
+    worker._flashinfer_pending_signatures = {
+        ("sig-err",): {"req-err"},
+        ("sig-ok",): {"req-ok"},
+        ("sig-abort",): {"req-abort"},
+    }
+    worker._flashinfer_tuning_request_ids = {"req-err", "req-ok", "req-abort"}
+    worker._flashinfer_step_signatures = {"req-err": "sig-err", "req-ok": "sig-ok", "req-abort": "sig-abort"}
+
+    outputs = {
+        "req-err": SimpleNamespace(finished=True, result=DiffusionOutput(error="prep failed")),
+        "req-ok": SimpleNamespace(finished=True, result=None),
+    }
+    worker.model_runner = SimpleNamespace(
+        execute_stepwise=lambda sched: SimpleNamespace(get_request_output=lambda rid: outputs.get(rid))
+    )
+    worker.execute_stepwise(
+        SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_request_ids=["req-err", "req-ok"],
+            finished_req_ids={"req-abort"},
+        )
+    )
+    assert worker._flashinfer_tuned_signatures == {("sig-ok",)}
+    assert worker._flashinfer_pending_signatures == {}
+    assert worker._flashinfer_tuning_request_ids == set()
+    assert worker._step_lora_state == {}
 
 
 def _make_step_runner(pipeline, *, pp_size: int) -> DiffusionModelRunner:

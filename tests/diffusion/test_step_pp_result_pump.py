@@ -85,7 +85,17 @@ def test_step_pp_receives_both_roles_then_control_reply(monkeypatch, worker_erro
             roles.update(message["reply_roles"])
             writers[0].enqueue(RpcReply(rpc_id=roles["entry"], result=None))
         elif isinstance(message, dict) and message.get("method") == "synchronize_device":
-            writers[0].enqueue(True)
+            from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE
+
+            writers[0].enqueue(
+                {
+                    "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                    "method": "synchronize_device",
+                    "result": True,
+                    "wave_id": message["wave_id"],
+                    "rank_statuses": [{"rank": r, "ok": True, "bool_result": True} for r in range(4)],
+                }
+            )
 
     executor = _init_step_pp_executor(
         monkeypatch,
@@ -557,3 +567,233 @@ def test_submit_step_bounded_enqueue_wakes_on_stop_event_when_ring_buffer_full()
         if executor._finalizer.alive:
             executor._finalizer.detach()
         del mq
+
+
+def test_submit_step_pp1_falls_back_to_execute_step(monkeypatch):
+    executor = object.__new__(MultiprocDiffusionExecutor)
+    executor._closed = False
+    executor._is_failed = False
+    executor._result_mq = object()
+    executor._broadcast_mq = object()
+    executor.od_config = SimpleNamespace(
+        step_execution=True,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    expected = BatchRunnerOutput.from_list([])
+    seen: list[tuple[object, float | None, threading.Event | None]] = []
+
+    def fake_execute(sched, *, timeout=None, stop_event=None):
+        seen.append((sched, timeout, stop_event))
+        return expected
+
+    monkeypatch.setattr(executor, "execute_step", fake_execute)
+
+    sched = SimpleNamespace(scheduled_request_ids=["r0"])
+    stop_event = threading.Event()
+    stop_event.set()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        executor.submit_step(sched, timeout=5.0, stop_event=stop_event)
+    with pytest.raises(TimeoutError, match="Timed out"):
+        executor.submit_step(sched, timeout=0.0)
+    assert seen == []
+
+    active_stop = threading.Event()
+    futures = executor.submit_step(sched, timeout=7.5, stop_event=active_stop)
+    assert seen == [(sched, 7.5, active_stop)]
+    assert futures.pp0_done.done() and futures.pp0_done.result(timeout=0) is None
+    assert futures.step_done.done() and futures.step_done.result(timeout=0) is expected
+
+
+def test_submit_step_pp1_bounded_enqueue_timeout_and_stop_event(monkeypatch):
+    enqueue_timeouts: list[float | None] = []
+    entered = threading.Event()
+
+    def full_enqueue(payload, *, timeout=None):
+        enqueue_timeouts.append(timeout)
+        entered.set()
+        if timeout is None:
+            raise AssertionError("PP=1 step enqueue must pass a bounded timeout")
+        time.sleep(min(timeout, 0.01))
+        raise TimeoutError("queue full")
+
+    def make_pp1_executor():
+        executor = object.__new__(MultiprocDiffusionExecutor)
+        executor._closed = False
+        executor._is_failed = False
+        executor._pump_running = False
+        executor._rpc_wave_id = 0
+        executor._result_mq = object()
+        executor._broadcast_mq = SimpleNamespace(enqueue=full_enqueue)
+        executor.od_config = SimpleNamespace(
+            step_execution=True,
+            parallel_config=SimpleNamespace(pipeline_parallel_size=1, data_parallel_size=1),
+        )
+        executor._fail_closed_on_dp_wave_timeout = lambda exc: setattr(executor, "_is_failed", True)
+        return executor
+
+    sched = SimpleNamespace(scheduled_request_ids=["r0"])
+
+    # Positive timeout bounds broadcast enqueue and fails closed.
+    executor = make_pp1_executor()
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError, match="Timed out enqueuing"):
+        executor.submit_step(sched, timeout=0.05)
+    assert time.monotonic() - t0 < 1.0
+    assert executor._is_failed is True
+    assert enqueue_timeouts and all(t is not None and t > 0 for t in enqueue_timeouts)
+
+    # Setting stop_event while blocked in enqueue aborts promptly.
+    executor2 = make_pp1_executor()
+    entered.clear()
+    stop_event = threading.Event()
+
+    def _trigger_stop() -> None:
+        entered.wait(timeout=1.0)
+        stop_event.set()
+
+    stopper = threading.Thread(target=_trigger_stop)
+    stopper.start()
+    try:
+        with pytest.raises(RuntimeError, match="shutting down"):
+            executor2.submit_step(sched, timeout=5.0, stop_event=stop_event)
+    finally:
+        stopper.join(timeout=1.0)
+    assert entered.is_set()
+
+
+def test_step_pp_control_rpc_skips_stale_non_dict_reply_and_validates_ranks(monkeypatch):
+    from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE
+
+    writers = [MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=4096, max_chunks=4) for _ in range(2)]
+    sent_waves: list[dict] = []
+
+    def enqueue(message, **kwargs):
+        if isinstance(message, dict):
+            sent_waves.append(message)
+            method = message.get("method")
+            wave_id = message["wave_id"]
+            if method == "execute_stepwise":
+                # Simulate a stale non-dict reply from a previous timed-out RPC arriving first.
+                writers[0].enqueue([7])
+                writers[0].enqueue(
+                    {
+                        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                        "method": "execute_stepwise",
+                        "result": BatchRunnerOutput.from_list([]),
+                        "wave_id": wave_id,
+                        "rank_statuses": [
+                            {"rank": 0, "ok": True},
+                            {"rank": 1, "ok": False, "error": "cleanup failed", "error_type": "RuntimeError"},
+                        ],
+                    }
+                )
+            elif method == "missing_rank":
+                writers[0].enqueue(
+                    {
+                        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                        "method": method,
+                        "result": None,
+                        "wave_id": wave_id,
+                        "rank_statuses": [{"rank": 0, "ok": True}],
+                    }
+                )
+            elif method == "out_of_range_rank":
+                writers[0].enqueue(
+                    {
+                        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                        "method": method,
+                        "result": None,
+                        "wave_id": wave_id,
+                        "rank_statuses": [{"rank": 0, "ok": True}, {"rank": 2, "ok": True}],
+                    }
+                )
+            elif method == "negative_rank":
+                writers[0].enqueue(
+                    {
+                        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                        "method": method,
+                        "result": None,
+                        "wave_id": wave_id,
+                        "rank_statuses": [{"rank": -1, "ok": True}, {"rank": 0, "ok": True}],
+                    }
+                )
+            elif method == "duplicate_rank":
+                writers[0].enqueue(
+                    {
+                        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                        "method": method,
+                        "result": None,
+                        "wave_id": wave_id,
+                        "rank_statuses": [{"rank": 0, "ok": True}, {"rank": 0, "ok": True}],
+                    }
+                )
+            elif method == "non_bool_ok":
+                writers[0].enqueue(
+                    {
+                        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                        "method": method,
+                        "result": None,
+                        "wave_id": wave_id,
+                        "rank_statuses": [{"rank": 0, "ok": 1}, {"rank": 1, "ok": True}],
+                    }
+                )
+
+    executor = _init_step_pp_executor(
+        monkeypatch,
+        num_gpus=2,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1),
+        handles=[writer.export_handle() for writer in writers],
+        enqueue=enqueue,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="rank 1: RuntimeError: cleanup failed"):
+            executor.collective_rpc("execute_stepwise", timeout=2.0)
+        for bad_method in ("missing_rank", "out_of_range_rank", "negative_rank", "duplicate_rank"):
+            with pytest.raises(RuntimeError, match="incomplete rank statuses"):
+                executor.collective_rpc(bad_method, timeout=2.0)
+        with pytest.raises(RuntimeError, match="failed on worker rank"):
+            executor.collective_rpc("non_bool_ok", timeout=2.0)
+    finally:
+        executor.shutdown()
+
+
+def test_step_pp_control_rpc_handles_current_and_stale_wave_error_dicts(monkeypatch):
+    from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE
+
+    writers = [MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=4096, max_chunks=4) for _ in range(2)]
+
+    def enqueue(message, **kwargs):
+        if isinstance(message, dict):
+            method = message.get("method")
+            wave_id = message["wave_id"]
+            if method == "current_wave_error":
+                # Outer worker exception replies with an error dict carrying wave_id (no envelope).
+                writers[0].enqueue({"status": "error", "error": "gather failed", "wave_id": wave_id})
+            elif method == "stale_error_then_ok":
+                writers[0].enqueue({"status": "error", "error": "old wave boom", "wave_id": wave_id - 1})
+                writers[0].enqueue(
+                    {
+                        "type": DIFFUSION_RPC_RESULT_ENVELOPE,
+                        "method": method,
+                        "result": "ok-payload",
+                        "wave_id": wave_id,
+                        "rank_statuses": [{"rank": 0, "ok": True}, {"rank": 1, "ok": True}],
+                    }
+                )
+
+    executor = _init_step_pp_executor(
+        monkeypatch,
+        num_gpus=2,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1),
+        handles=[writer.export_handle() for writer in writers],
+        enqueue=enqueue,
+    )
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="gather failed"):
+            executor.collective_rpc("current_wave_error", timeout=5.0)
+        assert time.monotonic() - t0 < 1.0
+
+        assert executor.collective_rpc("stale_error_then_ok", timeout=2.0) == ["ok-payload"]
+    finally:
+        executor.shutdown()

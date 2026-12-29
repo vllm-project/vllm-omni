@@ -325,6 +325,7 @@ class DiffusionEngine:
     _pipeline_async_enabled: bool = False
     _close_owner: threading.Thread | None = None
     _executor_stopped: bool = False
+    _shutting_down: bool = False
     # Disabled until runtime initialization resolves the pipeline capability.
     _request_cancellations: RequestCancellationRegistry | None = None
     _streaming_playback: dict[str, _StreamingPlayback] | None = None
@@ -501,6 +502,13 @@ class DiffusionEngine:
             raise ValueError(
                 "Asynchronous Step-PP requires vae_patch_parallel_size=1 "
                 "because only the last PP stage decodes the output."
+            )
+
+        data_parallel_size = max(1, int(getattr(parallel_config, "data_parallel_size", 1) or 1))
+        if data_parallel_size > 1:
+            raise ValueError(
+                "Asynchronous Step-PP requires data_parallel_size=1; "
+                "use stage-level replicas for multi-replica data parallelism."
             )
         return True
 
@@ -1481,12 +1489,17 @@ class DiffusionEngine:
         against execute_fn() without any mutual-exclusion locking.
         """
         while True:
-            if getattr(self, "_shutting_down", False):
-                return
-            try:
-                task = self._rpc_queue.get_nowait()
-            except queue.Empty:
-                return
+            with self._cv:
+                if (
+                    getattr(self, "_shutting_down", False)
+                    or getattr(self, "_closed", False)
+                    or (self.stop_event is not None and self.stop_event.is_set())
+                ):
+                    return
+                try:
+                    task = self._rpc_queue.get_nowait()
+                except queue.Empty:
+                    return
 
             try:
                 self._run_rpc_task(task)
@@ -1507,6 +1520,15 @@ class DiffusionEngine:
                 # caller queued behind the pause. The rest of the queue is
                 # picked up on the next pass of the busy loop.
                 return
+
+    def _ensure_not_closing_for_rpc(self) -> None:
+        with self._cv:
+            if (
+                getattr(self, "_shutting_down", False)
+                or getattr(self, "_closed", False)
+                or (self.stop_event is not None and self.stop_event.is_set())
+            ):
+                raise RuntimeError("DiffusionEngine is shutting down.")
 
     def _run_rpc_task(self, task: _RpcTask) -> None:
         fut = task.future
@@ -1537,6 +1559,7 @@ class DiffusionEngine:
                 self._open_scheduling_gate()
             else:
                 self._drain_pending_batches(deadline=deadline)
+                self._ensure_not_closing_for_rpc()
                 rpc_timeout = self._remaining_rpc_timeout(remaining, deadline, task.method)
                 result = self.executor.collective_rpc(
                     method=task.method,
@@ -1613,6 +1636,7 @@ class DiffusionEngine:
     def _run_pause_barrier(self, timeout: float | None, *, deadline: float | None = None) -> None:
         """Return once every worker has finished the device work of the batch that ran."""
         self._drain_pending_batches(deadline=deadline)
+        self._ensure_not_closing_for_rpc()
         rpc_timeout = self._remaining_rpc_timeout(timeout, deadline, "synchronize_device")
         self.executor.collective_rpc("synchronize_device", timeout=rpc_timeout, kwargs={"timeout": rpc_timeout})
 
@@ -1815,9 +1839,8 @@ class DiffusionEngine:
         # Reuse the scheduler cleanup path on every rank, without a new forward.
         try:
             self._drain_pending_batches()
-            self.executor.collective_rpc(
-                "execute_stepwise",
-                args=(
+            rpc_kwargs: dict[str, Any] = {
+                "args": (
                     DiffusionSchedulerOutput(
                         step_id=0,
                         scheduled_new_reqs=[],
@@ -1827,9 +1850,13 @@ class DiffusionEngine:
                         num_waiting_reqs=0,
                     ),
                 ),
-                unique_reply_rank=0,
-                exec_all_ranks=True,
-            )
+            }
+            if self._pipeline_async_enabled:
+                rpc_kwargs["timeout"] = self._pipeline_step_timeout_s
+            else:
+                rpc_kwargs["unique_reply_rank"] = 0
+                rpc_kwargs["exec_all_ranks"] = True
+            self.executor.collective_rpc("execute_stepwise", **rpc_kwargs)
         except Exception as exc:
             self._fail_engine(exc)
             raise
@@ -2871,15 +2898,18 @@ class DiffusionEngine:
                     with self._cv:
                         self._close_waiting = False
             still_alive = worker_thread.is_alive()
+            waited_s = 10
             if still_alive and getattr(self, "_shutting_down", False):
                 worker_thread.join(timeout=30.0)
+                waited_s += 30
                 still_alive = worker_thread.is_alive()
             if still_alive:
                 # Keep cancellation names available: an in-flight worker may
                 # not have attached its readers yet. A later close releases
                 # them after execution and executor shutdown have completed.
                 logger.warning(
-                    "Worker thread did not terminate within 10s; scheduler and executor shutdown will be deferred."
+                    "Worker thread did not terminate within %ds; scheduler and executor shutdown will be deferred.",
+                    waited_s,
                 )
                 return
             else:
@@ -2890,7 +2920,11 @@ class DiffusionEngine:
         if self._shutdown_complete:
             return
 
-        if not self._executor_stopped and not self._shutting_down and not self._uni_executor_unavailable():
+        if (
+            not self._executor_stopped
+            and not getattr(self, "_shutting_down", False)
+            and not self._uni_executor_unavailable()
+        ):
             self._poll_native_kv(drain_all=True)
         self._shutdown_resources()
 

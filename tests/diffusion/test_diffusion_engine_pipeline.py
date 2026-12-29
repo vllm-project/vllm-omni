@@ -477,12 +477,13 @@ async def test_concurrent_close_and_terminal_delivery_emit_single_terminal(monke
 
 
 @pytest.mark.parametrize(
-    ("pipeline_cls", "executor_supports_async_pp", "vae_patch_parallel_size", "error_match"),
+    ("pipeline_cls", "executor_supports_async_pp", "vae_patch_parallel_size", "data_parallel_size", "error_match"),
     [
-        (type("_SupportedPipeline", (), {"supports_step_pipeline_parallel": True}), True, 1, None),
+        (type("_SupportedPipeline", (), {"supports_step_pipeline_parallel": True}), True, 1, 1, None),
         (
             type("_SupportedPipeline", (), {"supports_step_pipeline_parallel": True}),
             False,
+            1,
             1,
             "asynchronous Step-PP support",
         ),
@@ -490,15 +491,24 @@ async def test_concurrent_close_and_terminal_delivery_emit_single_terminal(monke
             type("_UnsupportedPipeline", (), {"supports_step_pipeline_parallel": False}),
             True,
             1,
+            1,
             "asynchronous Step-PP support",
         ),
-        (type("_PlainPipeline", (), {}), True, 1, "asynchronous Step-PP support"),
-        (None, True, 1, "asynchronous Step-PP support"),
+        (type("_PlainPipeline", (), {}), True, 1, 1, "asynchronous Step-PP support"),
+        (None, True, 1, 1, "asynchronous Step-PP support"),
         (
             type("_SupportedPipeline", (), {"supports_step_pipeline_parallel": True}),
             True,
             2,
+            1,
             "vae_patch_parallel_size=1",
+        ),
+        (
+            type("_SupportedPipeline", (), {"supports_step_pipeline_parallel": True}),
+            True,
+            1,
+            2,
+            "data_parallel_size=1",
         ),
     ],
 )
@@ -507,6 +517,7 @@ def test_step_pp_startup_capability_validation(
     pipeline_cls,
     executor_supports_async_pp,
     vae_patch_parallel_size,
+    data_parallel_size,
     error_match,
 ):
     import vllm_omni.diffusion.diffusion_engine as engine_module
@@ -531,6 +542,7 @@ def test_step_pp_startup_capability_validation(
         parallel_config={
             "pipeline_parallel_size": 2,
             "vae_patch_parallel_size": vae_patch_parallel_size,
+            "data_parallel_size": data_parallel_size,
         },
     )
     engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
@@ -1112,3 +1124,120 @@ async def test_async_failure_notifies_inline_client_once_without_health_check(
             if executor._finalizer.alive:
                 executor._finalizer.detach()
             del mq
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pipeline_async", [False, True], ids=["sync", "step-pp"])
+async def test_close_skips_queued_rpc_after_stop_event(pipeline_async):
+    with _running_engine(max_concurrent_batches=2) as engine:
+        engine._pipeline_async_enabled = pipeline_async
+        rpc_calls: list[str] = []
+        orig_rpc = engine.executor.collective_rpc
+
+        def track_rpc(method, *args, **kwargs):
+            rpc_calls.append(method)
+            return orig_rpc(method, *args, **kwargs)
+
+        engine.executor.collective_rpc = track_rpc  # type: ignore[method-assign]
+        task = _RpcTask(method="update_weights", args=(), kwargs={}, deadline=None, unique_reply_rank=None)
+        with engine._cv:
+            engine._rpc_queue.put(task)
+            engine._closed = True
+            engine.stop_event.set()
+            engine._cv.notify_all()
+
+        engine.close()
+        assert "update_weights" not in rpc_calls
+        assert isinstance(task.future.exception(timeout=1.0), RuntimeError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["update_weights", "pause_scheduler"])
+async def test_close_during_pp_drain_prevents_queued_rpc_dispatch(method):
+    with _running_engine(max_concurrent_batches=2) as engine:
+        rpc_calls: list[str] = []
+        orig_rpc = engine.executor.collective_rpc
+        orig_drain = engine._drain_pending_batches
+        orig_retire = engine._retire_ready_results
+        draining = threading.Event()
+        retiring = threading.Event()
+        release_retire = threading.Event()
+
+        def track_rpc(rpc_method, *args, **kwargs):
+            rpc_calls.append(rpc_method)
+            return orig_rpc(rpc_method, *args, **kwargs)
+
+        def hooked_drain(*, deadline=None):
+            draining.set()
+            return orig_drain(deadline=deadline)
+
+        def hooked_retire():
+            had_pending = bool(engine._pending_batches)
+            orig_retire()
+            if draining.is_set() and had_pending and not engine._pending_batches and not retiring.is_set():
+                retiring.set()
+                release_retire.wait(timeout=2.0)
+
+        engine.executor.collective_rpc = track_rpc  # type: ignore[method-assign]
+        engine._drain_pending_batches = hooked_drain  # type: ignore[method-assign]
+        engine._retire_ready_results = hooked_retire  # type: ignore[method-assign]
+
+        _add_request(engine, "r0")
+        await _wait_until(lambda: len(engine.executor.batches) == 1)
+        _, pp0, step = engine.executor.batches[0]
+        kwargs = {"mode": "keep"} if method == "pause_scheduler" else {}
+        rpc_task = asyncio.create_task(engine.async_collective_rpc(method, kwargs=kwargs))
+        await _wait_until(draining.is_set)
+
+        pp0.set_result(None)
+        step.set_result(_step_output("r0"))
+        await _wait_until(retiring.is_set)
+
+        close_thread = threading.Thread(target=engine.close)
+        close_thread.start()
+        await _wait_until(lambda: engine._closed and engine.stop_event.is_set())
+        release_retire.set()
+        close_thread.join(timeout=3.0)
+        assert not close_thread.is_alive()
+
+        with pytest.raises(RuntimeError, match="shutting down|closed"):
+            await asyncio.wait_for(rpc_task, timeout=1.0)
+        assert "update_weights" not in rpc_calls
+        assert "synchronize_device" not in rpc_calls
+
+
+@pytest.mark.asyncio
+async def test_pipeline_cleanup_uses_all_rank_status_and_bounded_timeout():
+    engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine.od_config = OmniDiffusionConfig(
+        model="test",
+        max_num_seqs=1,
+        max_concurrent_batches=2,
+        streaming_output=False,
+        parallel_config={"pipeline_parallel_size": 2},
+    )
+    engine.executor = _PipelineExecutor()
+    engine.scheduler = StepScheduler()
+    engine.scheduler.initialize(engine.od_config)
+    engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
+    engine._pipeline_async_enabled = True
+    engine._init_runtime_state()
+    engine._pipeline_step_timeout_s = 12.5
+    recorded: list[tuple[str, dict]] = []
+
+    def fake_rpc(method, **kwargs):
+        recorded.append((method, kwargs))
+        raise RuntimeError("rank 1 cleanup failed")
+
+    engine.executor.collective_rpc = fake_rpc  # type: ignore[method-assign]
+    engine._pending_pipeline_cleanup_ids.add("req-c1")
+    with pytest.raises(RuntimeError, match="rank 1 cleanup failed"):
+        engine._flush_pipeline_cleanup()
+
+    assert len(recorded) == 1
+    method, kwargs = recorded[0]
+    assert method == "execute_stepwise"
+    assert "unique_reply_rank" not in kwargs
+    assert kwargs.get("timeout") == 12.5
+    assert "req-c1" in engine._pending_pipeline_cleanup_ids
+    assert engine._closed is True

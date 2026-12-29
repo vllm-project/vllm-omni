@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.distributed.pp_transport import AsyncIntermediateTensors
-from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.cfg_parallel import (
     CFGParallelMixin,
@@ -27,8 +26,6 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.utils import StepRequestState
-
-logger = init_logger(__name__)
 
 
 class AsyncLatents:
@@ -204,7 +201,16 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
         )
 
     def _prune_pp_send_work(self) -> None:
-        self._pp_send_work = [work for work in self._pp_send_work if not work.is_completed()]
+        completed: list[Any] = []
+        pending: list[Any] = []
+        for work in self._pp_send_work:
+            if work.is_completed():
+                completed.append(work)
+            else:
+                pending.append(work)
+        self._pp_send_work = pending
+        if completed:
+            wait_for_works(completed)
 
     def _sync_pp_send(self) -> None:
         """
@@ -373,8 +379,8 @@ class PipelineParallelMixin("CFGParallelMixin" if TYPE_CHECKING else object):  #
             else:
                 feedback_work = pp_group.isend_tensor_dict({"latents": latents}, dst=0)
             if step_pp_async:
-                self._prune_pp_send_work()
                 self._pp_send_work.extend(feedback_work)
+                self._prune_pp_send_work()
             else:
                 self._pp_send_work = feedback_work
         elif pp_group.is_first_rank:

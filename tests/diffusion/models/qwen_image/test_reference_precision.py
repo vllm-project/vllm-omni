@@ -20,10 +20,17 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 @pytest.fixture
 def single_rank(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.distributed import parallel_state as vllm_parallel_state
+
     # Real upstream linears and loaders; this test does not perform TP communication.
     for module in (linear, parameter):
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(vllm_parallel_state, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+    monkeypatch.setattr(qwen, "is_pipeline_first_stage", lambda: True)
+    monkeypatch.setattr(qwen, "is_pipeline_last_stage", lambda: True)
     monkeypatch.setattr(qwen.envs, "VLLM_BATCH_INVARIANT", False)
 
 

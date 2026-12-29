@@ -1540,6 +1540,8 @@ class DiffusionWorker:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
         self._activate_step_lora(scheduler_output)
+        if scheduler_output.finished_req_ids:
+            self._finish_flashinfer_tuning(list(scheduler_output.finished_req_ids), completed=False)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_step") if profiler else nullcontext()
         try:
@@ -1558,13 +1560,21 @@ class DiffusionWorker:
             self._finish_flashinfer_tuning(list(scheduler_output.scheduled_request_ids), completed=False)
             raise
         # The runner owns model state; retire the worker's metadata before idle.
-        finished_ids = []
+        completed_ids = []
+        failed_ids = []
         for request_id in scheduler_output.scheduled_request_ids:
             request_output = output.get_request_output(request_id)
             if request_output is not None and request_output.finished:
                 self._step_lora_state.pop(request_id, None)
-                finished_ids.append(request_id)
-        self._finish_flashinfer_tuning(finished_ids, completed=True)
+                result = request_output.result
+                if result is not None and (result.error is not None or result.aborted):
+                    failed_ids.append(request_id)
+                else:
+                    completed_ids.append(request_id)
+        if completed_ids:
+            self._finish_flashinfer_tuning(completed_ids, completed=True)
+        if failed_ids:
+            self._finish_flashinfer_tuning(failed_ids, completed=False)
         if profiler:
             profiler.step()
         return output

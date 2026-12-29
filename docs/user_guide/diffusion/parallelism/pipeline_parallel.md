@@ -127,7 +127,8 @@ In `DiffusionParallelConfig` and `OmniDiffusionConfig`:
 > Total GPU count is the product of all enabled distributed dimensions, for example
 > `pipeline_parallel_size * cfg_parallel_size * tensor_parallel_size * ulysses_degree * ring_degree`.
 > Asynchronous Step-PP (`step_execution=True` with `pipeline_parallel_size > 1`) requires
-> `MultiprocDiffusionExecutor`, `vae_patch_parallel_size=1`, and a pipeline declaring
+> `MultiprocDiffusionExecutor`, `vae_patch_parallel_size=1`, `data_parallel_size=1` (use stage-level
+> replicas for multi-replica data parallelism), and a pipeline declaring
 > `supports_step_pipeline_parallel = True` (currently `Qwen-Image` and `HunyuanImage-3.0` `gen_image`, including `PP×TP`).
 
 ### Manual Layer Partitioning

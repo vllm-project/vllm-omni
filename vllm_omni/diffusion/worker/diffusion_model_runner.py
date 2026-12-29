@@ -140,11 +140,11 @@ def _inference_context(od_config: OmniDiffusionConfig) -> AbstractContextManager
 
 
 def _dit_any_rank_failed(local_failed: bool) -> bool:
-    """All-reduce a per-request failure flag across the DiT process group.
+    """All-reduce a per-request failure flag across the replica's DiT ranks.
 
-    Every DiT rank must reach this point in lockstep; the caller wraps
-    ``pipeline.prepare_encode`` so both the success and the exception paths
-    call the helper. In single-rank execution this collapses to the local
+    Every DiT rank in the replica must reach this point in lockstep; the caller
+    wraps ``pipeline.prepare_encode`` so both the success and the exception
+    paths call the helper. In single-rank execution this collapses to the local
     flag with no collectives issued.
     """
     if not torch.distributed.is_initialized():
@@ -156,13 +156,57 @@ def _dit_any_rank_failed(local_failed: bool) -> bool:
         group = get_dit_group() if get_dit_group is not None else None
     except (AssertionError, ImportError):
         group = None
-    if group is None:
+    if group is not None:
+        signal = torch.tensor(1 if local_failed else 0, dtype=torch.int32)
+        if current_omni_platform.is_available():
+            signal = signal.to(device=current_omni_platform.device_type)
+        torch.distributed.all_reduce(signal, op=torch.distributed.ReduceOp.MAX, group=group)
+        return bool(signal.item())
+
+    coordinators: list[Any] = []
+    try:
+        from vllm.distributed import parallel_state as vllm_parallel_state
+
+        if getattr(vllm_parallel_state, "_TP", None) is not None:
+            coordinators.append(vllm_parallel_state.get_tp_group())
+    except (AssertionError, ImportError):
+        pass
+    try:
+        from vllm_omni.diffusion.distributed import parallel_state
+
+        for getter_name in ("get_sp_group", "get_cfg_group", "get_pp_group"):
+            getter = getattr(parallel_state, getter_name, None)
+            if getter is None:
+                continue
+            try:
+                coord = getter()
+            except AssertionError:
+                continue
+            if getattr(coord, "world_size", 1) > 1:
+                coordinators.append(coord)
+    except ImportError:
+        pass
+
+    active = [coord for coord in coordinators if getattr(coord, "world_size", 1) > 1]
+    if not active:
         return local_failed
-    signal = torch.tensor(1 if local_failed else 0, dtype=torch.int32)
-    if current_omni_platform.is_available():
-        signal = signal.to(device=current_omni_platform.device_type)
-    torch.distributed.all_reduce(signal, op=torch.distributed.ReduceOp.MAX, group=group)
-    return bool(signal.item())
+
+    failed = 1 if local_failed else 0
+    for coord in active:
+        cpu_group = getattr(coord, "cpu_group", None)
+        if cpu_group is not None:
+            signal = torch.tensor(failed, dtype=torch.int32)
+            torch.distributed.all_reduce(signal, op=torch.distributed.ReduceOp.MAX, group=cpu_group)
+            failed = int(signal.item())
+            continue
+        device_group = getattr(coord, "device_group", None)
+        if device_group is not None:
+            signal = torch.tensor(failed, dtype=torch.int32)
+            if current_omni_platform.is_available():
+                signal = signal.to(device=current_omni_platform.device_type)
+            torch.distributed.all_reduce(signal, op=torch.distributed.ReduceOp.MAX, group=device_group)
+            failed = int(signal.item())
+    return bool(failed)
 
 
 def _normalize_pipeline_outputs(
@@ -2114,6 +2158,29 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             )
         return ExecutionBatch(tuple(members))
 
+    @staticmethod
+    def _is_stepwise_peak_memory_rank() -> bool:
+        if not torch.distributed.is_initialized():
+            return True
+        if is_pp_group_initialized() and get_pipeline_parallel_world_size() > 1:
+            from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+
+            from vllm_omni.diffusion.distributed.parallel_state import (
+                get_classifier_free_guidance_rank,
+                get_data_parallel_rank,
+                get_sequence_parallel_rank,
+                is_pipeline_last_stage,
+            )
+
+            return (
+                is_pipeline_last_stage()
+                and get_tensor_model_parallel_rank() == 0
+                and get_sequence_parallel_rank() == 0
+                and get_classifier_free_guidance_rank() == 0
+                and get_data_parallel_rank() == 0
+            )
+        return torch.distributed.get_rank() == 0
+
     def _execute_stepwise_core(
         self,
         scheduler_output: DiffusionSchedulerOutput,
@@ -2137,7 +2204,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     check_request_cancellation()
             attention_schedule = batch_attention_schedule(state.attention_schedule for state in states)
             sigma_schedule = batch_attention_sigma_schedule(state.attention_sigma_schedule for state in states)
-            is_primary = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+            is_primary = self._is_stepwise_peak_memory_rank()
             if (
                 record_output_peak_memory
                 and new_request_ids
