@@ -97,9 +97,11 @@ from vllm_omni.model_executor.models.minimax_h3.checkpoint import (
     EVERWORLD_OMNI_TURBO_MODEL_ID,
     is_fasth3_modular,
     is_minimax_h3_modular,
-    modular_component_source,
     read_minimax_h3_modular_index,
     resolve_minimax_h3_partition,
+    resolve_modular_text_encoder_source,
+    resolve_modular_transformer_contract,
+    resolve_modular_vae_source,
 )
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3EncoderConditioning,
@@ -385,20 +387,31 @@ def _resolve_minimax_h3_model_root(
                 allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
         else:
             index = read_minimax_h3_modular_index(model, revision)
-            transformer_source = modular_component_source(index, "transformer")
-            component = transformer_source[1] if transformer_source and transformer_source[1] else "transformer"
+            contract = resolve_modular_transformer_contract(
+                model,
+                revision,
+                index,
+                requested_partition=partition,
+            )
+            resolve_modular_vae_source(index)
             allow_patterns = [
                 "model_index.json",
                 "modular_model_index.json",
                 "scheduler/**",
                 "audio_scheduler/**",
-                f"{component}/**",
+                f"{contract.subfolder}/**",
             ]
-            te_source = modular_component_source(index, "text_encoder")
-            if load_text_encoder and (
-                te_source is None or te_source[0].rstrip("/").lower() == model.rstrip("/").lower()
-            ):
-                allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
+            if load_text_encoder:
+                te_source = resolve_modular_text_encoder_source(index)
+                if te_source is None:
+                    allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
+                elif te_source.repo.rstrip("/").lower() == model.rstrip("/").lower():
+                    if te_source.revision is not None and te_source.revision != revision:
+                        raise ValueError(
+                            f"modular MiniMax-H3 checkpoint {model!r} pins text_encoder revision "
+                            f"{te_source.revision!r}, which does not match requested revision {revision!r}"
+                        )
+                    allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
     elif load_text_encoder:
         allow_patterns = (
             MINIMAX_H3_DOWNLOAD_PATTERNS if partition == "combined" else MINIMAX_H3_TASK_DOWNLOAD_PATTERNS[partition]
@@ -486,39 +499,43 @@ def _scheduler_shift(config: Mapping[str, object], default: float) -> float:
     return default
 
 
+class _ModularCheckpointRelease(NamedTuple):
+    release: dict[str, object]
+    vae_model_path: Path
+    encoder_model_path: Path
+    partition: str
+    transformer_component: str
+
+
 def _resolve_modular_checkpoint_release(
     model_root: Path,
     *,
     requested_partition: str,
     load_text_encoder: bool,
-) -> tuple[dict[str, object], Path, str]:
+    model: str | None = None,
+    revision: str | None = None,
+) -> _ModularCheckpointRelease:
     """Build release metadata and resolve shared base components for a Diffusers modular H3 checkpoint."""
     index = read_minimax_h3_modular_index(str(model_root))
     explicit = index.get("_minimax_h3")
     release: dict[str, object] = dict(explicit) if isinstance(explicit, Mapping) else {}
 
-    transformer_source = modular_component_source(index, "transformer")
-    transformer_ref_source = modular_component_source(index, "transformer_ref")
-    unified_single_dit = (
-        transformer_source is not None
-        and transformer_ref_source is not None
-        and (transformer_source[0].rstrip("/").lower(), transformer_source[1])
-        == (transformer_ref_source[0].rstrip("/").lower(), transformer_ref_source[1])
+    contract = resolve_modular_transformer_contract(
+        model or str(model_root),
+        revision,
+        index,
+        requested_partition=requested_partition,
     )
-
-    explicit_partition = str(release.get("partition", "")).lower()
-    if explicit_partition:
-        if explicit_partition not in {"fl2va", "ref2va"}:
-            raise ValueError(f"invalid MiniMax-H3 partition {explicit_partition!r} at {model_root}")
-        resolved_partition = explicit_partition
-    elif requested_partition == "ref2va":
-        resolved_partition = "ref2va"
-    else:
-        resolved_partition = "fl2va"
+    if not (model_root / contract.subfolder).is_dir():
+        raise ValueError(
+            f"modular MiniMax-H3 checkpoint at {model_root} is missing declared transformer subfolder "
+            f"{contract.subfolder!r}"
+        )
+    resolved_partition = contract.partition
     release["partition"] = resolved_partition
 
     if not release.get("tasks"):
-        if unified_single_dit:
+        if contract.unified_single_dit:
             release["tasks"] = ["t2va", "fl2va", "ref2va"]
         else:
             release["tasks"] = ["ref2va"] if resolved_partition == "ref2va" else ["t2va", "fl2va"]
@@ -542,8 +559,8 @@ def _resolve_modular_checkpoint_release(
         elif video_sched.get("shift_provided_sigmas"):
             if (
                 stochastic_sampling
-                and transformer_source is not None
-                and transformer_source[0].rstrip("/").lower() == EVERWORLD_OMNI_TURBO_MODEL_ID.lower()
+                and contract.source is not None
+                and contract.source.repo.rstrip("/").lower() == EVERWORLD_OMNI_TURBO_MODEL_ID.lower()
             ):
                 release["base_schedule"] = list(EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
             else:
@@ -552,28 +569,96 @@ def _resolve_modular_checkpoint_release(
                     "without declaring a base_schedule in model_index.json (_minimax_h3) or scheduler_config.json"
                 )
 
-    if (model_root / "video_vae").is_dir() and (model_root / "audio_vae").is_dir():
-        vae_model_path = model_root
-    else:
-        base_source = modular_component_source(index, "vae") or modular_component_source(index, "audio_vae")
-        if base_source is None:
+    has_local_vaes = (model_root / "video_vae").is_dir() and (model_root / "audio_vae").is_dir()
+    vae_source = None if has_local_vaes else resolve_modular_vae_source(index)
+    if not has_local_vaes:
+        if vae_source is None:
             raise ValueError(
                 f"modular MiniMax-H3 checkpoint at {model_root} has neither local video_vae/audio_vae "
                 "nor a shared base repository in model_index.json"
             )
-        patterns = ["FL2VA/video_vae/**", "FL2VA/audio_vae/**"]
-        if load_text_encoder and not (model_root / "text_encoder" / "config.json").is_file():
-            patterns += ["FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"]
+        if (
+            model is not None
+            and not Path(model).is_dir()
+            and vae_source.repo.rstrip("/").lower() == model.rstrip("/").lower()
+        ):
+            raise ValueError(
+                f"modular MiniMax-H3 checkpoint {model!r} declares same-repository VAEs "
+                f"but video_vae/audio_vae are missing at {model_root}"
+            )
+
+    has_local_encoder = (model_root / "text_encoder" / "config.json").is_file()
+    te_source = None
+    if load_text_encoder and not has_local_encoder:
+        te_source = resolve_modular_text_encoder_source(index)
+        if te_source is None:
+            raise ValueError(
+                f"modular MiniMax-H3 checkpoint at {model_root} has neither local text_encoder "
+                "nor a text_encoder source in model_index.json"
+            )
+        if (
+            model is not None
+            and not Path(model).is_dir()
+            and te_source.repo.rstrip("/").lower() == model.rstrip("/").lower()
+        ):
+            raise ValueError(
+                f"modular MiniMax-H3 checkpoint {model!r} declares a same-repository text_encoder "
+                f"but {model_root / 'text_encoder' / 'config.json'} is missing"
+            )
+
+    if (
+        vae_source is not None
+        and te_source is not None
+        and (vae_source.repo.rstrip("/").lower(), vae_source.revision)
+        == (te_source.repo.rstrip("/").lower(), te_source.revision)
+    ):
         snapshot = download_weights_from_hf_specific(
-            model_name_or_path=base_source[0],
+            model_name_or_path=vae_source.repo,
             cache_dir=None,
-            allow_patterns=patterns,
-            revision=base_source[2],
+            allow_patterns=[
+                "FL2VA/video_vae/**",
+                "FL2VA/audio_vae/**",
+                "FL2VA/text_encoder/**",
+                "FL2VA/tokenizer/**",
+                "FL2VA/processor/**",
+            ],
+            revision=vae_source.revision,
             require_all=True,
         )
         vae_model_path = Path(snapshot) / "FL2VA"
+        encoder_model_path = vae_model_path
+    else:
+        if vae_source is not None:
+            vae_snapshot = download_weights_from_hf_specific(
+                model_name_or_path=vae_source.repo,
+                cache_dir=None,
+                allow_patterns=["FL2VA/video_vae/**", "FL2VA/audio_vae/**"],
+                revision=vae_source.revision,
+                require_all=True,
+            )
+            vae_model_path = Path(vae_snapshot) / "FL2VA"
+        else:
+            vae_model_path = model_root
 
-    return release, vae_model_path, resolved_partition
+        if te_source is not None:
+            te_snapshot = download_weights_from_hf_specific(
+                model_name_or_path=te_source.repo,
+                cache_dir=None,
+                allow_patterns=["FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"],
+                revision=te_source.revision,
+                require_all=True,
+            )
+            encoder_model_path = Path(te_snapshot) / "FL2VA"
+        else:
+            encoder_model_path = model_root
+
+    return _ModularCheckpointRelease(
+        release=release,
+        vae_model_path=vae_model_path,
+        encoder_model_path=encoder_model_path,
+        partition=resolved_partition,
+        transformer_component=contract.subfolder,
+    )
 
 
 def _read_base_schedule(release: Mapping[str, Any]) -> DMD2SigmaSchedule | None:
@@ -1930,17 +2015,32 @@ class MiniMaxH3Pipeline(
                     )
                 else:
                     vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
+                encoder_model_path = (
+                    vae_model_path
+                    if vae_model_path != model_path and not (model_path / "text_encoder/config.json").is_file()
+                    else model_path
+                )
+                transformer_component = self._fasth3_checkpoint.transformer_component
             else:
-                release, vae_model_path, self.partition = _resolve_modular_checkpoint_release(
+                modular_release = _resolve_modular_checkpoint_release(
                     model_root,
                     requested_partition=self.partition,
                     load_text_encoder=self.load_text_encoder,
+                    model=str(od_config.model),
+                    revision=od_config.revision,
                 )
+                release = modular_release.release
+                vae_model_path = modular_release.vae_model_path
+                encoder_model_path = modular_release.encoder_model_path
+                self.partition = modular_release.partition
+                transformer_component = modular_release.transformer_component
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
             release = model_index.get("_minimax_h3") or {}
             vae_model_path = model_path
+            encoder_model_path = model_path
+            transformer_component = "transformer"
         partition = str(release.get("partition", "")).lower()
         expected_partition = "ref2va" if self.partition == "ref2va" else "fl2va"
         if partition != expected_partition:
@@ -1999,14 +2099,6 @@ class MiniMaxH3Pipeline(
             self._stochastic_sampling_by_partition["ref2va"] = bool(ref2va_release.get("stochastic_sampling", False))
         self._pika_spec = self._resolve_startup_pika(od_config, modular=modular, model_root=model_root)
 
-        encoder_model_path = (
-            vae_model_path
-            if vae_model_path != model_path and not (model_path / "text_encoder/config.json").is_file()
-            else model_path
-        )
-        transformer_component = (
-            self._fasth3_checkpoint.transformer_component if self._fasth3_checkpoint is not None else "transformer"
-        )
         transformer_path = (
             self._transformer_checkpoint.path
             if self._transformer_checkpoint is not None

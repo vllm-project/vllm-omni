@@ -13,9 +13,10 @@ import torch
 import torch.nn as nn
 
 from vllm_omni.diffusion.cache.cachedit import RequestScopedCacheDiTRuntime
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3_pipe_mod
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.pika import PikaNoise
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
     MiniMaxH3Pipeline,
@@ -34,44 +35,67 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3Enc
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def _everworld_model_index(repo_id: str, *, extra_minimax_h3: dict[str, object] | None = None) -> dict[str, object]:
+def _everworld_model_index(
+    repo_id: str,
+    *,
+    extra_minimax_h3: dict[str, object] | None = None,
+    transformer_subfolder: str = "transformer",
+    transformer_repo: str | None = None,
+    transformer_revision: str | None = None,
+    transformer_ref_subfolder: str | None = None,
+    transformer_ref_repo: str | None = None,
+    transformer_ref_revision: str | None = None,
+    text_encoder_repo: str = h3_ckpt.FASTH3_BASE_MODEL,
+    text_encoder_revision: str | None = None,
+    vae_repo: str = h3_ckpt.FASTH3_BASE_MODEL,
+    vae_revision: str | None = None,
+) -> dict[str, object]:
+    def _spec(repo: str, subfolder: str, revision: str | None = None) -> dict[str, object]:
+        spec: dict[str, object] = {"pretrained_model_name_or_path": repo, "subfolder": subfolder}
+        if revision is not None:
+            spec["revision"] = revision
+        return spec
+
+    tf_repo = transformer_repo or repo_id
+    ref_repo = transformer_ref_repo or tf_repo
+    ref_subfolder = transformer_ref_subfolder or transformer_subfolder
     index: dict[str, object] = {
         "_class_name": "MiniMaxH3ModularPipeline",
         "_blocks_class_name": "MiniMaxH3Blocks",
         "text_encoder": [
             "transformers",
             "Qwen3VLForConditionalGeneration",
-            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "text_encoder"},
+            _spec(text_encoder_repo, "text_encoder", text_encoder_revision),
         ],
         "tokenizer": [
             "transformers",
             "Qwen2TokenizerFast",
-            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "tokenizer"},
+            _spec(text_encoder_repo, "tokenizer", text_encoder_revision),
         ],
         "processor": [
             "transformers",
             "Qwen3VLProcessor",
-            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "processor"},
+            _spec(text_encoder_repo, "processor", text_encoder_revision),
         ],
         "vae": [
             "diffusers",
             "AutoencoderKL",
-            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "vae"},
+            _spec(vae_repo, "vae", vae_revision),
         ],
         "audio_vae": [
             "diffusers",
             "AutoencoderKL",
-            {"pretrained_model_name_or_path": h3_ckpt.FASTH3_BASE_MODEL, "subfolder": "audio_vae"},
+            _spec(vae_repo, "audio_vae", vae_revision),
         ],
         "transformer": [
             "diffusers",
             "MiniMaxH3Transformer3DModel",
-            {"pretrained_model_name_or_path": repo_id, "subfolder": "transformer"},
+            _spec(tf_repo, transformer_subfolder, transformer_revision),
         ],
         "transformer_ref": [
             "diffusers",
             "MiniMaxH3Transformer3DModel",
-            {"pretrained_model_name_or_path": repo_id, "subfolder": "transformer"},
+            _spec(ref_repo, ref_subfolder, transformer_ref_revision),
         ],
     }
     if extra_minimax_h3 is not None:
@@ -91,11 +115,17 @@ def _write_everworld_snapshot(
     turbo: bool,
     extra_minimax_h3: dict[str, object] | None = None,
     with_local_vaes: bool = False,
+    transformer_subfolder: str = "transformer",
+    index_override: dict[str, object] | None = None,
 ) -> Path:
-    index = _everworld_model_index(repo_id, extra_minimax_h3=extra_minimax_h3)
+    index = index_override or _everworld_model_index(
+        repo_id,
+        extra_minimax_h3=extra_minimax_h3,
+        transformer_subfolder=transformer_subfolder,
+    )
     _write_json(root / "model_index.json", index)
     _write_json(root / "modular_model_index.json", index)
-    _write_json(root / "transformer" / "config.json", {"_class_name": "MiniMaxH3Transformer3DModel"})
+    _write_json(root / transformer_subfolder / "config.json", {"_class_name": "MiniMaxH3Transformer3DModel"})
     video_sched: dict[str, object] = {"shift": 12.0}
     audio_sched: dict[str, object] = {"shift": 3.0}
     if turbo:
@@ -107,6 +137,56 @@ def _write_everworld_snapshot(
         (root / "video_vae").mkdir(parents=True, exist_ok=True)
         (root / "audio_vae").mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _patch_pipeline_consumers(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
+    captured: dict[str, list[Any]] = {
+        "dit": [],
+        "text_encoder": [],
+        "video_vae": [],
+        "audio_vae": [],
+        "tokenizer": [],
+        "processor": [],
+    }
+
+    class _FakeDiT(nn.Module):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__()
+            self.arch = MiniMaxH3DiTArchConfig()
+            captured["dit"].append({"args": args, "kwargs": dict(kwargs)})
+
+    class _FakeEncoder(nn.Module):
+        def __init__(self, model_path: str, **kwargs: Any) -> None:
+            super().__init__()
+            captured["text_encoder"].append(model_path)
+
+    class _FakeVideoVAE(nn.Module):
+        def __init__(self, model_path: str, **kwargs: Any) -> None:
+            super().__init__()
+            captured["video_vae"].append(model_path)
+
+    class _FakeAudioVAE(nn.Module):
+        def __init__(self, model_path: str, **kwargs: Any) -> None:
+            super().__init__()
+            captured["audio_vae"].append(model_path)
+
+    monkeypatch.setattr(h3_pipe_mod, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(h3_pipe_mod, "MiniMaxH3DiTModel", _FakeDiT)
+    monkeypatch.setattr(h3_pipe_mod, "MiniMaxH3Qwen3VLEncoder", _FakeEncoder)
+    monkeypatch.setattr(h3_pipe_mod, "MiniMaxH3VideoVAE", _FakeVideoVAE)
+    monkeypatch.setattr(h3_pipe_mod, "MiniMaxH3AudioVAE", _FakeAudioVAE)
+
+    def _fake_tokenizer(path: str, **kwargs: Any) -> object:
+        captured["tokenizer"].append((path, dict(kwargs)))
+        return object()
+
+    def _fake_processor(path: str, **kwargs: Any) -> object:
+        captured["processor"].append((path, dict(kwargs)))
+        return object()
+
+    monkeypatch.setattr(h3_pipe_mod.Qwen2TokenizerFast, "from_pretrained", staticmethod(_fake_tokenizer))
+    monkeypatch.setattr(h3_pipe_mod.Qwen3VLProcessor, "from_pretrained", staticmethod(_fake_processor))
+    return captured
 
 
 class _ZeroVelocityDiT(nn.Module):
@@ -278,12 +358,7 @@ def test_modular_download_patterns_include_local_text_encoder(
     tmp_path: Path,
 ) -> None:
     repo_id = "SomeOrg/SelfHosted-TE-Omni"
-    index = _everworld_model_index(repo_id)
-    index["text_encoder"] = [
-        "transformers",
-        "Qwen3VLForConditionalGeneration",
-        {"pretrained_model_name_or_path": repo_id, "subfolder": "text_encoder"},
-    ]
+    index = _everworld_model_index(repo_id, text_encoder_repo=repo_id)
     monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
     downloads: list[list[str]] = []
 
@@ -378,19 +453,21 @@ def test_resolve_modular_release_everworld_turbo_downloads_shared_base(
 
     monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_download)
 
-    release, vae_path, partition = _resolve_modular_checkpoint_release(
+    resolved = _resolve_modular_checkpoint_release(
         snapshot,
         requested_partition="combined",
         load_text_encoder=True,
     )
 
-    assert partition == "fl2va"
-    assert release["partition"] == "fl2va"
-    assert release["tasks"] == ["t2va", "fl2va", "ref2va"]
-    assert release["sigma_shift_scales"] == {"video": 12.0, "audio": 3.0}
-    assert release["stochastic_sampling"] is True
-    assert release["base_schedule"] == list(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
-    assert vae_path == base_snapshot / "FL2VA"
+    assert resolved.partition == "fl2va"
+    assert resolved.transformer_component == "transformer"
+    assert resolved.release["partition"] == "fl2va"
+    assert resolved.release["tasks"] == ["t2va", "fl2va", "ref2va"]
+    assert resolved.release["sigma_shift_scales"] == {"video": 12.0, "audio": 3.0}
+    assert resolved.release["stochastic_sampling"] is True
+    assert resolved.release["base_schedule"] == list(h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE)
+    assert resolved.vae_model_path == base_snapshot / "FL2VA"
+    assert resolved.encoder_model_path == base_snapshot / "FL2VA"
     assert downloads == [
         (
             h3_ckpt.FASTH3_BASE_MODEL,
@@ -413,18 +490,19 @@ def test_resolve_modular_release_everworld_base_keeps_uniform_euler(tmp_path: Pa
         with_local_vaes=True,
     )
 
-    release, vae_path, partition = _resolve_modular_checkpoint_release(
+    resolved = _resolve_modular_checkpoint_release(
         snapshot,
         requested_partition="combined",
         load_text_encoder=False,
     )
 
-    assert partition == "fl2va"
-    assert release["tasks"] == ["t2va", "fl2va", "ref2va"]
-    assert release["sigma_shift_scales"] == {"video": 12.0, "audio": 3.0}
-    assert release["stochastic_sampling"] is False
-    assert "base_schedule" not in release
-    assert vae_path == snapshot
+    assert resolved.partition == "fl2va"
+    assert resolved.transformer_component == "transformer"
+    assert resolved.release["tasks"] == ["t2va", "fl2va", "ref2va"]
+    assert resolved.release["sigma_shift_scales"] == {"video": 12.0, "audio": 3.0}
+    assert resolved.release["stochastic_sampling"] is False
+    assert "base_schedule" not in resolved.release
+    assert resolved.vae_model_path == snapshot
 
 
 def test_resolve_modular_release_honors_explicit_minimax_h3_override(tmp_path: Path) -> None:
@@ -443,15 +521,15 @@ def test_resolve_modular_release_honors_explicit_minimax_h3_override(tmp_path: P
         with_local_vaes=True,
     )
 
-    release, _, _ = _resolve_modular_checkpoint_release(
+    resolved = _resolve_modular_checkpoint_release(
         snapshot,
         requested_partition="combined",
         load_text_encoder=False,
     )
 
-    assert release["base_schedule"] == custom_schedule
-    assert release["stochastic_sampling"] is False
-    assert release["sigma_shift_scales"] == {"video": 10.0, "audio": 2.5}
+    assert resolved.release["base_schedule"] == custom_schedule
+    assert resolved.release["stochastic_sampling"] is False
+    assert resolved.release["sigma_shift_scales"] == {"video": 10.0, "audio": 2.5}
 
 
 def test_resolve_modular_release_rejects_unknown_shift_provided_sigmas_without_schedule(tmp_path: Path) -> None:
@@ -676,3 +754,445 @@ def test_turbo_compose2va_guide_blocks_and_six_step_cpu_denoise_loop() -> None:
     assert len(pipe.transformer.calls) == 6
     assert torch.isfinite(video_out).all()
     assert torch.isfinite(audio_out).all()
+
+
+def test_alternate_transformer_subfolder_download_and_pipeline_load(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/AltSubfolder-Omni"
+    index = _everworld_model_index(repo_id, transformer_subfolder="transformer_custom")
+    snapshot = _write_everworld_snapshot(
+        tmp_path / "alt-snapshot",
+        repo_id=repo_id,
+        turbo=False,
+        transformer_subfolder="transformer_custom",
+        index_override=index,
+    )
+    base_snapshot = tmp_path / "base-snapshot"
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
+    downloads: list[tuple[str, str | None, list[str]]] = []
+
+    def fake_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, require_all
+        downloads.append((model_name_or_path, revision, list(allow_patterns)))
+        return str(snapshot if model_name_or_path == repo_id else base_snapshot)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_download)
+    captured = _patch_pipeline_consumers(monkeypatch)
+
+    assert h3_ckpt.minimax_h3_transformer_subfolder(model=repo_id) == "transformer_custom"
+
+    config = OmniDiffusionConfig(
+        model=repo_id,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    pipeline = MiniMaxH3Pipeline(od_config=config)
+
+    assert downloads[0] == (
+        repo_id,
+        None,
+        [
+            "model_index.json",
+            "modular_model_index.json",
+            "scheduler/**",
+            "audio_scheduler/**",
+            "transformer_custom/**",
+        ],
+    )
+    assert pipeline.weights_sources[0].model_or_path == str(snapshot)
+    assert pipeline.weights_sources[0].subfolder == "transformer_custom"
+    assert pipeline.weights_sources[0].prefix == "transformer."
+    assert captured["dit"][0]["kwargs"]["diffusers_weights"] is True
+    assert pipeline.supported_tasks == frozenset({"t2va", "fl2va", "ref2va"})
+
+
+def test_missing_declared_transformer_subfolder_fails_instead_of_loading_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/MissingAltSubfolder-Omni"
+    index = _everworld_model_index(repo_id, transformer_subfolder="transformer_custom")
+    snapshot = tmp_path / "stale-default-dir"
+    _write_json(snapshot / "model_index.json", index)
+    _write_json(snapshot / "modular_model_index.json", index)
+    _write_json(snapshot / "transformer" / "config.json", {"_class_name": "MiniMaxH3Transformer3DModel"})
+    _write_json(snapshot / "scheduler" / "scheduler_config.json", {"shift": 12.0})
+    _write_json(snapshot / "audio_scheduler" / "scheduler_config.json", {"shift": 3.0})
+    (snapshot / "video_vae").mkdir(parents=True)
+    (snapshot / "audio_vae").mkdir(parents=True)
+    _patch_pipeline_consumers(monkeypatch)
+
+    config = OmniDiffusionConfig(
+        model=str(snapshot),
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    with pytest.raises(ValueError, match="missing declared transformer subfolder 'transformer_custom'"):
+        MiniMaxH3Pipeline(od_config=config)
+
+
+def test_distinct_transformer_and_ref_revisions_are_not_collapsed_into_single_dit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/DistinctRev-Omni"
+    index = _everworld_model_index(
+        repo_id,
+        transformer_revision="rev-fl2va",
+        transformer_ref_revision="rev-ref2va",
+    )
+    snapshot = _write_everworld_snapshot(
+        tmp_path / "distinct-rev",
+        repo_id=repo_id,
+        turbo=False,
+        with_local_vaes=True,
+        index_override=index,
+    )
+    _write_json(snapshot / "text_encoder" / "config.json", {})
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
+    downloads: list[tuple[str, str | None, list[str]]] = []
+
+    def fake_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, require_all
+        downloads.append((model_name_or_path, revision, list(allow_patterns)))
+        return str(snapshot)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_download)
+    _patch_pipeline_consumers(monkeypatch)
+
+    with pytest.raises(ValueError, match="declares distinct transformer"):
+        _resolve_minimax_h3_model_root(repo_id, "rev-fl2va", "combined", load_text_encoder=False)
+    assert downloads == []
+
+    with pytest.raises(ValueError, match="pins transformer_ref revision 'rev-ref2va'"):
+        _resolve_minimax_h3_model_root(repo_id, "rev-fl2va", "ref2va", load_text_encoder=False)
+    assert downloads == []
+
+    fl2va_config = OmniDiffusionConfig(
+        model=repo_id,
+        revision="rev-fl2va",
+        task_type="fl2va",
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    pipeline = MiniMaxH3Pipeline(od_config=fl2va_config)
+    assert pipeline.partition == "fl2va"
+    assert pipeline.supported_tasks == frozenset({"t2va", "fl2va"})
+    assert "ref2va" not in pipeline.supported_tasks
+    assert len(downloads) == 1
+    assert downloads[0][1] == "rev-fl2va"
+
+
+def test_external_transformer_repo_and_mismatched_revision_rejected_before_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: list[str] = []
+
+    def fail_download(**kwargs: Any) -> str:
+        downloads.append(str(kwargs["model_name_or_path"]))
+        raise AssertionError("download must not run for rejected transformer identity")
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fail_download)
+
+    external_index = _everworld_model_index(
+        "SomeOrg/Wrapper-Omni",
+        transformer_repo="OtherOrg/External-DiT",
+        transformer_ref_repo="OtherOrg/External-DiT",
+    )
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: external_index)
+    with pytest.raises(ValueError, match="external repository 'OtherOrg/External-DiT'"):
+        _resolve_minimax_h3_model_root("SomeOrg/Wrapper-Omni", None, "combined", load_text_encoder=False)
+    with pytest.raises(ValueError, match="external repository 'OtherOrg/External-DiT'"):
+        h3_ckpt.minimax_h3_transformer_subfolder(model="SomeOrg/Wrapper-Omni")
+
+    pinned_index = _everworld_model_index(
+        "SomeOrg/Pinned-Omni",
+        transformer_revision="rev-pinned",
+        transformer_ref_revision="rev-pinned",
+    )
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: pinned_index)
+    with pytest.raises(ValueError, match="pins transformer revision 'rev-pinned'"):
+        _resolve_minimax_h3_model_root("SomeOrg/Pinned-Omni", None, "combined", load_text_encoder=False)
+    assert downloads == []
+
+
+def test_separate_text_encoder_and_vae_repos_consistent_across_ar_and_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/SplitShared-Omni"
+    te_repo = "OrgA/TextEncoder-Base"
+    vae_repo = "OrgB/VAE-Base"
+    index = _everworld_model_index(
+        repo_id,
+        text_encoder_repo=te_repo,
+        text_encoder_revision="rev-a",
+        vae_repo=vae_repo,
+        vae_revision="rev-b",
+    )
+    model_snap = _write_everworld_snapshot(
+        tmp_path / "split-model",
+        repo_id=repo_id,
+        turbo=False,
+        index_override=index,
+    )
+    te_snap = tmp_path / "snap-repo-a"
+    vae_snap = tmp_path / "snap-repo-b"
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
+
+    ar_downloads: list[tuple[str, str | None, list[str]]] = []
+
+    def fake_ar_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, require_all
+        ar_downloads.append((model_name_or_path, revision, list(allow_patterns)))
+        return str(te_snap)
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fake_ar_download)
+    ar_encoder_root = h3_ckpt.resolve_minimax_h3_encoder_model_root(repo_id, None, "auto")
+    assert ar_encoder_root == str(te_snap / "FL2VA" / "text_encoder")
+    assert ar_downloads == [(te_repo, "rev-a", h3_ckpt.MINIMAX_H3_ENCODER_DOWNLOAD_PATTERNS["fl2va"])]
+
+    pipe_downloads: list[tuple[str, str | None, list[str]]] = []
+
+    def fake_pipe_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, require_all
+        pipe_downloads.append((model_name_or_path, revision, list(allow_patterns)))
+        if model_name_or_path == repo_id:
+            return str(model_snap)
+        if model_name_or_path == te_repo:
+            return str(te_snap)
+        if model_name_or_path == vae_repo:
+            return str(vae_snap)
+        raise AssertionError(f"unexpected download target {model_name_or_path!r}")
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_pipe_download)
+    captured = _patch_pipeline_consumers(monkeypatch)
+
+    config = OmniDiffusionConfig(
+        model=repo_id,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    pipeline = MiniMaxH3Pipeline(od_config=config)
+
+    assert pipe_downloads == [
+        (
+            repo_id,
+            None,
+            [
+                "model_index.json",
+                "modular_model_index.json",
+                "scheduler/**",
+                "audio_scheduler/**",
+                "transformer/**",
+            ],
+        ),
+        (vae_repo, "rev-b", ["FL2VA/video_vae/**", "FL2VA/audio_vae/**"]),
+        (te_repo, "rev-a", ["FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"]),
+    ]
+    expected_te_parent = str(te_snap / "FL2VA")
+    assert captured["text_encoder"] == [str(te_snap / "FL2VA" / "text_encoder")]
+    assert captured["tokenizer"][0][0] == expected_te_parent
+    assert captured["processor"][0][0] == expected_te_parent
+    assert captured["video_vae"] == [str(vae_snap / "FL2VA" / "video_vae")]
+    assert captured["audio_vae"] == [str(vae_snap / "FL2VA" / "audio_vae")]
+    te_sources = [src for src in pipeline.weights_sources if src.prefix == "text_encoder."]
+    assert len(te_sources) == 1
+    assert te_sources[0].model_or_path == expected_te_parent
+    assert te_sources[0].subfolder == "text_encoder"
+    assert te_sources[0].revision is None
+
+
+def test_local_vaes_with_external_text_encoder_consistent_across_ar_and_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = "SomeOrg/LocalVAE-ExternalTE-Omni"
+    te_repo = "OrgA/TextEncoder-Base"
+    index = _everworld_model_index(
+        repo_id,
+        text_encoder_repo=te_repo,
+        text_encoder_revision="rev-a",
+        vae_repo=repo_id,
+    )
+    local_dir = _write_everworld_snapshot(
+        tmp_path / "local-vaes-external-te",
+        repo_id=repo_id,
+        turbo=False,
+        with_local_vaes=True,
+        index_override=index,
+    )
+    te_snap = tmp_path / "snap-repo-a"
+
+    ar_downloads: list[tuple[str, str | None]] = []
+
+    def fake_ar_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, allow_patterns, require_all
+        ar_downloads.append((model_name_or_path, revision))
+        return str(te_snap)
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fake_ar_download)
+    ar_encoder_root = h3_ckpt.resolve_minimax_h3_encoder_model_root(str(local_dir), None, "auto")
+    assert ar_encoder_root == str(te_snap / "FL2VA" / "text_encoder")
+    assert ar_downloads == [(te_repo, "rev-a")]
+
+    pipe_downloads: list[tuple[str, str | None, list[str]]] = []
+
+    def fake_pipe_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, require_all
+        pipe_downloads.append((model_name_or_path, revision, list(allow_patterns)))
+        return str(te_snap)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_pipe_download)
+    captured = _patch_pipeline_consumers(monkeypatch)
+
+    config = OmniDiffusionConfig(
+        model=str(local_dir),
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    pipeline = MiniMaxH3Pipeline(od_config=config)
+
+    assert pipe_downloads == [
+        (te_repo, "rev-a", ["FL2VA/text_encoder/**", "FL2VA/tokenizer/**", "FL2VA/processor/**"]),
+    ]
+    assert captured["video_vae"] == [str(local_dir / "video_vae")]
+    assert captured["audio_vae"] == [str(local_dir / "audio_vae")]
+    assert captured["text_encoder"] == [str(te_snap / "FL2VA" / "text_encoder")]
+    assert captured["tokenizer"][0][0] == str(te_snap / "FL2VA")
+    assert captured["processor"][0][0] == str(te_snap / "FL2VA")
+    te_sources = [src for src in pipeline.weights_sources if src.prefix == "text_encoder."]
+    assert len(te_sources) == 1
+    assert te_sources[0].model_or_path == str(te_snap / "FL2VA")
+
+
+def test_shared_base_pipeline_init_coalesces_download_and_wires_all_consumers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo_id = h3_ckpt.EVERWORLD_OMNI_TURBO_MODEL_ID
+    index = _everworld_model_index(repo_id)
+    turbo_snap = _write_everworld_snapshot(
+        tmp_path / "everworld-turbo",
+        repo_id=repo_id,
+        turbo=True,
+        index_override=index,
+    )
+    base_snap = tmp_path / "minimax-h3-base"
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: index)
+
+    downloads: list[tuple[str, list[str]]] = []
+
+    def fake_download(
+        *,
+        model_name_or_path: str,
+        cache_dir: str | None,
+        allow_patterns: list[str],
+        revision: str | None = None,
+        require_all: bool = False,
+    ) -> str:
+        del cache_dir, revision, require_all
+        downloads.append((model_name_or_path, list(allow_patterns)))
+        return str(turbo_snap if model_name_or_path == repo_id else base_snap)
+
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fake_download)
+    captured = _patch_pipeline_consumers(monkeypatch)
+
+    config = OmniDiffusionConfig(
+        model=repo_id,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    pipeline = MiniMaxH3Pipeline(od_config=config)
+
+    assert len(downloads) == 2
+    assert downloads[0][0] == repo_id
+    assert downloads[1] == (
+        h3_ckpt.FASTH3_BASE_MODEL,
+        [
+            "FL2VA/video_vae/**",
+            "FL2VA/audio_vae/**",
+            "FL2VA/text_encoder/**",
+            "FL2VA/tokenizer/**",
+            "FL2VA/processor/**",
+        ],
+    )
+    assert pipeline.partition == "fl2va"
+    assert pipeline.supported_tasks == frozenset({"t2va", "fl2va", "ref2va"})
+    assert pipeline._stochastic_sampling_for_task("ref2va") is True
+    assert pipeline._base_schedule_for_task("ref2va") == DMD2SigmaSchedule.from_positions(
+        h3_ckpt.EVERWORLD_OMNI_TURBO_BASE_SCHEDULE
+    )
+    assert captured["video_vae"] == [str(base_snap / "FL2VA" / "video_vae")]
+    assert captured["audio_vae"] == [str(base_snap / "FL2VA" / "audio_vae")]
+    assert captured["text_encoder"] == [str(base_snap / "FL2VA" / "text_encoder")]
+
+
+def test_mismatched_tokenizer_processor_or_vae_sources_rejected_before_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_download(**_kwargs: Any) -> str:
+        raise AssertionError("download must not run for mismatched shared component sources")
+
+    monkeypatch.setattr(h3_ckpt, "download_weights_from_hf_specific", fail_download)
+    monkeypatch.setattr(h3_pipe_mod, "download_weights_from_hf_specific", fail_download)
+
+    bad_tok_index = _everworld_model_index("SomeOrg/BadTok-Omni")
+    bad_tok_index["tokenizer"] = [
+        "transformers",
+        "Qwen2TokenizerFast",
+        {"pretrained_model_name_or_path": "OtherOrg/Different-Tokenizer", "subfolder": "tokenizer"},
+    ]
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: bad_tok_index)
+    with pytest.raises(ValueError, match="declares tokenizer from"):
+        h3_ckpt.resolve_minimax_h3_encoder_model_root("SomeOrg/BadTok-Omni", None, "auto")
+    with pytest.raises(ValueError, match="declares tokenizer from"):
+        _resolve_minimax_h3_model_root("SomeOrg/BadTok-Omni", None, "combined", load_text_encoder=True)
+
+    bad_vae_index = _everworld_model_index("SomeOrg/BadVAE-Omni")
+    bad_vae_index["audio_vae"] = [
+        "diffusers",
+        "AutoencoderKL",
+        {"pretrained_model_name_or_path": "OtherOrg/Different-AudioVAE", "subfolder": "audio_vae"},
+    ]
+    monkeypatch.setattr(h3_ckpt, "get_diffusion_model_index", lambda _model, revision=None: bad_vae_index)
+    with pytest.raises(ValueError, match="declares vae .* and audio_vae .* from different sources"):
+        _resolve_minimax_h3_model_root("SomeOrg/BadVAE-Omni", None, "combined", load_text_encoder=False)
