@@ -53,20 +53,24 @@ def test_base_a3_mhc_post_chunking(monkeypatch):
     post = (2 * torch.rand(17, 4, device="npu")).bfloat16()
     res = torch.randn(17, 4, 4, device="npu").softmax(-1).bfloat16()
     einsum = torch.einsum
-    sizes = []
+    mix_rows = []
+    spread_rows = []
 
     def checked(equation, *operands):
         if equation == "tij,tjc->tic":
-            sizes.append(len(operands[1]))
+            mix_rows.append(len(operands[1]))
+        elif equation == "tn,tc->tnc":
+            spread_rows.append(len(operands[0]))
         return einsum(equation, *operands)
 
     def check(rows, chunks, branch=out, gate=post, matrix=res, streams=s):
         x, y, p, m = streams[:rows], branch[:rows], gate[:rows], matrix[:rows]
         spread = einsum("tn,tc->tnc", p.float(), y.float())
         expected = (einsum("tij,tjc->tic", m.float(), x.float()) + spread).to(x.dtype)
-        sizes.clear()
+        mix_rows.clear()
+        spread_rows.clear()
         actual = model.Magi2HyperConnection.post(x, y, p, m)
-        assert sizes == chunks
+        assert mix_rows == spread_rows == chunks
         assert actual.shape == x.shape and actual.dtype == x.dtype
         assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
