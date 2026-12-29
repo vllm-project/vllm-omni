@@ -15,7 +15,7 @@ import gc
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -81,10 +81,8 @@ from vllm_omni.diffusion.models.progress_bar import count_denoise_steps
 from vllm_omni.diffusion.offloader import enable_offload_backend
 from vllm_omni.diffusion.offloader.config import (
     TEXT_ENCODER_COMPONENT,
-    OffloadStrategy,
     offload_enabled,
     resolve_offload,
-    resolve_offload_strategy,
 )
 from vllm_omni.diffusion.postprocess.device_reduction import prepare_diffusion_media_for_transport
 from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION, DiffusionModelRegistry
@@ -122,6 +120,14 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniInteractionPrompt
 
 logger = init_logger(__name__)
+
+
+def _inference_context(od_config: OmniDiffusionConfig) -> AbstractContextManager[Any]:
+    from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
+
+    if od_config.parallel_config.use_hsdp or execution_offload_facts(od_config).requires_version_counters:
+        return torch.no_grad()
+    return torch.inference_mode()
 
 
 def _dit_any_rank_failed(local_failed: bool) -> bool:
@@ -188,7 +194,7 @@ def _normalize_pipeline_outputs(
 
 
 def _abort_stepwise_prep(
-    state_cache: dict[str, Any],
+    release_step_requests: Callable[[Sequence[str]], None],
     state: Any,
     error_outputs: list[Any],
     per_req_exc: BaseException | None,
@@ -198,7 +204,7 @@ def _abort_stepwise_prep(
     Called on every DiT rank so a peer failure cannot leave one rank out of the
     following collective.
     """
-    state_cache.pop(state.request_id, None)
+    release_step_requests([state.request_id])
     if per_req_exc is None:
         per_req_exc = RuntimeError(f"Stepwise preparation failed on another DiT rank for {state.request_id}")
     logger.error(
@@ -1203,16 +1209,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         is_cpu_device = device is not None and getattr(device, "type", str(device).split(":", 1)[0]) == "cpu"
         record_output_peak_memory = record_output_peak_memory and not is_cpu_device
 
-        # Use no_grad() for HSDP compatibility, inference_mode() otherwise for
-        # better perf. HSDP2's fully_shard pre-forward hooks need tensor version
-        # counters, which inference tensors do not track.
-        use_hsdp = od_config.parallel_config.use_hsdp
-        use_distributed_offload = resolve_offload_strategy(self.od_config) in (
-            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
-            OffloadStrategy.SUBMODULE,
-        )
-        grad_context = torch.no_grad() if (use_hsdp or use_distributed_offload) else torch.inference_mode()
-        with grad_context:
+        with _inference_context(od_config):
             for req in reqs:
                 self._prepare_request_for_forward(
                     req,
@@ -1388,6 +1385,12 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             consume_pipeline_stage_durations(self.pipeline),
         )
         attach_stage_durations(state, output)
+        if self.od_config.cache_backend == "cache_dit":
+            assert self.pipeline is not None
+            if self._execution_summary_enabled():
+                output.num_cached_steps = cached_step_count(self.pipeline)
+            if self.od_config.enable_cache_dit_summary:
+                cache_summary(self.pipeline, details=True)
         if self._execution_summary_enabled():
             output.num_completed_steps = state.num_completed_steps
             output.execution_runtime = self._request_execution_runtime(
@@ -1507,8 +1510,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 )
             current_omni_platform.synchronize()
         finally:
-            for request_id in request_ids:
-                self.state_cache.pop(request_id, None)
+            self.release_step_requests(request_ids)
             self.input_batch = None
             del runner_output
             gc.collect()
@@ -1564,6 +1566,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         """Return whether current pipeline supports step execution."""
         return self.pipeline is not None and supports_step_execution(self.pipeline)
 
+    def _release_step_state(self, state: StepRequestState) -> None:
+        release = getattr(getattr(self, "pipeline", None), "release_step_request", None)
+        if callable(release):
+            release(state)
+
     def release_step_requests(self, request_ids: Sequence[str]) -> None:
         """Drop request-owned state after execution/output preparation has returned.
 
@@ -1573,9 +1580,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         """
         for request_id in request_ids:
             state = self.state_cache.pop(request_id, None)
-            release = getattr(getattr(self, "pipeline", None), "release_step_request", None)
-            if state is not None and callable(release):
-                release(state)
+            if state is not None:
+                self._release_step_state(state)
         batch = getattr(self, "input_batch", None)
         if batch is not None and any(request_id in batch.request_ids for request_id in request_ids):
             self.input_batch = None
@@ -1605,6 +1611,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     request_id=request_id,
                     sampling=copy.deepcopy(sched_new_req.req.sampling_params),
                     prompt=sched_new_req.req.prompt,
+                    cancellation_signal=getattr(sched_new_req.req, "cancellation_signal", None),
                     kv_sender_info=sched_new_req.req.kv_sender_info,
                     prepared_layout=getattr(sched_new_req.req, "prepared_layout", None),
                     external_req_id=getattr(sched_new_req.req, "external_req_id", None),
@@ -1646,8 +1653,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if context is not None:
                     state.interaction_boundary = context
         except Exception:
-            for request_id in new_request_ids:
-                self.state_cache.pop(request_id, None)
+            self.release_step_requests(new_request_ids)
             raise
 
         return resolved, new_request_ids
@@ -1673,7 +1679,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 # peers then hang on the NCCL collective until timeout.
                 _abort_prep_failure = partial(
                     _abort_stepwise_prep,
-                    self.state_cache,
+                    self.release_step_requests,
                     state,
                     error_outputs,
                 )
@@ -1764,14 +1770,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.input_batch = input_batch
         scatter_latents(states, input_batch)
 
-        # Include per-request errors, whose cache entries were already removed.
-        self.release_step_requests(
-            [
-                state.request_id
-                for state in states
-                if interrupted or state.request_denoise_completed or state.request_id not in self.state_cache
-            ]
-        )
+        retired = []
+        for state in states:
+            if state.request_id not in self.state_cache:
+                self._release_step_state(state)
+            elif not (interrupted or state.request_denoise_completed):
+                continue
+            retired.append(state.request_id)
+        self.release_step_requests(retired)
 
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BatchRunnerOutput:
         """Execute one step for one scheduled request and return runner output."""
@@ -1856,11 +1862,18 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 )
         if not self._supports_step_mode():
             raise ValueError("Current pipeline does not support step execution.")
-        # Stepwise mode only supports the basic state-driven denoise path for now.
-        # Request-mode extras such as cache backends, editing inputs, and
-        # similar features are not supported here yet.
         if self.od_config.cache_backend not in (None, "none"):
-            raise ValueError("Step mode does not support cache_backend yet.")
+            if not (
+                self.od_config.cache_backend == "cache_dit"
+                and getattr(self.pipeline, "supports_step_cache_dit", False) is True
+                and self.od_config.max_num_seqs == 1
+                and len(scheduler_output.scheduled_request_ids) == 1
+                and self.cache_backend is not None
+                and self.cache_backend.is_enabled()
+            ):
+                raise ValueError("Step mode does not support cache_backend for this pipeline or batch.")
+            if scheduler_output.scheduled_new_reqs:
+                self._refresh_cache_for_requests([scheduler_output.scheduled_new_reqs[0].req], od_config=self.od_config)
 
         # Scheduler metadata is installed only for newly admitted requests;
         # cached requests continue to use the row installed on their first
@@ -1884,10 +1897,26 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 output = run_step(scheduler_output)
             self._apply_step_wait(scheduler_output, output)
             return output
-        except Exception:
+        except Exception as exc:
             self.release_step_requests(scheduler_output.scheduled_request_ids)
             if installed_request_ids:
                 self.remove_diffusion_kv_requests(installed_request_ids)
+            if (
+                isinstance(exc, DiffusionRequestAbortedError)
+                and getattr(self.pipeline, "supports_step_cancellation", False) is True
+            ):
+                logger.info("Stopped cancelled diffusion step for %s", scheduler_output.scheduled_request_ids)
+                return BatchRunnerOutput.from_list(
+                    [
+                        RunnerOutput(
+                            request_id=request_id,
+                            step_index=None,
+                            finished=True,
+                            result=DiffusionOutput(aborted=True, abort_message=str(exc)),
+                        )
+                        for request_id in scheduler_output.scheduled_request_ids
+                    ]
+                )
             raise
 
     def _dispatch_step_resumes(self, scheduler_output: DiffusionSchedulerOutput) -> None:
@@ -2014,13 +2043,16 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     ) -> BatchRunnerOutput:
         """Run the denoise step after metadata admission and row installation."""
 
-        use_hsdp = self.od_config.parallel_config.use_hsdp
-        grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
-        with grad_context:
+        with _inference_context(self.od_config), ExitStack() as stack:
             pipeline = self.pipeline
             assert pipeline is not None, "Model not loaded. Call load_model() first."
             had_active_states = bool(self.state_cache)
             states, new_request_ids = self._update_states(scheduler_output)
+            check_abort = getattr(pipeline, "supports_step_cancellation", False) is True
+            if check_abort:
+                stack.enter_context(request_cancellation_scope([state.cancellation_signal for state in states]))
+                if new_request_ids:
+                    check_request_cancellation()
             attention_schedule = batch_attention_schedule(state.attention_schedule for state in states)
             sigma_schedule = batch_attention_sigma_schedule(state.attention_sigma_schedule for state in states)
             is_primary = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -2172,6 +2204,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                 )
                             )
                         except Exception as per_req_exc:
+                            if check_abort and isinstance(per_req_exc, DiffusionRequestAbortedError):
+                                raise
                             self.state_cache.pop(req.request_id, None)
                             logger.error(
                                 "Stepwise per-request error for %s: %s",
