@@ -712,6 +712,10 @@ def test_fp8_routed_kernels_accept_narrow_uint8_and_int8_ids():
     ("rows", "num_modality", "sizes"),
     [
         (0, 1, [0]),
+        (1, 1, [1]),
+        (63, 1, [63]),
+        (64, 1, [64]),
+        (65, 1, [65]),
         (131, 1, [131]),
         (131, 3, [0, 65, 66]),
         (301, 3, [100, 101, 100]),
@@ -735,6 +739,40 @@ def test_mhc_mean_square_project_matches_reference(rows, num_modality, sizes):
     )
     torch.testing.assert_close(mean.double(), exact_mean, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(logits.double(), exact_logits, rtol=1e-4, atol=1e-4)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@torch.inference_mode()
+def test_mhc_pre_dispatch_replicated_and_sharded_proj(monkeypatch):
+    rows = 131
+    sizes = [0, 65, 66]
+    layer = modeling_module.Magi2HyperConnection(modeling_module.Magi2Config(), 3).cuda().eval()
+    layer.proj.weight.copy_(_fp32(*layer.proj.weight.shape, seed=19) * 0.006)
+    layer.bias.copy_(_fp32(*layer.bias.shape, seed=20) * 0.1)
+    s = _bf16(rows, 4, 6144, seed=21)
+    modality = torch.repeat_interleave(torch.arange(3), torch.tensor(sizes))
+    ctx = modeling_module.ForwardContext(modality, rows, [rows])
+
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+    hits: list[str] = []
+    for name in ("mhc_mean_square_project", "mhc_mean_square"):
+        orig = getattr(mhc_kernels, name)
+        monkeypatch.setattr(
+            mhc_kernels,
+            name,
+            lambda *a, _n=name, _f=orig, **kw: (hits.append(_n), _f(*a, **kw))[1],
+        )
+
+    fused = layer.pre(s, ctx)
+    assert hits == ["mhc_mean_square_project"]
+
+    hits.clear()
+    monkeypatch.setattr(layer.proj, "tp_group", Magi2ParallelGroup(None, 2, 0))
+    fallback = layer.pre(s, ctx)
+    assert hits == ["mhc_mean_square"]
+    for actual, expected in zip(fused, fallback, strict=True):
+        assert actual.dtype == expected.dtype == torch.bfloat16 and actual.shape == expected.shape
+        assert (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-8) < 1e-3
 
 
 @hardware_test(res=_CUDA, num_cards=1)
