@@ -67,6 +67,7 @@ test('count a visible target once across switches, including a cut between frame
 test('skin color groups, unions and exclusions round-trip without matching bombs', () => {
   const cases = [
     ['只切红色的水果', ['苹果','草莓']],
+    ['红色苹果', ['苹果']], ['紫色的葡萄', ['葡萄']],
     ['绿色', ['西瓜']], ['黄色', ['菠萝']], ['橙色', ['橙子']], ['紫色', ['葡萄']],
     ['红色和黄色的都切', ['苹果','草莓','菠萝']],
     ['除了绿色的都切', ['苹果','橙子','草莓','菠萝','葡萄']],
@@ -87,7 +88,7 @@ test('skin color groups, unions and exclusions round-trip without matching bombs
     assert.equal(r.bombs, 0)
     assert(r.fruits.some(f => f.kind === BOMB))
   }
-  for (const command of ['红色和蓝色','红色不要苹果和草莓','除了炸弹都切','再加上绿色','随便','蓝色','',null])
+  for (const command of ['黄色苹果','红色和蓝色','红色不要苹果和草莓','除了炸弹都切','再加上绿色','随便','蓝色','',null])
     assert.equal(targetFor(command), null)
 })
 
@@ -229,6 +230,7 @@ test('a spoken change cannot silently reuse a conflicting previous target', () =
   p.voiceUntil = performance.now() + 4000
   const command = fruit => p.setVoiceTarget({arguments:JSON.stringify({words:'只切苹果', fruit})})
   assert.equal(command('西瓜').error, 'conflicting_target')
+  assert.equal(p.setVoiceTarget({arguments:'{"words":"只切粉紫色","fruit":"绿色"}'}).error, 'conflicting_target')
   assert.equal(p.task, '只切西瓜')
   assert.deepEqual(command('苹果'), {ok:true, target:'苹果'})
   assert.deepEqual(targets, ['苹果'])
@@ -245,7 +247,7 @@ test('an incomplete color command blocks even a valid cut for the old goal', () 
   assert.equal(player.task, '只切苹果')
 })
 
-test('speech and manual target changes keep camera, clock, call IDs and socket continuous', () => {
+test('speech temporarily omits the board without resetting the clock, call IDs or socket', () => {
   const cuts = []
   const p = new RealtimePlayer({task:'', onCall:id=>{cuts.push(id);return {ok:true}}, onTarget:()=>true,
     snapshot:task=>({image:'JPEG-'+task, ids:new Set([7])})})
@@ -255,16 +257,24 @@ test('speech and manual target changes keep camera, clock, call IDs and socket c
   p.mic = {}
   p.audio = [new Int16Array(1600).fill(3000)]
   p.observe()
-  assert.deepEqual(sent[0].video_frames,['JPEG-听口令'])
+  assert(!('video_frames' in sent[0]))
+  assert(Buffer.from(sent[0].audio,'base64').some(Boolean))
   const cut = call_id=>p.receive({type:'response.function_call_arguments.done', name:'slice_fruit',call_id,arguments:'{"id":7}'})
   cut('c1')
   assert.equal(JSON.parse(sent[1].item.output).error,'awaiting_target')
   const target = {type:'response.function_call_arguments.done', name:'set_target', call_id:'c2',arguments:'{"words":"只切苹果","fruit":"苹果"}'}
   p.receive(target)
+  assert.equal(sent.length,2)
+  p.capture(new Int16Array(1600).fill(3000))
   assert.equal(JSON.parse(sent[2].item.output).error,'still_speaking')
+  p.receive({type:'input_audio_buffer.unit_done',audio_end_us:1000000})
+  p.observe()
+  p.receive({type:'input_audio_buffer.unit_done',audio_end_us:2000000})
+  p.capture(new Int16Array(1600))
+  p.capture(new Int16Array(1600))
   p.observe()
   p.receive({...target,call_id:'c2-confirm'})
-  p.receive({type:'input_audio_buffer.unit_done',audio_end_us:2000000})
+  p.receive({type:'input_audio_buffer.unit_done',audio_end_us:3000000})
   p.observe()
   cut('c3')
   p.changeTask('只切草莓')
@@ -273,8 +283,8 @@ test('speech and manual target changes keep camera, clock, call IDs and socket c
   cut('c3')
   assert.deepEqual(cuts,[7])
   assert.equal(p.socket,socket)
-  assert.deepEqual(sent.filter(m=>m.audio).map(m=>[m.audio_end_ms,m.video_frames[0]]),
-    [[1000,'JPEG-听口令'],[2000,'JPEG-确认口令'],[3000,'JPEG-只切苹果'],[4000,'JPEG-只切草莓']])
+  assert.deepEqual(sent.filter(m=>m.audio).map(m=>[m.audio_end_ms,m.video_frames?.[0]]),
+    [[1000,undefined],[2000,undefined],[3000,'JPEG-确认口令'],[4000,'JPEG-只切苹果'],[5000,'JPEG-只切草莓']])
 })
 
 test('a confirmed voice command opens one spoken turn and returns to tool-only mode', () => {
@@ -288,7 +298,7 @@ test('a confirmed voice command opens one spoken turn and returns to tool-only m
   p.observe()
   p.receive({type:'response.function_call_arguments.done',name:'set_target',call_id:'t1',arguments:'{"words":"只切西瓜","fruit":"西瓜"}'})
   assert.equal(sent[1].type,'conversation.item.create')
-  assert.deepEqual(sent[2],{type:'session.update',session:{extra_body:{force_listen_count:0}}})
+  assert.deepEqual(sent[2],{type:'session.update',session:{extra_body:{force_listen_count:0,ls_speak_threshold:0}}})
   p.observe()
   p.receive({type:'response.output_audio.delta',response_id:'r',delta:'AA=='})
   p.receive({type:'response.output_audio.done',response_id:'other'})
@@ -296,8 +306,145 @@ test('a confirmed voice command opens one spoken turn and returns to tool-only m
   assert.equal(sent.filter(e=>e.type==='session.update').length,1)
   p.receive({type:'response.output_audio.done',response_id:'r'})
   p.observe()
-  assert.equal(sent.at(-2).session.extra_body.force_listen_count, ROUND+3)
+  assert.deepEqual(sent.at(-2).session.extra_body, {force_listen_count:ROUND+3,ls_speak_threshold:.3})
   assert.deepEqual(sent.at(-1).video_frames,['只切西瓜'])
+})
+
+function voicePlayer() {
+  const sent = [], played = [], targets = []
+  const p = new RealtimePlayer({task:'只切葡萄', snapshot:goal=>({image:goal,ids:new Set()}),
+    playback:{push:e=>played.push(e.response_id), clear:()=>{played.length=0}},
+    onTarget:name=>targets.push(name)})
+  p.socket = {bufferedAmount:0}
+  p.send = e => sent.push(e)
+  p.mic = {pause(){}}
+  const command = call_id => p.receive({type:'response.function_call_arguments.done',name:'set_target',
+    call_id, arguments:'{"words":"只切苹果","fruit":"苹果"}'})
+  const audio = response_id => p.receive({type:'response.output_audio.delta',response_id,delta:'AAAA'})
+  const speak = () => p.capture(new Int16Array(1600).fill(3000))
+  const quiet = () => p.capture(new Int16Array(1600))
+  return {p, sent, played, targets, command, audio, speak, quiet}
+}
+
+test('only the empty starting board can confirm in the same unit as speech', () => {
+  for (const task of ['', '只切葡萄']) {
+    const {p,sent,speak,quiet} = voicePlayer()
+    p.changeTask(task)
+    speak()
+    quiet()
+    quiet()
+    p.observe()
+    assert.deepEqual(sent[0].video_frames, task ? undefined : ['确认口令'])
+    p.observe()
+    assert.deepEqual(sent[1].video_frames,['确认口令'])
+  }
+})
+
+test('a delayed confirmation cannot erase the next utterance in the microphone queue', () => {
+  const {p,sent,targets,command,speak,quiet} = voicePlayer()
+  speak()
+  quiet()
+  quiet()
+  p.observe()
+  speak()
+  command('old')
+  assert.deepEqual(targets,[])
+  assert.equal(JSON.parse(sent.at(-1).item.output).error,'still_speaking')
+  p.observe()
+  assert(Buffer.from(sent.at(-1).audio,'base64').some(Boolean))
+})
+
+test('an early target waits for a real pause and only settles once', () => {
+  const {p,sent,targets,command,speak,quiet} = voicePlayer()
+  speak()
+  p.observe()
+  command('early')
+  quiet()
+  assert.deepEqual(targets,[])
+  quiet()
+  command('early')
+  assert.deepEqual(targets,['苹果'])
+  assert.equal(sent.filter(e=>e.item).length,1)
+  assert.deepEqual(JSON.parse(sent[1].item.output),{ok:true,target:'苹果'})
+  assert.equal(sent[2].session.extra_body.ls_speak_threshold,0)
+})
+
+test('pause and manual changes retire an outstanding voice command', () => {
+  for (const action of [p=>{p.pause(true);p.pause(false)}, p=>p.changeTask('只切草莓')]) {
+    const {p,sent,targets,command,speak,quiet} = voicePlayer()
+    speak()
+    p.observe()
+    command('early')
+    action(p)
+    quiet()
+    quiet()
+    assert.deepEqual(targets,[])
+    assert.equal(sent.filter(e=>e.item).length,1)
+    assert.equal(JSON.parse(sent[1].item.output).ok,false)
+  }
+})
+
+test('a late tool call from a previous frame cannot use a newer voice window', () => {
+  const {p,sent,targets,command,speak,quiet} = voicePlayer()
+  p.observe()
+  speak()
+  quiet()
+  quiet()
+  p.observe()
+  command('late')
+  assert.equal(JSON.parse(sent.at(-1).item.output).error,'stale_frame')
+  p.receive({type:'input_audio_buffer.unit_done',audio_end_us:1000000})
+  command('current')
+  assert.deepEqual(targets,['苹果'])
+})
+
+test('new speech clears scheduled audio and discards late packets across replies', () => {
+  const {p,sent,played,command,audio,speak,quiet} = voicePlayer()
+  speak()
+  quiet()
+  quiet()
+  p.observe()
+  command('first')
+  audio('old')
+  assert.deepEqual(played,['old'])
+  speak()
+  assert.deepEqual(played,[])
+  audio('old')
+  assert.deepEqual(played,[])
+  assert.equal(sent.filter(e=>e.type==='output_audio_buffer.clear').length,1)
+  quiet()
+  quiet()
+  p.receive({type:'input_audio_buffer.unit_done',audio_end_us:1000000})
+  p.observe()
+  command('second')
+  audio('old')
+  audio('new')
+  p.receive({type:'response.output_audio.done',response_id:'old'})
+  audio('new')
+  assert.deepEqual(played,['new','new'])
+  p.receive({type:'response.output_audio.done',response_id:'new'})
+  audio('another')
+  assert.deepEqual(played,['new','new'])
+  speak()
+  assert.deepEqual(played,[])
+})
+
+test('ongoing speech extends the reply window, silence closes it', () => {
+  const {p,sent,played,command,audio,speak,quiet} = voicePlayer()
+  speak()
+  quiet()
+  quiet()
+  p.observe()
+  command('first')
+  for (let i=0;i<5;i++) {
+    p.observe()
+    audio('long')
+  }
+  assert.equal(played.length,5)
+  for (let i=0;i<4;i++) p.observe()
+  audio('late')
+  assert.equal(played.length,5)
+  assert.equal(sent.filter(e=>e.type==='session.update').length,2)
 })
 
 test('PCM voice chunks queue in order and interrupted audio is never acknowledged', () => {

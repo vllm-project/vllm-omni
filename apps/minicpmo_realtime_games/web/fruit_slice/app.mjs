@@ -308,7 +308,7 @@ function start(which, recording = replay) {
     onTarget: name => selectGoal(name, true),
     onListening: active => {
       $('log').textContent = active ? '正在听新的目标…'
-        : !round.rule ? '请再说一次水果或颜色' : '继续只切' + round.rule.label
+        : '没听清，请再说一次水果或颜色'
     },
     onCall: id => {
       const result = round.cut(id)

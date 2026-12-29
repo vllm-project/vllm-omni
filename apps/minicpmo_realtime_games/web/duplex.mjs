@@ -26,7 +26,7 @@ export function observation(index, frame, pcm) {
   return {
     type: 'input_audio_buffer.append', format: 'pcm16', sample_rate_hz: 16000,
     audio: pcm ? pcm64(pcm) : silentAudio, duration_ms: 1000, audio_end_ms: index * 1000,
-    video_frames: [frame],
+    ...(frame ? {video_frames: [frame]} : {}),
   }
 }
 

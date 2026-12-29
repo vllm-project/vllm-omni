@@ -11,6 +11,8 @@ for (const color of colorNames) groups.set(color, all.filter(i => skin[i] === co
 function list(text) {
   const terms = text.split(/(?:、|和|跟|与|或|还有|以及|加上|[,+，])/).map(word => {
     const name = word.replace(/(?:的水果|水果|的)$/, '')
+    const fruit = fruitNames.find((fruit, i) => name === skin[i] + fruit || name === skin[i] + '的' + fruit)
+    if (fruit) return fruit
     return /^[红绿橙黄紫]$/.test(name) ? name + '色' : name
   })
   if (!terms.every(name => groups.has(name))) return null

@@ -89,9 +89,10 @@ the playfield without losing time or points. **AI 视野** shows the last
 numbered image sent to the model.
 
 Enable **用麦克风实时指挥** to speak a target. If you start without a target,
-the clock waits for one. Speak after the playfield appears. With the speech deployment, **听 MiniCPM-o 语音回应**
-allows brief spoken confirmations. An empty observation warms up speech
-before the clock starts.
+the clock waits for one. Speak after the playfield appears and pause between
+commands. With the speech deployment, **听 MiniCPM-o 语音回应** enables a short
+spoken confirmation after a successful command. An empty observation warms
+up speech before the clock starts. Speaking again interrupts the reply.
 
 | Example command | Target |
 | --- | --- |
@@ -107,11 +108,12 @@ The browser checks that the number appeared in the observed frame and
 that the fruit is still visible and matches the current target. Pausing or
 changing the target invalidates outstanding shots.
 
-With voice enabled, `set_target` requires recent speech and a detected
-pause. It carries a transcript and a target. When the transcript parses
-as a supported rule, the client rejects conflicting targets. Check the
-target display if a command is misheard.
-The model can miss fruit.
+The client waits for a pause before accepting `set_target`. If a call
+arrives while you are speaking, the next 200 ms of quiet microphone input
+can confirm it. Continuing to speak discards that early call. The transcript
+and target must both parse and select the same fruit. The model can still
+mishear a command or miss fruit. Check the target at the top of the
+playfield and speak again or select it manually if needed.
 
 ### 2048
 
@@ -134,11 +136,15 @@ speech and queued audio to finish, then continues from the same board.
 ## What the browser sends
 
 The server listens on 127.0.0.1. Both games use a same-origin WebSocket at
-`/v1/realtime` by default. Each observation pairs a canvas JPEG with one
-second of mono 16 kHz PCM16. The microphone is opt-in. The games never
-request desktop or camera access. With the microphone off, observations use
-encoded silence and wait for `input_audio_buffer.processed` before sampling
-again. In silent mode Fruit Slice samples up to three times per second.
+`/v1/realtime` by default. Each observation carries one second of mono
+16 kHz PCM16, normally with a canvas JPEG. Fruit Slice omits the board
+during speech so the previous target does not compete with a new command.
+If no target is set, the empty board can show the confirmation cue as
+soon as the player pauses.
+The microphone is opt-in. The games never request desktop or camera access.
+With the microphone off, observations use encoded silence and wait for
+`input_audio_buffer.processed` before sampling again. In silent mode Fruit
+Slice samples up to three times per second.
 After 64 acknowledged frames it reconnects to leave room for tool calls in
 the model context. The timer, score and current target carry over. With
 voice enabled it uses one session at one frame per second.
