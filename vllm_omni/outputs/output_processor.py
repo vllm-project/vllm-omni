@@ -201,6 +201,9 @@ class OmniRequestState(RequestState):
         self.mm_accumulated: MultimodalPayload = MultimodalPayload()
         self._duplex_audio_generation = next(self._duplex_audio_buffers)
         self._duplex_audio_drain = 0
+        # Queue-less streams need the request state to process the terminal
+        # engine output sent after an idle final input update.
+        self.awaiting_terminal_output: bool = False
 
     def apply_streaming_update(self, update) -> None:
         # Streaming updates are built from EngineCoreRequest.prompt_token_ids
@@ -749,6 +752,34 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         # The two-phase abort commits its state here, so this is where the
         # admission-control count changes (see abort_requests_collecting_outputs).
         self._update_admission_stats()
+
+    def _update_streaming_request_state(
+        self,
+        req_state: RequestState,
+        request: EngineCoreRequest,
+        prompt: str | None,
+    ) -> None:
+        """Retain queue-less idle streams until their terminal output arrives.
+
+        StagePool does not provide a per-request collector, so the upstream
+        idle-final path cannot emit ``STREAM_FINISHED``. Retaining the state
+        lets the scheduler's terminal output flow through normal processing.
+
+        NOTE: the guard below re-encodes the idle-final arm of the upstream
+        ``_update_streaming_request_state`` (``queue is None and
+        streaming_input and input_chunk_queue is None``). If the upstream
+        changes that condition, this override must be kept in sync.
+        """
+        if isinstance(req_state, OmniRequestState) and not request.resumable:
+            if req_state.awaiting_terminal_output:
+                # A final update can be retried before the terminal output.
+                return
+            if req_state.queue is None and req_state.streaming_input and req_state.input_chunk_queue is None:
+                req_state.streaming_input = False
+                req_state.awaiting_terminal_output = True
+                return
+
+        super()._update_streaming_request_state(req_state, request, prompt)
 
     def add_request(
         self,
