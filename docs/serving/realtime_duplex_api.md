@@ -726,6 +726,64 @@ Stage 2 enables the three-code silence prefix and turn-start smoothing
 by default. For checkpoints trained with the earlier empty-buffer policy,
 set `additional_config.tts_silence_prefix` to `false` on that stage.
 
+#### Ascend Flow replay
+
+On Ascend, a deployment with an NPU-capable StepAudio2 decoder can enable
+`additional_config.code2wav_enable_npu_graph` on stage 2 to replay the
+causal Flow model for non-final chunks. This option defaults to `false`.
+When enabled, the decoder also prepares frozen HiFT convolution weights
+and moves the analysis window to the NPU once at setup. HiFT still runs
+in eager mode with its original precision and block size.
+`additional_config.code2wav_max_npu_graphs` limits the number of captured
+shapes per worker (default 8). Set it to 0 to disable capture. Each graph
+retains device buffers for the input and history. Unseen shapes beyond the
+limit and final chunks use eager execution. If capture fails, restart the
+worker with graph replay disabled.
+
+The standard duplex profile enables FP16 Flow. Set stage 2
+`additional_config.tts_flow_fp16` to `false` for an FP32 comparison.
+The CUDA graph flag has no effect on Ascend. Changing precision can change
+speech quality. Compare outputs on your own prompts before deployment.
+
+#### Ascend duplex recipes
+
+Use the [two-card 910B2 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md)
+or the [single-card 950DT recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-950DT.md)
+for audio-only duplex. Both opt into NPU Flow replay, use ten FP16 Flow
+steps and retain FP32 HiFT. The default deployment stays unchanged.
+
+The tests used Python 3.12, PyTorch 2.13.0, torch-npu 2.13.0.post1+dev20261216,
+vLLM 0.36.0 with the [MiniCPM-o 5.5 implementation](https://github.com/vllm-project/vllm/pull/76852)
+and a vLLM-Ascend build with V2 hybrid model states. The speech path
+requires an external port of `minicpmo-utils[tts]` 2.0.2 that runs
+StepAudio2 reference encoding, Flow and HiFT on NPU. The stock decoder
+uses CUDA. This checkout does not supply the port. Check that the model
+snapshot includes `assets/token2wav_causal_vocoder` and `assets/ref_audio_zh.wav`.
+
+The recipes show the tested `vllm-omni serve` executable. If the vLLM CLI
+is installed with Omni integration, `vllm serve "$MODEL_PATH" --omni`
+also selects the Omni pipeline. Keep the same deployment arguments.
+
+After starting the server, run the following from the repository root.
+Use a mono 16 kHz PCM16 WAV and the tail duration in the hardware recipe.
+For the smoke test, record “中国的首都是哪里？” in Mandarin.
+
+```bash
+export QUESTION=/path/to/question.wav
+: "${MODEL_PATH:?Set the local checkpoint path}" "${TAIL:?Set the tail duration in seconds}"
+curl -fsS http://127.0.0.1:8099/health
+python examples/online_serving/minicpmo/realtime_duplex_demo.py \
+  --url 'ws://127.0.0.1:8099/v1/realtime?duplex=1' --model "$MODEL_PATH" \
+  --input-wav "$QUESTION" --ref-audio "$MODEL_PATH/assets/ref_audio_zh.wav" \
+  --modalities audio,text --temperature 0 --require-audio --final-create-response \
+  --tail-silence-s "$TAIL" --timeout-s 192 --output-dir /tmp/minicpmo-duplex
+```
+
+Check `result.json` for `ok: true`, a transcript and positive `audio_bytes`.
+Listen to the 24 kHz mono `output.wav`. Repeat the request to check for
+`causal Flow started NPUGraph replay` in the server log. First use includes
+graph capture. A successful request does not guarantee gap-free playback.
+
 #### Switching to turn-based speech
 
 The same `minicpmo_5_5.yaml` also serves turn-based chat completions and TTS.
