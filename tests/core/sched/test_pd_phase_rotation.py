@@ -397,16 +397,22 @@ def test_prefill_admission_limit_keeps_live_streams_and_restores_capacity(limit)
     ids = [f"stream-{i}" for i in range(limit + 1)]
     for req_id in ids:
         s.add_request(_duplex_request(req_id))
-    s.num_waiting_for_streaming_input = 2
+    parked_ids = ["parked-0", "parked-1"]
+    for req_id in parked_ids:
+        request = _duplex_request(req_id)
+        request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+        s.add_request(request)
+    s._resync_streaming_input_counter()
     with pytest.raises(RuntimeError, match="injected"):
         with s._pd_rotator.step(s, False):
-            assert s.max_num_active_reqs == 2 + limit
+            assert s.max_num_active_reqs == len(parked_ids) + limit
             raise RuntimeError("injected")
     assert s.max_num_active_reqs == capacity
     first = s.schedule()
     assert list(first.num_scheduled_tokens) == ids[:limit]
     assert s.max_num_active_reqs == capacity
-    assert [r.request_id for r in s.waiting] == ids[limit:]
+    assert [r.request_id for r in s.waiting] == ids[limit:] + parked_ids
+    assert s.num_waiting_for_streaming_input == len(parked_ids)
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
