@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.weight_management.host.layout import LocalFileLayout
 from vllm_omni.diffusion.weight_management.interfaces import (
     AllGatherGroups,
     Elections,
@@ -19,6 +20,7 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     StartupContext,
     Topology,
 )
+from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.startup import ResourceKind, ResourceLedger
 
 
@@ -69,13 +71,14 @@ class FakePlacementPlan:
 @dataclass
 class FakePreflight:
     content_identities: dict[str, str]
-    expected_manifest: dict[str, tuple[tuple[int, ...], torch.dtype]]
+    expected_manifest: ExpectedManifest
 
 
 @dataclass
 class FakeHostLayout:
     plan_fingerprint: str = "fake-plan-fp"
     bound_groups: AllGatherGroups | None = None
+    local_files: tuple[LocalFileLayout, ...] = ()
 
     def bind_groups(self, groups: AllGatherGroups) -> None:
         self.bound_groups = groups
@@ -110,6 +113,9 @@ class FakeHostStorage:
 
     def view(self, tensor_key: str) -> torch.Tensor:
         return torch.empty(0)
+
+    def owned_interval(self, tensor_key: str) -> None:
+        return None
 
     def ranges(self, unit: object) -> list[object]:
         return []
@@ -167,6 +173,9 @@ class FakeLoadTransaction:
     def target(self, tensor_key: str) -> torch.Tensor | None:
         return None
 
+    def write_partition(self, tensor_key: str) -> None:
+        return None
+
     def commit(self, final_manifest: object) -> FakeOffloadRuntime:
         self._events.append("transaction.commit")
         self.committed = True
@@ -196,7 +205,9 @@ class FakeLoader:
         self.events.append("loader.preflight")
         return FakePreflight(
             content_identities={"dit": "fake-dit-id"},
-            expected_manifest={"0.weight": ((4, 4), torch.float32)},
+            expected_manifest=ExpectedManifest(
+                1, (ManifestEntry("0.weight", "dit", "parameter", (4, 4), torch.float32, (4, 1), 64, (), False),)
+            ),
         )
 
     def write(self, model: nn.Module, storage: FakeHostStorage, transaction: FakeLoadTransaction) -> None:
@@ -317,7 +328,12 @@ def make_startup_context(
     pools: FakeMemoryPools | None = None,
 ) -> StartupContext:
     return StartupContext(
-        od_config=SimpleNamespace(stage_id=stage_id, dist_timeout=5),  # type: ignore[arg-type]
+        od_config=SimpleNamespace(
+            stage_id=stage_id,
+            dist_timeout=5,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+            enable_prompt_embed_cache=False,
+        ),  # type: ignore[arg-type]
         vllm_config=object(),  # type: ignore[arg-type]
         device=torch.device("cpu"),
         rank=rank,

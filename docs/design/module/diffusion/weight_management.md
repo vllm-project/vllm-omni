@@ -128,6 +128,45 @@ tensor references and cannot be serialized.
 See `tests/diffusion/weight_management/loader/test_catalog.py`,
 `test_query_api.py` and `test_manifest.py` for ownership, lookup and layout cases.
 
+## Host layout planning
+
+`host.build_layout()` combines an expected manifest with the placement
+plan's `HostRequest` before allocating weight storage. Each requested tensor
+must have a canonical name, one transfer unit and the same component in
+both inputs. Aliases refer to the canonical extent.
+
+Local files group tensors by component and dtype. Their headers record
+strides and aliases alongside the data offsets. The local layout fingerprint
+excludes capacity estimates and shard coordinates. A fingerprint alone
+cannot establish that workers hold the same weight values or can share
+memory. Unknown final shapes, finalization replacements or unsupported
+local dtypes make local storage private.
+
+For sharded units, `flatten_shard_unit()` divides each dtype group into
+equal whole-element segments, padding the last segment as needed. Host
+groups start on page boundaries. The layout reports pages touched by
+the local segment separately from cold-start, staging and transient
+requirements. A thin load writes only owned ranges and requires fixed
+tensor layouts. A full load reserves space for all segments before trimming.
+Group binding checks the planned rank and size against the process group.
+
+## Host storage
+
+`PrivateHostStorage` maps local files and exposes tensor views into them.
+`ShardHostStorage` reports tensor-relative write intervals for thin loads.
+For a full load, sealing checks the finalized layout and discards pages
+outside the owned ranges. Only pages completely outside an owned range
+can be discarded.
+
+Mappings use Linux fork protection. File descriptors held by the host
+storage layer are released in forked children. The memory report separates
+mapped bytes by storage type from the process's proportional set size
+(PSS). Summing mapped bytes across ranks can count shared pages repeatedly.
+
+These APIs leave backend selection unchanged. See
+[RFC #9876, section 4](https://github.com/vllm-project/vllm-omni/issues/9876)
+and `tests/diffusion/weight_management/host/`.
+
 ## Candidate invariants
 
 ### WM-INV-001: Explicit ownership chain
