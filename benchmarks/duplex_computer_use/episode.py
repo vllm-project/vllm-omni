@@ -138,9 +138,9 @@ class Episode:
         return EMPTY if square is None else WRONG_SQUARE
 
     def tick(self, now: float) -> None:
-        current = self._current
-        if current is not None and now >= current.deadline:
-            self._close(now, hit=False)
+        """Expire targets at their deadlines, stopping when the next instruction is needed."""
+        while (current := self._current) is not None and now >= current.deadline:
+            self._close(current.deadline, hit=False)
 
     def _close(self, at: float, *, hit: bool) -> None:
         current = self._current

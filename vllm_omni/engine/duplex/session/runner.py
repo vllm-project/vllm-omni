@@ -2628,6 +2628,7 @@ class DuplexSessionRunner:
         final: bool,
         precreate_response: bool = False,
         pcm_reservation: PcmAppendReservation | None = None,
+        prefix_reserved_bytes: int | None = None,
         operation_id: str | None = None,
         retained_committed_payload: dict[str, object] | None = None,
         silence_continuation: bool = False,
@@ -2752,18 +2753,16 @@ class DuplexSessionRunner:
         self._reset_failed_append_tail()
         remaining_us = Fraction(0)
         if clock is not None and not (silence_continuation and self._input_clock is None):
-            remaining_us = self._unit_input_us(payload, pcm_reservation, retained_committed_payload)
+            remaining_us = self._unit_input_us(
+                payload, pcm_reservation, retained_committed_payload, prefix_reserved_bytes
+            )
 
         def reserve_unit(duration: Fraction, turn: str | None) -> InputClockUnit | None:
             if clock is None:
                 return None
-            clock_unit = clock.new_unit(
+            return clock.new_unit(
                 input_us=duration, epoch=append_epoch, turn=turn, from_input=self._current_input_ack is not None
             )
-            if _is_vision_unit(payload):
-                clock_unit.modality = "vision"
-                clock_unit.request_event_id = raw_event_id if isinstance(raw_event_id, str) else None
-            return clock_unit
 
         if prefixes and attempt.still_owns_audio():
             model_state.mark_committed_audio_consume_started()
@@ -2783,9 +2782,11 @@ class DuplexSessionRunner:
             await self._launch_append(part, clock_unit=reserve_unit(duration, turn), yield_to_loop=False)
             remaining_us -= duration
             turn = None
-        return await self._launch_append(
-            attempt, clock_unit=reserve_unit(remaining_us, turn), silence_continuation=silence_continuation
-        )
+        clock_unit = reserve_unit(remaining_us, turn)
+        if clock_unit is not None and _is_vision_unit(terminal):
+            clock_unit.modality = "vision"
+            clock_unit.request_event_id = raw_event_id if isinstance(raw_event_id, str) else None
+        return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
 
     async def _launch_append(
         self,
@@ -2835,6 +2836,7 @@ class DuplexSessionRunner:
         payload: Mapping[str, object],
         pcm_reservation: PcmAppendReservation | None,
         retained_committed_payload: Mapping[str, object] | None,
+        prefix_reserved_bytes: int | None = None,
     ) -> Fraction:
         """Client input one submission consumes, in microseconds.
 
@@ -2844,10 +2846,9 @@ class DuplexSessionRunner:
         if not isinstance(sample_rate, int | float) or int(sample_rate) <= 0:
             return Fraction(0)
         model_state = self.model_state
-        if pcm_reservation is not None:
-            byte_count = pcm_reservation.byte_count - model_state.audio_buffer.joint_frame_bytes(
-                payload.get("video_frames")
-            )
+        reserved_bytes = pcm_reservation.byte_count if pcm_reservation is not None else prefix_reserved_bytes
+        if reserved_bytes is not None:
+            byte_count = reserved_bytes - model_state.audio_buffer.joint_frame_bytes(payload.get("video_frames"))
         elif isinstance(unit_pcm_bytes := payload.get("unit_pcm_bytes"), list):
             byte_count = sum(unit_pcm_bytes)
         elif retained_committed_payload is not None and model_state.committed_audio_reserved_bytes > 0:
@@ -3863,7 +3864,9 @@ class DuplexSessionRunner:
         held = getattr(self.model_state, "commit_prefix_payloads", None)
         prefix_bytes = getattr(self.model_state, "commit_prefix_reserved_bytes", None)
         while held:
-            await self._start_append(held[0], final=False)
+            await self._start_append(
+                held[0], final=False, prefix_reserved_bytes=prefix_bytes[0] if prefix_bytes else None
+            )
             if not await self._wait_for_append_tail():
                 self._emit_error(
                     "commit_aborted",

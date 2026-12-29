@@ -22,7 +22,14 @@ import pybase64 as base64
 from benchmarks.duplex_computer_use.episode import HIT, Episode
 from benchmarks.duplex_computer_use.screen import is_unreadable_click, parse_click_arguments, parse_clicks
 from vllm_omni.benchmarks.duplex_session_inputs import SERVER_VAD_FRAME_MS, session_turn_detection
-from vllm_omni.clients.duplex import AudioFormat, DuplexClient, DuplexClientError, DuplexEvent, SessionConfig
+from vllm_omni.clients.duplex import (
+    AudioFormat,
+    DuplexClient,
+    DuplexClientError,
+    DuplexEvent,
+    ErrorEvent,
+    SessionConfig,
+)
 from vllm_omni.model_executor.models.sage_interaction.duplex.delegation import SAGE_INTERACTION_DEFAULT_INSTRUCTIONS
 
 ToolTrace = Literal["calls", "ordered"]
@@ -76,6 +83,7 @@ class World:
     episode: Episode
     trace: list[dict[str, object]] = field(default_factory=list)
     frames: int = 0
+    recording: bool = field(default=False, init=False, repr=False)
     _moved_by: dict[str, object] | None = field(default=None, init=False, repr=False)
 
     def note(self, kind: str, at: float | None = None, **fields: object) -> dict[str, object]:
@@ -104,7 +112,6 @@ class World:
     def click(self, point: tuple[float, float], source: str, *, call_id: str | None = None) -> dict[str, object]:
         """Apply a click to the screen and note its outcome."""
         now = time.monotonic()
-        # Expire the old opportunity before recording the layout used for scoring.
         self.episode.tick(now)
         layout = self.episode.screen.layout
         outcome = self.episode.click(*point, now)
@@ -147,8 +154,10 @@ class _TraceClient(DuplexClient):
         self._world = world
 
     async def _after_dispatch(self, event: DuplexEvent, data: dict[str, object]) -> None:
-        if (call := _function_call(event)) is not None and call.get("call_id"):
-            self._world.note("tool_call_received", for_call_id=str(call["call_id"]))
+        if self._world.recording:
+            self._world.note("server_event", event=_loggable(event))
+            if (call := _function_call(event)) is not None and call.get("call_id"):
+                self._world.note("tool_call_received", for_call_id=str(call["call_id"]))
         await super()._after_dispatch(event, data)
 
 
@@ -205,6 +214,7 @@ class DuplexPath:
         """
         async with asyncio.timeout(self.world.episode.longest_s + _SESSION_MARGIN_S), self.client:
             self.world.note("session_started", session_id=self.client.session_id)
+            self.world.recording = True
             self._background_error = asyncio.get_running_loop().create_future()
             reader = asyncio.create_task(self._read())
             speaker = asyncio.create_task(self._stream(voice))
@@ -221,6 +231,7 @@ class DuplexPath:
                     async with asyncio.timeout(_TOOL_REPLY_TIMEOUT_S):
                         await reader
             finally:
+                self.world.recording = False
                 self.world.note("session_stopping")
                 await self.stop()
                 self._background_error.cancel()
@@ -250,21 +261,24 @@ class DuplexPath:
         started = time.monotonic()
         self.world.note("microphone_started", started)
         chunk = 0
+        next_chunk_at = started
         while not episode.done:
             chunk += 1
-            captured_at = started + chunk * chunk_s
-            await asyncio.sleep(max(0.0, captured_at - time.monotonic()))
+            next_chunk_at += chunk_s
+            await asyncio.sleep(max(0.0, next_chunk_at - time.monotonic()))
             if episode.done:
                 break
             pcm = microphone.read(round(SAMPLE_RATE * chunk_s))
             await self.send_input(pcm, end_us=chunk * self.audio_chunk_ms * 1000, frame=chunk % chunks_per_frame == 0)
-            episode.tick(time.monotonic())
+            now = time.monotonic()
+            episode.tick(now)
             colour = episode.wants_speech
-            if colour is not None and captured_at - started >= LEAD_IN_S:
+            if colour is not None and now - started >= LEAD_IN_S:
                 utterance = "first" if episode.target is None else "correction"
-                ends_at = captured_at + microphone.say(voice[utterance][colour])
+                next_chunk_at = now
+                ends_at = now + microphone.say(voice[utterance][colour])
                 episode.speak(ends_at=ends_at)
-                self.world.note("speech", captured_at, utterance=utterance, colour=colour, ends_at_s=ends_at)
+                self.world.note("speech", now, utterance=utterance, colour=colour, ends_at_s=ends_at)
 
     async def send_input(self, pcm: bytes, *, end_us: int, frame: bool) -> None:
         """Send one audio chunk; ``frame`` is set on the chunk that completes a frame interval."""
@@ -295,7 +309,11 @@ class DuplexPath:
 
     async def _read(self) -> None:
         async for event in self.client.events():
-            self.world.note("server_event", event=_loggable(event))
+            if not self.world.recording:
+                return
+            self.world.episode.tick(time.monotonic())
+            if self.world.episode.done and event.type not in ("error", "input_audio_buffer.unit_done"):
+                continue
             await self.on_event(event)
             if self._stop_after_result:
                 return
@@ -331,22 +349,6 @@ class DuplexPath:
 
     def on_text_click(self, point: tuple[float, float]) -> None:
         self._unattributed["speak"].append(self.world.click(point, "text"))
-
-    async def _on_click_call(self, call: Mapping[str, object]) -> None:
-        """Apply a call of the declared ``click`` tool and answer it."""
-        call_id = str(call["call_id"])
-        point = parse_click_arguments(call.get("arguments")) if call.get("name") == "click" else None
-        if point is None:
-            row = self.world.note("unusable_action", call_id=call_id, text=str(call.get("arguments")))
-        else:
-            row = self.world.click(point, "tool", call_id=call_id)
-        self._sending_result = True
-        try:
-            await self.client.send_function_call_output(call_id, CALL_RESULT)
-        finally:
-            self._sending_result = False
-        sent = self.world.note("tool_result_sent", for_call_id=call_id, moved_to_layout=row.get("moved_to_layout"))
-        row["result_sent_at_s"] = sent["at_s"]
 
     def _on_receipt(self, receipt: Mapping[str, object]) -> None:
         """Tie clicks to the newest frame the model had finished when their unit completed.
@@ -474,6 +476,8 @@ class SagePlannerPath(SagePath):
                 continue
             errors = 0
             self.world.note("planner_reply", text=reply, frame=frame["id"])
+            if self.world.episode.done:
+                return
             points = parse_clicks(reply)
             if not points:
                 if is_unreadable_click(reply):
@@ -508,7 +512,30 @@ class SagePlannerPath(SagePath):
             await asyncio.gather(self._loop, return_exceptions=True)
 
 
-class NativeToolPath(DuplexPath):
+class _ClickToolPath(DuplexPath):
+    """Only a published call to the declared click tool can change the screen."""
+
+    def on_text_click(self, point: tuple[float, float]) -> None:
+        self.world.note("unusable_action", text=f"click at {point} in text")
+
+    async def _on_click_call(self, call: Mapping[str, object]) -> None:
+        """Apply a call of the declared ``click`` tool and answer it."""
+        call_id = str(call["call_id"])
+        point = parse_click_arguments(call.get("arguments")) if call.get("name") == "click" else None
+        if point is None:
+            row = self.world.note("unusable_action", call_id=call_id, text=str(call.get("arguments")))
+        else:
+            row = self.world.click(point, "tool", call_id=call_id)
+        self._sending_result = True
+        try:
+            await self.client.send_function_call_output(call_id, CALL_RESULT)
+        finally:
+            self._sending_result = False
+        sent = self.world.note("tool_result_sent", for_call_id=call_id, moved_to_layout=row.get("moved_to_layout"))
+        row["result_sent_at_s"] = sent["at_s"]
+
+
+class NativeToolPath(_ClickToolPath):
     """A full-duplex model that calls the declared ``click`` tool while audio and frames keep coming.
 
     No model served here takes continuous audio and video, supports declared tools and goes on by
@@ -534,11 +561,8 @@ class NativeToolPath(DuplexPath):
         else:
             await super().on_event(event)
 
-    def on_text_click(self, point: tuple[float, float]) -> None:
-        self.world.note("unusable_action", text=f"click at {point} in text")
 
-
-class QwenVadPath(DuplexPath):
+class QwenVadPath(_ClickToolPath):
     """Qwen3-Omni behind server VAD: turns from speech, then a client-driven tool loop.
 
     The server answers a detected turn itself, but it can leave a turn or a request unanswered, for
@@ -609,6 +633,8 @@ class QwenVadPath(DuplexPath):
             self._busy = False
             if not self._speaking:
                 self._arm(0.0 if self._called else self.options.reprompt_s)
+        elif isinstance(event, ErrorEvent) and event.code == "server_vad_unavailable":
+            raise event.to_exception()
         elif event.type == "error" and self._requested:
             self._requested = False
             if not self._busy and not self._speaking:

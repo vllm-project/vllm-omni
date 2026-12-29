@@ -46,6 +46,9 @@ python -m benchmarks.duplex_computer_use run --path oracle --output-dir results/
 python -m benchmarks.duplex_computer_use run --path random --output-dir results/random
 ```
 
+Both `--timeout-s` and `--click-interval-s` take a finite, positive number of seconds. The simulated screen
+moves at each timeout, even if the next scheduled click is several seconds away.
+
 Then serve a model and run its path. `espeak-ng` makes the recordings; use the same `--voice-dir` for every path.
 You can put your own WAV files there. `result.json` records the checksum of each recording, and its text if this tool
 made it.
@@ -96,8 +99,9 @@ Put several results in one table:
 python -m benchmarks.duplex_computer_use report results/*/result.json
 ```
 
-Each output directory holds `result.json`, `result.md` and one JSON file per trial with every frame, click and server
-event.
+Every run writes `result.json` and `result.md`. Runs against a server also write a JSON trace per trial with
+frame metadata, clicks and server events. If the server reports `server_vad_unavailable` during a `qwen-vad`
+trial, the trial fails. The command exits with status 1 if any scored trial fails.
 
 ### Click tool trace
 
@@ -121,7 +125,13 @@ For paired 1 FPS, if the server trace records its unit sequence alongside the em
 receipts by `(session_id, audio_end_us)`. Leave missing or ambiguous keys unmatched. Do not zip the logs by
 position. For standalone vision receipts use `request_event_id` within the session instead. A failed handshake
 has no start row, and a missing server ID stays null.
-A published click tool call produces a local `click` row (with layout and outcome), or an
+Between `session_started` and `session_stopping`, the benchmark records `server_event`
+at client dispatch. This includes events queued while the last tool result is in flight.
+Calls arriving after the final target closes, or still queued at that point, remain in
+the trace without triggering another action or reply. The `calls` counter counts
+calls processed by the handler.
+
+A processed click tool call produces a local `click` row (with layout and outcome), or an
 `unusable_action` row for an unsupported call or unreadable coordinates. Both get the same
 neutral string `ok`. The row gains `result_sent_at_s` only after the client send returns.
 All times use the client monotonic clock, not a server acknowledgement.
@@ -157,9 +167,9 @@ Use the number of silent targets as the denominator, including missed opportunit
 - **Click outcomes**: `stale_position` is where the target was before the last move, `old_target` is the first square
   after the correction, `wrong_square` and `empty` are the rest. The screen ignores clicks made while the user is
   still speaking, right or wrong: they are listed but not scored.
-- **Unusable replies** are clicks that name numbers but not in the requested format, calls whose arguments hold no
-  click, and clicks that `sage` or `native-tools` puts in its speech or text. They are not applied to
-  the screen. A target with neither a click nor an unusable reply is one the model did not act on.
+- **Unusable replies** include malformed clicks, calls whose arguments hold no click, and clicks in speech or
+  text from `sage`, `native-tools` or `qwen-vad`. Only published tool calls can move the screen on these paths.
+  A target with neither a click nor an unusable reply is one the model did not act on.
 - **Re-prompts** count how often the client had to ask Qwen again after an answer without a call.
 - Qwen gets a new screenshot when the screen has changed and before each request. All screenshots of a trial stay in
   its context, up to the server's limit of 200.

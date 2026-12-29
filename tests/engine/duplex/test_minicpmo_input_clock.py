@@ -614,6 +614,41 @@ async def test_wall_clock_receipts_cover_standalone_vision_units_and_request_eve
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("samples", "frames", "prefix_end_us"),
+    [(4000, (), 250_000), (8000, (), 500_000), (12000, (), 750_000), (8000, ("joint-frame",), 500_000)],
+)
+async def test_wall_clock_receipts_exclude_held_prefix_padding(
+    samples: int, frames: tuple[str, ...], prefix_end_us: int
+) -> None:
+    h = await open_harness(auto_response=False, extra_body={"unit_receipts": True}, stage_count=3)
+    try:
+        first = replace(append_audio(samples=samples), video_frames=frames)
+        await h.run(first)
+        await h.run(commands.Commit(create_response=False))
+        await h.run(
+            commands.AppendAudio(event_id="cam", format="pcm_f32le", sample_rate_hz=16000, video_frames=("frame",))
+        )
+        await h.run(append_audio(samples=8000))
+        await h.run(commands.Commit(create_response=True))
+
+        prefix = h.port.submissions[0].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert base64.b64decode(prefix["audio"]) == first.audio.ljust(16_000 * 4, b"\x00")
+        request_id = h.stage0_request_id()
+        for _ in range(3):
+            await h.deliver_and_settle(listen_output(request_id), stage_id=0, segment_finished=True)
+        receipts = [e.to_realtime() for e in h.events if e.type == "input_audio_buffer.unit_done"]
+        assert [(r.get("modality"), r.get("request_event_id"), r["audio_end_us"]) for r in receipts] == [
+            (None, None, prefix_end_us),
+            ("vision", "cam", prefix_end_us),
+            (None, None, prefix_end_us + 500_000),
+        ]
+        assert h.session.pending_input_bytes == 0
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_moved_retained_commit_releases_its_bytes_with_its_prefix() -> None:
     h = await open_harness(auto_response=False, stage_count=3)
     try:
