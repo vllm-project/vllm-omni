@@ -126,6 +126,10 @@ copied hardware/dtype/head-size allowlist.
 `FA4SparseAdapter.prepare()` loads the dependency but intentionally defers tile
 compatibility to `execute()` with actual Q/K/V. An incompatible block size
 therefore raises during the first request preparation, before support is recorded.
+For `flash-attn-4` releases earlier than `4.0.0b42`, `FA4SparseAdapter.prepare()`
+rejects SM 8.x and SM 12.x CUDA devices before kernel execution because those
+releases route both architectures through `FlashAttentionForwardSm80`, which
+ignores `block_sparse_tensors` and computes dense attention instead.
 The shipped 64×64 recipes target Hopper; use explicit 256×128 blocks for the
 validated Blackwell path. Construction alone does not establish tile support.
 FA4 execution `ValueError`s include the requested block size and ask the user to
@@ -197,10 +201,14 @@ layerwise offloader and its separate weight-transfer policies. With the current 
 layerwise offloader, MiniMax streams its DiT blocks and keeps the token refiner
 resident on the device.
 
-Run the validation on two Hopper GPUs with FA4 `4.0.0b33`:
+Ready retains the resident Cosmos3 static sparse case on two Hopper GPUs.
+The other two-rank FA4 cases have the `local_model` mark. The two L4 tests
+exercise FlashInfer FA2 and do not qualify the Hopper FA4 kernels.
+
+Run the complete static sparse suite on two Hopper GPUs with FA4 `4.0.0b33`.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 python -m pytest -v \
+CUDA_VISIBLE_DEVICES=0,1 python -m pytest -v -m "H100 and cards_2" \
   tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py \
   tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py
 ```

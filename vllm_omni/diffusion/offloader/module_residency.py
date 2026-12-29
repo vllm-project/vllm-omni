@@ -468,6 +468,7 @@ class PinnedModuleStager:
         copy_stream: Any | None = None,
         cache_retention: BoundedAllocatorCache | None = None,
         retain_device_storage: bool = False,
+        fallback_to_pageable: bool = False,
         _prepared_groups: list[_StorageGroup] | None = None,
     ) -> None:
         modules = (module,) if isinstance(module, nn.Module) else tuple(module)
@@ -480,11 +481,13 @@ class PinnedModuleStager:
         self.cache_retention = cache_retention
         self.retain_device_storage = retain_device_storage
         self.loaded = False
+        self._offload_pending = False
         if _prepared_groups is None:
             _prepared_groups = self._snapshot_groups(
                 modules,
                 pin_memory=pin_memory,
                 pack_pinned=pin_memory and current_omni_platform.is_rocm(),
+                fallback_to_pageable=fallback_to_pageable,
             )
         self._groups = _prepared_groups
         self._device_storages: list[torch.Tensor] = []
@@ -520,6 +523,7 @@ class PinnedModuleStager:
         *,
         pin_memory: bool,
         pack_pinned: bool = False,
+        fallback_to_pageable: bool = False,
     ) -> list[_StorageGroup]:
         source_groups = _collect_source_groups(modules)
         try:
@@ -528,15 +532,14 @@ class PinnedModuleStager:
                 pin_memory=pin_memory,
                 pack_pinned=pack_pinned,
                 non_blocking=pack_pinned,
+                optional_pinning=fallback_to_pageable,
             )
+        except _PinnedMasterAllocationError:
+            logger.warning("Cannot pin CPU weights; using pageable masters for this stager.")
+            pin_memory = False
         except _PinnedSlabAllocationError:
             logger.debug("Packed pinned-host allocation failed; using separate pinned masters", exc_info=True)
-            return _copy_groups_to_cpu(
-                source_groups,
-                pin_memory=pin_memory,
-                pack_pinned=False,
-                non_blocking=False,
-            )
+        return _copy_groups_to_cpu(source_groups, pin_memory=pin_memory, pack_pinned=False, non_blocking=False)
 
     @staticmethod
     def _view(backing: torch.Tensor, binding: _TensorBinding) -> torch.Tensor:
@@ -592,6 +595,8 @@ class PinnedModuleStager:
         self._release_cache(force=True)
 
     def load(self) -> None:
+        if self._offload_pending:
+            self.offload(force_cache_release=True)
         if self.loaded:
             return
         if self._device_storages:
@@ -615,24 +620,18 @@ class PinnedModuleStager:
             self._cleanup_failed_load()
             raise
 
-    def offload(self) -> None:
+    def offload(self, *, force_cache_release: bool = False) -> None:
         if not self.loaded:
             return
 
-        # The module has completed on the compute stream. Synchronize once at
-        # the stage boundary, then discard device storage without any D2H copy.
-        try:
-            current_omni_platform.synchronize()
-            self._restore_masters()
-        except BaseException:
-            self._device_storages.clear()
-            self.loaded = False
-            self._release_cache(force=True)
-            raise
+        self._offload_pending = True
+        current_omni_platform.synchronize()
+        self._restore_masters()
+        self._offload_pending = False
         if not self.retain_device_storage:
             self._device_storages.clear()
         self.loaded = False
-        self._release_cache()
+        self._release_cache(force=force_cache_release)
 
 
 __all__ = ["BoundedAllocatorCache", "PinnedModuleStager"]

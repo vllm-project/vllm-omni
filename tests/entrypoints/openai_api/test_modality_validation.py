@@ -16,6 +16,7 @@ import pytest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.renderers.params import ChatParams
+from vllm.renderers.types import ChatTemplateConfig
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -39,15 +40,19 @@ def _make_serving_chat(output_modalities: list[str], stage_configs=None):
 
     renderer = MagicMock()
     renderer.get_tokenizer.return_value = MagicMock()
+    # Upstream moved the startup chat-template settings onto the renderer's
+    # ChatTemplateConfig; OmniOpenAIServingChat reads them back from there.
+    renderer.chat_template_config = ChatTemplateConfig(
+        chat_template=None,
+        chat_template_content_format="auto",
+        trust_request_chat_template=True,
+    )
     instance.renderer = renderer
     instance.online_renderer = MagicMock()
     instance.online_renderer.validate_chat_template.return_value = None
 
     instance.parser_cls = None
     instance.use_harmony = False
-    instance.trust_request_chat_template = True
-    instance.chat_template = None
-    instance.chat_template_content_format = "auto"
     instance.default_chat_template_kwargs = {}
     instance.enable_auto_tools = False
     instance.exclude_tools_when_tool_choice_none = False
@@ -119,6 +124,13 @@ async def _preprocess_chat(mocker, request_modalities, client_template_modalitie
     renderer.tokenizer = None
     renderer.get_tokenizer.return_value = mocker.Mock()
     renderer.render_chat_async = mocker.AsyncMock(return_value=([[]], [{}]))
+    # Upstream resolves startup defaults (template, content format, default
+    # template kwargs) inside BaseRenderer.resolve_chat_params; mirror the
+    # no-config branch so the stub returns real ChatParams.
+    renderer.resolve_chat_params = lambda params, **kwargs: params.with_defaults(
+        kwargs.get("template_kwargs"),
+        default_mm_processor_kwargs=kwargs.get("mm_processor_kwargs"),
+    )
     renderer.render_chat.return_value = ([[]], [{}])
     serving.model_config.stage_connector_config = {"extra": {"inline_short_text": inline}}
 

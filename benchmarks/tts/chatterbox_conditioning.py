@@ -33,12 +33,12 @@ def main():
     parser.add_argument("model", type=Path, help="Local checkpoint snapshot directory")
     parser.add_argument("reference", type=Path, help="Actual speech recording, at least five seconds")
     parser.add_argument("output", type=Path)
-    parser.add_argument("variant", nargs="?", choices=("turbo", "original"))
+    parser.add_argument("variant", nargs="?", choices=("original",))
     parser.add_argument("--device", default="cpu", help="Explicit conditioning device, e.g. cuda:0")
     args = parser.parse_args()
     if not args.model.is_dir():
         parser.error("model must be a local snapshot directory")
-    variant = args.variant or ("turbo" if "turbo" in str(args.model).lower() else "original")
+    variant = args.variant or "original"
     wav, rate = sf.read(args.reference, dtype="float32", always_2d=True)
     source = torch.from_numpy(wav).mean(dim=1)
     if len(source) < rate * 5 or not torch.isfinite(source).all() or not torch.any(source):

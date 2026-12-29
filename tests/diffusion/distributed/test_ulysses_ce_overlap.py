@@ -25,10 +25,15 @@ pytestmark = [pytest.mark.local_model, *hardware_marks(res={"cuda": "H100"}, num
 
 def _attention(q, k, v):
     # One head per call, so results do not depend on how many heads a call groups.
-    heads = [
-        F.scaled_dot_product_attention(*(x[:, :, h : h + 1].transpose(1, 2) for x in (q, k, v))).transpose(1, 2)
-        for h in range(q.shape[2])
-    ]
+    heads = []
+    for h in range(q.shape[2]):
+        g = h // (q.shape[2] // k.shape[2])
+        out = F.scaled_dot_product_attention(
+            q[:, :, h : h + 1].transpose(1, 2),
+            k[:, :, g : g + 1].transpose(1, 2),
+            v[:, :, g : g + 1].transpose(1, 2),
+        )
+        heads.append(out.transpose(1, 2))
     return torch.cat(heads, dim=2)
 
 
@@ -48,17 +53,30 @@ def _worker(rank, init_method, world_size=2):
         with torch.inference_mode():
             # MiniMax-H3's head layout (56 heads of 128) scaled down in sequence length. Mixed shapes share one
             # grow-only runner: smaller shapes reuse it, a longer sequence or more chunks grow it.
-            shapes = ((384, 56, 1), (384, 56, 2), (384, 56, 7), (256, 56, 7), (384, 16, 4), (512, 56, 2))
-            for seq, heads, chunks in shapes:
+            shapes = (
+                (384, 56, 56, 1),
+                (384, 56, 56, 2),
+                (384, 56, 56, 7),
+                (256, 56, 56, 7),
+                (384, 16, 16, 4),
+                (384, 16, 2, 4),
+                (384, 16, 4, 4),
+                (384, 16, 8, 2),
+                (512, 56, 56, 2),
+            )
+            for seq, heads, kv_heads, chunks in shapes:
                 for step in range(3):
-                    q, k, v = (torch.randn(1, seq, heads, 128, device=device, dtype=torch.bfloat16) for _ in range(3))
+                    q, k, v = (
+                        torch.randn(1, seq, h, 128, device=device, dtype=torch.bfloat16)
+                        for h in (heads, kv_heads, kv_heads)
+                    )
                     gq, gk, gv, _, ctx = strategy.pre_attention(q, k, v, None)
                     expected = strategy.post_attention(_attention(gq, gk, gv), ctx).clone()
                     actual = ulysses_ce_overlap.run_ulysses_ce_overlap(
                         group.ulysses_group, q, k, v, _attention, chunks=chunks
                     )
                     torch.testing.assert_close(
-                        actual, expected, rtol=0, atol=0, msg=lambda m: f"{seq=} {heads=} {chunks=}: {m}"
+                        actual, expected, rtol=0, atol=0, msg=lambda m: f"{seq=} {heads=} {kv_heads=} {chunks=}: {m}"
                     )
                     checks += 1
             assert len(ulysses_ce_overlap._RUNNERS) == 1
