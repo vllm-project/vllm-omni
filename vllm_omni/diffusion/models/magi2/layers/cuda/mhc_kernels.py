@@ -34,6 +34,56 @@ _HAS_PRECISE_EXP = _tl_libdevice is not None and hasattr(_tl_libdevice, "exp")
 
 _SINKHORN_BLOCK = 64
 _MIX_BLOCK_C = 2048
+_PROJ_BLOCK_M = 64
+_PROJ_BLOCK_M_SMALL = 32
+_PROJ_BLOCK_K = 64
+_MAX_PROJ_OUT_DIM = 64
+
+
+@triton.jit
+def _mean_square_project_kernel(
+    s_ptr,
+    w_ptr,
+    mean_ptr,
+    logits_ptr,
+    rows,
+    width,
+    out_dim,
+    stride_st,
+    stride_wn,
+    stride_lt,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N).to(tl.int64)
+    mask_m = offs_m < rows
+    mask_n = offs_n < out_dim
+    acc_sq = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc_l = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, width, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < width
+        x = tl.load(
+            s_ptr + offs_m[:, None] * stride_st + offs_k[None, :],
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc_sq += tl.sum(x * x, axis=1)
+        w_t = tl.load(
+            w_ptr + offs_n[None, :] * stride_wn + offs_k[:, None],
+            mask=mask_k[:, None] & mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc_l = tl.dot(x, w_t, acc_l, input_precision="ieee")
+    tl.store(mean_ptr + offs_m, acc_sq / width, mask=mask_m)
+    tl.store(
+        logits_ptr + offs_m[:, None] * stride_lt + offs_n[None, :],
+        acc_l,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
 
 
 @triton.jit
@@ -244,4 +294,73 @@ def mhc_post_mix(s: torch.Tensor, branch: torch.Tensor, h_post: torch.Tensor, h_
     return out
 
 
-__all__ = ["mhc_kernels_supported", "mhc_mean_square", "mhc_post_mix", "mhc_pre_mix", "mhc_sinkhorn"]
+def mhc_mean_square_project(
+    s: torch.Tensor,
+    weight: torch.Tensor,
+    num_modality: int = 1,
+    sizes: list[int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute row mean-squares and FP32 projection logits in one BF16 stream pass."""
+
+    if (
+        not HAS_TRITON
+        or not s.is_cuda
+        or s.dtype != torch.bfloat16
+        or s.ndim != 3
+        or not s.is_contiguous()
+        or num_modality <= 0
+        or weight.device != s.device
+        or weight.dtype != torch.float32
+        or weight.ndim != 2
+    ):
+        raise ValueError("unsupported MAGI-2 mHC fused projection inputs")
+    rows, width = s.shape[0], s.shape[1] * s.shape[2]
+    if width <= 0 or weight.shape[1] != width or weight.shape[0] % num_modality != 0:
+        raise ValueError("unsupported MAGI-2 mHC fused projection shape")
+    out_dim = weight.shape[0] // num_modality
+    if not 0 < out_dim <= _MAX_PROJ_OUT_DIM:
+        raise ValueError(f"unsupported MAGI-2 mHC projection out_dim={out_dim}")
+    seg_sizes = [rows] if num_modality == 1 else list(sizes or ())
+    if len(seg_sizes) != num_modality or any(seg < 0 for seg in seg_sizes) or sum(seg_sizes) != rows:
+        raise ValueError("modality slice sizes must be non-negative and sum to row count")
+    mean = torch.empty((rows,), dtype=torch.float32, device=s.device)
+    logits = torch.empty((rows, out_dim), dtype=torch.float32, device=s.device)
+    if not rows:
+        return mean, logits
+    flat = s.view(rows, width)
+    w_grouped = weight.contiguous().view(num_modality, out_dim, width)
+    block_n = max(16, triton.next_power_of_2(out_dim))
+    start = 0
+    for mod_idx, seg_len in enumerate(seg_sizes):
+        if seg_len:
+            w_m = w_grouped[mod_idx]
+            block_m = _PROJ_BLOCK_M_SMALL if seg_len < 8192 else _PROJ_BLOCK_M
+            _mean_square_project_kernel[(triton.cdiv(seg_len, block_m),)](
+                flat[start : start + seg_len],
+                w_m,
+                mean[start : start + seg_len],
+                logits[start : start + seg_len],
+                seg_len,
+                width,
+                out_dim,
+                flat.stride(0),
+                w_m.stride(0),
+                logits.stride(0),
+                BLOCK_M=block_m,
+                BLOCK_K=_PROJ_BLOCK_K,
+                BLOCK_N=block_n,
+                num_warps=4,
+                num_stages=3,
+            )
+            start += seg_len
+    return mean, logits
+
+
+__all__ = [
+    "mhc_kernels_supported",
+    "mhc_mean_square",
+    "mhc_mean_square_project",
+    "mhc_post_mix",
+    "mhc_pre_mix",
+    "mhc_sinkhorn",
+]

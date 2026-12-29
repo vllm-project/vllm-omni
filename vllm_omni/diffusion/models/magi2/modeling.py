@@ -1298,7 +1298,12 @@ class Magi2HyperConnection(nn.Module):
 
         fused = _use_mhc_kernels(s)
         if fused:
-            from .layers.cuda.mhc_kernels import mhc_mean_square, mhc_pre_mix, mhc_sinkhorn
+            from .layers.cuda.mhc_kernels import (
+                mhc_mean_square,
+                mhc_mean_square_project,
+                mhc_pre_mix,
+                mhc_sinkhorn,
+            )
 
             # The norm is one scale per row: apply it to the logits, not to the streams.
             projected = None
@@ -1306,6 +1311,13 @@ class Magi2HyperConnection(nn.Module):
                 from .layers.musa.mhc import mhc_project
 
                 projected = mhc_project(s, self.proj)
+            elif (
+                s.device.type == "cuda"
+                and self.proj.tp_group.world_size == 1
+                and self.proj.weight.dtype == torch.float32
+                and 0 < self.proj.weight.shape[0] // self.proj.num_modality <= 64
+            ):
+                projected = mhc_mean_square_project(s, self.proj.weight, self.proj.num_modality, ctx.sizes)
             if projected is None:
                 projection_input = torch.empty_like(s.flatten(1), dtype=torch.float32)
                 mean = mhc_mean_square(s, cast_out=projection_input)

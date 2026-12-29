@@ -443,7 +443,7 @@ def test_fused_kernels_keep_the_model_output_and_deterministic_mode_keeps_the_re
 
         for name in ("rms_norm_rows", "norm_permute_rope", "scale_rows", "swiglu7_rows"):
             track(row_kernels, name)
-        for name in ("mhc_mean_square", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"):
+        for name in ("mhc_mean_square_project", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"):
             track(mhc_kernels, name)
         fused = model(*args, valid)
         assert torch.equal(fused, model(*args, valid))
@@ -461,7 +461,7 @@ def test_fused_kernels_keep_the_model_output_and_deterministic_mode_keeps_the_re
         "norm_permute_rope",
         "scale_rows",
         "swiglu7_rows",
-        "mhc_mean_square",
+        "mhc_mean_square_project",
         "mhc_sinkhorn",
         "mhc_pre_mix",
         "mhc_post_mix",
@@ -705,3 +705,64 @@ def test_fp8_routed_kernels_accept_narrow_uint8_and_int8_ids():
         out = routed_experts(x, probs, idx, w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
         ref = routed_experts(x, probs, idx.to(torch.int64), w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
         torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@pytest.mark.parametrize(
+    ("rows", "num_modality", "sizes"),
+    [
+        (0, 1, [0]),
+        (131, 1, [131]),
+        (131, 3, [0, 65, 66]),
+        (301, 3, [100, 101, 100]),
+    ],
+)
+@torch.inference_mode()
+def test_mhc_mean_square_project_matches_reference(rows, num_modality, sizes):
+    s = _bf16(rows, 4, 6144, seed=11)
+    weight = _fp32(num_modality * 24, 4 * 6144, seed=12) * 0.006
+    mean, logits = mhc_kernels.mhc_mean_square_project(s, weight, num_modality, sizes)
+    assert mean.shape == (rows,) and mean.dtype == torch.float32
+    assert logits.shape == (rows, 24) and logits.dtype == torch.float32
+    if rows == 0:
+        return
+    exact_mean = s.double().pow(2).flatten(1).mean(-1)
+    w_grouped = weight.double().view(num_modality, 24, -1)
+    s_double = s.double().flatten(1)
+    exact_logits = torch.cat(
+        [part @ w_grouped[idx].t() for idx, part in enumerate(s_double.split(sizes)) if part.shape[0]],
+        dim=0,
+    )
+    torch.testing.assert_close(mean.double(), exact_mean, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(logits.double(), exact_logits, rtol=1e-4, atol=1e-4)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@torch.inference_mode()
+def test_mhc_mean_square_project_rejects_invalid_inputs():
+    s = _bf16(8, 4, 6144, seed=15)
+    w = _fp32(24, 4 * 6144, seed=16)
+    with pytest.raises(ValueError, match="unsupported"):
+        mhc_kernels.mhc_mean_square_project(s.flatten(1), w, 1, [8])
+    with pytest.raises(ValueError, match="unsupported"):
+        mhc_kernels.mhc_mean_square_project(s, w, 0, [])
+    with pytest.raises(ValueError, match="out_dim"):
+        mhc_kernels.mhc_mean_square_project(s, _fp32(80, 4 * 6144, seed=17), 1, [8])
+    with pytest.raises(ValueError, match="non-negative"):
+        mhc_kernels.mhc_mean_square_project(s, _fp32(72, 4 * 6144, seed=18), 3, [10, -2, 0])
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@torch.inference_mode()
+def test_mhc_mean_square_project_bounds_memory():
+    rows = 16384
+    s = _bf16(rows, 4, 6144, seed=13)
+    weight = _fp32(24, 4 * 6144, seed=14) * 0.006
+    torch.accelerator.synchronize()
+    base_mem = torch.accelerator.memory_allocated()
+    torch.accelerator.reset_peak_memory_stats()
+    mean, logits = mhc_kernels.mhc_mean_square_project(s, weight, 1, [rows])
+    torch.accelerator.synchronize()
+    peak_delta = torch.accelerator.max_memory_allocated() - base_mem
+    assert mean.shape == (rows,) and logits.shape == (rows, 24)
+    assert peak_delta < (64 << 20)
