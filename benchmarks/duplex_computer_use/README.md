@@ -51,7 +51,7 @@ moves at each timeout, even if the next scheduled click is several seconds away.
 
 Then serve a model and run its path. `espeak-ng` makes the recordings; use the same `--voice-dir` for every path.
 You can put your own WAV files there. `result.json` records the checksum of each recording, and its text if this tool
-made it.
+made it. Replace the quoted placeholders in the `--note` arguments with the values for your run.
 
 ```bash
 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
@@ -59,7 +59,7 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
 
 python -m benchmarks.duplex_computer_use run --path minicpmo --model openbmb/MiniCPM-o-4_5 \
   --voice-dir results/voice --output-dir results/minicpmo \
-  --note revision=<checkpoint commit> --note vllm_omni=<commit> --note card="<GPU>" --note deploy=<file>
+  --note revision="<checkpoint commit>" --note vllm_omni="<commit>" --note card="<GPU>" --note deploy="<file>"
 ```
 
 | Path | Deploy file | Extra arguments |
@@ -75,8 +75,10 @@ python -m benchmarks.duplex_computer_use report results/*/result.json
 ```
 
 Every run writes `result.json` and `result.md`. Runs against a server also write a JSON trace per trial with
-frame metadata, clicks and server events. If the server reports `server_vad_unavailable` during a `qwen-vad`
-trial, the trial fails. The command exits with status 1 if any scored trial fails.
+frame metadata, clicks and server events. When the last target closes, the client stops taking actions and
+allows up to five seconds for an outstanding tool reply to finish. A failed or stalled reply fails the trial.
+If the server reports `server_vad_unavailable` during a `qwen-vad` trial, even during the last reply, the trial
+fails. The command exits with status 1 if any scored trial fails.
 
 ## Reading the numbers
 
@@ -103,6 +105,8 @@ trial, the trial fails. The command exits with status 1 if any scored trial fail
 
 With unit receipts the client can name the last frame the model had finished in the unit that clicked. A receipt shows
 that the unit finished, not that this frame caused the click. If a click spans two units, it gets the later frame.
+The client leaves a click's frame unknown if the matching receipt would point to a frame captured after the click,
+or if Sage delegates again before the previous delegate's receipt arrives.
 
 | Path | Frame of a click |
 | --- | --- |
