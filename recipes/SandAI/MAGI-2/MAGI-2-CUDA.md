@@ -102,7 +102,7 @@ We tested only Dense on B300.
 | B300 (Dense only) | 34.34 | 35.08 | 57.11 |
 
 We ran each example once after a one-step warmup on eight GPUs using
-**MAGI-2-Dev**. Each request used 1280×720, 25 fps, 16 steps and seed 42.
+[`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2). Each request used 1280×720, 25 fps, 16 steps and seed 42.
 The times include generating and saving the MP4. They exclude server
 startup, warmup and download time.
 
