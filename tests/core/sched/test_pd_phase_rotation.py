@@ -388,7 +388,7 @@ def test_split_prefill_decode_accounts_for_pad_spec_decode_on_one_token_resume()
     assert s.schedule().num_scheduled_tokens == {"resumed": 8}
 
 
-@pytest.mark.parametrize("limit", [1, 4])
+@pytest.mark.parametrize("limit", [1, 2, 4])
 def test_prefill_admission_limit_keeps_live_streams_and_restores_capacity(limit):
     s = _rotation_scheduler(max_num_seqs=8, model_arch="MiniCPMO55OmniForConditionalGeneration")
     s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = limit
