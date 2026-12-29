@@ -236,6 +236,11 @@ class OpenAIFullDuplexConnection:
 
         self._connected = True
         self._response_task: asyncio.Task | None = None
+        # A closing turn's events must finish before a replacement response
+        # starts (see _cancel_active_response); a send stuck on a client
+        # that stopped reading bounds how long the dispatcher waits for
+        # them, so the receive loop is never blocked indefinitely.
+        self._closing_drain_timeout: float = 60.0
         # #11074: transcription-mode sessions replace responses with
         # per-turn ASR; the committed audio is the only model input.
         self._transcription_mode = False
@@ -1256,7 +1261,27 @@ class OpenAIFullDuplexConnection:
 
         if had_active_response:
             if s.active_response is not None:
-                await self._cancel_active_response()
+                if not await self._cancel_active_response():
+                    # The previous turn's closing events are stuck (a client
+                    # that stopped reading): starting now would build the new
+                    # prompt before the finished turn is committed, so reject
+                    # without touching the closing task. The receive loop keeps
+                    # reading, so a queued disconnect still reaches _cleanup,
+                    # whose teardown cancels the stuck send. The error itself
+                    # must not be awaited inline -- it would block on the same
+                    # stuck send -- so it is delivered from a task.
+                    async def _tell_client_still_finishing() -> None:
+                        try:
+                            await self._send_error(
+                                "The previous response is still finishing; retry the request once it completes",
+                                "server_error",
+                                event_id=event.event_id,
+                            )
+                        except Exception:
+                            logger.debug("[realtime] could not deliver still-finishing error", exc_info=True)
+
+                    asyncio.create_task(_tell_client_still_finishing())
+                    return
             try:
                 preflight_items = await self._truncate_prompt_items(response)
             except VLLMValidationError as exc:
@@ -2031,10 +2056,17 @@ class OpenAIFullDuplexConnection:
             return
         await self._cancel_active_response()
 
-    async def _cancel_active_response(self) -> None:
+    async def _cancel_active_response(self) -> bool:
+        """Tear down the active response, or wait out its closing phase.
+
+        Returns False only when the closing events did not finish within
+        ``_closing_drain_timeout`` (a send stuck on a client that stopped
+        reading): the finished turn is not committed yet, so a replacement
+        response must not start on top of it.
+        """
         active = self.session.active_response
         if active is None:
-            return
+            return True
         if active.closing and self._connected:
             # Generation already finished and only the closing events are
             # being sent (#12880): cancelling now would tear the finished
@@ -2053,13 +2085,21 @@ class OpenAIFullDuplexConnection:
             task = self._response_task
             if task is not None and not task.done() and task is not asyncio.current_task():
                 try:
-                    await asyncio.shield(task)
+                    # Bound the wait: handle_connection awaits each dispatch
+                    # before reading again, so an unbounded wait here would
+                    # also keep a queued disconnect from ever being
+                    # processed. On timeout, leave the closing task alone
+                    # (the finished turn must not be torn out) and report
+                    # that it is not committed yet.
+                    await asyncio.wait_for(asyncio.shield(task), timeout=self._closing_drain_timeout)
+                except asyncio.TimeoutError:
+                    return False
                 except Exception:
                     # _run_response already logged its own failure; a
                     # failed closing task must not take the new response
                     # down with it.
                     pass
-            return
+            return True
         self._response_cancel_event.set()
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
         # the request, but never pushes a completion sentinel through the
@@ -2078,6 +2118,7 @@ class OpenAIFullDuplexConnection:
                 await self._response_task
             except asyncio.CancelledError:
                 pass
+        return True
 
     async def _cancel_active_transcription(self) -> None:
         """Abort the in-flight ASR request and stop the transcription worker.
