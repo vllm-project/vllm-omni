@@ -22,9 +22,7 @@ def _aiter_unsupported() -> str | None:
     return None
 
 
-def attention_with_lse(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, deterministic: bool
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+def attention_with_lse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``(out [S, H, D], lse [H, S])`` of one non-causal block, or ``None`` if AITER cannot run it."""
 
     if q.dtype not in (torch.float16, torch.bfloat16):
@@ -33,10 +31,16 @@ def attention_with_lse(
     if unsupported is not None:
         logger.warning_once("MAGI-2 AITER attention is unavailable; using reference attention: %s", unsupported)
         return None
-    from aiter import flash_attn_varlen_func
+    try:
+        from aiter import flash_attn_varlen_func
+    except ImportError as error:
+        logger.warning_once("MAGI-2 AITER attention is unavailable; using reference attention: %s", error)
+        return None
 
     bounds = torch.tensor([0, q.shape[0]], device=q.device, dtype=torch.int32)
-    kv_bounds = torch.tensor([0, k.shape[0]], device=k.device, dtype=torch.int32)
+    kv_bounds = bounds
+    if k.shape[0] != q.shape[0]:
+        kv_bounds = torch.tensor([0, k.shape[0]], device=k.device, dtype=torch.int32)
     return flash_attn_varlen_func(
         q,
         k,
@@ -46,6 +50,5 @@ def attention_with_lse(
         max_seqlen_q=q.shape[0],
         max_seqlen_k=k.shape[0],
         softmax_scale=q.shape[-1] ** -0.5,
-        deterministic=deterministic,
         return_lse=True,
     )[:2]

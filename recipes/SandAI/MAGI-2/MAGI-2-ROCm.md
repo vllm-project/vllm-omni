@@ -4,6 +4,23 @@ Use native BF16 and Dense attention on eight MI325X GPUs. All 40 layers
 fit on the GPUs. vLLM-Omni runs attention through AITER and the row, mHC
 and routed-expert kernels through Triton.
 
+## Tested environment
+
+| Component | Value |
+| --- | --- |
+| GPU | 8x AMD Instinct MI325X, 256 GB each, one host |
+| Image | `rocm/vllm-omni`, built from `85bf73ba1c9c` with this change mounted |
+| Libraries | vLLM 0.36.0+rocm100, PyTorch 2.13.0+rocm10.0.0, HIP 7.15, AITER 0.1.28 |
+| Weights | `sand-ai/MAGI-2` revision `b2622a9d` |
+
+AITER attention is used on gfx942 (MI300-series). Without AITER, on other
+architectures and in deterministic mode the server runs the reference
+attention, which is many times slower.
+
+Only the configuration above is qualified. MI300X, other AMD GPUs, offline
+generation, references other than a first frame, quantization, sparse
+attention and layerwise offload have not been measured.
+
 ## Prepare the checkpoint
 
 [Download the checkpoint and companion models](README.md#prepare-the-checkpoint)

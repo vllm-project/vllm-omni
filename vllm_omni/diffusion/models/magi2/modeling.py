@@ -417,10 +417,10 @@ def _attention_block(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple
             # long grouped-query rows and is bitwise identical to auto splits.
             num_splits=1 if version == 3 else 0,
         )
-    if q.is_cuda and current_omni_platform.is_rocm():
+    if q.is_cuda and current_omni_platform.is_rocm() and not execution_policy.deterministic():
         from .layers.rocm.attention_ops import attention_with_lse
 
-        result = attention_with_lse(q, k, v, deterministic=execution_policy.deterministic())
+        result = attention_with_lse(q, k, v)
         if result is not None:
             return result
     if _use_musa_kernels(q):
