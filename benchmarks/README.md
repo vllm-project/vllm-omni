@@ -4,6 +4,11 @@ This directory contains benchmark suites for evaluating different model families
 
 ## Benchmark families
 
+### [Duplex first-action replay](duplex_prefix/README.md)
+
+Compare MiniCPM-o 5.5 tool calls, prefix reuse and latency across uncached,
+cold and warm sessions with a local checkpoint.
+
 ### [Qwen2.5-Omni](qwen2_5_omni/README.md) — Embedding Wrapper Latency
 
 CPU-observed A/B timings for redundant text embedding removal, with real checkpoint
