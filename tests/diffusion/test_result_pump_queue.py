@@ -117,8 +117,11 @@ def test_result_pump_delivers_pairs_and_overflow_under_load(result_queue: Result
         encoder = pool.submit(_encode_images, started, stop)
         try:
             assert started.wait(5), "PNG encoder did not start"
-            pairs = [(gap, 0) for gap in (0.001, 0.002, 0.005, 0.015, 0.025, 0.040)] * 2
-            for i, (gap_s, chunks) in enumerate([*pairs, (0.0, 2)]):
+            burst = [(gap, 0) for gap in (0.001, 0.002, 0.005, 0.015, 0.025, 0.040)]
+            for i, (gap_s, chunks) in enumerate([*burst, *burst, (0.0, 2)]):
+                if i == len(burst):
+                    time.sleep(1.15)
+                    assert pump.is_alive()
                 key = str(i)
                 rpc: Future[AsyncDiffusionOutput] = Future()
                 rpc.add_done_callback(lambda _: delivered.append("compute"))
