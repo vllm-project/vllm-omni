@@ -400,6 +400,14 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         return backend
 
     @classmethod
+    def validate_diffusion_moe_local_weights(cls, *, activation: str) -> None:
+        if cls._diffusion_moe_backend() == "vllm_ascend":
+            raise ValueError("vllm_ascend does not support pre-routed local weights. Select mindiesd")
+        from vllm_omni.platforms.npu.layers.moe.mindiesd_moe import MindIESDFusedMoE
+
+        MindIESDFusedMoE.validate_local_weights(activation)
+
+    @classmethod
     def create_diffusion_fused_moe(cls, **kwargs):
         if cls._diffusion_moe_backend() == "vllm_ascend":
             return None

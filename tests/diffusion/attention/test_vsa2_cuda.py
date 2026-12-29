@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.ops.vsa2 import (
     load_fused_vsa2,
     vsa2_attention,
@@ -17,11 +17,7 @@ from vllm_omni.diffusion.attention.ops.vsa2 import (
     vsa2_select,
 )
 
-pytestmark = [
-    pytest.mark.core_model,
-    pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": ["H100", "B200"]}),
-]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 SCALE = 128**-0.5
 
@@ -88,6 +84,7 @@ def _oracle(q, k, v, gate, blocks, prefix_blocks, text_len, selection):
     return torch.stack(out, 1).float()
 
 
+@hardware_test(res={"cuda": ["L4", "B200"]})
 @pytest.mark.parametrize("first_time_tile", [True, False])
 @pytest.mark.parametrize(
     "grid,text_len,sparsity", [((6, 9, 13), 200, 0.75), ((5, 8, 16), 128, 0.5), ((3, 4, 8), 1, 0.0)]
@@ -135,6 +132,7 @@ def test_vsa2_matches_token_oracle(grid, text_len, sparsity, first_time_tile):
     torch.testing.assert_close(video_out[0].float().cpu(), expected[text_len:], rtol=2e-2, atol=2e-2)
 
 
+@hardware_test(res={"cuda": ["L4", "B200"]})
 def test_vsa2_router_chunks_do_not_change_scores(monkeypatch):
     """A small router chunk budget gives the same scores as one chunk."""
     import vllm_omni.diffusion.attention.ops.vsa2 as vsa2
@@ -149,6 +147,7 @@ def test_vsa2_router_chunks_do_not_change_scores(monkeypatch):
     torch.testing.assert_close(vsa2_router_scores(q, k, geometry, SCALE), whole, rtol=0, atol=0)
 
 
+@hardware_test(res={"cuda": "B200"})
 @pytest.mark.parametrize("first_time_tile", [True, False])
 def test_fused_vsa2_matches_portable_path(first_time_tile):
     """FastVideo's fused kernels, when present (FASTVIDEO_VSA2_TRAIN_DIR on sm_100a / sm_103a), match the portable path.

@@ -5,7 +5,7 @@ meta:
   provider: "SandAI"
   description: "Generate video with synchronized stereo audio from text, a first frame or ordered references. Edit video and audio with masks using MAGI-2 in vLLM-Omni."
   date_added: "2026-12-26"
-  date_updated: "2026-12-28"
+  date_updated: "2026-12-29"
   tasks: [omni]
   related_recipes: []
   default_hardware: b300
@@ -15,6 +15,7 @@ meta:
     b200: default
     b300: default
     rtx_pro_6000_8x: nvfp4
+    intel_d_series_8x: default
   supported_variants:
     h100: &hopper [default, fp8, mxfp8]
     h200: *hopper
@@ -30,11 +31,15 @@ meta:
     mi325x: *native
     mi350x: *native
     mi355x: *native
+    intel_d_series_8x: [default, xpu_mxfp8]
+    mtt_s5000_8x: *native
     ascend_910b: *native
     ascend_950dt: *native
     ascend_950pr_8x: *native
   hardware:
     b300: verified
+    intel_d_series_8x: verified
+    mtt_s5000_8x: verified
     ascend_910b: supported
     ascend_950dt: supported
     h100: verified
@@ -83,9 +88,6 @@ model:
     - "8"
     - "--vae-patch-parallel-size"
     - "8"
-    - "--vae-parallel-mode"
-    - "tile"
-    - "--vae-use-tiling"
     - "--dtype"
     - "bfloat16"
     - "--enforce-eager"
@@ -278,6 +280,8 @@ variants:
       - mi325x
       - mi350x
       - mi355x
+      - intel_d_series_8x
+      - mtt_s5000_8x
       - ascend_910b
       - ascend_950dt
       - ascend_950pr_8x
@@ -285,9 +289,23 @@ variants:
       nvidia: &cuda_container
         docker_entrypoint: vllm
         docker_serve_command: serve
-      amd: &native_install
+      amd:
         install: {docker: false}
-      npu: *native_install
+      npu:
+        install:
+          docker: false
+          pip:
+            command: >-
+              VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation
+              --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
+            note: "Run from a vLLM-Omni checkout with Magi2VideoPipeline in a matching vLLM-Ascend, torch_npu and CANN environment. Expose eight NPUs to the server."
+        extra_env:
+          VLLM_TARGET_DEVICE: "npu"
+          VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+          PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "7200"
+          VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "7200"
+          VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT: "7200"
       h100: &stream_eight
         vram_minimum_gb: 640
         extra_args:
@@ -339,12 +357,47 @@ variants:
           - "--dlo-no-use-allgather"
           - "--dlo-resident-layers"
           - "0"
+      intel_d_series_8x:
+        vram_minimum_gb: 1280
+        install: &xpu_install
+          docker: false
+          pip:
+            command: >-
+              VLLM_OMNI_TARGET_DEVICE=xpu uv pip install --no-build-isolation
+              --excludes <(printf 'torch\ntriton\ntriton-xpu\n') -e .
+            note: "Run in Bash from the vLLM-Omni checkout with matching vLLM, PyTorch and Triton XPU builds already installed. Use vllm-xpu-kernels with the Xe3P fused gate/up MoE kernel."
+        extra_args:
+          - "--enable-distributed-layerwise-offload"
+          - "--dlo-no-use-allgather"
+          - "--dlo-resident-layers"
+          - "24"
+          - "--custom-pipeline-args"
+          - '{"magi2_dlo_cache_gib":48}'
+      mtt_s5000_8x:
+        vram_minimum_gb: 640
+        install:
+          docker: false
+          pip:
+            command: "VLLM_OMNI_TARGET_DEVICE=musa pip install -e . --no-build-isolation"
+            note: "Run from the vLLM-Omni checkout with vLLM-MUSA, torch-musa and Triton installed."
+        extra_env:
+          VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "21600"
+        extra_args:
+          - "--text-encoder-tp-size"
+          - "1"
+          - "--vae-patch-parallel-size"
+          - "1"
+          - "--enable-distributed-layerwise-offload"
+          - "--dlo-no-use-allgather"
+          - "--custom-pipeline-args"
+          - '{"magi2_dlo_cache_gib":72}'
+          - "--init-timeout"
+          - "1800"
+          - "--stage-init-timeout"
+          - "1200"
       ascend_950dt:
         vram_minimum_gb: 768
-        extra_env:
-          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "7200"
-          VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "7200"
-          VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT: "7200"
         extra_args:
           - "--ring-degree"
           - "1"
@@ -360,8 +413,6 @@ variants:
           - "7200"
       ascend_910b: &stream_ascend
         vram_minimum_gb: 512
-        extra_env:
-          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "7200"
         extra_args:
           - "--ring-degree"
           - "1"
@@ -431,20 +482,70 @@ variants:
       nvidia: *cuda_container
       rtx_pro_6000_8x: *cuda_dlo
 
+  xpu_mxfp8:
+    precision: mxfp8
+    label: "Online MXFP8"
+    description: "Quantize the routed experts on load. Use DeepSymm for Ulysses 4 with Ring 2 and keep the entire DiT on the GPUs."
+    vram_minimum_gb: 1280
+    supported_hardware: [intel_d_series_8x]
+    hardware_overrides:
+      intel_d_series_8x:
+        install: *xpu_install
+    extra_args:
+      - "--ulysses-degree"
+      - "4"
+      - "--ring-degree"
+      - "2"
+      - "--diffusion-quantization-config"
+      - '{"transformer":{"method":"mxfp8"}}'
+
 hardware_overrides:
+  intel_d_series_8x:
+    extra_env:
+      CCL_SYCL_CCL_BARRIER: "1"
+      VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "7200"
+    extra_args:
+      - "--text-encoder-tp-size"
+      - "1"
+      - "--vae-patch-parallel-size"
+      - "1"
+      - "--init-timeout"
+      - "3600"
+      - "--stage-init-timeout"
+      - "3500"
   nvidia:
-    extra_args: ["--host", "0.0.0.0"]
+    extra_args: ["--host", "0.0.0.0", "--vae-parallel-mode", "tile", "--vae-use-tiling"]
+  amd: &tiled_vae
+    extra_args: ["--vae-parallel-mode", "tile", "--vae-use-tiling"]
+  npu: *tiled_vae
 
 hardware_notes:
+  intel_d_series_8x:
+    title: "Intel GPU D-series · one VAE decoder"
+    body: "BF16 uses 384 GiB of pinned host cache plus staging space. Online MXFP8 uses DeepSymm with Ring 2 and keeps the DiT on the GPUs. Only text requests have been tested."
+    link:
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md
+      label: "Intel XPU setup and DeepSymm alternatives"
+  mtt_s5000_8x:
+    title: "MTT S5000 · BF16 layer offload"
+    body: "The BF16 text profile uses 72 GiB of pinned host cache per worker (576 GiB total). Set magi2_dlo_cache_gib to 0 for W8A8-FP8 and W4A16 checkpoints."
+    link:
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md
+      label: "MUSA checkpoint and host memory requirements"
   ascend_950dt:
     title: "Ascend 950DT · BF16 routed experts"
-    body: "Keep BF16 for this Magi2VideoPipeline launch. The linked NPU recipe targets builds with Magi2BasePipeline."
-    link:
-      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#ascend
-      label: "BF16 offload for Magi2BasePipeline"
+    body: "Reserve 16 GiB of pinned host cache per worker (128 GiB total), plus weights and staging. The MX examples require a different pipeline build."
+    link: &ascend_guide
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe
+      label: "Ascend profiles and pipeline requirements"
+  ascend_910b: &ascend_unpinned
+    title: "Ascend · BF16 with unpinned host staging"
+    body: "This command limits MoE chunks to 16,384 rows. Leave the pinned DLO cache off while pin_cpu_memory is false."
+    link: *ascend_guide
+  ascend_950pr_8x: *ascend_unpinned
   rtx_pro_6000_8x:
     title: "RTX PRO 6000 · NVFP4 with eight resident layers"
-    body: "Start with NVFP4 and Dense attention. In a four-second MAGI-2-Dev first-frame run, Sol-Attn reduced server time from 145.56 s to 84.33 s."
+    body: "Start with NVFP4 and Dense attention. In a four-second MAGI-2 first-frame run, Sol-Attn reduced server time from 145.56 s to 84.33 s."
     link:
       href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#four-second-requests-on-eight-gpus
       label: "Measured server times and Sol-Attn setup"
@@ -454,15 +555,15 @@ notes:
     when:
       hardware: [b300]
       variants: [default]
-    body: "On eight B300 GPUs, MAGI-2-Dev generated a four-second clip in 34.34 s from text and 57.11 s with mixed references."
+    body: "On eight B300 GPUs, MAGI-2 generated a four-second clip in 34.34 s from text and 57.11 s with mixed references."
   - title: "B200 · Dense or Sol-Attn?"
     when:
       hardware: [b200]
-    body: "With resident BF16 experts, Sol-Attn reduced text generation from 31.72 s to 25.12 s in a four-second MAGI-2-Dev run. Use Dense for mixed references (54.48 s versus 79.76 s)."
+    body: "With resident BF16 experts, Sol-Attn reduced text generation from 31.72 s to 25.12 s in a four-second MAGI-2 run. Use Dense for mixed references (54.48 s versus 79.76 s)."
   - title: "H100 and H200 · FP8 with eight resident layers"
     when:
       hardware: [h100, h200]
-    body: "Start with FP8 and keep layer offload enabled. In four-second MAGI-2-Dev text runs, Sol-Attn saved about 11 seconds on both GPUs. Choose Dense for a service that also handles mixed references."
+    body: "Start with FP8 and keep layer offload enabled. In four-second MAGI-2 text runs, Sol-Attn saved about 11 seconds on both GPUs. Choose Dense for a service that also handles mixed references."
   - title: "FlashInfer requirements"
     when:
       variants: [fp8, mxfp8, nvfp4]
@@ -476,8 +577,12 @@ notes:
 guide: |
   ## Recommended setup
 
-  Use eight GPUs of the same model on one machine. Choose your GPU under
-  **Hardware** and the recommended **Variant** below. Each GPU name links
+  Choose your device under **Hardware**. If it is missing from the picker,
+  use the linked platform guide for the launch command.
+
+  ### NVIDIA GPUs
+
+  Use eight GPUs of the same model on one machine. Each GPU name links
   to the launch command.
 
   | GPU | Variant | MoE backend | Layers kept on each GPU |
@@ -492,12 +597,25 @@ guide: |
   from host memory during each denoising step. B200 and B300 keep all 40
   on the GPUs.
 
+  ### Ascend, Intel XPU and Moore Threads MUSA
+
+  | Platform (eight devices) | Starting configuration | Validation coverage |
+  | --- | --- | --- |
+  | [Ascend 950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with a 16 GiB pinned host cache per worker | Earlier runs used text TP1 and a single decoder. The TP8/VPP8 launch still needs validation. |
+  | [Ascend 910B and 950PR](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#interactive-recipe) | BF16 with unpinned host staging | An earlier 910B2 offline run used TP4/VPP4. Both TP8/VPP8 launches still need validation. |
+  | [Intel GPU D-series (XPU)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md) | BF16 with offload or online MXFP8 with a resident DiT | Text only. Use one VAE decoder. |
+  | [Moore Threads MTT S5000 (MUSA)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | BF16 with offload | The ten-second text run used 72 GiB of pinned host cache per worker. |
+
+  The Ascend selector uses `Magi2VideoPipeline`.
+  The [MXFP8 and mixed precision examples](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#quantization-config)
+  require a build with `Magi2BasePipeline` and NPU MX support.
+
   ## Prerequisites
 
   For NVIDIA GPUs, use `vllm/vllm-omni:magi-2` or follow the
   [source installation guide](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-CUDA.md#install-from-source).
 
-  FlashInfer requires CuTe DSL and `--enforce-eager`. Before downloading
+  On NVIDIA, FlashInfer requires CuTe DSL and `--enforce-eager`. Before downloading
   the weights, run this check in the server environment, including inside
   the container if you use Docker. Skip it for native BF16.
 
@@ -518,6 +636,15 @@ guide: |
   and start the server with the parent directory `/models/MAGI-2`.
 
   ## Client usage
+
+  **We highly recommend the [MAGI-2 prompt-writing skill](https://github.com/vllm-project/vllm-omni/blob/main/.agents/skills/magi2-prompt-writing/SKILL.md) for text-to-video and first-frame image-to-video.**
+  vLLM-Omni sends your prompt to the model as written. Give the skill your
+  idea, clip duration and, for image-to-video, the first frame. It produces
+  a structured JSON caption with timing, camera movement and sound.
+
+  Save the caption as `caption.json` and replace the example's `-F 'prompt=...'`
+  with `-F 'prompt=<caption.json'`. Keep prompts that use `ref_1`, `ref_2`
+  or other numbered references unchanged.
 
   Wait for `GET /health` to return 200. Choose **Text** and run **cURL**
   in a second terminal on the same machine. The response goes into
@@ -581,7 +708,7 @@ guide: |
   | B300 (Dense only) | 34.34 | 35.08 | 57.11 |
 
   We ran each example once after a one-step warmup on eight GPUs using
-  **MAGI-2-Dev**. Each request used 1280×720, 25 fps, 16 steps and seed 42.
+  [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2). Each request used 1280×720, 25 fps, 16 steps and seed 42.
   The times include generating and saving the MP4. They exclude server
   startup, warmup and download time.
 
@@ -591,10 +718,6 @@ guide: |
   | --- | --- |
   | GB200 NVL4, GB300 NVL4, four RTX PRO 5000 or two or four RTX PRO 6000 | Native BF16 with all 40 layers offloaded. |
   | MI300X, MI325X, MI350X, MI355X | Use a compatible ROCm build. The MI300X profile enables offload. The other profiles start with resident BF16. |
-  | Ascend 910B and [950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#hardware) | The TP8/VPP8 commands still need end-to-end testing. Earlier runs used TP4/VPP4 on 910B2 and text TP1 with one decoder on 950DT. |
-  | Ascend 950PR | The eight-device BF16 profile uses offload with unpinned host staging. |
-  | [Intel GPU D-series](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-XPU.md) | Follow the device guide for BF16 with offload or online MXFP8. Only Text has been validated. |
-  | [Moore Threads MTT S5000](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-MUSA-MTTS5000.md) | The ten-second Text run used offload with 72 GiB of pinned host cache per worker. The guide also explains the configuration without this cache. |
 
   ## References
 

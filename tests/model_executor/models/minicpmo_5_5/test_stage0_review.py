@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pybase64
@@ -35,7 +35,10 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import DuplexSlo
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tool_sampling import SlotDecoder
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import EVENTS, TOOLS
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import prepare_frame
-from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import MINICPMO_5_5_AUDIO_PIPELINE, MINICPMO_5_5_PIPELINE
+from vllm_omni.model_executor.models.minicpmo_5_5.pipeline import (
+    MINICPMO_5_5_AUDIO_PIPELINE,
+    MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -65,7 +68,7 @@ def test_stage0_disables_window_with_boundary_ids(worker):
 
 
 def test_stage0_fails_recompute_preemption():
-    for pipeline in (MINICPMO_5_5_PIPELINE, MINICPMO_5_5_AUDIO_PIPELINE):
+    for pipeline in (MINICPMO_5_5_THINKER_ONLY_PIPELINE, MINICPMO_5_5_AUDIO_PIPELINE):
         assert pipeline.stages[0].recompute_preemption == "fail"
 
 
@@ -200,6 +203,43 @@ def test_multi_unit_audio_matches_plan(worker, tools_enabled, seq, monkeypatch):
                 generated.append(decoder.sample(scores, generated, sampler, state.options, None))
             assert generated == [8, 16, 18, 20, 17]
             state.pending_terminator_token = generated[-1]
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_truncated_jpeg_is_a_request_error(worker, prefetch):
+    from io import BytesIO
+
+    worker._scaled_jpeg = True
+    worker._streaming_chunk_size = lambda processor: 16000
+    worker._encode_processed_vision_batch = lambda items: [[torch.ones(1, 1)] for _ in items]
+    worker._prefetched_vision = {}
+    worker.sessions = {}
+    buf = BytesIO()
+    Image.new("RGB", (1920, 1080), "red").save(buf, format="JPEG")
+    valid = pybase64.b64encode(buf.getvalue()).decode("ascii")
+    truncated = pybase64.b64encode(buf.getvalue()[:-128]).decode("ascii")
+
+    appends = [
+        {"session_id": sid, "seq": 1, "payload": {"video_frames": [frame]}}
+        for sid, frame in (("bad", truncated), ("good", valid))
+    ]
+    if prefetch:
+        worker.processor = Mock(spec=["process_image"])
+        worker._vision_cpu_workers = 1
+        worker.prefetch_vision(appends)
+        assert set(worker._prefetched_vision) == {("good", None, 1)}
+
+    batch = []
+    for append in appends:
+        state = _MiniCPMO45Stage0SessionState(session_id=append["session_id"])
+        state.options = DuplexOptions()
+        frames = worker.frame_kwargs(append, append["payload"])
+        batch.append((state, None, {"seq": 1, **frames}))
+    worker.stage_prefill_batch(batch)
+    result = worker.take_staged_prefill(batch[0][0], None, 1)
+    assert result["request_error"] == "invalid omni duplex video frame payload"
+    assert not result["success"] and not result["is_buffering"]
+    assert worker.take_staged_prefill(batch[1][0], None, 1)["success"]
 
 
 @pytest.mark.parametrize("size,shape", [((448, 448), (8, 8)), ((1280, 720), (6, 11))])
