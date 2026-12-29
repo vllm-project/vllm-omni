@@ -31,10 +31,11 @@ async def test_games_and_shared_worklet() -> None:
 async def test_redirect_keeps_query_on_the_game_path() -> None:
     async with TestClient(TestServer(create_app())) as client:
         for game in ("2048", "fruit_slice"):
-            params = {"model": "//example.org/path?x=1&y=2", "replay": "voice"}
-            response = await client.get(f"/{game}", params=params, allow_redirects=False)
-            assert response.status == 302
-            assert URL(response.headers["Location"]) == URL(f"/{game}/").with_query(params)
+            params = [("model", "//example.org/path?x=1&y=2#anchor"), ("replay", "voice"), ("replay", "1")]
+            for query in ([], params):
+                response = await client.get(f"/{game}", params=query, allow_redirects=False)
+                assert response.status == 302
+                assert URL(response.headers["Location"]) == URL(f"/{game}/").with_query(query)
         assert (await client.get("/unknown", allow_redirects=False)).status == 404
 
 

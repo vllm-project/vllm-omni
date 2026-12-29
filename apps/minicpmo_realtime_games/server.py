@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, ClientWebSocketResponse, WSMsgType, web
-from yarl import URL
 
 WEB = Path(__file__).resolve().parent / "web"
 Socket = ClientWebSocketResponse | web.WebSocketResponse
@@ -81,7 +80,8 @@ def create_app(model_port: int = 18755, state_file: Path | None = None, voice: P
             return web.FileResponse(directory / "index.html", headers={"Cache-Control": "no-cache"})
 
         async def redirect(request: web.Request) -> web.Response:
-            raise web.HTTPFound(location=URL(path).with_query(request.query))
+            query = request.rel_url.raw_query_string
+            raise web.HTTPFound(location=path + "?" + query if query else path)
 
         app.router.add_get(path, index)
         if path != "/":
