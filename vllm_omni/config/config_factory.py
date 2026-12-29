@@ -22,7 +22,7 @@ from vllm_omni.config.omni_config import (
     VllmOmniConfig,
     normalize_and_validate_diffusion_engine_ingress_kwargs,
 )
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
+from vllm_omni.config.pipeline_registry import DEPLOY_PIPELINE_ALIASES, OMNI_PIPELINES, resolve_pipeline_config
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     DeployConfig,
@@ -473,7 +473,8 @@ class StageConfigFactory:
         if deploy_config is None or deploy_config.pipeline is None:
             return None
 
-        pipeline_cfg = resolve_pipeline_config(deploy_config.pipeline, hf_config)
+        key = DEPLOY_PIPELINE_ALIASES.get(deploy_config.pipeline, deploy_config.pipeline)
+        pipeline_cfg = resolve_pipeline_config(key, hf_config)
         if pipeline_cfg is None:
             raise KeyError(
                 f"Pipeline {deploy_config.pipeline!r} from deploy config is not registered "

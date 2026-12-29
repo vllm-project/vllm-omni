@@ -16,6 +16,7 @@ Easy, fast, and cheap omni-modality model serving for everyone
 
 *Latest News* 🔥
 
+- [2026/12] We announced day-0 support for Sand.ai's [MAGI-2](recipes/SandAI/MAGI-2/README.md), the open-source 482B-parameter MoE diffusion transformer for joint video and stereo audio generation. Read the blog post: [MAGI-2 on vLLM-Omni: Day-0 Support for OpenSource Largest MoE Diffusion Model](https://vllm.ai/blog/2026-12-29-magi2-day0).
 - [2026/11] We released [0.34.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.34.0), aligned with vLLM 0.34.0 and requiring Model Runner V2. This release adds distributed duplex serving, realtime video streaming, and models including MiniMax-H3-Image, FLUX.3 (Klein), PAN2, Haru-4B, and Ming-3.0 speech models. See the release notes for upgrade and compatibility details.
 - [2026/10] We released [0.32.0](https://github.com/vllm-project/vllm-omni/releases/tag/v0.32.0), aligned with vLLM 0.32.0, featuring optional Ray-based multi-node inference, session-aware full-duplex serving, server VAD for turn-based realtime requests, and expanded image, music, and speech generation with YuE2-3B, Qwen-Image-2.1, Kandinsky6, MOSS-Image, and TaoMate-H3. See the release notes for compatibility changes and installation instructions.
 - [2026/10] We released the [vLLM-Omni Technical Report](https://arxiv.org/abs/2610.09307), describing a unified serving runtime for text, audio, image, video, and action generation.

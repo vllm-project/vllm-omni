@@ -1,10 +1,11 @@
 # MAGI-2 on NVIDIA B300
 
-Use native BF16 and Dense attention on eight B300 GPUs. All 40 layers
-fit on the GPUs.
+Keep all 40 layers resident with [four B300s](#four-gpus) using NVFP4
+or [eight B300s](#online-serving) using native BF16. For one or two
+GPUs, see the [CUDA guide](MAGI-2-CUDA.md#one-two-or-four-gpus).
 
-In our [four-second MAGI-2-Dev test](MAGI-2-CUDA.md#four-second-serving-measurements),
-the server took **34.34 s** for text, **35.08 s** with a first frame
+On eight B300s with Dense attention, our [four-second MAGI-2 test](MAGI-2-CUDA.md#four-second-serving-measurements)
+took **34.34 s** for text, **35.08 s** with a first frame
 and **57.11 s** with image, video and audio references. The highest
 memory reading on any GPU during these requests was **183.78 GiB**.
 
@@ -14,9 +15,28 @@ memory reading on any GPU during these requests was **183.78 GiB**.
 to `/models/MAGI-2`. Start the [Docker container](MAGI-2-CUDA.md#run-with-docker)
 or [install from source](MAGI-2-CUDA.md#install-from-source).
 
+## Four GPUs
+
+Use a [compatible build](MAGI-2-CUDA.md#one-two-or-four-gpus) with Sol-Attn
+0.5.0. Run the [FlashInfer check](MAGI-2-CUDA.md#start-a-server) first.
+
+```console
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  vllm serve /models/MAGI-2 --omni --model-class-name Magi2VideoPipeline \
+  --host 127.0.0.1 --port 8000 \
+  --num-gpus 4 --tensor-parallel-size 1 \
+  --text-encoder-tp-size 4 --ulysses-degree 4 --ulysses-a2a-backend auto \
+  --vae-patch-parallel-size 4 --vae-parallel-mode tile --vae-use-tiling \
+  --dtype bfloat16 --enforce-eager --max-num-seqs 1 \
+  --moe-backend flashinfer_cutedsl \
+  --diffusion-quantization-config '{"moe":"nvfp4_per_token"}' \
+  --diffusion-attention-config.per_role.self.backend SOL_ATTN \
+  --init-timeout 3200 --stage-init-timeout 2800
+```
+
 ## Online serving
 
-Start the server on the host with all eight GPUs.
+For eight GPUs, use native BF16 and Dense attention.
 
 ```console
 VLLM_WORKER_MULTIPROC_METHOD=spawn \
