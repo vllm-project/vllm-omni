@@ -1,5 +1,4 @@
 # yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
-# Temporary recipe allowlist check for PR 13247.
 meta:
   title: "MAGI-2"
   slug: "magi-2"

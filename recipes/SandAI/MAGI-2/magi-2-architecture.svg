@@ -154,5 +154,4 @@
 <text x="40" y="1271" font-size="17" fill="#536582" font-weight="500" text-anchor="start">Sequence order    Video → audio → text → reference audio → images → videos → padding. A locked first frame occupies video target rows.</text>
 <text x="40" y="1296" font-size="17" fill="#536582" font-weight="500" text-anchor="start">Expert choices may vary by token. The Wan decoder (555.05M / 2.07 GiB) can replace Turbo. Weight sizes exclude activations. Values are rounded.</text>
 </g>
-<!-- Temporary recipe allowlist check for PR 13247. -->
 </svg>
