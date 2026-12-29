@@ -12,7 +12,7 @@ import torch
 from vllm.logger import init_logger
 
 from ...common_layers import Magi2GroupedLinear
-from ...sd import Magi2MXMethod, local_moe_op
+from ...sd import ExpertMXMethod, local_moe_op
 from ..native.mh_moe import Magi2MultiHeadMoEBase, Magi2MultiHeadMoEConfig
 
 if TYPE_CHECKING:
@@ -45,8 +45,8 @@ class Magi2MultiHeadMoE(Magi2MultiHeadMoEBase):
 
     fuses_shared_experts = True
 
-    def create_grouped_quant_method(self, prefix: str, spec: GroupedMXWeightSpec) -> Magi2MXMethod:
-        return Magi2MXMethod(spec, "local_moe_ffn")
+    def create_grouped_quant_method(self, prefix: str, spec: GroupedMXWeightSpec) -> ExpertMXMethod:
+        return ExpertMXMethod(spec)
 
     def __init__(
         self,
@@ -57,9 +57,7 @@ class Magi2MultiHeadMoE(Magi2MultiHeadMoEBase):
         prefix: str = "",
     ) -> None:
         super().__init__(config, ep_group=ep_group)
-        self.mx_method: Magi2MXMethod | None = None
-        if quant_config is not None:
-            self.mx_method = quant_config.get_quant_method(self, prefix)
+        self.mx_method = quant_config.get_quant_method(self, prefix) if quant_config is not None else None
         if self.mx_method is None:
             self._create_unquantized_weights()
             return

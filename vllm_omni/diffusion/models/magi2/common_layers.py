@@ -21,9 +21,11 @@ import torch.nn.functional as F
 from vllm_omni.diffusion.layers.swiglu7 import SwiGLU7
 
 from .parallel import Magi2ParallelGroup, get_magi2_tp_group
-from .sd import Magi2MXMethod
+from .sd import GroupedLinearMXMethod
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
     from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 
 _swiglu7_op = SwiGLU7()
@@ -78,8 +80,8 @@ class ModalityDispatcher:
 class Magi2GroupedLinear(nn.Module):
     """Modality-grouped linear with flattened [modality * N, K] checkpoint rows."""
 
-    def create_grouped_quant_method(self, prefix: str, spec: GroupedMXWeightSpec) -> Magi2MXMethod:
-        return Magi2MXMethod(spec, "grouped_linear")
+    def create_grouped_quant_method(self, prefix: str, spec: GroupedMXWeightSpec) -> GroupedLinearMXMethod:
+        return GroupedLinearMXMethod(spec)
 
     def __init__(
         self,
@@ -93,7 +95,7 @@ class Magi2GroupedLinear(nn.Module):
         parallel_mode: str | None = None,
         qkv_splits: tuple[int, int, int] | None = None,
         tp_group: Magi2ParallelGroup | None = None,
-        quant_config: object | None = None,
+        quant_config: QuantizationConfig | None = None,
         prefix: str | None = None,
     ) -> None:
         super().__init__()
@@ -123,7 +125,7 @@ class Magi2GroupedLinear(nn.Module):
                 raise ValueError(f"row-parallel input {in_features} must divide TP={self.tp_group.world_size}")
             self.local_in_features = in_features // self.tp_group.world_size
 
-        self.mx_method: Magi2MXMethod | None = None
+        self.mx_method: GroupedLinearMXMethod | None = None
         if quant_config is not None:
             if not prefix:
                 raise ValueError("MAGI-2 quantized grouped linear requires a checkpoint prefix")
@@ -215,45 +217,36 @@ class Magi2GroupedLinear(nn.Module):
                 raise ValueError("grouped linear expert count does not match modality dispatcher")
         bias_features = self.local_out_features if self.parallel_mode == "column" else self.out_features
         bias = self.bias.view(self.num_experts, bias_features) if self.bias is not None else None
+        linear_bias = None if self.parallel_mode == "row" else bias
         if self.mx_method is not None:
-            groups = (self.num_experts, self.local_out_features, -1)
-            if self.num_experts == 1:
-                sizes = [tensor.shape[0]]
-            else:
+            sizes = [tensor.shape[0]]
+            if self.num_experts > 1:
                 assert modality_dispatcher is not None
                 sizes = modality_dispatcher.group_size_cpu
-            output = self.mx_method.apply(
-                self,
-                tensor,
-                weight=self.weight.view(groups),
-                weight_scale=self.weight_scale.view(groups),
-                group_sizes=sizes,
-            )
+            output = self.mx_method.apply(self, tensor, sizes)
+        elif self.num_experts == 1:
+            output = F.linear(tensor, self.weight, None if linear_bias is None else linear_bias[0])
         else:
-            weight = self.weight.view(self.num_experts, self.local_out_features, self.local_in_features)
-            linear_bias = None if self.parallel_mode == "row" else bias
-            if self.num_experts == 1:
-                output = F.linear(tensor, weight[0], None if linear_bias is None else linear_bias[0])
+            assert modality_dispatcher is not None
+            perm_mod = getattr(modality_dispatcher, "permuted_modality_mapping", None)
+            if perm_mod is not None and tensor.ndim >= 2 and self.local_out_features * self.num_experts <= 128:
+                all_out = F.linear(
+                    tensor,
+                    self.weight,
+                    None if linear_bias is None else linear_bias.reshape(-1),
+                )
+                shaped = all_out.view(*tensor.shape[:-1], self.num_experts, self.local_out_features)
+                idx_shape = (perm_mod.shape[0], *([1] * (tensor.ndim - 2)), 1, 1)
+                idx = perm_mod.long().view(*idx_shape).expand(*tensor.shape[:-1], 1, self.local_out_features)
+                output = shaped.gather(-2, idx).squeeze(-2)
             else:
-                assert modality_dispatcher is not None
-                perm_mod = getattr(modality_dispatcher, "permuted_modality_mapping", None)
-                if perm_mod is not None and tensor.ndim >= 2 and self.local_out_features * self.num_experts <= 128:
-                    all_out = F.linear(
-                        tensor,
-                        self.weight,
-                        None if linear_bias is None else linear_bias.reshape(-1),
-                    )
-                    shaped = all_out.view(*tensor.shape[:-1], self.num_experts, self.local_out_features)
-                    idx_shape = (perm_mod.shape[0], *([1] * (tensor.ndim - 2)), 1, 1)
-                    idx = perm_mod.long().view(*idx_shape).expand(*tensor.shape[:-1], 1, self.local_out_features)
-                    output = shaped.gather(-2, idx).squeeze(-2)
-                else:
-                    inputs = modality_dispatcher.dispatch(tensor)
-                    outputs = [
-                        F.linear(part, weight[index], None if linear_bias is None else linear_bias[index])
-                        for index, part in enumerate(inputs)
-                    ]
-                    output = torch.cat(outputs, dim=0)
+                weight = self.weight.view(self.num_experts, self.local_out_features, self.local_in_features)
+                inputs = modality_dispatcher.dispatch(tensor)
+                outputs = [
+                    F.linear(part, weight[index], None if linear_bias is None else linear_bias[index])
+                    for index, part in enumerate(inputs)
+                ]
+                output = torch.cat(outputs, dim=0)
 
         if self.parallel_mode == "row" and self.tp_group.world_size > 1:
             dist.all_reduce(output, group=self.tp_group.group)
@@ -267,29 +260,7 @@ class Magi2GroupedLinear(nn.Module):
         return output
 
 
-def make_grouped_linear(
-    in_features: int,
-    out_features: int,
-    *,
-    num_experts: int = 1,
-    bias: bool = False,
-    dtype: torch.dtype | None = None,
-    parallel_mode: str | None = None,
-    qkv_splits: tuple[int, int, int] | None = None,
-    quant_config: object | None = None,
-    prefix: str | None = None,
-) -> Magi2GroupedLinear:
-    return Magi2GroupedLinear(
-        in_features,
-        out_features,
-        num_experts=num_experts,
-        bias=bias,
-        dtype=dtype,
-        parallel_mode=parallel_mode,
-        qkv_splits=qkv_splits,
-        quant_config=quant_config,
-        prefix=prefix,
-    )
+make_grouped_linear = Magi2GroupedLinear
 
 
 def _frequency_bands(

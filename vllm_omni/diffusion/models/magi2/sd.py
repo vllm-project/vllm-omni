@@ -18,9 +18,15 @@ if TYPE_CHECKING:
     from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 
 
+def _local_moe_names(mixed: bool) -> tuple[str, str]:
+    if mixed:
+        return "local_moe_ffn_mixed_w4a4_w8a8", "aclnnLocalMoeFfnMixedW4a4W8a8"
+    return "local_moe_ffn_bf16", "aclnnLocalMoeFfnBf16"
+
+
 def local_moe_op(mixed: bool):
     """Resolve the public Preview kernel lazily for CPU checkpoint tools."""
-    name = "local_moe_ffn_mixed_w4a4_w8a8" if mixed else "local_moe_ffn_bf16"
+    name, _ = _local_moe_names(mixed)
     try:
         op = getattr(import_module("mindiesd.layers.mhmoe"), name)
     except (ImportError, AttributeError) as exc:
@@ -35,10 +41,7 @@ def check_local_moe_backend(mixed: bool) -> None:
     local_moe_op(mixed)
     from mindiesd.layers.mhmoe.mhmoe_common import is_op_backend_available
 
-    if mixed:
-        name, symbol = "local_moe_ffn_mixed_w4a4_w8a8", "aclnnLocalMoeFfnMixedW4a4W8a8"
-    else:
-        name, symbol = "local_moe_ffn_bf16", "aclnnLocalMoeFfnBf16"
+    name, symbol = _local_moe_names(mixed)
     if not is_op_backend_available(name, symbol):
         raise RuntimeError(f"MAGI-2 Preview requires the Ascend 950 MindIE-SD operator {name} ({symbol})")
 
@@ -46,13 +49,12 @@ def check_local_moe_backend(mixed: bool) -> None:
 class Magi2MXMethod(QuantizeMethodBase):
     """Allocate packed shards directly and convert floating rows as they arrive."""
 
-    def __init__(self, spec: GroupedMXWeightSpec, op: str) -> None:
+    def __init__(self, spec: GroupedMXWeightSpec) -> None:
         if (spec.method, spec.act_quant) not in (("mxfp4", "fp4"), ("mxfp8", "fp8")):
             raise NotImplementedError(
-                f"MAGI-2 {op} does not support {spec.method} weights with {spec.act_quant} activations"
+                f"MAGI-2 {type(self).__name__} does not support {spec.method} weights with {spec.act_quant} activations"
             )
         self.spec = spec
-        self.op = op
         self.shapes: dict[str, tuple[int, ...]] = {}
 
     def create_weights(self, layer: nn.Module, name: str, shape: tuple[int, ...], device=None) -> None:
@@ -75,12 +77,23 @@ class Magi2MXMethod(QuantizeMethodBase):
         target.copy_(weight)
         getattr(layer, name + "_scale").copy_(scale)
 
-    def apply(self, layer: nn.Module, x: torch.Tensor, **kwargs) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if self.op == "local_moe_ffn":
-            if self.spec.method != "mxfp4" or self.spec.scale_alg != 2:
-                raise ValueError("Preview d256 quantized MH-MoE requires routed MXFP4 with mxfp4_scale_alg=2")
-            return local_moe_op(True)(x, **kwargs)
 
+class GroupedLinearMXMethod(Magi2MXMethod):
+    def apply(self, layer: nn.Module, x: torch.Tensor, group_sizes: list[int]) -> torch.Tensor:
         from .layers.npu.mx_linear import grouped_linear
 
-        return grouped_linear(x, spec=self.spec, **kwargs)
+        shape = (layer.num_experts, layer.local_out_features, -1)
+        return grouped_linear(
+            x,
+            spec=self.spec,
+            weight=layer.weight.view(shape),
+            weight_scale=layer.weight_scale.view(shape),
+            group_sizes=group_sizes,
+        )
+
+
+class ExpertMXMethod(Magi2MXMethod):
+    def apply(self, layer: nn.Module, x: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.spec.method != "mxfp4" or self.spec.scale_alg != 2:
+            raise ValueError("Preview d256 quantized MH-MoE requires routed MXFP4 with mxfp4_scale_alg=2")
+        return local_moe_op(True)(x, **kwargs)

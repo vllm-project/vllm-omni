@@ -206,15 +206,11 @@ class Magi2MultiHeadMoEBase(nn.Module):
             parameter.mmap_weight_transform = self.ep_slice
 
     def _create_unquantized_weights(self) -> None:
-        self.W_gate = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=self.config.params_dtype)
-        )
-        self.W_up = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=self.config.params_dtype)
-        )
-        self.W_down = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=self.config.params_dtype)
-        )
+        dtype = self.config.params_dtype
+        shape = (self.local_flatten_num_experts, self.d_head, self.d_expert)
+        self.W_gate = nn.Parameter(torch.empty(shape, dtype=dtype))
+        self.W_up = nn.Parameter(torch.empty(shape, dtype=dtype))
+        self.W_down = nn.Parameter(torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=dtype))
         for parameter in (self.W_gate, self.W_up, self.W_down):
             parameter.mmap_weight_transform = self.ep_slice
 
@@ -246,17 +242,14 @@ class Magi2MultiHeadMoEBase(nn.Module):
             local = torch.cat((local, padding), dim=0)
         return local
 
-    def _router_bias(self) -> torch.Tensor:
-        bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
-        bias = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
-        return bias.view(self.local_num_heads, self.num_experts)
-
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
         # The router bmm reads a contiguous head-major operand; cast and permute in one copy.
         x_route = x_heads.transpose(0, 1).to(torch.float32, memory_format=torch.contiguous_format)
         logits = torch.einsum("hsd,hed->hse", x_route, gate)
-        bias = self._router_bias()
+        bias_source = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower()
+        bias_tensor = self.router.expert_bias if bias_source == "main" else self.router.expert_bias_ema
+        bias = bias_tensor.view(self.local_num_heads, self.num_experts)
         probs, indices = self._compute_topk_probs_and_indices(
             logits,
             self.top_k,
