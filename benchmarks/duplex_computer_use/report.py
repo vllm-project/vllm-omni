@@ -69,22 +69,27 @@ def aggregate(
 
 def _verified_silent_hits(trial: Mapping[str, object]) -> int:
     """Count ordered hits within one session. Layout and call IDs may recur across sessions."""
-    # The reader can receive a click while the writer awaits send(). Use event
-    # order even when a replay clock gives several callbacks the same timestamp.
     silent = {target["layout"] for target in _of_kind(trial, FOLLOW_UP)}
     replied_layouts = set()
     first_sends = {}
+    arrivals = {}
     verified = 0
-    for row in trial["trace"]:
+    for index, row in enumerate(trial["trace"]):
         if row["kind"] == "tool_result_sent":
             if row["moved_to_layout"] is not None:
                 replied_layouts.add(row["moved_to_layout"])
         elif row["kind"] == "frame_sent":
             layout = row["layout"]
-            first_sends.setdefault(layout, layout in replied_layouts)
-        elif row["kind"] == "click" and "call_id" in row and row["outcome"] == HIT:
+            first_sends.setdefault(layout, index if layout in replied_layouts else None)
+        elif row["kind"] == "tool_call_received":
+            arrivals.setdefault(row["for_call_id"], index)
+        elif row["kind"] in ("click", "unusable_action") and "call_id" in row:
+            arrived = arrivals.pop(row["call_id"], None)
+            if arrived is None or row["kind"] != "click" or row["outcome"] != HIT:
+                continue
             layout = row["layout"]
-            if layout in silent and first_sends.get(layout):
+            sent = first_sends.get(layout)
+            if layout in silent and sent is not None and sent < arrived:
                 verified += 1
     return verified
 

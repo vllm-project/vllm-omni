@@ -810,6 +810,7 @@ def test_tool_trace_preserves_neutral_results_and_tracks_moved_layout():
     _, initial = world.capture("camera")
 
     async def click(call_id, point):
+        world.note("tool_call_received", for_call_id=call_id)
         x, y = point
         args = {"x": round(x * 1000 / WIDTH), "y": round(y * 1000 / HEIGHT)}
         await path._on_click_call({"call_id": call_id, "name": "click", "arguments": args})
@@ -857,6 +858,147 @@ def test_unseen_layout_or_timeout_cannot_supply_a_follow_up_frame():
     assert summary["tool_trace"]["verified_silent_hits"] == 0
 
 
+@pytest.mark.parametrize("mode", ["paired", "standalone"])
+def test_silent_hits_use_dispatch_order_across_concurrent_subscribers(monkeypatch, mode):
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
+
+    async def trial(yields):
+        class Transport(_NativeServer):
+            async def send(self, raw):
+                await super().send(raw)
+                if json.loads(raw).get("video_frames"):
+                    for _ in range(yields):
+                        await asyncio.sleep(0)
+
+        server = Transport(_click_with_tool)
+        world = World(Episode(7, timeout_s=3, follow_ups=FOLLOW_UPS))
+        options = PathOptions(url="ws://test", model="mock", frame_mode=mode)
+        await PATHS["native-tools"](options, world, connect=server.connect).run(_voice())
+        return cli._trial(7, world, None)
+
+    async def play():
+        return await asyncio.gather(*(trial(n) for n in range(3)))
+
+    trials = asyncio.run(play())
+    for yields, trial_data in enumerate(trials):
+        trace = trial_data["trace"]
+        arrivals = [i for i, row in enumerate(trace) if row["kind"] == "tool_call_received"]
+        frames = [i for i, row in enumerate(trace) if row["kind"] == "frame_sent"]
+        assert len(frames) == len(arrivals) == 4
+        assert all((arrival < frame) == bool(yields) for arrival, frame in zip(arrivals, frames, strict=True))
+        summary = aggregate([trial_data], follow_ups=FOLLOW_UPS, tool_trace="ordered")
+        assert summary["clicks"]["outcomes"] == {"hit": 4}
+        assert summary["tool_trace"]["results_sent"] == 4
+        assert summary["tool_trace"]["verified_silent_hits"] == (0 if yields else 2)
+    combined = aggregate(trials, follow_ups=FOLLOW_UPS, tool_trace="ordered")
+    assert combined["tool_trace"]["verified_silent_hits"] == 2
+    trials[0]["trace"] = [row for row in trials[0]["trace"] if row["kind"] != "tool_call_received"]
+    assert aggregate(trials, follow_ups=FOLLOW_UPS, tool_trace="ordered")["tool_trace"]["verified_silent_hits"] == 0
+
+
+def _last_tool_click():
+    world = World(Episode(3, follow_ups=(0, 0)))
+    episode = world.episode
+    episode.speak(ends_at=paths.time.monotonic())
+    world.click(episode.screen.centres[episode.target], "tool", call_id="first")
+    episode.speak(ends_at=paths.time.monotonic())
+    x, y = episode.screen.centres[episode.target]
+    return world, {"x": x * 1000 / WIDTH, "y": y * 1000 / HEIGHT}
+
+
+@pytest.mark.parametrize("mode", ["paired", "standalone"])
+@pytest.mark.parametrize("during_audio", [False, True])
+def test_final_hit_does_not_send_another_frame(monkeypatch, mode, during_audio):
+    world, args = _last_tool_click()
+    options = PathOptions(url="ws://test", model="mock", frame_mode=mode, frame_interval_ms=200)
+    path = PATHS["native-tools"](options, world)
+    replies = []
+
+    async def finish():
+        await path._on_click_call({"name": "click", "call_id": "last", "arguments": args})
+
+    async def wake(delay):
+        if not during_audio:
+            await finish()
+
+    async def reply(call_id, result):
+        replies.append((call_id, result))
+
+    async def append(pcm, *, video_frames=None):
+        assert during_audio and not world.episode.done
+        if mode == "paired":
+            assert video_frames
+        await finish()
+
+    monkeypatch.setattr(paths, "asyncio", SimpleNamespace(sleep=wake))
+    path.client = SimpleNamespace(send_function_call_output=reply, append_audio=append)
+    asyncio.run(path._stream({}))
+    assert world.episode.done and replies == [("last", "ok")]
+    assert world.frames == int(during_audio and mode == "paired")
+    world.capture("camera")
+    last = next(row for row in world.trace if row.get("call_id") == "last")
+    assert "first_frame_id" not in last and "first_frame_at_s" not in last
+
+
+def test_qwen_final_hit_stops_both_camera_and_reprompt():
+    world, args = _last_tool_click()
+    path = PATHS["qwen-vad"](PathOptions(url="ws://test", model="mock"), world)
+    replies = []
+
+    async def reply(call_id, result):
+        replies.append((call_id, result))
+
+    async def append(pcm):
+        await path._on_click_call({"name": "click", "call_id": "last", "arguments": args})
+
+    async def play():
+        await path.send_input(bytes(6400), end_us=1_000_000, frame=True)
+        await path._continue(0)
+
+    path.client = SimpleNamespace(append_audio=append, send_function_call_output=reply)
+    asyncio.run(play())
+    assert world.episode.done and replies == [("last", "ok")]
+    assert world.frames == 0
+
+
+@pytest.mark.parametrize("outcome", ["sent", "failed", "timeout"])
+def test_stream_end_waits_for_the_final_tool_result(monkeypatch, outcome):
+    world, args = _last_tool_click()
+    server = _NativeServer(_click_with_tool)
+    path = PATHS["native-tools"](PathOptions(url="ws://test", model="mock"), world, connect=server.connect)
+    sending = asyncio.Event()
+
+    async def stream(voice):
+        server.respond(call=("click", args))
+        await sending.wait()
+
+    async def reply(call_id, result):
+        assert (call_id, result) == ("cr1", "ok")
+        sending.set()
+        if outcome == "timeout":
+            await asyncio.Event().wait()
+        await asyncio.sleep(0.01)
+        if outcome == "failed":
+            raise ConnectionError("final result failed")
+
+    monkeypatch.setattr(path, "_stream", stream)
+    monkeypatch.setattr(path.client, "send_function_call_output", reply)
+    if outcome == "timeout":
+        monkeypatch.setattr(paths, "_TOOL_REPLY_TIMEOUT_S", 0.05)
+        with pytest.raises(TimeoutError):
+            asyncio.run(path.run({}))
+    elif outcome == "failed":
+        with pytest.raises(ConnectionError, match="final result failed"):
+            asyncio.run(path.run({}))
+    else:
+        asyncio.run(path.run({}))
+    assert world.episode.done
+    kinds = [row["kind"] for row in world.trace]
+    assert kinds.count("tool_result_sent") == int(outcome == "sent")
+    if outcome == "sent":
+        assert kinds.index("tool_result_sent") < kinds.index("session_stopping")
+
+
 def test_tool_trace_does_not_claim_failed_send():
     world = World(Episode(3))
     path = PATHS["native-tools"](PathOptions(url="ws://test", model="mock"), world)
@@ -883,6 +1025,7 @@ def test_tool_trace_requires_ordered_send_completions(mode, order, monkeypatch):
     world.episode.speak(ends_at=4.0)
 
     async def click(call_id):
+        world.note("tool_call_received", for_call_id=call_id)
         x, y = world.episode.screen.centres[world.episode.target]
         args = {"x": round(x * 1000 / WIDTH), "y": round(y * 1000 / HEIGHT)}
         await path._on_click_call({"name": "click", "call_id": call_id, "arguments": args})

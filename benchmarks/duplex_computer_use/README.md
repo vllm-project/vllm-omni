@@ -135,7 +135,10 @@ cannot establish which frame the model consumed.
 
 The original hit scores remain available. In `summary.tool_trace`, `verified_silent_hits`
 counts silent tool hits in this trace order: `tool_result_sent` for the preceding hit,
-first `frame_sent` for its new layout, then the next correct click. Trace order breaks
+first `frame_sent` for its new layout, then `tool_call_received` at client dispatch
+for the next correct click. A queued call cannot earn credit just because the reader
+processed it later. Missing arrival evidence earns no verified hit. Regenerate older
+traces before comparing this metric. Trace order breaks
 timestamp ties. This diagnostic applies to native tools, not the client-driven Qwen loop. A stale click followed by a correct retry can
 qualify, so read this alongside first-click accuracy, misses and stale positions.
 Use the number of silent targets as the denominator, including missed opportunities.

@@ -30,6 +30,7 @@ ToolTrace = Literal["calls", "ordered"]
 SAMPLE_RATE = 16_000
 LEAD_IN_S = 2.0
 _SESSION_MARGIN_S = 60.0
+_TOOL_REPLY_TIMEOUT_S = 5.0
 CALL_RESULT = "ok"
 
 _TASK = (
@@ -110,7 +111,7 @@ class World:
             row["call_id"] = call_id
             if outcome == HIT:
                 row["moved_to_layout"] = self.episode.screen.layout
-                self._moved_by = row
+                self._moved_by = None if self.episode.done else row
         return row
 
 
@@ -127,6 +128,26 @@ class Microphone:
     def read(self, samples: int) -> bytes:
         chunk, self._pending = self._pending[: samples * 2], self._pending[samples * 2 :]
         return chunk.ljust(samples * 2, b"\0")
+
+
+class _TraceClient(DuplexClient):
+    """Mark tool arrival at subscriber dispatch, before the reader can run."""
+
+    def __init__(self, options: PathOptions, config: SessionConfig, world: World, connect: object) -> None:
+        super().__init__(
+            options.url,
+            model=options.model,
+            config=config,
+            reconnect=None,
+            heartbeat_interval_s=None,
+            connect=connect,
+        )
+        self._world = world
+
+    async def _after_dispatch(self, event: DuplexEvent, data: dict[str, object]) -> None:
+        if (call := _function_call(event)) is not None and call.get("call_id"):
+            self._world.note("tool_call_received", for_call_id=str(call["call_id"]))
+        await super()._after_dispatch(event, data)
 
 
 class DuplexPath:
@@ -148,15 +169,10 @@ class DuplexPath:
     def __init__(self, options: PathOptions, world: World, *, connect: object = None) -> None:
         self.options = options
         self.world = world
-        self.client = DuplexClient(
-            options.url,
-            model=options.model,
-            config=self.session_config(),
-            reconnect=None,
-            heartbeat_interval_s=None,
-            connect=connect,
-        )
+        self.client = _TraceClient(options, self.session_config(), world, connect)
         self._background_error: asyncio.Future[None] | None = None
+        self._sending_result = False
+        self._stop_after_result = False
         self._text: dict[str, str] = {}
         self._text_clicks: dict[str, int] = {}
         self._audio_bytes: dict[str, int] = {}
@@ -198,6 +214,10 @@ class DuplexPath:
                     task.result()
                 if not self.world.episode.done:
                     raise RuntimeError("the session ended before the task did")
+                if self._sending_result:
+                    self._stop_after_result = True
+                    async with asyncio.timeout(_TOOL_REPLY_TIMEOUT_S):
+                        await reader
             finally:
                 self.world.note("session_stopping")
                 await self.stop()
@@ -232,6 +252,8 @@ class DuplexPath:
             chunk += 1
             captured_at = started + chunk * chunk_s
             await asyncio.sleep(max(0.0, captured_at - time.monotonic()))
+            if episode.done:
+                break
             pcm = microphone.read(round(SAMPLE_RATE * chunk_s))
             await self.send_input(pcm, end_us=chunk * self.audio_chunk_ms * 1000, frame=chunk % chunks_per_frame == 0)
             episode.tick(time.monotonic())
@@ -254,6 +276,8 @@ class DuplexPath:
             self.world.note("frame_sent", frame_id=row["id"], layout=row["layout"])
             return
         await self.client.append_audio(pcm)
+        if self.world.episode.done:
+            return
         jpeg, row = self.world.capture("camera")
         self._frames[row["id"]] = row
         await self.client.send(
@@ -269,6 +293,8 @@ class DuplexPath:
         async for event in self.client.events():
             self.world.note("server_event", event=_loggable(event))
             await self.on_event(event)
+            if self._stop_after_result:
+                return
 
     async def on_event(self, event: DuplexEvent) -> None:
         response_id = event.response_id or ""
@@ -310,7 +336,11 @@ class DuplexPath:
             row = self.world.note("unusable_action", call_id=call_id, text=str(call.get("arguments")))
         else:
             row = self.world.click(point, "tool", call_id=call_id)
-        await self.client.send_function_call_output(call_id, CALL_RESULT)
+        self._sending_result = True
+        try:
+            await self.client.send_function_call_output(call_id, CALL_RESULT)
+        finally:
+            self._sending_result = False
         sent = self.world.note("tool_result_sent", for_call_id=call_id, moved_to_layout=row.get("moved_to_layout"))
         row["result_sent_at_s"] = sent["at_s"]
 
@@ -541,7 +571,7 @@ class QwenVadPath(DuplexPath):
     async def send_input(self, pcm: bytes, *, end_us: int, frame: bool) -> None:
         await self.client.append_audio(pcm)
         idle = not self._busy and not self._requested
-        if frame and idle and self._shown_layout != self.world.episode.screen.layout:
+        if frame and idle and not self.world.episode.done and self._shown_layout != self.world.episode.screen.layout:
             await self._show_screen()
 
     async def _show_screen(self) -> None:
@@ -596,6 +626,8 @@ class QwenVadPath(DuplexPath):
         """Ask for the next action on a fresh frame: at once after a call, later when there was none."""
         while True:
             await asyncio.sleep(delay_s)
+            if self.world.episode.done:
+                return
             if delay_s:
                 self.world.note("reprompt")
             self._requested = True
