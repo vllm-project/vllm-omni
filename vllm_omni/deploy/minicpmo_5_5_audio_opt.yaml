@@ -1,0 +1,150 @@
+# Two-GPU CUDA profile for MiniCPM-o 5.5 full-duplex sessions.
+#   vllm serve "$MODEL" --omni --trust-remote-code --deploy-config minicpmo_5_5_audio_opt.yaml
+# Set duplex_session.engine_backend_as_process to false for in-process serving.
+# Stage 0 (Thinker) runs TP=1 with FULL_AND_PIECEWISE CUDA graphs, prefill-only
+# batch coalescing, streaming Whisper + SigLIP vision CUDA graphs, and overlapped
+# encoders on GPU 0. Stage 1 (Talker K=25 CUDA graphs up to 32 sessions) and
+# Stage 2 (Batched Whole-Euler IEEE-FP32 Flow + CUDA-graphed CausalHiFT) share
+# GPU 1 under MPS.
+pipeline: minicpmo_5_5_audio
+async_chunk: true
+session_mode: duplex
+duplex_session:
+  max_sessions: 32
+  max_pending_output_bytes_per_session: 8388608
+  engine_backend_as_process: true
+trust_remote_code: true
+enable_prefix_caching: false
+dtype: bfloat16
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      connector_get_sleep_s: 0.001
+      connector_get_max_wait_first_chunk: 3000
+      connector_get_max_wait: 300
+      # Keep the vocoder in FP32. A nonempty MINICPMO_CODE2WAV_TF32 overrides the YAML.
+      token2wav_allow_tf32: false
+      cfm_float16: false
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 32
+    max_model_len: 32768
+    enable_flashinfer_autotune: false
+    max_num_batched_tokens: 16384
+    gpu_memory_utilization: 0.94
+    enforce_eager: false
+    renderer_num_workers: 1
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 17, 24, 32, 48, 64, 85, 87, 96, 128, 136, 192, 256, 272, 384, 408, 512, 544, 680, 696, 896, 1024, 1280, 1360, 1392, 1728, 1856, 2040, 2088, 2368, 2720, 2784, 3072, 3584, 3840, 4096]
+      custom_ops:
+        - all
+    async_scheduling: false
+    mamba_ssm_cache_dtype: float32
+    tensor_parallel_size: 1
+    devices: "0"
+    additional_config:
+      generation_min_batch_size: 32
+      generation_max_wait_ms: 4
+      generation_always_wait_target_batch: true
+      generation_coalesce_prefill_only: true
+      ar_prioritize_streaming_turns: true
+      ar_decode_burst: 3
+      ar_resumable_decode_burst_coalesce: true
+      duplex_shadow_lookahead: true
+    hf_overrides:
+      duplex_overlap_encoders: true
+      duplex_incremental_fbank: true
+      duplex_cache_silent_start: true
+      duplex_cache_default_reference: true
+      duplex_audio_encoder_pinned_h2d: true
+      duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2, 4, 8, 16, 32]
+      # Keep buckets >= 250 for strict greedy BF16 parity (smaller [50,100,150]
+      # padding buckets alter SDPA tile length and can flip boundary tokens).
+      duplex_audio_encoder_cuda_graph_cache_buckets: [250, 500, 750, 900, 1200, 1450]
+      duplex_vision_encoder_cuda_graph_batch_sizes: [1, 2, 4, 8, 16, 32]
+      duplex_vision_encoder_cuda_graph_grids: [[32, 32], [24, 44], [44, 24]]
+      duplex_early_cpu_preprocessing: false
+      vision_batch_size: 32
+    limit_mm_per_prompt:
+      image: 1
+      audio: 1
+    default_sampling_params:
+      temperature: 0.7
+      top_p: 0.8
+      top_k: 100
+      max_tokens: 20
+      repetition_penalty: 1.05
+      detokenize: true
+
+  - stage_id: 1
+    hf_overrides:
+      rope_parameters:
+        rope_type: default
+      text_config:
+        rope_parameters:
+          mrope_section: null
+    max_num_seqs: 32
+    attention_backend: FLASH_ATTN
+    max_logprobs: 0
+    kv_cache_memory_bytes: 8589934592
+    gpu_memory_utilization: 0.25
+    enforce_eager: false
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      max_decode_cudagraph_capture_requests: 32
+      max_prefill_cudagraph_capture_tokens: 512
+    max_num_batched_tokens: 8192
+    max_model_len: 4096
+    devices: "1"
+    async_scheduling: false
+    speculative_config:
+      method: ngram
+      num_speculative_tokens: 24
+      prompt_lookup_min: 1
+      prompt_lookup_max: 1
+    additional_config:
+      ar_prefill_admission_min_batch: 4
+      ar_prefill_admission_max_wait_ms: 2
+    output_connectors:
+      to_stage_2: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.8
+      top_p: 1.0
+      top_k: -1
+      repetition_penalty: 1.05
+      min_tokens: 0
+      max_tokens: 4096
+      seed: 42
+      detokenize: false
+      stop_token_ids: [1]
+
+  - stage_id: 2
+    additional_config:
+      tts_silence_prefix: true
+      generation_min_batch_size: auto
+      generation_max_wait_ms: 4
+      generation_first_chunk_express: true
+      generation_first_chunk_express_min_slack_s: 0.30
+    max_num_seqs: 32
+    gpu_memory_utilization: 0.22
+    enforce_eager: true
+    enable_chunked_prefill: false
+    max_num_batched_tokens: 65536
+    max_model_len: 65536
+    devices: "1"
+    input_connectors:
+      from_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      detokenize: true
+
+platforms:
+  cuda:
+    cuda_mps: true

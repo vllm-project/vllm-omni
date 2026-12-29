@@ -109,7 +109,7 @@ def _stage_matmul_policy(tf32_mode: str) -> Iterator[None]:
     """Apply this stage's TF32 matmul policy for the enclosed work.
 
     This stage owns the vocoder process. Restore its previous matmul
-    policy after eager execution/capture; cuDNN's policy is independent.
+    policy after eager execution/capture. Explicitly disabling TF32 covers convolutions too.
     The idle prefetch runs the same preparation calls as chunk 0, so it
     runs under the same policy.
 
@@ -123,12 +123,16 @@ def _stage_matmul_policy(tf32_mode: str) -> Iterator[None]:
         yield
         return
     previous_tf32 = torch.backends.cuda.matmul.allow_tf32
+    previous_cudnn = torch.backends.cudnn.allow_tf32
     try:
-        if tf32_mode != "off":
-            torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cuda.matmul.allow_tf32 = tf32_mode != "off"
+        if tf32_mode == "off":
+            torch.backends.cudnn.allow_tf32 = False
         yield
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+        if tf32_mode == "off":
+            torch.backends.cudnn.allow_tf32 = previous_cudnn
 
 
 def default_prompt_wav(model_path: str, prompt_names: tuple[str, ...] = ()) -> str:
@@ -147,12 +151,34 @@ def _batch_error(reason: str, **details: Any) -> RuntimeError:
     return RuntimeError(f"MiniCPMO45Code2WavBatchError {json.dumps(payload, sort_keys=True)}")
 
 
+_LOOKUP_VERIFIED_F32_DIGEST: Any = None
+
+
+def _get_lookup_verified_f32_digest():
+    global _LOOKUP_VERIFIED_F32_DIGEST
+    fn = _LOOKUP_VERIFIED_F32_DIGEST
+    if fn is None:
+        from vllm_omni.distributed.omni_connectors.connectors.shm_connector import lookup_verified_f32_digest
+
+        fn = _LOOKUP_VERIFIED_F32_DIGEST = lookup_verified_f32_digest
+    return fn
+
+
+_EMPTY_U8_CPU = torch.empty(0, dtype=torch.uint8)
+_EMPTY_LONG_CPU = torch.empty(0, dtype=torch.long)
+
+
 def _scalar(value: Any, default: Any = None) -> Any:
+    if value is None:
+        return default
+    t = type(value)
+    if t is int or t is bool or t is str or t is float:
+        return value
     if isinstance(value, torch.Tensor):
         return value.reshape(-1)[0].item() if value.numel() else default
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return _scalar(value[0], default) if value else default
-    return default if value is None else value
+    return value
 
 
 _REF_TARGET_SAMPLE_RATE = 24000
@@ -276,13 +302,22 @@ def reference_campplus_fbank_frames(max_seconds: float) -> int:
     return int(features.shape[0])
 
 
-def _codec_tensor(value: Any, fallback: torch.Tensor) -> torch.Tensor:
+def _codec_tensor(value: Any, fallback: torch.Tensor, *, keep_on_cpu: bool = False) -> torch.Tensor:
     # Codec ids arrive from the connector as host data. A pageable host copy
-    # would block the host once per request per step; stage them pinned.
+    # would block the host once per request per step; stage them pinned unless
+    # the model consumes host token lists directly (e.g. MiniCPM-o 5.5
+    # CausalVocoder), where copying CPU -> CUDA -> .tolist() would force a
+    # blocking D2H sync per request on every step.
     if isinstance(value, torch.Tensor):
-        return to_device_nonblocking(value.reshape(-1).to(dtype=torch.long), fallback.device)
+        flat = value.reshape(-1).to(dtype=torch.long)
+        if keep_on_cpu and flat.device.type == "cpu":
+            return flat
+        return to_device_nonblocking(flat, fallback.device)
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return to_device_nonblocking(torch.as_tensor(value, dtype=torch.long).reshape(-1), fallback.device)
+        host = torch.as_tensor(value, dtype=torch.long).reshape(-1)
+        if keep_on_cpu:
+            return host
+        return to_device_nonblocking(host, fallback.device)
     return fallback.reshape(-1).to(dtype=torch.long)
 
 
@@ -383,6 +418,18 @@ def _slot_resident(item: _WorkItem) -> bool:
     return isinstance(item.previous.token2wav.flow_cache.get("estimator_att_cache"), ResidentAttCache)
 
 
+def _u8_bytes_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    """Zero-allocation C memcmp via CPython memoryview for contiguous 1D uint8 views."""
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    nbytes = int(a.nbytes)
+    if nbytes == 0:
+        return True
+    if a.dtype == np.uint8 and a.flags.c_contiguous and b.flags.c_contiguous:
+        return memoryview(a).cast("B") == memoryview(b).cast("B")
+    return bool(np.array_equal(a, b))
+
+
 class MiniCPMO45Code2Wav(nn.Module):
     """LLM_GENERATION model with request-owned state and compatible batching."""
 
@@ -394,6 +441,9 @@ class MiniCPMO45Code2Wav(nn.Module):
     requires_raw_input_tokens = True
     requires_request_ids = True
     requires_exact_input_shape = True
+    mm_cpu_outputs_immutable = True
+    _supports_raw_ref_prompt_cache = True
+    _keep_codec_tokens_on_cpu = False
     has_preprocess = False
     has_postprocess = False
 
@@ -680,6 +730,79 @@ class MiniCPMO45Code2Wav(nn.Module):
         sample_rate_hz = int(_scalar(sample_rate, 0))
         if sample_rate_hz <= 0:
             raise _batch_error("invalid_ref_audio_sample_rate", sample_rate=sample_rate_hz)
+
+        raw_key: tuple[int, int, bytes, float] | None = None
+        fast_bytes_key: tuple[int, int, float, bytes, bytes, bytes] | None = None
+        raw_u8: np.ndarray | None = None
+        can_use_raw_cache = (
+            isinstance(ref_audio, torch.Tensor)
+            and ref_audio.device.type == "cpu"
+            and ref_audio.dtype == torch.float32
+            and ref_audio.ndim == 1
+            and ref_audio.is_contiguous()
+            and ref_audio.numel() > 0
+            and "_prepare_reference" not in vars(self)
+            and (
+                getattr(type(self), "_prepare_reference", None) is MiniCPMO45Code2Wav._prepare_reference
+                or type(self).__dict__.get("_supports_raw_ref_prompt_cache") is True
+            )
+        )
+        if can_use_raw_cache:
+            n_elems = int(ref_audio.numel())
+            ref_max_s = float(self._ref_max_seconds)
+            raw_digest = _get_lookup_verified_f32_digest()(ref_audio)
+            if raw_digest is None:
+                raw_u8 = ref_audio.detach().numpy().view(np.uint8)
+                nbytes = int(raw_u8.size)
+                mid = nbytes >> 1
+                fast_bytes_key = (
+                    sample_rate_hz,
+                    n_elems,
+                    ref_max_s,
+                    raw_u8[:64].tobytes(),
+                    raw_u8[mid : mid + 64].tobytes(),
+                    raw_u8[-64:].tobytes(),
+                )
+                fast_cache = getattr(self, "_raw_ref_bytes_fast_cache", None)
+                if fast_cache is not None and fast_bytes_key in fast_cache:
+                    snap_u8, cached_key, cached_entry = fast_cache[fast_bytes_key]
+                    if (
+                        self._runtime_prompts.get(cached_key) is cached_entry
+                        and os.path.isfile(cached_entry.path)
+                        and _u8_bytes_equal(raw_u8, snap_u8)
+                    ):
+                        self._runtime_prompts.move_to_end(cached_key)
+                        fast_cache.move_to_end(fast_bytes_key)
+                        return cached_key, cached_entry
+                    if self._runtime_prompts.get(cached_key) is not cached_entry or not os.path.isfile(
+                        cached_entry.path
+                    ):
+                        fast_cache.pop(fast_bytes_key, None)
+                raw_digest = sha256(raw_u8).digest()
+            raw_key = (
+                sample_rate_hz,
+                n_elems,
+                raw_digest,
+                ref_max_s,
+            )
+            raw_cache = getattr(self, "_raw_ref_prompt_cache", None)
+            if raw_cache is not None and raw_key in raw_cache:
+                cached_key, cached_entry = raw_cache[raw_key]
+                if self._runtime_prompts.get(cached_key) is cached_entry and os.path.isfile(cached_entry.path):
+                    self._runtime_prompts.move_to_end(cached_key)
+                    raw_cache.move_to_end(raw_key)
+                    if fast_bytes_key is not None and raw_u8 is not None:
+                        fast_cache = getattr(self, "_raw_ref_bytes_fast_cache", None)
+                        if fast_cache is None:
+                            fast_cache = self._raw_ref_bytes_fast_cache = OrderedDict()
+                        fast_cache[fast_bytes_key] = (np.array(raw_u8, copy=True), cached_key, cached_entry)
+                        fast_cache.move_to_end(fast_bytes_key)
+                        max_fast = max(16, self._runtime_prompt_cache_size * 2)
+                        while len(fast_cache) > max_fast:
+                            fast_cache.popitem(last=False)
+                    return cached_key, cached_entry
+                raw_cache.pop(raw_key, None)
+
         waveform, sample_rate_hz = self._prepare_reference(ref_audio, sample_rate_hz)
         if waveform.numel() == 0:
             raise _batch_error("empty_ref_audio")
@@ -709,7 +832,9 @@ class MiniCPMO45Code2Wav(nn.Module):
             ) as handle:
                 temporary_path = Path(handle.name)
             try:
-                if isinstance(getattr(self, "backend", None), BatchedToken2Wav) and self.backend.speech_window.is_cuda:
+                _backend = getattr(self, "backend", None)
+                _flow = _backend if isinstance(_backend, BatchedToken2Wav) else getattr(_backend, "_flow_backend", None)
+                if isinstance(_flow, BatchedToken2Wav) and _flow.speech_window.is_cuda:
                     from vllm_omni.utils.audio import float32_to_pcm16_bytes
                     from vllm_omni.utils.pcm_wave import mono_pcm16_header
 
@@ -720,6 +845,23 @@ class MiniCPMO45Code2Wav(nn.Module):
                 os.replace(temporary_path, prompt_path)
             finally:
                 temporary_path.unlink(missing_ok=True)
+        if raw_key is not None:
+            raw_cache = getattr(self, "_raw_ref_prompt_cache", None)
+            if raw_cache is None:
+                raw_cache = self._raw_ref_prompt_cache = OrderedDict()
+            raw_cache[raw_key] = (cache_key, entry)
+            raw_cache.move_to_end(raw_key)
+            max_raw = max(16, self._runtime_prompt_cache_size * 2)
+            while len(raw_cache) > max_raw:
+                raw_cache.popitem(last=False)
+            if fast_bytes_key is not None and raw_u8 is not None:
+                fast_cache = getattr(self, "_raw_ref_bytes_fast_cache", None)
+                if fast_cache is None:
+                    fast_cache = self._raw_ref_bytes_fast_cache = OrderedDict()
+                fast_cache[fast_bytes_key] = (np.array(raw_u8, copy=True), cache_key, entry)
+                fast_cache.move_to_end(fast_bytes_key)
+                while len(fast_cache) > max_raw:
+                    fast_cache.popitem(last=False)
         return cache_key, entry
 
     def _resolve_prompt(
@@ -779,6 +921,14 @@ class MiniCPMO45Code2Wav(nn.Module):
             self.backend.evict_prompt(entry.cache_id, entry.path)
         Path(entry.path).unlink(missing_ok=True)
         self._runtime_prompts.pop(cache_key, None)
+        raw_cache = getattr(self, "_raw_ref_prompt_cache", None)
+        if raw_cache:
+            for rk in [k for k, (ck, _) in raw_cache.items() if ck == cache_key]:
+                raw_cache.pop(rk, None)
+        fast_cache = getattr(self, "_raw_ref_bytes_fast_cache", None)
+        if fast_cache:
+            for fk in [k for k, (_, ck, _) in fast_cache.items() if ck == cache_key]:
+                fast_cache.pop(fk, None)
 
     def _commit_runtime_prompt_owners(self, items: list[_WorkItem]) -> None:
         for item in items:
@@ -860,7 +1010,7 @@ class MiniCPMO45Code2Wav(nn.Module):
                 runtime_prompt_key=None,
                 duplex_epoch=-1,
                 duplex_turn_id=-1,
-                segment_text_utf8=torch.empty(0, dtype=torch.uint8),
+                segment_text_utf8=_EMPTY_U8_CPU,
                 tts_is_last_chunk=False,
                 segment_end=False,
                 turn_end=False,
@@ -881,13 +1031,14 @@ class MiniCPMO45Code2Wav(nn.Module):
         tts_is_last_chunk = bool(_scalar(meta.get("tts_is_last_chunk"), False))
         codes = info.get("codes")
         audio = codes.get("audio") if isinstance(codes, Mapping) else None
-        tokens = _codec_tensor(audio, segment)
+        keep_tokens_cpu = bool(getattr(type(self), "_keep_codec_tokens_on_cpu", False))
+        tokens = _codec_tensor(audio, segment, keep_on_cpu=keep_tokens_cpu)
         if int(_scalar(meta.get("code_flat_numel"), tokens.numel())) == 0:
             # The generation scheduler reserves one placeholder token for an
             # empty terminal or segment-boundary chunk. The producer's
             # explicit length is the authority, so do not decode that
             # placeholder as codec data.
-            tokens = segment.new_empty(0, dtype=torch.long)
+            tokens = _EMPTY_LONG_CPU if keep_tokens_cpu else segment.new_empty(0, dtype=torch.long)
         previous = self._states.get(state_id)
         if previous is None:
             if chunk_seq != 0:
@@ -940,9 +1091,12 @@ class MiniCPMO45Code2Wav(nn.Module):
                 expected=previous.prompt_wav,
                 actual=prompt_wav,
             )
+        text_without_audio = bool(_scalar(meta.get(TEXT_WITHOUT_AUDIO_KEY), False))
         segment_text_utf8 = meta.get("llm_output_text_utf8")
-        if not isinstance(segment_text_utf8, torch.Tensor):
-            segment_text_utf8 = torch.empty(0, dtype=torch.uint8)
+        # On a zero-code placeholder the bridge still owns the transcript.
+        # Only a text-only boundary transfers it without codec frames.
+        if not isinstance(segment_text_utf8, torch.Tensor) or (not tokens.numel() and not text_without_audio):
+            segment_text_utf8 = _EMPTY_U8_CPU
         return _WorkItem(
             output_index=index,
             state_id=state_id,
@@ -961,7 +1115,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             tts_is_last_chunk=tts_is_last_chunk,
             segment_end=bool(_scalar(meta.get("segment_end"), False)),
             turn_end=bool(_scalar(meta.get("turn_end"), False)),
-            text_without_audio=bool(_scalar(meta.get(TEXT_WITHOUT_AUDIO_KEY), False)),
+            text_without_audio=text_without_audio,
         )
 
     @staticmethod
@@ -1698,7 +1852,10 @@ class MiniCPMO45Code2Wav(nn.Module):
                 "sr": rates,
                 "meta.duplex_epoch": metadata([item.duplex_epoch for item in items], torch.int32),
                 "meta.duplex_turn_id": metadata([item.duplex_turn_id for item in items], torch.int32),
-                "meta.llm_output_text_utf8": [item.segment_text_utf8 for item in items],
+                "meta.llm_output_text_utf8": [
+                    item.segment_text_utf8.clone() if item.segment_text_utf8.numel() else item.segment_text_utf8
+                    for item in items
+                ],
                 "meta.tts_is_last_chunk": metadata([item.tts_is_last_chunk for item in items], torch.bool),
                 "meta.duplex_audio_cache_epoch": metadata([item.cache_epoch for item in items], torch.int64),
                 "meta.duplex_audio_chunk_seq": metadata([item.chunk_seq for item in items], torch.int64),
@@ -1858,11 +2015,9 @@ class MiniCPMO45Code2Wav(nn.Module):
                 return True
             # Phase B (``token2wav_ref_prefetch_setup`` only).
             self._prefetch_queue.pop(state_id)
-            # Slot rule: the prefetched setup lives in the existing setup-cache
-            # slot, so warm at most one setup that is still waiting for its
-            # chunk 0; later placeholders keep only the prompt features.
+            # Only the single-slot cache needs to reserve its setup until chunk 0.
             self._release_evicted_setup_holder()
-            if self._setup_cache_size <= 0 or self._prefetch_setup_holder is not None:
+            if self._setup_cache_size <= 0 or (self._setup_cache_size == 1 and self._prefetch_setup_holder is not None):
                 return False
             self._watchdog.phase("prefetch/prepare_prompt")
             features = self.backend.prepare_prompt(entry.cache_id, entry.path)

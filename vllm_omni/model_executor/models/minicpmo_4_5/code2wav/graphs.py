@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import functools
+import heapq
+import inspect
 import itertools
 import time
 import weakref
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
 from typing import NamedTuple
 
@@ -18,7 +20,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_omni.platforms.interface import pause_gc_during_capture
-from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
+from vllm_omni.utils.device_copy import DeviceStager, PinnedHostBuffer, index_to_device, to_device_nonblocking
 
 logger = init_logger(__name__)
 
@@ -518,6 +520,72 @@ class HiFTGraphWrapper:
         return speech, cache_source
 
 
+_EULER_PACK_KERNEL = None
+
+
+def _get_fused_euler_update_pack_kernel():
+    global _EULER_PACK_KERNEL
+    if _EULER_PACK_KERNEL is not None:
+        return None if _EULER_PACK_KERNEL is False else _EULER_PACK_KERNEL
+    if torch.version.hip is not None:
+        _EULER_PACK_KERNEL = False
+        return None
+    try:
+        from vllm.triton_utils import tl, triton
+    except Exception:
+        _EULER_PACK_KERNEL = False
+        return None
+
+    @triton.jit(do_not_specialize=("batch_size", "c_x", "width", "total_c"))
+    def _fused_euler_update_pack_kernel(
+        cur_x_ptr,
+        est_ptr,
+        est_in_ptr,
+        batch_size,
+        c_x,
+        width,
+        total_c,
+        dt,
+        c_cond,
+        c_uncond,
+        write_pack: tl.constexpr,
+        block_c: tl.constexpr,
+        est_is_transposed: tl.constexpr = False,
+    ):
+        idx = tl.program_id(0)
+        b = idx // width
+        t = idx % width
+        c_offs = tl.arange(0, block_c)
+        cm = c_offs < c_x
+        b_i64 = b.to(tl.int64)
+        bs_i64 = batch_size.to(tl.int64)
+        cx_i64 = c_x.to(tl.int64)
+        w_i64 = width.to(tl.int64)
+        tc_i64 = total_c.to(tl.int64)
+        c_i64 = c_offs.to(tl.int64)
+        t_i64 = t.to(tl.int64)
+        off_c = (b_i64 * cx_i64 + c_i64) * w_i64 + t_i64
+        if est_is_transposed:
+            off_ec = (b_i64 * w_i64 + t_i64) * cx_i64 + c_i64
+            off_eu = ((b_i64 + bs_i64) * w_i64 + t_i64) * cx_i64 + c_i64
+        else:
+            off_ec = off_c
+            off_eu = ((b_i64 + bs_i64) * cx_i64 + c_i64) * w_i64 + t_i64
+        cx = tl.load(cur_x_ptr + off_c, mask=cm, other=0.0)
+        ec = tl.load(est_ptr + off_ec, mask=cm, other=0.0)
+        eu = tl.load(est_ptr + off_eu, mask=cm, other=0.0)
+        nx = cx + dt * (c_cond * ec - c_uncond * eu)
+        tl.store(cur_x_ptr + off_c, nx, mask=cm)
+        if write_pack:
+            dst_c = (b_i64 * w_i64 + t_i64) * tc_i64 + c_i64
+            dst_u = ((b_i64 + bs_i64) * w_i64 + t_i64) * tc_i64 + c_i64
+            tl.store(est_in_ptr + dst_c, nx, mask=cm)
+            tl.store(est_in_ptr + dst_u, nx, mask=cm)
+
+    _EULER_PACK_KERNEL = _fused_euler_update_pack_kernel
+    return _EULER_PACK_KERNEL
+
+
 def _euler_step(
     cur_x: torch.Tensor,
     estimate: torch.Tensor,
@@ -589,9 +657,9 @@ def _capture_offset(offset: int, bucket: int, steady: int) -> int:
 def _pad_query_for_capture(
     x: torch.Tensor,
     mu_cfg: torch.Tensor,
-    cond_cfg: torch.Tensor,
+    cond_cfg: torch.Tensor | None,
     query_cap: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Pad query tensors to ``query_cap`` the same way ``_decode_cfm`` pads to 16.
 
     ``mu``/``cond`` replicate the last frame (closer continuation than silence);
@@ -603,7 +671,7 @@ def _pad_query_for_capture(
     return (
         F.pad(x, (0, extra)),
         F.pad(mu_cfg, (0, extra), mode="replicate"),
-        F.pad(cond_cfg, (0, extra), mode="replicate"),
+        None if cond_cfg is None else F.pad(cond_cfg, (0, extra), mode="replicate"),
     )
 
 
@@ -674,6 +742,168 @@ def _pad_invalid_queries(mask: torch.Tensor, lengths: torch.Tensor) -> torch.Ten
     """Queries past each CFG row's ``lengths`` take its first query's keys: dropped, but never empty."""
     invalid = torch.arange(int(mask.shape[1]), device=mask.device).unsqueeze(0) >= lengths.unsqueeze(1)
     return torch.where(invalid.unsqueeze(2), mask[:, :1], mask)
+
+
+_SLOT_MASK_KERNELS = None
+
+
+def _get_slot_mask_kernels():
+    global _SLOT_MASK_KERNELS
+    if _SLOT_MASK_KERNELS is not None:
+        return None if _SLOT_MASK_KERNELS is False else _SLOT_MASK_KERNELS
+    if torch.version.hip is not None:
+        _SLOT_MASK_KERNELS = False
+        return None
+    try:
+        from vllm.triton_utils import tl, triton
+    except Exception:
+        _SLOT_MASK_KERNELS = False
+        return None
+
+    @triton.jit(
+        do_not_specialize=("keys", "mel_width", "query_cap", "pool_frames", "sc_r", "sc_k", "sm_r", "sm_q", "sm_k")
+    )
+    def _build_slot_mask_ragged_kernel(
+        columns_ptr,
+        attn_mask_ptr,
+        lengths_ptr,
+        out_ptr,
+        keys,
+        mel_width,
+        query_cap,
+        pool_frames,
+        sc_r,
+        sc_k,
+        sm_r,
+        sm_q,
+        sm_k,
+        block_k: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        q = tl.program_id(1)
+        row_len = tl.load(lengths_ptr + r)
+        q_src = tl.where(q < row_len, q, 0)
+        in_mel = q_src < mel_width
+        k_offs = tl.arange(0, block_k)
+        r_i64 = r.to(tl.int64)
+        col_row = columns_ptr + r_i64 * sc_r
+        mask_row = attn_mask_ptr + r_i64 * sm_r + q_src.to(tl.int64) * sm_q
+        out_row = out_ptr + (r_i64 * query_cap + q.to(tl.int64)) * pool_frames
+        for k0 in range(0, keys, block_k):
+            k = k0 + k_offs
+            km = in_mel & (k < keys)
+            m = tl.load(mask_row + k.to(tl.int64) * sm_k, mask=km, other=0)
+            col = tl.load(col_row + k.to(tl.int64) * sc_k, mask=km, other=pool_frames)
+            valid = km & (m != 0) & (col >= 0) & (col < pool_frames)
+            tl.store(out_row + col, True, mask=valid)
+
+    @triton.jit(do_not_specialize=("keys", "pool_frames", "sc_r", "sc_k"))
+    def _build_slot_mask_uniform_kernel(
+        columns_ptr,
+        out_ptr,
+        keys,
+        pool_frames,
+        sc_r,
+        sc_k,
+        block_k: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        r_i64 = r.to(tl.int64)
+        k_offs = tl.arange(0, block_k)
+        col_row = columns_ptr + r_i64 * sc_r
+        out_row = out_ptr + r_i64 * pool_frames
+        for k0 in range(0, keys, block_k):
+            k = k0 + k_offs
+            km = k < keys
+            col = tl.load(col_row + k.to(tl.int64) * sc_k, mask=km, other=pool_frames)
+            valid = km & (col >= 0) & (col < pool_frames)
+            tl.store(out_row + col, True, mask=valid)
+
+    _SLOT_MASK_KERNELS = (_build_slot_mask_ragged_kernel, _build_slot_mask_uniform_kernel)
+    return _SLOT_MASK_KERNELS
+
+
+def _build_slot_mask_fused(
+    columns: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    cfg_lengths: torch.Tensor | None,
+    *,
+    rows_cfg: int,
+    mel_width: int,
+    query_cap: int,
+    keys: int,
+    pool_frames: int,
+) -> torch.Tensor | None:
+    """Fused 1-launch CUDA/Triton slot-mask scatter + invalid-query pad (bit-exact)."""
+    if (
+        not columns.is_cuda
+        or torch.version.hip is not None
+        or columns.ndim != 2
+        or columns.shape != (rows_cfg, keys)
+        or pool_frames <= 0
+        or query_cap <= 0
+    ):
+        return None
+    kernels = _get_slot_mask_kernels()
+    if kernels is None:
+        return None
+    ragged_k, uniform_k = kernels
+    device = columns.device
+    if attn_mask is None:
+        key_mask = torch.zeros((rows_cfg, 1, pool_frames), dtype=torch.bool, device=device)
+        if keys > 0:
+            with torch.accelerator.device_index(device.index):
+                uniform_k[(rows_cfg,)](
+                    columns,
+                    key_mask,
+                    keys,
+                    pool_frames,
+                    int(columns.stride(0)),
+                    int(columns.stride(1)),
+                    block_k=128,
+                    num_warps=4,
+                )
+        return key_mask.expand(rows_cfg, query_cap, pool_frames)
+    if (
+        cfg_lengths is None
+        or not attn_mask.is_cuda
+        or attn_mask.device != device
+        or attn_mask.dtype != torch.bool
+        or attn_mask.ndim != 3
+        or int(attn_mask.shape[0]) not in (1, rows_cfg)
+        or int(attn_mask.shape[1]) < mel_width
+        or int(attn_mask.shape[2]) < keys
+        or not cfg_lengths.is_cuda
+        or cfg_lengths.device != device
+        or cfg_lengths.ndim != 1
+        or int(cfg_lengths.shape[0]) != rows_cfg
+        or not cfg_lengths.is_contiguous()
+    ):
+        return None
+    slot_mask = torch.zeros((rows_cfg, query_cap, pool_frames), dtype=torch.bool, device=device)
+    if keys > 0 and mel_width > 0:
+        sm_r = int(attn_mask.stride(0)) if int(attn_mask.shape[0]) > 1 else 0
+        sm_q = int(attn_mask.stride(1)) if int(attn_mask.shape[1]) > 1 else 0
+        sm_k = int(attn_mask.stride(2))
+        with torch.accelerator.device_index(device.index):
+            ragged_k[(rows_cfg, query_cap)](
+                columns,
+                attn_mask,
+                cfg_lengths,
+                slot_mask,
+                keys,
+                mel_width,
+                query_cap,
+                pool_frames,
+                int(columns.stride(0)),
+                int(columns.stride(1)),
+                sm_r,
+                sm_q,
+                sm_k,
+                block_k=128,
+                num_warps=4,
+            )
+    return slot_mask
 
 
 def _att_keep_ranges(total: int, keep: tuple[int, int] | None) -> list[tuple[int, int]]:
@@ -902,11 +1132,12 @@ class CFMGraphWrapper:
         attention mask that looks like "nothing is masked").
         """
         try:
-            static_inputs = (
-                tuple(None if tensor is None else tensor.detach().clone() for tensor in inputs)
-                if inputs is not None
-                else _tensors_from_key(key)
-            )
+            with torch.inference_mode(False):
+                static_inputs = (
+                    tuple(None if tensor is None else tensor.detach().clone() for tensor in inputs)
+                    if inputs is not None
+                    else _tensors_from_key(key)
+                )
         except KeyError:
             # An unsupported dtype is a property of this shape alone, so run it
             # eager and keep the other shapes on graphs.
@@ -993,15 +1224,627 @@ class CFMGraphWrapper:
             self._stats["hits"] += 1
 
         static_inputs, static_output, graph = entry
-        for static, current in zip(static_inputs, inputs, strict=True):
+        # Skip write-only output buffers (indices 4=cnn_out, 5=att_out): the
+        # captured graph overwrites both before they are read back.
+        for idx in (0, 1, 2, 3, 6):
+            static = static_inputs[idx]
             if static is not None:
-                static.copy_(current)
+                static.copy_(inputs[idx])
         graph.replay()
         return (
             static_output.detach().clone(),
             static_inputs[4].detach().clone(),
             static_inputs[5].detach().clone(),
         )
+
+
+class SplitKVCFMGraphWrapper:
+    """Per-shape CUDA graph for one DiT Euler step directly on split-K/V caches.
+
+    Eliminates per-step ``_pack_att_cache`` / ``_unpack_att_cache`` copies and
+    aliases ``static_att_in`` to ``static_att_out[..., frames:, :]`` so both
+    ``blocks_forward_chunk_fused`` and ``_blocks_forward_chunk_ragged`` skip
+    their internal history copy while halving per-graph cache VRAM. Supports
+    both homogeneous and ragged (``valid_lengths``) overflow batches whose
+    reference audio exceeds the preallocated ``AttSlotPool`` capacity.
+    """
+
+    def __init__(
+        self,
+        estimator: torch.nn.Module,
+        body_fn: Callable[..., torch.Tensor],
+        *,
+        max_graphs: int = 16,
+    ) -> None:
+        self.estimator = estimator
+        self.body_fn = body_fn
+        self.max_graphs = int(max_graphs)
+        parameter = next(estimator.parameters(), None)
+        self.device = parameter.device if parameter is not None else torch.device("cpu")
+        self.enabled = self.max_graphs > 0 and self.device.type == "cuda" and torch.version.hip is None
+        self._capture_pool = None
+        self._shared_att: dict[tuple, torch.Tensor] = {}
+        self._last_replay_sig: tuple | None = None
+        self._last_replay_refs: tuple[weakref.ref[torch.Tensor] | None, weakref.ref[torch.Tensor] | None] = (
+            None,
+            None,
+        )
+        self._cache: dict[tuple, tuple] = {}
+        self._unsupported: set[tuple] = set()
+        self._stats = {
+            "calls": 0,
+            "hits": 0,
+            "captures": 0,
+            "flushes": 0,
+            "eager": 0,
+            "peak_allocated": 0,
+            "peak_reserved": 0,
+        }
+
+    def stats_snapshot(self) -> dict[str, int]:
+        """Bounded cumulative telemetry for the split-KV step graph cache."""
+        return {**self._stats, "cache_size": len(self._cache)}
+
+    def _record_peak(self) -> None:
+        peak = _memory_peak(self.device)
+        if peak is not None:
+            self._stats["peak_allocated"] = max(self._stats["peak_allocated"], peak[0])
+            self._stats["peak_reserved"] = max(self._stats["peak_reserved"], peak[1])
+
+    def _clear_reuse_state(self) -> None:
+        self._last_replay_sig = None
+        self._last_replay_refs = (None, None)
+
+    def _flush(self) -> None:
+        """Release this generation's private pool without retiring unrelated graphs."""
+        self._capture_pool = None
+        self._shared_att.clear()
+        self._clear_reuse_state()
+        if not self._cache:
+            return
+        torch.accelerator.synchronize(self.device)
+        for entry in self._cache.values():
+            entry[2].reset()
+        self._cache.clear()
+        self._stats["flushes"] += 1
+        logger.info("Split-KV CFM step graph cache flushed; stats=%s", self.stats_snapshot())
+
+    def _disable(self, reason: str, key: tuple) -> None:
+        logger.warning("Disabling split-KV CFM CUDA graphs (%s) for shape=%s; using eager", reason, key, exc_info=True)
+        self.enabled = False
+        self._flush()
+
+    @staticmethod
+    def _normalize_lengths(
+        valid_lengths: list[int] | tuple[int, ...] | torch.Tensor | None,
+        rows: int,
+        frames: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        if valid_lengths is None:
+            return torch.full((rows,), frames, dtype=torch.long, device=device)
+        if isinstance(valid_lengths, torch.Tensor):
+            lengths = valid_lengths.to(device=device, dtype=torch.long).reshape(-1)
+            if lengths.numel() * 2 == rows:
+                lengths = lengths.repeat(2)
+            if lengths.numel() == rows:
+                # Bound the fused CNN gather without synchronizing a device tensor.
+                return lengths.clamp(0, frames)
+        else:
+            if any(n < 0 or n > frames for n in valid_lengths):
+                raise ValueError("CFM lengths must lie within the current chunk")
+            if len(valid_lengths) * 2 == rows:
+                valid_lengths = (*valid_lengths, *valid_lengths)
+            if len(valid_lengths) == rows:
+                return index_to_device(valid_lengths, device)
+        raise ValueError("Expected one CFM length per request or CFG row")
+
+    def _eager(
+        self,
+        estimator_input: torch.Tensor,
+        time_emb: torch.Tensor,
+        cnn_cache: torch.Tensor,
+        att_cache: torch.Tensor,
+        cnn_out: torch.Tensor,
+        att_out: torch.Tensor | None,
+        attn_mask: torch.Tensor | None,
+        lengths: torch.Tensor,
+        modulation: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self._clear_reuse_state()
+        self._stats["eager"] += 1
+        if att_out is None and att_cache.ndim >= 2:
+            att_out = att_cache.new_empty(
+                (
+                    *att_cache.shape[:-2],
+                    int(estimator_input.shape[-1]) + int(att_cache.shape[-2]),
+                    int(att_cache.shape[-1]),
+                )
+            )
+        with torch.no_grad():
+            kwargs = {"modulation": modulation} if modulation is not None else {}
+            result = self.body_fn(
+                self.estimator,
+                estimator_input,
+                time_emb,
+                attn_mask,
+                cnn_cache,
+                att_cache,
+                cnn_out,
+                att_out,
+                lengths,
+                **kwargs,
+            )
+        return result, cnn_out, att_out
+
+    @staticmethod
+    def _bucket_caps(frames: int, cached: int) -> tuple[int, int]:
+        """Round ``(frames, cached)`` to coarse aligned graph buckets.
+
+        ``q_cap=50`` matches steady 25-codec chunks with zero output gap while
+        covering all shorter onset/terminal widths (``2..50``) in the same
+        graph. The 56- and 58-frame terminal widths share the 58-frame bucket
+        so both hit the precaptured terminal graph.
+        """
+        if frames <= 50:
+            q_cap = 50
+        elif frames <= 58:
+            q_cap = 58
+        else:
+            q_cap = _align_up(frames, 16)
+        total_cap = _align_up(q_cap + cached, 256)
+        return q_cap, total_cap - q_cap
+
+    @staticmethod
+    def _fill_bucket_mask(
+        static_mask: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+        lengths: torch.Tensor,
+        *,
+        frames: int,
+        cached: int,
+        q_cap: int,
+    ) -> None:
+        static_mask.zero_()
+        if attn_mask is None:
+            keys = torch.arange(frames, device=lengths.device) < lengths[:, None]
+            static_mask[:, :, :frames] = keys[:, None, :]
+            if cached:
+                static_mask[:, :, q_cap : q_cap + cached] = True
+        else:
+            static_mask[:, :frames, :frames].copy_(attn_mask[:, :, :frames])
+            if cached:
+                static_mask[:, :frames, q_cap : q_cap + cached].copy_(attn_mask[:, :, frames : frames + cached])
+            static_mask.copy_(_pad_invalid_queries(static_mask, lengths))
+        static_mask[:, :, 0] |= (lengths == 0)[:, None]
+
+    @staticmethod
+    def _stage_history(target: torch.Tensor, history: torch.Tensor, *, zero_tail: bool = True) -> None:
+        """Keep masked values finite. Even a zero attention weight propagates a NaN in V."""
+        cached = history.shape[-2]
+        if cached:
+            target[..., :cached, :].copy_(history)
+        if zero_tail and cached < target.shape[-2]:
+            target[..., cached:, :].zero_()
+
+    @staticmethod
+    def _graph_key(estimator_input, time_emb, cnn_cache, att_cache, q_cap, k_cap, modulation=None) -> tuple:
+        """Only query and history widths vary within a bucket."""
+        dev = estimator_input.device
+        stream_id = int(torch.cuda.current_stream(dev).cuda_stream) if dev.type == "cuda" else 0
+        amp_state = (
+            (bool(torch.is_autocast_enabled("cuda")), torch.get_autocast_dtype("cuda"))
+            if dev.type == "cuda"
+            else (False, None)
+        )
+        return (
+            "split_kv_estimator_step",
+            *estimator_input.shape[:2],
+            q_cap,
+            k_cap,
+            estimator_input.dtype,
+            dev,
+            stream_id,
+            _tensor_signature(time_emb),
+            _tensor_signature(cnn_cache),
+            att_cache.shape[:-2],
+            att_cache.shape[-1],
+            att_cache.dtype,
+            bool(torch.backends.cuda.matmul.allow_tf32),
+            bool(torch.backends.cudnn.allow_tf32),
+            torch.get_float32_matmul_precision(),
+            amp_state,
+            _tensor_signature(modulation) if modulation is not None else None,
+        )
+
+    def _alloc_att_buffer(self, att_cache: torch.Tensor, total_cap: int) -> tuple[torch.Tensor, tuple | None]:
+        """Reuse a larger shared KV buffer across smaller buckets without moving captured addresses."""
+        rows = int(att_cache.shape[2])
+        shared_key = (
+            att_cache.shape[:2],
+            att_cache.shape[3],
+            att_cache.shape[5],
+            att_cache.dtype,
+            att_cache.device,
+        )
+        existing = self._shared_att.get(shared_key)
+        if existing is not None:
+            if existing.shape[2] >= rows and existing.shape[4] >= total_cap:
+                return existing[:, :, :rows, :, :total_cap, :], None
+            return att_cache.new_empty((*att_cache.shape[:-2], total_cap, int(att_cache.shape[-1]))), None
+        buf = att_cache.new_empty((*att_cache.shape[:-2], total_cap, int(att_cache.shape[-1])))
+        return buf, shared_key
+
+    def _capture(
+        self,
+        key: tuple,
+        estimator_input: torch.Tensor,
+        time_emb: torch.Tensor,
+        cnn_cache: torch.Tensor,
+        att_cache: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+        lengths: torch.Tensor,
+        *,
+        q_cap: int,
+        k_cap: int,
+        modulation: torch.Tensor | None = None,
+    ) -> tuple | None:
+        self._clear_reuse_state()
+        rows = int(estimator_input.shape[0])
+        frames = int(estimator_input.shape[-1])
+        total_cap = q_cap + k_cap
+        cached = int(att_cache.shape[-2])
+        memory_before = _memory_snapshot(self.device)
+        new_shared_key: tuple | None = None
+        try:
+            with torch.inference_mode(False):
+                static_est_in = estimator_input.new_zeros((rows, int(estimator_input.shape[1]), q_cap))
+                static_est_in[:, :, :frames].copy_(estimator_input)
+                static_time_emb = time_emb.detach().clone()
+                static_cnn_in = cnn_cache.detach().clone()
+                static_cnn_out = torch.empty_like(cnn_cache)
+                # One buffer holds both history (tail) and output (full span) so the
+                # fused/ragged attention bodies detect pointer+stride equality and
+                # skip copying ``att_cache`` into ``att_out[..., q_cap:, :]``.
+                static_att_out, new_shared_key = self._alloc_att_buffer(att_cache, total_cap)
+                static_att_in = static_att_out[..., q_cap:, :]
+                self._stage_history(static_att_in, att_cache, zero_tail=True)
+                static_mask = torch.zeros((rows, q_cap, total_cap), dtype=torch.bool, device=self.device)
+                static_lengths = lengths.detach().clone()
+                static_mod = modulation.detach().clone() if modulation is not None else None
+                self._fill_bucket_mask(
+                    static_mask, attn_mask, static_lengths, frames=frames, cached=cached, q_cap=q_cap
+                )
+        except torch.OutOfMemoryError:
+            self._disable("static buffer allocation failed", key)
+            return None
+        except Exception:
+            logger.warning(
+                "Failed to allocate split-KV CFM static buffers for shape %s; using eager", key, exc_info=True
+            )
+            self._unsupported.add(key)
+            return None
+
+        body_kwargs = {"modulation": static_mod} if static_mod is not None else {}
+        try:
+            current_stream = _graph_api(self.device).current_stream(self.device)
+            warmup_stream = _graph_api(self.device).Stream(device=self.device)
+            warmup_stream.wait_stream(current_stream)
+            try:
+                with (
+                    _graph_api(self.device).stream(warmup_stream),
+                    torch.no_grad(),
+                    _graph_execution_context(self.device),
+                ):
+                    for _ in range(3):
+                        self.body_fn(
+                            self.estimator,
+                            static_est_in,
+                            static_time_emb,
+                            static_mask,
+                            static_cnn_in,
+                            static_att_in,
+                            static_cnn_out,
+                            static_att_out,
+                            static_lengths,
+                            **body_kwargs,
+                        )
+            finally:
+                current_stream.wait_stream(warmup_stream)
+
+            graph = _new_graph(self.device)
+            if self._capture_pool is None:
+                self._capture_pool = _graph_api(self.device).graph_pool_handle()
+            with (
+                torch.no_grad(),
+                _graph_execution_context(self.device),
+                pause_gc_during_capture(),
+                _graph_api(self.device).graph(graph, pool=self._capture_pool),
+            ):
+                static_output = self.body_fn(
+                    self.estimator,
+                    static_est_in,
+                    static_time_emb,
+                    static_mask,
+                    static_cnn_in,
+                    static_att_in,
+                    static_cnn_out,
+                    static_att_out,
+                    static_lengths,
+                    **body_kwargs,
+                )
+        except Exception:
+            self._disable("capture failed", key)
+            return None
+
+        if new_shared_key is not None and new_shared_key not in self._shared_att:
+            self._shared_att[new_shared_key] = static_att_out
+        self._stats["captures"] += 1
+        self._record_peak()
+        logger.info(
+            "Captured split-KV CFM step graph for shape %s (cache=%d/%d, stats=%s)%s",
+            key,
+            len(self._cache) + 1,
+            self.max_graphs,
+            self.stats_snapshot(),
+            _format_memory_delta(memory_before, _memory_snapshot(self.device)),
+        )
+        statics = (
+            static_est_in,
+            static_time_emb,
+            static_cnn_in,
+            static_att_in,
+            static_cnn_out,
+            static_att_out,
+            static_mask,
+            static_lengths,
+            static_mod,
+        )
+        return (statics, static_output, graph)
+
+    def precapture_buckets(
+        self,
+        *,
+        batch_sizes: Iterable[int],
+        query_frames: int = 50,
+        cached_frames: int = 974,
+        in_channels: int,
+        time_dim: int,
+        cnn_shape_per_row: tuple[int, int, int],
+        att_shape_per_row: tuple[int, int, int],
+        dtype: torch.dtype,
+        att_dtype: torch.dtype,
+        modulation: torch.Tensor | None = None,
+    ) -> int:
+        """Capture common overflow shapes and return the number of new graphs retained."""
+        if not self.enabled or self.device.type != "cuda":
+            return 0
+        before = len(self._cache)
+        depth_cnn, cnn_ch, cnn_w = cnn_shape_per_row
+        depth_att, heads, head_dim = att_shape_per_row
+        q_cap, k_cap = self._bucket_caps(query_frames, cached_frames)
+        for batch_size in batch_sizes:
+            if len(self._cache) >= self.max_graphs:
+                break
+            rows = 2 * int(batch_size)
+            try:
+                est_in = torch.zeros((rows, in_channels, q_cap), device=self.device, dtype=dtype)
+                time_emb = torch.zeros((rows, 1, time_dim), device=self.device, dtype=dtype)
+                cnn_in = torch.zeros((depth_cnn, rows, cnn_ch, cnn_w), device=self.device, dtype=dtype)
+                # _capture owns the full static KV buffer. Stage zeros from a scalar.
+                att_in = torch.zeros((), device=self.device, dtype=att_dtype).expand(
+                    depth_att, 2, rows, heads, k_cap, head_dim
+                )
+                key = self._graph_key(est_in, time_emb, cnn_in, att_in, q_cap, k_cap, modulation)
+                if key in self._cache or key in self._unsupported:
+                    continue
+                lengths = torch.full((rows,), q_cap, dtype=torch.long, device=self.device)
+                entry = self._capture(
+                    key,
+                    est_in,
+                    time_emb,
+                    cnn_in,
+                    att_in,
+                    None,
+                    lengths,
+                    q_cap=q_cap,
+                    k_cap=k_cap,
+                    modulation=modulation,
+                )
+            except torch.OutOfMemoryError:
+                self._disable("precapture allocation failed", (rows, q_cap, k_cap))
+                return 0
+            if not self.enabled:
+                return 0
+            if entry is not None:
+                self._cache[key] = entry
+        return len(self._cache) - before
+
+    def replay(
+        self,
+        estimator_input: torch.Tensor,
+        time_emb: torch.Tensor,
+        cnn_cache: torch.Tensor,
+        att_cache: torch.Tensor,
+        cnn_out: torch.Tensor,
+        att_out: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+        valid_lengths: list[int] | tuple[int, ...] | torch.Tensor | None = None,
+        *,
+        clone_outputs: bool = True,
+        skip_att_output: bool = False,
+        modulation: torch.Tensor | None = None,
+        reuse_mask: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Borrow graph outputs until the next replay when cloning is disabled.
+
+        With both borrowing and ``skip_att_output``, the third result is an
+        unwritten placeholder (or ``None`` when ``att_out`` is omitted). The
+        caller must discard it without reading it.
+        """
+        self._stats["calls"] += 1
+        rows = int(estimator_input.shape[0])
+        frames = int(estimator_input.shape[-1])
+        lengths = self._normalize_lengths(valid_lengths, rows, frames, estimator_input.device)
+        if (
+            not self.enabled
+            or estimator_input.device != self.device
+            or cnn_cache.shape != cnn_out.shape
+            or cnn_cache.dtype != cnn_out.dtype
+            or att_cache.device != self.device
+            or att_cache.ndim != 6
+            or (
+                att_out is not None
+                and (att_cache.dtype != att_out.dtype or att_out.device != self.device or att_out.ndim != 6)
+            )
+            or (modulation is not None and modulation.device != self.device)
+            or _graph_api(self.device).is_current_stream_capturing()
+        ):
+            return self._eager(
+                estimator_input,
+                time_emb,
+                cnn_cache,
+                att_cache,
+                cnn_out,
+                att_out,
+                attn_mask,
+                lengths,
+                modulation,
+            )
+
+        cached = int(att_cache.shape[-2])
+        if att_cache.shape[1:3] != (2, rows) or (
+            att_out is not None and att_out.shape != (*att_cache.shape[:-2], frames + cached, att_cache.shape[-1])
+        ):
+            raise ValueError("Incompatible split-KV CFM history and output shapes")
+        if attn_mask is not None and (
+            attn_mask.dtype != torch.bool or attn_mask.shape != (rows, frames, frames + cached)
+        ):
+            raise ValueError("Expected a boolean CFM mask over the current chunk and history")
+        q_cap, k_cap = self._bucket_caps(frames, cached)
+        key = self._graph_key(estimator_input, time_emb, cnn_cache, att_cache, q_cap, k_cap, modulation)
+        if key in self._unsupported:
+            return self._eager(
+                estimator_input,
+                time_emb,
+                cnn_cache,
+                att_cache,
+                cnn_out,
+                att_out,
+                attn_mask,
+                lengths,
+                modulation,
+            )
+        entry = self._cache.get(key)
+        if entry is None:
+            if len(self._cache) >= self.max_graphs:
+                self._flush()
+            entry = self._capture(
+                key,
+                estimator_input,
+                time_emb,
+                cnn_cache,
+                att_cache,
+                attn_mask,
+                lengths,
+                q_cap=q_cap,
+                k_cap=k_cap,
+                modulation=modulation,
+            )
+            if entry is None:
+                return self._eager(
+                    estimator_input,
+                    time_emb,
+                    cnn_cache,
+                    att_cache,
+                    cnn_out,
+                    att_out,
+                    attn_mask,
+                    lengths,
+                    modulation,
+                )
+            self._cache[key] = entry
+        else:
+            self._stats["hits"] += 1
+
+        statics, static_output, graph = entry
+        (
+            static_est_in,
+            static_time_emb,
+            static_cnn_in,
+            static_att_in,
+            static_cnn_out,
+            static_att_out,
+            static_mask,
+            static_lengths,
+            static_mod,
+        ) = statics
+        mask_ver = None if attn_mask is None or attn_mask.is_inference() else attn_mask._version
+        if isinstance(valid_lengths, torch.Tensor):
+            lengths_ver = None if valid_lengths.is_inference() else valid_lengths._version
+            lengths_sig: object = ("tensor", lengths_ver)
+        elif valid_lengths is None:
+            lengths_sig = None
+        else:
+            lengths_sig = tuple(valid_lengths)
+        replay_sig = (key, frames, cached, attn_mask is not None, mask_ver, lengths_sig)
+        last_mask_ref, last_len_ref = self._last_replay_refs
+        same_mask = attn_mask is None if last_mask_ref is None else last_mask_ref() is attn_mask
+        same_len = (
+            not isinstance(valid_lengths, torch.Tensor) if last_len_ref is None else last_len_ref() is valid_lengths
+        )
+        # Inference tensors have no version counter.  They can still be mutated
+        # in place, so never reuse a mask/length staging copy when either input
+        # is an inference tensor.
+        mutable_mask = attn_mask is None or not attn_mask.is_inference()
+        mutable_lengths = not isinstance(valid_lengths, torch.Tensor) or not valid_lengths.is_inference()
+        can_reuse = bool(
+            reuse_mask
+            and self._last_replay_sig == replay_sig
+            and same_mask
+            and same_len
+            and mutable_mask
+            and mutable_lengths
+        )
+        # Clear before mutating static inputs so an interrupted replay never poisons reuse.
+        self._clear_reuse_state()
+
+        static_est_in[:, :, :frames].copy_(estimator_input)
+        if not can_reuse and frames < q_cap:
+            static_est_in[:, :, frames:].zero_()
+        if static_mod is not None:
+            assert modulation is not None
+            static_mod.copy_(modulation)
+        else:
+            static_time_emb.copy_(time_emb)
+        static_cnn_in.copy_(cnn_cache)
+        self._stage_history(static_att_in, att_cache, zero_tail=not can_reuse)
+        if not can_reuse:
+            static_lengths.copy_(lengths)
+            self._fill_bucket_mask(static_mask, attn_mask, static_lengths, frames=frames, cached=cached, q_cap=q_cap)
+        graph.replay()
+        self._last_replay_sig = replay_sig
+        self._last_replay_refs = (
+            weakref.ref(attn_mask) if attn_mask is not None else None,
+            weakref.ref(valid_lengths) if isinstance(valid_lengths, torch.Tensor) else None,
+        )
+        out_view = static_output[:, :, :frames]
+        cnn_copy = static_cnn_out.detach().clone()
+        if skip_att_output and not clone_outputs:
+            return out_view, cnn_copy, att_out
+        if frames == q_cap:
+            att_view = static_att_out[..., : frames + cached, :]
+            if clone_outputs:
+                return out_view.detach().clone(), cnn_copy, att_view.detach().clone()
+            return out_view, cnn_copy, att_view
+        if att_out is None:
+            att_out = att_cache.new_empty((*att_cache.shape[:-2], frames + cached, att_cache.shape[-1]))
+        att_out[..., :frames, :].copy_(static_att_out[..., :frames, :])
+        if cached:
+            att_out[..., frames : frames + cached, :].copy_(static_att_out[..., q_cap : q_cap + cached, :])
+        if clone_outputs:
+            return out_view.detach().clone(), cnn_copy, att_out.detach().clone()
+        return out_view, cnn_copy, att_out
 
 
 def _zero_padded_cnn_cache(
@@ -1225,8 +2068,13 @@ class AttSlotPool:
         # CFG pair on the two physical rows ``2 * slot`` and ``2 * slot + 1``.
         shape = (self.n_timesteps, self.depth, 2, 2 * self.slots, self.heads, self.frames, self.head_dim)
         self.storage = torch.zeros(shape, device=self.device, dtype=self.dtype)
-        # Lowest slot first, so a lightly loaded pool keeps touching the same pages.
-        self._free = list(range(self.slots - 1, -1, -1))
+        # Lowest slot first (strict min-heap), so active streams pack into the
+        # lowest prefix rows even after out-of-order request completions.
+        self._free = list(range(self.slots))
+        heapq.heapify(self._free)
+        self._suffix_range_np = np.arange(self.suffix, dtype=np.int64)
+        self._free_mask_scratch = np.ones(self.frames, dtype=bool)
+        self._free_mask_scratch[: self.suffix] = False
 
     def rows(self) -> torch.Tensor:
         """``(n_t, depth, 2, 2 * slots, heads, frames, head_dim)``: split K/V, one row per request CFG half."""
@@ -1250,7 +2098,7 @@ class AttSlotPool:
         frames = int(cache.shape[5])
         if not self._free or not self.fits(frames):
             return None
-        slot = self._free.pop()
+        slot = heapq.heappop(self._free)
         streaming = frames - self.suffix
         _copy_frame_segments(
             self.storage[:, :, :, 2 * slot : 2 * slot + 2],
@@ -1275,7 +2123,7 @@ class ResidentAttCache:
         self.pool = pool
         self.slot = slot
         self.layout = layout
-        weakref.finalize(self, pool._free.append, slot)
+        weakref.finalize(self, heapq.heappush, pool._free, slot)
 
     @property
     def shape(self) -> torch.Size:
@@ -1576,6 +2424,8 @@ class WholeEulerCFMGraphWrapper:
         row_offsets: bool = False,
         att_copy_max_bytes: int = 0,
         max_companions: int = 3,
+        slot_pool_min_query_frames: int = 200,
+        extra_graph_batches: Sequence[int] = (),
     ) -> None:
         """``ragged_body(estimator, input, t_emb, mask, cnn, att, cnn_out, att_out, lengths)``
         replaces ``estimator.blocks_forward_chunk`` in the captured solve when
@@ -1612,6 +2462,9 @@ class WholeEulerCFMGraphWrapper:
         self._tail_query_width = 0
         self.offset_bucket_frames = int(offset_bucket_frames)
         self.micro_batch_size = 4 if micro_batch_size is None else int(micro_batch_size)
+        self._extra_graph_batches = tuple(
+            sorted({int(b) for b in extra_graph_batches if 1 < int(b) < self.micro_batch_size})
+        )
         # ``max_serial_batch`` only caps the default ``max_graph_batch``.
         if max_graph_batch is None:
             if max_serial_batch is not None and max_serial_batch < self.micro_batch_size:
@@ -1621,7 +2474,9 @@ class WholeEulerCFMGraphWrapper:
         else:
             self.max_graph_batch = int(max_graph_batch)
         if pad_max_rows is None:
-            pad_max_rows = self.micro_batch_size // 4
+            # With padded rows zero-masked (0 key tiles in cfm_attention), a single
+            # power-of-two replay (e.g., B=9..15 inside B=16) beats splitting into 2 replays.
+            pad_max_rows = max(0, self.micro_batch_size // 2 - 1) if self.micro_batch_size >= 4 else 0
         self.pad_max_rows = max(0, int(pad_max_rows))
         # Largest steady cache length a caller announced; sizes the arena storage.
         self._att_capacity = 0
@@ -1665,6 +2520,7 @@ class WholeEulerCFMGraphWrapper:
         # length is known; their graphs and staging buffers are kept apart
         # from the arena's so an arena flush never retires them.
         self.att_slots = int(att_slots) if ragged_body is not None and modulation_fn is not None else 0
+        self.slot_pool_min_query_frames = max(0, int(slot_pool_min_query_frames))
         self.slot_pool: AttSlotPool | None = None
         self.npu_mixed_history = False
         self.row_offsets = bool(row_offsets) and self.att_slots > 0
@@ -1674,6 +2530,18 @@ class WholeEulerCFMGraphWrapper:
         self._max_companions = max(0, int(max_companions))
         self._capture_stream = None
         self._capture_pool = None
+        self._slot_index_host_ring = [PinnedHostBuffer() for _ in range(16)]
+        self._slot_index_host_cursor = 0
+        self._slot_lengths_stager = DeviceStager(dtype=torch.int64, slots=32, group=8, capacity=256)
+        self._ragged_accepts_qi = False
+        if self.ragged_body is not None:
+            try:
+                sig = inspect.signature(self.ragged_body)
+                self._ragged_accepts_qi = "query_invariant_mask" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                self._ragged_accepts_qi = False
 
     def stats_snapshot(self) -> dict[str, int]:
         """Bounded cumulative telemetry for the graph cache."""
@@ -1729,6 +2597,7 @@ class WholeEulerCFMGraphWrapper:
         out_att_cache: torch.Tensor,
         *,
         batch_size: int,
+        query_invariant_mask: bool = False,
     ) -> torch.Tensor:
         cur_x = statics.x
         width = int(statics.mu_cfg.shape[2])
@@ -1736,6 +2605,99 @@ class WholeEulerCFMGraphWrapper:
         slotted = statics.slot_rows is not None
         no_cache = [None] * len(self.estimator.blocks)
         mixed_precision = self._euler_dtype != self.dtype
+        c_x = int(cur_x.shape[1])
+        c_mu = int(statics.mu_cfg.shape[1])
+        c_spk = int(statics.speakers_cfg.shape[1])
+        c_cond = int(statics.cond_cfg.shape[1])
+        total_c = c_x + c_mu + c_spk + c_cond
+        pack_kernel = (
+            _get_fused_euler_update_pack_kernel()
+            if (
+                batch_size >= 2
+                and not mixed_precision
+                and statics.lengths is not None
+                and cur_x.is_cuda
+                and torch.version.hip is None
+                and cur_x.dtype == torch.float32
+                and cur_x.is_contiguous()
+                and 0 < c_x <= 128
+                and width > 0
+            )
+            else None
+        )
+        if pack_kernel is not None:
+            # Clone initial x so the in-place Euler update never mutates statics.x.
+            cur_x = cur_x.clone()
+            est_in_cl = cur_x.new_empty((2 * batch_size, width, total_c))
+            x_t = cur_x.transpose(1, 2)
+            est_in_cl[:batch_size, :, :c_x].copy_(x_t)
+            est_in_cl[batch_size:, :, :c_x].copy_(x_t)
+            est_in_cl[:, :, c_x : c_x + c_mu].copy_(statics.mu_cfg.transpose(1, 2))
+            est_in_cl[:, :, c_x + c_mu : c_x + c_mu + c_spk].copy_(
+                statics.speakers_cfg.unsqueeze(1).expand(-1, width, -1)
+            )
+            est_in_cl[:, :, c_x + c_mu + c_spk :].copy_(statics.cond_cfg.transpose(1, 2))
+            est_in_view = est_in_cl.transpose(1, 2)
+            block_c = 1 << (c_x - 1).bit_length()
+            if block_c < 16:
+                block_c = 16
+            c_cond_f = 1.0 + self.inference_cfg_rate
+            c_uncond_f = self.inference_cfg_rate
+            last_step = self.n_timesteps - 1
+            for step in range(self.n_timesteps):
+                dt = self.dt_steps[step]
+                args = (
+                    est_in_view,
+                    statics.time_embeddings[step],
+                    statics.attn_mask,
+                    statics.cnn_cache[step],
+                    no_cache if slotted else statics.att_cache[step],
+                    out_cnn_cache[step],
+                    out_att_cache[step],
+                )
+                assert self.ragged_body is not None
+                kwargs: dict[str, object] = (
+                    {} if statics.modulation is None else {"modulation": statics.modulation[step]}
+                )
+                if slotted:
+                    kwargs["slots"] = (statics.slot_rows, statics.slot_positions)
+                if query_invariant_mask and self._ragged_accepts_qi:
+                    kwargs["query_invariant_mask"] = True
+                estimate = self.ragged_body(self.estimator, *args, statics.lengths, **kwargs)
+                if (
+                    estimate.is_cuda
+                    and estimate.device == cur_x.device
+                    and estimate.dtype == torch.float32
+                    and tuple(estimate.shape) == (2 * batch_size, c_x, width)
+                ):
+                    est_is_transposed = not estimate.is_contiguous() and estimate.stride() == (width * c_x, 1, c_x)
+                    if not est_is_transposed and not estimate.is_contiguous():
+                        estimate = estimate.contiguous()
+                    with torch.accelerator.device_index(cur_x.device.index):
+                        pack_kernel[(batch_size * width,)](
+                            cur_x,
+                            estimate,
+                            est_in_cl,
+                            batch_size,
+                            c_x,
+                            width,
+                            total_c,
+                            dt,
+                            c_cond_f,
+                            c_uncond_f,
+                            write_pack=(step < last_step),
+                            block_c=block_c,
+                            est_is_transposed=est_is_transposed,
+                            num_warps=4,
+                        )
+                else:
+                    cur_x = _euler_step(cur_x, estimate, dt, self.inference_cfg_rate, batch_size)
+                    if step < last_step:
+                        x_t = cur_x.transpose(1, 2)
+                        est_in_cl[:batch_size, :, :c_x].copy_(x_t)
+                        est_in_cl[batch_size:, :, :c_x].copy_(x_t)
+            return cur_x
+
         for step in range(self.n_timesteps):
             dt = self.dt_steps[step]
             model_x = cur_x.to(dtype=self.dtype) if mixed_precision else cur_x
@@ -1756,6 +2718,8 @@ class WholeEulerCFMGraphWrapper:
                 kwargs = {} if statics.modulation is None else {"modulation": statics.modulation[step]}
                 if slotted:
                     kwargs["slots"] = (statics.slot_rows, statics.slot_positions)
+                if query_invariant_mask and self._ragged_accepts_qi:
+                    kwargs["query_invariant_mask"] = True
                 estimate = self.ragged_body(self.estimator, *args, statics.lengths, **kwargs)
             elif slotted:
                 estimate = self.estimator.blocks_forward_chunk(*args)
@@ -1782,13 +2746,16 @@ class WholeEulerCFMGraphWrapper:
         return cur_x
 
     def _graph_batches(self) -> list[int]:
-        """Native graph batch sizes: the powers of two below ``micro_batch_size``, and it."""
+        """Native graph batch sizes: powers of two plus optional intermediate buckets up to ``micro_batch_size``."""
         sizes = []
         size = 1
         while size < self.micro_batch_size:
             sizes.append(size)
             size *= 2
         sizes.append(self.micro_batch_size)
+        extra = getattr(self, "_extra_graph_batches", ())
+        if extra:
+            sizes = sorted({*sizes, *(b for b in extra if 1 < b < self.micro_batch_size)})
         return sizes
 
     def _plan_groups(self, batch_size: int) -> list[tuple[int, int]]:
@@ -1853,9 +2820,12 @@ class WholeEulerCFMGraphWrapper:
         pairs = [
             (statics.mu_cfg, mu_cfg),
             (statics.speakers_cfg, speakers_cfg),
-            (statics.cond_cfg, cond_cfg),
             (statics.attn_mask, attn_mask),
         ]
+        if cond_cfg is None:
+            statics.cond_cfg.zero_()
+        else:
+            pairs.append((statics.cond_cfg, cond_cfg))
         if statics.lengths is not None:
             assert lengths is not None
             if isinstance(lengths, int):
@@ -1866,6 +2836,9 @@ class WholeEulerCFMGraphWrapper:
                 pairs.append((statics.lengths, lengths))
         for static, value in pairs:
             static.unflatten(0, (2, graph_batch))[:, :rows].copy_(value.unflatten(0, (2, batch_size))[:, start:stop])
+        if rows < graph_batch:
+            # Clear stale mask bits on padded rows so key_tile_end skips all K/V tiles.
+            statics.attn_mask.unflatten(0, (2, graph_batch))[:, rows:].zero_()
         if cnn_cache is None:
             statics.cnn_cache.zero_()
         else:
@@ -1937,19 +2910,20 @@ class WholeEulerCFMGraphWrapper:
         key_frames: int,
         **slots: torch.Tensor,
     ) -> _WholeEulerStatics:
-        return _WholeEulerStatics(
-            x=arena.get_x_staging(graph_batch, channels, query_cap, dtype=self._euler_dtype),
-            mu_cfg=arena.get_mu_staging(graph_batch, channels, query_cap),
-            speakers_cfg=arena.get_speakers_staging(graph_batch, spk_dim),
-            cond_cfg=arena.get_cond_staging(graph_batch, channels, query_cap),
-            cnn_cache=arena.get_cnn_cache_in(graph_batch),
-            att_cache=att_cache,
-            attn_mask=arena.get_mask_staging(graph_batch, query_cap, key_frames),
-            time_embeddings=arena.get_time_embeddings(graph_batch),
-            lengths=arena.get_lengths_staging(graph_batch) if self.ragged_body is not None else None,
-            modulation=arena.get_modulation(self.modulation_fn) if self.modulation_fn is not None else None,
-            **slots,
-        )
+        with torch.inference_mode(False):
+            return _WholeEulerStatics(
+                x=arena.get_x_staging(graph_batch, channels, query_cap, dtype=self._euler_dtype),
+                mu_cfg=arena.get_mu_staging(graph_batch, channels, query_cap),
+                speakers_cfg=arena.get_speakers_staging(graph_batch, spk_dim),
+                cond_cfg=arena.get_cond_staging(graph_batch, channels, query_cap),
+                cnn_cache=arena.get_cnn_cache_in(graph_batch),
+                att_cache=att_cache,
+                attn_mask=arena.get_mask_staging(graph_batch, query_cap, key_frames),
+                time_embeddings=arena.get_time_embeddings(graph_batch),
+                lengths=arena.get_lengths_staging(graph_batch) if self.ragged_body is not None else None,
+                modulation=arena.get_modulation(self.modulation_fn) if self.modulation_fn is not None else None,
+                **slots,
+            )
 
     def _capture(
         self,
@@ -1975,7 +2949,7 @@ class WholeEulerCFMGraphWrapper:
         if self.att_slots:
             # Streaming chunks run from the slot pool; the arena only holds
             # what reaches it (the prompt solve or fallback), not a steady batch.
-            capacity, rows = max(capacity, offset + query_cap), max(rows, graph_batch)
+            capacity, rows = offset + query_cap, graph_batch
         capacity = _align_up(capacity, _ATT_FRAME_ALIGN)
         if self._cache and not arena.att_cache_fits(max(graph_batch, rows), offset + query_cap):
             # The captured graphs hold views of the current storage: retire
@@ -2034,6 +3008,7 @@ class WholeEulerCFMGraphWrapper:
         graph_batch: int,
         where: str,
         retry_pre_capture_oom: bool = False,
+        query_invariant_mask: bool = False,
     ) -> tuple | None:
         """Return a captured graph or decline replay so the caller can fall back."""
         static_x = statics.x
@@ -2063,7 +3038,9 @@ class WholeEulerCFMGraphWrapper:
                 ):
                     for _ in range(3):
                         static_x.copy_(initial_x)
-                        self._run_euler_loop(*loop_args, batch_size=graph_batch)
+                        self._run_euler_loop(
+                            *loop_args, batch_size=graph_batch, query_invariant_mask=query_invariant_mask
+                        )
             finally:
                 current_stream.wait_stream(warmup_stream)
             warmup_host_s = time.perf_counter() - warmup_started
@@ -2082,7 +3059,9 @@ class WholeEulerCFMGraphWrapper:
                 pause_gc_during_capture(),
                 _graph_api(self.device).graph(graph, **capture_kwargs),
             ):
-                static_final_x = self._run_euler_loop(*loop_args, batch_size=graph_batch)
+                static_final_x = self._run_euler_loop(
+                    *loop_args, batch_size=graph_batch, query_invariant_mask=query_invariant_mask
+                )
             capture_host_s = time.perf_counter() - capture_started
         except Exception as error:
             if retry_pre_capture_oom and not capture_entered and isinstance(error, torch.OutOfMemoryError):
@@ -2110,6 +3089,25 @@ class WholeEulerCFMGraphWrapper:
     @staticmethod
     def _graph_key(graph_batch, query_cap, offset, x):
         return ("whole_euler", graph_batch, query_cap, offset, str(x.dtype), str(x.device))
+
+    def has_cached_arena_graph(
+        self,
+        *,
+        batch_size: int,
+        mel_width: int,
+        offset: int,
+        x: torch.Tensor,
+        att_keep: tuple[int, int] | None = None,
+    ) -> bool:
+        """Check all uniform-width arena keys without capturing or changing replay statistics."""
+        if not 0 < batch_size <= self.max_graph_batch or not self._cache:
+            return False
+        query_cap = _capture_query_width(mel_width, self.query_widths, self._tail_query_width)
+        offset_cap = _capture_offset(offset, self.offset_bucket_frames, sum(att_keep) if att_keep is not None else 0)
+        return all(
+            self._graph_key(graph_batch, query_cap, offset_cap, x) in self._cache
+            for graph_batch, _ in self._plan_groups(batch_size)
+        )
 
     def _ensure_graph(
         self,
@@ -2299,6 +3297,7 @@ class WholeEulerCFMGraphWrapper:
         groups: list[tuple[int, int]],
         fills: list,
         group_caps=None,
+        group_pool_prefixes: list[int] | None = None,
         **entry_args,
     ) -> list[tuple] | None:
         """Acquire every group before replay changes request state in place.
@@ -2311,6 +3310,8 @@ class WholeEulerCFMGraphWrapper:
             for i, ((graph_batch, _), fill) in enumerate(zip(groups, fills, strict=True)):
                 if group_caps is not None:
                     entry_args["query_cap"] = group_caps[i]
+                if group_pool_prefixes is not None:
+                    entry_args["pool_prefix"] = group_pool_prefixes[i]
                 key = ensure(graph_batch=graph_batch, fill=fill, **entry_args)
                 if key is None:
                     return None
@@ -2329,7 +3330,7 @@ class WholeEulerCFMGraphWrapper:
             if prefix < 0 or suffix <= 0 or self.query_bucket_frames <= 1:
                 return None
             max_query = max(self.query_widths) if self.query_widths else self.query_bucket_frames
-            max_query = max(max_query, 200)
+            max_query = max(max_query, self.slot_pool_min_query_frames)
             frames = _align_up(prefix + suffix + max_query, _ATT_FRAME_ALIGN)
             try:
                 pool = AttSlotPool(
@@ -2348,11 +3349,36 @@ class WholeEulerCFMGraphWrapper:
             logger.info("Whole-Euler slot pool: %d x %d frames, %.2f GiB", pool.slots, pool.frames, gib)
         return pool if pool.suffix == suffix else None
 
+    @staticmethod
+    def _slot_graph_key(
+        graph_batch: int,
+        query_cap: int,
+        prefix: int,
+        full_rows: int,
+        qi: bool,
+    ) -> tuple:
+        if prefix == full_rows and not qi:
+            return ("whole_euler_slots", graph_batch, query_cap)
+        return ("whole_euler_slots", graph_batch, query_cap, prefix, qi)
+
     def _ensure_slot_graph(
-        self, *, graph_batch: int, query_cap: int, channels: int, spk_dim: int, fill
+        self,
+        *,
+        graph_batch: int,
+        query_cap: int,
+        channels: int,
+        spk_dim: int,
+        fill,
+        pool_prefix: int | None = None,
+        query_invariant_mask: bool = False,
     ) -> tuple | None:
         """Return the slot graph key, capturing on first use."""
-        key = ("whole_euler_slots", graph_batch, query_cap)
+        pool = self.slot_pool
+        assert pool is not None
+        full_rows = 2 * pool.slots
+        prefix = full_rows if pool_prefix is None else min(full_rows, max(2 * graph_batch, int(pool_prefix)))
+        qi = bool(query_invariant_mask)
+        key = self._slot_graph_key(graph_batch, query_cap, prefix, full_rows, qi)
         if key in self._slot_graphs:
             self._stats["hits"] += 1
             return key
@@ -2361,32 +3387,40 @@ class WholeEulerCFMGraphWrapper:
         if len(self._cache) + len(self._slot_graphs) >= self.max_graphs:
             self._unsupported.add(key)
             return None
-        pool = self.slot_pool
-        assert pool is not None
         arena = self._slot_arena
+        att_view = pool.rows() if prefix == full_rows else pool.rows()[:, :, :, :prefix]
         try:
-            statics = self._statics(
-                arena,
-                graph_batch=graph_batch,
-                channels=channels,
-                query_cap=query_cap,
-                spk_dim=spk_dim,
-                att_cache=pool.rows(),
-                key_frames=pool.frames,
-                slot_rows=arena._buffer("slot_rows", (2 * graph_batch,), dtype=torch.long),
-                # Nothing is written until a replay says where.
-                slot_positions=arena._buffer(
-                    "slot_positions", (2 * graph_batch, query_cap), new=_minus_ones, dtype=torch.int32
-                ),
-            )
-            out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
-            fill(statics)
+            with torch.inference_mode(False):
+                statics = self._statics(
+                    arena,
+                    graph_batch=graph_batch,
+                    channels=channels,
+                    query_cap=query_cap,
+                    spk_dim=spk_dim,
+                    att_cache=att_view,
+                    key_frames=pool.frames,
+                    slot_rows=arena._buffer("slot_rows", (2 * graph_batch,), dtype=torch.long),
+                    # Nothing is written until a replay says where.
+                    slot_positions=arena._buffer(
+                        "slot_positions", (2 * graph_batch, query_cap), new=_minus_ones, dtype=torch.int32
+                    ),
+                )
+                out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
+                fill(statics)
         except Exception:
             logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)
             self._unsupported.add(key)
             return None
-        where = f"slot pool {pool.slots} x {pool.frames} frames"
-        entry = self._record(key, statics, out_cnn_cache, pool.rows(), graph_batch=graph_batch, where=where)
+        where = f"slot pool {prefix // 2}/{pool.slots} x {pool.frames} frames"
+        entry = self._record(
+            key,
+            statics,
+            out_cnn_cache,
+            att_view,
+            graph_batch=graph_batch,
+            where=where,
+            query_invariant_mask=qi,
+        )
         if entry is None:
             return None
         self._slot_graphs[key] = entry
@@ -2408,7 +3442,9 @@ class WholeEulerCFMGraphWrapper:
         lengths: torch.Tensor | int,
         att_keep: tuple[int, int],
         groups: list[tuple[int, int]],
-    ) -> tuple[torch.Tensor, torch.Tensor, list[ResidentAttCache]] | None:
+        query_invariant_mask: bool = False,
+        discard_att_rows: list[bool] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[ResidentAttCache | torch.Tensor]] | None:
         """``replay`` on resident caches (``AttSlotPool``); ``None`` leaves the batch to the arena.
 
         Each row's new frames take free frames of its slot, its logical
@@ -2450,34 +3486,139 @@ class WholeEulerCFMGraphWrapper:
         # Per CFG row, in one host buffer (one copy to the device): its pool
         # row, the slot frame each query writes (-1: none), and the slot frame
         # of each logical key (a row's current padding maps past the slot and
-        # is dropped).
+        # is dropped). On CUDA write directly into the pre-allocated pinned
+        # staging slice to avoid a per-step 268 KB mmap() + double copy.
         rows_cfg, keys = 2 * batch_size, mel_width + max(offsets)
-        host = np.full((rows_cfg, 1 + query_cap + keys), -1, dtype=np.int64)
-        host[:, 1 + query_cap :] = pool.frames
+        cols = 1 + query_cap + keys
+        host_shape = (rows_cfg, cols)
         new_frames: list[np.ndarray] = []
-        for row, (handle, length) in enumerate(zip(handles, row_lengths, strict=True)):
+        free = getattr(pool, "_free_mask_scratch", None)
+        if free is None or free.shape != (pool.frames,):
             free = np.ones(pool.frames, dtype=bool)
             free[: pool.suffix] = False
-            free[handle.layout] = False
-            frames = np.flatnonzero(free)[:length]
-            new_frames.append(frames)
-            halves = [row, row + batch_size]
-            host[halves, 0] = [2 * handle.slot, 2 * handle.slot + 1]
-            host[halves, 1 : 1 + length] = frames
-            host[halves, 1 + query_cap : 1 + query_cap + length] = frames
-            cached = handle.physical_frames()
-            host[halves, 1 + query_cap + mel_width : 1 + query_cap + mel_width + len(cached)] = cached
+            pool._free_mask_scratch = free
+        suffix_np = getattr(pool, "_suffix_range_np", None)
+        if suffix_np is None or len(suffix_np) != pool.suffix:
+            suffix_np = np.arange(pool.suffix, dtype=np.int64)
+            pool._suffix_range_np = suffix_np
+        suffix_len = int(pool.suffix)
+        q_end = 1 + query_cap
+        k_cached_start = q_end + mel_width
+
+        def _fill_slot_host(host: np.ndarray) -> None:
+            host[:, :q_end] = -1
+            host[:, q_end:] = pool.frames
+            for row, (handle, length) in enumerate(zip(handles, row_lengths, strict=True)):
+                layout = handle.layout
+                if layout:
+                    free[layout] = False
+                frames = np.flatnonzero(free)[:length]
+                if layout:
+                    free[layout] = True
+                new_frames.append(frames)
+                slot2 = 2 * handle.slot
+                host[row, 0] = slot2
+                host[row + batch_size, 0] = slot2 + 1
+                host[row, 1 : 1 + length] = frames
+                host[row, q_end : q_end + length] = frames
+                n_layout = len(layout)
+                if n_layout:
+                    host[row, k_cached_start : k_cached_start + n_layout] = layout
+                if suffix_len:
+                    host[row, k_cached_start + n_layout : k_cached_start + n_layout + suffix_len] = suffix_np
+            # Unconditional half shares identical query/key positions (cols 1:).
+            host[batch_size:, 1:] = host[:batch_size, 1:]
+
         device = x_cap.device
-        index = to_device_nonblocking(torch.from_numpy(host), device)
-        slot_rows, positions, columns = index.split((1, query_cap, keys), dim=1)
-        columns = columns.unsqueeze(1).expand(-1, mel_width, -1)
-        slot_mask = torch.zeros((rows_cfg, query_cap, pool.frames + 1), dtype=torch.bool, device=device)
-        if attn_mask is None:
-            slot_mask[:, :mel_width].scatter_(2, columns, True)
+        if device.type == "cuda" and torch.version.hip is None:
+            ring = self._slot_index_host_ring
+            n_ring = len(ring)
+            start_idx = self._slot_index_host_cursor
+            needed = rows_cfg * cols
+            max_query = max(self.query_widths) if self.query_widths else max(query_cap, self.slot_pool_min_query_frames)
+            min_elements = max(needed, 2 * max(32, pool.slots) * (1 + max_query + pool.frames))
+            chosen_idx = -1
+            # Prefer an already-allocated free slot large enough to avoid live cudaHostAlloc.
+            for off in range(n_ring):
+                cand_idx = (start_idx + off) % n_ring
+                buf = ring[cand_idx]
+                hbuf = buf._host
+                done = buf._done
+                if (
+                    hbuf is not None
+                    and hbuf.dtype == torch.int64
+                    and hbuf.numel() >= needed
+                    and (done is None or done.query())
+                ):
+                    chosen_idx = cand_idx
+                    break
+            if chosen_idx < 0:
+                chosen_idx = start_idx
+                for off in range(n_ring):
+                    cand_idx = (start_idx + off) % n_ring
+                    done = ring[cand_idx]._done
+                    if done is None or done.query():
+                        chosen_idx = cand_idx
+                        break
+            host_buf = ring[chosen_idx]
+            self._slot_index_host_cursor = (chosen_idx + 1) % n_ring
+            with host_buf.stage(host_shape, torch.int64, device, min_elements=min_elements) as staged:
+                _fill_slot_host(staged.numpy())
+                index = torch.empty(host_shape, dtype=torch.int64, device=device)
+                index.copy_(staged, non_blocking=True)
         else:
-            slot_mask[:, :mel_width].scatter_(2, columns, attn_mask[:, :mel_width, :keys])
-        cfg_lengths = lengths if isinstance(lengths, torch.Tensor) else index_to_device(row_lengths * 2, device)
-        slot_mask = _pad_invalid_queries(slot_mask[..., : pool.frames], cfg_lengths)
+            host = np.empty(host_shape, dtype=np.int64)
+            _fill_slot_host(host)
+            index = to_device_nonblocking(torch.from_numpy(host), device)
+        slot_rows, positions, columns = index.split((1, query_cap, keys), dim=1)
+        if attn_mask is None:
+            fused_mask = _build_slot_mask_fused(
+                columns,
+                None,
+                None,
+                rows_cfg=rows_cfg,
+                mel_width=mel_width,
+                query_cap=query_cap,
+                keys=keys,
+                pool_frames=pool.frames,
+            )
+            if fused_mask is not None:
+                slot_mask = fused_mask
+            else:
+                key_mask = torch.zeros((rows_cfg, 1, pool.frames + 1), dtype=torch.bool, device=device)
+                key_mask.scatter_(2, columns.unsqueeze(1), True)
+                # Uniform rows (all row_lengths == mel_width > 0): valid and padded
+                # queries attend the exact same key set, so an expanded zero-copy
+                # view matches _pad_invalid_queries bit-for-bit with 5 fewer ops.
+                slot_mask = key_mask[:, :, : pool.frames].expand(rows_cfg, query_cap, pool.frames)
+        else:
+            if isinstance(lengths, torch.Tensor):
+                cfg_lengths = lengths
+            elif (
+                device.type == "cuda"
+                and torch.version.hip is None
+                and (stager := getattr(self, "_slot_lengths_stager", None)) is not None
+            ):
+                cfg_lengths = stager(row_lengths * 2, device)
+            else:
+                cfg_lengths = index_to_device(row_lengths * 2, device)
+            fused_mask = _build_slot_mask_fused(
+                columns,
+                attn_mask,
+                cfg_lengths,
+                rows_cfg=rows_cfg,
+                mel_width=mel_width,
+                query_cap=query_cap,
+                keys=keys,
+                pool_frames=pool.frames,
+            )
+            if fused_mask is not None:
+                slot_mask = fused_mask
+            else:
+                columns_exp = columns.unsqueeze(1).expand(-1, mel_width, -1)
+                slot_mask = torch.zeros((rows_cfg, query_cap, pool.frames + 1), dtype=torch.bool, device=device)
+                slot_mask[:, :mel_width].scatter_(2, columns_exp, attn_mask[:, :mel_width, :keys])
+                slot_mask = _pad_invalid_queries(slot_mask[..., : pool.frames], cfg_lengths)
         request_rows = slot_rows.squeeze(1).unflatten(0, (2, batch_size))
         request_positions = positions.unflatten(0, (2, batch_size))
 
@@ -2506,14 +3647,33 @@ class WholeEulerCFMGraphWrapper:
             offset=0,
             lengths=lengths,
         )
+        full_rows = 2 * pool.slots
+        use_compact = self.device.type == "cuda" and torch.version.hip is None and self.dtype == torch.float32
+        group_pool_prefixes: list[int] = []
+        g_start = 0
+        for graph_batch, rows in groups:
+            g_stop = g_start + rows
+            max_slot = max(h.slot for h in handles[g_start:g_stop])
+            prefix = (
+                2 * graph_batch
+                if use_compact and graph_batch >= 8 and max_slot < graph_batch and 2 * graph_batch < full_rows
+                else full_rows
+            )
+            group_pool_prefixes.append(prefix)
+            g_start = g_stop
+        qi = bool(
+            query_invariant_mask or (self.device.type == "cuda" and torch.version.hip is None and attn_mask is None)
+        )
         entries = self._group_entries(
             self._slot_graphs,
             self._ensure_slot_graph,
             groups,
             fills,
+            group_pool_prefixes=group_pool_prefixes,
             query_cap=query_cap,
             channels=int(x_cap.shape[1]),
             spk_dim=int(speakers_cfg.shape[1]),
+            query_invariant_mask=qi,
         )
         if entries is None:
             return None
@@ -2531,19 +3691,77 @@ class WholeEulerCFMGraphWrapper:
             out_cnn_rows[:, :, :, start:stop].copy_(out_cnn_cache.unflatten(2, (2, graph_batch))[:, :, :, :rows])
             start = stop
 
-        for handle, frames in zip(handles, new_frames, strict=True):
+        out_handles: list[ResidentAttCache | torch.Tensor] = []
+        for idx, (handle, frames) in enumerate(zip(handles, new_frames, strict=True)):
+            if discard_att_rows is not None and discard_att_rows[idx]:
+                # Writing only into free slot frames leaves pool.suffix and
+                # handle.layout untouched; return the caller's original cache
+                # unchanged and let any newly adopted temporary slot recycle.
+                out_handles.append(att_rows[idx])
+                continue
             layout = [*frames.tolist(), *handle.layout]
             # The streaming frames the trim keeps are its first range.
             _, kept = _att_keep_ranges(len(layout) + pool.suffix, att_keep)[0]
             handle.layout = layout[:kept]
+            out_handles.append(handle)
         self._stats["slot_replays"] += 1
-        return chunk_mel, out_cnn, handles
+        return chunk_mel, out_cnn, out_handles
+
+    def _prewarm_slot_host_buffers(self, pool: AttSlotPool) -> None:
+        """Pre-allocate pinned host staging rings so live slot replays never call cudaHostAlloc."""
+        if self.device.type != "cuda" or torch.version.hip is not None:
+            return
+        max_query = max(self.query_widths) if self.query_widths else max(self.slot_pool_min_query_frames, 64)
+        min_elements = 2 * max(32, pool.slots) * (1 + max_query + pool.frames)
+        for buf in self._slot_index_host_ring:
+            with buf.stage((1,), torch.int64, self.device, min_elements=min_elements):
+                pass
+        stager = getattr(self, "_slot_lengths_stager", None)
+        if stager is not None:
+            for _ in range(stager._slots):
+                stager([0], self.device)
+        # Pre-warm fused Triton slot-mask kernels (uniform + ragged) so the
+        # first live Whole-Euler replay incurs zero Triton JIT/cache-load spike.
+        try:
+            dummy_cols = torch.zeros((2, 4), dtype=torch.int64, device=self.device)
+            dummy_mask = torch.ones((2, 2, 4), dtype=torch.bool, device=self.device)
+            dummy_lens = torch.full((2,), 2, dtype=torch.int64, device=self.device)
+            _build_slot_mask_fused(
+                dummy_cols,
+                None,
+                None,
+                rows_cfg=2,
+                mel_width=2,
+                query_cap=2,
+                keys=4,
+                pool_frames=pool.frames,
+            )
+            _build_slot_mask_fused(
+                dummy_cols,
+                dummy_mask,
+                dummy_lens,
+                rows_cfg=2,
+                mel_width=2,
+                query_cap=2,
+                keys=4,
+                pool_frames=pool.frames,
+            )
+        except Exception:
+            pass
 
     def _precapture_slots(self, *, channels: int, spk_dim: int) -> int:
         """Capture every slot-pool graph (batch grid x capture widths); the cache offset is not a key."""
+        pool = self.slot_pool
+        assert pool is not None
+        full_rows = 2 * pool.slots
         before = self._stats["captures"]
         shape = {"channels": channels, "spk_dim": spk_dim, "fill": self._precapture_fill}
-        keys = list(itertools.product(sorted(self._graph_batches(), reverse=True), self.query_widths))
+        use_compact = self.device.type == "cuda" and torch.version.hip is None and self.dtype == torch.float32
+        keys: list[tuple[int, int, int, bool]] = []
+        for graph_batch, query_cap in itertools.product(sorted(self._graph_batches(), reverse=True), self.query_widths):
+            if use_compact and graph_batch >= 8 and 2 * graph_batch < full_rows:
+                keys.append((graph_batch, query_cap, 2 * graph_batch, True))
+            keys.append((graph_batch, query_cap, full_rows, True))
         room = self.max_graphs - (len(self._cache) + len(self._slot_graphs))
         if len(keys) > room:
             logger.warning(
@@ -2554,17 +3772,66 @@ class WholeEulerCFMGraphWrapper:
                 room,
             )
             keys = keys[: max(0, room)]
-        for graph_batch, query_cap in keys:
-            if self._ensure_slot_graph(graph_batch=graph_batch, query_cap=query_cap, **shape) is None:
+        for graph_batch, query_cap, prefix, qi in keys:
+            if (
+                self._ensure_slot_graph(
+                    graph_batch=graph_batch,
+                    query_cap=query_cap,
+                    pool_prefix=prefix,
+                    query_invariant_mask=qi,
+                    **shape,
+                )
+                is None
+            ):
                 break
+        self._prewarm_slot_host_buffers(pool)
+        return self._stats["captures"] - before
+
+    def precapture_full_pool_fallbacks(self) -> int:
+        """Capture full-pool fallback twins for already-captured compact prefix slot graphs."""
+        pool = self.slot_pool
+        if not self.enabled or pool is None or not self._slot_graphs:
+            return 0
+        full_rows = 2 * pool.slots
+        before = self._stats["captures"]
+        for key, entry in list(self._slot_graphs.items()):
+            if len(key) < 5 or key[0] != "whole_euler_slots":
+                continue
+            _, graph_batch, query_cap, prefix, qi = key
+            if prefix >= full_rows:
+                continue
+            full_key = self._slot_graph_key(graph_batch, query_cap, full_rows, full_rows, qi)
+            if full_key in self._slot_graphs or full_key in self._unsupported:
+                continue
+            statics = entry[0]
+            self._ensure_slot_graph(
+                graph_batch=graph_batch,
+                query_cap=query_cap,
+                channels=int(statics.x.shape[1]),
+                spk_dim=int(statics.speakers_cfg.shape[1]),
+                fill=self._precapture_fill,
+                pool_prefix=full_rows,
+                query_invariant_mask=qi,
+            )
         return self._stats["captures"] - before
 
     @staticmethod
     def _precapture_fill(statics: _WholeEulerStatics) -> None:
         # The zero-initialized staging buffers are finite; a ragged body also
         # needs lengths within its query width for the causal cache gather.
+        if statics.attn_mask is not None and statics.attn_mask.dtype == torch.bool:
+            statics.attn_mask.fill_(True)
         if statics.lengths is not None:
             statics.lengths.fill_(int(statics.x.shape[2]))
+        if statics.slot_rows is not None:
+            rows = int(statics.slot_rows.numel())
+            pool_rows = int(statics.att_cache.shape[3]) if isinstance(statics.att_cache, torch.Tensor) else 0
+            if pool_rows >= rows:
+                statics.slot_rows.copy_(
+                    torch.arange(rows, device=statics.slot_rows.device, dtype=statics.slot_rows.dtype)
+                )
+        if statics.slot_positions is not None:
+            statics.slot_positions.fill_(-1)
 
     def precapture(
         self,
@@ -2659,6 +3926,7 @@ class WholeEulerCFMGraphWrapper:
         discard_history: list[bool] | None = None,
         prompt_rows: bool = False,
         trim_masked_queries: bool = False,
+        query_invariant_mask: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | list[torch.Tensor]] | None:
         """Solve the chunk through captured graphs; ``None`` sends it to the step/eager path.
 
@@ -2749,14 +4017,20 @@ class WholeEulerCFMGraphWrapper:
         if self.ragged_body is not None:
             lengths = mel_width
             if valid_lengths is not None:
-                lengths = index_to_device((*row_lengths, *row_lengths), x.device)
+                if (
+                    x.device.type == "cuda"
+                    and torch.version.hip is None
+                    and (stager := getattr(self, "_slot_lengths_stager", None)) is not None
+                ):
+                    lengths = stager((*row_lengths, *row_lengths), x.device)
+                else:
+                    lengths = index_to_device((*row_lengths, *row_lengths), x.device)
         if (
             self.att_slots
             and att_rows is not None
             and pad_frames == 0
             and att_keep is not None
             and (not mixed_offsets or self.row_offsets)
-            and not any(discard_att_rows or ())
         ):
             slotted = self._replay_slots(
                 x_cap=x_cap,
@@ -2772,11 +4046,16 @@ class WholeEulerCFMGraphWrapper:
                 lengths=lengths,
                 att_keep=att_keep,
                 groups=groups,
+                query_invariant_mask=query_invariant_mask,
+                discard_att_rows=discard_att_rows,
             )
             if slotted is not None:
                 if prompt_lengths is not None:
-                    for cache, length in zip(slotted[2], prompt_lengths, strict=True):
-                        cache.layout = cache.layout[:length]
+                    for idx, (cache, length) in enumerate(zip(slotted[2], prompt_lengths, strict=True)):
+                        if isinstance(cache, ResidentAttCache) and not (
+                            discard_att_rows is not None and discard_att_rows[idx]
+                        ):
+                            cache.layout = cache.layout[:length]
                 return slotted
             if not self.enabled:
                 return None
@@ -2858,7 +4137,7 @@ class WholeEulerCFMGraphWrapper:
                 x=x_cap[..., :width],
                 mu_cfg=mu_cap[..., :width],
                 speakers_cfg=speakers_cfg,
-                cond_cfg=cond_cap[..., :width],
+                cond_cfg=None if cond_cap is None else cond_cap[..., :width],
                 attn_mask=mask,
                 cnn_cache=cnn_cache,
                 att_cache=att_cache if att_rows is None else None,
