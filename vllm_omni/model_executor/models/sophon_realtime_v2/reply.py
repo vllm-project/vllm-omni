@@ -32,6 +32,7 @@ from vllm_omni.model_executor.models.sophon_realtime_v2.brain import (
 from vllm_omni.model_executor.models.sophon_realtime_v2.tools import (
     DIRECT_TOOLS,
     GUIDES,
+    MARKUP,
     MAX_CALLS_PER_ROUND,
     RESULT_CLAIM,
     TOOL_ROUNDS,
@@ -66,7 +67,6 @@ NUMBER = re.compile(
     r"|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b|[一二三四五六七八九十两]个",
     re.I,
 )
-MARKUP = re.compile(r"[*#_`~>]")
 NOT_WORD = re.compile(r"[\W_]+")
 FILLERS = {"en": [" Let me", " Hold on, let me"], "zh": [" 让我", " 等一下，我"]}
 BUDGET_CLOSE = "\n\nI have used up my reasoning budget, so I commit to the most likely answer now. The answer is:"

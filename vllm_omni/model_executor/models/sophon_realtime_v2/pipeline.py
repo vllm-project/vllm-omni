@@ -34,6 +34,7 @@ THINKER_ARCH = "DuplexJevVision35ForConditionalGeneration"
 SOPHON_REALTIME_V2_PIPELINE = PipelineConfig(
     model_type="sophon_realtime",
     default_deploy_config_name="sophon_realtime_v2.yaml",
+    realtime_handler=f"{_SOPHON}.connection:handler",
     model_arch=THINKER_ARCH,
     hf_architectures=(ARCHITECTURE,),
     stages=(

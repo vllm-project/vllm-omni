@@ -21,6 +21,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     Qwen3TTSPromptEmbedsBuilder,
     build_assistant_text,
 )
+from vllm_omni.model_executor.models.sophon_realtime_v2.tools import MARKUP
 
 TASK_TYPE = "CustomVoice"
 THINK_END = "</think>"
@@ -93,8 +94,9 @@ class TalkerPrompts:
 
 
 def spoken_text(text: str) -> str:
-    """What a chat reply says aloud: the text after its thought, without tool calls."""
-    return TOOL_CALL.sub("", text.rsplit(THINK_END, 1)[-1]).strip()
+    """What a chat reply says aloud: the text after its thought, without tool calls and without Markdown marks, as a
+    realtime reply is said. The text the client receives keeps them."""
+    return MARKUP.sub("", TOOL_CALL.sub("", text.rsplit(THINK_END, 1)[-1])).strip()
 
 
 def written_text(completion: Any) -> str:

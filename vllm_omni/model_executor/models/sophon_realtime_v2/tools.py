@@ -37,6 +37,8 @@ RESULT_CLAIM = re.compile(
     r"|real-time (data|information|access)",
     re.I,
 )
+# Markdown marks, which the talker would otherwise say: nothing that is spoken keeps them
+MARKUP = re.compile(r"[*#_`~>]")
 TOOL_MARKUP = re.compile(r"<\s*/?\s*(tool_call|function\b|function=|parameter)")
 # The second half of a call split over two clauses: "(approve=True)"
 TOOL_ARGUMENTS = re.compile(r"^\s*\(\s*\w+\s*=")

@@ -56,9 +56,14 @@ def deployment_options(engine: Any) -> SophonV2Options:
 
 
 def handler(chat: Any) -> type[SophonRealtimeV2Connection]:
-    """The realtime handler of this server, for the API server's startup: the deployment's options are read here, so
-    a wrong one stops the server before it accepts a connection."""
-    deployment_options(chat.engine_client)
+    """The realtime handler of this pipeline (PipelineConfig.realtime_handler), for the API server's startup. The
+    deployment is checked here, so a server that cannot serve stops before it accepts a connection: it needs the
+    thinker and the talker, and its options must be valid."""
+    engine = chat.engine_client
+    stages = getattr(engine, "stage_configs", None) or ()
+    if len(stages) < 2:
+        raise ValueError("sophon_realtime_v2: /v1/realtime needs the thinker and the talker stages of the pipeline")
+    deployment_options(engine)
     return SophonRealtimeV2Connection
 
 
@@ -190,7 +195,7 @@ class SophonRealtimeV2Connection(RealtimeConnection):
             self.resampler = None
             await self.send_json({"type": "input_audio_buffer.cleared"})
         elif kind == "conversation.item.create":
-            item = event.get("item") or {}
+            item = mapping(event.get("item"))
             if item.get("type") != "function_call_output":
                 raise ValueError("this session takes only function_call_output items")
             await self.session.answer_call(str(item.get("call_id")), str(item.get("output") or ""))
@@ -216,36 +221,37 @@ class SophonRealtimeV2Connection(RealtimeConnection):
         await self.session.hear(samples)
 
     def update(self, values: Mapping[str, Any]) -> None:
-        """Applies a session.update; the session's own engine options come in extra_body (or sglang) as engine."""
+        """Applies a session.update; the session's own engine options come in extra_body (or sglang) as engine. The
+        whole update is read and checked first: one that is refused changes nothing."""
         extra = values.get("extra_body") or values.get("sglang") or {}
         extra = extra if isinstance(extra, Mapping) else {}
         audio = mapping(values.get("audio"))
         rate = mapping(mapping(audio.get("input")).get("format")).get("rate")
-        if rate is not None:
-            if rate not in INPUT_RATES_HZ:
-                raise ValueError(f"input rate must be one of {INPUT_RATES_HZ}")
-            if rate != self.input_rate:
-                self.input_rate, self.resampler = int(rate), None
-            self.config["audio"]["input"]["format"]["rate"] = self.input_rate
-        voice = extra.get("voice") or values.get("voice") or mapping(audio.get("output")).get("voice")
-        if isinstance(voice, str) and voice:
-            voice = self.voices.voice(voice, self.session.voice)
-            self.config["voice"] = voice
-        else:
-            voice = None
-        modalities = values.get("output_modalities")
-        if isinstance(modalities, list):
-            self.config["output_modalities"] = list(modalities)
+        if rate is not None and (isinstance(rate, bool) or rate not in INPUT_RATES_HZ):
+            raise ValueError(f"input rate must be one of {INPUT_RATES_HZ}")
         tools = values.get("tools")
         if tools is not None and not isinstance(tools, list):
             raise ValueError("tools must be a list")
+        voice = extra.get("voice") or values.get("voice") or mapping(audio.get("output")).get("voice")
+        voice = self.voices.voice(voice, self.session.voice) if isinstance(voice, str) and voice else None
+        modalities = values.get("output_modalities")
+        modalities = list(modalities) if isinstance(modalities, list) else None
         instructions = values.get("instructions")
+        # Nothing below refuses: the update takes effect as a whole.
+        if rate is not None:
+            if rate != self.input_rate:
+                self.input_rate, self.resampler = int(rate), None
+            self.config["audio"]["input"]["format"]["rate"] = self.input_rate
+        if voice is not None:
+            self.config["voice"] = voice
+        if modalities is not None:
+            self.config["output_modalities"] = modalities
         self.session.configure(
             instructions=str(instructions) if isinstance(instructions, str) else None,
             voice=voice,
             tools=tools,
             engine=extra.get("engine"),
-            output_modalities=modalities if isinstance(modalities, list) else None,
+            output_modalities=modalities,
         )
 
     async def cleanup(self) -> None:

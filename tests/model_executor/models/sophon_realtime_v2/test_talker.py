@@ -22,3 +22,10 @@ def test_a_reply_that_was_not_streamed_is_read_from_its_text() -> None:
     assert written_text(SimpleNamespace(text="Hello.")) == "Hello."
     assert written_text(SimpleNamespace(text="Hello.", cumulative_text=None)) == "Hello."
     assert written_text(SimpleNamespace(text=None, cumulative_text="")) == ""
+
+
+def test_markdown_marks_are_not_said() -> None:
+    # The talker says the marks as syllables; a realtime reply drops them before it is said, and so does a chat reply.
+    assert spoken_text("2 加 3 等于 **5**。") == "2 加 3 等于 5。"
+    assert spoken_text("Easy.</think>The answer is `5`, **not** 6.") == "The answer is 5, not 6."
+    assert spoken_text("# Result\n\n- five") == "Result\n\n- five"

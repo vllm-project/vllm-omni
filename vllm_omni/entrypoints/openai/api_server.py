@@ -8,6 +8,7 @@ and route bodies that have not yet moved to endpoint-owned modules."""
 import asyncio
 import copy
 import dataclasses
+import importlib
 import json
 import multiprocessing
 import multiprocessing.forkserver as forkserver
@@ -1065,21 +1066,19 @@ class _UnsupportedAnthropicMessages:
         return self._unsupported()
 
 
-def _sophon_realtime_v2_handler(chat: Any) -> Any | None:
-    """The /v1/realtime handler of a Sophon-Realtime v2 server, chosen once at startup, where the deployment's options
-    are validated: a wrong one stops the server. None for any other model, of which nothing is imported."""
-    stages = getattr(getattr(chat, "engine_client", None), "stage_configs", None) or ()
-    if not stages:
-        return None
-    archs = (
-        getattr(getattr(stages[0], name, None), "model_arch", None)
-        for name in ("stage_pipeline_config", "model_config", "engine_args")
+def _pipeline_realtime_handler(chat: Any) -> Any | None:
+    """The /v1/realtime connection class of a pipeline that serves the route itself (PipelineConfig.realtime_handler),
+    chosen once at startup: the pipeline's factory checks the deployment there and may stop the server. None for
+    every other pipeline, of whose models nothing is imported."""
+    engine_client = getattr(chat, "engine_client", None)
+    pipeline = getattr(getattr(engine_client, "engine", None), "pipeline_config", None) or getattr(
+        engine_client, "pipeline_config", None
     )
-    if "DuplexJevVision35ForConditionalGeneration" not in archs:
+    path = getattr(pipeline, "realtime_handler", None)
+    if not path:
         return None
-    from vllm_omni.model_executor.models.sophon_realtime_v2 import connection
-
-    return connection.handler(chat)
+    module, _, name = path.partition(":")
+    return getattr(importlib.import_module(module), name)(chat)
 
 
 async def omni_init_app_state(
@@ -1532,7 +1531,7 @@ async def omni_init_app_state(
         if has_ming3_chat and state.openai_serving_chat is not None:
             state.openai_serving_chat._ming3_speech_service = state.openai_serving_speech
 
-    state.sophon_realtime_v2_handler = _sophon_realtime_v2_handler(state.openai_serving_chat)
+    state.pipeline_realtime_handler = _pipeline_realtime_handler(state.openai_serving_chat)
 
     # Warm up speech pipeline (CUDA Graph capture, torch.compile) so the first
     # real user request is fast instead of paying a 100s compilation tax.
@@ -2156,9 +2155,9 @@ async def realtime_websocket(websocket: WebSocket):
         await Ming3RealtimeConnection(websocket, chat).handle_connection()
         return
 
-    sophon_realtime_v2 = getattr(websocket.app.state, "sophon_realtime_v2_handler", None)
-    if chat is not None and sophon_realtime_v2 is not None:
-        await sophon_realtime_v2(websocket, chat).handle_connection()
+    pipeline_handler = getattr(websocket.app.state, "pipeline_realtime_handler", None)
+    if chat is not None and pipeline_handler is not None:
+        await pipeline_handler(websocket, chat).handle_connection()
         return
 
     realtime_handler = getattr(websocket.app.state, "openai_realtime_handler", None)
