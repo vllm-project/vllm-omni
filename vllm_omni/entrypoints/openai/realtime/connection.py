@@ -1261,7 +1261,7 @@ class OpenAIFullDuplexConnection:
 
         if had_active_response:
             if s.active_response is not None:
-                if not await self._cancel_active_response():
+                if not await self._cancel_active_response(wait_for_closing=True):
                     # The previous turn's closing events are stuck (a client
                     # that stopped reading): starting now would build the new
                     # prompt before the finished turn is committed, so reject
@@ -2056,13 +2056,15 @@ class OpenAIFullDuplexConnection:
             return
         await self._cancel_active_response()
 
-    async def _cancel_active_response(self) -> bool:
-        """Tear down the active response, or wait out its closing phase.
+    async def _cancel_active_response(self, *, wait_for_closing: bool = False) -> bool:
+        """Tear down the active response, or step aside during its closing phase.
 
-        Returns False only when the closing events did not finish within
-        ``_closing_drain_timeout`` (a send stuck on a client that stopped
-        reading): the finished turn is not committed yet, so a replacement
-        response must not start on top of it.
+        Returns False only when ``wait_for_closing`` was requested and the
+        closing events did not finish within ``_closing_drain_timeout`` (a
+        send stuck on a client that stopped reading): the finished turn is
+        not committed yet, so a replacement response must not start on top
+        of it. Without ``wait_for_closing`` the call never parks the caller
+        behind a closing send.
         """
         active = self.session.active_response
         if active is None:
@@ -2070,27 +2072,29 @@ class OpenAIFullDuplexConnection:
         if active.closing and self._connected:
             # Generation already finished and only the closing events are
             # being sent (#12880): cancelling now would tear the finished
-            # item out of the conversation. Instead of cancelling, wait for
-            # the closing task to finish on its own. Returning immediately
-            # is not enough for a response.create that lands in this
-            # window: it would replace active_response while the closing
+            # item out of the conversation, so step aside instead. A
+            # cancellation entry point (response.cancel, server-VAD
+            # barge-in) returns immediately: the turn finishes on its own,
+            # and parking the receive loop behind a possibly stuck closing
+            # send would keep a queued disconnect from reaching _cleanup's
+            # teardown. A replacement response.create does need to know the
+            # turn actually committed before supplanting it -- returning
+            # immediately would replace active_response while the closing
             # events are still being sent, so the old task's
             # _mark_terminal_response no longer matches (first
-            # response.done lost) and its exit clears active_response
-            # from under the new response (second response never starts,
+            # response.done lost) and its exit clears active_response from
+            # under the new response (second response never starts,
             # response.cancel_not_active, prompt missing the finished
-            # item). shield() keeps the closing task running even if the
-            # enclosing dispatch itself is cancelled; a disconnect takes
-            # _cleanup's path instead, where _connected is already False.
+            # item). Its wait is bounded because handle_connection awaits
+            # each dispatch before reading again. shield() keeps the
+            # closing task running even if the enclosing dispatch itself
+            # is cancelled; a disconnect takes _cleanup's path instead,
+            # where _connected is already False.
+            if not wait_for_closing:
+                return True
             task = self._response_task
             if task is not None and not task.done() and task is not asyncio.current_task():
                 try:
-                    # Bound the wait: handle_connection awaits each dispatch
-                    # before reading again, so an unbounded wait here would
-                    # also keep a queued disconnect from ever being
-                    # processed. On timeout, leave the closing task alone
-                    # (the finished turn must not be torn out) and report
-                    # that it is not committed yet.
                     await asyncio.wait_for(asyncio.shield(task), timeout=self._closing_drain_timeout)
                 except asyncio.TimeoutError:
                     return False
