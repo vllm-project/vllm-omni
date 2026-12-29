@@ -315,6 +315,7 @@ def test_decoder_stage_installs_by_default_when_eligible(monkeypatch, fake_audio
     options = {} if case == "default" else {audio_npu.AUDIO_VAE_FAST_OPS_CONFIG: case != "disabled"}
     config = SimpleNamespace(
         parallel_config=None,
+        pin_cpu_memory=True,
         model="unused",
         revision=None,
         task_type=partition.lower(),
