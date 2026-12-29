@@ -569,12 +569,25 @@ class DuplexThinker(MiniCPMO5_5):
                             all_pixels, patch_mask, tgt_cpu.to(device=device), h0, w0, mode
                         )
                     return [out[i] for i in range(batch_size)]
-            if (
-                isinstance(pixel_values, list)
-                and len(pixel_values) > 1
-                and any(p.shape[-1] != pixel_values[0].shape[-1] for p in pixel_values[1:])
-            ):
-                data = {**data, "tgt_sizes": data["tgt_sizes"].to(pixel_values[0].device, non_blocking=True)}
+            if isinstance(tgt_sizes, torch.Tensor):
+                pv_dev = (
+                    pixel_values[0].device
+                    if isinstance(pixel_values, list) and pixel_values
+                    else pixel_values.device
+                    if isinstance(pixel_values, torch.Tensor)
+                    else None
+                )
+                has_ragged_widths = (
+                    isinstance(pixel_values, list)
+                    and len(pixel_values) > 1
+                    and any(p.shape[-1] != pixel_values[0].shape[-1] for p in pixel_values[1:])
+                )
+                if (
+                    pv_dev is not None
+                    and tgt_sizes.device != pv_dev
+                    and (has_ragged_widths or pv_dev.type not in ("cpu", "meta"))
+                ):
+                    data = {**data, "tgt_sizes": tgt_sizes.to(pv_dev, non_blocking=True)}
         return super().get_vision_hidden_states(data, mode)
 
 
