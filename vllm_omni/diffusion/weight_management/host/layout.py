@@ -209,6 +209,17 @@ class HostLayout:
         """Index canonical local tensors in file order without retaining another copy."""
         return {t.name: t for file in self.local_files for t in file.tensors}
 
+    @property
+    def local_mapping_bytes(self) -> int:
+        """Count each local allocation up to the end of its last page."""
+        return sum(_round_page(file.size) for file in self.local_files)
+
+    @property
+    def private_relayout_bytes(self) -> int:
+        """Reserve a full rebuild plus one page per possible new dtype file."""
+        replacements = sum(t.replaced_at_finalize for file in self.local_files for t in file.tensors)
+        return self.local_mapping_bytes + replacements * _PAGE_SIZE if replacements else 0
+
     def demand(self) -> HostDemand:
         """Return picklable capacity terms without reading machine state."""
         shard_bytes = sum(unit.owned_page_bytes for component in self.sharded for unit in component.units)
@@ -229,9 +240,9 @@ class HostLayout:
             + sum(component.size for component in self.sharded if component.cold_start == "full_then_trim")
         )
         return HostDemand(
-            sum(file.size for file in self.local_files),
+            sum(file.size for file in self.local_files) if self.shareable else self.local_mapping_bytes,
             shard_bytes,
-            cold_extra,
+            cold_extra + self.private_relayout_bytes,
             self.staging_bytes,
             self.transient_bytes,
         )
@@ -449,5 +460,8 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
         digest += "/private"
     fallback_staging_bytes = 2 * 256 * 1024**2
     staging = max(request.staging_bytes, fallback_staging_bytes) if request.units else 0
-    transient = max(request.transient_bytes, max((entries[name].nbytes for name in selected), default=0))
+    replacements = sum(
+        _round_page(tensor.nbytes) for file in files for tensor in file.tensors if tensor.replaced_at_finalize
+    )
+    transient = max(request.transient_bytes, replacements, max((entries[name].nbytes for name in selected), default=0))
     return HostLayout(digest, tuple(files), staging, transient, reason is None, reason, tuple(shards))

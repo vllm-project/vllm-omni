@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Protocol
 
 from ..errors import BackendUnavailableError, ConfigError, LifecycleError
+from ..observability import bind_context
 from . import forksafe
 from .admission import admit
 from .assignment import assign_collective_groups
@@ -41,6 +42,7 @@ class HostWeightManagerImpl:
     def __init__(self, ctx: StartupContext, *, sysapi: SysApi | None = None) -> None:
         """Keep ctx and the chosen OS boundary without sampling or acquiring resources."""
         forksafe.install()
+        bind_context(getattr(ctx.od_config, "stage_id", 0), ctx.rank, ctx.world_size, restart=False)
         self._ctx = ctx
         self._sysapi = sysapi if sysapi is not None else SysApi()
         self._layout: HostLayout | None = None

@@ -162,3 +162,19 @@ def test_private_allocation_records_full_mapping_and_storage_close_forgets():
 
 def test_single_quotes_are_json_escaped():
     assert obs.format_event("example", component="it's").endswith('component="it\'s"')
+
+
+def test_host_manager_reports_worker_rank_without_restarting_existing_timer(tmp_path, monkeypatch):
+    from tests.diffusion.weight_management.fakes import make_startup_context
+    from vllm_omni.diffusion.weight_management.host import HostWeightManagerImpl
+
+    monkeypatch.setattr(obs, "_context", (0, 0, 1))
+    monkeypatch.setattr(obs, "_started", 0.0)
+    ctx = make_startup_context(stage_id=2, rank=3, world_size=4)
+    HostWeightManagerImpl(ctx)
+    assert obs.memory_report(proc_root=tmp_path).rank == 3
+    assert "[stage 2][rank 3/4]" in obs.format_event("host_admission")
+    obs.bind_context(2, 3, 4)
+    started = obs._started
+    HostWeightManagerImpl(ctx)
+    assert obs._started == started

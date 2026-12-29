@@ -173,7 +173,6 @@ class PrivateHostStorage(Storage):
                 dtype=entry.dtype,
                 stride=entry.stride,
                 nbytes=storage_span(entry.shape, entry.dtype, entry.stride),
-                aliases=entry.aliases,
             )
             grouped.setdefault(f"{tensor.component}/{str(tensor.dtype).removeprefix('torch.')}", []).append(tensor)
         files = tuple(
@@ -181,13 +180,25 @@ class PrivateHostStorage(Storage):
             for key, tensors in sorted(grouped.items())
         )
         layout = replace(self._layout, local_files=files)
+        if layout.local_mapping_bytes > self._layout.private_relayout_bytes:
+            raise FinalizeError("final private mappings exceed admitted bounds")
+        tensors = layout.local_tensors
+        if sum(_round_page(tensors[name].nbytes) for name in changed) > self._layout.transient_bytes:
+            raise FinalizeError("final private replacements exceed admitted transient bytes")
+        sources = dict(self._views)
+        for name in changed:
+            live = manifest.live(name)
+            if not live:
+                raise FinalizeError("host live references are empty", where=name)
+            sources[name] = live[0]
+        validate_final(layout, manifest, sources, self._notified)
         object.__setattr__(layout, "_bound", True)
         replacement = PrivateHostStorage(layout)
         try:
             replacement.connect_writer()
             with torch.no_grad():
                 for name in old:
-                    replacement.view(name).copy_(manifest.live(name)[0])
+                    replacement.view(name).copy_(sources[name])
                     replacement.note_written(name)
                 rebind_live((t for file in files for t in file.tensors), manifest, replacement._views)
             self._layout = layout

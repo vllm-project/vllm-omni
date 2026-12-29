@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.diffusion.weight_management.host.test_layout import Entry, layout
+from tests.diffusion.weight_management.host.test_layout import PAGE, Entry, layout
 from vllm_omni.diffusion.weight_management.errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from vllm_omni.diffusion.weight_management.host.local_storage import PrivateHostStorage, rebind_to_view
 
@@ -157,3 +157,69 @@ def test_partial_allocation_releases_mappings_with_exception_traceback_retained(
     assert captured.value.__cause__.args == ("injected allocation failure",)
     assert created and created[0]() is None
     assert memory_report().host_bytes["private"] == before
+
+
+@pytest.mark.parametrize(
+    ("case", "count", "error"),
+    [
+        ("same_size", 6, None),
+        ("growth", 7, None),
+        ("missing_alias", 6, "aliases"),
+        ("oversized", PAGE, "mappings exceed admitted"),
+        ("transient", PAGE // 4 + 1, "admitted transient"),
+        ("wrong_live", 6, "binding"),
+    ],
+)
+def test_private_relayout_preserves_aliases_and_checks_budget_before_mapping(case, count, error, monkeypatch):
+    from vllm_omni.diffusion.weight_management.host import local_storage
+    from vllm_omni.diffusion.weight_management.loader import FinalEntry, FinalManifest
+
+    original = Entry("encoder.a", aliases=("encoder.tied",), replaced_at_finalize=True)
+    fixed = Entry("encoder.b")
+    storage = allocate(original, fixed)
+    try:
+        for entry in (original, fixed):
+            storage.view(entry.name).fill_(2)
+            storage.note_written(entry.name)
+        changed = torch.arange(count, dtype=torch.float32)
+        unchanged = storage.view(fixed.name).detach()
+        alias = changed.detach() if case != "wrong_live" else changed.clone()
+        live = {original.name: (changed,), original.aliases[0]: (alias,), fixed.name: (unchanged,)}
+        final = FinalManifest(
+            1,
+            "fixture",
+            (
+                FinalEntry(
+                    original.name,
+                    "encoder",
+                    (count,),
+                    changed.dtype,
+                    (1,),
+                    "host",
+                    original.name,
+                    () if case == "missing_alias" else original.aliases,
+                    "self",
+                ),
+                FinalEntry(
+                    fixed.name, "encoder", fixed.shape, fixed.dtype, fixed.stride, "host", fixed.name, (), "self"
+                ),
+            ),
+            _live=live,
+        )
+        before = changed.data_ptr()
+        if error:
+
+            def unexpected_mapping(*args):
+                pytest.fail("invalid layout allocated a replacement mapping")
+
+            monkeypatch.setattr(local_storage, "HostMapping", unexpected_mapping)
+            with pytest.raises(FinalizeError, match=error):
+                storage.seal(final)
+            assert changed.data_ptr() == before
+            return
+        storage.seal(final)
+        assert alias.data_ptr() == changed.data_ptr() != before
+        assert torch.equal(changed, torch.arange(count, dtype=torch.float32))
+        assert torch.all(unchanged == 2)
+    finally:
+        storage.close()

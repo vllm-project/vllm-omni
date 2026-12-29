@@ -32,6 +32,7 @@ def _reset_after_fork() -> None:
     """Reset locks and allocation credits inherited by a forked child."""
     global _pid, _lock, _host, _registered, _staging, _slots
     _pid = os.getpid()
+    bind_context(0, 0, 1)
     _lock = Lock()
     _host = {}
     _registered = _staging = 0
@@ -65,9 +66,11 @@ class HostMappingRecord(HostMappingIdentity, Protocol):
         ...
 
 
-def bind_context(stage_id: int, rank: int, world_size: int) -> None:
-    """Bind the process's one worker startup context."""
+def bind_context(stage_id: int, rank: int, world_size: int, *, restart: bool = True) -> None:
+    """Bind the worker coordinates, preserving an existing runner timer on request."""
     global _context, _started
+    if not restart and _context == (stage_id, rank, world_size):
+        return
     _context = stage_id, rank, world_size
     _started = time.monotonic()
 

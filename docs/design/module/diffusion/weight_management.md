@@ -153,6 +153,13 @@ Group binding checks the planned rank and size against the process group.
 ## Host storage
 
 `PrivateHostStorage` maps local files and exposes tensor views into them.
+A declared local replacement can require rebuilding every private file.
+Admission counts the original mappings and a second set of page-rounded
+mappings, allowing one additional page per declared replacement for
+changes in dtype grouping. Transient demand also covers the combined
+page-rounded replacement tensors. Before allocating the second set,
+sealing verifies both limits, the original aliases and the live bindings.
+
 `ShardHostStorage` reports tensor-relative write intervals for thin loads.
 For a full load, sealing checks the finalized layout and discards pages
 outside the owned ranges. Only pages completely outside an owned range

@@ -227,3 +227,20 @@ def test_external_unsealed_writer_requires_a_remaining_byte_observation():
     records = shared_elections(shared, 2, outcome="remote", sealed=False)
     with pytest.raises(HostCapacityError):
         admit(topology(1000, 1000), plan(2, shared), tuple(records))
+
+
+def test_private_relayout_admits_both_file_sets_before_allocation():
+    from tests.diffusion.weight_management.host.test_layout import PAGE, layout
+
+    size = 256 * 1024**2
+    entries = tuple(
+        Entry(f"encoder.{index}", shape=(size // 4,), stride=(1,), nbytes=size, replaced_at_finalize=index == 0)
+        for index in range(8)
+    )
+    demand = layout(entries).demand()
+    original = 8 * size + PAGE
+    required = original + original + PAGE + demand.staging_bytes + size
+    record = replace(election(0), demand=demand)
+    assert_boundary(topology(None), plan(1), [record], required)
+    fixed = layout(tuple(replace(entry, replaced_at_finalize=False) for entry in entries)).demand()
+    assert fixed.cold_extra_bytes == 0 and fixed.transient_bytes == size
