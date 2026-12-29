@@ -56,6 +56,12 @@ Preprocessing exposes each request's one-dimensional device positions as
 `_omni_positions` so learned embeddings can follow the corrected decode
 position after a rejection. For multi-axis rotary positions the slice comes
 from the input batch's sequential positions.
+If adaptive verification compacts the batch, preprocessing resolves the
+request boundaries once, before any rejection counts exist. Positions,
+token IDs, embeddings and writes back to the input buffers use the same
+boundaries. Only a nonzero redistributed draft budget requires reading
+device offsets, and only when a request needs preprocessing. Identity
+decode skips that read.
 
 During speculative verification, each request keeps the leading
 `query_start_loc[i + 1] - query_start_loc[i] - num_rejected[i]` rows.

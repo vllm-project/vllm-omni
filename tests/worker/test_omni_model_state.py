@@ -45,6 +45,7 @@ class _DummyInputBatch:
     input_ids: SimpleNamespace
     logits_indices: torch.Tensor
     num_draft_tokens: int
+    num_draft_tokens_per_req: np.ndarray
     positions: torch.Tensor
     query_start_loc: torch.Tensor
 
@@ -2288,15 +2289,17 @@ def test_run_preprocess_forwards_1d_omni_positions(mrope_inputs: bool) -> None:
 
     state.model.preprocess = preprocess
     batch = _DummyInputBatch([0, 1], num_computed_tokens_cpu=[4, 8], req_ids=["r0", "r1"])
+    batch.num_draft_tokens = 3
     batch.num_scheduled_tokens = [2, 3]
     batch.query_start_loc_np = np.array([0, 2, 5], dtype=np.int32)
+    batch.query_start_loc = torch.tensor([0, 2, 5])
     batch.positions = torch.tensor([10, 11, 20, 21, 22], dtype=torch.long)
     model_inputs: dict[str, torch.Tensor] = {
         "input_ids": torch.ones(5, dtype=torch.long),
         "inputs_embeds": torch.zeros(5, 4),
     }
     if mrope_inputs:
-        model_inputs["positions"] = batch.positions.unsqueeze(0).expand(3, -1)
+        model_inputs["positions"] = torch.arange(15).reshape(3, 5)
     else:
         model_inputs["positions"] = batch.positions
         batch.positions = torch.zeros_like(batch.positions)
@@ -2305,11 +2308,84 @@ def test_run_preprocess_forwards_1d_omni_positions(mrope_inputs: bool) -> None:
         prompt_len = np.array([4, 8], dtype=np.int32)
         num_computed_tokens = None
 
-    state.run_preprocess(
-        batch,
-        model_inputs,
-        _ReqStatesStub(),
-    )
+    with patch.object(torch.Tensor, "cpu", autospec=True) as cpu:
+        state.run_preprocess(batch, model_inputs, _ReqStatesStub())
+        cpu.assert_not_called()
     assert len(seen_positions) == 2
     assert torch.equal(seen_positions[0], torch.tensor([10, 11], dtype=torch.long))
     assert torch.equal(seen_positions[1], torch.tensor([20, 21, 22], dtype=torch.long))
+
+
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("mrope_inputs", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_run_preprocess_uses_redistributed_spans_for_reads_and_writes(mocker, padded, mrope_inputs, batched):
+    state = _make_state(max_num_reqs=2, has_preprocess=True)
+    _fill_buffers(state, "r0", "r1")
+    batch = _DummyInputBatch([0, 1], num_computed_tokens_cpu=[4, 8], req_ids=["r0", "r1"])
+    batch.num_draft_tokens = 2
+    batch.num_scheduled_tokens = [3, 3]
+    batch.query_start_loc_np = np.array([0, 2, 4], dtype=np.int32)
+    batch.query_start_loc = torch.tensor([0, 1, 4])
+    positions = torch.tensor([10, 20, 21, 22] + ([99, 99] if padded else []))
+    batch.positions = positions if mrope_inputs else torch.zeros_like(positions)
+    ids = torch.arange(len(positions))
+    embeds = torch.arange(2 * len(positions)).reshape(-1, 2).float()
+    inputs = {
+        "input_ids": ids.clone(),
+        "inputs_embeds": embeds.clone(),
+        "positions": torch.arange(3 * len(positions)).reshape(3, -1) if mrope_inputs else positions,
+    }
+    seen = {}
+
+    def preprocess(input_ids, input_embeds, **info):
+        rid = info["req_id"]
+        seen[rid] = (info["_omni_positions"], input_ids.clone(), input_embeds.clone())
+        delta = 10 if rid == "r0" else 20
+        return input_ids + delta, input_embeds + delta, {}
+
+    def decode_batch(*, input_ids, input_embeds, req_infos):
+        (info,) = req_infos
+        assert info["req_id"] == "r0"
+        new_ids, new_embeds, updates = preprocess(input_ids, input_embeds, **info)
+        return new_ids, new_embeds, [updates]
+
+    state.model.preprocess = preprocess
+    if batched:
+        state.model.preprocess_decode_batch_mrv2 = MagicMock(side_effect=decode_batch)
+    spans = mocker.spy(state, "_request_token_spans")
+    state.run_preprocess(batch, inputs, SimpleNamespace(prompt_len=np.array([4, 8])))
+    for rid, rows in (("r0", slice(0, 1)), ("r1", slice(1, 4))):
+        torch.testing.assert_close(seen[rid], (positions[rows], ids[rows], embeds[rows]))
+    changes = torch.tensor([10, 20, 20, 20] + ([0, 0] if padded else []))
+    torch.testing.assert_close(inputs["input_ids"], ids + changes)
+    torch.testing.assert_close(inputs["inputs_embeds"], embeds + changes[:, None])
+    spans.assert_called_once_with(batch)
+    if batched:
+        state.model.preprocess_decode_batch_mrv2.assert_called_once()
+
+
+@pytest.mark.parametrize("identity", [False, True])
+def test_run_preprocess_skips_device_read_for_zero_budget_or_identity_decode(identity):
+    state = _make_state(max_num_reqs=2, has_preprocess=True)
+    state._decode_preprocess_is_identity = identity
+    _fill_buffers(state, "r0", "r1")
+    batch = _DummyInputBatch([0, 1], req_ids=["r0", "r1"])
+    batch.is_prefilling_np = np.array([False, False])
+    batch.num_scheduled_tokens = [3, 3]
+    batch.num_draft_tokens_per_req = np.array([2, 2])
+    batch.num_draft_tokens = 2 if identity else 0
+    batch.query_start_loc_np = np.array([0, 2, 4] if identity else [0, 1, 2], dtype=np.int32)
+    batch.query_start_loc = torch.tensor([0, 1, 4] if identity else [0, 1, 2])
+    inputs = {"input_ids": torch.arange(4), "inputs_embeds": torch.zeros(4, 2)}
+    seen = []
+
+    def preprocess(ids, embeds, **info):
+        seen.append(ids.tolist())
+        return ids, embeds, {}
+
+    state.model.preprocess = preprocess
+    with patch.object(torch.Tensor, "cpu", autospec=True) as cpu:
+        state.run_preprocess(batch, inputs)
+        cpu.assert_not_called()
+    assert seen == ([] if identity else [[0], [1]])

@@ -196,6 +196,17 @@ def _hook_consumes_request_token_spans(hook: Any) -> bool:
     return not isinstance(code, types.CodeType) or _code_consumes_request_token_spans(code)
 
 
+def _has_compacted_rows(input_batch: InputBatch) -> bool:
+    if (
+        not getattr(input_batch, "num_draft_tokens", 0)
+        and getattr(input_batch, "num_draft_tokens_per_req", None) is None
+    ):
+        return False
+    n = input_batch.num_reqs
+    offsets = input_batch.query_start_loc_np
+    return len(offsets) > n and int(offsets[n]) < int(np.sum(input_batch.num_scheduled_tokens[:n]))
+
+
 class OmniModelState(DefaultModelState):
     """Generic Omni ``ModelState`` — works for **all** Omni model stages.
 
@@ -852,8 +863,10 @@ class OmniModelState(DefaultModelState):
         # Declared identity decode has no per-row updates or hook work.
         skip_decode_rows = self._decode_preprocess_is_identity and not self._has_mtp
         is_prefilling_np = getattr(input_batch, "is_prefilling_np", None) if skip_decode_rows else None
+        compacted = _has_compacted_rows(input_batch)
+        spans = None
         rows: Iterable[tuple[int, int]] = enumerate(req_indices)
-        if settled is not None and is_prefilling_np is None and not self._mtp_state.has_pending_replay():
+        if settled is not None and not compacted and not self._mtp_state.has_pending_replay():
             split = self._split_settled_rows(input_batch, req_indices, settled)
             if split is not None:
                 settled_rows, rows = split
@@ -861,10 +874,16 @@ class OmniModelState(DefaultModelState):
             if is_prefilling_np is not None and not is_prefilling_np[i]:
                 continue
             buf = self.intermediate_buffer.buffers[req_idx]
-            if not buf or "req_id" not in buf:
+            if not buf or "req_id" not in buf or is_warmup_request(buf["req_id"]):
                 continue
-            start = int(input_batch.query_start_loc_np[i])
-            n_tok = int(input_batch.num_scheduled_tokens[i])
+            if compacted:
+                if spans is None:
+                    spans = self._request_token_spans(input_batch)
+                start, end = spans[i]
+                n_tok = end - start
+            else:
+                start = int(input_batch.query_start_loc_np[i])
+                n_tok = int(input_batch.num_scheduled_tokens[i])
             if (
                 self._has_mtp
                 # Only the Qwen3-TTS Talker has an in-Talker streaming codec.
@@ -882,8 +901,6 @@ class OmniModelState(DefaultModelState):
                 continue
             if settled is not None and n_tok == 1 and settled[req_idx] == buf["req_id"]:
                 settled_rows.append((i, req_idx, start, buf["req_id"]))
-                continue
-            if is_warmup_request(buf["req_id"]):
                 continue
 
             info = {key: value for key, value in buf.items() if isinstance(key, str)}
@@ -1337,7 +1354,7 @@ class OmniModelState(DefaultModelState):
             if num_rejected is not None:
                 snapshot = torch.cat((device_offsets[: n + 1], num_rejected[:n])).cpu().numpy()
                 offsets, rejected = snapshot[: n + 1], snapshot[n + 1 :]
-            elif getattr(input_batch, "num_draft_tokens", 0) and len(offsets) > n and offsets[n] < scheduled.sum():
+            elif getattr(input_batch, "num_draft_tokens", 0) and _has_compacted_rows(input_batch):
                 offsets = device_offsets[: n + 1].cpu().numpy()
         if num_rejected is not None and rejected is None:
             rejected = num_rejected[:n].cpu().numpy()
