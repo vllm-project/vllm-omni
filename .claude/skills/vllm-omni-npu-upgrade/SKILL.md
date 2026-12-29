@@ -1,6 +1,6 @@
 ---
 name: vllm-omni-npu-model-runner-upgrade
-description: "Upgrade vllm-omni NPU model runners (OmniNPUModelRunner, NPUARModelRunner, NPUGenerationModelRunner) to align with the latest vllm-ascend NPUModelRunner while preserving omni-specific logic."
+description: "Upgrade vllm-omni NPU model runners (NPUOmniV2RunnerMixin, NPUOmniARModelRunner, NPUGenerationModelRunnerV2) to align with the latest vllm-ascend NPUModelRunner while preserving omni-specific logic."
 ---
 
 # vLLM-Omni NPU Model Runner Upgrade Skill
@@ -12,245 +12,204 @@ This skill guides the process of upgrading vllm-omni's NPU model runners to alig
 ## File Structure
 
 ### NPU Model Runner Files
-```
+
+```text
 vllm-omni/vllm_omni/platforms/npu/worker/
 ├── __init__.py
-├── npu_model_runner.py           # OmniNPUModelRunner (base class)
-├── npu_ar_model_runner.py        # NPUARModelRunner (autoregressive)
-├── npu_ar_worker.py              # AR worker
-├── npu_generation_model_runner.py # NPUGenerationModelRunner (diffusion/non-AR)
-└── npu_generation_worker.py      # Generation worker
+├── base.py
+├── npu_omni_model_runner.py         # NPUOmniV2RunnerMixin & NPUOmniARModelRunner (AR)
+├── npu_ar_worker.py                 # AR worker
+├── npu_generation_model_runner.py   # NPUGenerationModelRunnerV2 (non-AR/generation)
+└── npu_generation_worker.py         # Generation worker
+```
+
+### NPU Model State Files
+
+```text
+vllm-omni/vllm_omni/platforms/npu/models/
+├── omni_model_state.py              # NPUOmniModelState (AscendModelState + OmniModelState)
+└── qwen3_omni_model_state.py        # NPUQwen3OmniModelState
 ```
 
 ### GPU Reference Files (for omni-specific logic sync)
-```
+
+```text
 vllm-omni/vllm_omni/worker/
 ├── __init__.py
-├── gpu_model_runner.py           # OmniGPUModelRunner
-├── gpu_ar_model_runner.py        # GPUARModelRunner
+├── omni_model_runner.py             # OmniGPUModelRunner
+├── omni_ar_model_runner.py          # OmniARModelRunner
 ├── gpu_ar_worker.py
-├── gpu_generation_model_runner.py
+├── omni_generation_model_runner.py  # OmniGenerationModelRunner
 ├── gpu_generation_worker.py
 ├── mixins.py
 ├── base.py
-└── gpu_memory_utils.py
+├── ngram_adapter.py
+├── prefix_cache.py
+└── model_states/
 ```
 
 ### vllm-ascend Reference Files
-```
-vllm-ascend/vllm_ascend/worker/
-├── model_runner_v1.py            # NPUModelRunner (base class to copy from)
-├── npu_input_batch.py
-├── block_table.py
-├── pcp_utils.py
-└── worker.py
+
+```text
+vllm-ascend/vllm_ascend/worker/v2/
+├── model_runner.py                  # NPUModelRunner (MRv2 base class)
+├── input_batch.py                   # AscendInputBatch / AscendInputBuffers
+├── aclgraph_utils.py
+└── model_states/
 ```
 
 ## Inheritance Hierarchy
 
-```
-                    GPUModelRunner (vllm)
+```text
+                    GPUModelRunner (vllm.v1.worker.gpu)
                          |
         +----------------+----------------+
         |                                 |
-  OmniGPUModelRunner              NPUModelRunner (vllm-ascend)
-  (vllm_omni/worker)              (vllm_ascend/worker)
+  OmniGPUModelRunner              NPUModelRunner (vllm_ascend.worker.v2)
+  (vllm_omni/worker)                      |
         |                                 |
-        +----------- OmniNPUModelRunner --+
-                     (multiple inheritance)
-                            |
-            +---------------+---------------+
-            |                               |
-    NPUARModelRunner            NPUGenerationModelRunner
-    (autoregressive)            (non-autoregressive/diffusion)
+   +----+--------------------+            |
+   |                         |            |
+OmniARModelRunner   OmniGenerationModelRunner
+   |                         |            |
+   +--- NPUOmniV2RunnerMixin +------------+
+   |                         |
+NPUOmniARModelRunner   NPUGenerationModelRunnerV2
+(autoregressive)       (non-autoregressive/generation)
 ```
 
-## Omni-Specific Comment Markers
+## Architecture Principles
 
-Omni-specific logic is marked with comment blocks:
-```python
-# -------------------------------------- Omni-new -------------------------------------------------
-# ... omni-specific code ...
-# -------------------------------------- Omni-new -------------------------------------------------
-```
-
-Or simpler variations:
-```python
-#  -------------------------------------- Omni-new -------------------------------------------------
-#  ------------------------------------------------------------------------------------------------
-```
-
-**Important**:
-- Always preserve and add these markers when modifying code.
-- **The reference documents (`references/omni-specific-blocks.md`) may not be up-to-date.** Always grep for `Omni-new` in the GPU implementations to find the authoritative list of omni-specific blocks.
-- When you discover new omni-specific code that is not documented in the references, please update the reference files.
+On Model Runner V2, NPU runners inherit core Omni execution, output materialization, and async-chunk lifecycle from `vllm_omni/worker/` (`OmniGPUModelRunner`, `OmniARModelRunner`, `OmniGenerationModelRunner`) and override only Ascend-specific integration points. Keep NPU overrides thin instead of duplicating upstream `NPUModelRunner` or GPU runner bodies.
 
 ## Key Methods Requiring Attention
 
-### OmniNPUModelRunner (npu_model_runner.py)
+### NPUOmniV2RunnerMixin (`npu_omni_model_runner.py`)
 
-| Method | Description | Omni-Specific Logic |
-|--------|-------------|---------------------|
-| `load_model` | Load model and initialize talker_mtp | Uses `ACLGraphWrapper` instead of `CUDAGraphWrapper`, initializes talker buffers |
-| `_dummy_run` | Warmup/profiling run | talker_mtp dummy forward, `extract_multimodal_outputs` |
-| `_model_forward` | Forward pass wrapper | Injects `model_kwargs_extra`, wraps with `OmniOutput`, NPU-specific graph updates |
-| `_talker_mtp_forward` | Talker MTP forward for Qwen3-Omni | Uses `set_ascend_forward_context` |
+| Method | Description | Ascend / Omni Integration |
+| --- | --- | --- |
+| `__init__` | Ascend MRv2 runtime setup | Configures Ascend decode-graph defaults, PCP partition stub, and MoE comm context |
+| `prepare_inputs` | Build Ascend input batch | Delegates directly to `NPUModelRunner.prepare_inputs(..., num_active_loras)` |
+| `_make_dummy_input_batch` | Warmup/profiling dummy batch | Builds `AscendInputBatch.make_dummy(...)` using `self.input_buffers` |
+| `_forward_context` | Forward context translation | Translates `cudagraph_runtime_mode` to `aclgraph_runtime_mode`, strips GPU-only kwargs (`slot_mapping`, `is_padding`), sets `model_instance`, and calls `set_ascend_forward_context` |
+| `initialize_kv_cache` | KV cache setup and transfer binding | Wraps `maybe_create_adaptive_verification_manager` for kwargs compatibility, delegates to `NPUModelRunner.initialize_kv_cache`, and binds `_omni_kv_caches_for_transfer` |
+| `_close_omni_aux_output` | Cleanup hook | No-op (V1 aux-output streams are not used) |
 
-### NPUARModelRunner (npu_ar_model_runner.py)
+### NPUOmniARModelRunner (`npu_omni_model_runner.py`)
 
-| Method | Description | Omni-Specific Logic |
-|--------|-------------|---------------------|
-| `__init__` | Initialize with KV transfer manager | `OmniKVTransferManager` setup |
-| `execute_model` | Main inference entry | KV transfer handling, `_update_states` override, `extract_multimodal_outputs` |
-| `sample_tokens` | Token sampling | Hidden states extraction, multimodal outputs processing, `OmniModelRunnerOutput` |
-| `_resolve_global_request_id` | Request ID resolution | For disaggregated inference |
+| Method | Description | Ascend / Omni Integration |
+| --- | --- | --- |
+| `__init__` | Scheduler Ngram flag setup | Initializes `self._scheduler_ngram = use_scheduler_ngram(self.vllm_config)` |
+| `prepare_inputs` | Ngram draft upload | Uploads scheduler-provided spec decode tokens via `async_tensor_h2d` when `_scheduler_ngram` is enabled |
+| `_can_skip_spec_cpu_length_sync` | Spec decode length sync guard | Skips CPU length sync when scheduler Ngram supplies rejection-adjusted lengths |
+| `_propose_draft_tokens` | Draft proposal override | Returns empty runner drafts when scheduler Ngram owns drafting |
+| `initialize_kv_cache` | Ngram graph & prefix-cache init | Configures `num_speculative_tokens_per_batch_size` for capture, calls `_extend_thinker_graphs()` when enabled, and runs `_init_omni_prefix_cache` |
+| `_extend_thinker_graphs` | FA3 Ngram single-token graphs | Adds B2/B4/B8 single-token graphs via `add_ngram_single_token_graphs` and updates `capture_sizes` when supported by `vllm_ascend` |
+| `load_model` | Model and model-state load | Delegates to `OmniGPUModelRunner.load_model` and verifies `self.model_state.uses_ascend_attn_metadata` |
 
-### NPUGenerationModelRunner (npu_generation_model_runner.py)
+### NPUGenerationModelRunnerV2 (`npu_generation_model_runner.py`)
 
-| Method | Description | Omni-Specific Logic |
-|--------|-------------|---------------------|
-| `_update_request_states` | Update request states for async chunk | async_chunk handling |
-| `execute_model` | Generation forward | async_chunk, `seq_token_counts`, `_run_generation_model` |
-| `sample_tokens` | Output processing | multimodal output packaging to `OmniModelRunnerOutput` |
-| `_dummy_run` | Dummy run override | model_kwargs initialization, multimodal extraction |
-| `_run_generation_model` | Run generation model | Calls `_model_forward` with sampler |
+`NPUGenerationModelRunnerV2` is a thin composition of `(NPUOmniV2RunnerMixin, OmniGenerationModelRunner, NPUModelRunner)`. Execution, async-chunk updates, and synchronous host output materialization come from `OmniGenerationModelRunner`; Ascend batch/context overrides come from `NPUOmniV2RunnerMixin` and `NPUModelRunner`.
 
 ## Upgrade Workflow
 
 ### Step 1: Preparation
 
-1. **Identify target versions**(Use gh cli to check):
-   - We're using vllm-omni main branch
-   - Check the last release of vllm-omni
-   - Target vllm-ascend version(Just directly use the local latest vllm-ascend code)
+1. **Identify target versions** (use `gh` CLI to check):
+   - Use `vllm-omni` `main` branch
+   - Check the target `vllm` and `vllm-ascend` versions/commits
 
-2. **Check GPU-side changes** (since last release):
+2. **Check GPU-side runner changes**:
+
    ```bash
    cd /root/vllm-workspace/vllm-omni
-   git log --oneline --since="<last-release-date>" -- vllm_omni/worker/
+   git log --oneline --since="<last-sync-date>" -- vllm_omni/worker/
    ```
 
-3. **Read latest vllm-ascend code**:
-   - We don't track vllm-ascend changes - just directly use the latest code from `/root/vllm-workspace/vllm-ascend/vllm_ascend/worker/model_runner_v1.py`
-   - Copy the relevant methods and re-insert omni-specific blocks
+3. **Read latest `vllm-ascend` MRv2 runner code**:
+   - Inspect `/root/vllm-workspace/vllm-ascend/vllm_ascend/worker/v2/model_runner.py`, `input_batch.py`, `aclgraph_utils.py`, and `model_states/`
+   - Check signature and MRO compatibility with `vllm_omni/worker/omni_model_runner.py`, `omni_ar_model_runner.py`, and `omni_generation_model_runner.py`
 
-### Step 2: Analyze Omni-Specific Logic
+### Step 2: Audit NPU Overrides and Compatibility Shims
 
-For each NPU model runner file:
+Review every override and compatibility helper in `vllm_omni/platforms/npu/worker/npu_omni_model_runner.py`, `npu_generation_model_runner.py`, and `vllm_omni/platforms/npu/models/`:
 
-1. **Extract existing omni-specific blocks**:
-   ```bash
-   grep -n "Omni-new" vllm_omni/platforms/npu/worker/npu_model_runner.py
-   ```
+1. Verify `_bound_kv_caches_for_transfer`, `_install_pcp_partition_stub`, `_install_v2_moe_comm_context`, and `_default_ascend_decode_graph_flag` against the new `vllm-ascend` internals.
+2. Remove shims that upstream `vllm-ascend` now handles natively, and keep fallbacks only where version skew still exists.
 
-2. **Document each omni block**:
-   - Which method it belongs to
-   - What functionality it provides
-   - Dependencies on other omni code
+### Step 3: Update `NPUOmniV2RunnerMixin`
 
-### Step 3: Update Base Class (OmniNPUModelRunner)
+1. **Check `prepare_inputs` and `_make_dummy_input_batch`**:
+   - Confirm signatures match `NPUModelRunner.prepare_inputs` and `AscendInputBatch.make_dummy`.
+2. **Check `_forward_context`**:
+   - Confirm `set_ascend_forward_context` parameter names (`aclgraph_runtime_mode`, `model_instance`, etc.).
+3. **Check `initialize_kv_cache`**:
+   - Verify `NPUModelRunner.initialize_kv_cache` signature, `maybe_create_adaptive_verification_manager` kwargs compatibility, and flat K/V cache binding in `_bound_kv_caches_for_transfer`.
 
-**Note**: Always check the GPU implementation `gpu_model_runner.py` for any new omni logic not yet documented in references.
+### Step 4: Update `NPUOmniARModelRunner` and `NPUOmniModelState`
 
-1. **Read the latest vllm-ascend `NPUModelRunner.load_model`**
-2. **Copy the method, keeping the structure**
-3. **Re-insert omni-specific logic** (check GPU `gpu_model_runner.py` for authoritative list):
-   - Replace `CUDAGraphWrapper` with `ACLGraphWrapper`
-   - Keep talker_mtp initialization
-   - Preserve buffer allocations for talker
-   - Check for any new omni blocks added since last sync
+1. **Check `load_model` and model states**:
+   - Verify `NPUOmniModelState` and `NPUQwen3OmniModelState` remain compatible with `AscendModelState` and `OmniModelState`, and still expose `uses_ascend_attn_metadata`.
+2. **Check scheduler Ngram and graph extensions**:
+   - Verify `prepare_inputs`, `_can_skip_spec_cpu_length_sync`, `_propose_draft_tokens`, `initialize_kv_cache`, and `_extend_thinker_graphs` against `vllm_ascend.worker.v2` graph capture APIs.
+3. **Check MRv2 stage-output prefix cache**:
+   - Verify `_init_omni_prefix_cache` still runs after KV cache initialization with the right `is_profiling` flag.
 
-4. **Update `_dummy_run`**:
-   - Copy from vllm-ascend
-   - Compare with GPU `_dummy_run` for omni-specific blocks
-   - Re-insert all `Omni-new` marked code from GPU version
+### Step 5: Verify `NPUGenerationModelRunnerV2`
 
-5. **Update `_model_forward`**:
-   - Keep the omni wrapper logic
-   - Update NPU-specific parts (graph params, SP all-gather)
-   - Check GPU version for any new omni logic
-
-### Step 4: Update AR Model Runner
-
-1. **Compare with GPU `gpu_ar_model_runner.py`** for any new omni features
-2. **Copy `execute_model` from vllm-ascend**
-3. **Re-insert omni blocks** (reference `references/omni-specific-blocks.md`, but note it may be incomplete):
-   - **IMPORTANT**: Always check the GPU implementation `gpu_ar_model_runner.py` for all `Omni-new` marked code blocks
-   - The reference doc may not include newly added omni logic - treat it as a starting point, not exhaustive
-   - When discovering new omni code blocks, please update `references/omni-specific-blocks.md`
-   - Common omni blocks include but are not limited to: KV transfer, multimodal outputs, sampling_metadata handling, etc.
-
-4. **Update `sample_tokens`** (also compare with GPU implementation):
-   - Compare with `gpu_ar_model_runner.py`'s `sample_tokens` method
-   - Identify all `Omni-new` marked code blocks
-   - Ensure NPU version includes all omni-specific logic
-
-### Step 5: Update Generation Model Runner
-
-**Note**: Generation model runner may have unique omni logic for diffusion/non-AR models.
-
-1. **Compare with GPU `gpu_generation_model_runner.py`** - grep for all `Omni-new` blocks
-2. **Update `execute_model`**:
-   - Check GPU version for all omni-specific blocks
-   - Keep async_chunk handling
-   - Keep `seq_token_counts` injection
-   - Update forward/context setup from vllm-ascend
-   - Look for any new omni logic not documented in references
-
-3. **Update `_dummy_run`**:
-   - Copy from vllm-ascend base
-   - Compare with GPU `_dummy_run` if exists
-   - Re-insert all omni-specific logic
+1. Confirm the MRO `(NPUOmniV2RunnerMixin, OmniGenerationModelRunner, NPUModelRunner)` still resolves `prepare_inputs`, `_forward_context`, `initialize_kv_cache`, `execute_model`, and `sample_tokens` cleanly without needing extra overrides.
 
 ### Step 6: Update Imports
 
-Check and update imports at the top of each file:
+Check and update imports in `npu_omni_model_runner.py` and `npu_generation_model_runner.py`:
 
 ```python
-# Common vllm-ascend imports
-from vllm_ascend.ascend_forward_context import get_forward_context, set_ascend_forward_context
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.utils import using_paged_attention
-from vllm_ascend.compilation.acl_graph import ACLGraphWrapper, update_full_graph_params
-from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import enable_sp, lmhead_tp_enable
-from vllm_ascend.worker.model_runner_v1 import SEQ_LEN_WITH_MAX_PA_WORKSPACE, NPUModelRunner
+# vllm-ascend MRv2 imports
+from vllm_ascend.worker.v2 import model_runner as ascend_runner
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-# Omni-specific imports
-from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
-from vllm_omni.outputs import OmniModelRunnerOutput
-from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
+# Omni worker imports
+from vllm_omni.worker.ngram_adapter import (
+    add_ngram_single_token_graphs,
+    scheduler_ngram_factory,
+    use_scheduler_ngram,
+)
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 ```
 
 ### Step 7: Sync GPU-Side Omni Changes
 
 1. **Check recent GPU worker changes**:
+
    ```bash
-   git diff <from-tag>..<to-tag> -- vllm_omni/worker/gpu_model_runner.py
-   git diff <from-tag>..<to-tag> -- vllm_omni/worker/gpu_ar_model_runner.py
+   git diff <from-tag>..<to-tag> -- vllm_omni/worker/omni_model_runner.py
+   git diff <from-tag>..<to-tag> -- vllm_omni/worker/omni_ar_model_runner.py
+   git diff <from-tag>..<to-tag> -- vllm_omni/worker/omni_generation_model_runner.py
    ```
 
-2. **Identify new omni features** that need to be ported to NPU
-
-3. **Apply corresponding changes** to NPU runners
+2. Verify any new hook or signature added on the GPU MRv2 runners works cleanly with `NPUOmniV2RunnerMixin` and `NPUOmniModelState`.
 
 ### Step 8: Validation
 
-1. **Run type checking**:
+1. **Run syntax check and unit tests**:
+
    ```bash
    cd /root/vllm-workspace/vllm-omni
-   python -m py_compile vllm_omni/platforms/npu/worker/npu_model_runner.py
-   python -m py_compile vllm_omni/platforms/npu/worker/npu_ar_model_runner.py
+   python -m py_compile vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
    python -m py_compile vllm_omni/platforms/npu/worker/npu_generation_model_runner.py
+   pytest -q tests/platforms/npu/
    ```
 
-2. **Run import test**:
+2. **Run import test** (in an environment with `vllm_ascend` installed):
+
    ```bash
-   python -c "from vllm_omni.platforms.npu.worker import *"
+   python -c "from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniV2RunnerMixin, NPUOmniARModelRunner; from vllm_omni.platforms.npu.worker.npu_generation_model_runner import NPUGenerationModelRunnerV2"
    ```
 
-3. **Run model serving test** (if hardware available):
+3. **Run NPU model serving test** (on Ascend hardware):
+
    ```bash
    vllm serve <model-path> --trust-remote-code
    ```
@@ -258,43 +217,44 @@ from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTran
 ## Common Pitfalls
 
 ### 1. Forward Context Differences
-- GPU uses `set_forward_context`
-- NPU uses `set_ascend_forward_context`
-- Parameters may differ slightly
 
-### 2. Graph Wrapper Differences
-- GPU: `CUDAGraphWrapper`
-- NPU: `ACLGraphWrapper`
-- Constructor parameters may differ
+- GPU uses `set_forward_context` with `cudagraph_runtime_mode`
+- NPU translates to `set_ascend_forward_context` with `aclgraph_runtime_mode` and drops GPU-only kwargs (`slot_mapping`, `is_padding`)
 
-### 3. Buffer Creation
-- GPU: `_make_buffer` returns different structure
-- NPU: May need numpy=True/False parameter
+### 2. MRO and Cooperative Initialization
 
-### 4. Attention Metadata
-- GPU: Uses vllm attention metadata builders
-- NPU: Uses `AscendCommonAttentionMetadata`
+- `NPUOmniARModelRunner` and `NPUGenerationModelRunnerV2` compose `(NPUOmniV2RunnerMixin, Omni*ModelRunner, NPUModelRunner)`
+- Watch for signature drift in `prepare_inputs`, `initialize_kv_cache`, and `_make_dummy_input_batch` between `vllm` and `vllm-ascend`
 
-### 5. Sampling
-- GPU: Uses vllm sampler
-- NPU: Uses `AscendSampler`
+### 3. KV Cache Binding Layout
+
+- Ascend MRv2's flat page-copy buffer list stores K and V separately; `_bound_kv_caches_for_transfer` must keep one logical attention layer per exported cache entry
+
+### 4. Attention Metadata & Model States
+
+- `NPUOmniARModelRunner.load_model` enforces `self.model_state.uses_ascend_attn_metadata`
+- Verify `NPUOmniModelState` and `NPUQwen3OmniModelState` stay aligned with `vllm_ascend.worker.v2.model_states.default.AscendModelState`
+
+### 5. Graph Capture & Ngram Verification
+
+- `vllm-ascend` may change internal `cudagraph_manager` / `aclgraph_utils` helpers (e.g., `collect_sorted_captured_token_sizes`); keep optional imports guarded cleanly
 
 ## Checklist Before Commit
 
-- [ ] All omni-specific comment markers preserved
-- [ ] New omni logic from GPU side synced
-- [ ] Imports updated to latest vllm-ascend
-- [ ] No `CUDAGraphWrapper` references in NPU code
-- [ ] `set_ascend_forward_context` used instead of `set_forward_context`
-- [ ] `ACLGraphWrapper` used for talker_mtp wrapping
-- [ ] Type hints match vllm-ascend signatures
-- [ ] No duplicate code blocks
-- [ ] Python syntax valid (py_compile passes)
+- [ ] MRO and method signatures match latest `vllm-ascend` `NPUModelRunner` (MRv2)
+- [ ] `set_ascend_forward_context` kwargs translation (`aclgraph_runtime_mode`, `model_instance`) verified
+- [ ] Compatibility shims audited and obsolete ones cleaned up
+- [ ] `NPUOmniModelState` / `NPUQwen3OmniModelState` aligned with `AscendModelState`
+- [ ] `initialize_kv_cache` preserves `_omni_kv_caches_for_transfer`, Ngram graph setup, and `_init_omni_prefix_cache`
+- [ ] Type hints and `pre-commit` (`ruff`, `mypy`) pass
+- [ ] `py_compile` and `tests/platforms/npu/` pass
 
 ## Reference Files for Comparison
 
 When upgrading, keep these files open for reference:
 
-1. **vllm-ascend NPUModelRunner**: `/root/vllm-workspace/vllm-ascend/vllm_ascend/worker/model_runner_v1.py`
-2. **vllm GPUModelRunner**: `/root/vllm-workspace/vllm/vllm/v1/worker/gpu_model_runner.py`
-3. **vllm-omni OmniGPUModelRunner**: `/root/vllm-workspace/vllm-omni/vllm_omni/worker/gpu_model_runner.py`
+1. **vllm-ascend NPUModelRunner**: `/root/vllm-workspace/vllm-ascend/vllm_ascend/worker/v2/model_runner.py`
+2. **vllm GPUModelRunner**: `/root/vllm-workspace/vllm/vllm/v1/worker/gpu/model_runner.py`
+3. **vllm-omni OmniGPUModelRunner**: `/root/vllm-workspace/vllm-omni/vllm_omni/worker/omni_model_runner.py`
+4. **vllm-omni OmniARModelRunner**: `/root/vllm-workspace/vllm-omni/vllm_omni/worker/omni_ar_model_runner.py`
+5. **vllm-omni OmniGenerationModelRunner**: `/root/vllm-workspace/vllm-omni/vllm_omni/worker/omni_generation_model_runner.py`

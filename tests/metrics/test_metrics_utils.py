@@ -75,10 +75,17 @@ def test_count_video_frames_handles_short_channel_last_outputs(shape, expected_f
         (SimpleNamespace(shape=(2, 320)), 320),
         ([0.0, 0.0, 0.0], 3),
         (1.0, 1),
+        (None, 0),
     ],
 )
 def test_count_audio_chunk_frames(audio_chunk: object, expected: int) -> None:
     assert count_audio_chunk_frames(audio_chunk) == expected
+
+
+@pytest.mark.parametrize("shape", [(320,), (2, 1), (2, 320), (4, 2, 320)])
+def test_audio_frame_hint_must_match_a_single_waveform(shape) -> None:
+    mm_out = {"audio": SimpleNamespace(shape=shape), "metadata": {"audio": {"num_frames": 4}}}
+    assert count_audio_frames(mm_out) == shape[-1]
 
 
 def test_count_audio_frames_sums_audio_chunks() -> None:
@@ -192,6 +199,15 @@ def test_count_tokens_from_outputs() -> None:
                 "MiniMaxH3Pipeline.post_decode": 0.1,
             },
             1750.0,
+        ),
+        (
+            {
+                "MiniMaxH3Pipeline._decode_video_to_mp4": 4.5,
+                "MiniMaxH3Pipeline.video_vae.decode_chunks": 3.0,
+                "MiniMaxH3Pipeline.audio_vae.decode_latent": 0.5,
+                "MiniMaxH3Pipeline.diffuse": 250.0,
+            },
+            3500.0,
         ),
     ],
 )

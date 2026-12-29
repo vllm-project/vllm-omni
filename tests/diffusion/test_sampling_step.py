@@ -50,6 +50,8 @@ def test_taomate_keeps_separate_scheduler_updates(monkeypatch):
         _update_states_after=lambda *_: None,
     )
     # Exercise the real batch builder; the fake only stands in for I/O plumbing.
+    cache_guard = runner_module.DiffusionModelRunner._maybe_empty_cache_before_stage_end
+    runner._maybe_empty_cache_before_stage_end = cache_guard.__get__(runner)
     runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
         runner, states
     )
@@ -119,6 +121,7 @@ def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
         ),
         vllm_config=None,
         state_cache={s.request_id: s for s in states},
+        _execution_summary_enabled=lambda: False,
         _update_states=lambda _: (states, []),
         _prepare_batch_inputs=lambda *_: (states, SimpleNamespace(states=states), []),
         _prepare_output_for_transport=lambda output, _: output,
@@ -127,6 +130,8 @@ def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
         _update_states_after=lambda *_: None,
     )
     # Exercise the real batch builder; the fake only stands in for I/O plumbing.
+    cache_guard = runner_module.DiffusionModelRunner._maybe_empty_cache_before_stage_end
+    runner._maybe_empty_cache_before_stage_end = cache_guard.__get__(runner)
     runner._step_execution_batch = lambda states: runner_module.DiffusionModelRunner._step_execution_batch(
         runner, states
     )
@@ -135,6 +140,7 @@ def test_runner_dispatch_advances_once_and_decodes(monkeypatch, sampler_owned):
     )
     assert states[0].step_index == 1
     assert output["ok"].finished
+    assert output["ok"].result.error is None
     assert pipeline.calls == (["sample", "decode"] if sampler_owned else ["predict", "update", "decode"])
     if sampler_owned:
         assert states[1].step_index == 0

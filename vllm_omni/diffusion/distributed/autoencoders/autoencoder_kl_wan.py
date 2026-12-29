@@ -368,6 +368,10 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
         owns the cache: call ``clear_cache()`` before the first call and after
         the last, and pass ``first_chunk=False`` on every call but the first so
         the temporal upsampler trims the leading frame only once.
+
+        Use this module-cache path for one clip at a time, including Vidu S3's
+        sequential windows. Session callers sharing a VAE use
+        ``WanStreamingDecoder`` with a separate caller-owned cache per stream.
         """
         spatial = getattr(self, "_vllm_omni_wan_spatial_shard_installed", False)
         produce_output = True

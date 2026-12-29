@@ -41,8 +41,8 @@ Pass these options through `--additional-config`:
 | Option | Default | Behavior |
 | --- | --- | --- |
 | `npu_deterministic` | `true` | Enable deterministic PyTorch algorithms during each forward; restore caller settings afterward. |
-| `npu_disable_internal_format` | `false` | Explicitly disable NPU internal formats across the entire forward, including the DiT. |
-| `npu_disable_jit_compile` | `false` | Explicitly disable NPU JIT compilation across the entire forward, including the DiT. |
+| `npu_disable_internal_format` | `false` | Disable NPU internal formats even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
+| `npu_disable_jit_compile` | `false` | Disable NPU JIT compilation even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
 | `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false for native VAE execution. |
 | `npu_vae_tile_streams` | `1` | Independent decoder graph streams, from 1 to 8. |
 | `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32. |
@@ -105,16 +105,40 @@ before any capture or runtime-setting change. Eager/graph-disable overrides take
 precedence. Set environment variables before starting the worker; changing them
 after the NPU runtime has initialized is unsupported.
 
-During VAE graph execution (`vae.decode_latent`, plus `vae.encode_image_latent`
-when reduced encoder precision is enabled), the graph adapter scopes disabling
-NPU internal formats and JIT compilation strictly to the VAE call and restores
-their previous effective values on return or exception. The DiT and text encoder
-retain their worker-level internal-format (`FRACTAL_NZ`) and JIT settings unless
-`npu_disable_internal_format=true` or `npu_disable_jit_compile=true` is explicitly
-configured. Adapter setup does not change these process-wide settings, so failed
-initialization and inline engine teardown leave no adapter-owned global setting
-behind.
+The graph adapter disables NPU internal formats and JIT compilation during
+`vae.decode_latent` and, for a reduced-precision encoder, `vae.encode_image_latent`.
+The DiT keeps its normal runtime settings unless `npu_disable_internal_format`
+or `npu_disable_jit_compile` explicitly requests a forward-wide override.
+Each setting is restored on return or exception, including when determinism
+is opted out. Adapter setup does not change these process-wide settings.
 
-Measure complete HTTP response receipt, with the same warmup and repetition
-policy, separately from profiling. No cross-hardware performance or quality
-guarantee is implied.
+To isolate VAE graph replay, set `npu_disable_internal_format=true` and
+`npu_disable_jit_compile=true` in **both** runs. This keeps the DiT weight
+layout the same because the internal format flag also disables NZ conversion
+at weight loading, before the graph adapter runs. Change only
+`npu_vae_tile_graph` from `true` to `false`. Disabling replay still allows
+Triton tile assembly for eligible inputs. Keep parallelism, AdaLN offload
+and determinism identical. Measure complete
+HTTP response receipt, with the same warmup and repetition policy, separately
+from profiling. No cross-hardware performance or quality guarantee is implied.
+
+## DiT modulation kernel
+
+The DiT block fuses the gated residual, the following RMSNorm and the AdaLN affine
+into one op. On Ascend 910C (A3) that op runs a dedicated kernel when the hidden size is
+three 1792-column tiles, which is the MiniMax-H3 DiT hidden size of 5376; every other
+hidden size, every other Ascend part and every other platform keep the whole-row kernel.
+The kernel applies by default and needs no option.
+
+The dedicated kernel takes the variance with the same whole-row reduction as the
+whole-row kernel. On Ascend 910C with vLLM 0.34.0 both outputs were bit-identical to the
+whole-row kernel at every measured shape, and the Ascend A3 test asserts it for 1, 777
+and 3000 rows. It is enabled exactly where that parity was measured: bfloat16 inputs on a device
+whose lower-cased name starts with `ascend910_9382`. Every other device name, an unreadable
+device name and every other dtype keep the whole-row kernel until their parity is measured.
+No cross-hardware guarantee is implied.
+
+For one `[15120, 5376]` call on one 910C die, after 5 warm-up calls and 7 rounds of 50
+calls, the whole-row kernel took 1.245 ms and the dedicated kernel 0.768 ms (minimum;
+medians 1.246 ms and 0.768 ms). Measure complete HTTP response receipt separately from
+profiling, as described above.

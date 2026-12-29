@@ -29,6 +29,7 @@ class CPUAttention(nn.Module):
     def __init__(self, **kwargs):
         super().__init__()
         self.attn_backend = SimpleNamespace(
+            get_name=lambda: "FLASH_ATTN",
             supports_packed_mask_free=lambda: False,
             supports_prefix_kv_slicing=False,
         )
@@ -51,7 +52,7 @@ class CPUAttention(nn.Module):
 @pytest.fixture
 def cpu_layers(monkeypatch):
     monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
-    monkeypatch.setattr(blocks, "Attention", CPUAttention)
+    monkeypatch.setattr(blocks, "build_attention", CPUAttention)
     with ExitStack() as stack:
         for module in (
             "vllm.distributed",
@@ -226,14 +227,23 @@ def reference_block(x, temb, indices, weights, prefix, arch):
     return (x.float() + gate_ff[indices].float() * ff.float()).to(x.dtype)
 
 
+def prepare_cpu_forward(model):
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    for module in model.modules():
+        method = getattr(module, "quant_method", None)
+        if isinstance(method, UnquantizedLinearMethod):
+            method.process_weights_after_loading(module)
+        if hasattr(module, "forward_native"):
+            module._forward_method = module.forward_native
+
+
 def test_control_stream_matches_reference_and_never_injects_audio(cpu_layers):
     model = MiniMaxH3ControlNet(tiny_arch(), (0, 1))
     weights = original_weights(model.arch)
     model.load_weights(weights.items())
     # Platform norm/rope dispatch is selected at construction; force native CPU implementations.
-    for module in model.modules():
-        if hasattr(module, "forward_native"):
-            module._forward_method = module.forward_native
+    prepare_cpu_forward(model)
     hidden = torch.randn(5, 8, generator=torch.Generator().manual_seed(3)).bfloat16()
     rows = torch.randn(2, 196, generator=torch.Generator().manual_seed(4))
     video, audio = torch.tensor([1, 3]), torch.tensor([2])
@@ -371,9 +381,7 @@ def test_transformer_baseline_zero_strength_and_request_isolation(cpu_layers):
             p.normal_(0, 0.1)
     model.controlnet = MiniMaxH3ControlNet(arch, (0, 1))
     model.controlnet.load_weights(original_weights(arch).items())
-    for module in model.modules():
-        if hasattr(module, "forward_native"):
-            module._forward_method = module.forward_native
+    prepare_cpu_forward(model)
     kwargs = {
         "x": torch.randn(1, 5, 96),
         "audio_x": torch.randn(1, 5, 32),
@@ -813,9 +821,7 @@ def test_control_hints_target_rows_and_skip_reference_rows(cpu_layers):
             p.normal_(0, 0.1)
     model.controlnet = MiniMaxH3ControlNet(arch, (0, 1))
     model.controlnet.load_weights(original_weights(arch).items())
-    for module in model.modules():
-        if hasattr(module, "forward_native"):
-            module._forward_method = module.forward_native
+    prepare_cpu_forward(model)
     # Packed rows: text 0, target video 1 and 3, audio 2, reference video 4, text 5.
     kwargs = {
         "x": torch.randn(1, 6, 96),

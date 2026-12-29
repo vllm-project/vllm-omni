@@ -12,7 +12,11 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3.ops.vae import install_h3_vae_optimizations
-from vllm_omni.diffusion.models.minimax_h3.ops.vae.qk_norm_rope import try_rms_norm_npu, try_rotary_npu
+from vllm_omni.diffusion.models.minimax_h3.ops.vae.qk_norm_rope import (
+    try_prepare_eagle_qkv,
+    try_rms_norm_npu,
+    try_rotary_npu,
+)
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.platforms.npu import is_a5
 
@@ -105,3 +109,27 @@ def test_npu_swiglu_matches_native_feed_forward(a5_device, dtype, mocker):
 
     assert swiglu.call_count == 1
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.01)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_eagle_attention_preserves_packed_head_order(a5_device, dtype):
+    op = pytest.importorskip("mindiesd.fused_ops").eagle_split_norm_rope_concat
+
+    batch, tokens, heads = 2, 195, 3
+    generator = torch.Generator().manual_seed(31)
+    hidden = torch.randn(batch, tokens, heads * 3 * 64, generator=generator).to(a5_device, dtype)
+    theta = torch.randn(1, tokens, 1, 24, generator=generator).repeat(1, 1, 1, 2)
+    rotary = tuple(t.to(a5_device, dtype) for t in (theta.cos(), theta.sin()))
+    eps = 1e-6
+    qkv = hidden.reshape(batch, tokens, heads, 3 * 64)
+    with torch.inference_mode():
+        actual = try_prepare_eagle_qkv(op, qkv, rotary, eps)
+        assert actual is not None
+        q, k, v = qkv.chunk(3, dim=-1)
+        gamma = torch.ones(64, device=a5_device)
+        for result, x in zip(actual[:2], (q, k)):
+            normalized = try_rms_norm_npu(x.float(), gamma, eps)
+            expected = try_rotary_npu(normalized.to(dtype), rotary)
+            torch.testing.assert_close(result, expected, rtol=0.01, atol=0.01)
+        assert torch.equal(actual[2], v)

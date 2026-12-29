@@ -805,27 +805,42 @@ class OmniServerStageCli(OmniServer):
                         tail = f"\n<failed to read stage log {log_path}: {exc}>"
                 raise RuntimeError(f"Stage {stage_id} exited with code {ret} before API server became ready.{tail}")
 
+    def _wait_for_master(self, deadline: float) -> None:
+        from vllm_omni.engine.stage_engine_startup import DeploymentIdTimeoutError, fetch_deployment_id
+
+        while (remaining := deadline - time.monotonic()) > 0:
+            self._ensure_stage_processes_alive()
+            try:
+                fetch_deployment_id(
+                    omni_master_address=self.host,
+                    omni_master_port=self.master_port,
+                    stage_init_timeout=min(1, remaining),
+                )
+            except DeploymentIdTimeoutError:
+                continue
+            self._ensure_stage_processes_alive()
+            return
+        raise RuntimeError(f"OmniMasterServer failed to start within {self.startup_timeout} seconds")
+
     def _start_server(self) -> None:
-        startup_t0 = time.perf_counter()
+        startup_t0 = time.monotonic()
+        deadline = startup_t0 + self.startup_timeout
         ordered_stage_ids = [0, *[stage_id for stage_id in self.stage_ids if stage_id != 0]]
 
         self._launch_stage(0, headless=False)
-        time.sleep(2)
-        self._ensure_stage_processes_alive()
+        if len(ordered_stage_ids) > 1:
+            self._wait_for_master(deadline)
 
         for stage_id in ordered_stage_ids[1:]:
             self._launch_stage(stage_id, headless=True)
 
-        max_wait = self.startup_timeout
-        # System clock corrections must not shorten or extend startup waits.
-        start_time = time.monotonic()
-        while time.monotonic() - start_time < max_wait:
+        while (remaining := deadline - time.monotonic()) > 0:
             self._ensure_stage_processes_alive()
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.settimeout(1)
+                sock.settimeout(min(1, remaining))
                 result = sock.connect_ex((self.host, self.port))
                 if result == 0:
-                    startup_s = time.perf_counter() - startup_t0
+                    startup_s = time.monotonic() - startup_t0
                     if self.log_stats:
                         print(
                             f"OmniServerStageCli ready on {self.host}:{self.port} "
@@ -833,9 +848,9 @@ class OmniServerStageCli(OmniServer):
                             flush=True,
                         )
                     return
-            time.sleep(2)
+            time.sleep(max(0, min(2, deadline - time.monotonic())))
 
-        raise RuntimeError(f"OmniServerStageCli failed to start within {max_wait} seconds")
+        raise RuntimeError(f"OmniServerStageCli failed to start within {self.startup_timeout} seconds")
 
     def read_stage_logs(self) -> dict[int, str]:
         """Return the log each stage subprocess has written so far, keyed by stage id."""

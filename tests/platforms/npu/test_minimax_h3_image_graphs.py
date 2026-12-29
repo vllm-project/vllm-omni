@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3.image_vae import MiniMaxH3ImageVAE
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
 from vllm_omni.platforms.npu.models import minimax_h3_image as adapter
 
@@ -420,6 +421,30 @@ def test_forward_restores_npu_runtime_settings(graph_runtime, monkeypatch, inter
         npu.set_compile_mode.assert_not_called()
 
 
+def test_real_vae_validates_every_entrypoint_before_install(graph_runtime):
+    model = _model()
+    model.vae = MiniMaxH3ImageVAE.__new__(MiniMaxH3ImageVAE)
+    torch.nn.Module.__init__(model.vae)
+    original_forward = model.forward
+    original_decode = model.vae.decode_latent
+    original_encode = model.vae.encode_image_latent
+    config = _config(npu_vae_encoder_precision="fp16")
+    model.vae._encode_moments = None
+    with pytest.raises(TypeError, match="_encode_moments"):
+        adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.forward == original_forward
+    assert model.vae.decode_latent == original_decode
+    assert model.vae.encode_image_latent == original_encode
+
+    del model.vae._encode_moments
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.vae.decode_latent.__wrapped__ == original_decode
+    assert model.vae.encode_image_latent.__wrapped__ == original_encode
+    installed_forward = model.forward
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.forward == installed_forward
+
+
 @pytest.mark.parametrize("encoder_precision", ["fp32", "fp16"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_vae_graph_scopes_encode_and_preserves_dit_settings(graph_runtime, monkeypatch, encoder_precision, fail):
@@ -518,14 +543,14 @@ def test_default_config_keeps_dit_settings_with_determinism_and_scopes_vae(graph
         torch.use_deterministic_algorithms(initial_det, warn_only=initial_warn)
 
 
-def test_nested_explicit_forward_disables_survive_vae_calls(graph_runtime, monkeypatch):
+def test_stale_native_getter_cannot_undo_explicit_forward_settings(graph_runtime, monkeypatch):
     """Exiting VAE calls must not re-enable explicit forward-scoped disables before DiT completes."""
     npu, _ = graph_runtime
     npu.config.allow_internal_format = True
     jit = [True]
     npu.set_compile_mode.side_effect = lambda *, jit_compile: jit.__setitem__(0, jit_compile)
     npu.is_jit_compile_false = lambda: not jit[0]
-    native = SimpleNamespace(_npu_getOption=lambda name: b"enable" if npu.config.allow_internal_format else b"disable")
+    native = SimpleNamespace(_npu_getOption=lambda name: b"enable")
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(_C=native))
     model = _model()
     stages = []

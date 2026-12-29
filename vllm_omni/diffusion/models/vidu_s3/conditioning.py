@@ -21,9 +21,11 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import platform
 import shutil
 import subprocess
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +35,13 @@ from PIL import Image, ImageOps
 from safetensors import safe_open
 from torch import nn
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
+from vllm.logger import init_logger
+
+from vllm_omni.platforms import current_omni_platform
+
+from .utils import empty_device_cache, out_of_memory, resolve_gpu_device
+
+logger = init_logger(__name__)
 
 # ===========================================================================
 # Media I/O
@@ -42,7 +51,7 @@ EDITING_FPS = "fps=24:round=up"  # sample the frame at or before each 1/24 s tic
 VIDEO_BATCH = 8  # frames decoded per read, bounding the native-size buffer
 
 
-def read_video(path: Path, filters: str, limit: int | None, output_args: list[str]) -> bytes:
+def _ffmpeg_video_cmd(path: Path, filters: str, limit: int | None, output_args: list[str]) -> list[str]:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise FileNotFoundError("ffmpeg not found in PATH; Vidu S3 Editing requires ffmpeg")
@@ -63,7 +72,11 @@ def read_video(path: Path, filters: str, limit: int | None, output_args: list[st
     ]
     if limit is not None:
         args.extend(["-frames:v", str(limit)])
-    return subprocess.check_output([*args, *output_args, "pipe:1"])
+    return [*args, *output_args, "pipe:1"]
+
+
+def read_video(path: Path, filters: str, limit: int | None, output_args: list[str]) -> bytes:
+    return subprocess.check_output(_ffmpeg_video_cmd(path, filters, limit, output_args), stdin=subprocess.DEVNULL)
 
 
 def check_frames(count: int, limit: int | None) -> None:
@@ -78,13 +91,65 @@ def check_frames(count: int, limit: int | None) -> None:
         raise ValueError(f"Editing source has {count} frames at 24 fps, expected at least {limit}")
 
 
-def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int, int]:
+def _iter_pyav_24fps_frames(path: Path, frame_limit: int | None):
+    """Yield 24-fps filtered ``av.VideoFrame`` objects when the ``ffmpeg`` CLI is absent."""
+    import av  # noqa: PLC0415
+
+    resolved = str(path.resolve(strict=True))
+    try:
+        container = av.open(resolved)
+    except (OSError, ValueError, av.FFmpegError) as exc:
+        raise OSError(f"Could not open Editing source video {resolved}: {exc}") from exc
+    try:
+        with container:
+            if not container.streams.video:
+                raise OSError(f"Editing source contains no video stream: {resolved}")
+            stream = container.streams.video[0]
+            graph = av.filter.Graph()
+            src = graph.add_buffer(template=stream)
+            fps_filter = graph.add("fps", "24:round=up")
+            sink = graph.add("buffersink")
+            src.link_to(fps_filter)
+            fps_filter.link_to(sink)
+            graph.configure()
+
+            emitted = 0
+            for item in itertools.chain(container.decode(stream), (None,)):
+                graph.push(item)
+                while True:
+                    try:
+                        filtered = graph.pull()
+                    except (av.BlockingIOError, av.EOFError):
+                        break
+                    yield filtered
+                    emitted += 1
+                    if frame_limit is not None and emitted >= frame_limit:
+                        return
+    except av.FFmpegError as exc:
+        raise OSError(f"Could not decode Editing source video {resolved}: {exc}") from exc
+
+
+def probe_editing_source(path: Path, frame_limit: int | None, *, max_frames: int | None = None) -> tuple[int, int, int]:
     """Probe an Editing source at 24 fps: ``(width, height, frames)``.
 
-    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``.
+    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``
+    (stopping after ``max_frames + 1`` frames when ``max_frames`` is set).
     """
+    read_limit = frame_limit if frame_limit is not None else (max_frames + 1 if max_frames is not None else None)
+    if shutil.which("ffmpeg") is None:
+        frames = 0
+        dims: tuple[int, int] | None = None
+        for frame in _iter_pyav_24fps_frames(path, read_limit):
+            if dims is None:
+                dims = (int(frame.width), int(frame.height))
+            frames += 1
+        check_frames(frames, frame_limit)
+        if dims is None:
+            raise ValueError("Could not determine Editing source dimensions")
+        return dims[0], dims[1], frames
+
     records = (
-        read_video(path, EDITING_FPS, frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
+        read_video(path, EDITING_FPS, read_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
         .decode("ascii")
         .splitlines()
     )
@@ -122,8 +187,14 @@ def canvas_size(side: float, aspect: float) -> tuple[int, int]:
     return max(16, round(height * aspect / 16) * 16), max(16, round(height / 16) * 16)
 
 
+def editing_canvas_size(side: float, width: int, height: int) -> tuple[int, int]:
+    """Fit the native Editing canvas by rounding each scaled axis down."""
+    scale = math.sqrt(side * side / (width * height))
+    return max(1, int(width * scale / 16)) * 16, max(1, int(height * scale / 16)) * 16
+
+
 def load_image(
-    path: str | Path,
+    path: str | Path | Image.Image,
     size: tuple[int, int] | None = None,
     *,
     resample: Image.Resampling = Image.Resampling.BICUBIC,
@@ -133,13 +204,26 @@ def load_image(
     ``size`` is ``(width, height)``. When omitted the image keeps its own pixel
     dimensions; callers that need the model canvas pass it explicitly.
     """
-    with Image.open(path) as source:
-        image = ImageOps.exif_transpose(source)
-        rgb = np.asarray(
-            image.convert("RGB").resize(size or image.size, resample),
-            dtype=np.float32,
-        )
+    image_context = nullcontext(path) if isinstance(path, Image.Image) else Image.open(path)
+    with image_context as source:
+        return pil_to_tensor(ImageOps.exif_transpose(source), size, resample=resample)
+
+
+def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample: Image.Resampling) -> torch.Tensor:
+    rgb = np.asarray(image.convert("RGB").resize(size or image.size, resample), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> torch.Tensor:
+    image_context = nullcontext(image) if isinstance(image, Image.Image) else Image.open(image)
+    with image_context as source:
+        reference = ImageOps.exif_transpose(source)
+        if "A" in reference.getbands() or "transparency" in reference.info:
+            reference = reference.convert("RGBA")
+            background = Image.new("RGB", reference.size, "white")
+            background.paste(reference, mask=reference.getchannel("A"))
+            reference = background
+        return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
 def load_video(
@@ -157,51 +241,38 @@ def load_video(
     width, height = size
     source_width, source_height = source_size
     frame_bytes = source_width * source_height * 3
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        raise FileNotFoundError("ffmpeg not found in PATH; Vidu S3 Editing requires ffmpeg")
-    command = [
-        ffmpeg,
-        "-v",
-        "error",
-        "-xerror",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-i",
-        str(Path(path).resolve(strict=True)),
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        EDITING_FPS,
-        "-frames:v",
-        str(limit),
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    ]
     frames = torch.empty((limit, 3, height, width), dtype=torch.float32)
     count = 0
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as decoder:
-        while data := decoder.stdout.read(VIDEO_BATCH * frame_bytes):
-            if len(data) % frame_bytes:
-                raise ValueError("Editing source did not produce complete frames at 24 fps")
-            batch = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-            batch = batch.reshape(-1, source_height, source_width, 3).permute(0, 3, 1, 2).float()
-            batch = F.interpolate(
-                batch,
-                size=(height, width),
-                mode="bilinear",
-                align_corners=False,
-                antialias=True,
-            )
-            take = min(batch.shape[0], limit - count)
-            frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
-            count += take
-        if returncode := decoder.wait():
-            raise subprocess.CalledProcessError(returncode, command)
+
+    def append_batch(batch: torch.Tensor) -> None:
+        nonlocal count
+        batch = F.interpolate(batch, size=(height, width), mode="bilinear", align_corners=False, antialias=True)
+        take = min(batch.shape[0], limit - count)
+        frames[count : count + take] = batch[:take].div_(127.5).sub_(1)
+        count += take
+
+    if shutil.which("ffmpeg") is None:
+        pending: list[np.ndarray] = []
+        for frame in _iter_pyav_24fps_frames(Path(path), limit):
+            rgb = frame.to_ndarray(format="rgb24")
+            if (rgb.shape[1], rgb.shape[0]) != (source_width, source_height):
+                raise ValueError("Editing source changed frame dimensions during decode")
+            pending.append(rgb)
+            if len(pending) >= VIDEO_BATCH:
+                append_batch(torch.from_numpy(np.stack(pending, axis=0)).permute(0, 3, 1, 2).float())
+                pending.clear()
+        if pending and count < limit:
+            append_batch(torch.from_numpy(np.stack(pending, axis=0)).permute(0, 3, 1, 2).float())
+    else:
+        command = _ffmpeg_video_cmd(Path(path), EDITING_FPS, limit, ["-f", "rawvideo", "-pix_fmt", "rgb24"])
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
+            while data := decoder.stdout.read(VIDEO_BATCH * frame_bytes):
+                if len(data) % frame_bytes:
+                    raise ValueError("Editing source did not produce complete frames at 24 fps")
+                batch = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+                append_batch(batch.reshape(-1, source_height, source_width, 3).permute(0, 3, 1, 2).float())
+            if returncode := decoder.wait():
+                raise subprocess.CalledProcessError(returncode, command)
     check_frames(count, limit)
     return frames[:count].permute(1, 0, 2, 3).unsqueeze(0)
 
@@ -276,10 +347,32 @@ def build_avatar_audio(
     n_chunks = body.shape[-1] // CHUNK_SAMPLES
     boundaries = range(0, n_chunks * CHUNK_TOKENS + 1, CHUNK_TOKENS)
 
-    latents = torch.cat(
-        [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
-        dim=2,
-    )  # [1, 64, 8 + 25*N]
+    def encode_dac() -> torch.Tensor:
+        return torch.cat(
+            [audio_vae.encode(head), encode_audio_chunks(audio_vae, body, boundaries, overlap_tokens=5)],
+            dim=2,
+        )
+
+    try:
+        latents = encode_dac()
+    except RuntimeError as exc:
+        if audio_vae.device.type == "cpu" or not out_of_memory(exc):
+            raise
+        target_device = audio_vae.device
+        latents = None
+    if latents is None:
+        cpu = torch.device("cpu")
+        audio_vae.to(cpu)
+        audio_vae.device = cpu
+        audio_vae._cpu_fallback = True
+        empty_device_cache(target_device)
+        logger.warning(
+            "Vidu S3 DAC encode failed with OOM (phase=encode, target_device=%s, final_device=%s); "
+            "retrying from raw audio on CPU",
+            target_device,
+            audio_vae.device,
+        )
+        latents = encode_dac()
 
     speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)
     # [1, 768, 8 + 25*N]
@@ -380,7 +473,7 @@ class Wav2Vec2Encoder(torch.nn.Module):
         super().__init__()
         if isinstance(device, (list, tuple)):
             device = device[0]
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        self.device = resolve_gpu_device(device)
         self.dtype = DTYPES[dtype.lower()] if isinstance(dtype, str) else dtype
         self.feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(path)
         self.model = Wav2Vec2Model.from_pretrained(path, torch_dtype=self.dtype)
@@ -431,8 +524,19 @@ class Snake1d(nn.Module):
         return x.reshape(shape)
 
 
+class _ExplicitPadConv1d(nn.Conv1d):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type != "cpu":
+            return super().forward(x)
+        pad = self.padding[0]
+        return F.conv1d(F.pad(x, (pad, pad)), self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
+
+
 def conv(*args, **kwargs) -> nn.Conv1d:
-    return nn.utils.weight_norm(nn.Conv1d(*args, **kwargs))
+    cls = nn.Conv1d
+    if kwargs.get("dilation") == 9 and platform.machine().lower() in ("aarch64", "arm64"):
+        cls = _ExplicitPadConv1d
+    return nn.utils.parametrizations.weight_norm(cls(*args, **kwargs))
 
 
 class ResidualUnit(nn.Module):
@@ -476,9 +580,9 @@ class EncoderBlock(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self, d_model: int, strides: list[int], d_latent: int):
+    def __init__(self, d_model: int, strides: list[int], d_latent: int, *, in_channels: int = 1):
         super().__init__()
-        block = [conv(1, d_model, kernel_size=7, padding=3)]
+        block = [conv(in_channels, d_model, kernel_size=7, padding=3)]
         for stride in strides:
             d_model *= 2
             block.append(EncoderBlock(d_model, stride))
@@ -500,11 +604,9 @@ class DACEncoderWrapper(nn.Module):
     ):
         super().__init__()
         encoder_out_dim = d_model * 2 ** len(strides)
-        self.encoder = Encoder(d_model=d_model, strides=list(strides), d_latent=encoder_out_dim)
-        if in_channels != 1:
-            self.encoder.block[0] = nn.utils.parametrizations.weight_norm(
-                nn.Conv1d(in_channels, d_model, kernel_size=7, padding=3)
-            )
+        self.encoder = Encoder(
+            d_model=d_model, strides=list(strides), d_latent=encoder_out_dim, in_channels=in_channels
+        )
         self.proj_out = nn.Conv1d(self.encoder.enc_dim, latent_dim, kernel_size=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -513,8 +615,6 @@ class DACEncoderWrapper(nn.Module):
 
 class DacAudioVAE(nn.Module):
     """48 kHz DAC audio VAE encoder for Vidu S3 Avatar conditioning."""
-
-    layer_names = ["encoder.encoder.block"]
 
     def __init__(
         self,
@@ -525,7 +625,7 @@ class DacAudioVAE(nn.Module):
         super().__init__()
         if isinstance(device, (list, tuple)):
             device = device[0]
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+        self.device = resolve_gpu_device(device)
         self.dtype = DTYPES[dtype.lower()] if isinstance(dtype, str) else dtype
 
         config_path = Path(path) / "config.json"
@@ -545,6 +645,9 @@ class DacAudioVAE(nn.Module):
                 if k.startswith("encoder.")
             }
         self.encoder.load_state_dict(encoder_weights, strict=True)
+        for module in self.encoder.modules():
+            if nn.utils.parametrize.is_parametrized(module, "weight"):
+                nn.utils.parametrize.remove_parametrizations(module, "weight", leave_parametrized=True)
 
         if self.norm_latents:
             mean, var = config.get("latents_mean"), config.get("latents_var")
@@ -572,7 +675,15 @@ class DacAudioVAE(nn.Module):
             raise ValueError(f"audio must be [C, L] or [B, C, L], got {tuple(audio.shape)}")
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
-        latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
+        native_convolutions = (
+            torch.backends.cudnn.flags(
+                enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
+            )
+            if current_omni_platform is not None and current_omni_platform.is_rocm()
+            else nullcontext()
+        )
+        with native_convolutions:
+            latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
         if self.norm_latents:
             latents = (latents - self.latents_mean.view(1, -1, 1)) / self.latents_std.view(1, -1, 1)
         return latents

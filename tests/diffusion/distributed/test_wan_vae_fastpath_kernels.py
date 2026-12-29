@@ -49,6 +49,7 @@ pytestmark = [
     *hardware_marks(res={"cuda": "L4"}, num_cards=1),
     pytest.mark.diffusion,
     pytest.mark.skipif(DEVICE == "cuda" and not torch.cuda.is_available(), reason="CUDA, XPU, or MUSA required"),
+    pytest.mark.nvidia_only,
 ]
 
 LOW_PRECISION = [torch.bfloat16, torch.float16]
@@ -660,6 +661,25 @@ def test_causal_conv_forward_spatial_padding_is_exact(dtype: torch.dtype, layout
         assert _same_dense_strides(actual, expected)
         assert _bits_equal(actual, expected)
     assert len(fp._SPATIAL_PAD_VERDICTS[conv]) == 1
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(("dtype", "size"), [(torch.bfloat16, 4), (torch.float16, 2)])
+def test_cached_conv_padding_is_exact_after_warmup(dtype: torch.dtype, size: int) -> None:
+    """On SM90, cuDNN 9.24 can agree on all eight Gaussian probes but differ on a later window."""
+    conv = WanCausalConv3d(32, 32, 3, padding=1).to(device=DEVICE, dtype=dtype)
+    generator = torch.Generator(device=DEVICE).manual_seed(9)
+    conv.weight.normal_(0, conv.weight[0].numel() ** -0.5, generator=generator)
+    conv.bias.zero_()
+    frames = torch.empty(1, 32, 3, size, size, device=DEVICE, dtype=dtype).normal_(generator=generator)
+    history, current = frames[:, :, :2].contiguous(), frames[:, :, 2:].contiguous()
+    fp._run_cached_causal_conv(conv, torch.zeros_like(current), [torch.zeros_like(history)], 0)
+
+    expected = WanCausalConv3d.forward(conv, current, history)
+    cache = [history.clone()]
+    actual = fp._run_cached_causal_conv(conv, current, cache, 0)
+    assert _bits_equal(actual, expected)
+    assert _bits_equal(cache[0], frames[:, :, -CACHE_T:])
 
 
 @torch.no_grad()
@@ -1545,3 +1565,150 @@ def test_xpu_channels_last_decode_is_close_to_lossless(monkeypatch) -> None:
     assert fused and all(fused), fused
     psnr = 10 * torch.log10(expected.abs().max() ** 2 / (actual - expected).pow(2).mean())
     assert psnr > 40, f"PSNR {psnr.item():.1f} dB"
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", LOW_PRECISION)
+@pytest.mark.parametrize("deferred", [False, True])
+def test_spatial_probe_reuse_preserves_layer_outputs(monkeypatch, dtype: torch.dtype, deferred: bool) -> None:
+    """Sharing a comparison cannot share actual weights, bias, history or output."""
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    torch.manual_seed(17)
+    cfg = fp.FastPathConfig()
+    chunk = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=dtype)
+    probe = fp._equal_on_random_operands
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return probe(*args)
+
+    monkeypatch.setattr(fp, "_equal_on_random_operands", counted)
+    for _ in range(3):
+        conv = WanCausalConv3d(32, 32, 3, padding=1).to(device=DEVICE, dtype=dtype)
+        setattr(conv, fp.CFG_ATTR, cfg)
+        history = torch.randn_like(chunk)
+        expected = WanCausalConv3d.forward(conv, chunk, history)
+        cache = [history]
+        actual = fp._run_cached_causal_conv(conv, chunk, cache, 0, return_bias=deferred)
+        if deferred:
+            actual, bias = actual
+            assert bias is not None
+            actual = actual + bias.view(1, -1, 1, 1, 1)
+        assert _bits_equal(actual, expected)
+        assert _bits_equal(cache[0], chunk)
+    assert len(calls) == (1 if deferred else 3)
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+def test_spatial_probe_cache_scope_and_fallback(monkeypatch) -> None:
+    """A decline is retried, a mismatch is reusable and a changed backend is rechecked."""
+    import copy
+    import gc
+    import weakref
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    cfg = fp.FastPathConfig()
+    conv = WanCausalConv3d(32, 32, 3, padding=1).to(device=DEVICE, dtype=torch.float16)
+    setattr(conv, fp.CFG_ATTR, cfg)
+    x = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=torch.float16)
+    seen = []
+
+    def reject(*args):
+        seen.append(1)
+        return None if len(seen) == 1 else False
+
+    monkeypatch.setattr(fp, "_equal_on_random_operands", reject)
+
+    def check(tensor):
+        key = fp._conv_verdict_key(conv, tensor, 0)
+        return fp._probe_spatial_padding(conv, tensor, None, key)
+
+    assert check(x) is None
+    assert check(x) is False
+    assert check(x) is False
+    assert len(seen) == 2
+    with monkeypatch.context() as m:
+        m.setattr(fp, "_probe_fits", lambda *args: False)
+        assert check(x) is None
+    assert check(x.contiguous(memory_format=torch.channels_last_3d)) is False
+    assert len(seen) == 3
+    with monkeypatch.context() as m:
+        m.setattr(torch.backends.cudnn, "benchmark", True)
+        assert check(x) is False
+        assert check(x) is False
+    assert len(seen) == 5
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert check(x) is False
+    assert len(seen) == 6
+    token = weakref.ref(cfg.probe_scope)
+    setattr(conv, fp.CFG_ATTR, copy.deepcopy(cfg))
+    del cfg
+    gc.collect()
+    assert token() is None
+    assert check(x) is False
+    assert len(seen) == 7
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+def test_spatial_probe_shared_accept_rechecks_memory(monkeypatch) -> None:
+    """A shared positive verdict must not bypass a fresh layer's memory guard."""
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    compare = Mock(return_value=True)
+    monkeypatch.setattr(fp, "_equal_on_random_operands", compare)
+    cfg = fp.FastPathConfig()
+    x = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=torch.float16)
+    first, second = (WanCausalConv3d(32, 32, 3, padding=1).to(x) for _ in range(2))
+    for conv in (first, second):
+        setattr(conv, fp.CFG_ATTR, cfg)
+
+    key = fp._conv_verdict_key(first, x, 0)
+    assert fp._time_assembly_allowed(first, x, None, None, {}, key)
+    verdicts: dict[tuple, bool] = {}
+    key = fp._conv_verdict_key(second, x, 0)
+    monkeypatch.setattr(fp, "_probe_fits", lambda *args: False)
+    assert not fp._time_assembly_allowed(second, x, None, None, verdicts, key)
+    assert not verdicts
+
+    monkeypatch.setattr(fp, "_probe_fits", lambda *args: True)
+    assert fp._time_assembly_allowed(second, x, None, None, verdicts, key)
+    assert verdicts[key] is True
+    compare.assert_called_once()
+
+
+@pytest.mark.skipif(DEVICE != "cuda" or not torch.backends.cudnn.is_available(), reason="CUDA cuDNN probe cache")
+@torch.no_grad()
+def test_spatial_probe_shared_key_includes_assembled_stride(monkeypatch) -> None:
+    """The same input can produce two assembly layouts depending on the history."""
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+    compare = Mock(return_value=True)
+    monkeypatch.setattr(fp, "_equal_on_random_operands", compare)
+    monkeypatch.setattr(fp, "_probe_fits", lambda *args: True)
+    cfg = fp.FastPathConfig()
+    x = torch.randn(1, 32, 2, 8, 12, device=DEVICE, dtype=torch.float16)
+    x = x.contiguous(memory_format=torch.channels_last_3d)
+    history = torch.randn_like(x, memory_format=torch.contiguous_format)
+    channels_last = history.contiguous(memory_format=torch.channels_last_3d)
+
+    def check(previous):
+        conv = WanCausalConv3d(32, 32, 3, padding=1).to(x)
+        setattr(conv, fp.CFG_ATTR, cfg)
+        key = fp._conv_verdict_key(conv, x, previous.shape[2])
+        assert fp._time_assembly_allowed(conv, x, previous, None, {}, key)
+        return key
+
+    assert check(history) == check(channels_last)
+    assert compare.call_count == 2
+    first, second = (call.args[0] for call in compare.call_args_list)
+    assert first.shape == second.shape
+    assert first.stride() != second.stride()
+    check(history)
+    check(channels_last)
+    assert compare.call_count == 2

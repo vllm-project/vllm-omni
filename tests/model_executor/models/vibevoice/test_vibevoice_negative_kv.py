@@ -7,7 +7,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import create_forward_context, get_forward_context, override_forward_context
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.models.qwen2 import Qwen2Attention, Qwen2DecoderLayer, Qwen2Model
+from vllm.model_executor.models.qwen3 import Qwen3Attention, Qwen3DecoderLayer, Qwen3Model
 from vllm.v1.attention.backend import AttentionMetadataBuilder
 
 from vllm_omni.config.model import OmniModelConfig
@@ -30,9 +30,9 @@ def pool(mocker):
     config.cache_config.block_size = 16
     config.scheduler_config.max_num_seqs = 3
     attention = mocker.Mock(spec=Attention, layer_name="test.attention", kv_cache=torch.zeros(1))
-    layer = mocker.Mock(spec=Qwen2DecoderLayer)
-    layer.self_attn = mocker.Mock(spec=Qwen2Attention, attn=attention)
-    language_model = mocker.Mock(spec=Qwen2Model, layers=[layer])
+    layer = mocker.Mock(spec=Qwen3DecoderLayer)
+    layer.self_attn = mocker.Mock(spec=Qwen3Attention, attn=attention)
+    language_model = mocker.Mock(spec=Qwen3Model, layers=[layer])
     language_model.side_effect = lambda **kwargs: kwargs["inputs_embeds"]
     pool = VibeVoiceNegativeKV(language_model=language_model, vllm_config=config)
     # Bypass CUDA-only allocation, not the constructor or lifecycle/forward_step logic.

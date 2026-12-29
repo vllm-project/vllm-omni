@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
+from contextvars import ContextVar
+from functools import wraps
 from types import MethodType
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
+from vllm_omni.platforms.npu import npu_runtime_settings
 from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
 if TYPE_CHECKING:
@@ -24,51 +26,9 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-@contextmanager
-def _npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: bool) -> Iterator[None]:
-    """Restore effective process settings after exit, including setup failures.
-
-    TorchNPU's internal-format property is write-only. Its native option getter
-    returns an empty value for the default (enabled). JIT's public getter resolves
-    the effective device-dependent default. Avoid redundant JIT writes, which
-    synchronize the device even when the mode is unchanged.
-    """
-    with ExitStack() as restore:
-        if disable_internal_format:
-            import torch_npu
-
-            previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable"
-            if previous:
-                restore.callback(setattr, torch.npu.config, "allow_internal_format", previous)
-                torch.npu.config.allow_internal_format = False
-        if disable_jit_compile and not torch.npu.is_jit_compile_false():
-            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
-            torch.npu.set_compile_mode(jit_compile=False)
-        yield
-
-
-def _wrap_vae_runtime_method(vae: nn.Module, method_name: str) -> None:
-    """Scope NPU graph runtime settings to a single VAE entrypoint call."""
-    original = getattr(vae, method_name)
-    if not callable(original):
-        raise TypeError(f"{type(vae).__name__}.{method_name} must be callable")
-
-    def scoped_call(module: nn.Module, *args: object, **kwargs: object) -> object:
-        with _npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
-            return original(*args, **kwargs)
-
-    setattr(vae, method_name, MethodType(scoped_call, vae))
-
-
 def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
-    """Validate H3 graph admission and install scoped runtime controls.
+    """Validate H3 graph admission and install forward-scoped runtime controls.
 
-    Explicit ``npu_deterministic``, ``npu_disable_internal_format``, and
-    ``npu_disable_jit_compile`` flags remain scoped to ``model.forward``. When
-    VAE tile graphs are enabled without explicit forward-scoped disables,
-    disabling internal formats and JIT compilation is scoped strictly to
-    ``vae.decode_latent`` (and ``vae.encode_image_latent`` when reduced encoder
-    precision is enabled) so the DiT retains its worker-level runtime settings.
     Implicit graphs fall back to the native VAE when the runtime is incompatible;
     explicit graph enablement fails before model or process state is modified.
     Approximate precision and batching are opt-in. Other pipelines are unchanged.
@@ -124,6 +84,18 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
+    if enabled:
+        vae = model.vae
+        if getattr(vae, "_h3_npu_tile_graph_installed", False):
+            return
+        required = ["decode_latent", "_decode_tile", "prepare_decoder_weights"]
+        if encoder_precision != "fp32":
+            required.extend(("encode_image_latent", "_encode_moments"))
+        for name in required:
+            if not callable(getattr(vae, name, None)):
+                raise TypeError(f"{type(vae).__name__}.{name} must be callable")
+
+    in_forward = ContextVar("h3_image_forward", default=False)
     if deterministic or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
 
@@ -136,21 +108,36 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
                     restore.callback(torch.use_deterministic_algorithms, previous, warn_only=warn_only)
                     torch.use_deterministic_algorithms(True)
-                with _npu_runtime_settings(
+                with npu_runtime_settings(
                     disable_internal_format=disable_internal_format,
                     disable_jit_compile=disable_jit_compile,
                 ):
-                    return original_forward(request)
+                    token = in_forward.set(True)
+                    try:
+                        return original_forward(request)
+                    finally:
+                        in_forward.reset(token)
 
         model.forward = MethodType(runtime_forward, model)
     if not enabled:
         return
     vae = model.vae
-    if getattr(vae, "_h3_npu_tile_graph_installed", False):
-        return
-    _wrap_vae_runtime_method(vae, "decode_latent")
+
+    def scope_vae_call(original):
+        @wraps(original)
+        def scoped(*args, **kwargs):
+            nested = in_forward.get()
+            with npu_runtime_settings(
+                disable_internal_format=not (nested and disable_internal_format),
+                disable_jit_compile=not (nested and disable_jit_compile),
+            ):
+                return original(*args, **kwargs)
+
+        return scoped
+
+    vae.decode_latent = scope_vae_call(vae.decode_latent)
     if encoder_precision != "fp32":
-        _wrap_vae_runtime_method(vae, "encode_image_latent")
+        vae.encode_image_latent = scope_vae_call(vae.encode_image_latent)
         encoder_dtype = torch.float16 if encoder_precision == "fp16" else torch.bfloat16
         encoder_runner = None
         encoder_signature = None

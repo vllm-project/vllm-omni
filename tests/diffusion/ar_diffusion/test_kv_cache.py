@@ -9,8 +9,6 @@ KV stack on CPU (block bookkeeping only, no GPU tensors).
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpecKind, get_kv_cache_spec_kind
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
@@ -45,18 +43,22 @@ def make_spec(*, chunk_size=BLOCK, window_chunks=2, sink_chunks=0, reset_at_boun
     )
 
 
-# --- ChunkWindowSpec registration -------------------------------------------
+# --- ChunkWindowSpec group ---------------------------------------------------
 
 
-def test_spec_registration_resolves_to_chunk_window_manager():
-    # Without explicit registration the MRO walk would fall back to the parent
-    # SlidingWindowManager; assert the subclass manager wins.
-    spec = make_spec()
-    assert KVCacheSpecRegistry.get_manager_class(spec) is ChunkWindowManager
-
-
-def test_spec_kind_is_sliding_window():
-    assert get_kv_cache_spec_kind(make_spec()) == KVCacheSpecKind.SLIDING_WINDOW
+def test_group_uses_chunk_window_manager_with_spec_window_admission():
+    mgr = build_kv_manager(make_spec(), ["layer0", "layer1"], num_blocks=16, max_model_len=1024)
+    (group,) = mgr.kv_cache_config.kv_cache_groups
+    assert group.manager_cls is ChunkWindowManager
+    assert group.layer_names == ["layer0", "layer1"]
+    assert group.manager_config.params == ChunkWindowManager.Params(sliding_window=2 * BLOCK)
+    assert group.sliding_window_reach == 2 * BLOCK - 1
+    # cdiv(min(window - 1 + in_flight, max_model_len), block) + 1, as the spec sized it before 0.35.
+    assert [group.manager_cls.max_admission_blocks(group.manager_config, BLOCK, n, 1024) for n in (0, 16, 2048)] == [
+        3,
+        4,
+        65,
+    ]
 
 
 def test_spec_rejects_inconsistent_window():
@@ -184,7 +186,7 @@ def test_key_and_value_caches_do_not_share_storage():
         dtype=torch.float32,
         device=torch.device("cpu"),
     )
-    seen = set()
+    seen: set[int] = set()
     for layer, (key_cache, value_cache) in enumerate(kv_pools):
         k_storage = key_cache.untyped_storage().data_ptr()
         v_storage = value_cache.untyped_storage().data_ptr()
@@ -525,6 +527,7 @@ def _make_kv(
     local_branches,
     num_frame_per_block=2,
     window_chunks=9,
+    max_scratch_frames_per_branch=None,
     max_scratch_tokens_per_branch=0,
 ):
     kv_branches = (
@@ -533,8 +536,9 @@ def _make_kv(
         else (ARDiffusionKVBranchSpec("positive", 0), ARDiffusionKVBranchSpec("negative", 1))
     )
     page_bytes = 2 * BLOCK * 4 * 64 * torch.float32.itemsize
+    scratch_frames = num_frame_per_block if max_scratch_frames_per_branch is None else max_scratch_frames_per_branch
     declared_scratch_blocks = (max_scratch_tokens_per_branch + BLOCK - 1) // BLOCK
-    scratch_blocks = local_branches * (num_frame_per_block + declared_scratch_blocks)
+    scratch_blocks = local_branches * (scratch_frames + declared_scratch_blocks)
     managed_blocks = local_branches * (window_chunks + num_frame_per_block) + 2
     return ARDiffusionKVCache(
         ARDiffusionKVConfig(
@@ -554,6 +558,7 @@ def _make_kv(
         kv_branches=kv_branches,
         session_capacity=1,
         frames_per_block=num_frame_per_block,
+        max_scratch_frames_per_branch=max_scratch_frames_per_branch,
         max_scratch_tokens_per_branch=max_scratch_tokens_per_branch,
     )
 
@@ -580,6 +585,21 @@ def test_scratch_capacity_is_derived_from_declared_geometry(monkeypatch):
         max_scratch_tokens_per_branch=BLOCK + 1,
     )
     assert kv.scratch_blocks_per_kv_branch == 8  # six video blocks + two auxiliary blocks
+
+
+def test_scratch_video_span_is_independent_of_managed_inflight_span(monkeypatch):
+    monkeypatch.delenv("AR_DIFFUSION_KV_SCRATCH_BLOCKS_PER_BRANCH", raising=False)
+    kv = _make_kv(
+        local_branches=1,
+        num_frame_per_block=1,
+        max_scratch_frames_per_branch=4,
+        max_scratch_tokens_per_branch=BLOCK + 1,
+    )
+
+    assert kv.frames_per_block == 1
+    assert kv.max_scratch_frames_per_branch == 4
+    assert kv.managed_num_blocks == 12  # nine window + one managed in-flight + two sentinels
+    assert kv.scratch_blocks_per_kv_branch == 6  # four current-video + two auxiliary
 
 
 def test_scratch_env_override_cannot_reduce_declared_minimum(monkeypatch):

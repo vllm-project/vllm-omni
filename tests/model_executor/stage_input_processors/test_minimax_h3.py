@@ -45,9 +45,33 @@ from vllm_omni.model_executor.stage_input_processors.minimax_h3 import (
     encoder2diffusion,
     encoder2diffusion_full_payload,
     prepare_encoder_prompt,
+    prepare_standalone_encoder_prompt,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_standalone_encoder_invalid_stage_count_is_client_error(count):
+    with pytest.raises(OmniClientError, match=f"expects one stage parameter, got {count}") as exc_info:
+        prepare_standalone_encoder_prompt({}, [{} for _ in range(count)])
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"max_tokens": 2}, "requires max_tokens=1, got 2"),
+        ({"max_tokens": 2, "ignore_eos": True}, "requires max_tokens=1, got 2"),
+        ({"max_tokens": 1, "ignore_eos": True}, "does not support ignore_eos"),
+    ],
+)
+def test_standalone_encoder_rejects_multi_step_overrides(overrides, message):
+    """The one-step encoder contract must survive caller overrides on /v1/run."""
+    sampling = SimpleNamespace(extra_args={"task": "t2va"}, **overrides)
+    with pytest.raises(OmniClientError, match=message) as exc_info:
+        prepare_standalone_encoder_prompt("a prompt", [sampling])
+    assert exc_info.value.status_code == 400
 
 
 class _SegmentTokenizer:
@@ -274,6 +298,59 @@ def test_prepare_ref2va_uses_separate_embedded_and_standalone_audio_budgets(monk
         assert media.audios[0][0].shape[-1] == 8 * sample_rate
 
 
+@pytest.mark.parametrize(
+    ("audio_mode", "order", "labels"),
+    [
+        ("native", None, [("image", 1), ("image", 2), ("audio", 1), ("video", 1), ("audio", 2)]),
+        (
+            "native",
+            ["audio", "video", "image", "image"],
+            [("audio", 1), ("audio", 2), ("video", 1), ("image", 1), ("image", 2)],
+        ),
+        ("lock_source", ["audio", "video", "image", "image"], [("audio", 1), ("video", 1), ("image", 1), ("image", 2)]),
+    ],
+)
+def test_prepare_ref2va_packs_references_in_request_order(monkeypatch, audio_mode, order, labels):
+    from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3Encoder
+
+    _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
+    multi_modal_data = {
+        "image": [Image.new("RGB", (256, 256), "red"), Image.new("RGB", (256, 256), "green")],
+        "video": "original.mp4",
+        "audio": (torch.full((8 * 16_000,), 0.5), 16_000),
+    }
+    if order is not None:
+        multi_modal_data["reference_order"] = order
+    sampling = OmniDiffusionSamplingParams(
+        height=256, width=448, num_frames=240, extra_args={"task": "ref2va", "audio_mode": audio_mode}
+    )
+
+    transformed = prepare_encoder_prompt({"prompt": "hello", "multi_modal_data": multi_modal_data}, [sampling])
+
+    assert transformed["mm_processor_kwargs"][MINIMAX_H3_CONDITION_LABELS_KEY] == labels
+    info = deserialize_additional_information(serialize_additional_information(transformed["additional_information"]))
+    media = MiniMaxH3Encoder._media_input(info)
+    expected = [
+        kind for kind in order or ("image", "image", "video", "audio") if audio_mode == "native" or kind != "audio"
+    ]
+    assert list(media.reference_order) == expected
+    assert [tuple(image[0, 0].tolist()) for image in media.images] == [(255, 0, 0), (0, 128, 0)]
+
+
+@pytest.mark.parametrize("order", [["video"], "videoimage", ["video", 1], ["image", "video", "video"], [], False, ""])
+def test_prepare_ref2va_rejects_a_reference_order_that_does_not_match(monkeypatch, order):
+    _mock_ref2va_video_with_audio(monkeypatch, duration_seconds=8.0)
+    multi_modal_data = {
+        "image": [Image.new("RGB", (256, 256), "red")],
+        "video": "original.mp4",
+        "reference_order": order,
+    }
+    sampling = OmniDiffusionSamplingParams(height=256, width=448, num_frames=240, extra_args={"task": "ref2va"})
+
+    with pytest.raises(OmniClientError, match="reference_order"):
+        prepare_encoder_prompt({"prompt": "hello", "multi_modal_data": multi_modal_data}, [sampling])
+
+
 def _encoder_output() -> dict:
     return MiniMaxH3EncoderConditioning(
         hidden_states=torch.randn(3, 5120, dtype=torch.bfloat16),
@@ -315,6 +392,106 @@ def test_encoder2diffusion_reuses_encoder_handoff() -> None:
     assert "meta" not in additional_information
     parsed = MiniMaxH3EncoderConditioning.from_omni_payload(additional_information["encoder_output"])
     assert parsed.task == "t2va"
+
+
+def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None:
+    prompt = {
+        "prompt": "test prompt",
+        "multi_modal_data": {
+            "image": object(),
+            "video": object(),
+            "audio": object(),
+            "source_video": "draft.mp4",
+            "source_audio": "draft.wav",
+            "video_noise_mask": "video-mask",
+            "audio_noise_mask": None,
+        },
+    }
+    source = SimpleNamespace(
+        finished=True,
+        request_id="request-1",
+        outputs=[SimpleNamespace(multimodal_output=flatten_payload(_encoder_output()))],
+    )
+
+    result = encoder2diffusion([source], prompt)
+
+    assert result["multi_modal_data"] == {
+        "source_video": "draft.mp4",
+        "source_audio": "draft.wav",
+        "video_noise_mask": "video-mask",
+    }
+    assert set(prompt["multi_modal_data"]) == {
+        "image",
+        "video",
+        "audio",
+        "source_video",
+        "source_audio",
+        "video_noise_mask",
+        "audio_noise_mask",
+    }
+
+
+@pytest.mark.parametrize("connector", [False, True], ids=["inline", "connector"])
+def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(monkeypatch, tmp_path, connector) -> None:
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
+
+    latent_t, audio_t = 7, 37
+    calls: dict = {}
+
+    def prepare_video(value, **kwargs):
+        calls["prepare"] = kwargs
+        return {"prepared_path": str(tmp_path / "prepared.mp4"), "input_has_audio": True}
+
+    monkeypatch.setattr(processing, "resolve_minimax_h3_shape", lambda *_args: (64, 96, 22, latent_t, audio_t))
+    monkeypatch.setattr(processing, "prepare_edit_video", prepare_video)
+    monkeypatch.setattr(
+        processing, "load_video_frames", lambda _path: torch.zeros(22, 64, 96, 3, dtype=torch.uint8).numpy()
+    )
+    monkeypatch.setattr(processing, "load_video_audio", lambda *_args, **_kwargs: (torch.zeros(3_200), 32_000))
+
+    prompt = {"prompt": "regenerate this draft", "multi_modal_data": {"source_video": "draft.mp4"}}
+    output = SimpleNamespace() if connector else SimpleNamespace(multimodal_output=flatten_payload(_encoder_output()))
+    source = SimpleNamespace(finished=True, request_id="request-1", outputs=[output])
+
+    result = encoder2diffusion([source], prompt)
+
+    assert result["multi_modal_data"] == {"source_video": "draft.mp4"}
+    prepared = processing.prepare_encoder_inputs(
+        result,
+        SimpleNamespace(extra_args={"task": "t2va", "regenerate": True}),
+    )
+    assert calls["prepare"]["cover"] is True
+    assert prepared.media.video_edit is not None
+    torch.testing.assert_close(prepared.media.video_edit_mask, torch.zeros(latent_t, 4, 6))
+    torch.testing.assert_close(prepared.media.audio_edit_mask, torch.zeros(2, audio_t))
+
+
+def test_encoder2diffusion_connector_handoff_without_inline_output_keeps_latent_edit_media() -> None:
+    prompt = {
+        "prompt": "test prompt",
+        "multi_modal_data": {
+            "image": object(),
+            "source_video": "draft.mp4",
+            "source_audio": "draft.wav",
+            "video_noise_mask": "video-mask",
+            "audio_noise_mask": "audio-mask",
+        },
+        "additional_information": {
+            "hidden_states": {"layers": {0: torch.zeros(1)}},
+            "meta": {MINIMAX_H3_ENCODER_REQUEST_KEY: {"task": "t2va"}},
+        },
+    }
+    source = SimpleNamespace(finished=True, request_id="request-1", outputs=[SimpleNamespace()])
+
+    result = encoder2diffusion([source], prompt)
+
+    assert result["multi_modal_data"] == {
+        "source_video": "draft.mp4",
+        "source_audio": "draft.wav",
+        "video_noise_mask": "video-mask",
+        "audio_noise_mask": "audio-mask",
+    }
+    assert result["additional_information"] == {}
 
 
 def test_encoder2diffusion_waits_for_one_finished_source() -> None:

@@ -17,6 +17,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler
 from vllm_omni.diffusion.worker.utils import RunnerOutput
@@ -413,6 +414,67 @@ async def test_old_stream_cleanup_preserves_reused_request_outputs() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reused", [False, True])
+@pytest.mark.parametrize("drop_fails", [False, True])
+async def test_terminal_failure_releases_stream_before_error_delivery(mocker, reused: bool, drop_fails: bool) -> None:
+    engine = _make_engine()
+    request = _make_request("failed-trial")
+    mocker.patch.object(engine, "_check_and_start_background_loop")
+    original: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    successor: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    error = RuntimeError("trial failed")
+    drop_error = RuntimeError("drop failed") if drop_fails else None
+
+    def admit(req):
+        engine._out_streams[req.request_id] = original
+        engine._unclaimed_async_outputs[original] = {"old"}
+        original.put_nowait(DiffusionOutput(finished=True, error="trial failed"))
+        return req.request_id
+
+    def reject(req, output):
+        if reused:
+            engine._out_streams[req.request_id] = successor
+        raise error
+
+    mocker.patch.object(engine, "_add_prepared_request", side_effect=admit)
+    mocker.patch.object(engine, "postprocess_output", side_effect=reject)
+    engine.executor.drop_output.side_effect = drop_error
+    with pytest.raises(RuntimeError, match="trial failed") as caught:
+        await anext(engine.step_streaming(request))
+    assert caught.value is error and hasattr(error, "diffusion_metrics")
+    assert original not in engine._unclaimed_async_outputs
+    assert error.__cause__ is drop_error
+    engine.executor.drop_output.assert_called_once_with("old")
+    assert engine._out_streams.get(request.request_id) is (successor if reused else None)
+    assert engine.abort_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_nonterminal_failure_releases_stream_before_error_delivery(mocker) -> None:
+    engine = _make_engine()
+    request = _make_request("mid-failure")
+    mocker.patch.object(engine, "_check_and_start_background_loop")
+    queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    error = RuntimeError("mid failed")
+
+    def admit(req):
+        engine._out_streams[req.request_id] = queue
+        engine._unclaimed_async_outputs[queue] = {"old"}
+        queue.put_nowait(DiffusionOutput(finished=False, error="mid failed"))
+        return req.request_id
+
+    mocker.patch.object(engine, "_add_prepared_request", side_effect=admit)
+    mocker.patch.object(engine, "postprocess_output", side_effect=error)
+    with pytest.raises(RuntimeError, match="mid failed") as caught:
+        await anext(engine.step_streaming(request))
+    assert caught.value is error and hasattr(error, "diffusion_metrics")
+    assert request.request_id not in engine._out_streams
+    assert queue not in engine._unclaimed_async_outputs
+    engine.executor.drop_output.assert_called_once_with("old")
+    assert engine.abort_queue.get_nowait() == request.request_id
+
+
+@pytest.mark.asyncio
 async def test_real_stream_records_output_wait_and_excludes_it_from_execution() -> None:
     engine = _make_engine()
     engine.main_loop = None
@@ -420,7 +482,6 @@ async def test_real_stream_records_output_wait_and_excludes_it_from_execution() 
     clock = [0.0]
     materialized = DiffusionOutput(output="materialized", finished=True, stage_durations={"denoise": 10.0})
     ready: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
-    ready.set_result(materialized)
     formatted = SimpleNamespace(metrics={})
     engine._check_and_start_background_loop = AsyncMock()
     engine._prepare_request_for_admission = Mock(return_value=request)
@@ -434,8 +495,13 @@ async def test_real_stream_records_output_wait_and_excludes_it_from_execution() 
 
     def wait_output_ready(output_id):
         assert output_id == "aid-timed"
+
+        def finish_ready() -> None:
+            clock[0] = 14.0
+            ready.set_result(materialized)
+
         # Advance after the real stream starts its await, without wall-clock sleep.
-        asyncio.get_running_loop().call_soon(lambda: clock.__setitem__(0, 14.0))
+        asyncio.get_running_loop().call_soon(finish_ready)
         return ready
 
     engine._add_prepared_request = Mock(side_effect=admit)
@@ -930,7 +996,8 @@ def test_close_resets_loop_started_for_dead_worker_thread() -> None:
     assert engine._loop_started is False
 
 
-def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_close_defers_resource_shutdown_until_worker_thread_stops(inline: bool) -> None:
     engine = _make_engine()
     engine.scheduler.close = Mock()
     engine._loop_started = True
@@ -940,7 +1007,14 @@ def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
     )
     engine.worker_thread = worker_thread
 
-    engine.close()
+    close = engine.close
+    if inline:
+        engine.executor.register_failure_callback = Mock()
+        with patch.object(DiffusionEngine, "make_engine", return_value=engine):
+            client = InlineStageDiffusionClient(model="test", od_config=Mock(), metadata=Mock())
+        close = client.shutdown
+
+    close()
 
     worker_thread.join.assert_called_once_with(timeout=10)
     engine.scheduler.close.assert_not_called()
@@ -948,12 +1022,16 @@ def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
     assert engine._shutdown_complete is False
     assert engine._loop_started is True
 
-    engine.close()
+    close()
 
     engine.scheduler.close.assert_called_once()
     engine.executor.shutdown.assert_called_once()
     assert engine._shutdown_complete is True
     assert engine._loop_started is False
+
+    close()
+    engine.scheduler.close.assert_called_once()
+    engine.executor.shutdown.assert_called_once()
 
 
 def test_fail_engine_does_not_reenter_when_executor_shutdown_fails() -> None:

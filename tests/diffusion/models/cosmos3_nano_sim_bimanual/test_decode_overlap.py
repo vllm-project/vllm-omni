@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CUDA ordering, storage lifetime and failure cleanup for overlapped decode."""
 
 import pytest
@@ -10,7 +11,7 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.decode_overlap import 
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": "L4"}),
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}),
     pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
 ]
 

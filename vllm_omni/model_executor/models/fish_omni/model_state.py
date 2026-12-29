@@ -34,8 +34,8 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm_omni.model_executor.models.fish_omni.reference_sampling import resolve_epsilon_cutoff
 from vllm_omni.model_executor.models.fish_omni.sampling import DEFAULT_REFERENCE_TOP_P, parse_reference_top_p
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.warmup import is_warmup_request
 
 logger = init_logger(__name__)
 
