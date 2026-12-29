@@ -43,6 +43,16 @@ def _adapter(adapter_cls: type[IndexTTS2Adapter] = IndexTTS2Adapter) -> IndexTTS
     return adapter_cls(SpeechServingContext(server=ServerStub(), engine_client=Mock()))
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "The production bound (IndexTTS2Adapter.max_new_tokens_min = 2) is carried by "
+        "#12486; this PR carries only the docs and the boundary cases, so the bound is "
+        "not in main yet and the rejection cannot happen. When #12486 lands this case "
+        "starts passing, and the strict xfail turns that into a failure asking for this "
+        "marker to be removed."
+    ),
+)
 def test_indextts_rejects_a_single_token_request() -> None:
     adapter = _adapter()
     error = adapter.validate(
@@ -51,6 +61,16 @@ def test_indextts_rejects_a_single_token_request() -> None:
     assert error == "max_new_tokens must be at least 2"
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "The production bound (IndexTTS2Adapter.max_new_tokens_min = 2) is carried by "
+        "#12486; this PR carries only the docs and the boundary cases, so the bound is "
+        "not in main yet and the rejection cannot happen. When #12486 lands this case "
+        "starts passing, and the strict xfail turns that into a failure asking for this "
+        "marker to be removed."
+    ),
+)
 def test_indextts_25_rejects_a_single_token_request() -> None:
     adapter = _adapter(IndexTTS25Adapter)
     error = adapter.validate(
