@@ -234,8 +234,6 @@ def create_base_diffusion_vllm_config(
     """Create the native vLLM 0.27 config used by diffusion."""
 
     kernels = KernelConfig(moe_backend=od_config.moe_backend, linear_backend=od_config.linear_backend)
-    # Older vLLM releases predate the upstream switch. The diffusion model
-    # consumes the same flag from OmniDiffusionConfig on those releases.
     if hasattr(kernels, "monokernel"):
         kernels.monokernel = getattr(od_config, "monokernel", False)
     return VllmConfig(

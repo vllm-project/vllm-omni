@@ -6,8 +6,6 @@
 #include "monokernel/primitives/swiglu.hpp"
 
 namespace omni::npu {
-// Tile divides the intermediate width, independently of the hidden size.
-// Gate is overwritten by SiLU(gate) * up after both panels are ready.
 template <uint32_t Hidden, uint32_t Width, uint32_t Tile> struct GateUpSwiGLU {
     GlobalPtr gate, up;
 

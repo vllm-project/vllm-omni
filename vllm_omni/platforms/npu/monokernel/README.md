@@ -40,6 +40,11 @@ worker waits once per group, including a short tail. Both sides drain
 every 12 groups and at the end before scratch is reused. Changing the
 producer's grouping requires the same change on the consumer.
 
+Gate/up overwrites the gate panel with the SwiGLU output after each pair
+of projections. Its Vector tile width must divide the FFN width.
+The projection and residual helper can update the residual in place and
+optionally emit a normalized input for the next projection.
+
 The current QKV helper uses 128-wide heads. The model chooses the prefix
 layout and output addresses. For CATLASS example 23 FlashAttention,
 allocate `AttentionMeta` and `page_count(m+p)` int32 entries and use

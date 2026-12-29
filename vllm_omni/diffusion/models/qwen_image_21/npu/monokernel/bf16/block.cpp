@@ -4,8 +4,6 @@
 #include "block.hpp"
 
 namespace q21 {
-// Pre and FA exchange ordinary Q/K/V pointers. The Python binding makes
-// views over the request workspace, so the boundary never copies a tensor.
 extern "C" CATLASS_GLOBAL void q21_pre(uint64_t ffts, uint32_t m, uint32_t p, GM_ADDR x, GM_ADDR wQkv,
                                       GM_ADDR normQ, GM_ADDR normK, GM_ADDR scale, GM_ADDR rope,
                                       GM_ADDR prefixK, GM_ADDR prefixV, GM_ADDR meta, GM_ADDR scratch,

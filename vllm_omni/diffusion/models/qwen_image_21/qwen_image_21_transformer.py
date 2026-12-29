@@ -1756,9 +1756,10 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                     attn_metadata = AttentionMetadata()
                 attn_metadata.joint_valid_len = full_prefix_len
 
+        per_block_cache = kv_cache is not None and not self._cache_dit_wrapped_blocks()
         executor = getattr(self, "_monokernel", None)
         step = None
-        if is_decode and executor is not None and not self._cache_dit_wrapped_blocks():
+        if is_decode and per_block_cache and executor is not None:
             step = executor.plan(
                 self.parallel_config,
                 joint_hidden_states,
@@ -1815,11 +1816,6 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 self.parallel_config,
             )
         else:
-            # Hand each block its own layer's cache. Only the cache-dit wrapper, which collapses the stack into one
-            # cached unit, gets the full per-layer list and lets every real block select its layer. Under regional
-            # torch.compile a block that indexes the list reads its int `_layer_index`, so Dynamo specializes one graph
-            # per layer and hits its recompile limit (8), leaving the later blocks eager.
-            per_block_cache = kv_cache is not None and not self._cache_dit_wrapped_blocks()
             for index, block in enumerate(self.transformer_blocks):
                 joint_hidden_states = block(
                     hidden_states=joint_hidden_states,

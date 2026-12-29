@@ -5,9 +5,6 @@
 #include "monokernel/primitives/gemm.hpp"
 
 namespace omni::npu {
-// project() publishes one flag per completed row group, after both projections
-// for a paired GEMM. All AIVs consume every flag, including a partial last group.
-// Keep the matching drain on both sides before the shared scratch is reused.
 template <class Consumer>
 CATLASS_DEVICE void gemm_vector(GM_ADDR x, GM_ADDR w, GM_ADDR dst, uint32_t m, uint32_t k, uint32_t n,
                                const Consumer &consume, GM_ADDR w2 = nullptr, GM_ADDR dst2 = nullptr) {

@@ -50,8 +50,6 @@ class DecodePlan(MonoKernelPlan):
         self.rope = torch.stack((torch.stack((c, c), -1), torch.stack((-s, s), -1)), 1).contiguous()
 
     def _bind_buffers(self) -> None:
-        # Layout in BF16 rows: normalized input, packed QKV, Q, padded K/V,
-        # then FA scratch. Post reuses the first seven M-row panels.
         m, total = self.m, self.m + self.p
         padded = (total + 127) // 128 * 128
         view = self.workspace.view(torch.bfloat16)
@@ -94,8 +92,6 @@ class DecodePlan(MonoKernelPlan):
         self._validate(x, weights, modulation, prefix_k, prefix_v)
         scale1, gate1, scale2, gate2 = modulation
         y = torch.empty_like(x)
-        # Flush framework submissions once. All three raw launches are ordered
-        # on this stream. There are no intervening torch operations or copies.
         self.stream.synchronize()
         stream = self.stream.npu_stream
         self._launch(

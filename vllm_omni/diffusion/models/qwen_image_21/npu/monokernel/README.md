@@ -13,6 +13,9 @@ three kernels on the same NPU stream.
 [DecodePlan](bf16/binding.py) binds Q, K, V and attention output as views
 over one workspace. It synchronizes the stream once before the layer.
 The three calls share pointers with no intermediate copies or host waits.
+The first M rows hold the normalized input, followed by 3M packed QKV
+rows, M query rows, then two page-aligned KV panels. FA writes back into
+the first M rows. Post reuses the first 7M rows of scratch.
 The stages run in stream order. Inside pre and post, Cube produces one
 row group while Vector can process an earlier one. The
 [shared NPU components](../../../../../platforms/npu/monokernel/README.md)
@@ -91,6 +94,8 @@ the output projection. Each rank keeps the full prefix KV. The CATLASS
 launch before attention computes local QKV without that prefix. After the
 reverse exchange the local attention result feeds the output projection
 and MLP. Both paths use the same device functions as single-card decode.
+The exchange can return an NCDHW tensor. Only that case needs a fresh
+4-D BSND buffer before the output projection.
 
 | Mode | Attention | Local CATLASS launches for 32 blocks |
 | --- | --- | ---: |

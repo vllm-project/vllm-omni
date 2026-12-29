@@ -200,7 +200,9 @@ to enable it. The model selects its executor once, checks the library on
 every worker, and asks the executor for a callable on each decode pass.
 Prefill creates the original prefix KV cache. If the executor returns
 `None`, the regular loop passes each block its own cache. Cache-DiT
-still receives the full list. Single-device split decode submits pre-attention,
+still receives the full list. Passing one cache per native block avoids
+specializing a regional compile graph for every layer index.
+Single-device split decode submits pre-attention,
 FlashAttention and post-attention in order on one stream. Request geometry
 owns RoPE, metadata and workspace. The model drops packed weights on
 reload, sleep or detection of dynamic LoRA wrappers.

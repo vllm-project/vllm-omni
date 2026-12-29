@@ -6,8 +6,6 @@
 #include "monokernel/primitives/residual.hpp"
 
 namespace omni::npu {
-// Both attention output and FFN down projections can optionally emit
-// a normalized tensor for the next projection. The residual can alias y.
 template <uint32_t Hidden, bool Center = true> struct ProjectionResidual {
     GlobalPtr proj, residual, gate, y, scale, norm;
 
