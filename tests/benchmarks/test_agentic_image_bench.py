@@ -407,11 +407,8 @@ def test_budget_parsing():
 def test_any_prefix_of_a_loaded_dataset_is_balanced(tmp_path):
     """A budget stops the run mid-dataset, so the prefix has to stand alone.
 
-    This is why no size is estimated up front. Estimating needed a rate, and
-    the only moment to measure one is before the server has warmed up: that
-    read 3 images/min for a model steadily serving far more, and spent a
-    20-minute budget on 85% of the data. A balanced shuffle makes every prefix
-    balanced, so the clock alone can decide where to stop.
+    A balanced shuffle makes every prefix balanced, so the clock alone can
+    decide where to stop.
     """
     rows = [
         {"id": f"{tier}-{i}", "category": "coloring_page", "prompt": "x", "task": f"{tier}-{i}", "tier": tier}
@@ -456,12 +453,8 @@ def test_a_small_localised_edit_counts_as_applied():
 def test_a_redrawing_model_is_not_punished_for_redrawing():
     """The regression: whole-frame preservation ranked doing nothing first.
 
-    Scored against EdiVal, Qwen-Image-Edit (which regenerates the frame) failed
-    a whole-frame preservation check on 89% of its images while MiniMax-H3-Image
-    (which frequently returned its input) passed it on nearly all of them —
-    reversing both the published ranking and this harness's own judge, which
-    put Qwen 17 points ahead on following the instruction.
-
+    Compared over the whole frame, a model that regenerates the frame to make
+    the edit scores low and a model that returns its input scores perfectly.
     So with no region named, nothing is scored for preservation. Name one and
     it is scored on that region only -- and recorded, never gated on.
     """
@@ -970,7 +963,7 @@ class _FakeClient:
 
 
 def test_a_budget_cut_counts_the_work_it_waited_for(tmp_path, monkeypatch):
-    """At the deadline, running trajectories finish; their images used to be dropped from the results.
+    """At the deadline, running trajectories finish and every image they produced is counted.
 
     Their time was still in the wall clock, so throughput and cost were
     understated by the share of discarded work.
@@ -1061,3 +1054,42 @@ def test_the_report_separates_queueing_from_throughput_and_flags_partial_runs():
     report = format_report(summary, Path("/tmp/x"))
     assert "incl. queueing, concurrency 4" in report and "30.0 images/min" in report
     assert "partial run" in report  # 2 of 4 steps
+
+
+def test_an_edit_line_without_a_source_is_a_counted_skip(tmp_path):
+    """Valid per the README, but the edit scorer needs the image it edited."""
+    p = write_jsonl(tmp_path, [{"id": "a", "category": "photo_edit", "prompt": "make it red"}])
+    ds = dataset.from_jsonl(p)
+    assert ds.steps == []
+    assert ds.skipped == {"photo_edit without source_image or source_from_step": 1}
+
+
+def test_an_unscorable_image_fails_its_row_and_the_run_still_reports(tmp_path, monkeypatch):
+    import benchmarks.agentic.bench as bench
+
+    def broken(image, step):
+        raise KeyError("boom")
+
+    monkeypatch.setattr(bench, "VllmOmniImageClient", _FakeClient)
+    monkeypatch.setitem(bench.SCORERS, "coloring_page", broken)
+    args = ["--base-url", "http://fake", "--model", "m", "--dataset", "coloring_page", "--num-steps", "4"]
+    assert main([*args, "--output-dir", str(tmp_path)]) == 0
+    (run,) = tmp_path.iterdir()
+    rows = json.loads((run / "results.json").read_text())["results"]
+    assert rows and all(r["error"].startswith("could not score") for r in rows)
+
+
+def test_gen_param_cannot_shadow_a_named_field():
+    """A --gen-param for a field the client sets itself was ignored while the report printed it."""
+    with pytest.raises(SystemExit):
+        main(["--base-url", "x", "--model", "m", "--gen-param", "num_inference_steps=6", "--check-dataset"])
+
+
+def test_a_trajectory_past_the_deadline_does_not_start(tmp_path):
+    import types
+
+    import benchmarks.agentic.bench as bench
+
+    traj = dataset.load("coloring_page", n=1).trajectories[0]
+    args = types.SimpleNamespace(deadline=time.perf_counter() - 1)
+    assert bench.run_trajectory(traj, _FakeClient(), args, tmp_path) == []

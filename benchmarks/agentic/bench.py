@@ -87,7 +87,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "For running a model at the settings its authors publish; the report records them."
         ),
     )
-    p.add_argument("--concurrency", type=int, default=4, help="Requests in flight (default 4).")
+    p.add_argument(
+        "--concurrency", type=int, default=4, help="Trajectories in flight (default 4); steps within one run in order."
+    )
     p.add_argument("--timeout", type=int, default=600)
     p.add_argument("--gpu-hour-price", type=float, default=None, help="USD per GPU-hour, for cost per image.")
     p.add_argument("--num-gpus", type=int, default=1, help="GPUs behind the endpoint, for cost per image.")
@@ -97,10 +99,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+# Fields the client sets itself; a --gen-param with one of these would be ignored.
+NAMED_FIELDS = {"model", "prompt", "size", "n", "num_inference_steps", "guidance_scale", "seed", "response_format"}
+
+
 def _split_param(item: str, parser: argparse.ArgumentParser) -> tuple[str, str]:
     key, sep, value = item.partition("=")
     if not sep or not key.strip():
         parser.error(f"--gen-param expects KEY=VALUE, got {item!r}")
+    if key.strip() in NAMED_FIELDS:
+        parser.error(f"--gen-param {key.strip()} is set by its own flag; use that instead")
     return key.strip(), value
 
 
@@ -115,6 +123,9 @@ def run_trajectory(
     ``produced`` maps a step number to the image it wrote, so step ids can be
     anything.
     """
+    deadline = getattr(args, "deadline", None)
+    if deadline and time.perf_counter() > deadline:
+        return []  # past the budget: not started, so not counted
     produced: dict[int, Path] = {}
     rows: list[dict[str, Any]] = []
     for position, step in enumerate(traj.steps, 1):
@@ -185,11 +196,7 @@ def run_one(
             "error": str(e)[:300],
             "latency_s": time.perf_counter() - t0,
             "passed": False,
-            # Carried even here. Without it the row has no task, so its
-            # trajectory looks short, is classified partly scorable, and is
-            # dropped from both sides of the delivery rate -- a run whose
-            # every second trajectory hit a server error would report 100%
-            # delivered.
+            # Carried even here, so the failed step still belongs to its task.
             "meta": step.meta,
         }
     latency = time.perf_counter() - t0
@@ -199,7 +206,18 @@ def run_one(
         # compares against the image this edit was actually given, and so the
         # result says which one that was.
         step.meta = {**step.meta, "source_image": src_path}
-    score = SCORERS[step.subtype](image, step)
+    try:
+        score = SCORERS[step.subtype](image, step)
+    except Exception as e:  # noqa: BLE001 -- one unscorable image must not abort the run
+        return {
+            "id": step.id,
+            "subtype": step.subtype,
+            "ok": False,
+            "error": f"could not score: {str(e)[:280]}",
+            "latency_s": latency,
+            "passed": False,
+            "meta": step.meta,
+        }
     row: dict[str, Any] = {
         "id": step.id,
         "subtype": step.subtype,
@@ -697,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
     args.dataset_size = len(steps)
     t0 = time.perf_counter()
     deadline = t0 + budget_s if budget_s else None
+    args.deadline = deadline
 
     # No up-front trimming: trajectories are already shuffled in balanced
     # order, so whatever prefix the deadline allows is balanced too.

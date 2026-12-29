@@ -270,7 +270,8 @@ belongs to its settings.
 
 1. Add `scorers/<name>.py` with `score(image, step)`.
 2. Return an object with `.passed` and `.to_dict()` (the measured values).
-3. Register it in `SCORERS` in `bench.py`.
+3. Register it in `SCORERS` in `bench.py`. If it compares against the edited image, set
+   `score.needs_source = True` so lines without a source are skipped at load time.
 
 The runner and report need no other change.
 

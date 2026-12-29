@@ -20,8 +20,7 @@ Preservation is measured, not gated, as EdiVal and Emu Edit report content
 consistency beside the verdict rather than as part of it. A pixel comparison
 needs the subject to stay where it was. Qwen-Image-Edit keeps the product
 intact but re-composes the scene around it (scaled, moved, in perspective),
-and every pixel measure tried failed it on round one while scoring a
-different product nearly as high. Whether the subject is the same object is
+which a pixel comparison scores as not preserved. Whether the subject is the same object is
 a judgement for an image-feature model or the judge, not for this check.
 What these checks cannot judge at all is whether the change is the *right*
 change; that is the judge's job, reported separately.
@@ -186,3 +185,6 @@ def score(image: Image.Image, instance) -> EditScore:
         keep_box=tuple(box) if box else None,
         keep_mask=Image.open(mask) if mask else None,
     )
+
+
+score.needs_source = True  # read by the dataset loader

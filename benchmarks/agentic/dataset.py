@@ -230,13 +230,11 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
     """Read a team's exported requests. Unusable lines are counted, never guessed at.
 
     What can be imported is decided by what can be scored, which the caller
-    passes in. Deriving it from the built-in samples instead would refuse any
-    category that has a scorer but no sample of ours — exactly the case for a
-    team importing their own workload.
+    passes in (default: every registered scorer).
     """
-    if known is None:
-        from benchmarks.agentic.bench import SCORERS
+    from benchmarks.agentic.bench import SCORERS
 
+    if known is None:
         known = set(SCORERS)
     skipped: dict[str, int] = {}
     steps: list[Step] = []
@@ -274,6 +272,12 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
             ]
             if missing:
                 skip(f"{missing[0]} not found")
+                continue
+            # A scorer that compares against the edited image declares it needs one.
+            if getattr(SCORERS.get(category), "needs_source", False) and not (
+                rec.get("source_image") or rec.get("source_from_step")
+            ):
+                skip(f"{category} without source_image or source_from_step")
                 continue
             rid = str(rec.get("id") or f"line-{lineno}")
             if rid in seen:
