@@ -25,6 +25,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
+from urllib.parse import quote
 
 import torch
 import uvloop
@@ -300,6 +301,7 @@ logger = init_logger(__name__)
 router = APIRouter()
 router.include_router(positronic_router)
 
+_MAX_BASE_REQUEST_ID_LENGTH = 128
 VIDEO_ABORT_TIMEOUT_S = ABORT_TIMEOUT_S
 
 profiler_router = APIRouter()
@@ -2554,6 +2556,15 @@ def _validate_image_generation_request(request: ImageGenerationRequest, raw_requ
     return engine_client, model_name, stage_configs
 
 
+def _multistage_image_request_id(base_request_id: str) -> str:
+    """Build the engine request ID from a client ``X-Request-Id`` or generated ID.
+
+    Stage connectors use the request ID in shared-memory file names, so the
+    base is percent-encoded and limited to ``_MAX_BASE_REQUEST_ID_LENGTH``.
+    """
+    return f"img_gen-{quote(base_request_id, safe='')[:_MAX_BASE_REQUEST_ID_LENGTH]}"
+
+
 async def _generate_images(
     request: ImageGenerationRequest, raw_request: Request, job_context: ImageJobContext | None = None
 ) -> ImageGenerationResponse | StreamingResponse:
@@ -2638,7 +2649,7 @@ async def _generate_images(
                 request_id=(
                     job_context.job_id
                     if job_context is not None
-                    else f"img_gen-{chat_handler._base_request_id(raw_request)}"
+                    else _multistage_image_request_id(chat_handler._base_request_id(raw_request))
                 ),
                 raw_request=raw_request,
                 arrival_time=request_timestamp,

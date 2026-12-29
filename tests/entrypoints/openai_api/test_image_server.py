@@ -959,6 +959,24 @@ def test_multistage_generate_uses_x_request_id_header(async_omni_test_client):
     assert engine.captured_request_id == "img_gen-trace-123"
 
 
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("team/trace+1==", "img_gen-team%2Ftrace%2B1%3D%3D"),
+        ("x" * 500, "img_gen-" + "x" * 128),
+    ],
+)
+def test_multistage_generate_makes_x_request_id_safe_for_stage_transfer(async_omni_test_client, header, expected):
+    """The header ends up in connector file names, so ``/`` is encoded and the length is bounded."""
+    response = async_omni_test_client.post(
+        "/v1/images/generations",
+        json={"prompt": "a cat"},
+        headers={"X-Request-Id": header},
+    )
+    assert response.status_code == 200
+    assert async_omni_test_client.app.state.engine_client.captured_request_id == expected
+
+
 def test_multistage_generate_without_x_request_id_uses_random_id(async_omni_test_client):
     """Without the header, two requests still get distinct ``img_gen-`` ids."""
     engine = async_omni_test_client.app.state.engine_client
@@ -1079,6 +1097,31 @@ def test_multistage_generate_without_log_requests_logs_summary_at_debug(async_om
     records = [record for record in caplog.records if "img_gen-trace-123" in record.getMessage()]
     assert [record.levelno for record in records] == [logging.DEBUG]
     assert "a cat" not in records[0].getMessage()
+
+
+def test_multistage_edit_logs_request_summary(async_omni_test_client, caplog):
+    """Multi-stage ``/v1/images/edits`` shares the request log and keeps its own ID."""
+    chat_handler = async_omni_test_client.app.state.openai_serving_chat
+    chat_handler.request_logger = RequestLogger(max_log_len=None)
+    image = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(image, format="PNG")
+
+    with caplog.at_level(logging.INFO, logger="vllm_omni.entrypoints.openai.serving_chat"):
+        response = async_omni_test_client.post(
+            "/v1/images/edits",
+            files=[("image", image.getvalue())],
+            data={"prompt": "a cat", "seed": "7"},
+            headers={"X-Request-Id": "trace-123"},
+        )
+    assert response.status_code == 200
+
+    request_id = async_omni_test_client.app.state.engine_client.captured_request_id
+    assert request_id.startswith("img_edit-")
+    assert "trace-123" not in request_id
+    messages = [record.getMessage() for record in caplog.records if request_id in record.getMessage()]
+    assert len(messages) == 1
+    assert "'seed': 7" in messages[0]
+    assert "a cat" not in messages[0]
 
 
 def test_single_stage_generate_forwards_layers(test_client, mock_async_diffusion):
