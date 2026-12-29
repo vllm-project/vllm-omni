@@ -102,9 +102,16 @@ the same independent roots.
 
 `retain_resident_storage` lets a qualified pipeline keep resident-core device
 backing after its denoise scope ends. It defaults to false and requires
-independent CPU staging plus positive DiT residency. Parameter bindings still
+positive DiT residency. A pipeline can declare independent CPU staging or
+explicitly immutable whole blocks with rank-local DLO. Parameter bindings still
 become placeholders outside the scope. Disable restores CPU bindings and
 releases the retained backing before weights can change.
+
+A model may declare explicit `streamed_dit_indices` for an immutable stack.
+The ring follows the order of these blocks. The intervening blocks stay
+resident. A separate `mmap_cache_bytes` budget bounds additional pinned
+copies of whole blocks per worker. See the
+[transfer and ownership rules](distributed_layerwise_offload.md#immutable-whole-blocks).
 
 Two component-agnostic declaration fields govern where a component's offloaded
 blocks live between GPU residency windows. `one_shot_component_paths` marks a
