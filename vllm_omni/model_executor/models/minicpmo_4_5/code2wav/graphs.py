@@ -1132,7 +1132,7 @@ class CFMGraphWrapper:
         attention mask that looks like "nothing is masked").
         """
         try:
-            with torch.inference_mode(False):
+            with torch.inference_mode(False), torch.no_grad():
                 static_inputs = (
                     tuple(None if tensor is None else tensor.detach().clone() for tensor in inputs)
                     if inputs is not None
@@ -1497,7 +1497,7 @@ class SplitKVCFMGraphWrapper:
         memory_before = _memory_snapshot(self.device)
         new_shared_key: tuple | None = None
         try:
-            with torch.inference_mode(False):
+            with torch.inference_mode(False), torch.no_grad():
                 static_est_in = estimator_input.new_zeros((rows, int(estimator_input.shape[1]), q_cap))
                 static_est_in[:, :, :frames].copy_(estimator_input)
                 static_time_emb = time_emb.detach().clone()
@@ -2910,7 +2910,7 @@ class WholeEulerCFMGraphWrapper:
         key_frames: int,
         **slots: torch.Tensor,
     ) -> _WholeEulerStatics:
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.no_grad():
             return _WholeEulerStatics(
                 x=arena.get_x_staging(graph_batch, channels, query_cap, dtype=self._euler_dtype),
                 mu_cfg=arena.get_mu_staging(graph_batch, channels, query_cap),
@@ -3390,7 +3390,7 @@ class WholeEulerCFMGraphWrapper:
         arena = self._slot_arena
         att_view = pool.rows() if prefix == full_rows else pool.rows()[:, :, :, :prefix]
         try:
-            with torch.inference_mode(False):
+            with torch.inference_mode(False), torch.no_grad():
                 statics = self._statics(
                     arena,
                     graph_batch=graph_batch,

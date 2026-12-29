@@ -153,7 +153,7 @@ class TerminalFlowGraph:
         self.position_tables = position_tables
         self.amp = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
         self.precision = _precision_state()
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.no_grad():
             self.tokens = torch.zeros((rows, width), device=device, dtype=torch.long)
             self.cnn = cnn.new_zeros((rows, *cnn.shape[1:]))
             self.low = att.new_zeros((split, rows, att.shape[2], history // 2, att.shape[4]))
@@ -882,7 +882,7 @@ class FlowEncoderGraphs:
             return existing[1]
         pool = torch.cuda.graph_pool_handle()
         stream = create_cuda_stream(device)
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.no_grad():
             static = torch.zeros(1, device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
         try:
@@ -906,7 +906,7 @@ class FlowEncoderGraphs:
         stream.wait_stream(torch.cuda.current_stream(device))
         try:
             with torch.cuda.stream(stream), torch.autocast("cuda", enabled=amp, dtype=dtype, cache_enabled=False):
-                with torch.inference_mode(False):
+                with torch.inference_mode(False), torch.no_grad():
                     static = tuple(None if x is None else x.detach().clone() for x in inputs)
 
                 def compute():
@@ -960,13 +960,13 @@ class FlowPositionLinear(nn.Linear):
         if start < 0 or positions.data_ptr() != table.data_ptr() + start * table.stride(1) * table.element_size():
             return F.linear(positions, self.weight)
 
-        if self.weight.is_inference() or table.is_inference():
+        if self.weight.is_inference():
             return F.linear(positions, self.weight)
 
         policy = (
             self.weight.data_ptr(),
             self.weight._version,
-            table._version,
+            None if table.is_inference() else table._version,
             torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
             torch.backends.cuda.matmul.allow_tf32,
             torch.get_float32_matmul_precision(),
@@ -977,7 +977,7 @@ class FlowPositionLinear(nn.Linear):
                 return F.linear(positions, self.weight)
             size = min(table.shape[1], 2047)
             low = (table.shape[1] - size) // 2
-            with torch.inference_mode(False):
+            with torch.inference_mode(False), torch.no_grad():
                 self._projected = cached = F.linear(table[:, low : low + size], self.weight)
             self._source = table
             self._policy = policy

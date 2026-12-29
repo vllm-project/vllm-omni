@@ -1345,7 +1345,6 @@ def run_cuda_talker_prefill_graph(
         or getattr(unwrapped, "requires_raw_input_tokens", False)
         or getattr(unwrapped, "_forward_hooks", None)
         or getattr(unwrapped, "_forward_pre_hooks", None)
-        or getattr(forward_context, "slot_mapping", None) is not None
     ):
         return None
 
@@ -1405,6 +1404,11 @@ def run_cuda_talker_prefill_graph(
         or m.slot_mapping is not source.slot_mapping
         or m.block_table is not source.block_table
         for m in metadata.values()
+    ):
+        return None
+    fc_slots = getattr(forward_context, "slot_mapping", None)
+    if fc_slots is not None and (
+        not isinstance(fc_slots, dict) or any(fc_slots.get(name) is not source.slot_mapping for name in metadata)
     ):
         return None
 

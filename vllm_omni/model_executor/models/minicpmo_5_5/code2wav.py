@@ -240,7 +240,7 @@ class _F0PredictorGraphWrapper:
         finally:
             current.wait_stream(side_stream)
 
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.no_grad():
             static_x = x_c.detach().clone()
         graph = torch.cuda.CUDAGraph()
         with pause_gc_during_capture(), torch.cuda.graph(graph, pool=self._pools[dev], stream=side_stream):
@@ -562,7 +562,7 @@ class _CausalHiFTDecodeGraphWrapper:
             # A failed warmup can still have queued reads of the caller's inputs.
             current.wait_stream(side_stream)
 
-        with torch.inference_mode(False):
+        with torch.inference_mode(False), torch.no_grad():
             static_x = x_c.detach().clone()
             static_s = s_c.detach().clone()
         graph = torch.cuda.CUDAGraph()
@@ -2544,7 +2544,15 @@ def _batched_vocode_final(
             nonlocal next_lane
             if s is None:
                 s = x.new_zeros((x.shape[0], 1, 0))
-            key = (tuple(x.shape), tuple(s.shape), x.dtype, s.dtype, bool(finalize), x.device.index)
+            key = (
+                tuple(x.shape),
+                tuple(s.shape),
+                x.dtype,
+                s.dtype,
+                bool(finalize),
+                x.device.index,
+                _cuda_precision_amp_key(),
+            )
             li = next_lane
             entry = lanes[li]._graphs.get(key) if x.device == dev and s.device == dev else None
             if entry is None:
@@ -4884,13 +4892,20 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                         ]
                         final_batches = _hift_batches(cap_b, dense=True)
                         for k in steady_final_keys:
-                            x_shape, s_shape, x_dtype, s_dtype, _, _ = k
+                            x_shape, s_shape, x_dtype, s_dtype, _, _ = k[:6]
+                            tail = k[6:]
                             for b in final_batches:
                                 if len(hift_graph._graphs) >= hift_graph._max_graphs:
                                     break
-                                if ((b, *x_shape[1:]), (b, *s_shape[1:]), x_dtype, s_dtype, True, hift_dev.index) in (
-                                    hift_graph._graphs
-                                ):
+                                if (
+                                    (b, *x_shape[1:]),
+                                    (b, *s_shape[1:]),
+                                    x_dtype,
+                                    s_dtype,
+                                    True,
+                                    hift_dev.index,
+                                    *tail,
+                                ) in hift_graph._graphs:
                                     continue
                                 hift_graph(
                                     torch.zeros((b, *x_shape[1:]), device=hift_dev, dtype=x_dtype),
@@ -4931,13 +4946,14 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                     onset_batches = _hift_batches(cap_b, dense=False) if cap_b >= 4 else ()
                     if onset_batches:
                         for k in sorted(set(hift_graph._graphs) - onset_nf_before - (single_only or set())):
-                            x_shape, s_shape, x_dtype, s_dtype, is_final, dev_i = k
+                            x_shape, s_shape, x_dtype, s_dtype, is_final, dev_i = k[:6]
+                            tail = k[6:]
                             if is_final or dev_i != hift_dev.index or x_shape[0] != 1 or s_shape[0] != 1:
                                 continue
                             for b in onset_batches:
                                 if len(hift_graph._graphs) >= hift_graph._max_graphs:
                                     break
-                                cand = ((b, *x_shape[1:]), (b, *s_shape[1:]), x_dtype, s_dtype, False, dev_i)
+                                cand = ((b, *x_shape[1:]), (b, *s_shape[1:]), x_dtype, s_dtype, False, dev_i, *tail)
                                 if cand not in hift_graph._graphs:
                                     hift_graph(
                                         torch.zeros(cand[0], device=hift_dev, dtype=x_dtype),
