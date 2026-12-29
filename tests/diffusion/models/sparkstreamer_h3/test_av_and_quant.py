@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -295,7 +296,7 @@ def test_failed_writer_does_not_affect_next_projection():
 def test_visible_window_matches_uncached_across_writer_switch(monkeypatch):
     from vllm_omni.diffusion.models.sparkstreamer_h3.checkpoint import writing
 
-    windows = {}
+    windows: dict[int, dict[str, Any]] = {}
     for writer in (False, True, False):
         prefix = torch.full((1, 2, 1, 1), 2.0 if writer else 1.0)
         parts = dict(
