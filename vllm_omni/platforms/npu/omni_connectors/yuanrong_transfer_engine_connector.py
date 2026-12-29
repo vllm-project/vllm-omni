@@ -495,10 +495,19 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
             metadata = self._query_metadata_at(get_key, str(self.sender_host), int(self.sender_zmq_port))
             if not metadata:
                 return None
-        elif not (metadata.get("source_host") and metadata.get("source_rpc_port") and metadata.get("source_addrs")):
-            partial_host = metadata.get("source_host")
-            partial_port = metadata.get("source_port")
-            if not partial_host or not partial_port:
+        else:
+            source_host = metadata.get("source_host")
+            source_port = metadata.get("source_port")
+            if source_host and source_port and str(source_host).lower() != "auto":
+                # Connector-managed metadata (including full put() metadata) must
+                # claim the sender buffer via QUERY_INFO before reading so
+                # concurrent cleanup_prefix() cannot reclaim or reuse the source
+                # pool slot while batch_transfer_sync_read() is in flight.
+                queried = self._query_metadata_at(get_key, str(source_host), int(source_port))
+                if not queried:
+                    return None
+                metadata = queried
+            elif not (source_host and metadata.get("source_rpc_port") and metadata.get("source_addrs")):
                 self._metrics["errors"] += 1
                 logger.warning(
                     "get(%s): partial metadata missing source_host/source_port. metadata=%s",
@@ -506,10 +515,6 @@ class YuanrongTransferEngineConnector(OmniConnectorBase):
                     metadata,
                 )
                 return None
-            queried = self._query_metadata_at(get_key, str(partial_host), int(partial_port))
-            if not queried:
-                return None
-            metadata = queried
 
         t1 = _time_mod.perf_counter()
         query_ms = (t1 - t0) * 1000

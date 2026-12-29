@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
+from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -13,6 +15,7 @@ import torch
 
 from vllm_omni.distributed.omni_connectors.utils.memory_pool import ManagedBuffer
 from vllm_omni.platforms.npu.omni_connectors import yuanrong_transfer_engine_connector as yuanrong
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -230,3 +233,245 @@ def test_cleanup_prefix_and_ttl_reclaim_once_concurrently(yuanrong_sender, monke
     assert yuanrong_sender.cleanup_prefix("a_0_") == 0
     assert len(free_calls) == 1
     assert yuanrong_sender.allocator.free_blocks == [(0, 4096)]
+
+
+def _make_release_plane(connector: yuanrong.YuanrongTransferEngineConnector) -> OmniRunnerDataPlane:
+    """Build a minimal OmniRunnerDataPlane wired to the real release_shm_resources path."""
+    plane = object.__new__(OmniRunnerDataPlane)
+    plane.__dict__.update(
+        _omni_connector=connector,
+        _stage_id=0,
+        _native_requests={},
+        _native_output_lock=threading.RLock(),
+        _native_state_lock=threading.Lock(),
+        _native_failed_send_req_ids=set(),
+        _request_ids_mapping={},
+        _uncommitted_payloads={},
+        _paused_chunk_receivers=set(),
+        _chunk_receiver_handles={},
+        _pending_streaming_prefills={},
+        _deferred_shm_releases=set(),
+    )
+    plane.cleanup_finished_request = lambda req_id: None
+    return plane
+
+
+@pytest.fixture
+def yuanrong_pair(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
+    """Real ZMQ sender/receiver pair with a deterministic pauseable TransferEngine read."""
+    blocks = getattr(request, "param", 1)
+    state: dict[str, object] = {
+        "read_started": threading.Event(),
+        "allow_read_finish": threading.Event(),
+        "pause_read": False,
+        "read_calls": 0,
+    }
+
+    class _LoopbackTransferEngine:
+        def initialize(self, endpoint: str, protocol: str, device_name: str) -> _FakeStatus:
+            return _FakeStatus()
+
+        def get_rpc_port(self) -> int:
+            return 60001
+
+        def register_memory(self, ptr: int, size: int) -> _FakeStatus:
+            return _FakeStatus()
+
+        def unregister_memory(self, ptr: int) -> _FakeStatus:
+            return _FakeStatus()
+
+        def finalize(self) -> _FakeStatus:
+            return _FakeStatus()
+
+        def batch_transfer_sync_read(
+            self,
+            target_hostname: str,
+            dst_addrs: list[int],
+            source_addrs: list[int],
+            lengths: list[int],
+        ) -> _FakeStatus:
+            state["read_calls"] = int(state["read_calls"]) + 1
+            if state["pause_read"]:
+                read_started = state["read_started"]
+                allow_finish = state["allow_read_finish"]
+                assert isinstance(read_started, threading.Event)
+                assert isinstance(allow_finish, threading.Event)
+                read_started.set()
+                assert allow_finish.wait(timeout=5)
+            sender_conn: yuanrong.YuanrongTransferEngineConnector = state["sender"]  # type: ignore[assignment]
+            recv_conn: yuanrong.YuanrongTransferEngineConnector = state["receiver"]  # type: ignore[assignment]
+            for dst_addr, src_addr, length in zip(dst_addrs, source_addrs, lengths):
+                src_off = src_addr - sender_conn.base_ptr
+                dst_off = dst_addr - recv_conn.base_ptr
+                recv_conn.pool[dst_off : dst_off + length].copy_(sender_conn.pool[src_off : src_off + length])
+            return _FakeStatus()
+
+    monkeypatch.setattr(yuanrong, "TransferEngine", _LoopbackTransferEngine)
+
+    real_empty = torch.empty
+
+    def _cpu_empty(*args, **kwargs):
+        device = kwargs.get("device")
+        if isinstance(device, str) and (device == "npu" or device.startswith("npu:")):
+            kwargs["device"] = "cpu"
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _cpu_empty)
+
+    sender_cfg = {
+        "host": "127.0.0.1",
+        "zmq_port": "auto",
+        "rpc_port": "auto",
+        "role": "sender",
+        "memory_pool_device": "npu",
+        "memory_pool_size": blocks * 4096,
+    }
+    receiver_cfg = {
+        "host": "127.0.0.1",
+        "zmq_port": "auto",
+        "rpc_port": "auto",
+        "role": "receiver",
+        "memory_pool_device": "npu",
+        "memory_pool_size": blocks * 4096,
+    }
+    with (
+        yuanrong.YuanrongTransferEngineConnector(sender_cfg) as sender,
+        yuanrong.YuanrongTransferEngineConnector(receiver_cfg) as receiver,
+    ):
+        state["sender"] = sender
+        state["receiver"] = receiver
+        plane = _make_release_plane(sender)
+        yield plane, sender, receiver, state
+
+
+@pytest.mark.parametrize("release_mode", ["immediate", "deferred"])
+def test_full_metadata_read_survives_release_and_reclaims_once(
+    yuanrong_pair, monkeypatch: pytest.MonkeyPatch, release_mode: str
+):
+    """Pause full-metadata get(), run MRv2 release_shm_resources(), verify no reuse and single reclaim."""
+    plane, sender, receiver, state = yuanrong_pair
+    free_calls: list[tuple[int, int]] = []
+    orig_free = sender.allocator.free
+
+    def _spy_free(offset: int, size: int) -> None:
+        free_calls.append((offset, size))
+        orig_free(offset, size)
+
+    monkeypatch.setattr(sender.allocator, "free", _spy_free)
+
+    payload_a = torch.arange(128, dtype=torch.uint8)
+    payload_b = torch.full((128,), 0xEE, dtype=torch.uint8)
+    ok, size, metadata = sender.put("0", "1", "a_0_0", payload_a)
+    assert ok and metadata is not None
+    assert metadata["source_host"] and metadata["source_port"] and metadata["source_rpc_port"]
+    assert metadata["source_addrs"] and metadata["lengths"]
+
+    full_key = yuanrong.YuanrongTransferEngineConnector._make_key("a_0_0", "0", "1")
+    state["pause_read"] = True
+    read_started: threading.Event = state["read_started"]
+    allow_finish: threading.Event = state["allow_read_finish"]
+
+    if release_mode == "deferred":
+        plane._native_requests["internal"] = SimpleNamespace(external_req_id="a")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        read_fut = executor.submit(receiver.get, "0", "1", "a_0_0", metadata)
+        try:
+            assert read_started.wait(timeout=5)
+            if release_mode == "immediate":
+                assert plane.release_shm_resources(["a"]) == 0
+            else:
+                assert plane.release_shm_resources(["internal"]) == 0
+                plane._cleanup_finished_entries(["internal"])
+
+            assert full_key in sender._local_buffers
+            assert full_key in sender._claimed_buffers
+            assert not free_calls
+            assert not sender.allocator.free_blocks
+            assert not sender.put("0", "1", "b_0_0", payload_b)[0]
+        finally:
+            allow_finish.set()
+        result = read_fut.result(timeout=5)
+
+    assert result is not None
+    recv_buf, recv_size = result
+    try:
+        assert recv_size == size
+        assert torch.equal(recv_buf.tensor[: len(payload_a)], payload_a)
+    finally:
+        recv_buf.release()
+
+    assert len(free_calls) == 1
+    assert not sender._local_buffers
+    assert not sender._claimed_buffers
+    assert sender.allocator.free_blocks == [(0, 4096)]
+    assert plane.release_shm_resources(["a"]) == 0
+    assert len(free_calls) == 1
+    assert sender.put("0", "1", "b_0_0", payload_b)[0]
+
+
+@pytest.mark.parametrize("yuanrong_pair", [2], indirect=True)
+def test_full_metadata_read_with_unread_sibling_prevents_source_overwrite(
+    yuanrong_pair, monkeypatch: pytest.MonkeyPatch
+):
+    """While chunk 0 is read via full metadata, release reclaims only unread chunk 1 and keeps chunk 0 intact."""
+    plane, sender, receiver, state = yuanrong_pair
+    free_calls: list[tuple[int, int]] = []
+    orig_free = sender.allocator.free
+
+    def _spy_free(offset: int, size: int) -> None:
+        free_calls.append((offset, size))
+        orig_free(offset, size)
+
+    monkeypatch.setattr(sender.allocator, "free", _spy_free)
+
+    payload_a0 = torch.arange(128, dtype=torch.uint8)
+    payload_a1 = torch.full((128,), 0x55, dtype=torch.uint8)
+    payload_b = torch.full((128,), 0xCC, dtype=torch.uint8)
+    ok0, _, meta0 = sender.put("0", "1", "a_0_0", payload_a0)
+    ok1, _, _ = sender.put("0", "1", "a_0_1", payload_a1)
+    assert ok0 and ok1 and meta0 is not None
+
+    state["pause_read"] = True
+    read_started: threading.Event = state["read_started"]
+    allow_finish: threading.Event = state["allow_read_finish"]
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        read_fut = executor.submit(receiver.get, "0", "1", "a_0_0", meta0)
+        try:
+            assert read_started.wait(timeout=5)
+            # Only unread chunk a_0_1 is reclaimed; active chunk a_0_0 stays pinned at offset 0.
+            assert plane.release_shm_resources(["a"]) == 1
+            assert [off for off, _ in free_calls] == [4096]
+            ok_b, _, meta_b = sender.put("0", "1", "b_0_0", payload_b)
+            assert ok_b and meta_b is not None
+            assert meta_b["source_addrs"][0] == sender.base_ptr + 4096
+        finally:
+            allow_finish.set()
+        result = read_fut.result(timeout=5)
+
+    assert result is not None
+    recv_buf, _ = result
+    try:
+        assert torch.equal(recv_buf.tensor[: len(payload_a0)], payload_a0)
+    finally:
+        recv_buf.release()
+
+    assert sorted(off for off, _ in free_calls) == [0, 4096]
+    assert sender.allocator.free_blocks == [(0, 4096)]
+    assert set(sender._local_buffers) == {"b_0_0@0_1"}
+
+
+def test_release_before_late_full_metadata_get_skips_reused_slot(yuanrong_pair):
+    """If release_shm_resources() reclaims a slot before a late full-metadata get(), get() must not read reused data."""
+    plane, sender, receiver, state = yuanrong_pair
+    payload_a = torch.arange(128, dtype=torch.uint8)
+    payload_b = torch.full((128,), 0xDD, dtype=torch.uint8)
+
+    ok, _, meta_a = sender.put("0", "1", "a_0_0", payload_a)
+    assert ok and meta_a is not None
+    assert plane.release_shm_resources(["a"]) == 1
+    assert sender.put("0", "1", "b_0_0", payload_b)[0]
+
+    assert receiver.get("0", "1", "a_0_0", meta_a) is None
+    assert state["read_calls"] == 0

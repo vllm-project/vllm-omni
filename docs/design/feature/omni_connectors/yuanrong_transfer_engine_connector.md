@@ -199,16 +199,18 @@ When the orchestrator releases a request, the native MRv2 data plane calls
 `cleanup_prefix()` with `{request_id}_{stage_id}_` to reclaim unread chunks for
 that external request ID and source stage before the 300 s TTL sweep.
 
-A sender metadata query (`QUERY_INFO`) atomically claims the chunk under the
-buffer lock so concurrent `cleanup_prefix()` calls and replacement `put()` calls
-cannot reclaim or overwrite source memory while a receiver is performing its
-P2P read. Callers that bypass `QUERY_INFO` with out-of-band full metadata must
-only invoke `cleanup_prefix()` once no consumer can still read the chunk (as the
-MRv2 data plane guarantees after all stages finish). Explicit receiver cleanup
-(`CLEANUP_KEY`) releases claimed entries once the read finishes; periodic TTL
-expiration remains a fallback that reclaims entries older than 300 s since
-`put()`, including claimed ones. For a borrowed `ManagedBuffer`, retiring the
-publication leaves the caller responsible for releasing the underlying memory.
+Any connector-managed `get()` call — including full metadata returned by
+`put()` that carries `source_host` and `source_port` — claims the chunk via
+`QUERY_INFO` under the sender buffer lock before `batch_transfer_sync_read()`,
+so concurrent `cleanup_prefix()` calls and replacement `put()` calls cannot
+reclaim or overwrite source memory while a receiver is performing its P2P read.
+Legacy out-of-band metadata that omits `source_port` has no sender handshake
+endpoint and must only be paired with `cleanup_prefix()` when no consumer can
+still read the chunk. Explicit receiver cleanup (`CLEANUP_KEY`) releases
+claimed entries once the read finishes; periodic TTL expiration remains a
+fallback that reclaims entries older than 300 s since `put()`, including
+claimed ones. For a borrowed `ManagedBuffer`, retiring the publication leaves
+the caller responsible for releasing the underlying memory.
 
 ## Troubleshooting
 
