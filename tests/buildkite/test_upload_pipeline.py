@@ -941,6 +941,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     assert step["commands"] == [
         CUDA_HF_TOKEN_EXPORT,
         ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
+        "python3 tools/prepare_ci_telemetry.py --check-runtime",
         "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
         "pytest -sv tests/example",
     ]

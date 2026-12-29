@@ -206,6 +206,8 @@ Canonical layout (prefer these paths for new changes):
 
     The CUDA image builds and installs the checkout's wheel with Ubuntu's system Python 3.12 and checks its runtime files. The test tree at `/opt/vllm-omni` links `vllm_omni/` to the installed package. Each CUDA job checks that imports and repository-relative paths resolve to the same installation.
 
+    At startup, CUDA jobs run `uv pip check` on the assembled image so the check includes the Omni wheel installed with `--no-deps`. The checker enforces the versions in `requirements/cuda-runtime.txt` and allows only the two known LMCache telemetry conflicts.
+
     Keep the wheel build separate from the CUDA dependencies. Both stages use the same Python paths. The final `COPY --link` steps let BuildKit reuse the cached CUDA layers without downloading them when only the source changes.
 
     The [release pipeline](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/release/release-pipeline.yml) checks the installed standard and XPU wheels before uploading each to S3. The standard job also builds a wheel from `git archive HEAD` and compares the package file list with the release wheel.
