@@ -1586,7 +1586,21 @@ def fused_qkv_split_norm_rope(
             pass
         else:
             rotary_dim = rope_table.shape[-1]
-            cos, sin = rope_table.reshape(qkv.shape[0], 2, rotary_dim // 2).transpose(0, 1).contiguous().unbind(0)
+            from vllm_omni.diffusion.h3_usp4 import ACTIVE
+
+            state = ACTIVE.get()
+            entry = None
+            key: tuple = ()
+            if state is not None:
+                version = None if rope_table.is_inference() else rope_table._version
+                key = (id(rope_table), version, rotary_dim, qkv.shape[0])
+                entry = state.rope.get(key)
+            if entry is not None and entry[0] is rope_table:
+                cos, sin = entry[1]
+            else:
+                cos, sin = rope_table.reshape(qkv.shape[0], 2, rotary_dim // 2).transpose(0, 1).contiguous().unbind(0)
+                if state is not None:
+                    state.rope[key] = (rope_table, (cos, sin))
             q, k, v = eagle_split_norm_rope_concat(
                 packed,
                 q_weight,

@@ -655,6 +655,25 @@ class MiniMaxH3Attention(nn.Module):
             if isinstance(self.attention, StrategyAttention)
             else self._run_packed_attention_eager
         )
+        from vllm_omni.diffusion.h3_usp4 import ACTIVE
+
+        state = ACTIVE.get()
+        if (
+            state is not None
+            and self.vdn is None
+            and projected is None
+            and total in (1108, 1652, 4192)
+            and not torch.compiler.is_compiling()
+            and not isinstance(self.out_proj, BaseLayerWithLoRA)
+            and type(getattr(self.out_proj, "quant_method", None)) is UnquantizedLinearMethod
+            and self.out_proj.tp_size == 1
+            and not self.out_proj._forward_hooks
+            and not self.out_proj._forward_pre_hooks
+            and self.out_proj.bias is None
+            and self.out_proj.weight.T.is_contiguous()
+        ):
+            state.rows = total
+            state.weight = self.out_proj.weight
         out = run_attention(
             q,
             k,
@@ -677,6 +696,12 @@ class MiniMaxH3Attention(nn.Module):
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             local_heads=projected is not None,
         )
+        if state is not None:
+            state.weight = None
+            state.rows = 0
+            if state.fused:
+                state.fused = False
+                return out.reshape(total, 5376)
         if projected is not None:
             out = input_exchange.restore(out, group)
         if self.vdn is not None:

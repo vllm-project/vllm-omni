@@ -6,6 +6,7 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion import h3_usp4
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
@@ -39,7 +40,7 @@ class _MiniMaxH3ImageNPUSDPA(SDPAImpl):
             or not 0 < padding.kv_length <= key.shape[1]
             or query.shape[2:] != key.shape[2:]
             or key.shape != value.shape
-            or not 4096 <= query.shape[1] <= 8192
+            or not (4096 <= query.shape[1] <= 8192 or (query.shape[1] == 16768 and h3_usp4.ACTIVE.get() is not None))
         ):
             return super().forward_npu(query, key, value, attn_metadata)
         import torch_npu
@@ -112,3 +113,68 @@ def prepare_image_dit_weights(blocks: nn.ModuleList) -> None:
     finally:
         if not previous:
             torch.npu.config.allow_internal_format = False
+
+
+@torch.no_grad()
+def prepare_usp4(blocks: nn.ModuleList, device: torch.device) -> bool:
+    """Only prepare the tested resident, local BF16 output projections."""
+    import torch_npu
+
+    if not callable(getattr(torch_npu, "npu_all_to_all_matmul", None)):
+        return False
+    if torch_npu.npu.get_device_name(device.index) != "Ascend910B3":
+        return False
+    weights = []
+    for block in blocks:
+        projection = block.attn.out_proj
+        weight = getattr(projection, "weight", None)
+        if (
+            hasattr(projection, "base_layer")
+            or not isinstance(weight, nn.Parameter)
+            or weight.shape != (5376, 7168)
+            or weight.dtype != torch.bfloat16
+            or weight.device.type != "npu"
+            or projection.bias is not None
+            or projection.tp_size != 1
+        ):
+            return False
+        weights.append(weight)
+    for weight in weights:
+        weight.data = weight.T.contiguous().T
+    logger.info("Prepared MiniMax H3 Image USP4 output projections")
+    return True
+
+
+def try_fused_output(output: torch.Tensor, group, state: h3_usp4._State) -> torch.Tensor | None:
+    """Combine reverse sequence exchange and the bias-free local output projection."""
+    import torch.distributed as dist
+    import torch_npu
+
+    weight = state.weight
+    if (
+        weight is None
+        or group is None
+        or output.shape != (1, state.rows * 4, 14, 128)
+        or output.device.type != "npu"
+        or output.dtype != torch.bfloat16
+        or weight.device != output.device
+        or weight.dtype != output.dtype
+        or weight.shape != (5376, 7168)
+        or dist.get_world_size(group) != 4
+    ):
+        return None
+    if group not in state.comm:
+        backend = group._get_backend(output.device)
+        name = getattr(backend, "get_hccl_comm_name", None)
+        if not callable(name):
+            return None
+        state.comm[group] = name(dist.get_rank(group))
+    result, _ = torch_npu.npu_all_to_all_matmul(
+        output.reshape(-1, 1792).contiguous(),
+        weight.T,
+        state.comm[group],
+        4,
+        all2all_axes=[-2, -1],
+        all2all_out_flag=False,
+    )
+    return result.reshape(1, -1, 42, 128)

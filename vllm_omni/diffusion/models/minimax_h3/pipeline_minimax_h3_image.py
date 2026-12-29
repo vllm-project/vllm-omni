@@ -48,6 +48,7 @@ from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
+from vllm_omni.diffusion import h3_usp4
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -652,6 +653,7 @@ class MiniMaxH3ImagePipeline(
 
     def post_load_weights(self) -> None:
         self.transformer.post_load_weights()
+        self._h3_usp4_opt = False
         if (
             self.device.type == "npu"
             and self.od_config.dtype == torch.bfloat16
@@ -665,6 +667,10 @@ class MiniMaxH3ImagePipeline(
             from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_image_dit_weights
 
             prepare_image_dit_weights(self.transformer.blocks)
+            if h3_usp4.enabled(self.od_config):
+                from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_usp4
+
+                self._h3_usp4_opt = prepare_usp4(self.transformer.blocks, self.device)
         if self._online_adaln and not self.transformer.adaln_cache._online_tensor_files:
             self.transformer.adaln_cache.bind_online_checkpoint(
                 self.model_root / "transformer", num_layers=self.transformer.arch.num_layers
@@ -935,6 +941,7 @@ class MiniMaxH3ImagePipeline(
     # no_grad, not inference_mode: the runner selects no_grad for layerwise
     # offload (DLO), whose hooks read tensor version counters.
     @torch.no_grad()
+    @h3_usp4.scoped
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         check_request_cancellation()
         parsed = self._parse_request(request)

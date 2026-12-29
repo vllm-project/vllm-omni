@@ -453,3 +453,23 @@ Historical measurement on `quay.io/ascend/vllm-omni:v0.33.0rc1`; not re-measured
 | DiT DLO | `--diffusion-offload-config '{"mode":"layer","components":["dit"]}'` (add `"layer_options":{"dit":{"weight_transfer":"allgather"}}` for multiple NPUs) |
 | Text-encoder DLO | `--diffusion-offload-config '{"mode":"layer","components":["text_encoder"]}'` (add `"layer_options":{"text_encoder":{"weight_transfer":"rank-local"}}` for multiple NPUs) |
 | VAE tile parallel | On by default with multiple NPUs (`additional_config.vae_tile_parallel`) |
+
+## Optional four-device USP4 path on 910B3
+
+For resident BF16 image weights on four 910B3 devices, add
+`"npu_h3_usp4": true` to the existing `--additional-config` JSON.
+Use `--num-gpus 4 --usp 4 --tensor-parallel-size 1 --text-encoder-tp-size 4`.
+The option defaults to off. It leaves the sampling schedule and output format unchanged.
+
+This option enables request-local rotary table reuse, packed BSND attention for
+16,768 rows and fused output exchange plus projection for eligible local
+sequences of 1,108, 1,652 or 4,192 rows. Other shapes keep the standard
+projection. The optimized projection requires a local, unwrapped bias-free
+weight and the Torch NPU AllToAllMatmul operator.
+
+The same option changes request-mode result polling for the H3 Image NPU
+executor on this four-way topology. On compatible local vLLM readers it
+disables the initial busy loop and rechecks shared memory at most every
+2 ms while waiting. Shorter deadlines and cancellation still apply.
+This can increase idle wakeups. Omit the option to restore the original
+queue policy and disable the model optimizations.

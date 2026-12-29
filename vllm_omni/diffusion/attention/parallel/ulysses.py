@@ -873,4 +873,14 @@ class UlyssesParallelAttention:
                 return torch.cat([output_img, output_joint], dim=1)
 
         # Standard Ulysses Reverse
+        from vllm_omni.diffusion.h3_usp4 import ACTIVE
+
+        state = ACTIVE.get()
+        if state is not None and state.weight is not None:
+            from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import try_fused_output
+
+            result = try_fused_output(attn_output, ctx.ulysses_pg, state)
+            if result is not None:
+                state.fused = True
+                return result
         return self._reverse_seq_all_to_all(attn_output, ctx)

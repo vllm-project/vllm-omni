@@ -60,6 +60,31 @@ _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
 
 
+def _bound_h3_reader_wait(result_queue: MessageQueue) -> None:
+    """Keep notification and cancellation handling, but recheck coalesced writes.
+
+    vLLM 0.36 exposes this per-reader policy only on its private spin condition.
+    Leave remote readers and unknown queue implementations untouched.
+    """
+    import inspect
+
+    condition = getattr(result_queue, "_spin_condition", None)
+    if condition is None or not getattr(condition, "is_reader", False):
+        return
+    wait = getattr(condition, "wait", None)
+    if not callable(wait) or not hasattr(condition, "__dict__") or "busy_loop_s" not in vars(condition):
+        return
+    try:
+        inspect.signature(wait).bind(timeout_ms=2)
+    except (TypeError, ValueError):
+        return
+
+    def wait_with_recheck(timeout_ms: int | None = None) -> None:
+        wait(timeout_ms=2 if timeout_ms is None else min(2, timeout_ms))
+
+    vars(condition).update(busy_loop_s=0, wait=wait_with_recheck)
+
+
 @dataclass
 class _ExecutorShutdownCleaner:
     """Finalizer that shuts down executor worker processes."""
@@ -210,7 +235,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     def _init_result_queue(self, result_handle: Handle | None) -> MessageQueue:
         if result_handle is None:
             raise RuntimeError("Failed to get result queue handle from workers")
-        return MessageQueue.create_from_handle(result_handle, 0)
+        result_queue = MessageQueue.create_from_handle(result_handle, 0)
+        if current_omni_platform.is_npu() and not self.od_config.step_execution:
+            from vllm_omni.diffusion.h3_usp4 import enabled
+
+            if enabled(self.od_config):
+                _bound_h3_reader_wait(result_queue)
+        return result_queue
 
     def _ensure_open(self) -> None:
         if self._closed:
