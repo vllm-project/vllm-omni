@@ -158,9 +158,7 @@ def sample(trajectories: list[Trajectory], n: int, seed: int = 0) -> list[Trajec
 def load(spec: str, n: int = 100, seed: int = 0) -> Dataset:
     """A built-in sample by name, or a team's own requests by path.
 
-    ``n`` applies to both. It used to reach only the built-in samples, so a
-    file dataset quietly ran whole however small a number was asked for —
-    the kind of silence that is discovered as an unexpected bill.
+    ``n`` applies to both.
     """
     if spec in SUBTYPES:
         built_in = group(SUBTYPES[spec](n=n, seed=seed))
@@ -204,11 +202,9 @@ def shape_of(record: dict) -> tuple[int, int, float]:
 def size_for_ratio(target: float, megapixels: float = MEGAPIXELS) -> tuple[int, int]:
     """The servable size closest in ratio to what was asked for.
 
-    Computed rather than looked up in a table, because a table of "near enough"
-    sizes drifts from the ratios it claims: an end-to-end run caught 3:4 mapped
-    to 896x1152, which is 0.778 and fails the scorer's own 3% aspect check. The
-    search is over candidate widths, keeping area near a megapixel, and it
-    returns whichever grid point is truest to the ratio.
+    Computed rather than looked up, because a table of "near enough" sizes
+    drifts from its ratios (896x1152 is 0.778, not 3:4). The search is over
+    candidate widths, keeping area near a megapixel.
     """
     area = megapixels * 1_000_000
     best, best_err = DEFAULT_SIZE, float("inf")
@@ -222,6 +218,12 @@ def size_for_ratio(target: float, megapixels: float = MEGAPIXELS) -> tuple[int, 
         if score < (round(best_err, 4), abs(best[0] * best[1] - area)):
             best, best_err = (w, h), err
     return best
+
+
+def _resolve(dataset_file: Path, value: str) -> Path:
+    """A path from a record, relative to the dataset file unless absolute."""
+    p = Path(value)
+    return p if p.is_absolute() else dataset_file.parent / p
 
 
 def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
@@ -265,6 +267,14 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                 # image against a contract nobody asked for.
                 skip(f"no scorer for category {category!r}")
                 continue
+            # A file the run would open later is checked now, so a wrong path
+            # is a counted skip here rather than a crash halfway through.
+            missing = [
+                key for key in ("source_image", "keep_mask") if rec.get(key) and not _resolve(path, rec[key]).exists()
+            ]
+            if missing:
+                skip(f"{missing[0]} not found")
+                continue
             rid = str(rec.get("id") or f"line-{lineno}")
             if rid in seen:
                 skip("duplicate id")
@@ -289,15 +299,13 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
             # the dataset file, so an export and its images move together and
             # neither is copied into this repository.
             if rec.get("source_image"):
-                src = Path(rec["source_image"])
-                meta["source_image"] = str(src if src.is_absolute() else (path.parent / src))
+                meta["source_image"] = str(_resolve(path, rec["source_image"]))
             elif rec.get("source_from_step"):
                 # An agent refining its own output: the source does not exist
                 # until the earlier step has run, so the runner resolves it.
                 meta["source_from_step"] = int(rec["source_from_step"])
             if rec.get("keep_mask"):
-                mask = Path(rec["keep_mask"])
-                meta["keep_mask"] = str(mask if mask.is_absolute() else (path.parent / mask))
+                meta["keep_mask"] = str(_resolve(path, rec["keep_mask"]))
             steps.append(
                 Step(
                     id=rid,

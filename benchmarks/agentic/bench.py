@@ -58,15 +58,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=100,
         help="Image steps to run, per sub-type (default 100). Trajectories are taken whole, so this may overshoot.",
     )
-    p.add_argument("--smoke", action="store_true", help="10 steps per sub-type, for CI.")
+    p.add_argument("--smoke", action="store_true", help="10 steps per sub-type, for a quick check.")
     p.add_argument(
         "--budget",
         default=None,
         metavar="20m",
-        help="Wall-clock limit, e.g. 90s, 20m, 1h. The dataset is sampled down to what should "
-        "fit, balanced across its own dimensions with a fixed seed; whatever is still running "
-        "when the budget expires is finished and the rest is dropped. The report says how much "
-        "of the dataset was covered.",
+        help="Wall-clock limit, e.g. 90s, 20m, 1h. No new trajectory starts after it; those "
+        "already running finish and are counted. The report says how much of the dataset was "
+        "covered.",
     )
     p.add_argument(
         "--check-dataset",
@@ -113,12 +112,8 @@ def run_trajectory(
 ) -> list[dict[str, Any]]:
     """Run one trajectory's steps in order, handing each output to the next.
 
-    ``produced`` is how a step reaches an earlier one's image. Carrying it
-    here rather than rebuilding a filename lets a dataset name its steps
-    anything: the earlier code derived sibling ids by splitting on the last
-    ``-``, so an id not ending in ``-<step>`` quietly looked for a file nobody
-    had written and was reported as the model producing nothing — a failure
-    pointing at the wrong culprit.
+    ``produced`` maps a step number to the image it wrote, so step ids can be
+    anything.
     """
     produced: dict[int, Path] = {}
     rows: list[dict[str, Any]] = []
@@ -295,11 +290,8 @@ def parse_budget(text: str | None) -> float | None:
 def blame(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Per check: images it rejected, and trajectories it cost.
 
-    The report had the two halves and no bridge between them. It said 14% of
-    images failed and 33% of tasks did not arrive, and left the reader to
-    guess which check was responsible for the gap -- which is the only
-    question a rate like that leads to. A check can reject few images and
-    still sink most trajectories, if it rejects one image in each.
+    A check can reject few images and still sink most trajectories, if it
+    rejects one image in each.
 
     ``trajectories_lost`` is None when the results carry no task links: every
     image then stands alone, and a count of 0 would read as "cost nothing".
@@ -331,10 +323,7 @@ def blame(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 def dimension_preview(runs: list[Trajectory], max_values: int = 8) -> dict[str, str]:
     """Which of a team's own fields will become report dimensions, and why not.
 
-    ``--check-dataset`` used to list every string field in ``meta``, which is
-    not the question anyone was asking: of four fields listed for one real
-    export, one became a dimension. A field is reported here under the same
-    rules the report applies, so what it promises is what arrives.
+    Uses the same rules as the report, so what it promises is what arrives.
     """
     steps = [s for t in runs for s in t.steps]
     verdict: dict[str, str] = {}
@@ -437,10 +426,7 @@ def format_report(summary: dict[str, Any], out: Path) -> str:
             w("  !! partial run: compare it only with runs over the same tasks (same --num-steps, no --budget cut)")
 
     for sub, s in summary["subtypes"].items():
-        # Failure rates, not pass rates. The heading said "what failed" over a
-        # column of pass rates, so the best-behaved check read as the worst:
-        # ink_amount at 99% looked like the leading cause of failure when it
-        # had rejected one image out of 169.
+        # Failure rates, not pass rates, under a heading that says "what failed".
         blamed = s.get("blame") or {}
         if blamed:
             w("")
@@ -712,13 +698,8 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     deadline = t0 + budget_s if budget_s else None
 
-    # No up-front trimming: the dataset is already a balanced sample shuffled
-    # whole trajectory by whole trajectory, so whatever prefix the deadline
-    # allows is itself balanced. Estimating a size first needed a rate, and the
-    # only moment to measure one is before the server has warmed up — that
-    # measured 3 images/min for a model that steadily serves far more, and
-    # spent a 20-minute budget on 85% of the data. Running until the clock runs
-    # out uses the whole budget and needs no estimate at all.
+    # No up-front trimming: trajectories are already shuffled in balanced
+    # order, so whatever prefix the deadline allows is balanced too.
     runs = ds_trajectories
     steps = sum(len(c) for c in runs)
     budget_note = f", stopping after {args.budget}" if deadline else ""
@@ -727,9 +708,6 @@ def main(argv: list[str] | None = None) -> int:
         f"(a trajectory is delivered only if every step passes)",
         file=sys.stderr,
     )
-    # Said on every run, not only under --check-dataset. A team that labelled
-    # its export and then cannot find the label in the report has to guess
-    # whether the label was wrong or the benchmark ignored it.
     verdict = dimension_preview(runs)
     using = [k for k, v in verdict.items() if v.startswith("yes")]
     print(f"[agentic] splitting the report by: {', '.join(using) or 'nothing (no usable labels)'}", file=sys.stderr)
@@ -737,26 +715,29 @@ def main(argv: list[str] | None = None) -> int:
         if not why.startswith("yes"):
             print(f"[agentic]   not {key}: {why.split(': ', 1)[1]}", file=sys.stderr)
 
+    collected = set()
     with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
         futures = [ex.submit(run_trajectory, c, client, args, out) for c in runs]
         for i, f in enumerate(as_completed(futures), 1):
             results.extend(f.result())
+            collected.add(f)
             if i % 10 == 0 or i == len(futures):
-                # The remaining time is the number a person watching actually
-                # needs: it says whether the budget will cover the dataset
-                # while there is still time to change the run.
                 left = f", {deadline - time.perf_counter():.0f}s left" if deadline else ""
                 print(
                     f"[agentic] {i}/{len(futures)} trajectories, "
                     f"{sum(r['passed'] for r in results)} images passed{left}"
                 )
             if deadline and time.perf_counter() > deadline:
-                # Stop issuing work; whatever is already running is let finish,
-                # because cancelling it would waste GPU time already spent.
+                # Stop issuing work; whatever is already running finishes.
                 dropped = sum(fut.cancel() for fut in futures)
                 if dropped:
                     print(f"[agentic] budget reached, dropped {dropped} not yet started", file=sys.stderr)
                 break
+    # Leaving the pool waited for the running trajectories. Their time is in
+    # `wall`, so their results have to be counted too.
+    for f in futures:
+        if f not in collected and not f.cancelled():
+            results.extend(f.result())
     wall = time.perf_counter() - t0
 
     results.sort(key=lambda r: r["id"])

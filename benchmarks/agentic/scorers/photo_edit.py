@@ -12,10 +12,7 @@ The subject is kept where the request said to keep it, so preservation is
 checked only on a region the instance names. Applying it to the whole frame
 instead looks like a stricter test and is in fact a broken one: a model that
 regenerates the image to make the edit scores low everywhere, while a model
-that returns its input scores perfectly. Run against Qwen-Image-Edit, which
-redraws, and MiniMax-H3-Image, which often does nothing, a whole-frame
-preservation check ranked the model that did nothing first — the reverse of
-both the published ranking and of what the judge said about the same images.
+that returns its input scores perfectly, so the ranking comes out reversed.
 
 So a dataset that does not say what must survive gets no preservation score.
 
@@ -110,13 +107,9 @@ def similarity(
 def local_change(a: Image.Image, b: Image.Image, grid: int = 8, size: tuple[int, int] = (256, 256)) -> float:
     """How much the most-changed region changed, on 0..1.
 
-    Whether an edit happened cannot be read from a whole-image average. An
-    instruction like "change the count of the ball to 3" rewrites perhaps 2% of
-    the pixels, leaving global correlation at 0.99 whether or not the model
-    obeyed — this check marked such an edit "not applied" until a real EdiVal
-    run showed the balls plainly added.
-
-    So the image is divided into a grid and each cell compared on its own; the
+    Whether an edit happened cannot be read from a whole-image average: a small
+    edit (adding a ball) changes a few percent of the pixels and leaves global
+    correlation near 1. So the image is divided into a grid and each cell compared on its own; the
     score is the largest cell-level change. A localised edit lights up one
     cell, while a model that returned its input lights up none.
     """

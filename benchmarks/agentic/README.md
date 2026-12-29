@@ -235,14 +235,14 @@ skipped and counted, and the rest still runs.
 | `--base-url` `--model` | *required* | model under test |
 | `--dataset` | both built-in samples | one or more `.jsonl` files or built-in names, space-separated |
 | `--check-dataset` | — | load, report, exit; sends no requests |
-| `--budget` | none | `90s`, `20m`, `1h`; samples the dataset down to fit, then stops at the deadline |
+| `--budget` | none | `90s`, `20m`, `1h`; no new task starts after it, running ones finish and are counted |
 | `--num-steps` | 100 | images to run per category; whole tasks are taken, so may overshoot |
 | `--concurrency` | 4 | tasks in flight |
 | `--num-inference-steps` | 20 | denoising steps |
 | `--gen-param K=V` | — | extra generation field; repeatable |
 | `--image-seed` `--seed` | 42, 0 | reproducibility; keep `--seed 0` to compare models on the same tasks |
 | `--gpu-hour-price` `--num-gpus` | —, 1 | enables cost per acceptable image |
-| `--smoke` | — | 10 images per category, for CI |
+| `--smoke` | — | 10 images per category, for a quick check |
 
 ### Per-model settings
 
@@ -250,7 +250,7 @@ Run each model at its published settings; the report records what was sent, beca
 belongs to its settings.
 
 ```bash
-# MiniMax-H3-Image: fixed step count
+# MiniMax-H3-Image: 6 fused output heads; the server rejects any other step count
 --num-inference-steps 6
 
 # Qwen-Image-Edit: 50 steps, true CFG, whitespace negative prompt

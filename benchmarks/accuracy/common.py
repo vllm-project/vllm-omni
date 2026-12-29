@@ -187,11 +187,8 @@ class VllmOmniImageClient:
             data["sys_type"] = sys_type
         if system_prompt is not None:
             data["system_prompt"] = system_prompt
-        # Model-specific generation fields the server accepts but this signature
-        # does not name, such as Qwen-Image-Edit's ``true_cfg_scale``. Comparing
-        # models is only fair if each can be run at the settings its authors
-        # publish, so the caller needs a way to pass those through. Named
-        # arguments above win, so this cannot silently change existing calls.
+        # Model-specific fields this signature does not name (e.g.
+        # ``true_cfg_scale``); named arguments above win.
         for key, value in (extra or {}).items():
             data.setdefault(key, str(value))
 

@@ -3,6 +3,7 @@
 
 import json
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -924,12 +925,72 @@ def test_preservation_ignores_a_changed_background_but_not_a_changed_product():
 
 
 def test_a_teams_keep_mask_is_read_relative_to_its_file(tmp_path):
+    for name in ("in.png", "m.png"):
+        Image.new("RGB", (8, 8)).save(tmp_path / name)
     p = write_jsonl(
         tmp_path,
         [{"id": "a", "category": "photo_edit", "prompt": "x", "source_image": "in.png", "keep_mask": "m.png"}],
     )
     step = dataset.load(str(p)).steps[0]
     assert step.meta["keep_mask"] == str(tmp_path / "m.png")
+
+
+def test_a_missing_source_or_mask_is_a_counted_skip_not_a_crash(tmp_path):
+    """A wrong path used to raise out of the worker and abort the run with no results written."""
+    Image.new("RGB", (8, 8)).save(tmp_path / "in.png")
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "ok", "category": "photo_edit", "prompt": "x", "source_image": "in.png"},
+            {"id": "a", "category": "photo_edit", "prompt": "x", "source_image": "gone.png"},
+            {"id": "b", "category": "photo_edit", "prompt": "x", "source_image": "in.png", "keep_mask": "gone.png"},
+        ],
+    )
+    ds = dataset.from_jsonl(p)
+    assert [s.id for s in ds.steps] == ["ok"]
+    assert ds.skipped == {"source_image not found": 1, "keep_mask not found": 1}
+
+
+class _FakeClient:
+    """Answers every request after a delay with a valid line-art page."""
+
+    def __init__(self, *args, delay=0.3, **kwargs):
+        self.delay = delay
+
+    def _page(self, width, height):
+        time.sleep(self.delay)
+        img, _ = line_art(size=(width, height))
+        return img
+
+    def generate_text_to_image(self, *, width, height, **kwargs):
+        return self._page(width, height)
+
+    def generate_image_edit(self, *, width, height, **kwargs):
+        return self._page(width, height)
+
+
+def test_a_budget_cut_counts_the_work_it_waited_for(tmp_path, monkeypatch):
+    """At the deadline, running trajectories finish; their images used to be dropped from the results.
+
+    Their time was still in the wall clock, so throughput and cost were
+    understated by the share of discarded work.
+    """
+    import benchmarks.agentic.bench as bench
+
+    monkeypatch.setattr(bench, "VllmOmniImageClient", _FakeClient)
+    code = main(
+        [
+            "--base-url", "http://fake", "--model", "m", "--dataset", "coloring_page",
+            "--num-steps", "40", "--concurrency", "4", "--budget", "1s", "--output-dir", str(tmp_path),
+        ]
+    )  # fmt: skip
+    assert code == 0
+    (run,) = tmp_path.iterdir()
+    rows = json.loads((run / "results.json").read_text())["results"]
+    saved = list((run / "images").glob("*.png"))
+    assert rows and len(rows) == len(saved)  # every image the run paid for is counted
+    summary = json.loads((run / "summary.json").read_text())
+    assert summary["dataset_coverage"]["fraction"] < 1
 
 
 def test_file_paths_in_meta_are_never_report_dimensions():
