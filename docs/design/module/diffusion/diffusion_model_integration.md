@@ -164,42 +164,22 @@ requests and AR outputs without a completed CoT retain their template path.
 
 ## Vidu-S3 RoPE on Ascend
 
-On Ascend 950, the Pro Avatar and Editing backbones use MindIE-SD Eagle V2
-for compatible BF16 QKV projections. When imported, the Pro backbone calls
-`prepare_diffusion_op_runtime("vidu_s3_pro_rope")`. The NPU platform loads
-MindIE-SD on A5 to register its vendor paths. The adapter caches the device
-and API checks per operator, and validates each input's shape, dtype and
-layout at dispatch. Launchers that initialize CANN before
-importing the model should load MindIE-SD before NPU setup. If CANN
-cannot find an Eagle tiling function, Pro falls back for that operator.
-Both the Python wrapper and the native operator must accept section
-widths through `rotary_dim`. Older builds with
-`rope_sections` fall back to the model implementation because their RMSNorm
-rounding can differ. Run `test_vidu_pro_eagle_v2_matches_reference` on the
-installed build to check Q, K, V and the cached keys.
+On Ascend 950, Vidu-S3 uses MindIE-SD
+`eagle_split_norm_rope_concat_v2` to split BF16 projections, normalize
+Q and K, and apply rotary embeddings. The Pro Avatar backbone rounds to
+BF16 before and after multiplying by the RMSNorm gain. It saves the raw
+video and audio keys only on cache writes so later windows can rotate
+them at new positions. Historical keys, reference inputs and the Editing
+and Mini backbones keep their existing paths.
 
-Avatar caches raw video and audio keys. Editing caches rotated sink keys
-and normalized rolling keys. MindIE-SD `eagle_norm_rope` handles history
-keys and the last Avatar layer's reference keys. Editing passes no weight
-for normalized rolling keys. After spatial RoPE, source and reference Q/K
-use the single-stream operator again with `low_precision=True`. One BF16
-phase row broadcasts over the full head. Each product rounds to BF16 before
-addition or subtraction.
+The shared Pro and Mini refiner uses the operator for video and, in Avatar,
+audio. It keeps Q and K in FP32 through rotation and returns BF16 tensors
+in batch, head, sequence, dimension order. It does not request a key cache.
 
-The shared Pro and Mini refiner automatically uses Eagle V2 for video
-and, on Avatar, audio when a compatible operator is registered. For
-batch size one, the operator consumes interleaved
-`[T,H,3,128]` and returns `[1,H,T,128]` directly. It uses
-`norm_out_fp32=True` without BF16 gain rounding or K cache, keeping Q/K
-in FP32 through rotation. The refiner omits `k_cache_mode` because even
-`0` requests a fourth output and prevents FP32 normalization. The Mini
-backbone is unchanged. Unsupported layouts and missing optional SDK
-features use the original rotary path for the affected call only.
-On A5, run `test_vidu_pro_eagle_segment` and `test_vidu_eagle_refiner`
-to check native dispatch and BF16 bit patterns.
-
-On CUDA and ROCm, Editing continues to normalize the target key in PyTorch
-before applying rotary embeddings, even when the step discards that key.
+The Pro backbone asks the platform to register MindIE-SD when imported.
+Launchers that initialize CANN earlier should load MindIE-SD before NPU
+setup. Unsupported inputs, incompatible SDKs and missing tiling functions
+use the original computation. Other SDK execution errors propagate.
 
 ## Shared RMSNorm residual precision on NPU
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Literal, NamedTuple
+from typing import NamedTuple
 
 import torch
 from torch import Tensor
@@ -435,53 +435,22 @@ def _apply_rms_norm_torch(
     return normalized.to(orig_dtype) if intermediate_cast else normalized
 
 
-def apply_pro_rope(
-    x: Tensor,
-    phases: RotaryPhases,
-    weight: Tensor | None = None,
-    *,
-    fused: bool = False,
-    low_precision: bool = False,
-) -> Tensor:
-    """Rotate a Pro key or apply Editing's second BF16 rotation to Q or K."""
-    if x.device.type == "npu":
-        from vllm_omni.platforms.npu.models import vidu_s3
-
-        out = vidu_s3.try_eagle_norm_rope(x, weight, phases, fused=fused, low_precision=low_precision)
-        if out is not None:
-            return out
-    return apply_rotary(
-        x.contiguous(), phases, norm_weight=weight, norm_bf16_gain=True, fused=fused, low_precision=low_precision
-    )
-
-
-def apply_pro_qkv(
-    packed: Tensor,
-    phases: RotaryPhases,
-    q_weight: Tensor,
-    k_weight: Tensor,
-    *,
-    fused: bool = False,
-    k_output: Literal["none", "raw", "normalized"] = "none",
+def apply_avatar_qkv(
+    packed: Tensor, phases: RotaryPhases, q_weight: Tensor, k_weight: Tensor, *, save_kv: bool
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
-    """Split [T,H,3,D], normalize and rotate Q/K, optionally returning K before rotation."""
+    """Rotate the current Avatar projection and retain the unnormalized K only on cache writes."""
     if packed.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        out = vidu_s3.try_eagle_qkv(packed, q_weight, k_weight, phases, fused=fused, k_output=k_output)
+        out = vidu_s3.try_eagle_avatar_qkv(packed, q_weight, k_weight, phases, save_kv=save_kv)
         if out is not None:
             return out
 
-    q, k, v = (part.contiguous() for part in packed.unbind(-2))
+    q, raw_k, v = (part.contiguous() for part in packed.unbind(-2))
     del packed
-    q = apply_rotary(q, phases, norm_weight=q_weight, norm_bf16_gain=True, fused=fused)
-    if k_output == "normalized":
-        cache = _apply_rms_norm_torch(k, k.shape[-1], k_weight, intermediate_cast=True, norm_bf16_gain=True)
-        k = apply_rotary(cache, phases, fused=fused)
-    else:
-        cache = k if k_output == "raw" else None
-        k = apply_rotary(k, phases, norm_weight=k_weight, norm_bf16_gain=True, fused=fused)
-    return q, k, v, cache
+    q = apply_rotary(q, phases, norm_weight=q_weight, norm_bf16_gain=True)
+    k = apply_rotary(raw_k, phases, norm_weight=k_weight, norm_bf16_gain=True)
+    return q, k, v, raw_k if save_kv else None
 
 
 def apply_refiner_qkv(
