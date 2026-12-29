@@ -8,6 +8,7 @@ import importlib.machinery
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
+from functools import partial
 from threading import Event, get_ident
 from types import ModuleType
 
@@ -96,12 +97,17 @@ def test_all_payload_readers_and_bulk_access_are_guarded(tmp_path, sealed):
     "module_name",
     ["vllm_omni.diffusion.models.fake_reader", "vllm.fake_reader", "diffusers.fake_reader", "torchvision.fake_reader"],
 )
-def test_imported_aliases_new_imports_and_thread_local_trust(tmp_path, monkeypatch, module_name):
+@pytest.mark.parametrize("wrapped_load", [False, True])
+def test_imported_aliases_new_imports_and_thread_local_trust(tmp_path, monkeypatch, module_name, wrapped_load):
+    if wrapped_load:
+        monkeypatch.setattr(torch, "load", partial(torch.load))
+        assert torch.load is not torch.serialization.load
     path = tmp_path / "weights.pt"
     torch.save({"weight": torch.ones(1)}, path)
     module = ModuleType(module_name)
     setattr(module, "read", torch.load)
     original = module.read
+    original_serialization_load = torch.serialization.load
     monkeypatch.setitem(sys.modules, module.__name__, module)
     (tmp_path / "late_reader.py").write_text("from torch.serialization import load as read\n")
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -124,7 +130,7 @@ def test_imported_aliases_new_imports_and_thread_local_trust(tmp_path, monkeypat
 
             assert pool.submit(trusted_worker).result() == (1,)
     assert module.read is original
-    assert late.read is original
+    assert late.read is original_serialization_load
     sys.modules.pop("late_reader")
 
 
