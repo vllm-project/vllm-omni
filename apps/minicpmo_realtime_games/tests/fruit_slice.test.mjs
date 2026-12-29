@@ -7,55 +7,15 @@ import {targetFor, taskFor} from '../web/fruit_slice/targets.mjs'
 import {parseCall, RealtimePlayer, sessionConfig, VoicePlayback} from '../web/fruit_slice/realtime.mjs'
 import {replay, voiceReplay} from '../web/fruit_slice/recording.mjs'
 
-test('AI opens on one visible fruit matching the requested target', () => {
+test('AI opens on one visible single-digit fruit matching the requested target', () => {
   const r = new Round('ai', 3, () => {})
   r.step(0, 1280, 720)
   r.step(1, 1280, 720)
   assert.equal(r.fruits.length, 1)
   const [fruit] = r.fruits
-  assert(fruit.visible)
+  assert(fruit.visible && fruit.id >= 1 && fruit.id <= 9)
   assert.equal(fruit.kind, 3)
-})
-
-test('a normalized shot tracks the original fruit across motion and a resize', () => {
-  for (const [w,h] of [[1280,720],[390,844]]) {
-    const sliced = []
-    const r = new Round('ai', 0, f => sliced.push(f))
-    r.next = 30
-    const original = {id:1, kind:0, x0:.75, drift:0, flight:6, start:0, apex:.25, spin:0}
-    r.fruits = [original]
-    r.step(3, w, h)
-    const board = r.captureBoard(w,h)
-    const replacement = {...original, id:2}
-    r.step(1, h, w)
-    r.fruits.push(replacement)
-    const point = {x:75, y:25}
-    assert.equal(r.cutAt(point, board).id, 1)
-    assert.equal(sliced[0], original)
-    assert.notEqual(sliced[0].x, board.fruits[0].x)
-    assert.equal(r.cutAt(point, board).error, 'not_visible')
-    assert.deepEqual(r.fruits, [replacement])
-  }
-})
-
-test('a shot cannot snap to a nearby target, pass through a bomb or hit departed fruit', () => {
-  const r = new Round('ai', 0, () => assert.fail('invalid shot scored'))
-  const fruit = {id:1, kind:0, visible:true, x:300, y:200, r:50}
-  const point = {x:50,y:50}
-  r.fruits = [fruit, {...fruit, id:2, kind:BOMB}]
-  assert(!r.cutAt(point, r.captureBoard(600,400)).ok)
-  r.fruits[1].kind = 1
-  assert.equal(r.cutAt(point, r.captureBoard(600,400)).error, 'wrong_target')
-  r.fruits.pop()
-  const board = r.captureBoard(600,400)
-  assert.equal(r.cutAt({x:60,y:50}, board).error, 'miss')
-  r.target = 1
-  assert.equal(r.cutAt(point, board).error, 'wrong_target')
-  r.target = 0
-  fruit.visible = false
-  assert.equal(r.cutAt(point, board).error, 'not_visible')
-  assert.equal(r.cutAt(point, r.captureBoard(600,400)).error, 'miss')
-  assert.equal(r.score, 0)
+  assert(!r.ids.includes(fruit.id))
 })
 
 test('off-target calls never slice, score or consume IDs, including across switches', () => {
@@ -179,6 +139,7 @@ test('single-use IDs, no duplicate hits and no late cuts', () => {
     r.step(.1, 960, 540)
     for (const f of r.fruits) {
       if (f.tested) continue
+      assert(Number.isInteger(f.id) && f.id >= 1 && f.id <= 99)
       assert(!ids.has(f.id))
       ids.add(f.id)
       f.tested = true
@@ -217,16 +178,15 @@ test('tools are fixed at creation, validate arguments and settle only once', () 
   assert(!('unit_receipts' in config.extra_body))
   assert(config.instructions.includes('只切苹果'))
   assert(!sessionConfig('model','只切苹果',true).instructions.includes('只切苹果'))
-  assert.deepEqual(config.tools[0].parameters.required, ['x','y'])
-  const item = {type:'function_call',call_id:'fc_1',name:'slice_fruit',arguments:'{"x":0,"y":100}'}
-  assert.deepEqual(parseCall(item), {x:0,y:100})
-  for (const args of ['[]','null','oops','{"id":7}','{"x":3}','{"x":-1,"y":0}','{"x":7,"y":101}',
-    '{"x":7.2,"y":2}','{"x":"7","y":9}','{"x":7,"y":null}','{"x":3,"y":7,"id":1}']) {
+  assert.deepEqual(config.tools[0].parameters.required, ['id'])
+  const item = {type:'function_call',call_id:'fc_1',name:'slice_fruit',arguments:'{"id":7}'}
+  assert.equal(parseCall(item),7)
+  for (const args of ['[]','null','oops','{"id":0}','{"id":2.1}','{"id":"7"}','{"id":100}','{"id":7,"x":0}','{"x":7,"y":9}']) {
     assert.equal(parseCall({...item, arguments:args}),null)
   }
   const calls = [], sent = []
-  const player = new RealtimePlayer({task:'只切苹果', snapshot:()=>({image:'JPEG', board:{}}),
-    onCall:point=>{calls.push(point);return {ok:true}}})
+  const player = new RealtimePlayer({task:'只切苹果', snapshot:()=>({image:'JPEG', ids:new Set([7])}),
+    onCall:id=>{calls.push(id);return {ok:true}}})
   player.socket = {bufferedAmount:0, close(){}}
   player.send = e => { if (e.item) sent.push(e) }
   player.observe()
@@ -234,7 +194,7 @@ test('tools are fixed at creation, validate arguments and settle only once', () 
   player.receive({ type:'response.output_item.done',item })
   player.pause(true)
   player.receive({ type:'response.output_item.done',item:{...item,call_id:'fc_2'} })
-  assert.deepEqual(calls,[{x:0,y:100}])
+  assert.deepEqual(calls,[7])
   assert.equal(sent.length,2)
   assert.equal(sent[0].item.type,'function_call_output')
   assert.equal(JSON.parse(sent[1].item.output).error,'paused')
@@ -280,15 +240,15 @@ test('an incomplete color command blocks even a valid cut for the old goal', () 
   player.send = event => outputs.push(JSON.parse(event.item.output))
   player.voiceUntil = performance.now() + 4000
   player.receive({type:'response.function_call_arguments.done', name:'slice_fruit',
-    call_id:'late', arguments:'{"x":50,"y":60}'})
+    call_id:'late', arguments:'{"id":7}'})
   assert.equal(outputs[0].error, 'awaiting_target')
   assert.equal(player.task, '只切苹果')
 })
 
 test('speech and manual target changes keep camera, clock, call IDs and socket continuous', () => {
   const cuts = []
-  const p = new RealtimePlayer({task:'', onCall:point=>{cuts.push(point);return {ok:true}}, onTarget:()=>true,
-    snapshot:task=>({image:'JPEG-'+task, board:{}})})
+  const p = new RealtimePlayer({task:'', onCall:id=>{cuts.push(id);return {ok:true}}, onTarget:()=>true,
+    snapshot:task=>({image:'JPEG-'+task, ids:new Set([7])})})
   const sent = []
   p.send = msg => sent.push(msg)
   const socket = p.socket = {bufferedAmount:0, close(){assert.fail('reconnected')}}
@@ -296,7 +256,7 @@ test('speech and manual target changes keep camera, clock, call IDs and socket c
   p.audio = [new Int16Array(1600).fill(3000)]
   p.observe()
   assert.deepEqual(sent[0].video_frames,['JPEG-听口令'])
-  const cut = call_id=>p.receive({type:'response.function_call_arguments.done', name:'slice_fruit',call_id,arguments:'{"x":35,"y":27}'})
+  const cut = call_id=>p.receive({type:'response.function_call_arguments.done', name:'slice_fruit',call_id,arguments:'{"id":7}'})
   cut('c1')
   assert.equal(JSON.parse(sent[1].item.output).error,'awaiting_target')
   const target = {type:'response.function_call_arguments.done', name:'set_target', call_id:'c2',arguments:'{"words":"只切苹果","fruit":"苹果"}'}
@@ -311,7 +271,7 @@ test('speech and manual target changes keep camera, clock, call IDs and socket c
   cut('c4')
   p.observe()
   cut('c3')
-  assert.deepEqual(cuts,[{x:35,y:27}])
+  assert.deepEqual(cuts,[7])
   assert.equal(p.socket,socket)
   assert.deepEqual(sent.filter(m=>m.audio).map(m=>[m.audio_end_ms,m.video_frames[0]]),
     [[1000,'JPEG-听口令'],[2000,'JPEG-确认口令'],[3000,'JPEG-只切苹果'],[4000,'JPEG-只切草莓']])
@@ -319,7 +279,7 @@ test('speech and manual target changes keep camera, clock, call IDs and socket c
 
 test('a confirmed voice command opens one spoken turn and returns to tool-only mode', () => {
   const sent = []
-  const p = new RealtimePlayer({task:'只切苹果', snapshot:goal=>({image:goal,board:{}}), onTarget:()=>true,
+  const p = new RealtimePlayer({task:'只切苹果', snapshot:goal=>({image:goal,ids:new Set([7])}), onTarget:()=>true,
     playback:{push(){}, clear(){}}})
   p.socket = {bufferedAmount:0}
   p.send = e => sent.push(e)
@@ -366,7 +326,7 @@ test('PCM voice chunks queue in order and interrupted audio is never acknowledge
 
 test('silent play waits for the matching receipt and samples the latest board', () => {
   const sent = []
-  const player = new RealtimePlayer({task:'只切西瓜', snapshot:task=>({image:task,board:{}})})
+  const player = new RealtimePlayer({task:'只切西瓜', snapshot:task=>({image:task,ids:new Set([7])})})
   player.inputClock = true
   player.socket = {bufferedAmount:0}
   player.send = event => sent.push(event)
@@ -412,8 +372,8 @@ test('silent sessions rotate after acknowledged frames without restarting the ro
   }
   let starts = 0
   const player = new RealtimePlayer({endpoint:'/v1/realtime',model:'model',task:'只切苹果',
-    onReady:()=>starts++, snapshot:task=>({image:'jpeg', board:task}),
-    onCall:(_,board)=>{hits.push(board); return {ok:true}}})
+    onReady:()=>starts++, snapshot:task=>({image:task, ids:new Set([7])}),
+    onCall:id=>{hits.push(id); return {ok:true}}})
   t.after(() => {
     player.close()
     globalThis.WebSocket = original
@@ -431,7 +391,7 @@ test('silent sessions rotate after acknowledged frames without restarting the ro
       assert.equal(socket.frames,i)
       assert(!socket.closed)
       player.receive({type:'response.function_call_arguments.done',name:'slice_fruit',
-        call_id:String(i),arguments:'{"x":50,"y":30}'})
+        call_id:String(i),arguments:'{"id":7}'})
       player.receive({type:'input_audio_buffer.processed',input_index:i})
     }
     if (frames === 64) {
@@ -446,14 +406,14 @@ test('silent sessions rotate after acknowledged frames without restarting the ro
   assert.equal(starts,1)
   assert.deepEqual(sockets.map(s=>s.frames),[64,64,52])
   assert.equal(hits.length,180)
-  assert.equal(hits[64],'只切西瓜')
+  assert(hits.every(id=>id===7))
 })
 
 test('spoken games wait for the empty board receipt before starting the round', () => {
   const sent = []
   let starts = 0
   const p = new RealtimePlayer({task:'只切苹果', playback:{clear() {}},
-    snapshot:()=> ({image:'empty',board:{}}), onReady:()=>starts++})
+    snapshot:()=> ({image:'empty',ids:new Set([7])}), onReady:()=>starts++})
   p.socket = {bufferedAmount:0, close() {}}
   p.send = e => sent.push(e)
   try {
@@ -463,7 +423,7 @@ test('spoken games wait for the empty board receipt before starting the round', 
     assert.deepEqual(sent[0].video_frames,['empty'])
     assert(Buffer.from(sent[0].audio,'base64').equals(Buffer.alloc(32000)))
     p.receive({type:'response.function_call_arguments.done',name:'slice_fruit',
-      call_id:'early', arguments:'{"x":10,"y":20}'})
+      call_id:'early', arguments:'{"id":7}'})
     assert.equal(JSON.parse(sent[1].item.output).error,'warming_up')
     p.receive({type:'input_audio_buffer.unit_done',audio_end_us:0})
     assert.equal(starts,0)
@@ -478,7 +438,7 @@ test('spoken games wait for the empty board receipt before starting the round', 
 })
 
 test('the observation contains only a JPEG and one second of mono PCM', () => {
-  const player = new RealtimePlayer({task:'只切苹果',snapshot:()=> ({image:'JPEG',board:{fruits:[{id:7}]}})})
+  const player = new RealtimePlayer({task:'只切苹果',snapshot:()=> ({image:'JPEG',ids:new Set([7])})})
   player.socket = {bufferedAmount:0}
   const sent = []
   player.send = msg => sent.push(msg)
@@ -490,39 +450,40 @@ test('the observation contains only a JPEG and one second of mono PCM', () => {
   assert.equal(Buffer.from(sent[0].audio,'base64').length,32000)
   assert.equal(sent[0].audio_end_ms,1000)
   assert(!('fruits' in sent[0]))
-  assert(!('board' in sent[0]))
+  assert(!('ids' in sent[0]))
 })
 
 test('voice shots use the oldest unacknowledged frame and discard stale observations', () => {
   const calls = [], results = []
   let frame = 0
-  const p = new RealtimePlayer({task:'只切西瓜', snapshot:()=>({image:'JPEG',board:{index:++frame}}),
-    onCall:(point, board)=>{calls.push(board.index);return {ok:true}}})
+  const p = new RealtimePlayer({task:'只切西瓜', snapshot:()=>({image:'JPEG',ids:new Set([++frame])}),
+    onCall:id=>{calls.push(id);return {ok:true}}})
   p.socket = {bufferedAmount:0}
   p.send = e => { if (e.item) results.push(JSON.parse(e.item.output)) }
-  const cut = call_id => p.receive({type:'response.function_call_arguments.done',name:'slice_fruit',
-    call_id,arguments:'{"x":17,"y":70}'})
+  const cut = (call_id,id) => p.receive({type:'response.function_call_arguments.done',name:'slice_fruit',
+    call_id,arguments:JSON.stringify({id})})
   const done = n => p.receive({type:'input_audio_buffer.unit_done',audio_end_us:n*1e6})
   p.observe()
   p.observe()
-  cut('first')
+  cut('future fruit',2)
+  cut('first',1)
   done(1)
   p.changeTask('只切苹果')
   p.observe()
-  cut('previous target')
+  cut('previous target',2)
   done(2)
   done(1)
-  cut('new target')
+  cut('new target',3)
   p.pause(true)
   p.pause(false)
   p.observe()
-  cut('before pause')
+  cut('before pause',3)
   done(3)
-  cut('after pause')
+  cut('after pause',4)
   done(4)
-  cut('no pending frame')
+  cut('no pending frame',4)
   assert.deepEqual(calls, [1,3,4])
-  assert.deepEqual(results.map(r => r.error || 'ok'), ['ok','stale_frame','ok','stale_frame','ok','stale_frame'])
+  assert.deepEqual(results.map(r => r.error || 'ok'), ['not_visible','ok','stale_frame','ok','stale_frame','ok','stale_frame'])
 })
 
 test('voice replay follows both target changes and preserves rejected calls', () => {
@@ -537,14 +498,14 @@ test('voice replay follows both target changes and preserves rejected calls', ()
   assert.equal(r.score, voiceReplay.score)
 })
 
-test('watermelon replay keeps recorded combos even when a frame crosses the timeout', () => {
+test('numbered watermelon replay preserves hits and combos across frame rates', () => {
   for (const [w,h,fps] of [[1280,720,60],[390,844,30],[820,700,12],[640,360,5]]) {
     const r = new Round('demo',-1,f=>assert.equal(f.kind, replay.target), replay)
     while (r.elapsed < ROUND) r.step(1/fps,w,h)
     assert.equal(r.score,replay.score)
     assert.equal(r.nextCall,replay.calls.length)
-    assert.equal(r.hits,16)
-    assert.equal(r.rejectedTargets,1)
-    assert.equal(r.peak,3)
+    assert.equal(r.hits,23)
+    assert.equal(r.rejectedTargets,0)
+    assert.equal(r.peak,2)
   }
 })

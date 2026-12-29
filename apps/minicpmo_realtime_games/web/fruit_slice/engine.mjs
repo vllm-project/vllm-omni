@@ -26,6 +26,7 @@ export class Round {
     if (replay) this.target = replay.target
     this.nextSwitch = 0
     this.nextCall = 0
+    this.ids = Array.from({length: 99}, (_, i) => i + 1)
     this.wave = 0
   }
 
@@ -48,7 +49,10 @@ export class Round {
         const free = Array.from({length: 9}, (_, j) => j + 1).filter(n => !this.fruits.some(f => f.id === n))
         if (!free.length) break
         id = free[Math.floor(Math.random() * free.length)]
-      } else id = ++this.serial
+      } else {
+        const choices = this.wave === 0 ? 9 : this.ids.length
+        id = this.ids.splice(Math.floor(Math.random() * choices), 1)[0]
+      }
       const occupied = new Set(this.fruits.map(f => f.lane))
       const available = Array.from({length: lanes}, (_, j) => j).filter(j => !chosen.has(j))
       if (!available.length) break
@@ -105,18 +109,6 @@ export class Round {
     for (const f of [...this.fruits]) {
       if (f.visible && intersects(f, a, b)) this.cut(f.id, Math.atan2(b.y - a.y, b.x - a.x), true)
     }
-  }
-
-  captureBoard(width, height) {
-    const fruits = this.fruits.filter(f => f.visible).map(({id, x, y, r}) => ({id, x, y, r}))
-    return {width, height, fruits}
-  }
-
-  cutAt({x, y}, board) {
-    const point = {x: x * board.width / 100, y: y * board.height / 100}
-    const topmost = board.fruits.findLast(f => intersects(f, point, point))
-    if (!topmost) return {ok:false, error:'miss'}
-    return this.cut(topmost.id)
   }
 
   cut(id, angle = -.55, swipe = false, at = this.elapsed) {
