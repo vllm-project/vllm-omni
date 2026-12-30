@@ -1090,11 +1090,17 @@ class TestPDYAMLConfig:
             p_stage, d_stage, dit_stage = cfg["stages"]
             assert (p_stage["stage_id"], d_stage["stage_id"], dit_stage["stage_id"]) == (0, 1, 2)
             assert p_stage["omni_kv_config"]["omni_to_stage"] == 1
-            assert p_stage["omni_kv_config"]["connector_config"]["type"] == "MooncakeStoreConnector"
-            assert p_stage["default_sampling_params"]["seed"] == exp_seed
-            assert p_stage["default_sampling_params"]["temperature"] == exp_temp
-            assert "pd_resume_from_prefill" not in p_stage["default_sampling_params"].get("extra_args", {})
+            for stage in (p_stage, d_stage):
+                connector = stage["omni_kv_config"]["connector_config"]
+                assert connector["type"] == "MooncakeStoreConnector"
+                assert connector["segment"] == 1073741824
+                assert connector["localbuf"] == 67108864
+            assert "send_connector_config" not in p_stage["omni_kv_config"]
+            assert "default_sampling_params" not in p_stage
+            assert d_stage["default_sampling_params"]["seed"] == exp_seed
+            assert d_stage["default_sampling_params"]["temperature"] == exp_temp
             assert d_stage["default_sampling_params"]["extra_args"]["pd_resume_from_prefill"] is True
+            assert d_stage["omni_kv_config"]["send_connector_config"]["type"] == "SharedMemoryConnector"
             assert d_stage["output_connectors"]["to_stage_2"] == "shared_memory_connector"
             assert dit_stage["input_connectors"]["from_stage_1"] == "shared_memory_connector"
             assert p_stage["env"]["VLLM_MOONCAKE_BOOTSTRAP_PORT"] == "8998"
@@ -1118,6 +1124,20 @@ class TestPDYAMLConfig:
             )
             assert list(decode_request.output_token_ids) == [791]
             assert list(decode_request.all_token_ids) == [101, 102, 103, 791]
+
+    def test_nonpd_yaml_connectors_match_runtime_constraints(self):
+        from pathlib import Path
+
+        import yaml
+
+        base = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy"
+        for name in ("nonpd_greedy.yaml", "nonpd_random.yaml", "nonpd_perf_c32.yaml"):
+            cfg = yaml.safe_load((base / name).read_text())
+            assert cfg["pipeline"] == "hunyuan_image_3_moe"
+            ar_stage, dit_stage = cfg["stages"]
+            assert ar_stage["omni_kv_config"]["send_connector_config"]["type"] == "SharedMemoryConnector"
+            assert dit_stage["omni_kv_config"].get("send_connector_config") is None
+            assert "pd_resume_from_prefill" not in ar_stage["default_sampling_params"].get("extra_args", {})
 
 
 class TestPrefillStopNeutralization:
