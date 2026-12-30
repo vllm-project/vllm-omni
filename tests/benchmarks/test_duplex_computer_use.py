@@ -643,6 +643,60 @@ def test_qwen_applies_only_published_clicks_in_a_text_reply(with_tool, monkeypat
     assert all(row["source"] == "tool" for row in world.trace if row["kind"] == "click")
 
 
+@pytest.mark.parametrize("write_type", ["response.create", "function_call_output", "input_audio_buffer.append"])
+def test_cancelled_qwen_request_fails_the_trial(write_type, tmp_path, monkeypatch):
+    class CancelledWrite(_TurnServer):
+        cancelled = False
+
+        async def send(self, raw):
+            message = json.loads(raw)
+            kind = message["type"]
+            if kind == "conversation.item.create":
+                kind = message["item"]["type"]
+            if not self.cancelled and kind == write_type:
+                self.cancelled = True
+                write = asyncio.get_running_loop().create_future()
+                write.cancel()
+                await write
+            await super().send(raw)
+
+    server = CancelledWrite()
+    monkeypatch.setattr(cli, "_FOLLOW_UPS", FOLLOW_UPS)
+    monkeypatch.setattr(cli, "load_voice", lambda _: (_voice(), {}))
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: server.connect(url))
+    argv = ["run", "--path", "qwen-vad", "--model", "m", "--output-dir", str(tmp_path), "--trials", "1"]
+    assert cli.main([*argv, "--seed", "7", "--warmup", "0", "--timeout-s", "2"]) == 1
+    assert server.cancelled
+    trial = json.loads((tmp_path / "trial-7.json").read_text())
+    expected = "background operation was cancelled" if write_type == "response.create" else "CancelledError"
+    assert expected in trial["failure"]
+    assert json.loads((tmp_path / "result.json").read_text())["summary"]["failed_trials"] == 1
+
+
+async def test_cancelling_the_run_propagates_to_the_caller(tmp_path, monkeypatch):
+    started = asyncio.Event()
+
+    async def blocked_append(self, pcm):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(cli, "load_voice", lambda _: (_voice(), {}))
+    monkeypatch.setattr(paths.DuplexClient, "append_audio", blocked_append)
+    argv = ["run", "--path", "qwen-vad", "--model", "m", "--output-dir", str(tmp_path), "--trials", "1"]
+    args = cli._parser().parse_args([*argv, "--warmup", "0"])
+    run = asyncio.create_task(cli.run_path(args, connect=_TurnServer().connect))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 2)
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+    assert not (tmp_path / "result.json").exists()
+
+
 def test_qwen_fails_the_trial_when_server_vad_is_unavailable(tmp_path, monkeypatch):
     class NoVad(_ScriptedServer):
         def handle(self, message):

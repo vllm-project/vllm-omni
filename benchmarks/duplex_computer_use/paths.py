@@ -227,8 +227,14 @@ class DuplexPath:
         """Start work beside the session; its failure fails the trial instead of looking like a silent model."""
 
         def finished(task: asyncio.Task[None]) -> None:
+            if task.cancelled():
+                if task.cancelling():
+                    return
+                error: BaseException | None = RuntimeError("background operation was cancelled")
+            else:
+                error = task.exception()
             failed = self._background_error
-            if not task.cancelled() and (error := task.exception()) is not None and failed and not failed.done():
+            if error is not None and failed is not None and not failed.done():
                 failed.set_exception(error)
 
         task = asyncio.create_task(work)

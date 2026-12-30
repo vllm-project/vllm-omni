@@ -142,6 +142,11 @@ async def run_path(args: argparse.Namespace, *, connect: object = None) -> dict[
             failure = None
             try:
                 await path_type(options, world, connect=connect).run(voice)
+            except asyncio.CancelledError as exc:
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                failure = repr(exc)
             except Exception as exc:
                 failure = repr(exc)
             trial = _trial(seed, world, failure)
