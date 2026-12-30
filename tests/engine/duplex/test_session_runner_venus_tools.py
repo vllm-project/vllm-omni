@@ -17,6 +17,7 @@ from tests.engine.duplex.test_session_runner import (
     types,
 )
 from tests.engine.duplex.test_session_runner_nemotron_voicechat import answer, error_codes
+from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.session.tool_calls import ToolCallState
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
@@ -262,16 +263,38 @@ async def test_overlapping_frames_retain_the_entire_question_without_prior_conte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("long_first", [True, False])
-async def test_unrepresentable_overlap_is_refused_before_dispatch(long_first):
+@pytest.mark.parametrize("retry", [True, False])
+async def test_unrepresentable_overlap_closes_before_an_ambiguous_result(long_first, retry):
     async with venus_session(encode_audio=lambda *args: "AA==") as h:
-        long_question = "界" * (_MAX_QUEUED_TOKENS // 2)
-        questions = (long_question, "Tokyo?") if long_first else ("Paris?", long_question)
-        first = await delegate_turn(h, questions[0])
-        events = await delegate_events(h, questions[1])
-        assert error_codes(events) == ["invalid_delegate"]
+        long_question = "㐀" * (_MAX_QUEUED_TOKENS // 2)
+        pending, other = (long_question, "Tokyo?") if long_first else ("Paris?", long_question)
+        if retry:
+            original = await delegate_turn(h, other)
+            assert not error_codes(await h.run(commands.CancelFunctionCall(call_id=original, reason="cancelled")))
+        first = await delegate_turn(h, pending)
+        sent = list(submitted_results(h))
+        events = await delegate_events(h, other)
+        assert error_codes(events) == ([] if retry else ["invalid_delegate"])
+        assert types(events).count("duplex.function_call.suppressed") == int(retry)
         assert "response.function_call_arguments.done" not in types(events)
-        assert len(h.runner.tool_calls) == 1
-        assert not h.runner.tool_calls.record(first).overlapped
-        assert not error_codes(await answer(h, first, "0"))
-        (record,) = h.session.runtime_config["venus_function_results"]
-        assert bytes(record["token_ids"]) == b"<backend>0</backend>"
+        assert [event.reason for event in events if event.type == "session.closed"] == ["tool_call_lifecycle"]
+        assert len(h.runner.tool_calls) == 0
+        assert error_codes(await answer(h, first, "0")) == ["unknown_session"]
+        assert [ids for ids in submitted_results(h) if ids] == [ids for ids in sent if ids]
+
+
+@pytest.mark.asyncio
+async def test_refused_delegation_keeps_the_pending_answer_identifiable():
+    limits = DuplexSessionRuntimeConfig(max_tool_calls_per_session=1)
+    async with venus_session(runtime_config=limits, encode_audio=lambda *args: "AA==") as h:
+        first = await delegate_turn(h, "Paris?")
+        events = await delegate_events(h, "Tokyo?")
+        assert error_codes(events) == ["resource_exhausted"]
+        assert "response.function_call_arguments.done" not in types(events)
+        assert "session.closed" not in types(events)
+        assert not error_codes(await answer(h, first, "18"))
+        await h.deliver_and_settle(listen_output(h.stage0_request_id()), stage_id=0, segment_finished=True)
+        await h.run(append_audio(is_speech=False))
+        assert [bytes(ids) for ids in submitted_results(h) if ids] == [
+            b'<backend>{"question":"Paris?","answer":"18"}</backend>'
+        ]

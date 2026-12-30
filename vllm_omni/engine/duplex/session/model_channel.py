@@ -73,6 +73,7 @@ from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, 
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.perf_ledger import with_perf_chunk
 from vllm_omni.engine.duplex.session.tool_calls import (
+    ToolCall,
     ToolCallAbandonment,
     ToolCallOrigin,
     ToolCallRegistrationError,
@@ -1725,17 +1726,24 @@ class ModelChannel:
             self._out.emit_error("invalid_function_call", _ARGUMENTS_MUST_BE_JSON)
             return
         blocked_by = self._ctx.tool_calls.blocked_by(name, arguments)
+        blocker = None
+        if blocked_by is not None:
+            blocker = self._emit_suppression(name, arguments, blocked_by)
+            if blocker is not None and blocker.is_pending:
+                return
         validate_overlap = getattr(self._ctx.plugin, "validate_tool_call_overlap", None)
         if validate_overlap is not None:
             pending = self._ctx.tool_calls.first_pending_origin()
-            if pending is not None and pending.call_id != blocked_by:
+            if pending is not None:
                 try:
                     validate_overlap(session.runtime_config, pending.arguments, arguments)
                 except DuplexRuntimeConfigError as exc:
-                    self._out.emit_error(exc.code, str(exc))
+                    if blocked_by is None:
+                        self._out.emit_error(exc.code, str(exc))
+                    await self._close_from_runtime("tool_call_lifecycle")
                     return
         if blocked_by is not None:
-            await self._suppress_function_call(call_id, name, arguments, blocked_by)
+            await self._notify_suppressed_call(call_id, name, arguments, blocker)
             return
         item_id = f"item_{uuid.uuid4().hex}"
         response_id = response_id or f"resp_{uuid.uuid4().hex}"
@@ -1753,7 +1761,9 @@ class ModelChannel:
             )
         except ToolCallRegistrationError as exc:
             self._out.emit_error(exc.code, str(exc))
-            if exc.code != "resource_exhausted":
+            if exc.code == "resource_exhausted":
+                self._ctx.tool_calls.mark_pending_overlap()
+            else:
                 await self._close_from_runtime("tool_call_lifecycle")
             return
         try:
@@ -1790,12 +1800,8 @@ class ModelChannel:
             event["model_turn_id"] = model_turn_id
         self._out.emit(event)
 
-    async def _suppress_function_call(self, call_id: str, name: str, arguments: str, blocked_by: str) -> None:
-        """Refuse a repeat without exposing or recording it.
-
-        Only an abandoned call gets a notice: a pending call's result may still
-        arrive, so telling the model it failed would be false.
-        """
+    def _emit_suppression(self, name: str, arguments: str, blocked_by: str) -> ToolCall | None:
+        """Report a repeat to the client even when its model notice cannot fit."""
         session = self._ctx.session
         blocker = self._ctx.tool_calls.record(blocked_by)
         self._out.emit(
@@ -1809,8 +1815,11 @@ class ModelChannel:
                 "blocked_by_state": blocker.state.value if blocker is not None else None,
             }
         )
-        if blocker is not None and blocker.is_pending:
-            return
+        return blocker
+
+    async def _notify_suppressed_call(self, call_id: str, name: str, arguments: str, blocker: ToolCall | None) -> None:
+        """Only abandoned calls get a notice. A pending call's result may still arrive."""
+        session = self._ctx.session
         origin = ToolCallOrigin(
             call_id=call_id,
             epoch=session.epoch,

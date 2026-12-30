@@ -369,6 +369,7 @@ async def test_call_budget_refuses_new_calls_without_interrupting_pending_result
         assert "session.closed" not in types(events)
         assert not h.runner.closing
         assert pending.state is ToolCallState.PENDING
+        assert pending.overlapped
         assert len(h.runner.tool_calls) == 1
 
         submissions_before = len(h.port.submissions)

@@ -2116,7 +2116,9 @@ alongside the output, for example
 A result can therefore reach the next frame before an earlier call returns.
 The session remembers the overlap until each call settles, including a timeout
 or cancellation. Suppressed retries retain this context and count as overlapping
-with any pending calls. Isolated results keep the original value-only list.
+with any pending calls. If the session call limit refuses a new call, the
+model has still seen the second request, so the pending result also carries
+its source. Isolated results keep the original value-only list.
 
 The application-side `DuplexToolRunner` must consume events before generation
 starts. It delivers tool output independently of generation, but only requests
@@ -3250,7 +3252,15 @@ Protocol tags in either field are encoded as ordinary text.
 
 Before publishing an overlapping call, Venus checks that each question fits
 in an empty queue with room for a terminal notice. If either cannot fit,
-the new delegation is refused and the pending call remains answerable.
+the model has already seen both questions and a bare answer would be
+ambiguous. Venus emits `invalid_delegate` for a new call or
+`duplex.function_call.suppressed` for a retry of an abandoned call,
+then closes the session with `tool_call_lifecycle`. No second call is
+dispatched. Pending calls are released and late answers are rejected.
+Repeating a still-pending call does not create a second question and
+does not close the session. If the session call limit prevents dispatch
+but the labels fit, the session stays open and the pending answer still
+carries its question.
 The queue still applies backpressure. A client whose result cannot fit
 even after the queue drains must retry with a shorter answer.
 Results wait for a projected turn-end or genuine model-listen boundary;
