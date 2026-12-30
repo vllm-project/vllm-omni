@@ -454,15 +454,10 @@ class DiT(nn.Module):
         self.num_decoding_left_chunks = num_decoding_left_chunks
 
     def _reads_unpublished_masks(self, device_type: str) -> bool:
-        # Only FLASH_ATTN's forward_cuda honors a published mode. ROCm reports
-        # device type "cuda" and dispatches to forward_cuda directly; MUSA
-        # reports "musa" and forward_musa defaults to forward_cuda too, so
-        # both land on the same honoring path. Elsewhere the read would only
-        # add a sync, and NPU graph capture must not read the host.
         if device_type not in ("cuda", "musa") or getattr(self, "_use_npu_graph_attention", False):
             return False
         backend = getattr(self.transformer_blocks[0].attn.attn, "attn_backend", None)
-        return backend is not None and backend.get_name() == "FLASH_ATTN"
+        return backend is not None and backend.supports_published_mask_mode()
 
     def forward(self, x, mask, mu, t, spks=None, cond=None, blocked_attn_mask=None):
         with cosyvoice3_batch_flow_profile("cosyvoice3_dit_prepare_inputs"):

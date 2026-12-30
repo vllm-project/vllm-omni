@@ -14,7 +14,12 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionImpl,
     AttentionMetadata,
 )
+from vllm_omni.diffusion.attention.backends.utils.fa import (
+    resolve_published_mask_mode,
+    should_use_masked_attn,
+)
 from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import piecewise_attn
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -90,6 +95,12 @@ class FlashAttentionHubBackend(AttentionBackend):
     def supports_attention_mask(cls, attention_spec: object | None = None) -> bool:
         del attention_spec
         return True
+
+    @classmethod
+    def supports_published_mask_mode(cls, attention_spec: object | None = None) -> bool:
+        """Whether this backend honors ``AttentionMetadata.extra['attention_mask_mode']``."""
+        del attention_spec
+        return current_omni_platform.is_cuda() or current_omni_platform.is_rocm() or current_omni_platform.is_musa()
 
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
@@ -206,6 +217,8 @@ class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
     ) -> torch.Tensor:
         attention_mask = attn_metadata.attn_mask if attn_metadata is not None else None
         full_attn_spans = attn_metadata.full_attn_spans if attn_metadata is not None else None
+        extra = attn_metadata.extra if attn_metadata is not None else {}
+        mask_mode = resolve_published_mask_mode(attention_mask, extra)
 
         # Try piecewise attention
         if full_attn_spans is not None:
@@ -225,7 +238,7 @@ class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
                 query_ranges=None if attn_metadata is None else attn_metadata.query_ranges,
             )
 
-        if attention_mask is not None and torch.any(~attention_mask):
+        if attention_mask is not None and should_use_masked_attn(attention_mask, mask_mode):
             return self._forward_varlen_masked(
                 query,
                 key,
@@ -258,6 +271,12 @@ class FlashAttention3HubBackend(AttentionBackend):
     def supports_attention_mask(cls, attention_spec: object | None = None) -> bool:
         del attention_spec
         return True
+
+    @classmethod
+    def supports_published_mask_mode(cls, attention_spec: object | None = None) -> bool:
+        """Whether this backend honors ``AttentionMetadata.extra['attention_mask_mode']``."""
+        del attention_spec
+        return current_omni_platform.is_cuda() or current_omni_platform.is_rocm() or current_omni_platform.is_musa()
 
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
@@ -374,6 +393,8 @@ class FlashAttention3HubImpl(AttentionImpl[AttentionMetadata]):
     ) -> torch.Tensor:
         attention_mask = attn_metadata.attn_mask if attn_metadata is not None else None
         full_attn_spans = attn_metadata.full_attn_spans if attn_metadata is not None else None
+        extra = attn_metadata.extra if attn_metadata is not None else {}
+        mask_mode = resolve_published_mask_mode(attention_mask, extra)
 
         # Try piecewise attention
         if full_attn_spans is not None:
@@ -393,7 +414,7 @@ class FlashAttention3HubImpl(AttentionImpl[AttentionMetadata]):
                 query_ranges=None if attn_metadata is None else attn_metadata.query_ranges,
             )
 
-        if attention_mask is not None and torch.any(~attention_mask):
+        if attention_mask is not None and should_use_masked_attn(attention_mask, mask_mode):
             return self._forward_varlen_masked(
                 query,
                 key,
