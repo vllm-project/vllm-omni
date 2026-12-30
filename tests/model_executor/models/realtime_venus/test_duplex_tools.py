@@ -14,7 +14,12 @@ from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex import plugin as minicpm_plugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
-from vllm_omni.model_executor.models.realtime_venus.duplex import RealtimeVenusDuplexPlugin, VenusDataPlane
+from vllm_omni.model_executor.models.realtime_venus.duplex import (
+    _MAX_QUEUED_TOKENS,
+    _MAX_RESULT_CHARS,
+    RealtimeVenusDuplexPlugin,
+    VenusDataPlane,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -296,13 +301,33 @@ def test_overlap_does_not_truncate_the_answer_or_evict_existing_results(plugin):
         "arguments": json.dumps({"question": "What is the temperature in Paris?"}),
         "overlapped": True,
     }
-    current = result(plugin, {}, "x" * 4000)
+    current = result(plugin, {}, "x" * _MAX_RESULT_CHARS)
     with pytest.raises(DuplexRuntimeConfigError, match="pending token budget"):
-        plugin.runtime_config_for_function_output(config, current, {**item, "output": "y" * 4000})
+        plugin.runtime_config_for_function_output(config, current, {**item, "output": "y" * _MAX_RESULT_CHARS})
     assert len(current["venus_function_results"]) == 1
     with pytest.raises(DuplexRuntimeConfigError, match="pending token budget"):
-        plugin.runtime_config_for_function_output(config, {}, {**item, "output": "界" * 4000})
-    retried = plugin.runtime_config_for_function_output(config, {}, {**item, "output": "y" * 4000})
+        plugin.runtime_config_for_function_output(config, {}, {**item, "output": "界" * _MAX_RESULT_CHARS})
+    retried = plugin.runtime_config_for_function_output(config, {}, {**item, "output": "y" * _MAX_RESULT_CHARS})
     (result_frame,) = retried["venus_function_results"]
     frame = bytes(result_frame["token_ids"]).decode()
-    assert json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))["answer"] == "y" * 4000
+    assert json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))["answer"] == "y" * _MAX_RESULT_CHARS
+
+
+def test_overlapping_notice_fits_the_remaining_queue_budget(plugin):
+    current = result(plugin, {}, "x" * (_MAX_QUEUED_TOKENS // 2))
+    notice = json.dumps({"status": "abandoned", "reason": "timeout"})
+    item = {
+        "name": "delegate",
+        "call_id": "call_long",
+        "arguments": json.dumps({"question": "y" * (_MAX_QUEUED_TOKENS // 2)}),
+        "output": notice,
+        "overlapped": True,
+    }
+    updated = plugin.runtime_config_for_function_output(DuplexSessionConfig(model="venus"), current, item)
+    first, second = updated["venus_function_results"]
+    assert first == current["venus_function_results"][0]
+    assert len(first["token_ids"]) + len(second["token_ids"]) <= _MAX_QUEUED_TOKENS
+    frame = bytes(second["token_ids"]).decode()
+    body = json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))
+    assert body["answer"] == notice
+    assert body["call_id"] == item["call_id"]

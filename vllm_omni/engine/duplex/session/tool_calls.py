@@ -298,6 +298,19 @@ class ToolCallLedger:
 
     # -- exposure ------------------------------------------------------- #
 
+    def mark_pending_overlap(self) -> bool:
+        """Include a new call or suppression notice in the pending group.
+
+        Only a lone pending call may still need a label. Larger groups were
+        marked when their second member arrived.
+        """
+        if not self._pending:
+            return False
+        if len(self._pending) == 1:
+            first_id = next(iter(self._pending.values()))
+            self._calls[first_id].overlapped = True
+        return True
+
     def register(self, origin: ToolCallOrigin) -> ToolCall:
         """Record a call the runtime is about to project to the client.
 
@@ -327,11 +340,7 @@ class ToolCallLedger:
         call = ToolCall(origin=origin, deadline=None if self._timeout_s is None else now + self._timeout_s)
         self._calls[origin.call_id] = call
         if origin.name is not None:
-            if self._pending:
-                call.overlapped = True
-                if len(self._pending) == 1:
-                    first_id = next(iter(self._pending.values()))
-                    self._calls[first_id].overlapped = True
+            call.overlapped = self.mark_pending_overlap()
             self._pending[tool_call_fingerprint(origin.name, origin.arguments)] = origin.call_id
         self._arm(call, now=now)
         return call

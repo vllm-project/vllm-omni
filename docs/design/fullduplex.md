@@ -2115,7 +2115,8 @@ alongside the output, for example
 `<TOOL_RESPONSE>[{"name":"temperature","arguments":{"city":"Tokyo"},"output":29}]</TOOL_RESPONSE>`.
 A result can therefore reach the next frame before an earlier call returns.
 The session remembers the overlap until each call settles, including a timeout
-or cancellation. A call that never overlapped keeps the original value-only list.
+or cancellation. Suppressed retries retain this context and count as overlapping
+with any pending calls. Isolated results keep the original value-only list.
 
 The application-side `DuplexToolRunner` must consume events before generation
 starts. It delivers tool output independently of generation, but only requests
@@ -3242,7 +3243,7 @@ bounded private runtime queue. When delegations overlap across turns, the
 frame carries the original question from the session ledger and the answer,
 for example `<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>`.
 Both fields count toward the existing token budget. If the frame would exceed
-the entire queue budget, Venus shortens the middle of the question and adds
+the remaining queue budget, Venus shortens the middle of the question and adds
 the call ID to distinguish similar questions. It never truncates the answer.
 A full queue still applies backpressure. The delimiters are encoded separately.
 Reserved token spellings in the body remain ordinary text.

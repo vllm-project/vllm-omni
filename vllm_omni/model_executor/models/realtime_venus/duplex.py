@@ -39,8 +39,10 @@ def _records(runtime: Mapping[str, object]) -> list[_FunctionResult]:
     return cast(list[_FunctionResult], runtime.get(_RESULTS, []))
 
 
-def _encode_result(tokenizer: PreTrainedTokenizerBase, item: Mapping[str, object], output: str) -> list[int]:
-    """Preserve the answer and shorten only a label that would overflow an empty queue."""
+def _encode_result(
+    tokenizer: PreTrainedTokenizerBase, item: Mapping[str, object], output: str, budget: int
+) -> list[int]:
+    """Preserve the answer and shorten the question only if the frame would overflow the queue."""
     start = tokenizer.encode("<backend>", add_special_tokens=False)
     end = tokenizer.encode("</backend>", add_special_tokens=False)
 
@@ -56,7 +58,7 @@ def _encode_result(tokenizer: PreTrainedTokenizerBase, item: Mapping[str, object
     edge = len(question) // 2
     while True:
         ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-        if len(ids) <= _MAX_QUEUED_TOKENS or edge <= 1:
+        if len(ids) <= budget or edge <= 1:
             return ids
         edge //= 2
         payload["question"] = question[:edge] + "…" + question[-edge:]
@@ -204,12 +206,10 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
         tokenizer = self._tokenizers.get(str(current.get(TOKENIZER_KEY, "")))
         if tokenizer is None:
             raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_function_call_output")
-        token_ids = _encode_result(tokenizer, item, output)
         records = _records(current)
-        if (
-            len(records) >= 8
-            or sum(len(record["token_ids"]) for record in records) + len(token_ids) > _MAX_QUEUED_TOKENS
-        ):
+        budget = _MAX_QUEUED_TOKENS - sum(len(record["token_ids"]) for record in records)
+        token_ids = _encode_result(tokenizer, item, output, budget)
+        if len(records) >= 8 or len(token_ids) > budget:
             raise DuplexRuntimeConfigError(
                 "delegate results exceed the pending token budget", code="function_response_backlog"
             )

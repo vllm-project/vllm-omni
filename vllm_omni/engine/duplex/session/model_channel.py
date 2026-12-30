@@ -1811,6 +1811,7 @@ class ModelChannel:
             name=name,
             arguments=arguments,
         )
+        overlaps_pending = self._ctx.tool_calls.mark_pending_overlap()
         try:
             updated_runtime = self._ctx.plugin.runtime_config_for_abandoned_tool_call(
                 session.config,
@@ -1818,7 +1819,7 @@ class ModelChannel:
                 ToolCallAbandonment(
                     origin,
                     ToolCallAbandonReason.SUPPRESSED,
-                    overlapped=blocker is not None and blocker.overlapped,
+                    overlapped=overlaps_pending or (blocker is not None and blocker.overlapped),
                 ),
                 history_len=len(session.history),
             )
