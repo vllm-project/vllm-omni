@@ -16,7 +16,7 @@ Retry/rebuild of an earlier Buildkite build is not supported from comments.
 
 ### Selected jobs
 
-Post `/ci-cuda Simple Test` or `/ci-npu ready-platforms-test` with the exact YAML
+Post `/ci-cuda Simple · Diffusion` or `/ci-npu ready-platforms-test` with the exact YAML
 `key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
 or in NPU ready or nightly. If a label is shared across tiers, prefix it with
 the tier, as in `/ci-cuda ready/Omni · Qwen3-Omni E2E Test`. Steps with their own `if` or `skip` condition and steps that require
@@ -28,6 +28,9 @@ image prerequisite, and uploads one test step. If that step uses automatic
 sharding, the same shard planner determines how many parallel jobs to run. Each
 shard keeps the step's timeout and hardware configuration. NPU builds only the
 image used by the selected job.
+
+Use `/ci-cuda Simple Test` to run all five directory jobs in the CUDA Ready
+Simple Test group. Each directory job can also be selected by its own label.
 
 Select multiple jobs on the same platform with ` | ` between selectors, as in
 `/ci-cuda Simple Test | merge/Distributed Test`. The build uploads the selected
@@ -744,15 +747,14 @@ Scheduled uploads using `--all` keep full coverage. Weekly `--e2e` selects the e
 **CUDA Ready** matches every job against its source dependencies. A change under
 `tests/diffusion/cache/`, for example, selects the diffusion CPU tests and the CUDA
 cache tests. Changes spanning multiple directories select the union of their jobs.
-If no job matches, only the full **Simple Test** CPU sweep runs. Pipeline and
+If no job matches, only the five CPU jobs in the **Simple Test** group run. Pipeline and
 shared helper edits follow the same matching rules as other changes.
 
 The Simple Test group partitions `core_model and cpu` by test directory.
 When adding a top-level test directory, include it in one directory command and
 add its test and production paths to the corresponding source preset.
-Shared inputs in `simple_common`, an explicit `/ci-cuda Simple Test` request or
-`--all` select the original automatically sharded sweep once, without running
-the directory jobs a second time. The ROCm collection guard has its own dependencies.
+Shared inputs in `simple_common` select all five jobs. A full `--all` upload
+includes those same jobs once. The ROCm collection guard has its own dependencies.
 
 **CUDA Merge and NPU Ready** retain their fallback for changes to the uploaded
 pipeline YAML or paths in `source_filter_fallback`. These uploads keep all jobs

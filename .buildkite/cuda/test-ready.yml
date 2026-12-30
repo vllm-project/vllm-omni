@@ -24,34 +24,26 @@ env:
   HF_HUB_ETAG_TIMEOUT: 60
 
 steps:
-  - group: ":card_index_dividers: Simple Test"
+  - group: "Simple Test"
     depends_on: upload-ready-pipeline
     steps:
-      - label: "Simple Test"
-        timeout_in_minutes: 25
-        source_file_dependencies: simple_common
-        automatic_shard: true
-        commands:
-          - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
-        mirror_hardwares: l4_1
-
       - label: "Simple · Diffusion"
         timeout_in_minutes: 25
-        source_file_dependencies: simple_diffusion
+        source_file_dependencies: [simple_common, simple_diffusion]
         commands:
           - pytest -sv tests/diffusion/ tests/model_tests/ -m 'core_model and cpu' -n 4 --dist loadgroup
         mirror_hardwares: l4_1
 
       - label: "Simple · Model Executor"
         timeout_in_minutes: 25
-        source_file_dependencies: simple_model_executor
+        source_file_dependencies: [simple_common, simple_model_executor]
         commands:
           - pytest -sv tests/model_executor/ tests/model_extras/ -m 'core_model and cpu' -n 4 --dist loadgroup
         mirror_hardwares: l4_1
 
       - label: "Simple · Engine, Core, Distributed & Worker"
         timeout_in_minutes: 25
-        source_file_dependencies: simple_runtime
+        source_file_dependencies: [simple_common, simple_runtime]
         commands:
           - >-
             pytest -sv tests/engine/ tests/core/ tests/distributed/ tests/worker/
@@ -61,7 +53,7 @@ steps:
 
       - label: "Simple · Entrypoints & E2E"
         timeout_in_minutes: 25
-        source_file_dependencies: simple_entrypoints
+        source_file_dependencies: [simple_common, simple_entrypoints]
         commands:
           - >-
             pytest -sv tests/entrypoints/ tests/e2e/ tests/clients/ tests/inputs/ tests/protocol/ tests/reasoning/
@@ -70,7 +62,7 @@ steps:
 
       - label: "Simple · Config, Platforms & Tools"
         timeout_in_minutes: 25
-        source_file_dependencies: simple_tools
+        source_file_dependencies: [simple_common, simple_tools]
         commands:
           - >-
             pytest -sv tests/test_*.py tests/benchmarks/ tests/buildkite/ tests/config/ tests/dfx/

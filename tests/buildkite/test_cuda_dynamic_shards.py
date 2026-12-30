@@ -106,10 +106,11 @@ def _ready_commands(changed: list[str] | None) -> list[str]:
 
 
 @pytest.mark.parametrize("changed", [[], ["unmapped/file.py"]])
-def test_ready_unmatched_diff_runs_only_the_cpu_sweep(changed: list[str]) -> None:
-    (command,) = _ready_commands(changed)
-    assert "core_model and cpu" in command
-    assert discover_test_files(command, Path.cwd()) == discover_test_files(SIMPLE_TEST_COMMAND, Path.cwd())
+def test_ready_unmatched_diff_runs_only_the_cpu_group(changed: list[str]) -> None:
+    commands = _ready_commands(changed)
+    assert len(commands) > 1
+    assert all("core_model and cpu" in command for command in commands)
+    assert commands == [command for command in _ready_commands(None) if "core_model and cpu" in command]
 
 
 def test_ready_selects_the_union_of_matching_directories() -> None:
@@ -159,9 +160,9 @@ def test_ready_cpu_directory_jobs_cover_the_full_suite_once() -> None:
     ]
     root = Path.cwd()
     expected = discover_test_files(SIMPLE_TEST_COMMAND, root)
-    for diff, split in ((changed, True), ([*changed, "tests/conftest.py"], False), (None, False)):
+    for diff in (changed, [*changed, "tests/conftest.py"], None):
         commands = [command for command in _ready_commands(diff) if "core_model and cpu" in command]
-        assert (len(commands) > 1) == split
+        assert len(commands) > 1
         assert sorted(file for command in commands for file in discover_test_files(command, root)) == expected
 
 
@@ -245,22 +246,30 @@ def test_source_filter_does_not_plan_cuda_shards() -> None:
     assert upload_pipeline_mod._shard_timings_prepared is False
 
 
+def _render_sharded_cpu_step() -> dict:
+    step = {
+        "label": "CPU sweep",
+        "commands": [SIMPLE_TEST_COMMAND],
+        "timeout_in_minutes": 25,
+        "automatic_shard": True,
+        "mirror_hardwares": "l4_1",
+    }
+    return _render_test_pipeline({"steps": [step]}, changed_files=None, pipeline_path=READY)["steps"][0]
+
+
 def test_uploader_splits_without_timings_up_to_the_job_cap(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     suite = tmp_path / "suite"
     matching, rejected = _write_marker_suite(suite)
     monkeypatch.setattr(upload_pipeline_mod, "ROOT", suite)
     monkeypatch.delenv("MIRROR_HW", raising=False)
     monkeypatch.delenv("VLLM_OMNI_SHARD_TIMINGS", raising=False)
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    assert all("automatic_shard" not in leaf for leaf in _leaves(rendered["steps"]))
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
+    step = _render_sharded_cpu_step()
     bins = fallback_file_bins(SIMPLE_TEST_COMMAND, suite)
     assert bins is not None
     assert step["parallelism"] == fallback_shard_count(len(matching))
     assert step["parallelism"] == len(bins)
-    assert step["label"] == "Simple Test · Shard %N/%t"
-    lists = _read_shard_lists("simple-test", suite)
+    assert step["label"] == "CPU sweep · Shard %N/%t"
+    lists = _read_shard_lists("cpu-sweep", suite)
     assert lists == bins
     listed = {path for group in lists for path in group}
     assert listed == set(matching) | set(rejected)
@@ -281,14 +290,14 @@ def test_uploader_splits_without_timings_up_to_the_job_cap(monkeypatch: pytest.M
     assert SHARD_ID not in text
 
 
-def test_uploader_splits_simple_test_when_durations_exceed_the_budget(
+def test_uploader_splits_cpu_sweep_when_durations_exceed_the_budget(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     files = ["tests/a_test.py", "tests/b_test.py"]
     timings = tmp_path / "timings.json"
     timings.write_text(
-        json.dumps({"steps": {"Simple Test": {name: 1000 for name in files}}}),
+        json.dumps({"steps": {"CPU sweep": {name: 1000 for name in files}}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("VLLM_OMNI_SHARD_TIMINGS", str(timings))
@@ -298,19 +307,17 @@ def test_uploader_splits_simple_test_when_durations_exceed_the_budget(
         lambda command, root: list(files) if "tests/" in command else [],
     )
 
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
+    step = _render_sharded_cpu_step()
     assert step["parallelism"] == 2
-    assert step["label"] == "Simple Test · Shard %N/%t"
+    assert step["label"] == "CPU sweep · Shard %N/%t"
     assert "automatic_shard" not in step
     assert "timings/jobs/*.json" in step["artifact_paths"]
     command = step["commands"][-1]
     assert NUM_SHARDS not in command
     assert SHARD_ID not in command
-    assert "timings/file-shards/simple-test/$${BUILDKITE_PARALLEL_JOB:-0}.txt" in command
+    assert "timings/file-shards/cpu-sweep/$${BUILDKITE_PARALLEL_JOB:-0}.txt" in command
     assert PLUGIN_MODULE in command
-    lists = _read_shard_lists("simple-test")
+    lists = _read_shard_lists("cpu-sweep")
     assert lists == [["tests/a_test.py"], ["tests/b_test.py"]]
 
 
@@ -328,7 +335,7 @@ def test_file_budget_leaves_room_beyond_measured_test_time(
 
     timings = tmp_path / "timings.json"
     timings.write_text(
-        json.dumps({"steps": {"Simple Test": dict(zip(files, weights))}}),
+        json.dumps({"steps": {"CPU sweep": dict(zip(files, weights))}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("VLLM_OMNI_SHARD_TIMINGS", str(timings))
@@ -338,9 +345,7 @@ def test_file_budget_leaves_room_beyond_measured_test_time(
         lambda command, root: list(files) if "tests/" in command else [],
     )
 
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
+    step = _render_sharded_cpu_step()
     assert step["parallelism"] == 3
 
 
@@ -348,7 +353,7 @@ def test_shorter_file_time_still_stays_one_job(monkeypatch: pytest.MonkeyPatch, 
     files = ["tests/a_test.py", "tests/b_test.py"]
     timings = tmp_path / "timings.json"
     timings.write_text(
-        json.dumps({"steps": {"Simple Test": {name: 400 for name in files}}}),
+        json.dumps({"steps": {"CPU sweep": {name: 400 for name in files}}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("VLLM_OMNI_SHARD_TIMINGS", str(timings))
@@ -358,9 +363,7 @@ def test_shorter_file_time_still_stays_one_job(monkeypatch: pytest.MonkeyPatch, 
         lambda command, root: list(files) if "tests/" in command else [],
     )
 
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if leaf.get("label") == "Simple Test")
+    step = _render_sharded_cpu_step()
     assert "parallelism" not in step
 
 
@@ -417,7 +420,7 @@ def test_unmeasured_file_stays_weight_zero_and_still_runs(
     discovered = ["tests/a_test.py", "tests/b_test.py", "tests/new_test.py"]
     timings = tmp_path / "timings.json"
     timings.write_text(
-        json.dumps({"steps": {"Simple Test": {"tests/a_test.py": 1000, "tests/b_test.py": 1000}}}),
+        json.dumps({"steps": {"CPU sweep": {"tests/a_test.py": 1000, "tests/b_test.py": 1000}}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("VLLM_OMNI_SHARD_TIMINGS", str(timings))
@@ -426,11 +429,9 @@ def test_unmeasured_file_stays_weight_zero_and_still_runs(
         "runtime_shard.discover_test_files", lambda command, root: list(discovered) if "tests/" in command else []
     )
 
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
+    step = _render_sharded_cpu_step()
     assert step["parallelism"] == 2
-    placed = [name for shard in _read_shard_lists("simple-test") for name in shard]
+    placed = [name for shard in _read_shard_lists("cpu-sweep") for name in shard]
     assert sorted(placed) == sorted(discovered)
 
 
@@ -916,10 +917,9 @@ def test_history_scan_stops_at_the_lookup_budget(monkeypatch: pytest.MonkeyPatch
     assert calls == ["id-0"]
 
 
-def test_ready_plans_simple_test_from_non_main_history(
+def test_ready_plans_cpu_sweep_from_non_main_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
     files = {
         "tests/buildkite/test_cuda_dynamic_shards.py": 500.0,
         "tests/buildkite/test_upload_pipeline.py": 500.0,
@@ -954,7 +954,7 @@ def test_ready_plans_simple_test_from_non_main_history(
             _job_timing(
                 jobs / f"shard-{index}.json",
                 job_id=f"shard-{index}",
-                label="Simple Test",
+                label="CPU sweep",
                 file_seconds=files,
                 parallel_job=index,
                 queue="l4-k8s",
@@ -962,7 +962,7 @@ def test_ready_plans_simple_test_from_non_main_history(
         _job_timing(
             jobs / "shard-0-retry.json",
             job_id="shard-0-retry",
-            label="Simple Test",
+            label="CPU sweep",
             file_seconds={name: 400 for name in files},
             parallel_job=0,
             queue="l4-k8s",
@@ -972,10 +972,9 @@ def test_ready_plans_simple_test_from_non_main_history(
     monkeypatch.setattr("merge_shard_timings.download_build_timings", download)
     profile = upload_pipeline_mod.ROOT / "timings" / "upload-profile.json"
     try:
-        rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
+        step = _render_sharded_cpu_step()
         assert seen_branch == ""
         assert seen_excluded == frozenset({"main"})
-        step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
         assert step["parallelism"] == 2
     finally:
         profile.unlink(missing_ok=True)
@@ -996,8 +995,8 @@ def test_ready_ignores_timings_recorded_on_another_queue(
     profile.write_text(
         json.dumps(
             {
-                "steps": {"Simple Test": {name: 1000 for name in timed}},
-                "step_queues": {"Simple Test": "mithril-h100-pool"},
+                "steps": {"CPU sweep": {name: 1000 for name in timed}},
+                "step_queues": {"CPU sweep": "mithril-h100-pool"},
             }
         ),
         encoding="utf-8",
@@ -1005,13 +1004,9 @@ def test_ready_ignores_timings_recorded_on_another_queue(
     monkeypatch.setattr(upload_pipeline_mod, "ROOT", suite)
     monkeypatch.setenv("VLLM_OMNI_SHARD_TIMINGS", str(profile))
     monkeypatch.delenv("MIRROR_HW", raising=False)
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
-    # Two 1000s files do not fit one 80% slice of Simple Test's 25 minutes, so using this
-    # profile would open 2 jobs. The queue does not match, so the plan is the no-profile fallback.
+    step = _render_sharded_cpu_step()
     assert step["parallelism"] == fallback_shard_count(len(matching))
-    lists = _read_shard_lists("simple-test", suite)
+    lists = _read_shard_lists("cpu-sweep", suite)
     assert lists == fallback_file_bins(SIMPLE_TEST_COMMAND, suite)
     listed = {path for group in lists for path in group}
     assert listed == set(matching) | set(rejected)
@@ -1029,23 +1024,21 @@ def test_missing_profile_uses_the_smaller_of_job_cap_and_file_count(monkeypatch:
             "runtime_shard.discover_test_files",
             lambda command, root: list(files) if "tests/" in command else [],
         )
-        document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-        rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-        return next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
+        return _render_sharded_cpu_step()
 
     one = render(["tests/a_test.py"])
     assert "parallelism" not in one
-    assert one["label"] == "Simple Test"
+    assert one["label"] == "CPU sweep"
 
     three = ["tests/a_test.py", "tests/b_test.py", "tests/c_test.py"]
     step = render(three)
     assert step["parallelism"] == 3
-    assert sorted(path for group in _read_shard_lists("simple-test") for path in group) == three
+    assert sorted(path for group in _read_shard_lists("cpu-sweep") for path in group) == three
 
     six = [f"tests/f{index}_test.py" for index in range(6)]
     step = render(six)
     assert step["parallelism"] == MAX_AUTOMATIC_SHARDS
-    assert sorted(path for group in _read_shard_lists("simple-test") for path in group) == six
+    assert sorted(path for group in _read_shard_lists("cpu-sweep") for path in group) == six
 
 
 def test_no_profile_puts_a_marker_match_in_every_shard(tmp_path: Path) -> None:
@@ -1177,11 +1170,9 @@ def test_schema_check_plans_without_writing_shard_files(monkeypatch: pytest.Monk
         "runtime_shard.discover_test_files",
         lambda command, root: ["tests/a_test.py", "tests/b_test.py", "tests/c_test.py"] if "tests/" in command else [],
     )
-    dest = Path("timings") / "file-shards" / "simple-test"
+    dest = Path("timings") / "file-shards" / "cpu-sweep"
     shutil.rmtree(dest, ignore_errors=True)
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if str(leaf.get("label", "")).startswith("Simple Test"))
+    step = _render_sharded_cpu_step()
     assert step["parallelism"] == 3
     assert not dest.exists()
 
@@ -1267,7 +1258,7 @@ def test_shard_list_keeps_directory_conftest_and_drops_other_files(tmp_path: Pat
     assert "1 deselected" in output
 
 
-def test_simple_test_ignores_durations_recorded_by_another_step(
+def test_cpu_sweep_ignores_durations_recorded_by_another_step(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1278,7 +1269,7 @@ def test_simple_test_ignores_durations_recorded_by_another_step(
             {
                 "steps": {
                     "Diffusion · Model Test": {name: 1000 for name in files},
-                    "Simple Test · Shard 1/2": {name: 1 for name in files},
+                    "CPU sweep · Shard 1/2": {name: 1 for name in files},
                 }
             }
         ),
@@ -1290,9 +1281,7 @@ def test_simple_test_ignores_durations_recorded_by_another_step(
         "runtime_shard.discover_test_files",
         lambda command, root: list(files) if "tests/" in command else [],
     )
-    document = yaml.safe_load(READY.read_text(encoding="utf-8"))
-    rendered = _render_test_pipeline(document, changed_files=None, pipeline_path=READY)
-    step = next(leaf for leaf in _leaves(rendered["steps"]) if leaf.get("label") == "Simple Test")
+    step = _render_sharded_cpu_step()
     assert "parallelism" not in step
     assert NUM_SHARDS not in "\n".join(step["commands"])
 

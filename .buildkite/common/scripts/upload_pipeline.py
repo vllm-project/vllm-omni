@@ -17,7 +17,7 @@ Test pipeline mode (e.g. test-merge.yml, test-nightly.yml, test-weekly.yml):
     release-line L3 uploads (``main`` or a ``release/vX.Y.Z`` branch). Scheduled
     release-line uploads that pass ``--all`` (NIGHTLY/WEEKLY) or ``--e2e``
     keep full coverage of the selected tests. CUDA Ready routes the CPU
-    sweep by directory and runs only the full CPU sweep on an unmatched diff.
+    tests by directory and runs only the Simple Test group on an unmatched diff.
     Other pipelines keep every job for edits to their own YAML or to paths
     under source_filter_fallback unless a different path selects a job.
   - Expand uploader-only ``mirror_hardwares`` into ``agents`` (+ optional ``image``
@@ -852,29 +852,7 @@ def _source_filter_fallback_reason(
     return None
 
 
-def _select_cuda_ready_steps(steps: list[Any], changed_files: list[str] | None) -> tuple[list[Any], list[str] | None]:
-    """Use either the full Simple Test sweep or its matching directory jobs."""
-    for index, group in enumerate(steps):
-        if not isinstance(group, dict) or "steps" not in group:
-            continue
-        sweep = next(
-            (
-                job
-                for job in group["steps"]
-                if isinstance(job, dict) and job.get("source_file_dependencies") == "simple_common"
-            ),
-            None,
-        )
-        if sweep is None:
-            continue
-        full_group = {**group, "steps": [sweep]}
-        if changed_files is not None and not _any_source_dependency_match(steps, changed_files):
-            _log("no CUDA Ready source matches; run only Simple Test")
-            return [full_group], None
-        if changed_files is None or _any_source_dependency_match([sweep], changed_files):
-            steps = [*steps[:index], full_group, *steps[index + 1 :]]
-        break
-    return steps, changed_files
+CUDA_SIMPLE_GROUP = "Simple Test"
 
 
 def _select_source_steps(
@@ -885,10 +863,16 @@ def _select_source_steps(
     extra_fallback_prefixes: tuple[str, ...] = (),
 ) -> tuple[list[Any], list[str] | None]:
     """Apply the upload's fallback before expanding hardware and planning shards."""
-    if pipeline_path is not None and pipeline_path.parts[-2:] == ("cuda", "test-ready.yml"):
-        return _select_cuda_ready_steps(steps, changed_files)
     if changed_files is None or pipeline_path is None:
         return steps, changed_files
+    if pipeline_path.parts[-2:] == ("cuda", "test-ready.yml"):
+        if _any_source_dependency_match(steps, changed_files):
+            return steps, changed_files
+        groups = [step for step in steps if isinstance(step, dict) and step.get("group") == CUDA_SIMPLE_GROUP]
+        if not groups:
+            raise ValueError(f"missing {CUDA_SIMPLE_GROUP!r} fallback group in {pipeline_path}")
+        _log("no CUDA Ready source matches; run the Simple Test group")
+        return groups, None
 
     bypass = _source_filter_fallback_reason(
         changed_files,
@@ -1161,7 +1145,7 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
     missing = None
     for part in selectors:
         try:
-            resolved.append(_resolve_comment_job(part, bootstrap_path, required_tier=required_tier))
+            resolved.extend(_resolve_comment_jobs(part, bootstrap_path, required_tier=required_tier))
         except _MissingJobError as exc:
             if required_tier is None:
                 raise
@@ -1201,9 +1185,9 @@ def _render_selected_comment_jobs(selector: str, bootstrap_path: Path, *, requir
     return yaml.safe_dump({**metadata[0], "steps": [*images.values(), *jobs]}, sort_keys=False, width=4096)
 
 
-def _resolve_comment_job(
+def _resolve_comment_jobs(
     selector: str, bootstrap_path: Path, *, required_tier: str | None = None
-) -> tuple[str, dict[str, Any], Path, dict[str, Any]]:
+) -> list[tuple[str, dict[str, Any], Path, dict[str, Any]]]:
     platform = _get_bootstrap_platform(bootstrap_path)
     tiers = (required_tier,) if required_tier is not None else _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
@@ -1227,6 +1211,8 @@ def _resolve_comment_job(
                     step.pop("depends_on")
                     matches.append((doc, path, step))
                 continue
+            if platform == "cuda" and tier == "ready" and selector == entry["group"] == CUDA_SIMPLE_GROUP:
+                matches.append((doc, path, entry))
             for step in entry.get("steps", []):
                 if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
                     matches.append((doc, path, step))
@@ -1238,7 +1224,8 @@ def _resolve_comment_job(
             f"multiple {platform.upper()} PR steps match {selector!r}; "
             "use a unique step key or prefix the label with its tier/"
         )
-    return selector, *matches[0]
+    doc, path, match = matches[0]
+    return [(selector, doc, path, job) for job in match.get("steps", [match])]
 
 
 def _render_comment_job(
