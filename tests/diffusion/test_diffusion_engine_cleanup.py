@@ -514,8 +514,7 @@ async def test_step_streaming_early_exit_closes_inner_stream(signal: str, close_
     engine.executor.drop_output.assert_called_once_with("aid-early")
     assert request.request_id not in engine._out_streams
     assert not engine._unclaimed_async_outputs
-    if not close_fails:
-        assert engine.abort_queue.get_nowait() == request.request_id
+    assert engine.abort_queue.get_nowait() == request.request_id
 
 
 @pytest.mark.asyncio

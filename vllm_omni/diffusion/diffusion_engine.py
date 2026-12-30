@@ -1870,9 +1870,24 @@ class DiffusionEngine:
             logger.error(f"Wait for response failed: {e}")
             raise
         finally:
-            self._release_output_stream(request_id, queue)
-            if not finished:
-                self.abort(request_id)
+            close_error: BaseException | None = None
+            try:
+                self._release_output_stream(request_id, queue)
+            except BaseException as exc:
+                close_error = exc
+                raise
+            finally:
+                if not finished:
+                    try:
+                        self.abort(request_id)
+                    except BaseException:
+                        if close_error is None:
+                            raise
+                        logger.warning(
+                            "Failed to abort request %s after output stream cleanup failed.",
+                            request_id,
+                            exc_info=True,
+                        )
 
     def _release_output_stream(self, request_id: str, queue: asyncio.Queue[DiffusionOutput]) -> None:
         with self._cv:

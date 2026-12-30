@@ -198,15 +198,17 @@ class StageDiffusionProc:
 
         # Non-streaming callers share the streaming engine path but only
         # return the final output.
+        assert self._engine is not None
         result = None
-        async for results in self._engine.step_streaming(request):
-            output = results[0]
-            if is_diffusion_request_started_output(output) and on_request_started is not None:
-                if not output.request_id:
-                    output.request_id = request_id
-                await on_request_started(output)
-                continue
-            result = output
+        async with contextlib.aclosing(self._engine.step_streaming(request)) as stream:
+            async for results in stream:
+                output = results[0]
+                if is_diffusion_request_started_output(output) and on_request_started is not None:
+                    if not output.request_id:
+                        output.request_id = request_id
+                    await on_request_started(output)
+                    continue
+                result = output
         if result is None:
             raise RuntimeError("Diffusion execution finished without output.")
         if not result.request_id:
@@ -234,11 +236,15 @@ class StageDiffusionProc:
             payload_sender_info=payload_sender_info,
         )
 
-        async for results in self._engine.step_streaming(request):  # pyright: ignore[reportOptionalMemberAccess]
-            result = results[0]
-            if not result.request_id:
-                result.request_id = request_id
-            yield result
+        assert self._engine is not None
+        async with contextlib.aclosing(
+            self._engine.step_streaming(request)  # pyright: ignore[reportOptionalMemberAccess]
+        ) as stream:
+            async for results in stream:
+                result = results[0]
+                if not result.request_id:
+                    result.request_id = request_id
+                yield result
 
     # ------------------------------------------------------------------
     # Collective RPC dispatch
@@ -473,15 +479,18 @@ class StageDiffusionProc:
                     )
                     await response_socket.send(encoder.encode({"type": "result", "output": result}))
                 else:
-                    async for result in self._process_streaming_request(
-                        request_id,
-                        prompt,
-                        sampling_params_dict,
-                        kv_sender_info=kv_sender_info,
-                        kv_transfer_params=kv_transfer_params,
-                        payload_sender_info=payload_sender_info,
-                    ):
-                        await response_socket.send(encoder.encode({"type": "result", "output": result}))
+                    async with contextlib.aclosing(
+                        self._process_streaming_request(
+                            request_id,
+                            prompt,
+                            sampling_params_dict,
+                            kv_sender_info=kv_sender_info,
+                            kv_transfer_params=kv_transfer_params,
+                            payload_sender_info=payload_sender_info,
+                        )
+                    ) as stream:
+                        async for result in stream:
+                            await response_socket.send(encoder.encode({"type": "result", "output": result}))
             except DiffusionRequestAbortedError as e:
                 logger.info(
                     "request_id: %s aborted: %s",
