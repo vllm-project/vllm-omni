@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws://127.0.0.1:8091 ws://localhost:8091; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws://127.0.0.1:7874 ws://127.0.0.1:8091 ws://localhost:8091; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; form-action 'none'">
   <title>vLive · Talk freely</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
@@ -21,6 +21,9 @@
   <header>
     <strong><svg class="brand"><use href="#wave"/></svg>vLive</strong>
     <span id="model"></span>
+    <span id="route" role="status">Checking relay…</span>
+    <button id="retryLink" hidden>Retry</button>
+    <a id="useDirect" href="?transport=direct" hidden>Use port 8091</a>
     <button id="options" aria-label="Connection settings" title="Connection settings"><svg><use href="#tune"/></svg></button>
   </header>
   <main>
@@ -35,7 +38,7 @@
       <video id="cameraPreview" autoplay muted playsinline hidden></video>
       <div class="controls">
         <button id="shareButton"><svg><use href="#screen"/></svg><span>Share screen</span></button>
-        <button id="callButton"><svg><use href="#wave"/></svg><span>Start call</span></button>
+        <button id="callButton" disabled><svg><use href="#wave"/></svg><span>Start call</span></button>
         <button id="muteButton" aria-label="Mute microphone" title="Mute microphone" aria-pressed="false" disabled><svg><use href="#mic"/></svg></button>
       </div>
     </section>
@@ -60,7 +63,7 @@
       <label>Instructions<textarea id="prompt" rows="4" maxlength="1500"></textarea></label>
       <label class="option"><input type="checkbox" id="autoInterrupt"> Interrupt on speech (server VAD)</label>
       <p>Optional. Requires a backend with server VAD. A local sound detector also stops playback early and can react to noise.</p>
-      <p>Uses the Realtime API on localhost port 8091. Set up an SSH tunnel if the model runs remotely.</p>
+      <p>Direct PCM uses port 8091. The optional local relay uses port 7874. Check the header before calling.</p>
       <button type="submit">Done</button>
     </form>
   </dialog>

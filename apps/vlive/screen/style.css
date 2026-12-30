@@ -75,3 +75,12 @@ dialog button { background: #087767; color: white; margin-left: auto; }
   #intro p { font-size: 14px; }
 }
 .option input { width: auto; margin-right: 6px; }
+
+#route, #useDirect { font-size: 13px; color: #136354; }
+#route.offline, #retryLink { color: #9d351c; }
+#retryLink[hidden] { display: none; }
+@media (max-width: 760px) {
+  #model { display: none; }
+  header { flex-wrap: wrap; height: auto; padding: 12px 0; gap: 5px; }
+  #route { order: 1; width: 100%; text-align: center; }
+}

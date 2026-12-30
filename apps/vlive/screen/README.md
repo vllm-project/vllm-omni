@@ -40,7 +40,8 @@ ssh -N -L 127.0.0.1:8091:127.0.0.1:8091 gpu-host
 python3 -m http.server 7874 --bind 127.0.0.1 --directory apps/vlive/screen
 ```
 
-1. Open [vLive](http://127.0.0.1:7874/) in desktop Chrome. Use settings to
+1. For this static server, open [vLive with direct PCM](http://127.0.0.1:7874/?transport=direct)
+   in desktop Chrome. Confirm the header shows **8091 · Direct PCM**. Use settings to
    change the model alias or instructions before starting a call.
 2. Choose **Share screen**, then select a tab or window in the browser picker.
    You can also start with audio only and share later.
@@ -57,12 +58,32 @@ enable **Interrupt on speech** in settings before the call and install the
 and also uses a local level threshold to cut queued audio while the server
 processes the new speech. Use headphones to reduce false triggers.
 
+## Optional same-origin relay
+
+If you already have a compatible local relay, let it serve the page on
+`127.0.0.1:7874` instead of starting the static server. Open the [root URL](http://127.0.0.1:7874/).
+The page checks `GET /link` for a JSON response with `protocol: 1` and
+`mode` set to `pcm`, `opus` or `opus-both`. It uses the same origin's
+`/v1/realtime` WebSocket for that call. The browser sends and receives the
+same PCM16 messages in all modes. Compression on the remote hop belongs
+to the relay, which is external to this example. A missing or incompatible
+relay leaves the microphone off until you retry or explicitly choose direct
+PCM on port 8091. Verify the destination before granting microphone access.
+
 ## Wire behavior and checks
 
 The microphone runs at 16 kHz mono PCM16. Five 200 ms packets form one model
 unit. When sharing, the first packet of each unit carries at most one JPEG,
-scaled down to at most 960 pixels on its longer edge. Short changes can be
-missed. This is a sampled view, not a video recording. The speaker uses the
+scaled down to at most 960 pixels on its longer edge. The page encodes frames
+asynchronously and caps each JPEG at 28 KiB, or 14 KiB when acknowledgements
+lag. Late frames can be skipped. Small text and brief changes may be missed.
+
+The player adapts its initial screen-share buffer to recent input processing
+acknowledgements, up to 1.5 seconds. A large upload backlog suppresses this
+extra reserve. A relay can also suggest a bounded initial delay through
+`vlive_buffer_ms` on an audio delta. Refill events appear in the session log.
+Only the optional interruption mode treats speech onset as a local stop.
+Long stalls or sustained bandwidth deficits can still cause gaps. The speaker uses the
 returned sample rate and acknowledges playback per item. Network delays
 can cause gaps. If the model ends a session at its context limit, start a
 new call. A new call does not restore earlier model context.

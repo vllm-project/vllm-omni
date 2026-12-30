@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { RATE, configure, endpoint, InputClock, Playback } from './transport.mjs';
+import { RATE, configure, endpoint, InputClock, Playback, MediaBudget, probeLink } from './transport.mjs';
+
+// Direct PCM is an explicit, read-only choice for the static example only.
+const direct = new URLSearchParams(location.search).get('transport') === 'direct';
+let route = null;
 
 const $ = id => document.getElementById(id);
 const video = $('cameraPreview');
-const canvas = document.createElement('canvas');
 const call = $('callButton');
 const share = $('shareButton');
 const mute = $('muteButton');
@@ -16,6 +19,7 @@ const release = stream => stream?.getTracks().forEach(t => t.stop());
 let current = null;
 let selection = 0;
 let choosing = false;
+let frameEpoch = 0;
 
 $('modelName').value = 'minicpmo-5.5';
 $('model').textContent = $('modelName').value;
@@ -38,7 +42,7 @@ function stopShare() {
   const stream = video.srcObject;
   video.srcObject = null;
   release(stream);
-  canvas.width = 0;
+  if (current) current.picture = null;
   video.hidden = true;
   $('intro').hidden = false;
   share.classList.remove('active');
@@ -64,6 +68,11 @@ share.onclick = async () => {
     const track = stream.getVideoTracks()[0];
     video.srcObject = stream;
     track.onended = () => { if (ticket === selection) stopShare(); };
+    track.onmute = () => {
+      if (ticket !== selection) return;
+      frameEpoch++;
+      if (current) current.picture = null;
+    };
     await video.play();
     if (ticket !== selection) return;
     if (track.readyState !== 'live') return stopShare();
@@ -83,14 +92,49 @@ share.onclick = async () => {
   }
 };
 
-function capture() {
+function validFrame(s, ticket, track) {
+  return current === s && selection === ticket && track?.readyState === 'live' &&
+    !track.muted && !video.hidden && video.readyState >= 2;
+}
+
+// Encode away from the PCM send path. Never wait for a late frame or carry
+// a screenshot across a share change, stop, mute event or call boundary.
+async function prepareFrame(s) {
   const track = video.srcObject?.getVideoTracks()[0];
-  if (!track || track.readyState !== 'live' || track.muted || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return '';
-  const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
-  canvas.width = Math.round(video.videoWidth * scale);
-  canvas.height = Math.round(video.videoHeight * scale);
-  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL('image/jpeg', 0.72).split(',')[1];
+  const ticket = selection;
+  const epoch = frameEpoch;
+  if (s.encoding || !validFrame(s, ticket, track)) return;
+  const budget = s.budget.next(s.socket.bufferedAmount);
+  if (!budget) return;
+  s.encoding = true;
+  try {
+    const canvas = document.createElement('canvas');
+    for (const [edge, quality] of [[960, 0.70], [720, 0.50], [512, 0.41], [384, 0.33]]) {
+      if (epoch !== frameEpoch || !validFrame(s, ticket, track)) return;
+      const scale = Math.min(1, edge / Math.max(video.videoWidth, video.videoHeight));
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      canvas.getContext('2d').drawImage(video, 0, 0);
+      const blob = await new Promise(done => canvas.toBlob(done, 'image/jpeg', quality));
+      if (!blob || blob.size > budget) continue;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (epoch === frameEpoch && validFrame(s, ticket, track)) {
+        s.picture = { ticket, track, until: clock() + 650, data: btoa(String.fromCharCode(...bytes)) };
+      }
+      break;
+    }
+  } catch {
+    log('frame skipped, microphone still live');
+  } finally {
+    s.encoding = false;
+  }
+}
+
+function capture(s) {
+  const image = s.picture;
+  s.picture = null;
+  return image && image.until > clock() && validFrame(s, image.ticket, image.track) &&
+    s.socket.bufferedAmount <= 32768 ? image.data : '';
 }
 
 function caption(s, event) {
@@ -130,6 +174,7 @@ function receive(s, e) {
       if (s.ready) break;
       clearTimeout(s.deadline);
       s.ready = true;
+      prepareFrame(s);
       s.since = clock();
       $('state').textContent = 'Live';
       mute.disabled = false;
@@ -140,16 +185,25 @@ function receive(s, e) {
         $('time').textContent = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
       }, 1000);
       break;
-    case 'response.output_audio.delta':
+    case 'response.output_audio.delta': {
       s.response = e.response_id;
-      s.player.push(e);
+      const before = s.player.underruns;
+      const reserve = video.srcObject ? s.budget.reserve() : 0;
+      s.player.push(e, reserve);
+      if (s.player.underruns > before) {
+        log('audio refill · ' + Math.round(s.player.silence * 1000) + ' ms total gaps');
+      }
       break;
+    }
     case 'response.output_audio_transcript.delta':
     case 'response.output_audio_transcript.done':
       caption(s, e);
       break;
+    case 'input_audio_buffer.processed':
+      s.budget.processed(e.input_index);
+      break;
     case 'input_audio_buffer.speech_started':
-      s.player.interrupt(s.response);
+      s.player.speechStarted(s.detect, s.response);
       break;
     case 'output_audio_buffer.cleared':
     case 'response.cancelled':
@@ -195,6 +249,7 @@ function end(s, reason) {
 }
 
 async function start() {
+  if (!route) return;
   if (!navigator.mediaDevices?.getUserMedia) {
     $('notice').textContent = 'Microphone access requires localhost or HTTPS.';
     return;
@@ -208,7 +263,7 @@ async function start() {
     $('notice').textContent = 'This device cannot open a 16 kHz microphone session.';
     return;
   }
-  const s = { context, input: new InputClock(), muted: false, ready: false };
+  const s = { context, detect, budget: new MediaBudget(), input: new InputClock(), muted: false, ready: false };
   current = s;
   s.send = event => {
     if (s.socket?.readyState === WebSocket.OPEN) s.socket.send(JSON.stringify(event));
@@ -242,23 +297,49 @@ async function start() {
       if (s.socket.bufferedAmount > 512 * 1024) return end(s, 'Audio upload stalled. Please reconnect.');
       $('level').value = s.muted ? 0 : Math.min(1, data.rms * 9);
       if (s.muted) data.pcm.fill(0);
-      try { s.send(s.input.append(data.pcm, capture)); }
+      try {
+        s.send(s.input.append(data.pcm, () => capture(s)));
+        s.budget.sent();
+        if (s.input.samples % RATE === RATE * 4 / 5) prepareFrame(s);
+      }
       catch { end(s, 'Screen or microphone capture failed.'); }
     };
     s.deadline = setTimeout(() => end(s, 'Timed out opening the model session.'), 25000);
-    const ws = s.socket = new WebSocket(endpoint(model));
-    ws.onopen = () => { if (s === current) s.send(configure(model, $('prompt').value, detect)); };
+    const ws = s.socket = new WebSocket(endpoint(model, !direct));
+    ws.onopen = () => {
+      if (s !== current) return;
+      log('connected · ' + new URL(ws.url).host + ' · ' + route.mode);
+      s.send(configure(model, $('prompt').value, detect));
+    };
     ws.onmessage = ({ data }) => {
       if (s !== current) return;
       try { receive(s, JSON.parse(data)); }
       catch { end(s, 'Invalid response or audio playback failed.'); }
     };
-    ws.onerror = () => end(s, 'Cannot reach the realtime service on port 8091.');
+    ws.onerror = () => end(s, 'Cannot reach the realtime service. Check the connection and restart vLive.');
     ws.onclose = () => end(s, 'The model disconnected. Start a new call.');
   } catch (error) {
     end(s, 'Could not start the call: ' + error.message);
   }
 }
+
+async function checkRelay() {
+  if (current) return;
+  $('retryLink').hidden = true;
+  $('route').textContent = 'Checking relay…';
+  $('useDirect').hidden = true;
+  if (direct) route = { mode: 'pcm' };
+  else if (location.host === '127.0.0.1:7874') route = await probeLink(window.fetch.bind(window));
+  else route = null;
+  call.disabled = !route;
+  $('route').classList.toggle('offline', !route);
+  $('route').textContent = !route ? 'Relay unavailable' : direct
+    ? '8091 · Direct PCM' : location.port + ' · ' + route.mode.toUpperCase() + ' relay';
+  $('retryLink').hidden = !!route;
+  $('useDirect').hidden = !!route;
+}
+$('retryLink').onclick = checkRelay;
+checkRelay();
 
 call.onclick = () => current ? end(current) : start();
 mute.onclick = () => {
