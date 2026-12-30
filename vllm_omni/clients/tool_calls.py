@@ -13,10 +13,12 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
+from uuid import uuid4
 
 from vllm.logger import init_logger
 
-from vllm_omni.clients.duplex import DuplexClientBase, DuplexClientError, DuplexEvent
+from vllm_omni.clients.duplex import DuplexClientBase, DuplexClientError, DuplexEvent, ErrorEvent
 
 __all__ = ["DuplexToolRunner", "ToolHandler", "function_call_session_defaults"]
 
@@ -24,6 +26,10 @@ logger = init_logger(__name__)
 
 #: Takes the decoded call arguments and returns the output the model will see.
 ToolHandler = Callable[[dict[str, object]], Awaitable[str]]
+
+_RETRYABLE_CREATE_ERROR_CODES = frozenset({"response_already_active"})
+_MAX_AUTO_CREATE_RETRIES = 3
+_MAX_TRACKED_CREATE_IDS = 64
 
 
 def function_call_session_defaults() -> dict[str, object]:
@@ -36,14 +42,21 @@ def function_call_session_defaults() -> dict[str, object]:
 
 
 class DuplexToolRunner:
-    """Execute function calls from one client's event stream."""
+    """Execute function calls from one client's event stream.
+
+    For client-driven continuations, failed calls stay in
+    ``pending_cancellations`` until the server settles them. After reconnecting,
+    the application can resend a missing cancellation with
+    ``client.cancel_function_call(call_id, reason="failed")``. If the server
+    state cannot be recovered, start a new session.
+    """
 
     def __init__(self, client: DuplexClientBase, handlers: Mapping[str, ToolHandler]) -> None:
         self._client = client
         self._handlers = dict(handlers)
         #: Every running tool, including a settled one still finishing its
         #: cancellation cleanup, so ``run()`` waits for that cleanup too.
-        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._tasks: dict[str, asyncio.Task[bool | None]] = {}
         #: Running calls the server ended. Anything sent for one would be refused.
         self._settled: set[str] = set()
         self.undelivered_results: dict[str, str] = {}
@@ -56,7 +69,13 @@ class DuplexToolRunner:
         self._ready = asyncio.Event()
         self._ready.set()
         self._continuation_lock = asyncio.Lock()
-        self._awaiting_response = False
+        self._running_tools: set[str] = set()
+        self.pending_cancellations: set[str] = set()
+        self._pending_response_create_id: str | None = None
+        self._sent_response_creates: dict[str, dict[str, int]] = {}
+        self._in_flight_send_id: str | None = None
+        self._retry_in_flight_create_id: str | None = None
+        self._continuation_retry_counts: dict[str, int] = {}
 
     async def run(self) -> None:
         """Handle calls until the session ends; running tools are then cancelled.
@@ -80,9 +99,43 @@ class DuplexToolRunner:
     def handle_event(self, event: DuplexEvent) -> None:
         """Start a tool for a new call, or stop one whose call has ended."""
         response_id = event.response_id
+        retry_call_ids: set[str] = set()
         if event.type == "response.created" and response_id:
-            self._awaiting_response = False
+            self._pending_response_create_id = None
             self._active_responses.add(response_id)
+        elif event.type == "error":
+            if isinstance(event, ErrorEvent):
+                err_event_id = event.related_event_id
+                err_code = event.code
+            else:
+                error = event.raw.get("error")
+                raw_id = error.get("event_id") if isinstance(error, dict) else None
+                raw_code = error.get("code") if isinstance(error, dict) else None
+                err_event_id = raw_id if isinstance(raw_id, str) else None
+                err_code = raw_code if isinstance(raw_code, str) else None
+            if err_event_id is not None and (
+                err_event_id == self._pending_response_create_id or err_event_id in self._sent_response_creates
+            ):
+                if err_event_id == self._pending_response_create_id:
+                    self._pending_response_create_id = None
+                covered = self._sent_response_creates.pop(err_event_id, {})
+                restored = covered.keys() - self._settled
+                if restored:
+                    self.pending_continuations.update(restored)
+                    if err_code in _RETRYABLE_CREATE_ERROR_CODES and all(
+                        covered[cid] < _MAX_AUTO_CREATE_RETRIES for cid in restored
+                    ):
+                        for cid in restored:
+                            self._continuation_retry_counts[cid] = covered[cid] + 1
+                        if self._in_flight_send_id == err_event_id:
+                            self._retry_in_flight_create_id = err_event_id
+                        else:
+                            retry_call_ids = restored
+                    else:
+                        for cid in restored:
+                            self.continuation_errors[cid] = DuplexClientError(
+                                f"response.create rejected ({err_code}). Explicit retry required."
+                            )
         elif event.type == "response.done" and response_id:
             self._active_responses.discard(response_id)
             response = event.raw.get("response", {})
@@ -118,13 +171,28 @@ class DuplexToolRunner:
             self.undelivered_results.pop(call_id, None)
             self.delivery_errors.pop(call_id, None)
             self.pending_continuations.discard(call_id)
+            if not self.undelivered_results:
+                retry_call_ids = self.pending_continuations - self.continuation_errors.keys()
+            for tracked_calls in list(self._sent_response_creates.values()):
+                tracked_calls.pop(call_id, None)
+            self._sent_response_creates = {k: v for k, v in self._sent_response_creates.items() if v}
+            self._continuation_retry_counts.pop(call_id, None)
             self.continuation_errors.pop(call_id, None)
+            self._running_tools.discard(call_id)
+            self.pending_cancellations.discard(call_id)
+            self._update_readiness()
             task = self._tasks.get(call_id)
             if task is not None and call_id not in self._settled:
                 # The task stays in ``_tasks`` until it is done; ``_forget``
                 # then removes it.
                 self._settled.add(call_id)
                 task.cancel()
+        for cid in retry_call_ids:
+            existing = self._tasks.get(cid)
+            if existing is None or existing.done():
+                task = asyncio.create_task(self._continue(cid))
+                self._tasks[cid] = task
+                task.add_done_callback(partial(self._forget, cid))
 
     def _start(self, item: Mapping[str, object]) -> None:
         call_id = item.get("call_id")
@@ -132,18 +200,24 @@ class DuplexToolRunner:
             not isinstance(call_id, str)
             or not call_id
             or call_id in self._tasks
+            or call_id in self.pending_cancellations
             or call_id in self.undelivered_results
             or call_id in self.pending_continuations
         ):
             return
+        self._running_tools.add(call_id)
+        self._update_readiness()
         task = asyncio.create_task(self._run_call(call_id, item.get("name"), item.get("arguments")))
         self._tasks[call_id] = task
         task.add_done_callback(lambda done: self._forget(call_id, done))
 
-    def _forget(self, call_id: str, task: asyncio.Task[None]) -> None:
+    def _forget(self, call_id: str, task: asyncio.Task[bool | None]) -> None:
+        if self._tasks.get(call_id) is not task:
+            return
         self._settled.discard(call_id)
-        if self._tasks.get(call_id) is task:
-            del self._tasks[call_id]
+        self._running_tools.discard(call_id)
+        del self._tasks[call_id]
+        self._update_readiness()
 
     async def _run_call(self, call_id: str, name: object, arguments: object) -> None:
         try:
@@ -163,6 +237,8 @@ class DuplexToolRunner:
             # reach the model.
             logger.exception("Tool call %s failed", call_id)
             if call_id not in self._settled:
+                if self._requires_continuation():
+                    self.pending_cancellations.add(call_id)
                 await self._finish(self._client.cancel_function_call(call_id, reason="failed"))
             return
         if call_id in self._settled:
@@ -194,7 +270,8 @@ class DuplexToolRunner:
         """Resend an undelivered result after reconnecting, without rerunning its tool.
 
         Await this in an application task while ``run()`` consumes lifecycle events.
-        A successful write is not a server acceptance acknowledgement.
+        Other undelivered results defer the shared continuation so callers can
+        retry each result in turn. A successful write does not imply acceptance.
         """
         return await self._retry_update(
             call_id, lambda: self._deliver_result(call_id, self.undelivered_results[call_id])
@@ -205,10 +282,11 @@ class DuplexToolRunner:
 
         Await this while ``run()`` consumes lifecycle events. A failed write may
         have reached the server; the application decides when recovery is safe.
+        An explicit retry covers all pending results in the shared follow-up.
         """
         if call_id not in self.pending_continuations:
             raise KeyError(call_id)
-        return await self._retry_update(call_id, lambda: self._continue(call_id))
+        return await self._retry_update(call_id, lambda: self._continue(call_id, retry=True))
 
     async def _retry_update(self, call_id: str, operation: Callable[[], Awaitable[bool]]) -> bool:
         if call_id in self._tasks:
@@ -217,7 +295,11 @@ class DuplexToolRunner:
 
         async def deliver() -> None:
             nonlocal succeeded
-            succeeded = await operation()
+            try:
+                succeeded = await operation()
+            except asyncio.CancelledError:
+                if call_id not in self._settled:
+                    raise
 
         task = asyncio.create_task(deliver())
         self._tasks[call_id] = task
@@ -236,19 +318,33 @@ class DuplexToolRunner:
         self.undelivered_results.pop(call_id, None)
         self.delivery_errors.pop(call_id, None)
         if call_id in self._settled:
+            self._running_tools.discard(call_id)
+            self._update_readiness()
             return False
+        if self._requires_continuation():
+            self.pending_continuations.add(call_id)
+            self._running_tools.discard(call_id)
+            self._update_readiness()
+            if self.undelivered_results:
+                return True
+            return await self._continue(call_id)
+        self._running_tools.discard(call_id)
+        self._update_readiness()
+        return True
+
+    def _requires_continuation(self) -> bool:
         capabilities = self._client.session_info.get("capabilities")
-        if (
+        return (
             isinstance(capabilities, dict)
             and capabilities.get("function_call_output_continuation") == "client_response_create"
-        ):
-            self.pending_continuations.add(call_id)
-            return await self._continue(call_id)
-        return True
+        )
 
     def _update_readiness(self) -> None:
         if (
-            self._awaiting_response
+            self._pending_response_create_id is not None
+            or self._running_tools
+            or self.undelivered_results
+            or self.pending_cancellations
             or self._active_responses
             or any(sent > committed for sent, committed in self._playback.values())
         ):
@@ -256,38 +352,71 @@ class DuplexToolRunner:
         else:
             self._ready.set()
 
-    async def _continue(self, call_id: str) -> bool:
+    async def _continue(self, call_id: str, *, retry: bool = False) -> bool:
         async with self._continuation_lock:
-            # A prior follow-up may already cover this result.
-            if call_id not in self.pending_continuations:
-                return True
-            await self._ready.wait()
-            if call_id in self._settled:
-                return False
-            covered = set(self.pending_continuations)
-            # The reader can observe created/done before send() returns. Its
-            # lifecycle updates must win over our pre-send reservation.
-            self._awaiting_response = True
-            self._ready.clear()
-            written = False
-            try:
-                await self._client.send({"type": "response.create"})
-                written = True
-            except DuplexClientError as exc:
-                for pending in covered & self.pending_continuations:
-                    self.continuation_errors[pending] = exc
-                logger.warning("Tool continuation was not delivered: %s", exc)
-                return False
-            finally:
-                # On failure/cancellation roll back only the reservation;
-                # observed active responses and playback remain authoritative.
-                if not written:
-                    self._awaiting_response = False
+            while True:
+                if call_id not in self.pending_continuations:
+                    return True
+                while not self._ready.is_set():
+                    await self._ready.wait()
+                if call_id in self._settled:
+                    return False
+                if call_id not in self.pending_continuations:
+                    return True
+                if self.continuation_errors and not retry:
+                    if call_id not in self.continuation_errors:
+                        self.continuation_errors[call_id] = DuplexClientError(
+                            "A previous continuation failed. Explicit retry required."
+                        )
+                    return False
+                covered = set(self.pending_continuations)
+                if retry:
+                    for cid in covered:
+                        self._continuation_retry_counts.pop(cid, None)
+                        self.continuation_errors.pop(cid, None)
+                    retry = False
+                create_event_id = f"evt_{uuid4().hex}"
+                self._pending_response_create_id = create_event_id
+                self._sent_response_creates[create_event_id] = {
+                    cid: self._continuation_retry_counts.pop(cid, 0) for cid in covered
+                }
+                while len(self._sent_response_creates) > _MAX_TRACKED_CREATE_IDS:
+                    self._sent_response_creates.pop(next(iter(self._sent_response_creates)))
+                self._in_flight_send_id = create_event_id
+                self._ready.clear()
+                written = False
+                try:
+                    await self._client.send({"type": "response.create", "event_id": create_event_id})
+                    written = True
+                except asyncio.CancelledError:
+                    for pending in covered & self.pending_continuations:
+                        self.continuation_errors[pending] = DuplexClientError(
+                            "Continuation send cancelled. Explicit retry required."
+                        )
+                    raise
+                except DuplexClientError as exc:
+                    for pending in covered & self.pending_continuations:
+                        self.continuation_errors[pending] = exc
+                    logger.warning("Tool continuation was not delivered: %s", exc)
+                    return False
+                finally:
+                    self._in_flight_send_id = None
+                    if not written:
+                        if self._pending_response_create_id == create_event_id:
+                            self._pending_response_create_id = None
+                        self._sent_response_creates.pop(create_event_id, None)
+                        self._update_readiness()
+                if self._retry_in_flight_create_id == create_event_id:
+                    self._retry_in_flight_create_id = None
                     self._update_readiness()
-            self.pending_continuations.difference_update(covered)
-            for pending in covered:
-                self.continuation_errors.pop(pending, None)
-            return True
+                    continue
+                if create_event_id not in self._sent_response_creates:
+                    self._update_readiness()
+                    return False
+                self.pending_continuations.difference_update(covered)
+                for pending in covered:
+                    self.continuation_errors.pop(pending, None)
+                return True
 
     @staticmethod
     async def _finish(send: Awaitable[object]) -> bool:
