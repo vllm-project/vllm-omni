@@ -100,8 +100,14 @@ def test_o55_turn_handoff_uses_only_current_reply(prompt_ids, stop):
 
 @pytest.mark.parametrize(
     "prompt_ids,spoken_from",
-    [([101, 151703, 102, 103], 2), ([151703, 101, 151703, 102], 3), ([101, 102, 151703], 3), ([101, 102], 2)],
-    ids=["prefilled", "last_marker", "opens_at_prompt_end", "no_marker"],
+    [
+        ([101, 151703, 102, 103], 2),
+        ([151703, 101, 151703, 102], 3),
+        ([101, 102, 151703], 3),
+        ([101, 102], 2),
+        ([101, 151703, 102, 151645, 103], 5),
+    ],
+    ids=["prefilled", "last_marker", "opens_at_prompt_end", "no_marker", "marker_in_a_closed_message"],
 )
 def test_turn_handoff_speaks_the_text_prefilled_after_tts_bos(prompt_ids, spoken_from) -> None:
     full_ids = [*prompt_ids, 11, 12, 151645]

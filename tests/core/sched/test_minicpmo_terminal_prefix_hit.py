@@ -75,7 +75,7 @@ def _speculative_config():
     return spec
 
 
-def _scheduler(prefix_caching, num_spec=NUM_SPEC):
+def _scheduler(prefix_caching, num_spec=NUM_SPEC, async_chunk=False):
     config = VllmConfig()
     config.model_config = SimpleNamespace(
         multimodal_config=None,
@@ -92,7 +92,7 @@ def _scheduler(prefix_caching, num_spec=NUM_SPEC):
         model_stage="llm",
         session_mode="turn",
         use_v2_model_runner=True,
-        async_chunk=False,
+        async_chunk=async_chunk,
         supports_native_mrv2_data_plane=True,
         stage_id=0,
     )
@@ -121,7 +121,8 @@ def _scheduler(prefix_caching, num_spec=NUM_SPEC):
         ],
     )
     scheduler = OmniARAsyncScheduler(config, kv_config, Mock(spec=StructuredOutputManager), BLOCK)
-    assert scheduler._minicpmo45_terminal_rows_enabled() and scheduler.num_spec_tokens == num_spec
+    assert scheduler._minicpmo45_terminal_rows_enabled() is not async_chunk
+    assert scheduler.num_spec_tokens == num_spec
     return scheduler
 
 
@@ -472,12 +473,13 @@ def _repeat(scheduler, prompt, **extra):
     return b, start, payloads["B"]
 
 
+@pytest.mark.parametrize("async_chunk", [True, False], ids=["async_chunk", "full_payload"])
 @pytest.mark.parametrize("num_spec", [NUM_SPEC, 0], ids=["draft", "no_draft"])
-def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec):
+def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec, async_chunk):
     """A native hit must not cover assistant text after <|tts_bos|>: llm2tts needs those rows."""
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
 
-    scheduler = _scheduler(True, num_spec=num_spec)
+    scheduler = _scheduler(True, num_spec=num_spec, async_chunk=async_chunk)
     b, start, payload = _repeat(scheduler, PREFILLED)
     reply = PREFILLED.index(TTS_BOS) + 1
     rows = _turn_hidden_rows(payload, payload["latent"], PREFILLED, reply, len(PREFILLED), "B")
@@ -488,6 +490,24 @@ def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec):
         assert b.prefix_cache_hit_limit is None and start == (len(PREFILLED) - 1) // BLOCK * BLOCK
 
 
+def test_preempted_prefilled_speech_request_recomputes_its_reply_rows():
+    """The bound stays on the request, so its readmission forwards the prefilled text again."""
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
+
+    scheduler = _scheduler(True, async_chunk=True)
+    b, _, _ = _repeat(scheduler, PREFILLED)
+    scheduler.running.remove(b)
+    scheduler._preempt_request(b, 0.0)
+    readmit = scheduler.schedule()
+    spans = _booked(scheduler, readmit)
+    reply = PREFILLED.index(TTS_BOS) + 1
+    assert spans["B"][0] == reply // BLOCK * BLOCK
+    payloads, _ = _deliver(scheduler, readmit, spans, {"A": [113], "B": [112]})
+    payload = payloads["B"]
+    rows = _turn_hidden_rows(payload, payload["latent"], b.all_token_ids, reply, len(PREFILLED), "B")
+    assert rows.shape[0] == len(PREFILLED) - reply
+
+
 @pytest.mark.parametrize(
     "prompt,extra",
     [(OPENS_AT_END, {}), (PREFILLED, {"additional_information": {"omni_final_stage_id": 0}})],
@@ -495,7 +515,7 @@ def test_repeated_prefilled_speech_request_keeps_its_reply_rows(num_spec):
 )
 def test_reply_bound_leaves_other_hits_alone(prompt, extra):
     """The shipped templates and text-only requests keep the full native hit next to drafts."""
-    scheduler = _scheduler(True)
+    scheduler = _scheduler(True, async_chunk=True)
     b, start, _ = _repeat(scheduler, prompt, **extra)
     assert b.prefix_cache_hit_limit is None and start == (len(prompt) - 1) // BLOCK * BLOCK
 
@@ -503,7 +523,7 @@ def test_reply_bound_leaves_other_hits_alone(prompt, extra):
 @pytest.mark.parametrize(
     "prompt,expected",
     [([], None), ([1, 2, 3], None), ([1, TTS_BOS], None), ([1, TTS_BOS, 5], None), ([1, TTS_BOS, 5, 6], 2),
-     ([TTS_BOS, 4, TTS_BOS, 5, 6, 7], 3)],
+     ([TTS_BOS, 4, TTS_BOS, 5, 6, 7], 3), ([1, TTS_BOS, 5, 151645, 6, 7], None)],
 )  # fmt: skip
 def test_turn_reply_hit_limit(prompt, expected):
     assert handoff.turn_reply_hit_limit(prompt) == expected

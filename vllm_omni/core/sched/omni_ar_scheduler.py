@@ -2673,18 +2673,21 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if session.streaming_queue is not None:
             session.streaming_queue.clear()
 
-    def _minicpmo45_terminal_rows_enabled(self) -> bool:
-        """Ordinary-turn MiniCPM-o Thinker on MRv2 with a full-payload handoff."""
-        cache = getattr(self, "_minicpmo45_terminal_rows_cache", None)
+    def _serves_minicpmo45_turn_thinker(self) -> bool:
+        cache = getattr(self, "_minicpmo45_turn_thinker_cache", None)
         if cache is None:
             model = getattr(getattr(self, "vllm_config", None), "model_config", None)
-            cache = self._minicpmo45_terminal_rows_cache = bool(
+            cache = self._minicpmo45_turn_thinker_cache = bool(
                 getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
                 and getattr(model, "model_stage", None) == "llm"
                 and getattr(model, "session_mode", "turn") == "turn"
-                and not getattr(model, "async_chunk", False)
             )
         return cache
+
+    def _minicpmo45_terminal_rows_enabled(self) -> bool:
+        """Ordinary-turn MiniCPM-o Thinker on MRv2 with a full-payload handoff."""
+        model = getattr(getattr(self, "vllm_config", None), "model_config", None)
+        return self._serves_minicpmo45_turn_thinker() and not getattr(model, "async_chunk", False)
 
     def _minicpmo45_feeds_talker(self, request: Request) -> bool:
         """Whether a later stage takes this request's rows.
@@ -2720,20 +2723,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         after ``<|tts_bos|>`` would then hand the Talker an empty span, so that
         text is recomputed; the history before it still hits.
         """
-        cache = getattr(self, "_minicpmo45_native_reply_hits_cache", None)
-        if cache is None:
-            from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
-
-            config = getattr(self, "vllm_config", None)
-            model = getattr(config, "model_config", None)
-            cache = self._minicpmo45_native_reply_hits_cache = bool(
-                getattr(getattr(self, "kv_cache_manager", None), "enable_caching", False)
-                and getattr(model, "model_arch", None) == "MiniCPMO45OmniForConditionalGeneration"
-                and getattr(model, "model_stage", None) == "llm"
-                and getattr(model, "session_mode", None) == "turn"
-                and not caches_turn_outputs(config)
-            )
-        if not cache or not self._minicpmo45_feeds_talker(request):
+        if (
+            not self._serves_minicpmo45_turn_thinker()
+            or self._minicpmo45_output_cache_trims()
+            or not self._minicpmo45_feeds_talker(request)
+        ):
             return
         from vllm_omni.model_executor.models.minicpmo_4_5.handoff import turn_reply_hit_limit
 
