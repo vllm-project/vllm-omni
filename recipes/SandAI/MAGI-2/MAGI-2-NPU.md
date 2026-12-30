@@ -103,7 +103,10 @@ vllm serve "$MODEL_PATH" \
   --stage-init-timeout 7200
 ```
 
-The server reached `/health` HTTP 200 after 120 seconds.
+The server reached `/health` HTTP 200 after 120 seconds, as recorded in
+`logs/driver.log` of the
+[immutable A2 evidence revision at `db07de90`](https://github.com/HowYoung0202/vllm-omni/tree/db07de904157b424abd0f5142980ca2a78aa0fde),
+whose README maps each raw artifact to the baseline cases below.
 
 ### Baseline requests
 
@@ -127,7 +130,8 @@ the same way. For Ref2V, use a local 2–30 second MP4 or MOV clip as
 All measured requests include `-F model=auto`, `size=1280x720`, `fps=25`,
 `seed=42` and `num_inference_steps`. D05, D01 and D02 were submitted with
 `seconds=10`. Warmup is a single-step request (`num_inference_steps=1`) and
-the other cases use 16 steps. Warmup and T2V omit `extra_params`. D05 passes
+the other cases use 16 steps. Warmup and T2V sent `extra_params` as an empty
+JSON object (`{}`). D05 passes
 `{"resolution":"720p","aspect_ratio":"16:9"}`; D01 and D02 pass
 `{"resolution":"720p","aspect_ratio":"16:9","first_frame":0}`; Ref2V passes
 `{"first_frame":false,"reference_groups":[{"video":0}]}`. D01 and D02 upload
@@ -141,12 +145,17 @@ with `input_references`.
 | D05 | Structured T2V | `sample_enhanced_t2v.json` | 10 s | 16 | 2438 |
 | D01 | First-frame I2V | `sample_000.txt`, `sample_000.jpeg` | 10 s | 16 | 2456 |
 | D02 | First-frame I2V | `sample_001.txt`, `sample_001.jpeg` | 10 s | 16 | 2425 |
-| Ref2V | Video reference | `clip.mp4` | 4 s | 16 | 2360 |
+| Ref2V | Video reference | T2V output above, SHA-256 `cdb51cfb3db39b340aebdffa8be0ffde15751143233a63368094b27fcca06811` | 4 s | 16 | 2360 |
 
-End-to-end time is wall-clock from the `POST /v1/videos` submission through
-polling until `/content` is downloaded. It includes encoding and excludes
-server startup and the warmup. These are single-run qualification
-measurements, not a benchmark.
+End-to-end time is wall-clock from the `POST /v1/videos` submission to
+polling reaching terminal `completed`. It includes server-side encoding and
+excludes the `/content` download, server startup and the warmup; the
+collection script stops the clock before the `/content` GET. The measured
+Ref2V reference input was the T2V output above, saved as `clip.mp4`. These
+are single-run qualification measurements, not a benchmark. This baseline is
+a single qualification run on that historical image; it should not be
+presented as a currently reproducible deployment until verified separately on
+an accessible equivalent image.
 
 ### Output and resource measurements
 
@@ -156,9 +165,10 @@ of the [accuracy samples](../../../tests/e2e/accuracy/magi2/README.md).
 Four-second outputs contain 102 frames, including two encoder tail padding
 frames.
 
-Peak HBM on any single device was 41.9 GB of 64 GB (64%). AICore utilization
-reached 100%, load was balanced across the eight devices, and no OOM occurred.
-Memory and utilization were sampled with `npu-smi` every 2 seconds.
+Peak HBM on any single device was 41,939 / 65,536 MB (63.99%). AICore
+utilization reached 100%, load was balanced across the eight devices, and no
+OOM occurred. Memory and utilization were sampled with `npu-smi` at a
+2-second target interval (observed median 3 seconds).
 
 ## Builds with Magi2BasePipeline
 
