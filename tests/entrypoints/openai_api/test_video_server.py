@@ -1468,6 +1468,20 @@ def test_r1_http_rejects_video_upload_as_image(endpoint, test_client, mocker):
     assert engine.captured_prompt is None
 
 
+@pytest.mark.parametrize("fps,output_frames", [(25.0, 2), (12.5, 1)])
+def test_magi2_full_http_single_frame_duration(test_client, mocker, fps, output_frames):
+    from vllm_omni.diffusion.models.magi2.pipeline import _resolve_seconds
+
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2VideoPipeline"
+    _mock_encode_video_bytes(mocker)
+    response = test_client.post("/v1/videos/sync", data={"prompt": "snow", "num_frames": "1", "fps": str(fps)})
+    assert response.status_code == 200, response.text
+    sampling = engine.captured_sampling_params_list[0]
+    assert sampling.num_frames == output_frames
+    assert _resolve_seconds(sampling, sampling.extra_args, 30.0) == pytest.approx(0.08)
+
+
 def test_magi2_preview_http_frame_count(test_client, mocker):
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "Magi2Pipeline"

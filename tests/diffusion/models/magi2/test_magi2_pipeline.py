@@ -743,6 +743,25 @@ def test_duration_comes_from_seconds_or_the_frame_count():
         _resolve_seconds(_SamplingStub(), {"seconds": 31}, 30.0)
 
 
+@pytest.mark.parametrize("fps", [25.0, 12.5])
+@pytest.mark.parametrize(
+    "overrides,seconds",
+    [({}, 10.0), ({"num_frames": 75}, None), ({"extra_args": {"duration": 3.0}}, 3.0)],
+)
+def test_forward_resolves_duration_from_sampling_params(monkeypatch, fps, overrides, seconds):
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    pipe, calls = _pipeline(monkeypatch)
+    sampling = OmniDiffusionSamplingParams(fps=fps, **overrides)
+    assert sampling.num_frames == overrides.get("num_frames")
+    request = OmniDiffusionRequest(prompt="snow", request_id="clip", sampling_params=sampling)
+    pipe(DiffusionRequestBatch(requests=[request]))
+    assert calls[0]["fps"] == fps
+    assert calls[0]["seconds"] == (75 / fps if seconds is None else seconds)
+
+
 def test_forward_uses_the_released_defaults(monkeypatch):
     pipe, calls = _pipeline(monkeypatch)
     result = pipe(_request("A fox walks through snow"))

@@ -322,7 +322,6 @@ def _resolve_seconds(
         value = extra.get("duration")
     if value is None:
         frames = getattr(sampling, "num_frames", None)
-        # ``1`` is the shared image-model engine default and therefore means unset here.
         if frames in (None, 1):
             return MAGI2_GENERATION_CONFIG.default_seconds
         fps = _resolve_fps(sampling, extra) if fps is None else fps
