@@ -801,7 +801,6 @@ def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.ci",
-        "docker/stage_minicpmo_5_5.sh",
     ):
         assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == (
@@ -822,7 +821,6 @@ def test_minicpmo_5_5_npu_job_selection():
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.npu.ci",
-        "docker/stage_minicpmo_5_5.sh",
     ):
         assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == {

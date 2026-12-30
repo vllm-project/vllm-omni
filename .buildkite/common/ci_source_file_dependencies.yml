@@ -348,7 +348,6 @@ x-minicpmo-5-5: &minicpmo_5_5
   - *omni_runtime
   - *minicpmo_shared
   - *test_infrastructure
-  - docker/stage_minicpmo_5_5.sh
   - vllm_omni/model_executor/models/minicpmo_5_5/
   - vllm_omni/model_executor/stage_input_processors/minicpmo_5_5.py
   - vllm_omni/deploy/minicpmo_5_5.yaml
@@ -1026,7 +1025,6 @@ source_file_dependencies:
     - vllm_omni/platforms/cuda/platform.py
     - docker/Dockerfile.ci
     - docker/Dockerfile.ci.dockerignore
-    - docker/stage_minicpmo_5_5.sh
     - requirements/cuda.txt
     - requirements/cuda-runtime.txt
     - requirements/cuda-telemetry-overrides.txt
@@ -1043,7 +1041,6 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/native_rejection_sampler.py
     - docker/Dockerfile.npu.ci
     - docker/check_npu_vllm.py
-    - docker/stage_minicpmo_5_5.sh
     - requirements/npu.txt
     - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh

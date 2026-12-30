@@ -43,20 +43,18 @@ def test_npu_base_matches_expected_vllm_version(dockerfile: str):
     assert "ARG NPU_EXPECTED_VLLM_VERSION=0.36.0" in lines
 
 
-def test_ci_dockerfiles_share_minicpmo_5_5_staging_script():
-    stage_script = (ROOT / "docker/stage_minicpmo_5_5.sh").read_text()
+def test_npu_ci_dockerfile_stages_minicpmo_5_5_backport_with_same_pin():
     cuda = (ROOT / "docker/Dockerfile.ci").read_text()
     npu = (ROOT / "docker/Dockerfile.npu.ci").read_text()
-    assert "commit=d3e0270018e5f77054b3de951855007238176cd9" in stage_script
-    assert "sha256=ed3a937bbba99e42fc6986a6b85e544be125be0d88d8aa256d9f4a41f6beb41f" in stage_script
-    assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c" in stage_script
-    assert "git apply --include='vllm/model_executor/models/minicpm*.py'" in stage_script
-    assert "trap 'rm -rf \"$workdir\"' EXIT" in stage_script
+    commit_url = "https://github.com/vllm-project/vllm/commit/d3e0270018e5f77054b3de951855007238176cd9.diff"
+    checksum = "ed3a937bbba99e42fc6986a6b85e544be125be0d88d8aa256d9f4a41f6beb41f"
     for text in (cuda, npu):
-        assert "COPY docker/stage_minicpmo_5_5.sh docker/" in text
-        assert "bash docker/stage_minicpmo_5_5.sh /opt/minicpmo-5-5" in text
+        assert commit_url in text
+        assert checksum in text
+        assert "/opt/minicpmo-5-5" in text
+        assert "git apply --include='vllm/model_executor/models/minicpm*.py' /tmp/minicpmo-5-5.diff" in text
+        assert "rm -f /tmp/minicpmo-5-5.diff" in text
+    assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c" in npu
     assert "minicpmo-utils==2.0.2" in cuda
     npu_commands = "\n".join(line for line in npu.splitlines() if not line.lstrip().startswith("#"))
     assert "minicpmo-utils" not in npu_commands
-    build_ci = (ROOT / ".buildkite/cuda/scripts/build-ci-image.sh").read_text()
-    assert "docker/stage_minicpmo_5_5.sh" in build_ci
