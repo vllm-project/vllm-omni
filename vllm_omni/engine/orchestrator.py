@@ -790,6 +790,8 @@ class OrchestratorBase:
             or pool.clients[replica_id] is not client
         ):
             return
+        engine_idx = self._get_replica_engine_idx(stage_id, replica_id)
+        self._stat_logger.register_replica(engine_idx, str(stage_id), str(replica_id))
         worker_results = await pool.collective_rpc(
             replica_id=replica_id,
             method="get_stage_post_warmup_memory_stats",
@@ -815,7 +817,7 @@ class OrchestratorBase:
                 allocated_bytes=snapshot["allocated_bytes"],
                 reserved_bytes=snapshot["reserved_bytes"],
             ),
-            engine_idx=self._get_replica_engine_idx(stage_id, replica_id),
+            engine_idx=engine_idx,
         )
 
     def _get_replica_engine_idx(self, stage_id: int, replica_id: int) -> int:
@@ -2087,6 +2089,7 @@ class OrchestratorBase:
         engine_idx = self._stage_replica_to_engine_idx.get((stage_id, replica_id))
         if self._stat_logger is not None and engine_idx is not None:
             self._stat_logger.remove_stage_post_warmup_memory(engine_idx=engine_idx)
+            self._stat_logger.remove_scheduler_metrics(engine_idx=engine_idx)
 
     async def _handle_replica_removed(self, stage_id: int, replica_id: int) -> None:
         """Membership detach: drop stats, then let the stage owner react.

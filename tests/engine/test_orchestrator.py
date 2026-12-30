@@ -348,12 +348,20 @@ class RecordingStatLogger:
     def __init__(self) -> None:
         self.records: list[tuple[Any, Any, int]] = []
         self.removed_memory_snapshots: list[int] = []
+        self.removed_scheduler_metrics: list[int] = []
+        self.registered_replicas: list[tuple[int, str, str]] = []
 
     def record(self, scheduler_stats, iteration_stats, *, engine_idx: int = 0) -> None:
         self.records.append((scheduler_stats, iteration_stats, engine_idx))
 
     def remove_stage_post_warmup_memory(self, *, engine_idx: int) -> None:
         self.removed_memory_snapshots.append(engine_idx)
+
+    def remove_scheduler_metrics(self, *, engine_idx: int) -> None:
+        self.removed_scheduler_metrics.append(engine_idx)
+
+    def register_replica(self, engine_idx: int, stage: str, replica: str) -> None:
+        self.registered_replicas.append((engine_idx, stage, replica))
 
 
 def _sampling_params(max_tokens: int = 4) -> SamplingParams:
@@ -5002,7 +5010,10 @@ async def test_stage_pool_preserves_scheduler_stats_only_outputs():
 
 @pytest.mark.asyncio
 async def test_publish_stage_post_warmup_memory_records_initialized_replica():
-    logger = SimpleNamespace(record_stage_post_warmup_memory=Mock())
+    logger = SimpleNamespace(
+        record_stage_post_warmup_memory=Mock(),
+        register_replica=Mock(),
+    )
     pool = SimpleNamespace(
         stage_id=0,
         stage_vllm_config=SimpleNamespace(),
@@ -5026,6 +5037,33 @@ async def test_publish_stage_post_warmup_memory_records_initialized_replica():
         StagePostWarmupMemoryStats(allocated_bytes=11, reserved_bytes=13),
         engine_idx=4,
     )
+    logger.register_replica.assert_called_once_with(4, "0", "0")
+
+
+def test_remove_stage_replica_metrics_clears_scheduler_and_memory_metrics():
+    logger = RecordingStatLogger()
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator._stat_logger = logger
+    orchestrator._stage_replica_waiting = {(0, 0): 1, (0, 1): 3}
+    orchestrator._stage_replica_to_engine_idx = {(0, 0): 0, (0, 1): 1}
+    orchestrator._prom_metrics = None
+    orchestrator._engines_waiting_counter = None
+
+    orchestrator._remove_stage_replica_metrics(0, 1)
+
+    assert orchestrator._stage_replica_waiting == {(0, 0): 1}
+    assert logger.removed_memory_snapshots == [1]
+    assert logger.removed_scheduler_metrics == [1]
+
+
+def test_get_replica_engine_idx_does_not_restore_existing_slot_implicitly():
+    logger = RecordingStatLogger()
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator._stat_logger = logger
+    orchestrator._stage_replica_to_engine_idx = {(0, 1): 4}
+
+    assert orchestrator._get_replica_engine_idx(0, 1) == 4
+    assert logger.registered_replicas == []
 
 
 def _parallel_sample_request(n: int) -> EngineCoreRequest:

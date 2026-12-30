@@ -295,6 +295,7 @@ class OmniPrometheusStatLogger(PrometheusStatLogger):
         self.vllm_config = vllm_config
         self.engine_indexes = list(stage_replica_map)
         self._omni_per_engine_labelvalues: dict[int, list[object]] = {}
+        self._detached_scheduler_metric_indexes: set[int] = set()
         # A head can start without local replicas. Initialize collectors on
         # its first join so every per-engine table has a binding template.
         if stage_replica_map:
@@ -307,6 +308,7 @@ class OmniPrometheusStatLogger(PrometheusStatLogger):
         if engine_idx in self._stage_replica_map:
             if self._stage_replica_map[engine_idx] != pair:
                 raise ValueError(f"Engine index {engine_idx} already belongs to another replica")
+            self._restore_scheduler_metrics(engine_idx)
             return
         self._stage_replica_map[engine_idx] = pair
         _ENGINE_INDEX_MAP[engine_idx] = pair
@@ -361,3 +363,52 @@ class OmniPrometheusStatLogger(PrometheusStatLogger):
             return
         self._stage_post_warmup_memory_allocated_family.remove(*labels)
         self._stage_post_warmup_memory_reserved_family.remove(*labels)
+
+    def _scheduler_gauge_maps(self) -> list[dict[int, Gauge]]:
+        maps: list[dict[int, Gauge]] = []
+        for attr in (
+            "gauge_scheduler_running",
+            "gauge_scheduler_waiting",
+            "gauge_kv_cache_usage",
+        ):
+            gauges = getattr(self, attr, None)
+            if isinstance(gauges, dict):
+                maps.append(gauges)
+        for attr in (
+            "gauge_waiting_by_reason",
+            "gauge_kv_fetch_by_stage",
+            "gauge_engine_sleep_state",
+        ):
+            grouped = getattr(self, attr, None)
+            if isinstance(grouped, dict):
+                maps.extend(gauges for gauges in grouped.values() if isinstance(gauges, dict))
+        return maps
+
+    def _restore_scheduler_metrics(self, engine_idx: int) -> None:
+        detached = getattr(self, "_detached_scheduler_metric_indexes", None)
+        if detached is None or engine_idx not in detached:
+            return
+        for gauges in self._scheduler_gauge_maps():
+            gauge = gauges.get(engine_idx)
+            if isinstance(gauge, _RelabelGauge):
+                gauges[engine_idx] = gauge._omni_parent.labels(*gauge._labelvalues)
+        awake_gauge = getattr(self, "gauge_engine_sleep_state", {}).get("awake", {}).get(engine_idx)
+        if isinstance(awake_gauge, _RelabelGauge):
+            awake_gauge.set(1)
+        detached.remove(engine_idx)
+
+    def remove_scheduler_metrics(self, *, engine_idx: int) -> None:
+        """Drop a detached replica's current gauges while preserving cumulative counters."""
+        if engine_idx not in self.per_engine_labelvalues:
+            return
+        detached = getattr(self, "_detached_scheduler_metric_indexes", None)
+        if detached is None:
+            detached = set()
+            self._detached_scheduler_metric_indexes = detached
+        if engine_idx in detached:
+            return
+        for gauges in self._scheduler_gauge_maps():
+            gauge = gauges.get(engine_idx)
+            if isinstance(gauge, _RelabelGauge) and gauge._labelvalues:
+                gauge._omni_parent.remove(*gauge._labelvalues)
+        detached.add(engine_idx)

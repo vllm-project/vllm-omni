@@ -13,7 +13,11 @@ import pytest
 from prometheus_client import REGISTRY, CollectorRegistry, generate_latest, multiprocess
 from vllm.config import ModelConfig, ObservabilityConfig, SpeculativeConfig, VllmConfig
 from vllm.v1.engine import EngineCoreOutputs
-from vllm.v1.metrics.loggers import PrometheusStatLogger
+from vllm.v1.metrics.loggers import (
+    WAITING_REASON_CAPACITY,
+    WAITING_REASON_DEFERRED,
+    PrometheusStatLogger,
+)
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.stats import IterationStats, SchedulerStats
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
@@ -588,6 +592,116 @@ class TestOmniPrometheusStatLogger:
         assert REGISTRY.get_sample_value(defs.STAGE_POST_WARMUP_MEMORY_ALLOCATED_BYTES, removed) == 17
         assert REGISTRY.get_sample_value(defs.STAGE_POST_WARMUP_MEMORY_RESERVED_BYTES, removed) == 19
         sl.remove_stage_post_warmup_memory(engine_idx=0)
+
+    def test_remove_scheduler_metrics_removes_detached_gauges_and_rejoins(self, stats_config):
+        sl = OmniPrometheusStatLogger(stats_config, {0: ("0", "0"), 1: ("0", "1")})
+        iteration = IterationStats()
+        iteration.num_generation_tokens = 7
+        scheduler_0 = SchedulerStats(
+            num_running_reqs=1,
+            num_waiting_reqs=2,
+            kv_cache_usage=0.25,
+        )
+        scheduler_1 = SchedulerStats(
+            num_running_reqs=3,
+            num_waiting_reqs=4,
+            kv_cache_usage=0.5,
+        )
+        sl.record(scheduler_0, iteration, engine_idx=0)
+        sl.record(scheduler_1, iteration, engine_idx=1)
+
+        removed = {"model_name": "test-model", "stage": "0", "replica": "0"}
+        retained = removed | {"replica": "1"}
+        for metric, value in (
+            ("vllm:num_requests_running", 1),
+            ("vllm:num_requests_waiting", 2),
+            ("vllm:kv_cache_usage_perc", 0.25),
+            ("vllm:num_requests_waiting_by_reason", 2),
+        ):
+            labels = removed
+            if metric == "vllm:num_requests_waiting_by_reason":
+                labels = removed | {"reason": WAITING_REASON_CAPACITY}
+            assert REGISTRY.get_sample_value(metric, labels) == value
+        assert (
+            REGISTRY.get_sample_value(
+                "vllm:num_requests_waiting_by_reason",
+                removed | {"reason": WAITING_REASON_DEFERRED},
+            )
+            == 0
+        )
+        for sleep_state, value in (
+            ("awake", 1),
+            ("weights_offloaded", 0),
+            ("discard_all", 0),
+        ):
+            assert REGISTRY.get_sample_value("vllm:engine_sleep_state", removed | {"sleep_state": sleep_state}) == value
+
+        sl.remove_scheduler_metrics(engine_idx=0)
+        sl.remove_scheduler_metrics(engine_idx=0)
+        sl.remove_scheduler_metrics(engine_idx=99)
+
+        for metric in (
+            "vllm:num_requests_running",
+            "vllm:num_requests_waiting",
+            "vllm:kv_cache_usage_perc",
+        ):
+            assert REGISTRY.get_sample_value(metric, removed) is None
+        for reason in (WAITING_REASON_CAPACITY, WAITING_REASON_DEFERRED):
+            assert (
+                REGISTRY.get_sample_value("vllm:num_requests_waiting_by_reason", removed | {"reason": reason}) is None
+            )
+        for sleep_state in ("awake", "weights_offloaded", "discard_all"):
+            assert REGISTRY.get_sample_value("vllm:engine_sleep_state", removed | {"sleep_state": sleep_state}) is None
+
+        assert REGISTRY.get_sample_value("vllm:num_requests_running", retained) == 3
+        assert REGISTRY.get_sample_value("vllm:num_requests_waiting", retained) == 4
+        assert REGISTRY.get_sample_value("vllm:kv_cache_usage_perc", retained) == 0.5
+        assert (
+            REGISTRY.get_sample_value(
+                "vllm:num_requests_waiting_by_reason",
+                retained | {"reason": WAITING_REASON_CAPACITY},
+            )
+            == 4
+        )
+        assert REGISTRY.get_sample_value("vllm:generation_tokens_total", removed) == 7
+        assert REGISTRY.get_sample_value("vllm:generation_tokens_total", retained) == 7
+
+        late_scheduler = SchedulerStats(
+            num_running_reqs=9,
+            num_waiting_reqs=9,
+            kv_cache_usage=0.9,
+        )
+        sl.record(late_scheduler, IterationStats(), engine_idx=0)
+        for metric in (
+            "vllm:num_requests_running",
+            "vllm:num_requests_waiting",
+            "vllm:kv_cache_usage_perc",
+        ):
+            assert REGISTRY.get_sample_value(metric, removed) is None
+        for sleep_state in ("awake", "weights_offloaded", "discard_all"):
+            assert REGISTRY.get_sample_value("vllm:engine_sleep_state", removed | {"sleep_state": sleep_state}) is None
+        assert REGISTRY.get_sample_value("vllm:generation_tokens_total", removed) == 7
+
+        sl.register_replica(0, "0", "0")
+        rejoined_scheduler = SchedulerStats(
+            num_running_reqs=2,
+            num_waiting_reqs=1,
+            kv_cache_usage=0.75,
+        )
+        sl.record(rejoined_scheduler, iteration, engine_idx=0)
+
+        assert REGISTRY.get_sample_value("vllm:num_requests_running", removed) == 2
+        assert REGISTRY.get_sample_value("vllm:num_requests_waiting", removed) == 1
+        assert REGISTRY.get_sample_value("vllm:kv_cache_usage_perc", removed) == 0.75
+        assert (
+            REGISTRY.get_sample_value(
+                "vllm:num_requests_waiting_by_reason",
+                removed | {"reason": WAITING_REASON_CAPACITY},
+            )
+            == 1
+        )
+        assert REGISTRY.get_sample_value("vllm:engine_sleep_state", removed | {"sleep_state": "awake"}) == 1
+        assert REGISTRY.get_sample_value("vllm:generation_tokens_total", removed) == 14
 
 
 # ---------------------------------------------------------------------------
