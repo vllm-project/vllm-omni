@@ -66,6 +66,13 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._pending_chunk_error_outputs: list[tuple[int, EngineCoreOutput]] = []
         self._init_generation_coalescing(self._get_scheduler_extra_config())
 
+    def reset_prefix_cache(self, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
+        if reset_running_requests and any(
+            req.status != RequestStatus.RUNNING or req.num_in_flight_tokens > 0 for req in self.running
+        ):
+            return False
+        return super().reset_prefix_cache(reset_running_requests, reset_connector)
+
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
         """Initialize generation-specific batch and express scheduling policy."""
         super()._init_generation_coalescing(extra)

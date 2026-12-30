@@ -25,7 +25,9 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_omni.core.sched import omni_ar_scheduler
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.core.sched.preemption_reserve import PreemptionReserve
+from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -45,6 +47,7 @@ def _scheduler(
     async_scheduling=None,
     model_overrides=None,
     additional_config=None,
+    generation=False,
 ):
     config = VllmConfig(additional_config=additional_config or {})
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
@@ -94,6 +97,9 @@ def _scheduler(
         ],
     )
     scheduler_cls = omni_ar_scheduler.OmniARAsyncScheduler if async_scheduling else OmniARScheduler
+    if generation:
+        kv_config.kv_cache_groups = []
+        scheduler_cls = OmniGenerationScheduler
     scheduler = scheduler_cls(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
     if requires_kv_delivery:
         connector = Mock(spec=KVConnectorBase_V1)
@@ -119,6 +125,71 @@ def _output(request=None):
         prompt_logprobs_dict={},
         pooler_output=[],
     )
+
+
+@pytest.mark.parametrize("window", ["waiting", "in_flight"])
+def test_generation_reset_preserves_audio_until_delivery(window):
+    scheduler = _scheduler(
+        generation=True,
+        mode="allow",
+        async_scheduling=False,
+        model_overrides=dict(
+            stage_id=2,
+            async_chunk=True,
+            retains_state_across_chunks=True,
+            supports_native_mrv2_data_plane=True,
+            stage_connector_config={"extra": {"role": "receiver"}},
+        ),
+    )
+    request = Request("speech", [0], SamplingParams(max_tokens=32), None)
+    request.external_req_id = "speech"
+    scheduler.add_request(request)
+
+    def produce(size, terminal):
+        scheduler.enqueue_omni_connector_output(
+            OmniConnectorOutput(
+                chunk_ready_req_ids={"speech"},
+                request_metadata={
+                    "speech": SchedulingMetadataUpdate(prompt_token_ids=(1,) * size, input_terminal=terminal)
+                },
+                chunk_finished_req_ids={"speech"} if terminal else set(),
+            )
+        )
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"speech": size}
+        output = OmniModelRunnerOutput(
+            req_ids=["speech"],
+            sampled_token_ids=[[]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+            multimodal_outputs=[{"audio": [size]}],
+        )
+        return step, output
+
+    first, output = produce(8, False)
+    [row] = scheduler.update_from_output(first, output)[0].outputs
+    assert row.multimodal_output == {"audio": [8]}
+    idle = scheduler.schedule()
+    assert not idle.num_scheduled_tokens
+    scheduler.update_from_output(idle, _output())
+    assert request.status == RequestStatus.WAITING_FOR_CHUNK
+    if window == "waiting":
+        assert not scheduler.reset_prefix_cache(reset_running_requests=True)
+        assert scheduler.running == [request]
+
+    last, output = produce(9, True)
+    assert request.status == RequestStatus.RUNNING
+    assert request.num_in_flight_tokens == 9
+    assert scheduler.reset_prefix_cache()
+    if window == "in_flight":
+        assert not scheduler.reset_prefix_cache(reset_running_requests=True, reset_connector=True)
+    [row] = scheduler.update_from_output(last, output)[0].outputs
+    assert row.request_id == "speech"
+    assert row.multimodal_output == {"audio": [9]}
+    assert row.finish_reason == FinishReason.STOP
+    assert not scheduler.requests
+    assert scheduler.reset_prefix_cache(reset_running_requests=True, reset_connector=True)
 
 
 def _prefill(scheduler, prompt_len=16):
