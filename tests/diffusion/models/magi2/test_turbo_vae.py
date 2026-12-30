@@ -89,6 +89,7 @@ def test_turbo_norm_missing_mindiesd_api(monkeypatch, package):
     pytest.importorskip("torch_npu")
     from vllm_omni.diffusion.models.magi2.layers.npu import turbo_vae_norm
 
+    monkeypatch.setattr(turbo_vae_norm, "is_a5", lambda device: True)
     monkeypatch.setitem(sys.modules, "mindiesd", package)
     assert turbo_vae_norm.try_rmsnorm_activation(torch.ones(1), 1e-8, None) is None
 
@@ -102,7 +103,12 @@ def test_turbo_norm_mindiesd_dispatch(monkeypatch, activation, name):
     op = Mock()
     monkeypatch.setattr(sd, "channel_rms_norm_act", op, raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", sd)
-    x = torch.ones(1, 64, 1, 1, 1)
+    x = torch.ones(1, 512, 2, 8, 16, dtype=torch.bfloat16)
+    monkeypatch.setattr(turbo_vae_norm, "is_a5", lambda device: False)
+    assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, activation) is None
+    op.assert_not_called()
+
+    monkeypatch.setattr(turbo_vae_norm, "is_a5", lambda device: True)
     assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, nn.GELU()) is None
     op.assert_not_called()
     assert turbo_vae_norm.try_rmsnorm_activation(x, 1e-8, activation) is op.return_value
