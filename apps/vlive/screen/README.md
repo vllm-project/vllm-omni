@@ -78,11 +78,16 @@ scaled down to at most 960 pixels on its longer edge. The page encodes frames
 asynchronously and caps each JPEG at 28 KiB, or 14 KiB when acknowledgements
 lag. Late frames can be skipped. Small text and brief changes may be missed.
 
-The player adapts its initial screen-share buffer to recent input processing
-acknowledgements, up to 1.5 seconds. A large upload backlog suppresses this
-extra reserve. A relay can also suggest a bounded initial delay through
+A local WebSocket can drain while the next network hop is still busy. The
+page tracks completed model units as well as browser queue size. Processing
+acknowledgements include server time, so they measure end-to-end variation.
+The player uses that variation to adjust the initial screen-share buffer up
+to 1.5 seconds. When more than three seconds of microphone data are still
+outstanding, the player skips that extra reserve. A relay can also suggest
+a bounded initial delay through
 `vlive_buffer_ms` on an audio delta. Refill events appear in the session log.
-Only the optional interruption mode treats speech onset as a local stop.
+The server can report speech onset from microphone levels even with turn
+detection off. Only the optional interruption mode treats it as a local stop.
 Long stalls or sustained bandwidth deficits can still cause gaps. The speaker uses the
 returned sample rate and acknowledges playback per item. Network delays
 can cause gaps. If the model ends a session at its context limit, start a

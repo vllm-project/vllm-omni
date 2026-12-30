@@ -3,7 +3,6 @@
 
 import { RATE, configure, endpoint, InputClock, Playback, MediaBudget, probeLink } from './transport.mjs';
 
-// Direct PCM is an explicit, read-only choice for the static example only.
 const direct = new URLSearchParams(location.search).get('transport') === 'direct';
 let route = null;
 
@@ -97,8 +96,6 @@ function validFrame(s, ticket, track) {
     !track.muted && !video.hidden && video.readyState >= 2;
 }
 
-// Encode away from the PCM send path. Never wait for a late frame or carry
-// a screenshot across a share change, stop, mute event or call boundary.
 async function prepareFrame(s) {
   const track = video.srcObject?.getVideoTracks()[0];
   const ticket = selection;

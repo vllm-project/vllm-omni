@@ -3,7 +3,6 @@
 
 export const RATE = 16000;
 export const PACKET = RATE / 5;
-// Bound high-jitter playback to one and a half model units.
 const MAX_SCREEN_BUFFER_MS = 1500;
 
 export function endpoint(model, relay = false) {
@@ -67,7 +66,6 @@ export class Playback {
   }
 
   speechStarted(enabled, response) {
-    // An RMS onset can be reported even with turn_detection:null.
     if (enabled) this.interrupt(response);
   }
 
@@ -138,8 +136,6 @@ export class Playback {
   }
 }
 
-// A single upstream carries both PCM and video. The loopback WebSocket's own
-// queue can stay empty while SSH is backlogged. Track completed model units too.
 export class MediaBudget {
   lastAck = 0;
   count = 0;
@@ -161,14 +157,9 @@ export class MediaBudget {
     if (this.count - index >= 6) this.until = this.count + 20;
   }
   reserve() {
-    // These delays include processing time. Their variation estimates jitter
-    // across the full round trip, not the network RTT alone.
-    // If more than three seconds of input are still outstanding, use the
-    // relay's own hint. Adding another full unit would compound the backlog.
     if (this.count - this.lastAck > 15) return 0;
     if (this.delays.length < 3) return 950;
     const spread = Math.max(...this.delays) - Math.min(...this.delays);
-    // Protect against a late unit beyond the small variation in listen ACKs.
     return Math.min(MAX_SCREEN_BUFFER_MS, 760 + 2.5 * spread);
   }
 

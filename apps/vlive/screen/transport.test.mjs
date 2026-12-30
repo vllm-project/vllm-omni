@@ -241,7 +241,6 @@ test('a late audio unit can be absorbed without losing samples or acknowledging 
     budget.processed(index + 1, index * 1000 + lag);
   }
 
-  // An initial split, followed by one-second audio units and a delayed fifth block.
   const arrivals = [0, 360, 1370, 2060, 4360, 4660];
   const durations = [520, 480, 1000, 1000, 1000, 1000];
   for (const [i, ms] of arrivals.entries()) {
