@@ -985,7 +985,6 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/native_rejection_sampler.py
     - docker/Dockerfile.npu.ci
     - docker/check_npu_vllm.py
-    - docker/install_npu_vllm.sh
     - requirements/npu.txt
     - requirements/npu-test.txt
     - .buildkite/npu/scripts/build-npu-image.sh
@@ -994,7 +993,6 @@ source_file_dependencies:
     - docker/Dockerfile.npu
     - docker/Dockerfile.npu.ci
     - docker/check_npu_vllm.py
-    - docker/install_npu_vllm.sh
     - requirements/npu.txt
     - requirements/npu-test.txt
     - vllm_omni/diffusion/attention/parallel/
