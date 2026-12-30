@@ -237,6 +237,26 @@ async def test_gr00t_single_observation(transport, rows, mocker, tmp_path):
     np.testing.assert_array_equal(item["actions"]["arm"], [[0.5]])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [["pick"], [[]], [["pick", "place"]], [[1]]])
+async def test_gr00t_rejects_malformed_language_before_dispatch(language, mocker, tmp_path):
+    engine = get_async_omni_instance()
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(
+        model=str(tmp_path), model_class_name="Gr00tN1d7Pipeline"
+    )
+    engine.generate = mocker.Mock(side_effect=AssertionError("invalid input executed"))
+    obs = {
+        "video": {"front": [[[[[0, 127, 255]]]]]},
+        "state": {"eef": [[[0.25]]]},
+        "language": {"instruction": language},
+    }
+    async with _policy_client(engine) as client:
+        response = await client.post("/v1/realtime/batch_step", json={"items": [{"robot_obs": obs}]})
+    assert response.status_code == 400
+    assert "language" in response.text
+    engine.generate.assert_not_called()
+
+
 def test_preprocessed_row_ids_match_the_batch():
     from vllm_omni.diffusion.models.pi.pi05.pipeline_pi05 import Pi05Pipeline
 
@@ -302,6 +322,45 @@ async def test_cosmos_policy_depends_on_loaded_checkpoint(model, distilled, acti
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True])
+async def test_cosmos_batch_step_preserves_policy_inputs(batched, mocker, tmp_path):
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    actions = np.arange(6, dtype=np.float32).reshape(2, 3)
+
+    async def outputs(*args):
+        yield OmniRequestOutput.from_diffusion("rollout", images=[], multimodal_output={"actions": actions})
+
+    submit = mocker.AsyncMock()
+    engine = get_async_omni_instance(fake_add_request=submit)
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(
+        model=str(tmp_path), model_class_name="Cosmos3OmniDiffusersPipeline"
+    )
+    engine.get_policy_rollout_spec = mocker.AsyncMock(return_value={})
+    engine._process_orchestrator_results = outputs
+    defaults = OmniDiffusionSamplingParams(num_inference_steps=7, extra_args={"format_prompt_as_json": True})
+    engine.default_sampling_params_list = [defaults]
+    obs = {"prompt": "pick up the cup"}
+    body = {"items": [{"item_id": "left", "robot_obs": obs}], "batched_response": batched}
+    async with _policy_client(engine) as client:
+        response = await client.post("/v1/realtime/batch_step", json=body)
+    assert response.status_code == 200, response.text
+    submit.assert_awaited_once()
+    request = submit.await_args.kwargs
+    params = request["sampling_params_list"][0]
+    assert params.num_inference_steps == 7
+    assert params.extra_args["format_prompt_as_json"] is True
+    assert params.extra_args["robot_obs"] == obs
+    assert request["prompt"]["prompt"] == obs["prompt"]
+    assert defaults.extra_args == {"format_prompt_as_json": True}
+    if batched:
+        assert response.json()["item_ids"] == ["left"]
+        assert response.json()["actions"] == [actions.tolist()]
+    else:
+        assert response.json()["items"][0]["actions"] == actions.tolist()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("key", "bad"),
     [
@@ -320,6 +379,8 @@ async def test_cosmos_policy_depends_on_loaded_checkpoint(model, distilled, acti
         ("step_noises", [[[[0.0]]]]),
         ("sigmas", [-0.1, 0.0]),
         ("sigmas", [0.0, float("nan")]),
+        ("sigmas", [0.0, 1e20]),
+        ("sigmas", [[1e20, 0.0]]),
         ("sigmas", [[0.0]]),
     ],
 )

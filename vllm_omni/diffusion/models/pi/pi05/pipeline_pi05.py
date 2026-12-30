@@ -135,6 +135,9 @@ def _validate_policy_inputs(params: OmniDiffusionSamplingParams, spec: dict) -> 
         sigmas = tensor("sigmas", data["sigmas"], (steps,), (batch, steps))
         if (sigmas < 0).any():
             raise ValueError("sigmas must be nonnegative")
+        with np.errstate(over="ignore"):
+            if not np.isfinite(np.square(sigmas, dtype=np.float32)).all():
+                raise ValueError("sigmas must have finite squares in float32")
     return batch
 
 
@@ -278,9 +281,7 @@ class Pi05Pipeline(nn.Module):
         weight_list = list(weights)
         if not weight_list:
             return None
-        filled = self.model.load_weights(
-            weight_list, strict=False, allowed_keys=self._checkpoint_keys, from_actor=True
-        )
+        filled = self.model.load_weights(weight_list, strict=False, allowed_keys=self._checkpoint_keys, from_actor=True)
         return {f"model.{k}" for k in filled}
 
     # ------------------------------------------------------------------

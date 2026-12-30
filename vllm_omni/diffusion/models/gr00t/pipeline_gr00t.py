@@ -58,12 +58,14 @@ def _validate_policy_inputs(params: OmniDiffusionSamplingParams, spec: dict) -> 
                 values[key] = array.astype(np.uint8, copy=False)
     if "language" in obs:
         language = obs["language"]
-        if (
-            not isinstance(language, dict)
-            or not language
-            or any(not isinstance(v, list) or len(v) != 1 for v in language.values())
-        ):
-            raise ValueError("GR00T expects a single observation in language")
+        if not isinstance(language, dict) or not language:
+            raise ValueError("GR00T requires a nonempty language mapping")
+        for value in language.values():
+            match value:
+                case [[str()]]:
+                    continue
+                case _:
+                    raise ValueError("GR00T expects a single instruction as [[text]] in each language field")
     elif not isinstance(obs.get("prompt"), str):
         raise ValueError("GR00T requires language or a prompt")
     return 1

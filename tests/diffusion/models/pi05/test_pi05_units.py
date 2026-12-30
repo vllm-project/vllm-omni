@@ -1282,6 +1282,30 @@ def test_request_denoising_steps_must_be_a_positive_integer(bad):
 
 
 @torch.inference_mode()
+def test_ode_trace_preserves_euler_actions_and_rng(tiny_model, monkeypatch):
+    monkeypatch.setattr(tiny_model, "_prepare_prefix_and_noise", lambda *a, noise, **kw: (noise, None, None))
+    monkeypatch.setattr(tiny_model, "denoise_step", lambda **kw: torch.full_like(kw["x_t"], 0.1))
+    initial = torch.full((1, 4, 8), 0.4)
+    generator = torch.Generator().manual_seed(17)
+    inputs = dict(
+        images=[],
+        image_masks=[],
+        lang_tokens=torch.zeros(1, 2, dtype=torch.long),
+        lang_masks=torch.ones(1, 2, dtype=torch.bool),
+        noise=initial,
+        num_steps=2,
+        generator=generator,
+    )
+    expected = tiny_model.sample_actions(**inputs)
+    state = generator.get_state()
+    actions, chain, logp = tiny_model.sample_actions_with_trace(**inputs)
+    assert torch.equal(actions, expected)
+    assert torch.equal(chain, torch.stack([initial, initial - 0.05, expected], dim=1))
+    assert torch.equal(logp, torch.zeros_like(chain[:, 1:]))
+    assert torch.equal(generator.get_state(), state)
+
+
+@torch.inference_mode()
 def test_training_trace_keeps_ode_and_sde_rows_separate(tiny_model, monkeypatch):
     monkeypatch.setattr(tiny_model, "denoise_step", lambda **kw: torch.ones_like(kw["x_t"]))
     initial = torch.full((2, 4, 8), 2.0)

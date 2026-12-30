@@ -18,10 +18,12 @@ from fastapi.responses import JSONResponse, Response
 from vllm_omni.diffusion.request import PolicyRolloutInputs
 from vllm_omni.diffusion.utils.pipeline_utils import resolve_pipeline_cls
 from vllm_omni.entrypoints.client_request_state import PolicyVersionBinding
-from vllm_omni.errors import PolicyRolloutSpecError, WeightUpdateConflictError, WeightUpdateUnavailableError
-from vllm_omni.inputs.data import (
-    OmniDiffusionSamplingParams,
+from vllm_omni.entrypoints.openai.stage_params import (
+    get_default_sampling_params_list,
+    resolve_diffusion_sampling_params,
 )
+from vllm_omni.errors import PolicyRolloutSpecError, WeightUpdateConflictError, WeightUpdateUnavailableError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
 
 router = APIRouter()
 
@@ -160,7 +162,9 @@ async def _decode_batch_body(request: Request) -> tuple[dict[str, Any], bool]:
     return body, use_msgpack_resp
 
 
-def _build_sampling_params(body: dict[str, Any], policy: _Policy) -> tuple[OmniDiffusionSamplingParams, list[str]]:
+def _build_sampling_params(
+    body: dict[str, Any], policy: _Policy, defaults: list[OmniSamplingParams] | None = None
+) -> tuple[OmniDiffusionSamplingParams, list[str]]:
     inputs = policy.inputs
     extra_args: dict[str, Any] = {"return_trajectory_latents": bool(body.get("return_trajectory_latents", False))}
     item_ids: list[str] = []
@@ -183,12 +187,12 @@ def _build_sampling_params(body: dict[str, Any], policy: _Policy) -> tuple[OmniD
             detail="batch_step requires either 'preprocessed_inputs' or non-empty 'items'.",
         )
 
-    sp_kwargs: dict[str, Any] = {"extra_args": extra_args}
+    params = resolve_diffusion_sampling_params(defaults or [])
+    params.extra_args = {**(params.extra_args or {}), **extra_args}
     if body.get("num_inference_steps") is not None:
-        sp_kwargs["num_inference_steps"] = body["num_inference_steps"]
+        params.num_inference_steps = body["num_inference_steps"]
     if body.get("seed") is not None:
-        sp_kwargs["seed"] = int(body["seed"])
-    params = OmniDiffusionSamplingParams(**sp_kwargs)
+        params.seed = int(body["seed"])
     batch = inputs.validate(params, policy.spec) if inputs.validate else len(item_ids)
     if "preprocessed_inputs" in extra_args:
         raw_ids = body.get("item_ids")
@@ -237,6 +241,8 @@ def _format_batch_response(
         "status": "ok",
     }
     if batched_response:
+        if len(item_ids) == 1 and getattr(actions, "ndim", None) == 2:
+            actions = actions[None, ...]
         base.update({"item_ids": item_ids, "actions": actions})
         if model_actions is not None:
             base["model_actions"] = model_actions
@@ -302,15 +308,17 @@ async def realtime_batch_step(request: Request):
 
     request_id = str(body.get("request_id") or f"batch-step-{uuid.uuid4().hex}")
     try:
-        sampling_params, item_ids = _build_sampling_params(body, policy)
+        sampling_params, item_ids = _build_sampling_params(body, policy, get_default_sampling_params_list(engine))
     except (ValueError, TypeError, OverflowError) as err:
         raise HTTPException(400, str(err)) from err
     num_stages = len(getattr(engine, "stage_list", [None])) or 1
+    obs = sampling_params.extra_args.get("robot_obs")
+    prompt = obs.get("prompt", "") if isinstance(obs, dict) else ""
 
     result = None
     try:
         async for output in engine.generate(
-            prompt={"prompt": ""},
+            prompt={"prompt": prompt},
             request_id=request_id,
             sampling_params_list=[sampling_params] * num_stages,
             policy_version=binding,

@@ -229,6 +229,16 @@ pytest tests/diffusion/lora/test_merged_lora_graph.py -m core_model
 denoising states and transition log probabilities remain FP32. Set the top-level
 `dtype: float32` for full-precision inference.
 
+For BF16 same-chain log-probability replay, set `pytorch_numerics=True` on the RLinf
+actor and match the SigLIP attention backend and batch width on both sides.
+In the π0.5 stage's `model_config`, choose the switch that matches the **actor's**
+`torch_compile` setting, independently of server compilation:
+
+- Eager actor: `rlinf_eager_replay: true`.
+- Compiled actor: `rlinf_compiled_replay: true`.
+
+Both switches default to `false` and are mutually exclusive.
+
 On a server running π0.5, check `GET /v1/rl/capabilities` for `raw_batch` (multiple raw observations), `train_trace`,
 `weight_reload`, and the current `weight_version`. Pass the version expected
 by the trainer to `POST /v1/realtime/batch_step`. This JSON example uses

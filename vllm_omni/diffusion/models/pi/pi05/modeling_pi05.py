@@ -519,23 +519,17 @@ class Pi05ForActionPrediction(nn.Module):
         generator: torch.Generator | list[torch.Generator] | None = None,
     ) -> torch.Tensor:
         """Generate an action chunk via iterative flow-matching Euler denoising (t=1 -> 0)."""
-        if num_steps is None:
-            num_steps = self.num_inference_steps
-        bsize = lang_tokens.shape[0]
-        device = lang_tokens.device
-        x_t, prefix_pad_masks, past_key_values = self._prepare_prefix_and_noise(
-            images, image_masks, lang_tokens, lang_masks, noise=noise, generator=generator
+        actions, _, _ = self.sample_actions_with_trace(
+            images,
+            image_masks,
+            lang_tokens,
+            lang_masks,
+            noise=noise,
+            num_steps=num_steps,
+            generator=generator,
+            return_trace=False,
         )
-        for t, dt in flow_matching.make_euler_schedule(num_steps):
-            time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
-            v_t = self.denoise_step(
-                prefix_pad_masks=prefix_pad_masks,
-                past_key_values=past_key_values,
-                x_t=x_t,
-                timestep=time_tensor,
-            )
-            x_t = flow_matching.euler_step(x_t, v_t, dt)
-        return x_t
+        return actions
 
     @torch.no_grad()
     def sample_actions_with_trace(
@@ -562,11 +556,27 @@ class Pi05ForActionPrediction(nn.Module):
         )
 
         if sigmas is None:
-            sigmas_t = torch.zeros((bsize, num_steps), dtype=torch.float32, device=device)
-        else:
-            sigmas_t = sigmas.to(device=device, dtype=torch.float32)
-            if sigmas_t.ndim == 1:
-                sigmas_t = sigmas_t.unsqueeze(0).expand(bsize, -1)
+            # Recording an ODE trace must not change Euler rounding or consume step noise.
+            states = [x_t] if return_trace else []
+            for t, dt in flow_matching.make_euler_schedule(num_steps):
+                time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
+                v_t = self.denoise_step(
+                    prefix_pad_masks=prefix_pad_masks,
+                    past_key_values=past_key_values,
+                    x_t=x_t,
+                    timestep=time_tensor,
+                )
+                x_t = flow_matching.euler_step(x_t, v_t, dt)
+                if return_trace:
+                    states.append(x_t)
+            if not return_trace:
+                return x_t, None, None
+            chain = torch.stack(states, dim=1)
+            return x_t, chain, torch.zeros_like(chain[:, 1:])
+
+        sigmas_t = sigmas.to(device=device, dtype=torch.float32)
+        if sigmas_t.ndim == 1:
+            sigmas_t = sigmas_t.unsqueeze(0).expand(bsize, -1)
 
         timesteps = torch.cat(
             [
