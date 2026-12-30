@@ -317,6 +317,8 @@ class _NativeServer(_ScriptedServer):
             return
         decision = self.act(self, frames[0]) or "listen"
         receipt = {"audio_end_us": self.audio_us, "decision": decision}
+        if decision == "delegate":
+            receipt["call_id"] = f"cr{self.responses}"
         if not message.get("audio"):
             receipt |= {"modality": "vision", "request_event_id": message["event_id"]}
         self.emit("input_audio_buffer.unit_done", **receipt)
@@ -447,6 +449,48 @@ def test_native_paths_hit_every_target_and_name_the_frame(path, act, frame_mode,
     if path == "sage":
         outputs = [m["item"]["output"] for m in server.sent if m["type"] == "conversation.item.create"]
         assert set(outputs) == {"ok"}
+
+
+@pytest.mark.parametrize("held_speech", [False, True], ids=["silence-then-repeat", "held-speech"])
+async def test_sage_matches_clicks_to_frames_by_published_call_id(held_speech, monkeypatch):
+    world = World(Episode(7))
+    path = paths.SagePath(PathOptions(url="ws://test", model="m", frame_mode="standalone"), world)
+    replies = []
+
+    async def send(message):
+        if message["type"] == "conversation.item.create":
+            replies.append(message["item"]["call_id"])
+
+    monkeypatch.setattr(path.client, "send", send)
+    for end_us in (200_000, 400_000):
+        await path.send_input(bytes(6400), end_us=end_us, frame=True)
+
+    async def publish(call_id, query):
+        item = {
+            "type": "function_call",
+            "name": "delegate",
+            "call_id": call_id,
+            "arguments": json.dumps({"query": query}),
+        }
+        await path.on_event(paths.DuplexEvent({"type": "response.output_item.done", "item": item}))
+
+    receipt = {"type": "input_audio_buffer.unit_done", "decision": "delegate", "modality": "vision"}
+    first = dict(receipt, request_event_id="frame-1")
+    await publish("A", "click(20, 30)")
+    if held_speech:
+        await publish("B", "click(40, 50)")
+        await path.on_event(paths.DuplexEvent({"type": "input_audio_buffer.unit_done", "decision": "speak"}))
+        await path.on_event(paths.DuplexEvent(dict(first, call_id="A")))
+    else:
+        await path.on_event(paths.DuplexEvent({"type": "duplex.function_call.suppressed", "blocked_by_call_id": "A"}))
+        await path.on_event(paths.DuplexEvent(first))
+        await publish("B", "click(40, 50)")
+    await path.on_event(paths.DuplexEvent(dict(receipt, request_event_id="frame-2", call_id="B")))
+
+    clicks = [row for row in world.trace if row["kind"] == "click"]
+    assert replies == ["A", "B"]
+    assert len(clicks) == 2
+    assert [row.get("unit_frame") for row in clicks] == ["frame-1" if held_speech else None, "frame-2"]
 
 
 @pytest.mark.parametrize("frame_mode", ["paired", "standalone"])

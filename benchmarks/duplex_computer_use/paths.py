@@ -166,7 +166,8 @@ class DuplexPath:
         self._audio_bytes: dict[str, int] = {}
         self._frames: dict[object, dict[str, object]] = {}
         self._consumed: dict[str, object] | None = None
-        self._unattributed: dict[str, list[dict[str, object]]] = {"speak": [], "delegate": []}
+        self._pending_text_clicks: list[dict[str, object]] = []
+        self._delegate_clicks: dict[str, dict[str, object]] = {}
 
     def session_config(self) -> SessionConfig:
         return SessionConfig(
@@ -330,26 +331,26 @@ class DuplexPath:
             self.world.note("unusable_action", text=text)
 
     def on_text_click(self, point: tuple[float, float]) -> None:
-        self._unattributed["speak"].append(self.world.click(point, "text"))
+        self._pending_text_clicks.append(self.world.click(point, "text"))
 
     def _on_receipt(self, receipt: Mapping[str, object]) -> None:
-        """Tie clicks to the newest frame the model had finished when their unit completed.
-
-        A unit's text and calls are sent before its receipt, so a click belongs
-        to the next receipt with its kind of decision. A unit makes at most one
-        call, but its text can hold several clicks.
-        """
+        """Track frames in input order, even for units that published no call."""
         key = receipt.get("request_event_id") if receipt.get("modality") == "vision" else receipt.get("audio_end_us")
         self._consumed = self._frames.get(key, self._consumed)
-        waiting = self._unattributed.get(str(receipt.get("decision")))
-        if not waiting:
+        decision = receipt.get("decision")
+        call_id = receipt.get("call_id")
+        if decision == "speak":
+            waiting, self._pending_text_clicks = self._pending_text_clicks, []
+        elif decision == "delegate" and isinstance(call_id, str):
+            pending = self._delegate_clicks.pop(call_id, None)
+            waiting = [pending] if pending is not None else []
+        else:
             return
         for click in waiting:
             if self._consumed is not None and self._consumed["at_s"] <= click["at_s"]:
                 click["unit_frame"] = self._consumed["id"]
                 click["unit_frame_layout"] = self._consumed["layout"]
                 click["unit_frame_age_s"] = click["at_s"] - self._consumed["at_s"]
-        waiting.clear()
 
 
 class SagePath(DuplexPath):
@@ -386,7 +387,9 @@ class SagePath(DuplexPath):
             decoded = None
         query = decoded.get("query") if isinstance(decoded, dict) else None
         click = self.on_delegate(str(query or ""))
-        self._unattributed["delegate"] = [click] if click is not None else []
+        call_id = call.get("call_id")
+        if click is not None and self.options.unit_receipts and isinstance(call_id, str) and call_id:
+            self._delegate_clicks[call_id] = click
         await self._answer(call)
 
     def on_text_click(self, point: tuple[float, float]) -> None:

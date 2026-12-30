@@ -105,12 +105,15 @@ fails. The command exits with status 1 if any scored trial fails.
 
 With unit receipts the client can name the last frame the model had finished in the unit that clicked. A receipt shows
 that the unit finished, not that this frame caused the click. If a click spans two units, it gets the later frame.
-The client leaves a click's frame unknown if the matching receipt would point to a frame captured after the click,
-or if Sage delegates again before the previous delegate's receipt arrives.
+The client leaves a click's frame unknown if the frame was captured after the click. Sage can publish several
+calls before their receipts arrive. Only a `delegate` receipt with the same `call_id` can identify a click's frame.
+A suppressed repeat still advances the frame history. It has no ID, so it cannot claim another call's click.
+Calls without a matching receipt, including calls on older servers that omit the ID, keep an unknown frame.
 
 | Path | Frame of a click |
 | --- | --- |
-| `minicpmo`, `sage` | from the `speak` or `delegate` receipt that follows the click |
+| `minicpmo` | from the next `speak` receipt after the click |
+| `sage` | from the `delegate` receipt matching the published call ID |
 | `sage-planner` | the screenshot in the planner's request |
 | `native-tools` | unknown until a served model shows which receipt a call belongs to; the receipts are in the trace |
 | `qwen-vad` | unknown, the model has no unit receipts |
