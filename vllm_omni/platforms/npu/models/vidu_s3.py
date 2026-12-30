@@ -106,7 +106,7 @@ def try_rms_norm_affine(
     selector: Tensor | None = None,
     round_norm: bool = False,
     mlp_scale: Tensor | None = None,
-):
+) -> Tensor | tuple[Tensor, Tensor] | None:
     """Return None to preserve the original implementation outside the validated A2 layouts."""
     if not _is_910b(x.device) or not _has_ascend_triton():
         return None
