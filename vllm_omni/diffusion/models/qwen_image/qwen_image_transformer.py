@@ -837,6 +837,7 @@ class QwenImageCrossAttention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         reference_eager: bool = False,
+        reference_layered: bool = False,
     ) -> None:
         super().__init__()
         assert dim % num_heads == 0
@@ -901,11 +902,8 @@ class QwenImageCrossAttention(nn.Module):
             num_kv_heads=self.kv_num_heads,
         )
         self.rope = RotaryEmbedding(is_neox_style=False)
-        # TORCH_SDPA is the existing conservative correctness reference. Do not
-        # change the selected attention backend or compiled/FA arithmetic.
         self.reference_precision = bool(
-            reference_eager
-            and current_omni_platform.is_cuda()
+            (reference_layered or (reference_eager and current_omni_platform.is_cuda()))
             and self.attn.attn_backend is not None
             and self.attn.attn_backend.get_name() == "SDPA"
         )
@@ -1138,6 +1136,7 @@ class QwenImageTransformerBlock(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         reference_eager: bool = False,
+        reference_layered: bool = False,
     ):
         super().__init__()
 
@@ -1161,6 +1160,7 @@ class QwenImageTransformerBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             reference_eager=reference_eager,
+            reference_layered=reference_layered,
         )
         self.reference_precision = self.attn.reference_precision
         norm_cls = _ReferenceAdaLayerNorm if self.reference_precision else AdaLayerNorm
@@ -1507,6 +1507,19 @@ class QwenImageTransformer2DModel(CachedTransformer):
             prefix="txt_in",
         )
 
+        reference_layered = False
+        if (
+            use_layer3d_rope
+            and od_config.dtype == torch.bfloat16
+            and quant_config is None
+            and current_omni_platform.is_rocm()
+            and od_config.diffusion_attention_config.strategy is None
+            and (od_config.enforce_eager or od_config.diffusion_compile_granularity == "regional")
+        ):
+            from vllm.platforms.rocm import on_mi3xx
+
+            reference_layered = on_mi3xx()
+
         self.transformer_blocks = nn.ModuleList(
             [
                 QwenImageTransformerBlock(
@@ -1517,12 +1530,18 @@ class QwenImageTransformer2DModel(CachedTransformer):
                     quant_config=quant_config,
                     prefix=f"transformer_blocks.{i}",
                     reference_eager=od_config.enforce_eager and od_config.dtype == torch.bfloat16,
+                    reference_layered=reference_layered,
                 )
                 for i in range(num_layers)
             ]
         )
 
         self.reference_precision = any(block.reference_precision for block in self.transformer_blocks)
+        if reference_layered and self.reference_precision:
+            self._repeated_blocks = []
+            logger.info_once(
+                "Qwen-Image-Layered on MI3xx uses eager BF16 SDPA with separate text and image FP32 complex RoPE."
+            )
         norm_cls = DiffusersRMSNorm if self.reference_precision else nn.RMSNorm
         self.txt_norm = norm_cls(joint_attention_dim, eps=1e-6)
         # Diffusers constructs these complex tables on CPU before moving them;

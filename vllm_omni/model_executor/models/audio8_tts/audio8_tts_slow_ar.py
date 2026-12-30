@@ -144,8 +144,6 @@ def _remap_audio8_tts_weights(
 class Audio8TTSSlowARForConditionalGeneration(nn.Module):
     """Stage 0: text -> semantic tokens + residual codec codes."""
 
-    prefer_model_sampler = True
-
     # Flipped by OmniModelState when current-step MTP is active. Kept for that
     # runtime flag only: make_omni_output always publishes the retained
     # codes.audio/codec_frame_valid rows that post_sample fills.
@@ -445,7 +443,7 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
 
         compact = self._compact_semantic_logits(processed)
         rows = expanded_idx_mapping.long()
-        top_k, top_p, _ = states.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np, compact.shape[-1])
+        top_k, top_p = states.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
         top_k = -1 if top_k is None else top_k
         top_p = 1.0 if top_p is None else top_p
         temperatures = states.temperature.gpu

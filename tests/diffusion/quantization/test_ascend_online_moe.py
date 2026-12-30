@@ -7,8 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 
 from tests.helpers.mark import hardware_marks, hardware_test
+from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU"),
+]
 
 
 @hardware_test(res={"npu": "A5"})

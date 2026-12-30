@@ -17,7 +17,7 @@ class DiffusionModelMetadata:
     # persisted upload through ``extra_args[control_type]["control_path"]``.
     supported_control_upload_types: tuple[str, ...] = ()
     attention_mask_free: bool = False
-    default_attention_backends: tuple[tuple[int | None, str], ...] = ()
+    default_attention_backends: tuple[tuple[int | str | None, str], ...] = ()
     final_output_type: str | None = None
     # Additional generation outputs for the default topology (e.g. Cosmos3
     # can return images even though its default output is video).
@@ -55,8 +55,8 @@ class DiffusionModelMetadata:
     native_transformer_config_path: str | None = None
     image_only_references: bool = False
 
-    def default_attention_backend(self, capability_major: int | None) -> str | None:
-        """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
+    def default_attention_backend(self, capability_major: int | str | None) -> str | None:
+        """This model's default attention backend for a CUDA ``capability_major``, platform name, or ``None``."""
         mapping = dict(self.default_attention_backends)
         if capability_major is not None and capability_major in mapping:
             return mapping[capability_major]
@@ -84,7 +84,7 @@ FLUX3_MAX_INPUT_IMAGES = 10
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
-        default_attention_backends=((None, "TORCH_SDPA"),),
+        default_attention_backends=(("npu", "FLASH_ATTN"), (None, "TORCH_SDPA")),
     ),
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
@@ -176,6 +176,10 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="image",
         attention_mask_free=True,
     ),
+    "PH3ImageModularPipeline": DiffusionModelMetadata(
+        final_output_type="image",
+        attention_mask_free=True,
+    ),
     # TaoMate-H3 is a text-prompted streaming model on the MiniMax-H3 packed
     # layout; alignment padding is a second packed document, as for H3.
     "TaoMateH3Pipeline": DiffusionModelMetadata(
@@ -202,6 +206,16 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "Magi2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
+        final_output_type="video",
+    ),
+    # The released MAGI-2: a first frame plus ordered image / video / audio
+    # references (``ref_N`` in the prompt); MAX_REFERENCE_IMAGES in
+    # magi2/references.py, and one more image for the first frame.
+    "Magi2VideoPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        supports_latent_mask_editing=True,
+        max_multimodal_image_inputs=51,
+        supports_mixed_reference_inputs=True,
         final_output_type="video",
     ),
     "KyutaiAuraPipeline": DiffusionModelMetadata(

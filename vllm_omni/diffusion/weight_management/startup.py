@@ -71,25 +71,39 @@ def is_unified(config: object) -> bool:
 
 
 def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
-    """Return engine/executor offload facts for legacy or unified configuration."""
+    """Return offload facts for legacy or unified configuration."""
     if is_unified(config):
         return ExecutionOffloadFacts(
+            enabled=False,
             weight_collectives=False,
             text_encoder_allgather=False,
             whole_component_offload=False,
+            pin_memory=bool(getattr(config, "pin_cpu_memory", True)),
+            host_runtime=getattr(config, "host_weight_runtime_mode", "disabled") != "disabled",
         )
     from vllm_omni.diffusion.offloader.config import (
+        DIT_COMPONENT,
         TEXT_ENCODER_COMPONENT,
         OffloadStrategy,
+        host_weight_runtime_enabled,
         resolve_offload,
     )
 
     resolved = resolve_offload(config)
     return ExecutionOffloadFacts(
+        enabled=resolved.strategy is not OffloadStrategy.NONE,
         weight_collectives=resolved.any_allgather,
         text_encoder_allgather=resolved.offloads(TEXT_ENCODER_COMPONENT)
         and resolved.uses_allgather(TEXT_ENCODER_COMPONENT),
         whole_component_offload=resolved.strategy is OffloadStrategy.MODEL_LEVEL,
+        requires_version_counters=resolved.strategy
+        in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE),
+        layerwise=resolved.strategy in (OffloadStrategy.LAYER_WISE, OffloadStrategy.DISTRIBUTED_LAYER_WISE),
+        distributed_layerwise=resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        dit_only=resolved.components == {DIT_COMPONENT},
+        pin_memory=resolved.pin_memory,
+        resident_layers=resolved.resident_layers,
+        host_runtime=host_weight_runtime_enabled(config),
     )
 
 
