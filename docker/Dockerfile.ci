@@ -157,12 +157,8 @@ print(json.dumps({
 }))
 PY
 
-# Backport the four MiniCPM-o 5.5 model files from upstream vLLM PR #76852 onto
-# pinned vLLM 0.36.0 directly (no diff file, git apply, or symlink clone).
 RUN --mount=type=bind,source=docker/backport_minicpmo_5_5.py,target=/tmp/backport_minicpmo_5_5.py \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /tmp/backport_minicpmo_5_5.py --check-import
-# Isolate CUDA-only minicpmo-utils so MiniCPM-o 4.5 keeps step-audio2,
-# and remove its bundled s3tokenizer so Omni's s3tokenizer==0.3.0 stays unshadowed.
 RUN uv pip install --target /opt/minicpmo-5-5 --no-deps 'minicpmo-utils==2.0.2' \
     && rm -rf /opt/minicpmo-5-5/s3tokenizer \
     && PYTHONPATH=/opt/minicpmo-5-5 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \

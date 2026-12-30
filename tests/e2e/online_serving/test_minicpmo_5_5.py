@@ -15,8 +15,6 @@ _SKIP_ASCEND_CACHE = pytest.mark.skipif(
     reason="Pending openbmb/MiniCPM-o-5_5 checkpoint cache on Ascend A3/A5 CI runners.",
 )
 
-# Keep Talker decoding deterministic so Whisper transcript-similarity assertions
-# in test_streaming_speech do not flake on random codec tails.
 _CI_DEPLOY = modify_stage_config(
     get_deploy_config_path("ci/minicpmo_5_5_turn.yaml"),
     updates={"stages": {1: {"default_sampling_params.temperature": 0.0}}},

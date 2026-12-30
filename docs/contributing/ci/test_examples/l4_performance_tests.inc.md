@@ -218,9 +218,15 @@ You can add any benchmark running parameters you need here. For all optional par
 5. Image/video generation cases (`/v1/images/generations`, `/v1/images/edits`, `/v1/videos`) use this same schema: set `endpoint` to the API path, put width/height/steps/frames in `extra_body`, use `dataset_name: random` for text-only inputs or `random-mm` when the request needs a synthetic image/video. Do not set `server_type` or `task`, and do not use `random-request-config` or kebab-case diffusion client fields.
 6. The qps and concurrency modes are recommended to be mutually exclusive. For detailed explanations, see the table below:
 
-CUDA/NPU ready performance jobs and the MiniCPM-o 4.5 A3 two-card nightly
-job currently have no configured baseline, so the flag only enables the check
-entry point and those cases skip threshold validation until baselines are added.
+MiniCPM-o 4.5 and 5.5 use separate Ready Seed-TTS configurations. Each
+sweeps concurrency 1, 8 and 16 with 10, 80 and 160 prompts. The 5.5 job
+uses two devices and an eager TP2 turn profile. Setting the optional
+`require_audio_coverage` flag to `true` requires positive, finite audio
+duration, time to first packet and real-time factor for every request
+at each point while hardware-specific thresholds are uncalibrated.
+The 4.5 Omni-DuplexEval nightly retains its own hardware baselines.
+The separate CUDA 5.5 nightly uses two GPUs for speech and a third for judging.
+
 The LingBot World A2 eight-card nightly job omits `--assert-baseline` and
 records measurements only until its limits are validated on the eight-card
 runtime. Launch, session and missing-measurement failures still fail that job.

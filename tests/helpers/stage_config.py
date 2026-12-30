@@ -772,9 +772,6 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             },
         ],
     },
-    # Standalone TP2 eager turn CI deploy (decoupled from minicpmo_5_5_audio.yaml
-    # so CUDA duplex Talker graphs, speculative decoding, and duplex session
-    # caps cannot leak into turn E2E or Seed-TTS C16 perf runs).
     "minicpmo_5_5_turn": {
         "pipeline": "minicpmo_5_5_turn",
         "session_mode": "turn",
@@ -872,10 +869,6 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             },
         ],
         "platforms": {
-            # Size NPU KV pools for max_num_seqs=16 (Seed-TTS C16 Ready perf) while
-            # staying within two 64 GiB 910B2/A3 cards: Thinker (TP2, ~36.5 GiB/rank
-            # weights + 4 GiB hybrid GDN/GQA KV) and Talker (~0.85 GiB weights +
-            # 2 GiB KV ~= 2,184 tokens/seq at C16) avoid Stage-0 preemption aborts.
             "npu": {
                 "stages": [
                     {
@@ -905,7 +898,6 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             },
         },
     },
-    # Single-stage TP2 eager Thinker-only duplex deploy for Ascend NPU CI.
     "minicpmo_5_5_duplex_thinker_npu": {
         "pipeline": "minicpmo_5_5_thinker_only",
         "session_mode": "duplex",

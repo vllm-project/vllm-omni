@@ -231,7 +231,6 @@ def test_audio_coverage_checks_each_sweep_even_without_a_baseline(monkeypatch, p
 
     def benchmark(*, args, num_prompt, **kwargs):
         assert "--require-audio-coverage" not in args
-        # Both requests completed at C2, but only one produced valid audio.
         return {"completed": num_prompt, "request_count": num_prompt, "successful_audio_requests": 1}
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)

@@ -27,8 +27,6 @@ pytestmark = pytest.mark.omni
 
 _SPEAK_AFTER_5S = {"force_listen_count": 5, "ls_speak_threshold": 0.0}
 
-# CUDA Ready uses the default checkpoint-discovered minicpmo_5_5.yaml duplex
-# profile (TP1 Thinker on GPU 0, Talker + vocoder on GPU 1, 16 sessions).
 _SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
     server_args=["--trust-remote-code"],
@@ -36,11 +34,8 @@ _SERVER = OmniServerParams(
     init_timeout=1800,
 )
 
-# Merge covers the explicit TP2 speech profile with the same two-GPU budget.
 _TP2_SERVER = _SERVER._replace(stage_config_path=get_deploy_config_path("minicpmo_5_5_audio.yaml"))
 
-# Ascend CI does not bundle an NPU port of minicpmo-utils's causal StepAudio2
-# decoder, so NPU duplex exercises the Thinker-only realtime pipeline.
 _NPU_THINKER_SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
     stage_config_path=get_deploy_config_path("ci/minicpmo_5_5_duplex_thinker_npu.yaml"),

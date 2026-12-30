@@ -124,10 +124,8 @@ def test_minicpmo_5_5_backport_script_verifies_checksums_and_noop(tmp_path: Path
     assert len(fetched) == 4
     assert (models / "minicpmo5_5.py").read_bytes() == payloads["minicpmo5_5.py"]
 
-    # Second invocation is a no-op once minicpmo5_5.py exists.
     assert backport(vllm_root, fetch=lambda _url: (_ for _ in ()).throw(AssertionError("should not fetch"))) is False
 
-    # Missing vLLM 0.36.0 mm_input_norm hook must fail fast.
     (norm_dir / "mm_input_norm.py").write_text("def other():\n    pass\n")
     with pytest.raises(SystemExit, match="build_mm_input_norm"):
         backport(vllm_root, fetch=fake_fetch)

@@ -77,7 +77,6 @@ def verify_backport_tree(vllm_root: Path) -> None:
     if missing_classes:
         raise SystemExit(f"{o55_path} is missing required classes: {', '.join(missing_classes)}")
 
-    # Verify the two vLLM 0.36.0 APIs required by minicpmv4_6.py at d3e02700.
     norm_path = vllm_root / "model_executor" / "layers" / "fusion" / "mm_input_norm.py"
     if not norm_path.is_file():
         raise SystemExit(f"Missing vLLM helper required by minicpmv4_6.py: {norm_path}")
