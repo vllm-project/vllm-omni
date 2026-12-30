@@ -835,7 +835,18 @@ frontend owns two groups and admits at most 16 sessions. Ownership is
 with a group owned by a different frontend. Prefer `max_sessions >= K` so every
 frontend receives a nonzero admission budget.
 
-The operating system assigns new connections without consulting session
+Add `--duplex-capacity-routing` on Unix to route new duplex sessions to a
+frontend with available capacity. Both query-parameter autostart and an
+initial `session.update` work on `/v1/realtime?duplex=1`. The accepting
+frontend serves local sessions directly. It relays frames over a private Unix
+socket only when another frontend owns the session. Both paths keep the
+client trace and the owner's close code and reason. If the remote owner
+disappears after admission, the client receives close code 1011. During
+startup, the relay prefers frontends that have finished warmup and returns a
+retryable error if none can admit. The option requires the in-process duplex
+backend and at least two API workers.
+
+By default, the operating system assigns new connections without consulting session
 capacity. An admission error with `error.retryable: true` means the client may
 close its current WebSocket, back off and reconnect to try another frontend;
 repeated rejection is possible even
@@ -1222,6 +1233,10 @@ two events the call is *pending*, and it settles exactly once:
 | `accepted` | the result was admitted and the item was created |
 | `timed_out` | the deadline passed (only when `tool_result_timeout_s` is set) |
 | `cancelled` | the session's epoch advanced (an effective barge-in or `input.cancel`), or the client sent `function_call.cancel` |
+
+`output_index` on a call's events is its position in that response's final
+`output`: `0` when the call has its own response, otherwise `1` and up in
+publication order, after the assistant message at `0`.
 
 Admission is authoritative per session, and it is about the *call*, not about
 conversation history: only a call this session exposed can be answered, and only
