@@ -2126,8 +2126,11 @@ async def test_transcription_unsent_audio(scenario: str, monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_disconnect_during_transcription_render_resends_audio(monkeypatch: pytest.MonkeyPatch) -> None:
-    connection, renderer = _make_connection(websocket=_FakeWebSocket(), hf_config=SimpleNamespace())
+@pytest.mark.parametrize("path", ["transcription", "response"])
+async def test_cancel_during_prompt_render_resends_audio(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    websocket = _ScriptedWebSocket([json.dumps({"type": "response.create"})])
+    connection, renderer = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
+    invalidations: list[list[str]] = []
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     release = threading.Event()
@@ -2147,23 +2150,39 @@ async def test_disconnect_during_transcription_render_resends_audio(monkeypatch:
             "mm_kwargs": {"audio": [None, audio]},
         }
 
-    async def build_prompt(**_kwargs: Any) -> dict[str, Any]:
+    async def build_prompt(*, skip_mm_cache: bool = False, **_kwargs: Any) -> dict[str, Any]:
+        if skip_mm_cache:
+            return {"prompt_token_ids": [1]}
         return await asyncio.to_thread(render)
 
     def invalidate(hashes: list[str]) -> None:
+        invalidations.append(hashes)
         cached.difference_update(hashes)
         cleaned.set()
 
     monkeypatch.setattr(renderer, "queue_mm_cache_invalidations", invalidate, raising=False)
     connection._build_full_prompt = build_prompt
     item = _audio_item("item", b"\x00\x00")
-    connection._transcription_task = asyncio.create_task(connection._run_transcription(item, None, None))
+    if path == "transcription":
+        connection._transcription_task = asyncio.create_task(connection._run_transcription(item, None, None))
+    else:
+        connection.session.insert_item(item)
+        host = asyncio.create_task(connection.handle_connection())
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
-        await asyncio.wait_for(connection._cancel_active_transcription(), timeout=2)
+        if path == "transcription":
+            await asyncio.wait_for(connection._cancel_active_transcription(), timeout=2)
+        else:
+            host.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(host, timeout=2)
+            assert connection.session.active_response is None
+            assert "response.created" not in [event["type"] for event in _websocket_events(websocket)]
     finally:
         release.set()
     await asyncio.wait_for(cleaned.wait(), timeout=5)
+    assert invalidations == [["audio"]]
+    assert not connection._abandoned_renders
     assert cached == {"old"}
     assert (await build_prompt())["mm_kwargs"]["audio"] == [None, payload]
 

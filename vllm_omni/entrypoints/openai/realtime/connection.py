@@ -9,7 +9,7 @@ import io
 import json
 import warnings
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, get_args
 
@@ -937,7 +937,20 @@ class OpenAIFullDuplexConnection:
 
         return submitted, invalidate_unsent
 
-    def _discard_transcription_render(self, task: asyncio.Task[EngineInput]) -> None:
+    async def _await_cached_render(self, prompt: Coroutine[Any, Any, EngineInput]) -> EngineInput:
+        render = asyncio.create_task(prompt)
+        try:
+            return await asyncio.shield(render)
+        except asyncio.CancelledError:
+            # Cancelling the caller cannot stop the renderer's executor thread.
+            if render.done():
+                self._discard_abandoned_render(render)
+            else:
+                self._abandoned_renders.add(render)
+                render.add_done_callback(self._discard_abandoned_render)
+            raise
+
+    def _discard_abandoned_render(self, task: asyncio.Task[EngineInput]) -> None:
         self._abandoned_renders.discard(task)
         if task.cancelled() or task.exception() is not None:
             return
@@ -997,17 +1010,10 @@ class OpenAIFullDuplexConnection:
         # item is already announced and turns run asynchronously, so any
         # preparation failure must be a per-item terminal event — otherwise
         # the client cannot tell which committed item failed.
-        render = asyncio.create_task(self._build_full_prompt(instructions=instructions, items=[item]))
         try:
-            engine_input = await asyncio.shield(render)
-        except asyncio.CancelledError:
-            # Cancelling the worker cannot stop the renderer's executor thread.
-            if render.done():
-                self._discard_transcription_render(render)
-            else:
-                self._abandoned_renders.add(render)
-                render.add_done_callback(self._discard_transcription_render)
-            raise
+            engine_input = await self._await_cached_render(
+                self._build_full_prompt(instructions=instructions, items=[item])
+            )
         except Exception as exc:
             logger.warning("[realtime] transcription prompt preparation failed for %s: %s", item_id, exc)
             await self._send_event(
@@ -1348,13 +1354,14 @@ class OpenAIFullDuplexConnection:
                 return
 
         try:
-            engine_input = await self._build_full_prompt(
+            prompt = self._build_full_prompt(
                 tools=response.tools,
                 instructions=response.instructions,
                 items=preflight_items,
                 reasoning_effort=response.reasoning_effort,
                 voice=response.voice,
             )
+            engine_input = await self._await_cached_render(prompt)
         except VLLMValidationError as exc:
             await self._send_error(str(exc), "invalid_request_error", event_id=event.event_id)
             return
