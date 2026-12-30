@@ -41,13 +41,17 @@ def test_base_npu_kernel_selection(monkeypatch):
     assert not model._use_npu_kernels(x)
 
 
-@pytest.mark.parametrize("fp4", [False, True])
-@torch.inference_mode()
-def test_mx_expert_weight_bytes(fp4):
+@pytest.fixture
+def _mx_device():
     from vllm_omni.platforms.npu import is_a5
 
     if not is_a5():
-        pytest.skip("MX expert weights require Ascend A5")
+        pytest.skip("MX requires Ascend A5")
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+@torch.inference_mode()
+def test_mx_expert_weight_bytes(_mx_device, fp4):
     from vllm_omni.diffusion.models.magi2.layers.npu.mh_moe_quant import _pack_experts
 
     # Non-contiguous Gate slice across two batches. Three groups exercise E8M0 pair padding.
@@ -69,19 +73,18 @@ def test_mx_expert_weight_bytes(fp4):
 
 @pytest.mark.parametrize("num_modality", [1, 3])
 @torch.no_grad()
-def test_grouped_mx_projection_with_empty_modality(num_modality):
-    from vllm_omni.platforms.npu import is_a5
-
-    if not is_a5():
-        pytest.skip("MXFP8 grouped projections require Ascend A5")
+def test_grouped_mx_projection_with_empty_modality(_mx_device, num_modality):
     from vllm_omni.diffusion.models.magi2.layers.npu.linear_quant import finalize_mx_projections
 
-    # The third group must keep its own weight even when the preceding group has no rows.
     modalities = torch.tensor([0] * 32 + [2] * 17, device="npu")
     sizes = model.ForwardContext(modalities, len(modalities), [len(modalities)]).sizes
+    assert sizes == [32, 0, 17]
+    assert sizes.group_size.dtype == torch.int32 and sizes.npu_group_counts.dtype == torch.int64
+    splits = (256, 128, 128)
     attention = SimpleNamespace(
-        linear_qkv=model.Magi2GroupedLinear(256, 512, num_modality),
-        linear_proj=model.Magi2GroupedLinear(512, 256, num_modality),
+        linear_qkv=model.Magi2GroupedLinear(256, 512, num_modality, parallel_mode="column", splits=splits),
+        linear_proj=model.Magi2GroupedLinear(512, 256, num_modality, parallel_mode="row"),
+        linear_g=model.Magi2GroupedLinear(256, 8, num_modality, dtype=torch.float32),
     )
     references = []
     for layer in (attention.linear_qkv, attention.linear_proj):
@@ -90,12 +93,20 @@ def test_grouped_mx_projection_with_empty_modality(num_modality):
         references.append((layer, x, layer.npu()(x, sizes)))
         layer.cpu()
 
-    finalize_mx_projections(SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    with torch.inference_mode():
+        finalize_mx_projections(SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    assert attention.linear_g.quant_method is None and attention.linear_g.weight.dtype == torch.float32
+    assert attention.linear_qkv.qkv_splits == splits and attention.linear_proj.parallel_mode == "row"
     for layer, x, expected in references:
         assert layer.quant_method is not None
+        assert not layer.weight.is_inference() and not layer.weight_scale.is_inference()
+        assert not layer.state_dict()
         output = layer.npu()(x, sizes)
+        assert layer(x[:0], sizes).shape == (0, layer.out_features)
         assert output.dtype == expected.dtype == torch.bfloat16
         assert (output.float() - expected).norm() / expected.float().norm() < 0.06
+        layer.weight = torch.zeros_like(layer.weight)
+        assert not torch.count_nonzero(layer(x, sizes))
 
 
 @pytest.mark.parametrize("window", [0, 31])
