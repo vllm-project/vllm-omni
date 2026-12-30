@@ -636,6 +636,8 @@ class DiffusionEngine:
                         metrics_update[EXECUTION_METRICS_KEY] = execution
                     request_output.metrics.update(metrics_update)
                 yield formatted_outputs
+        except GeneratorExit:
+            raise
         except BaseException as exc:
             active_exc = exc
             raise
@@ -643,9 +645,11 @@ class DiffusionEngine:
             try:
                 await generator.aclose()
             except Exception as close_error:
-                if active_exc is not None and not isinstance(active_exc, GeneratorExit):
+                if active_exc is not None:
                     raise active_exc from close_error
                 raise
+            finally:
+                active_exc = None
 
     def _execution_facts(
         self,
@@ -1805,6 +1809,7 @@ class DiffusionEngine:
         self, request_id: str, queue: asyncio.Queue[DiffusionOutput]
     ) -> AsyncGenerator[DiffusionOutput, None]:
         finished = False
+        active_exc: BaseException | None = None
         try:
             while True:
                 output: DiffusionOutput = await queue.get()
@@ -1866,28 +1871,43 @@ class DiffusionEngine:
                     self.release_streaming_output(request_id, output.chunk_index)
                 if output.finished:
                     break
+        except GeneratorExit:
+            raise
         except Exception as e:
+            active_exc = e
             logger.error(f"Wait for response failed: {e}")
+            raise
+        except BaseException as exc:
+            active_exc = exc
             raise
         finally:
             close_error: BaseException | None = None
             try:
-                self._release_output_stream(request_id, queue)
-            except BaseException as exc:
-                close_error = exc
-                raise
+                try:
+                    self._release_output_stream(request_id, queue)
+                except BaseException as exc:
+                    close_error = exc
+                finally:
+                    if not finished:
+                        # Unfinished requests still need an abort even if dropping
+                        # unclaimed async outputs fails after queue unregistration.
+                        try:
+                            self.abort(request_id)
+                        except Exception:
+                            if close_error is None and active_exc is None:
+                                raise
+                            logger.warning(
+                                "Failed to abort request %s after output stream cleanup failed.",
+                                request_id,
+                                exc_info=True,
+                            )
+                if close_error is not None:
+                    if active_exc is not None:
+                        raise active_exc from close_error
+                    raise close_error
             finally:
-                if not finished:
-                    try:
-                        self.abort(request_id)
-                    except BaseException:
-                        if close_error is None:
-                            raise
-                        logger.warning(
-                            "Failed to abort request %s after output stream cleanup failed.",
-                            request_id,
-                            exc_info=True,
-                        )
+                active_exc = None
+                close_error = None
 
     def _release_output_stream(self, request_id: str, queue: asyncio.Queue[DiffusionOutput]) -> None:
         with self._cv:
@@ -1895,8 +1915,23 @@ class DiffusionEngine:
                 self._out_streams.pop(request_id, None)
             abandoned_ids = self._unclaimed_async_outputs.pop(queue, set())
             self._shutdown_output_futures.pop(queue, None)
+        # Attempt every abandoned output once so an early drop failure does not
+        # leak the remaining IDs after the set has been removed from tracking.
+        first_error: Exception | None = None
         for async_output_id in abandoned_ids:
-            self.executor.drop_output(async_output_id)
+            try:
+                self.executor.drop_output(async_output_id)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    logger.warning(
+                        "Failed to drop abandoned async output %s after an earlier drop failed.",
+                        async_output_id,
+                        exc_info=True,
+                    )
+        if first_error is not None:
+            raise first_error
 
     def async_add_req_and_stream_response(self, request: OmniDiffusionRequest) -> AsyncGenerator[DiffusionOutput, None]:
         request_id = self.add_request(request)

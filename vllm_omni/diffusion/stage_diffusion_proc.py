@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import msgspec
 import zmq
@@ -59,6 +59,29 @@ logger = init_logger(__name__)
 
 
 _SIGNAL_EXIT_BASE = 128
+_T = TypeVar("_T")
+
+
+@contextlib.asynccontextmanager
+async def _closing_stream(stream: AsyncGenerator[_T, None]) -> AsyncGenerator[AsyncGenerator[_T, None], None]:
+    """Close an async generator on exit without replacing an active error or cancellation."""
+    active_exc: BaseException | None = None
+    try:
+        yield stream
+    except GeneratorExit:
+        raise
+    except BaseException as exc:
+        active_exc = exc
+        raise
+    finally:
+        try:
+            await stream.aclose()
+        except Exception as close_error:
+            if active_exc is not None:
+                raise active_exc from close_error
+            raise
+        finally:
+            active_exc = None
 
 
 def _signal_exit_code(signum: int) -> int:
@@ -200,7 +223,7 @@ class StageDiffusionProc:
         # return the final output.
         assert self._engine is not None
         result = None
-        async with contextlib.aclosing(self._engine.step_streaming(request)) as stream:
+        async with _closing_stream(self._engine.step_streaming(request)) as stream:
             async for results in stream:
                 output = results[0]
                 if is_diffusion_request_started_output(output) and on_request_started is not None:
@@ -237,7 +260,7 @@ class StageDiffusionProc:
         )
 
         assert self._engine is not None
-        async with contextlib.aclosing(
+        async with _closing_stream(
             self._engine.step_streaming(request)  # pyright: ignore[reportOptionalMemberAccess]
         ) as stream:
             async for results in stream:
@@ -296,8 +319,8 @@ class StageDiffusionProc:
                     pass
                 raise
 
+        assert self._engine is not None
         if method == "profile":
-            assert self._engine is not None
             is_start = args[0] if args else True
             profile_prefix = args[1] if len(args) > 1 else None
             return await run_executor(partial(self._engine.profile, is_start, profile_prefix, **(kwargs or {})))
@@ -479,7 +502,7 @@ class StageDiffusionProc:
                     )
                     await response_socket.send(encoder.encode({"type": "result", "output": result}))
                 else:
-                    async with contextlib.aclosing(
+                    async with _closing_stream(
                         self._process_streaming_request(
                             request_id,
                             prompt,
@@ -622,6 +645,7 @@ class StageDiffusionProc:
                     tasks[request_id] = task
 
                 elif msg_type == "abort":
+                    assert self._engine is not None
                     for rid in msg.get("request_ids", []):
                         # Let the request task consume the terminal abort
                         # output so it can publish the scheduler snapshot.

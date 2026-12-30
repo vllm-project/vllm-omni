@@ -320,7 +320,8 @@ async def test_proc_non_streaming_forwards_lifecycle_before_final_output():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signal", ["error", "cancelled"])
-async def test_proc_streaming_send_exit_closes_engine_stream(proc_control_loop, signal):
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_proc_streaming_send_exit_closes_engine_stream(proc_control_loop, signal, close_fails):
     proc, submit, outgoing, request_socket, response_socket, _context = proc_control_loop
     engine = _make_cleanup_engine()
     proc._engine = engine
@@ -330,25 +331,35 @@ async def test_proc_streaming_send_exit_closes_engine_stream(proc_control_loop, 
         side_effect=lambda request: _admit_nonterminal_output(engine, request, "aid-stream-send")
     )
     cleanup = asyncio.Event()
-    engine.executor.drop_output.side_effect = lambda _output_id: cleanup.set()
+    close_error = RuntimeError("drop failed")
+
+    def drop_output(_output_id: str) -> None:
+        cleanup.set()
+        if close_fails:
+            raise close_error
+
+    engine.executor.drop_output.side_effect = drop_output
     send_started = asyncio.Event()
+    allow_error = asyncio.Event()
     send_finished = asyncio.Event()
     send_calls = 0
+    decoder = stage_diffusion_proc.OmniMsgpackDecoder()
 
-    async def send(payload):
+    async def send(payload: bytes) -> None:
         nonlocal send_calls
         send_calls += 1
         send_started.set()
         if signal == "error" and send_calls == 1:
+            await allow_error.wait()
             raise RuntimeError("send failed")
         if signal == "cancelled" and send_calls == 1:
             await asyncio.Future()
-        await outgoing.put(payload)
+        await outgoing.put(payload if payload == StageDiffusionProc.DIFFUSION_PROC_DEAD else decoder.decode(payload))
         send_finished.set()
 
     response_socket.send = AsyncMock(side_effect=send)
     loop_task = asyncio.create_task(proc.run_loop("request", "response"))
-    dispatch_task = None
+    dispatch_task: asyncio.Task[None] | None = None
     try:
         submit(
             {
@@ -359,16 +370,30 @@ async def test_proc_streaming_send_exit_closes_engine_stream(proc_control_loop, 
             }
         )
         await asyncio.wait_for(send_started.wait(), 1)
+        assert proc._active_tasks is not None
+        dispatch_task = proc._active_tasks[request_id]
+        assert dispatch_task is not None
         if signal == "cancelled":
-            dispatch_task = proc._active_tasks[request_id]
             dispatch_task.cancel()
+        else:
+            allow_error.set()
         await asyncio.wait_for(cleanup.wait(), 1)
         if signal == "error":
             await asyncio.wait_for(send_finished.wait(), 1)
             assert send_calls == 2
+            message = await asyncio.wait_for(outgoing.get(), 1)
+            assert isinstance(message, dict)
+            assert message["type"] == "error"
+            assert message["error"] == "send failed"
+            assert dispatch_task is not None
+            await asyncio.wait_for(dispatch_task, 1)
         else:
             assert dispatch_task is not None
-            await asyncio.gather(dispatch_task, return_exceptions=True)
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await dispatch_task
+            assert caught.value.__cause__ is (close_error if close_fails else None)
+            assert send_calls == 1
+            assert outgoing.empty()
 
         assert request_id not in engine._out_streams
         assert not engine._unclaimed_async_outputs
@@ -385,7 +410,8 @@ async def test_proc_streaming_send_exit_closes_engine_stream(proc_control_loop, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("signal", ["error", "cancelled"])
-async def test_proc_lifecycle_callback_exit_closes_engine_stream(signal):
+@pytest.mark.parametrize("close_fails", [False, True])
+async def test_proc_lifecycle_callback_exit_closes_engine_stream(signal, close_fails):
     engine = _make_cleanup_engine()
     proc = object.__new__(StageDiffusionProc)
     proc._engine = engine
@@ -395,6 +421,9 @@ async def test_proc_lifecycle_callback_exit_closes_engine_stream(signal):
             engine, request, "aid-lifecycle-callback", request_started=True
         )
     )
+    close_error = RuntimeError("drop failed")
+    if close_fails:
+        engine.executor.drop_output.side_effect = close_error
     callback_called = False
 
     async def on_request_started(_output):
@@ -405,21 +434,23 @@ async def test_proc_lifecycle_callback_exit_closes_engine_stream(signal):
         raise asyncio.CancelledError
 
     if signal == "error":
-        with pytest.raises(RuntimeError, match="callback failed"):
+        with pytest.raises(RuntimeError, match="callback failed") as caught:
             await proc._process_request(
                 request_id=request_id,
                 prompt="prompt",
                 sampling_params_dict=asdict(OmniDiffusionSamplingParams()),
                 on_request_started=on_request_started,
             )
+        assert caught.value.__cause__ is (close_error if close_fails else None)
     else:
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as caught:
             await proc._process_request(
                 request_id=request_id,
                 prompt="prompt",
                 sampling_params_dict=asdict(OmniDiffusionSamplingParams()),
                 on_request_started=on_request_started,
             )
+        assert caught.value.__cause__ is (close_error if close_fails else None)
 
     assert callback_called
     assert request_id not in engine._out_streams
