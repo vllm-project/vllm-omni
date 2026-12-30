@@ -184,7 +184,7 @@ class TalkerFusedGraph:
         for name in live.metadata:
             layer = no_compile_layers.get(name)
             impl = getattr(layer, "impl", None)
-            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or impl.use_bnsd_kv_cache:
+            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_tnd_pse_shift:
                 raise ValueError(f"Talker fused decode requires static FIA on {name}")
             for cache in (impl.key_cache, impl.value_cache):
                 if cache is None or cache.ndim != 4 or not cache.is_contiguous():

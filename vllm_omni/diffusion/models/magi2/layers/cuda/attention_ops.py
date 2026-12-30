@@ -25,12 +25,22 @@ logger = init_logger(__name__)
 
 @cache
 def _resolve_flash_attn_version() -> int:
-    """Apply MAGI-2's operator override to the shared FA2/FA3/FA4 resolver."""
+    """Apply MAGI-2 Preview's operator override to the shared FA2/FA3/FA4 resolver."""
 
     requested = os.environ.get("MAGI2_FLASH_ATTN_VERSION")
     version = resolve_vllm_flash_attn_version(requested)
     logger.info("MAGI-2 selected FlashAttention %d", version)
     return version
+
+
+def base_flash_attn_version(*, deterministic: bool) -> int:
+    """Match the released Base model's FA2 reductions in reference mode where supported."""
+    if deterministic:
+        try:
+            return resolve_vllm_flash_attn_version(2)
+        except RuntimeError:
+            logger.warning_once("MAGI-2 reference FA2 unavailable, using the platform default attention kernel.")
+    return resolve_vllm_flash_attn_version()
 
 
 def varlen_attention_with_sink(

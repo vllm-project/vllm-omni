@@ -177,13 +177,15 @@ async def drain_after_close(h: Harness) -> list[DuplexActionRecordSet]:
 
 
 async def settle_closed(h: Harness, *, timeout_s: float = 3.0) -> list[DuplexEvent]:
-    """Settle until the manager has released the session: a close drain runs off the worker."""
+    """Wait for the terminal event, which follows runner removal and stage cleanup."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_s
-    events = await h.settle(timeout_s=timeout_s)
-    while h.manager.active_count() and loop.time() < deadline:
-        events += await h.settle(timeout_s=timeout_s)
-    return events
+    start = len(h.events)
+    while not any(event.is_terminal for event in h.events):
+        remaining = deadline - loop.time()
+        assert remaining > 0, f"Timed out waiting for session closure: {types(h.events)}"
+        await h.settle(timeout_s=remaining)
+    return h.events[start:]
 
 
 async def open_response_scope_with_units(h: Harness) -> str:
