@@ -266,9 +266,10 @@ def encode_streaming_audio_batch(
         pooled_length = ((feature_length - 1) // 2 + 1 - pool_step) // pool_step + 1
         cache = chunk.cache
         if paged_graph is not None:
-            if cache is None or cache.length + length >= max_positions:
+            if cache is None:
                 cache = paged_graph.history.new_session()
-            row = _Row(index, frames, prefix, length, pooled_length, cache, past=cache.length)
+            past = 0 if cache.length + length >= max_positions else cache.length
+            row = _Row(index, frames, prefix, length, pooled_length, cache, past=past)
         elif native_cache:
             assert cache is None or isinstance(cache, EncoderDecoderCache)
             past = 0 if cache is None else int(cache.self_attention_cache.get_seq_length())

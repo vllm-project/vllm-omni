@@ -393,3 +393,27 @@ def test_tiled_cutoff_parity(dtype):
     token = select_cutoff_tie(logits, cutoff, tiles, ordinal, slot, fallback, 19)
     ref = (tied & (tied.cumsum(1) == ordinal[:, None] + 1)).int().argmax(1)
     assert torch.equal(token, torch.where(slot == 19, ref, fallback))
+
+
+@pytest.mark.cpu
+def test_duplex_sampling_reuses_graph_on_weight_reload(monkeypatch, mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import duplex_thinker_sampling_tiles as tiles
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
+
+    model = mocker.Mock(model_stage="llm", _duplex_thinker_sampling_graph=None)
+    model.vllm_config.model_config = SimpleNamespace(enforce_eager=False, session_mode="duplex")
+    model.vllm_config.speculative_config = None
+    model._module_device.return_value = SimpleNamespace(type="npu")
+    model.thinker.llm.logits_processor.org_vocab_size = 4096
+    monkeypatch.setattr("vllm.triton_utils.HAS_TRITON", True)
+    graph = mocker.patch.object(tiles, "DuplexSamplingGraph", TOP_K=20)
+    graph.return_value.device = model._module_device.return_value
+    graph.return_value.vocab = 4096
+    graph.return_value.runner.stats = {"captures": 16}
+    capture = MiniCPMO45OmniForConditionalGeneration._capture_duplex_thinker_sampling_graph
+    capture(model)
+    capture(model)
+    graph.assert_called_once()
+    model.thinker.llm.logits_processor.org_vocab_size = 8192
+    capture(model)
+    assert graph.call_count == 2

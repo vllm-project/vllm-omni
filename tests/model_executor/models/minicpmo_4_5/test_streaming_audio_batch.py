@@ -508,7 +508,7 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
     runtime._colocated_npu_duplex = True
     runtime._whisper_paged_kv = True
     thinker = _thinker()
-    pool = PagedWhisperHistory(thinker.apm, slots=18)
+    pool = PagedWhisperHistory(thinker.apm)
     graph = SimpleNamespace(history=pool, run=lambda hidden, lengths, batch: hidden)
 
     def encode(chunks):
@@ -523,7 +523,7 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
 
     runtime._batched_audio_encoder_fn = encode
     single = mocker.patch.object(runtime, "_stage_audio_embeddings", return_value=None)
-    states = [_MiniCPMO45Stage0SessionState(session_id=str(i)) for i in range(16)]
+    states = [_MiniCPMO45Stage0SessionState(session_id=str(i)) for i in range(pool.slots)]
     feature = {"audio_features": torch.zeros(1, N_MELS, 22), "audio_feature_lens": torch.tensor([22])}
 
     def steps(state, audio, *, seq):
@@ -535,14 +535,15 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
         cache = pool.new_session()
         cache.length = pool.max_positions - 10
         state.audio_past_key_values = cache
+    original = [state.audio_past_key_values for state in states]
     runtime.stage_prefill_batch([(state, None, {"seq": 1}) for state in states])
     single.assert_not_called()
     assert all(state.staged_prefill[1]["success"] for state in states)
     assert runtime._batched_audio_encoder_fn is encode
     active = [state.audio_past_key_values for state in states]
-    assert len({cache.slot for cache in active}) == 16
+    assert active == original
     assert all(cache.length == 10 for cache in active)
-    assert len(pool._live) == 16
+    assert len(pool._live) == pool.slots
 
 
 @pytest.mark.cpu
@@ -626,9 +627,9 @@ def test_native_batch_across_chunks_without_free_pages(mocker, pool_full):
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize(("count", "mixed"), [(9, False), (10, False), (10, True)])
+@pytest.mark.parametrize("mixed", [False, True])
 @torch.inference_mode()
-def test_native_rollover_reuses_pages_without_copying_expired_kv(mocker, count, mixed):
+def test_native_rollover_reuses_pages_without_copying_expired_kv(mocker, mixed):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_whisper_paged import (
         PagedWhisperHistory,
         PagedWhisperSession,
@@ -647,32 +648,35 @@ def test_native_rollover_reuses_pages_without_copying_expired_kv(mocker, count, 
     slots = [pool.new_session() for _ in range(10)]
     requests = []
     expected = []
-    for i, slot in enumerate(slots[:count]):
-        slot.length = 300 if mixed and i % 2 else 1450
+    for i, slot in enumerate(slots):
+        slot.length = 300 if mixed else 1450
         state = _MiniCPMO45Stage0SessionState(session_id=str(i))
-        state.audio_past_key_values = slot
+        # A new partner still needs a free slot, even when the existing session wraps.
+        state.audio_past_key_values = None if i % 2 else slot
         feature = {"audio_features": torch.randn(1, N_MELS, 102), "audio_feature_lens": [torch.tensor([102])]}
         requests.append(_MiniCPMO45AudioEncodeRequest(feature, state))
-        expected.append(slot.to_legacy_cache())
+        expected.append(None if i % 2 else slot.to_legacy_cache())
 
     convert = mocker.spy(PagedWhisperSession, "to_legacy_cache")
     native = mocker.spy(runtime, "_native_audio_batch")
     for step in (1, 2):
         outputs = runtime._stage_audio_embeddings_batch(requests)
-        assert native.call_count == step * (count // 2)
+        assert native.call_count == step * (len(slots) // 2)
         assert convert.call_count == (5 if mixed else 0)
         for i, request in enumerate(requests):
             thinker.audio_past_key_values = expected[i]
             reference = thinker.get_audio_embedding_streaming(
                 request.batch_feature, use_extra_context=True, prefix_extra_frames=0, suffix_extra_frames=2
             )
-            expected[i] = thinker.audio_past_key_values
+            reference_cache = thinker.audio_past_key_values
+            assert reference_cache is not None
+            expected[i] = reference_cache
             torch.testing.assert_close(outputs[i], reference[0][0], atol=1e-5, rtol=1e-4)
             actual = request.state.audio_past_key_values.self_attention_cache
-            for layer, ref in zip(actual.layers, expected[i].self_attention_cache.layers, strict=True):
+            for layer, ref in zip(actual.layers, reference_cache.self_attention_cache.layers, strict=True):
                 torch.testing.assert_close(layer.keys, ref.keys, atol=1e-5, rtol=1e-4)
                 torch.testing.assert_close(layer.values, ref.values, atol=1e-5, rtol=1e-4)
         if step == 1:
-            reused = [pool.new_session() for _ in requests]
-            assert {s.slot for s in reused} == set(range(count))
+            reused = [pool.new_session() for _ in requests[::2]]
+            assert {s.slot for s in reused} == set(range(0, len(slots), 2))
             pool.storage.zero_()

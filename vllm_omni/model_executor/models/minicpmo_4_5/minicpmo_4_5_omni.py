@@ -2752,6 +2752,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         from .duplex.duplex_thinker_sampling_tiles import DuplexSamplingGraph
 
         vocab = int(self.thinker.llm.logits_processor.org_vocab_size)
+        current = getattr(self, "_duplex_thinker_sampling_graph", None)
+        if current is not None and current.device == device and current.vocab == vocab:
+            return
         if vocab <= DuplexSamplingGraph.TOP_K:
             return
         from time import perf_counter

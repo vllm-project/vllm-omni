@@ -2083,8 +2083,6 @@ class MiniCPMO45Stage0DuplexRuntime:
                 else:
                     for (index, request, _), embed, cache in zip(group, embeds, caches, strict=True):
                         assert request.state is not None
-                        # Keep the old pages for retry until the replacement has committed.
-                        # The batch still holds every chunk while later pairs wrap.
                         previous = request.state.audio_past_key_values
                         request.state.audio_past_key_values = cache
                         if isinstance(previous, PagedWhisperSession) and previous is not cache:

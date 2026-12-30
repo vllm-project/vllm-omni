@@ -1079,6 +1079,8 @@ class DeployConfig:
     """
 
     def has_explicit_speculation(self, stage_id: int, default_name: str | None) -> bool:
+        if not hasattr(self, "_speculation_sources"):
+            return any(s.stage_id == stage_id and "speculative_config" in s.engine_extras for s in self.stages)
         source = getattr(self, "_effective_speculation_sources", {}).get(stage_id)
         return source is not None and (not default_name or source != (_DEPLOY_DIR / default_name).resolve())
 

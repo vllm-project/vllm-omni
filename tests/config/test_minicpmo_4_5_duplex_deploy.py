@@ -832,6 +832,7 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
     [
         ("npu", _DEPLOY, {}, "default", True),
+        ("npu", _DEPLOY, {}, "memory_spec", True),
         ("npu", _DEPLOY, {}, "cli_spec", True),
         ("npu", _DEPLOY, {}, "yaml_spec", True),
         ("npu", _DEPLOY, {}, "yaml_inherited", True),
@@ -885,6 +886,11 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         path = tmp_path / deploy_name
         path.write_text(yaml.safe_dump(overlay), encoding="utf-8")
     deploy = load_deploy_config(path)
+    if deployment == "memory_spec":
+        from dataclasses import replace
+
+        deploy = replace(deploy)
+        deploy.stages[0].engine_extras["speculative_config"] = spec.copy()
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
     )
@@ -922,7 +928,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.max_prefill_cudagraph_capture_tokens == 128
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
-    explicit_spec = deployment in ("cli_spec", "yaml_spec")
+    explicit_spec = deployment in ("cli_spec", "yaml_spec", "memory_spec")
     use_full_profile = prepared and (explicit_spec or deployment in ("default", "yaml_inherited", "yaml_shadowed"))
     if deployment == "yaml_shadowed":
         assert original_spec == spec

@@ -140,6 +140,7 @@ class DuplexSamplingGraph:
     def __init__(self, prepare, choose, device, vocab):
         from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
+        self.device = device
         self.vocab = vocab
         self.prepare = prepare
         self.choose = choose
