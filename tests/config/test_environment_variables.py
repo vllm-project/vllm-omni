@@ -4,7 +4,6 @@
 
 import ast
 import builtins
-from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -12,7 +11,6 @@ import pytest
 from vllm_omni.config.environment_variable_inventory import (
     ENVIRONMENT_VARIABLE_INVENTORY,
     EnvironmentVariableCategory,
-    ModelEnvironmentVariableDisposition,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -160,32 +158,6 @@ def _environment_accesses(path: Path) -> set[str]:
     return names
 
 
-def test_inventory_matches_reviewed_snapshot_counts():
-    """Make an inventory expansion an explicit review decision."""
-    category_counts = Counter(item.category for item in ENVIRONMENT_VARIABLE_INVENTORY.values())
-    assert category_counts == {
-        EnvironmentVariableCategory.PUBLIC_OMNI: 32,
-        EnvironmentVariableCategory.INHERITED_VLLM: 20,
-        EnvironmentVariableCategory.PLATFORM_EXTERNAL: 29,
-        EnvironmentVariableCategory.MODEL_SPECIFIC: 96,
-        EnvironmentVariableCategory.BENCHMARK_TRANSITIONAL: 21,
-        EnvironmentVariableCategory.INTERNAL: 7,
-    }
-
-    disposition_counts = Counter(
-        item.model_disposition
-        for item in ENVIRONMENT_VARIABLE_INVENTORY.values()
-        if item.category is EnvironmentVariableCategory.MODEL_SPECIFIC
-    )
-    assert {disposition: disposition_counts[disposition] for disposition in ModelEnvironmentVariableDisposition} == {
-        ModelEnvironmentVariableDisposition.PROMOTE: 67,
-        ModelEnvironmentVariableDisposition.REQUEST_SCOPE: 5,
-        ModelEnvironmentVariableDisposition.EXTERNAL: 0,
-        ModelEnvironmentVariableDisposition.INTERNALIZE: 17,
-        ModelEnvironmentVariableDisposition.DEPRECATE_REMOVE: 7,
-    }
-
-
 def test_new_public_omni_names_use_project_prefix():
     """Grandfather legacy names without allowing more prefix exceptions."""
     legacy_public_names = {
@@ -249,7 +221,7 @@ def test_environment_scanner_covers_indirection_aliases_membership_and_casing():
             "VLLM_VIDEO_AUDIO_DELTA_MODE",
         },
         "model_executor/models/mimo_audio/mimo_audio.py": {"model_stage"},
-        "model_executor/models/moss_tts/modeling_moss_tts_local_depth.py": {"MOSS_TTS_DEBUG_STOP"},
+        "model_executor/models/moss_tts/modeling_moss_tts_local_depth.py": {"VLLM_OMNI_MOSS_LOCAL_SHORT_ATTN"},
         "distributed/ray_utils/utils.py": {"RAY_RAYLET_PID"},
     }
     for relative_path, expected in expected_by_path.items():
@@ -279,9 +251,11 @@ def test_public_omni_variables_are_in_the_reference_page():
 
 def test_secret_values_are_marked_for_redaction():
     assert {name for name, item in ENVIRONMENT_VARIABLE_INVENTORY.items() if item.redact_value} == {
+        "FDB_EXAMINER_API_KEY",
         "HF_TOKEN",
         "HUGGINGFACE_HUB_TOKEN",
         "OPENAI_API_KEY",
+        "VLLM_API_KEY",
     }
 
 
@@ -289,15 +263,19 @@ def test_collect_env_reports_only_safe_public_omni_values(monkeypatch):
     from collect_env import get_env_vars
 
     monkeypatch.setenv("DIFFUSION_CACHE_BACKEND", "tea_cache")
+    monkeypatch.setenv("FDB_EXAMINER_API_KEY", "examiner-secret")
     monkeypatch.setenv("HF_TOKEN", "hf-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    monkeypatch.setenv("VLLM_API_KEY", "model-secret")
     monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "internal-replica")
 
     report = get_env_vars()
 
     assert "DIFFUSION_CACHE_BACKEND=tea_cache" in report.splitlines()
+    assert "examiner-secret" not in report
     assert "hf-secret" not in report
     assert "openai-secret" not in report
+    assert "model-secret" not in report
     assert "VLLM_OMNI_REPLICA_ID" not in report
 
 

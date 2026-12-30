@@ -6,12 +6,14 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 
 from openai.types import realtime as types
+from pydantic import BaseModel
 
 MAX_HISTORY_BYTES = 64 * 1024 * 1024
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
 
 
 class HistoryLimitError(ValueError):
@@ -37,6 +39,10 @@ class ActiveResponse:
     request_id: str
     item_id: str | None = None
     terminal_event_sent: bool = False
+    #: Generation has finished and only the closing events (item done,
+    #: response.done) are still being sent. A response.cancel arriving in
+    #: this window must not tear the finished item out of the conversation.
+    closing: bool = False
 
 
 def _default_config() -> types.RealtimeSessionCreateRequest:
@@ -57,13 +63,15 @@ def _default_config() -> types.RealtimeSessionCreateRequest:
     )
 
 
-def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
-    merged = base.copy()
-    for key, value in update.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge(merged[key], value)
-        else:
-            merged[key] = value
+def _merge_config_models(base: _ModelT, update: BaseModel) -> _ModelT:
+    """Apply only explicitly set fields from one Pydantic model to another."""
+    merged = base.model_copy(deep=True)
+    for field_name in update.model_fields_set:
+        value = getattr(update, field_name)
+        current_value = getattr(merged, field_name, None)
+        if isinstance(current_value, BaseModel) and isinstance(value, BaseModel) and type(current_value) is type(value):
+            value = _merge_config_models(current_value, value)
+        setattr(merged, field_name, value)
     return merged
 
 
@@ -72,9 +80,7 @@ def merge_session_config(
     update: types.RealtimeSessionCreateRequest,
 ) -> types.RealtimeSessionCreateRequest:
     # Explicit nulls in a partial session.update must overwrite current values.
-    base = current.model_dump()
-    patch = update.model_dump(exclude_unset=True)
-    return types.RealtimeSessionCreateRequest.model_validate(_deep_merge(base, patch))
+    return _merge_config_models(current, update)
 
 
 @dataclass
@@ -104,6 +110,31 @@ class AudioFullDuplexSessionState:
 
     input_audio_buffer: bytearray = field(default_factory=bytearray)
     active_response: ActiveResponse | None = None
+
+    @property
+    def output_voice(self) -> str | None:
+        audio = self.config.audio
+        if audio is None or audio.output is None:
+            return None
+        voice = audio.output.voice
+        return voice if isinstance(voice, str) else None
+
+    @property
+    def output_speed(self) -> float:
+        audio = self.config.audio
+        output = audio.output if audio is not None else None
+        speed = output.speed if output is not None else None
+        return float(speed) if isinstance(speed, int | float) else 1.0
+
+    @property
+    def watermarking(self) -> bool | None:
+        value = (self.config.model_extra or {}).get("watermarking")
+        return value if isinstance(value, bool) else None
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        reasoning = self.config.reasoning
+        return reasoning.effort if reasoning is not None else None
 
     def find_item_index(self, item_id: str) -> int | None:
         for i, item in enumerate(self.items):
@@ -150,6 +181,19 @@ class AudioFullDuplexSessionState:
         self.model_context_cursor_at_end = not items
 
     def insert_item(self, item: Any, previous_item_id: str | None = None) -> int:
+        if previous_item_id is None:
+            pos = len(self.items)
+        elif previous_item_id == "root":
+            pos = 0
+        else:
+            idx = self.find_item_index(previous_item_id)
+            if idx is None:
+                raise ValueError(f"previous_item_id '{previous_item_id}' not found")
+            pos = idx + 1
+
+        return self._insert_item_at(item, pos)
+
+    def _insert_item_at(self, item: Any, pos: int) -> int:
         if item.id is not None:
             existing_idx = self.find_item_index(item.id)
             if existing_idx is not None:
@@ -161,16 +205,6 @@ class AudioFullDuplexSessionState:
             item.object = "realtime.item"
         if item.status is None:
             item.status = "completed"
-
-        if previous_item_id is None:
-            pos = len(self.items)
-        elif previous_item_id == "root":
-            pos = 0
-        else:
-            idx = self.find_item_index(previous_item_id)
-            if idx is None:
-                raise ValueError(f"previous_item_id '{previous_item_id}' not found")
-            pos = idx + 1
 
         candidate = [*self.items]
         candidate.insert(pos, item)
@@ -184,6 +218,30 @@ class AudioFullDuplexSessionState:
         elif not self.model_context_cursor_at_end and self.model_context_first_item_id is None:
             self.model_context_first_item_id = item.id
         return pos
+
+    def insert_function_call(
+        self, item: types.RealtimeConversationItemFunctionCall, previous_item_id: str | None
+    ) -> str | None:
+        """Keep a generated call visible without bringing back truncated history. Return its live predecessor."""
+        previous = self.find_item_index(previous_item_id) if previous_item_id is not None else -1
+        start = self._model_context_start_index()
+        pos = len(self.items) if previous is None else max(start, previous + 1)
+        awaiting_result = False
+        for i in range(start, pos):
+            existing = self.items[i]
+            if existing.type == "function_call" and existing.call_id == item.call_id:
+                awaiting_result = True
+            elif existing.type == "function_call_output" and existing.call_id == item.call_id:
+                if not awaiting_result:
+                    pos = i
+                    break
+                awaiting_result = False
+        predecessor = self.items[pos - 1].id if pos else None
+        self._insert_item_at(item, pos)
+        if pos == start:
+            self.model_context_first_item_id = item.id
+            self.model_context_cursor_at_end = False
+        return predecessor
 
     def replace_item(self, item: Any) -> int:
         if item.id is None:

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright 2026 Tencent.
+from __future__ import annotations
+
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -25,7 +27,6 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.v1.sample.metadata import SamplingMetadata
 
 from vllm_omni.inputs.mm_processor import OmniMultiModalProcessor
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
@@ -232,7 +233,7 @@ class CovoAudioForConditionalGeneration(
             else lambda *args, **kwargs: None
         )
 
-    def get_language_model(self) -> "nn.Module":
+    def get_language_model(self) -> nn.Module:
         """Return the language model for upstream MoE detection."""
         if hasattr(self.model, "get_language_model"):
             return self.model.get_language_model()
@@ -272,7 +273,7 @@ class CovoAudioForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         if isinstance(hidden_states, OmniOutput):
             hidden_states = hidden_states.text_hidden_states
@@ -368,7 +369,7 @@ class CovoAudioForConditionalGeneration(
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | OmniOutput:
         """Route forward to the active stage.

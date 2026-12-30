@@ -11,13 +11,20 @@ StageEngineCoreClient instances) instead of OmniStage with worker processes.
 from __future__ import annotations
 
 import asyncio
+import math
+import os
 import time
 import uuid
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager, suppress
+from dataclasses import replace
+from functools import cached_property
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
+import msgspec
 from vllm import TokensPrompt
+from vllm.config.profiler import validate_profile_iteration_bounds
 from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -29,15 +36,32 @@ from vllm.tasks import SupportedTask
 
 from vllm_omni.diffusion.data import CuMemTag, OmniACK, OmniSleepTask, OmniWakeTask
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
-from vllm_omni.engine.messages import ErrorMessage
+from vllm_omni.engine.messages import (
+    ErrorMessage,
+    NextStageInputMessage,
+    OutputMessage,
+    raise_for_collective_rpc_failure,
+)
+from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
-from vllm_omni.errors import client_error_metadata
-from vllm_omni.inputs.data import OmniSamplingParams
+from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
+from vllm_omni.entrypoints.utils import coerce_param_message_types
+from vllm_omni.errors import (
+    OmniClientError,
+    WeightUpdateConflictError,
+    WeightUpdateUnavailableError,
+    client_error_metadata,
+)
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
+    from vllm.distributed.weight_transfer.base import (
+        WeightTransferInitRequest,
+        WeightTransferUpdateRequest,
+    )
     from vllm.tokenizers import TokenizerLike
     from vllm.v1.engine import PauseMode
     from vllm.v1.engine.input_processor import InputProcessor
@@ -46,8 +70,58 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniInteractionPrompt, OmniPromptType
 
 logger = init_logger(__name__)
+IDLE_CONTROL_TIMEOUT_S = 120.0
+_IDLE_CONTROL_TIMEOUT_ENV = "VLLM_OMNI_IDLE_SLEEP_CONTROL_TIMEOUT_S"
+
+
+def _idle_control_timeout_s() -> float:
+    raw = os.environ.get(_IDLE_CONTROL_TIMEOUT_ENV)
+    if raw is None:
+        return IDLE_CONTROL_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{_IDLE_CONTROL_TIMEOUT_ENV} must be a finite positive number, got {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{_IDLE_CONTROL_TIMEOUT_ENV} must be finite and positive, got {raw!r}")
+    return value
+
+
+class _SubmitRevokedError(Exception):
+    """Internal: a tracked streaming submit was revoked (request aborted).
+
+    Stops the input pump without reporting an input error or sending the
+    final empty update — the revoke already closed the request out.
+    """
+
 
 CACHE_RESET_TIMEOUT_S = 60.0
+
+WEIGHT_TRANSFER_TIMEOUT_S = 300.0
+WEIGHT_ABORT_TIMEOUT_S = 30.0
+UNNAMED_UPDATE_ID = "__unnamed__"
+
+_WeightTarget = tuple[int, int, int, tuple[bytes, ...]]
+
+
+def _weight_rpc_replies(result: object) -> Iterator[object]:
+    """Unpack worker replies without treating a non-empty list as success."""
+    if isinstance(result, (list, tuple)):
+        if not result:
+            raise WeightUpdateUnavailableError("Missing weight transfer reply")
+        for item in result:
+            yield from _weight_rpc_replies(item)
+    else:
+        yield result
+
+
+def ar_level2_wake_enabled() -> bool:
+    """Whether AR stages may wake after ``sleep(level=2)`` (``VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS=1``).
+
+    Level 2 discards the weights, so the caller must rewrite every parameter
+    (e.g. an RL full-weight sync) before generating again.
+    """
+    return os.environ.get("VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS", "0") == "1"
 
 
 class AsyncOmni(AsyncOmniBase, EngineClient):
@@ -80,6 +154,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     """
 
     engine: AsyncOmniEngine
+    _idle_timeout_s: float | None = None
+    _idle_loop: asyncio.AbstractEventLoop | None = None
+    _idle_timer: asyncio.TimerHandle | None = None
+    _idle_transition: asyncio.Task[None] | None = None
+    _idle_error: BaseException | None = None
+    _idle_closed: bool = False
 
     def _create_engine(self, **engine_kwargs: Any) -> AsyncOmniEngine:
         return AsyncOmniEngine(**engine_kwargs)
@@ -96,6 +176,15 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # drain/offload. Streaming generate does not hold a slot while
         # waiting for the next client chunk.
         self._admitting: int = 0
+        # In-flight add_request_async tasks awaiting queue room, keyed by
+        # internal request id. A full request queue against a paused engine
+        # used to wedge the event loop (sync_q.put blocks the calling thread),
+        # so sleep() could never observe _admitting==0. pause_generation(mode=
+        # "abort")/sleep() cancel these so the admission slots release instead
+        # of pinning the loop (#8678), and abort(request_id) settles a
+        # request's own submit so a queue-parked ADD cannot be admitted after
+        # the abort returns.
+        self._pending_submits: dict[str, asyncio.Task[None]] = {}
         # True after pause_generation() or AR EngineCore sleep; wake_up must
         # not reopen generate() until resume_generation(). Diffusion-only
         # sleep uses _paused as a temporary admission gate and clears it
@@ -108,6 +197,167 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._sleeping_tags: set[str] = set()
         self._stage_sleeping_tags: dict[int, set[str]] = {}
         self._level2_sleeping: bool = False
+        self._pending_level2_sleeps: set[asyncio.Task[list[OmniACK]]] = set()
+        self._admission_epoch: int = 0
+        # Paced interaction ingress is stamped before ordered worker delivery.
+        self._interaction_reservations: dict[tuple[str, str], float | None] = {}
+
+    def enable_idle_sleep(self, timeout_s: float) -> None:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("--idle-sleep-timeout must be finite and positive")
+        _idle_control_timeout_s()
+        if self._get_pd_separation_pair() or self.weight_transfer_enabled:
+            raise ValueError("Idle sleep cannot be combined with PD or weight transfer")
+        if os.environ.get("VLLM_OMNI_ENABLE_RUN_ENDPOINT") == "1":
+            raise ValueError("Idle sleep cannot be combined with VLLM_OMNI_ENABLE_RUN_ENDPOINT")
+        if missing := [s.stage_id for s in self.stage_configs if not s.model_config.enable_sleep_mode]:
+            raise ValueError(f"Idle sleep requires enable_sleep_mode for stage(s) {missing}")
+        self._idle_timeout_s = float(timeout_s)
+        self._arm_idle_sleep()
+
+    def _check_idle_lifecycle(self) -> None:
+        if self._idle_timeout_s is not None and asyncio.current_task() is not self._idle_transition:
+            raise OmniClientError("Automatic idle sleep owns the lifecycle", status_code=409)
+        self._check_idle_available()
+
+    def _check_idle_available(self) -> None:
+        if self._idle_closed or self._idle_error is not None:
+            raise OmniEngineDeadError("Idle sleep closed or failed") from self._idle_error
+
+    @property
+    def errored(self) -> bool:
+        return self._idle_error is not None or super().errored
+
+    @property
+    def is_running(self) -> bool:
+        return self._idle_error is None and super().is_running
+
+    async def check_health(self) -> None:  # type: ignore[override]
+        self._check_idle_available()
+        await super().check_health()
+
+    def _arm_idle_sleep(self) -> None:
+        busy = (self._idle_closed, self._idle_error, self._idle_timer, self._idle_transition)
+        if (
+            self._idle_timeout_s is None
+            or any(busy)
+            or self.request_states
+            or bool(getattr(self, "_admitting", 0))
+            or self._paused
+            or self._sleeping_tags
+        ):
+            return
+        self._idle_loop = asyncio.get_running_loop()
+
+        def expire() -> None:
+            if self._idle_timer is timer and not self._idle_closed:
+                self._idle_transition = asyncio.create_task(self._idle_switch(wake=False, timer=timer))
+
+        timer = self._idle_loop.call_later(self._idle_timeout_s, expire)
+        self._idle_timer = timer
+
+    @asynccontextmanager
+    async def _guard_control_rpc(self) -> AsyncGenerator[None, None]:
+        """Reject control RPCs while asleep/transitioning and pin awake state across the RPC."""
+        if self._idle_timeout_s is None or asyncio.current_task() is self._idle_transition:
+            yield
+            return
+        async with self._pause_cond:
+            self._check_idle_available()
+            if self._sleeping_tags or self._paused or self._idle_transition is not None:
+                raise OmniClientError(
+                    "Control RPC rejected while automatic idle sleep is sleeping or transitioning",
+                    status_code=409,
+                )
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._admitting = getattr(self, "_admitting", 0) + 1
+        try:
+            yield
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._release_generate_admission()
+            self._arm_idle_sleep()
+
+    async def _wait_for_admission(self, *, admit: bool = False) -> None:
+        """Return directly into synchronous request registration; never hold the lock across RPCs."""
+        wait_start: float | None = None
+        while True:
+            async with self._pause_cond:
+                self._check_idle_available()
+                self._check_frontend_admission()
+                if self._idle_timer is not None:
+                    self._idle_timer.cancel()
+                    self._idle_timer = None
+                if self._idle_timeout_s is not None and self._idle_transition is None and self._sleeping_tags:
+                    self._idle_transition = asyncio.create_task(self._idle_switch(wake=True))
+                transition = self._idle_transition
+                if transition is None:
+                    await self._pause_cond.wait_for(lambda: self._idle_closed or self._generation_admission_ready())
+                    self._check_idle_available()
+                    if admit:
+                        self._admitting = getattr(self, "_admitting", 0) + 1
+                    if wait_start is not None:
+                        prom = getattr(self, "prom_metrics", None)
+                        if prom is not None:
+                            prom.observe_idle_wake_wait(time.monotonic() - wait_start)
+                    return
+            if wait_start is None:
+                wait_start = time.monotonic()
+            try:
+                await asyncio.shield(transition)
+            except asyncio.CancelledError:
+                self._check_idle_available()
+                raise
+
+    async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
+                self._check_idle_available()
+                if wake:
+                    await self.wake_up()
+                    if self._paused:
+                        await self.resume_generation()
+                else:
+                    async with self._pause_cond:
+                        if self._idle_timer is not timer:
+                            return
+                        self._idle_timer = None
+                        if self.request_states or self._admitting or self._pending_submits:
+                            return
+                        self._begin_admission_pause()
+                    await self.sleep(level=1, mode="wait")
+            logger.info("Automatic idle %s completed in %.3fs", "wake" if wake else "sleep", time.monotonic() - started)
+        except (Exception, asyncio.CancelledError) as exc:
+            if not self._idle_closed:
+                self._idle_error = exc
+                logger.error("Automatic idle transition failed", exc_info=True)
+        finally:
+            if self._idle_transition is asyncio.current_task():
+                self._idle_transition = None
+            self._arm_idle_sleep()
+
+    def _cancel_idle_sleep(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        if self._idle_transition is not None:
+            self._idle_transition.cancel()
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        if self._idle_timeout_s is not None:
+            self._idle_closed = True
+            loop = self._idle_loop
+            with suppress(RuntimeError):
+                if loop is None or asyncio.get_running_loop() is loop:
+                    self._cancel_idle_sleep()
+                    loop = None
+            if loop is not None and not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._cancel_idle_sleep)
+        super().shutdown(timeout)
 
     # ==================== Generate Method ====================
 
@@ -131,6 +381,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         arrival_time: float | None = None,
         submitted: asyncio.Future[None] | None = None,
+        entry_stage_id: int = 0,
+        watermarking: bool | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Generate outputs for the given prompt(s) asynchronously.
 
@@ -157,6 +409,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 Must have the same length as the number of stages.
                 If *None*, uses default sampling params for each stage.
             output_modalities: Optional list of output modalities.
+            entry_stage_id: Stage the request is submitted to; > 0 bypasses
+                stage 0 and leaves the prompt raw for that stage. Streaming
+                prompts always enter at stage 0.
+            watermarking: Whether configured watermarking applies to this request
+                (None means enabled); False disables it on every stage.
 
         Yields:
             OmniRequestOutput objects as they are produced by each stage.
@@ -177,17 +434,22 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # Streaming generate does **not** hold the slot while waiting for the
         # first client chunk; the input pump acquires it immediately before each
         # EngineCore ADD/update.
+        # The wait also covers partial wakes: after wake_up(tags=["weights"]) +
+        # resume_generation() the kv_cache tag can still be asleep, and a submit
+        # against a partially-asleep engine would only be rejected EngineCore
+        # side. Park here until the full wake instead of erroring (#8678).
         streaming_input = isinstance(prompt, AsyncGenerator)
-        async with self._pause_cond:
-            await self._pause_cond.wait_for(lambda: not self._paused)
-            if not streaming_input:
-                self._admitting = getattr(self, "_admitting", 0) + 1
-        admitting = not streaming_input
-
-        logger.debug(f"[AsyncOmni] generate() called for request {external_request_id}")
-
+        admitting = False
         input_stream_task: asyncio.Task | None = None
         try:
+            await self._wait_for_admission(admit=not streaming_input)
+            admitting = not streaming_input
+
+            logger.debug(f"[AsyncOmni] generate() called for request {external_request_id}")
+            # Backstop: the admission gate above waits out sleeping tags, so
+            # this only fires if tags appeared after the gate passed (e.g. a
+            # sleep() racing this submit) — fail fast rather than submit into
+            # an offloading engine.
             _sleeping_tags = getattr(self, "_sleeping_tags", None)
             if _sleeping_tags:
                 raise RuntimeError(
@@ -231,6 +493,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 sampling_params_list,
                 allow_delta_coercion=True,
             )
+            if watermarking is False:
+                sampling_params_list = disable_watermarking(sampling_params_list)
 
             # Track per-request metrics
             wall_start_ts = float(arrival_time) if arrival_time is not None else time.time()
@@ -260,6 +524,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
             # PD disaggregation: modify prefill-stage sampling params per request
             req_sp_list = list(sampling_params_list)
+            for index, params in enumerate(req_sp_list):
+                if isinstance(params, OmniDiffusionSamplingParams) and params.streaming_buffer_seconds is not None:
+                    self.validate_streaming_playback_request()
+                    req_sp_list[index] = replace(params, streaming_output_ack=True)
             pd_pair = self._get_pd_separation_pair()
             if pd_pair is not None:
                 p_id = pd_pair[0]
@@ -279,21 +547,36 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     final_output_stage_ids=final_output_stage_ids,
                     arrival_time=wall_start_ts,
                     lora_request=lora_request,
+                    trace_headers=trace_headers,
+                    priority=priority,
                     first_chunk_submitted=first_chunk_submitted,
                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                 )
                 await first_chunk_submitted
             else:
-                await self.engine.add_request_async(
-                    request_id=request_id,
-                    prompt=prompt,
-                    sampling_params_list=req_sp_list,
-                    final_stage_id=final_stage_id_for_e2e,
-                    final_output_stage_ids=final_output_stage_ids,
-                    arrival_time=wall_start_ts,
-                    lora_request=lora_request,
-                    **({"kv_hints": kv_hints} if kv_hints is not None else {}),
+                revoked_submit = await self._submit_tracked(
+                    request_id,
+                    lambda: self.engine.add_request_async(
+                        request_id=request_id,
+                        prompt=prompt,
+                        sampling_params_list=req_sp_list,
+                        final_stage_id=final_stage_id_for_e2e,
+                        final_output_stage_ids=final_output_stage_ids,
+                        arrival_time=wall_start_ts,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
+                        priority=priority,
+                        entry_stage_id=entry_stage_id,
+                        **({"kv_hints": kv_hints} if kv_hints is not None else {}),
+                    ),
+                    hold_admission=False,
+                    on_revoke=lambda: self._finish_revoked_submit(request_id),
                 )
+                if revoked_submit:
+                    # _finish_revoked_submit already enqueued the terminal
+                    # abort output; the results loop below drains it and the
+                    # generator finishes as a normal aborted request.
+                    logger.debug("[AsyncOmni] Submit for %s was revoked before admission", request_id)
             submit_ts = time.time()
             stage_first_ts = cast(list[float | None], req_state.metrics.stage_first_ts)
             stage_first_ts[0] = submit_ts
@@ -319,6 +602,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 wall_start_ts,
             ):
                 yield output
+                metadata = (getattr(output, "multimodal_output", None) or {}).get("metadata", {})
+                stream = metadata.get("stream", {}) if isinstance(metadata, dict) else {}
+                chunk_index = stream.get("output_chunk_index") if isinstance(stream, dict) else None
+                if chunk_index is not None:
+                    await self._engine_core_rpc(
+                        "release_streaming_output", stage_ids=[0], args=(request_id, chunk_index)
+                    )
 
             logger.debug(f"[AsyncOmni] Request {request_id} completed")
 
@@ -327,20 +617,52 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             # ASGI cancellation also affects subsequent awaits. Shield the
             # bounded engine abort before removing the local request state.
             with anyio.CancelScope(shield=True):
-                await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
+                if request_id in self.request_states:
+                    await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
             logger.info(f"[AsyncOmni] Request {request_id} aborted.")
             raise
         except Exception as e:
             self._record_request_failure_once(request_id, reason="stage_error")
-            await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
+            if request_id in self.request_states:
+                await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
             logger.info(f"[AsyncOmni] Request {request_id} failed (input error): {e}")
             raise
         finally:
-            if input_stream_task is not None and not input_stream_task.done():
-                input_stream_task.cancel()
+            self._cancel_input_pump(input_stream_task)
             if admitting:
                 await self._release_generate_admission()
+            reservations = getattr(self, "_interaction_reservations", {})
+            for key in [key for key in reservations if key[0] == request_id]:
+                reservations.pop(key, None)
+            finished_state = self.request_states.get(request_id)
+            if finished_state is not None:
+                with anyio.CancelScope(shield=True):
+                    await self._drain_interaction_error_tasks(finished_state)
             self._log_summary_and_cleanup(request_id)
+            self._arm_idle_sleep()
+
+    def _begin_admission_pause(self) -> None:
+        """Close generate() admission and take ownership of the pause."""
+        self._paused = True
+        self._admission_epoch = getattr(self, "_admission_epoch", 0) + 1
+
+    def _generation_admission_ready(self) -> bool:
+        self._check_frontend_admission()
+        self._check_weight_readiness()
+        return (
+            not self._paused
+            and not getattr(self, "_sleeping_tags", None)
+            and not getattr(self, "_pending_level2_sleeps", None)
+        )
+
+    def _on_frontend_shutdown(self) -> None:
+        loop = self._output_loop
+        if loop is not None and loop.is_running():
+            loop.create_task(self._notify_generation_waiters())
+
+    async def _notify_generation_waiters(self) -> None:
+        async with self._pause_cond:
+            self._pause_cond.notify_all()
 
     async def _release_generate_admission(self) -> None:
         """Drop one in-flight generate admission slot held across add_request."""
@@ -348,15 +670,101 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             self._admitting = max(getattr(self, "_admitting", 1) - 1, 0)
             self._pause_cond.notify_all()
 
-    async def _submit_with_admission(self, awaitable):
-        """Wait for resume, hold one admission slot for a single EngineCore submit."""
-        async with self._pause_cond:
-            await self._pause_cond.wait_for(lambda: not self._paused)
-            self._admitting = getattr(self, "_admitting", 0) + 1
+    def _cancel_pending_submits(self) -> None:
+        """Cancel generate() coroutines still waiting for request-queue room.
+
+        Their queue puts suspend on a paused engine; without the cancel they
+        would hold their admission slots forever and sleep() would wait on
+        ``_admitting == 0`` indefinitely. Cancellation unwinds through
+        generate()'s normal abort handling, releasing the slot. Callers hold
+        ``_pause_cond`` (or run before any generate can pass the gate), so a
+        submit cannot register after this snapshot; the ``_admitting == 0``
+        barrier the callers wait on afterwards settles the rest.
+        """
+        for task in list(getattr(self, "_pending_submits", {}).values()):
+            task.cancel()
+
+    async def _submit_tracked(
+        self,
+        request_id: str,
+        submit_factory: Callable[[], Awaitable[None]],
+        *,
+        hold_admission: bool,
+        on_revoke: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Gate + run one engine submit, tracked for pause/sleep/abort revoke.
+
+        The submit runs as a task that registers here before any wait — so
+        the cancel snapshot inside ``pause_generation()``/``sleep()`` cannot
+        miss it. Streaming pumps (``hold_admission=True``) re-check admission
+        per submit and take a per-submit slot: their caller drops generate()'s
+        outer slot while waiting for the next client chunk, so the ADD must
+        not run while the engine is paused or partially asleep. A
+        non-streaming submit re-checks nothing and takes no slot: its caller
+        holds the outer slot across add_request, and sleep()'s ``_admitting
+        == 0`` barrier waits behind that slot — re-waiting on ``_paused``
+        here would deadlock ``sleep(mode="wait")`` against it, since only
+        ``mode="abort"`` cancels parked submits. When the submit is revoked
+        (the task is cancelled while the caller was not), ``on_revoke``
+        closes the request out as an abort instead of letting the
+        CancelledError escape into a caller that never cancelled anything.
+        Returns whether that happened — a True return means the request is
+        already closed out and the caller must stop submitting for it (the
+        streaming pump stops; generate() drains the terminal abort output
+        below).
+        """
+        pending = getattr(self, "_pending_submits", None)
+        if pending is None:
+            pending = self._pending_submits = {}
+
+        async def _gated_submit() -> None:
+            if hold_admission:
+                async with self._pause_cond:
+                    # Same full-wake condition as generate()'s gate: streaming
+                    # ADDs must not race a partially-asleep engine either (#8678).
+                    await self._pause_cond.wait_for(self._generation_admission_ready)
+                    self._admitting = getattr(self, "_admitting", 0) + 1
+            try:
+                await submit_factory()
+            finally:
+                if hold_admission:
+                    await self._release_generate_admission()
+
+        submit_task = asyncio.get_running_loop().create_task(_gated_submit())
+        pending[request_id] = submit_task
         try:
-            return await awaitable
+            await submit_task
+        except asyncio.CancelledError:
+            # Distinguish a revoked submit from a cancelled caller: the gated
+            # task is cancelled only by pause/sleep/abort, while a
+            # cancellation of the generate()/pump task itself leaves it
+            # running and marks this task as cancelling instead. (The gated
+            # task may still be unwinding its slot release when the error
+            # reaches us, so submit_task.cancelled() is not reliable here.)
+            caller = asyncio.current_task()
+
+            if caller is not None and caller.cancelling() > 0:  # type: ignore[attr-defined]
+                # Stop the gated submit too, so one parked at the gate or the
+                # queue cannot run later for a request whose caller is gone.
+                submit_task.cancel()
+                raise
+            if on_revoke is not None:
+                await on_revoke()
+            return True
         finally:
-            await self._release_generate_admission()
+            pending.pop(request_id, None)
+        return False
+
+    async def _finish_revoked_submit(self, request_id: str) -> None:
+        """Close out a submit revoked before admission as an aborted request.
+
+        The abort-retry RL client handles a normal generator end with
+        ``finish_reason="abort"`` (an admitted-then-aborted request ends
+        exactly that way); a CancelledError instead would mark the caller
+        task cancelled and kill a ``gather`` over the rollout batch.
+        """
+        self._record_request_failure_once(request_id, reason="client_abort")
+        await self._enqueue_synthetic_abort(request_id)
 
     async def _add_streaming_input_request(
         self,
@@ -368,6 +776,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         final_output_stage_ids: Sequence[int],
         arrival_time: float,
         lora_request: Any = None,
+        trace_headers: Mapping[str, str] | None = None,
+        priority: int = 0,
         first_chunk_submitted: asyncio.Future[None] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
     ) -> asyncio.Task:
@@ -407,9 +817,29 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 )
             )
 
+        async def _revoke_streaming() -> None:
+            # pause/sleep/abort revoked the parked submit: wake generate()
+            # (it may still wait on first_chunk_submitted) and end the
+            # request as aborted instead of unwinding the pump as a client
+            # disconnect.
+            _mark_first_chunk_submitted()
+            await self._finish_revoked_submit(request_id)
+
+        async def _submit_streaming_chunk(submit_factory) -> None:
+            """One streaming ADD/update: admission-gated and revoke-tracked."""
+            if await self._submit_tracked(request_id, submit_factory, hold_admission=True, on_revoke=_revoke_streaming):
+                # The revoke already ended this request (synthetic abort
+                # enqueued); stop the pump instead of sending further chunk
+                # or final updates for it.
+                raise _SubmitRevokedError
+
         async def handle_inputs() -> None:
             nonlocal has_submitted_first_chunk
             cancelled = False
+            # Reported only after the terminal submit below: once generate()
+            # sees the error it aborts the request, which would revoke a
+            # terminal update still waiting to run as its tracked task.
+            input_error: Exception | None = None
             try:
                 async for chunk in input_stream:
                     chunk_params = getattr(chunk, "sampling_params", None) or stage0_params
@@ -420,8 +850,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     prompt_text, _, _ = extract_prompt_components(self.model_config, chunk_prompt)
 
                     if not has_submitted_first_chunk:
-                        await self._submit_with_admission(
-                            self.engine.add_request_async(
+                        await _submit_streaming_chunk(
+                            lambda: self.engine.add_request_async(
                                 request_id=request_id,
                                 prompt=chunk_prompt,
                                 prompt_text=prompt_text,
@@ -430,6 +860,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                 final_output_stage_ids=final_output_stage_ids,
                                 arrival_time=arrival_time,
                                 lora_request=lora_request,
+                                trace_headers=trace_headers,
+                                priority=priority,
                                 resumable=True,
                                 **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                             )
@@ -437,8 +869,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         has_submitted_first_chunk = True
                         _mark_first_chunk_submitted()
                     else:
-                        await self._submit_with_admission(
-                            self.engine.add_streaming_update_async(
+                        await _submit_streaming_chunk(
+                            lambda: self.engine.add_streaming_update_async(
                                 request_id=request_id,
                                 prompt=chunk_prompt,
                                 prompt_text=prompt_text,
@@ -447,13 +879,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                 final_output_stage_ids=final_output_stage_ids,
                                 arrival_time=arrival_time,
                                 lora_request=lora_request,
+                                trace_headers=trace_headers,
                                 resumable=True,
                             )
                         )
+            except _SubmitRevokedError:
+                cancelled = True
             except (asyncio.CancelledError, GeneratorExit):
                 cancelled = True
             except Exception as error:
-                await _report_input_error(error)
+                input_error = error
             finally:
                 try:
                     if not cancelled:
@@ -464,8 +899,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         final_prompt = TokensPrompt(prompt_token_ids=[0])
 
                         if has_submitted_first_chunk:
-                            await self._submit_with_admission(
-                                self.engine.add_streaming_update_async(
+                            await _submit_streaming_chunk(
+                                lambda: self.engine.add_streaming_update_async(
                                     request_id=request_id,
                                     prompt=final_prompt,
                                     prompt_text=None,
@@ -474,12 +909,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                     final_output_stage_ids=final_output_stage_ids,
                                     arrival_time=arrival_time,
                                     lora_request=lora_request,
+                                    trace_headers=trace_headers,
                                     resumable=False,
                                 )
                             )
                         else:
-                            await self._submit_with_admission(
-                                self.engine.add_request_async(
+                            await _submit_streaming_chunk(
+                                lambda: self.engine.add_request_async(
                                     request_id=request_id,
                                     prompt=final_prompt,
                                     prompt_text=None,
@@ -488,20 +924,30 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                                     final_output_stage_ids=final_output_stage_ids,
                                     arrival_time=arrival_time,
                                     lora_request=lora_request,
+                                    trace_headers=trace_headers,
+                                    priority=priority,
                                     resumable=False,
                                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                                 )
                             )
                             has_submitted_first_chunk = True
+                except _SubmitRevokedError:
+                    # Revoke of the final update already closed the request
+                    # with a synthetic abort; do not also report its error.
+                    pass
                 except Exception as error:
-                    await _report_input_error(error)
+                    if input_error is None:
+                        input_error = error
                 finally:
+                    if input_error is not None:
+                        await _report_input_error(input_error)
                     # Unblock generate() even on cancel / empty stream / submit
                     # failure so it can observe the queued terminal result or error.
                     _mark_first_chunk_submitted()
 
         input_stream_task = asyncio.create_task(handle_inputs())
         req_state.input_stream_task = input_stream_task
+        req_state.first_chunk_submitted = first_chunk_submitted
         return input_stream_task
 
     @staticmethod
@@ -516,6 +962,100 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 "Input streaming is currently supported only for SamplingParams "
                 "with n == 1, output_kind != FINAL_ONLY, and without stop strings."
             )
+
+    async def run_entry_stage(
+        self,
+        prompt: OmniPromptType,
+        sampling_params_list: Sequence[OmniSamplingParams],
+        *,
+        request_id: str,
+        requested_replica_id: int | None = None,
+    ) -> NextStageInputMessage | OutputMessage:
+        """Run the entry stage as its own request.
+
+        Returns the next stage's input, or the raw output if the entry stage is the final stage.
+        """
+        final_stage_id = self.num_stages - 1
+        # Each call returns one complete output, so we use FINAL_ONLY
+        sampling_params_list = coerce_param_message_types(list(sampling_params_list), is_streaming=False)
+        async with self._stage_request(request_id, stage_id=0) as req_state:
+            await self.engine.add_request_async(
+                request_id=req_state.request_id,
+                prompt=prompt,
+                sampling_params_list=sampling_params_list,
+                final_stage_id=final_stage_id,
+                final_output_stage_ids=[final_stage_id],
+                yield_stage_id=0 if final_stage_id > 0 else None,
+                requested_replica_id=requested_replica_id,
+            )
+            return await self._stage_response(req_state)
+
+    async def run_downstream_stage(
+        self,
+        stage_input: NextStageInputMessage,
+        *,
+        request_id: str,
+        requested_replica_id: int | None = None,
+    ) -> NextStageInputMessage | OutputMessage:
+        """Run the receiver stage of a next stage input as its own request."""
+        stage_id = stage_input.receiver_stage_id
+        async with self._stage_request(request_id, stage_id=stage_id) as req_state:
+            await self.engine.add_next_stage_input_async(
+                msgspec.structs.replace(
+                    stage_input,
+                    request_id=req_state.request_id,
+                    requested_replica_id=requested_replica_id,
+                )
+            )
+            return await self._stage_response(req_state)
+
+    @asynccontextmanager
+    async def _stage_request(
+        self, external_request_id: str, *, stage_id: int
+    ) -> AsyncGenerator[ClientRequestState, None]:
+        """Track one stage call; abort it if the caller is cancelled and always drop its state."""
+        if self._idle_timeout_s is not None:
+            raise OmniClientError(
+                "Stage-by-stage /v1/run requests are not supported when automatic idle sleep is enabled",
+                status_code=409,
+            )
+        self._check_weight_readiness()
+        request_id = f"{self._get_unique_request_id(external_request_id)}-{stage_id}"
+        req_state = ClientRequestState(request_id, external_request_id=external_request_id)
+        try:
+            self._final_output_handler()
+            self.request_states[request_id] = req_state
+            yield req_state
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                if request_id in self.request_states:
+                    await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
+            raise
+        finally:
+            self.request_states.pop(request_id, None)
+
+    async def _stage_response(self, req_state: ClientRequestState) -> NextStageInputMessage | OutputMessage:
+        """Wait for a stage call's response: the next stage input, or the finished output.
+
+        A final stage that decodes emits an unfinished output per step; those are skipped.
+        """
+        # This is analogous to _process_orchestrator_results.
+        while True:
+            response = await req_state.queue.get()
+            if isinstance(response, ErrorMessage):
+                if response.fatal:
+                    raise OmniEngineDeadError(response.error, error_stage_id=response.stage_id)
+                self._raise_nonfatal_error_message(response)
+            if not isinstance(response, OutputMessage) or response.finished:
+                return response
+
+    def _route_engine_message(self, msg: Any) -> bool:
+        if not isinstance(msg, NextStageInputMessage):
+            return False
+        req_state = self.request_states.get(msg.request_id)
+        if req_state is not None:
+            req_state.queue.put_nowait(msg)
+        return True
 
     async def encode(
         self,
@@ -550,13 +1090,18 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         failing the entire call. This keeps AsyncOmni usable while the orchestrator
         control plane is still being filled out.
         """
-        results = await self.engine.collective_rpc_async(
-            method=method,
-            timeout=timeout,
-            args=args,
-            kwargs=kwargs,
-            stage_ids=stage_ids,
-        )
+        if self._idle_timeout_s is not None and asyncio.current_task() is self._idle_transition:
+            self._check_idle_available()
+            control_timeout = _idle_control_timeout_s()
+            timeout = control_timeout if timeout is None else min(timeout, control_timeout)
+        async with self._guard_control_rpc():
+            results = await self.engine.collective_rpc_async(
+                method=method,
+                timeout=timeout,
+                args=args,
+                kwargs=kwargs,
+                stage_ids=stage_ids,
+            )
 
         unsupported_results = [
             index for index, result in enumerate(results) if isinstance(result, dict) and result.get("todo")
@@ -590,16 +1135,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             **timeout_kwargs,
         )
 
-        def check_result(result: Any) -> None:
-            if isinstance(result, (list, tuple)):
-                for item in result:
-                    check_result(item)
-            elif isinstance(result, dict):
-                if result.get("error") or result.get("todo") or result.get("supported") is False:
-                    raise RuntimeError(f"{method} failed: {result}")
-
-        for result in results:
-            check_result(result)
+        raise_for_collective_rpc_failure(results, lambda failure: f"{method} failed: {failure}")
         return results
 
     @staticmethod
@@ -620,27 +1156,34 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # NOTE: If the user request_id matches multiple requests, all of them will be
         # aborted. This is also what happens in this case in vLLM's output processor.
         internal_ids = [s.request_id for s in self.request_states.values() if s.external_request_id in request_ids]
+        # A submit parked on a full request queue would be admitted after this
+        # abort returned; revoke it before delegating to the Orchestrator.
+        await self._settle_pending_submits(internal_ids)
         await self._abort(internal_ids, timeout=timeout)
 
-    async def submit_interaction_async(
-        self,
-        request_id: str,
-        *,
-        interaction: OmniInteractionPrompt,
-    ) -> None:
-        """Apply a midway interaction to an active streaming diffusion request.
+    async def append_text(self, request_id: str, token_ids: list[int], *, final: bool = False) -> None:
+        """Append body IDs to exactly one submitted external request."""
+        internal_ids = [s.request_id for s in self.request_states.values() if s.external_request_id == request_id]
+        if len(internal_ids) != 1:
+            raise ValueError(f"Text input requires exactly one active request for {request_id!r}")
+        await self.engine.append_text_async(internal_ids[0], token_ids, final=final)
 
-        ``request_id`` is the external id created by the server-side session,
-        matching the value passed to :meth:`generate`.
-        """
-        event = interaction.get("event")
-        prompt = event.get("prompt") if isinstance(event, dict) else None
-        if isinstance(event, dict) and "prompt" in event and (not isinstance(prompt, str) or not prompt):
-            raise ValueError("prompt must be non-empty")
-        transition_chunks = interaction.get("transition_chunks")
-        if transition_chunks is not None and transition_chunks < 0:
-            raise ValueError("transition_chunks must be >= 0")
+    async def update_streaming_playback(self, request_id: str, position_seconds: float) -> None:
+        """Forward external-session playback progress to the diffusion engine."""
+        self.validate_streaming_playback_request()
+        for state in list(self.request_states.values()):
+            if state.external_request_id == request_id:
+                await self._engine_core_rpc(
+                    "update_streaming_playback", stage_ids=[0], args=(state.request_id, position_seconds)
+                )
 
+    def validate_streaming_playback_request(self) -> None:
+        """Validate pacing topology before a realtime video request starts."""
+        if self.num_stages != 1 or self.engine.get_stage_metadata(0).stage_type != "diffusion":
+            raise ValueError("playback feedback requires single-stage diffusion")
+
+    def _resolve_interaction_request(self, request_id: str) -> str:
+        """Validate and map an external streaming id to its internal id."""
         if self.num_stages != 1:
             raise ValueError("interaction requires single-stage diffusion")
         stage_meta = self.engine.get_stage_metadata(0)
@@ -654,13 +1197,118 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             raise ValueError(
                 f"interaction requires exactly one active request for {request_id!r}, found {len(internal_ids)}"
             )
+        return internal_ids[0]
 
-        await self.engine.submit_interaction_async(
-            internal_ids[0],
-            interaction=interaction,
-        )
+    def _interaction_reservations_map(self) -> dict[tuple[str, str], float | None]:
+        """Lazily provide state for lightweight objects that skip ``__init__``."""
+        reservations = getattr(self, "_interaction_reservations", None)
+        if reservations is None:
+            reservations = {}
+            self._interaction_reservations = reservations
+        return reservations
+
+    async def reserve_streaming_interaction(self, request_id: str, event_id: str) -> float | None:
+        """Reserve an engine-clock ingress timestamp without waiting for a worker RPC."""
+        internal_id = self._resolve_interaction_request(request_id)
+        reservations = self._interaction_reservations_map()
+        reservation_key = (internal_id, event_id)
+        reservations[reservation_key] = None
+        try:
+            stamps = await self._engine_core_rpc(
+                "track_streaming_interaction", stage_ids=[0], args=(internal_id, event_id)
+            )
+        except BaseException:
+            # Keep the placeholder so the caller's cancellation/error path can
+            # release the engine-side reservation exactly once.
+            raise
+        stamp = next((value for value in stamps if value is not None), None)
+        if stamp is not None:
+            reservations[reservation_key] = float(stamp)
+        else:
+            reservations.pop(reservation_key, None)
+        return stamp
+
+    async def release_streaming_interaction(self, request_id: str, event_id: str) -> None:
+        """Release a reservation that will not be delivered to the worker."""
+        internal_id = self._resolve_interaction_request(request_id)
+        reservations = self._interaction_reservations_map()
+        reservation_key = (internal_id, event_id)
+        if reservation_key not in reservations:
+            return
+        reservations.pop(reservation_key, None)
+        await self._engine_core_rpc("track_streaming_interaction", stage_ids=[0], args=(internal_id, event_id, False))
+
+    async def _release_rejected_interaction(self, request_id: str, event_id: str) -> None:
+        # The engine clears a playback reservation only when the interaction
+        # reaches it, so one rejected before delivery would block a paced
+        # stream for good. Releasing an untracked event is a no-op.
+        self._interaction_reservations_map().pop((request_id, event_id), None)
+        try:
+            await self._engine_core_rpc(
+                "track_streaming_interaction", stage_ids=[0], args=(request_id, event_id, False)
+            )
+        except Exception:
+            logger.debug("Failed to release rejected interaction %s for req %s", event_id, request_id, exc_info=True)
+
+    async def submit_interaction_async(
+        self,
+        request_id: str,
+        *,
+        interaction: OmniInteractionPrompt,
+        track_playback: bool = False,
+        on_error: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> float | None:
+        """Apply a midway interaction to an active streaming diffusion request.
+
+        ``request_id`` is the external id created by the server-side session,
+        matching the value passed to :meth:`generate`.
+
+        Submission only queues the interaction. If the engine rejects it later,
+        the request keeps generating and ``on_error`` is awaited with
+        ``(event_id, message)``. One callback serves all of the request's
+        interactions; the latest one passed applies. Without a callback the
+        rejection is logged.
+        """
+        event = interaction.get("event")
+        prompt = event.get("prompt") if isinstance(event, dict) else None
+        if isinstance(event, dict) and "prompt" in event and (not isinstance(prompt, str) or not prompt):
+            raise ValueError("prompt must be non-empty")
+        transition_chunks = interaction.get("transition_chunks")
+        if transition_chunks is not None and transition_chunks < 0:
+            raise ValueError("transition_chunks must be >= 0")
+
+        internal_id = self._resolve_interaction_request(request_id)
+        if on_error is not None:
+            self.request_states[internal_id].interaction_error_handler = on_error
+        event_id = interaction.get("event_id", "")
+        reservations = self._interaction_reservations_map()
+        reservation_key = (internal_id, event_id)
+        received_at = reservations.get(reservation_key)
+        reserved = reservation_key in reservations
+        reservation_attempted = track_playback and not reserved
+        try:
+            if reservation_attempted:
+                received_at = await self.reserve_streaming_interaction(request_id, event_id)
+                reserved = received_at is not None
+            # ``received_at`` is an engine-owned field. A direct caller may put
+            # one in the TypedDict, but it must never reach the runner unchanged.
+            interaction = {**interaction}
+            interaction.pop("received_at", None)
+            if received_at is not None:
+                interaction["received_at"] = received_at
+            await self.engine.submit_interaction_async(internal_id, interaction=interaction)
+        except BaseException:
+            if reserved or reservation_attempted:
+                try:
+                    await self.release_streaming_interaction(request_id, event_id)
+                except Exception:
+                    logger.debug("Failed to release interaction reservation", exc_info=True)
+            raise
+        else:
+            reservations.pop(reservation_key, None)
         if self.log_stats:
             logger.info("[AsyncOmni] Queued interaction for request %s", request_id)
+        return received_at
 
     def _split_stage_ids_by_type(self, stage_ids: list[int] | None = None) -> tuple[list[int], list[int]]:
         """Split stage ids into AR/LLM (EngineCore) vs diffusion (worker RPC)."""
@@ -711,7 +1359,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             per_stage.setdefault(sid, set()).update(tag_set)
         self._refresh_union_sleeping_tags()
 
-    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str]) -> None:
+    def _wake_is_current(self, admission_epoch: int) -> bool:
+        return (
+            getattr(self, "_admission_epoch", 0) == admission_epoch
+            and not self._pending_level2_sleeps
+            and not self._level2_sleeping
+        )
+
+    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str], admission_epoch: int) -> None:
+        if not self._wake_is_current(admission_epoch):
+            raise RuntimeError("wake_up() was superseded by a newer sleep or pause")
         per_stage = getattr(self, "_stage_sleeping_tags", None)
         if per_stage is None:
             self._sleeping_tags = set()
@@ -751,14 +1408,20 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         vLLM EngineCore.sleep). Call this API when you need pause *without*
         freeing GPU memory (e.g. weight sync).
         """
+        self._check_idle_lifecycle()
         if wait_for_inflight_requests:
             mode = "wait"
 
         async with self._pause_cond:
             # Keep running EngineCore pause + cache clear even when frontend
             # admission is already paused (sleep or a prior pause_generation).
-            self._paused = True
+            self._begin_admission_pause()
             self._hold_admission_until_resume = True
+            # Cancel under the lock, matching sleep(): with the gate closed,
+            # a generate that has not passed it cannot register a submit the
+            # snapshot would miss.
+            if mode == "abort":
+                self._cancel_pending_submits()
 
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         if mode != "keep":
@@ -799,6 +1462,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     async def resume_generation(self, stage_ids: list[int] | None = None) -> None:
         """Resume generation after :meth:`pause_generation`."""
+        self._check_idle_lifecycle()
+        self._check_weight_readiness()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         if ar_stage_ids:
             logger.info("[%s] Resuming AR stage(s) %s via EngineCore", self._name, ar_stage_ids)
@@ -835,6 +1500,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self,
         profile_prefix: str | None = None,
         stages: list[int] | None = None,
+        *,
+        delay_iterations: int | None = None,
+        max_iterations: int | None = None,
+        profiler_kwargs: dict[str, Any] | None = None,
     ) -> list[Any]:
         """Start profiling specified stages.
 
@@ -843,8 +1512,27 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         Args:
             profile_prefix: Optional prefix for the trace file names.
             stages: List of stage IDs to profile. If None, profiles all stages.
+            delay_iterations: Optional per-session delayed start (vLLM compat).
+            max_iterations: Optional per-session iteration cap (vLLM compat).
+            profiler_kwargs: Optional per-session profiler constructor overrides.
         """
-        return await self.collective_rpc(method="profile", args=(True, profile_prefix), stage_ids=stages)
+        validate_profile_iteration_bounds(delay_iterations, max_iterations)
+        # Mirror upstream ExecutorBase.profile: forward the per-session
+        # controls as kwargs only when set, so workers without them keep
+        # working with plain (is_start, profile_prefix) args.
+        kwargs: dict[str, Any] = {}
+        if delay_iterations is not None:
+            kwargs["delay_iterations"] = delay_iterations
+        if max_iterations is not None:
+            kwargs["max_iterations"] = max_iterations
+        if profiler_kwargs is not None:
+            kwargs["profiler_kwargs"] = profiler_kwargs
+        return await self.collective_rpc(
+            method="profile",
+            args=(True, profile_prefix),
+            kwargs=kwargs or None,
+            stage_ids=stages,
+        )
 
     async def stop_profile(self, stages: list[int] | None = None) -> list[Any]:  # type: ignore[override]
         """Stop profiling specified stages.
@@ -872,11 +1560,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         cleared by the orchestrator before resetting their engine cores.
         Call while generation is paused to avoid racing new inputs.
         """
-        ar_stage_ids, _ = self._split_stage_ids_by_type(stage_ids)
-        if 0 in ar_stage_ids:
-            await asyncio.wait_for(self._clear_frontend_mm_cache(), timeout=timeout)
-        if ar_stage_ids:
-            await self._engine_core_rpc("reset_mm_cache", stage_ids=ar_stage_ids, timeout=timeout)
+        async with self._guard_control_rpc():
+            ar_stage_ids, _ = self._split_stage_ids_by_type(stage_ids)
+            if 0 in ar_stage_ids:
+                await asyncio.wait_for(self._clear_frontend_mm_cache(), timeout=timeout)
+            if ar_stage_ids:
+                await self._engine_core_rpc("reset_mm_cache", stage_ids=ar_stage_ids, timeout=timeout)
 
     async def reset_encoder_cache(
         self, *, stage_ids: list[int] | None = None, timeout: float = CACHE_RESET_TIMEOUT_S
@@ -915,14 +1604,24 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         return all(self._coerce_stage_bool(result) for result in results)
 
     async def release_kv_cache_memory(
-        self, *, stage_ids: list[int] | None = None, timeout: float = CACHE_RESET_TIMEOUT_S
+        self,
+        reset_connector: bool = True,
+        *,
+        stage_ids: list[int] | None = None,
+        timeout: float = CACHE_RESET_TIMEOUT_S,
     ) -> None:
         """Discard AR-stage KV memory after a completed generation pause.
 
         EngineCore checks that the scheduler is paused and all executor
         memory is resident. Diffusion stages have no KV cache to release.
         Restore KV memory with ``wake_up(tags=["kv_cache"])`` before resuming.
+
+        ``reset_connector`` is accepted for upstream ``EngineClient``
+        compatibility; omni stages own their connector teardown inside the
+        stage-side release RPC.
         """
+        self._check_idle_lifecycle()
+        _ = reset_connector
         ar_stage_ids, _ = self._split_stage_ids_by_type(stage_ids)
         if not ar_stage_ids:
             return
@@ -937,9 +1636,17 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._hold_admission_until_resume = True
 
     async def sleep(
-        self, stage_ids: list[int] | None = None, level: int = 2, mode: PauseMode = "abort"
+        self,
+        stage_ids: list[int] | None = None,
+        level: int = 2,
+        mode: PauseMode = "abort",
+        reset_connector: bool = True,
     ) -> list[OmniACK]:
         """Put stages to sleep.
+
+        ``reset_connector`` is accepted for upstream ``EngineClient``
+        compatibility; omni stages own their connector teardown inside the
+        stage-side sleep RPC.
 
         AR/LLM stages use EngineCore.sleep (pause scheduler, wait idle, then
         offload/discard memory) — matching vLLM AsyncLLM.sleep.
@@ -963,14 +1670,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # ``_paused = True`` would wedge generate() for good: nothing was
         # slept, so wake_up() has no tags to restore and never reaches the
         # block that clears ``_paused``.
+        self._check_weight_readiness()
+        self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
+        for stage_id in diffusion_stage_ids:
+            validate_diffusion_stage_sleep(self.engine.stage_configs[stage_id])
 
         # Block admission before any sleep RPC so generate() waits on
         # _pause_cond during the drain/offload window. Wait until generate()
         # coroutines that already passed the pause check have submitted (or
         # failed) so EngineCore does not see ADD frames while sleeping.
         async with self._pause_cond:
-            self._paused = True
+            self._begin_admission_pause()
+            # Cancel inside the lock, after the gate closed (matching
+            # pause_generation's ordering): a generate that has not passed
+            # the gate cannot register a submit this snapshot would miss.
+            if mode == "abort":
+                self._cancel_pending_submits()
             await self._pause_cond.wait_for(lambda: getattr(self, "_admitting", 0) == 0)
         # EngineCore.sleep resets receiver caches itself; only clear P0 here.
         if 0 in ar_stage_ids:
@@ -1007,23 +1723,34 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 for sid in ar_stage_ids
             )
             self._record_stage_sleep(ar_stage_ids, sleep_tags)
-            if level == 2:
+            if level == 2 and not ar_level2_wake_enabled():
                 self._level2_sleeping = True
 
         if diffusion_stage_ids:
-            acks: list[OmniACK] = []
             try:
-                acks = await self._sleep_diffusion(diffusion_stage_ids, level)
+                sleep = self._sleep_diffusion(diffusion_stage_ids, level)
+                if level == 2:
+                    task = asyncio.create_task(sleep)
+                    self._pending_level2_sleeps.add(task)
+                    task.add_done_callback(self._finish_level2_sleep)
+                    acks = await asyncio.shield(task)
+                else:
+                    acks = await sleep
             finally:
-                # A failed sleep may have released part of a stage, so wake_up must still reach it.
                 self._record_stage_sleep(diffusion_stage_ids, sleep_tags)
-                # Level 2 has discarded weights only where a replica finished its sleep.
-                if level == 2 and any(self._diffusion_ack_error(ack) is None for ack in acks):
-                    self._level2_sleeping = True
             self._raise_on_diffusion_errors("handle_sleep_task", acks)
             final_acks.extend(acks)
 
         return final_acks
+
+    def _finish_level2_sleep(self, task: asyncio.Task[list[OmniACK]]) -> None:
+        """Keep wake blocked unless every stage confirms it retained its weights."""
+        self._pending_level2_sleeps.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            self._level2_sleeping = True
+            return
+        if any(self._diffusion_discarded_weights(ack) for ack in task.result()):
+            self._level2_sleeping = True
 
     async def _sleep_diffusion(self, stage_ids: list[int], level: int) -> list[OmniACK]:
         """Worker-level sleep RPC for diffusion stages only."""
@@ -1034,7 +1761,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         logger.info("[%s] Sleep (diffusion) initiated (Task: %s).", self._name, task_id)
         task = OmniSleepTask(level=level, task_id=task_id)
         rpc_results = await self.collective_rpc(method="handle_sleep_task", args=(task,), stage_ids=stage_ids)
-        return await self._resolve_diffusion_acks(rpc_results)
+        acks = await self._resolve_diffusion_acks(rpc_results)
+        if level == 2 and len(acks) < total_workers:
+            raise RuntimeError(f"Expected {total_workers} diffusion sleep acknowledgements, got {len(acks)}")
+        return acks
 
     async def _resolve_diffusion_acks(self, rpc_results: list[Any]) -> list[OmniACK]:
         """Resolve the ACKs of a diffusion worker RPC."""
@@ -1055,6 +1785,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         errors = [error for ack in acks if (error := cls._diffusion_ack_error(ack))]
         if errors:
             raise RuntimeError(f"{method} failed: {'; '.join(errors)}")
+
+    @classmethod
+    def _diffusion_discarded_weights(cls, ack: OmniACK | dict[str, Any]) -> bool:
+        """A failed level-two sleep can still leave some ranks without weights."""
+        if cls._diffusion_ack_error(ack) is None:
+            return True
+        metadata = ack.get("metadata") if isinstance(ack, dict) else getattr(ack, "metadata", None)
+        return not metadata or metadata.get("weights_discarded") is not False
 
     @staticmethod
     def _diffusion_ack_error(ack: OmniACK | dict[str, Any]) -> str | None:
@@ -1085,14 +1823,20 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         requests. Diffusion-only ``sleep`` uses ``_paused`` only as a race
         guard; this method restores admission after a successful wake.
         """
+        self._check_idle_lifecycle()
         self._final_output_handler()
+        admission_epoch = getattr(self, "_admission_epoch", 0)
 
+        if self._pending_level2_sleeps:
+            raise RuntimeError("wake_up() is blocked while sleep(level=2) is pending")
         if getattr(self, "_level2_sleeping", False):
             raise NotImplementedError(
-                "wake_up() after sleep(level=2) is not yet implemented: weights were "
+                "wake_up() after sleep(level=2) is not yet implemented: weights may have been "
                 "discarded from GPU and reloading from disk is not yet supported. "
                 "Use sleep(level=1) instead, which offloads weights to CPU RAM "
-                "and supports fast DMA restore."
+                "and supports fast DMA restore. AR-only callers that rewrite every "
+                "weight after wake (RL weight sync) can set "
+                "VLLM_OMNI_AR_SLEEP_DISCARD_WEIGHTS=1."
             )
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         target_stage_ids = ar_stage_ids + diffusion_stage_ids
@@ -1127,30 +1871,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 )
                 for sid in ar_stage_ids
             )
-            self._clear_stage_sleep(ar_stage_ids, requested_tags)
+            self._clear_stage_sleep(ar_stage_ids, requested_tags, admission_epoch)
 
         for sid in diffusion_stage_ids:
             final_acks.extend(await self._wake_diffusion([sid], requested_tags))
-            self._clear_stage_sleep([sid], requested_tags)
+            self._clear_stage_sleep([sid], requested_tags, admission_epoch)
         if diffusion_stage_ids:
             await asyncio.sleep(0.1)
 
-        # Only clear the level-2 flag once all tags are warm, in case partial
-        # wake support (e.g. tags=["kv_cache"] only) is added in the future.
-        if not getattr(self, "_sleeping_tags", None):
-            self._level2_sleeping = False
         logger.info(
             "[%s] Wake-up complete for stage(s) %s.",
             self._name,
             ar_stage_ids + diffusion_stage_ids,
         )
-        # Diffusion-only sleep uses `_paused` as a race guard. Restore
-        # generate() admission after memory is back. AR/mixed sleep and
-        # pause_generation keep the trainer hold until resume_generation.
-        if not getattr(self, "_hold_admission_until_resume", False):
-            async with self._pause_cond:
+        async with self._pause_cond:
+            if self._wake_is_current(admission_epoch) and not getattr(self, "_hold_admission_until_resume", False):
                 self._paused = False
-                self._pause_cond.notify_all()
+            self._pause_cond.notify_all()
         return final_acks
 
     async def _wake_diffusion(self, stage_ids: list[int], requested_tags: list[str]) -> list[OmniACK]:
@@ -1176,11 +1913,29 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             return bool(self._sleeping_tags_for_stages(stage_ids))
         return bool(getattr(self, "_sleeping_tags", None))
 
+    async def checkpoint_prepare(self, mode: PauseMode = "wait", release_weights: bool = False) -> NoReturn:
+        """Reject process checkpointing without draining or modifying stages.
+
+        ``release_weights`` is accepted for upstream ``EngineClient``
+        compatibility (the protocol gained it after omni's stub was written);
+        omni rejects checkpointing either way.
+        """
+        raise NotImplementedError("AsyncOmni does not support process checkpointing.")
+
+    async def checkpoint_restore(self) -> NoReturn:
+        """Keep the checkpoint interface concrete for newer vLLM EngineClient."""
+        raise NotImplementedError("AsyncOmni does not support process checkpointing.")
+
+    async def checkpoint_state(self) -> NoReturn:
+        """Do not report a checkpoint lifecycle state that Omni does not own."""
+        raise NotImplementedError("AsyncOmni does not support process checkpointing.")
+
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into all stages.
 
         Returns True only if all concretely-implemented stages report success.
         """
+        self._check_weight_readiness()
         results = await self.collective_rpc(method="add_lora", args=(lora_request,))
         concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
         return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
@@ -1190,6 +1945,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
         TODO(AsyncOmni): add richer per-stage error reporting to the public API.
         """
+        self._check_weight_readiness()
         results = await self.collective_rpc(method="remove_lora", args=(adapter_id,))
         concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
         return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
@@ -1238,7 +1994,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     async def is_tracing_enabled(self) -> bool:
         """Check if tracing is enabled."""
-        return False
+        return self.engine.tracer_provider is not None
 
     async def notify_kv_transfer_request_rejected(
         self,
@@ -1257,21 +2013,381 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             request_id,
         )
 
-    async def start_weight_update(self, is_checkpoint_format: bool = True) -> None:
-        """Start a new weight update.
+    def _weight_transfer_stage_ids(self) -> list[int]:
+        """Resolve participants from deployment config even when a replica is offline."""
+        enabled: list[int] = []
+        configs = getattr(self.engine, "stage_configs", ())
+        for index, pool in enumerate(getattr(self.engine, "stage_pools", ())):
+            stage = configs[index] if index < len(configs) else None
+            cfg = getattr(pool, "stage_vllm_config", None)
+            if any(
+                getattr(source, "weight_transfer_config", None) is not None
+                for source in (
+                    stage,
+                    getattr(stage, "diffusion_config", None),
+                    getattr(stage, "engine_args", None),
+                    cfg,
+                    getattr(cfg, "diffusion_config", None),
+                    getattr(getattr(pool, "stage_client", None), "od_config", None),
+                )
+            ):
+                enabled.append(index)
+        return enabled
 
-        Omni does not currently support weight transfer, so this is a no-op.
+    @property
+    def weight_transfer_enabled(self) -> bool:
+        """Whether any stage was configured with weight transfer.
+
+        Used to gate the weight-transfer HTTP routes: the admin endpoints are
+        only mounted when the feature is actually enabled via
+        ``weight_transfer_config`` in the deploy config.
         """
-        logger.debug("Weight update start requested (no-op in omni)")
+        return bool(self._weight_transfer_stage_ids())
 
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the current weight update.
+    _weight_rpc_busy = False
+    _weight_chunk_received = False
+    _active_update_id: str | None = None
+    _weight_reload_required = False
+    _weight_targets: tuple[_WeightTarget, ...] = ()
+    _weight_reply_counts: tuple[int, ...] = ()
 
-        Omni does not currently support weight transfer, so this is a no-op.
-        ``weight_version`` is accepted for upstream ``EngineClient`` protocol
-        compatibility (RLHF weight-transfer routers pass it positionally).
+    @cached_property
+    def _committed_update_ids(self) -> dict[str, str]:
+        return {}
+
+    @cached_property
+    def _aborted_update_ids(self) -> set[str]:
+        return set()
+
+    @cached_property
+    def _published_weight_versions(self) -> set[str]:
+        return {self._committed_weight_version()}
+
+    @contextmanager
+    def _weight_operation(self) -> Iterator[None]:
+        if self._weight_rpc_busy:
+            raise WeightUpdateConflictError("A weight transfer operation is in progress")
+        self._weight_rpc_busy = True
+        try:
+            yield
+        finally:
+            self._weight_rpc_busy = False
+
+    def _weight_transfer_targets(self, stage_ids: list[int]) -> tuple[_WeightTarget, ...]:
+        if not stage_ids:
+            raise RuntimeError("No stage has weight transfer enabled. Set weight_transfer_config in the deploy config.")
+        targets: list[_WeightTarget] = []
+        for stage_id in stage_ids:
+            pool = self.engine.stage_pools[stage_id]
+            if not pool.clients or any(client is None for client in pool.clients):
+                raise WeightUpdateUnavailableError("A weight transfer replica is unavailable")
+            for index, client in enumerate(pool.clients):
+                engines = tuple(getattr(client, "core_engines", ()))
+                targets.append((stage_id, index, id(client), engines))
+        return tuple(targets)
+
+    async def _weight_transfer_rpc(self, method: str, args: tuple[object, ...] = ()) -> bool:
+        """Require a reply from every replica and check all reported ranks.
+
+        Lifecycle methods normally return None. Only an explicit True on
+        abort confirms that the previous weights are still usable.
         """
-        logger.debug("Weight update finish requested (no-op in omni)")
+        stage_ids = self._weight_transfer_stage_ids()
+        targets = self._weight_transfer_targets(stage_ids)
+        if self._weight_targets and targets != self._weight_targets:
+            raise WeightUpdateUnavailableError("Weight transfer replicas changed during the update")
+        if self._active_update_id is not None:
+            self._weight_targets = targets
+
+        aborting = method == "abort_weight_update"
+        timeout = WEIGHT_ABORT_TIMEOUT_S if aborting else WEIGHT_TRANSFER_TIMEOUT_S
+        with anyio.fail_after(timeout, shield=aborting):
+            results = await self.collective_rpc(method=method, timeout=timeout, args=args, stage_ids=stage_ids)
+        if len(results) != len(targets) or self._weight_transfer_targets(stage_ids) != targets:
+            raise WeightUpdateUnavailableError("Missing weight transfer replica confirmation")
+
+        counts = []
+        confirmed = True
+        worker_error = None
+        for index, result in enumerate(results):
+            if isinstance(result, dict) and result.get("supported") is False and result.get("unavailable") is False:
+                worker_error = RuntimeError(f"{method} failed on a worker: {result.get('error')}")
+                continue
+            replies = list(_weight_rpc_replies(result))
+            if self._weight_reply_counts and len(replies) != self._weight_reply_counts[index]:
+                raise WeightUpdateUnavailableError("Weight transfer rank count changed during the update")
+            counts.append(len(replies))
+            for reply in replies:
+                if isinstance(reply, dict) and reply.get("supported") is False:
+                    raise WeightUpdateUnavailableError(f"{method} unavailable on a replica: {reply.get('error')}")
+                if reply is False and aborting:
+                    raise WeightUpdateConflictError("Worker rejected the weight update ID")
+                if reply is not None and reply is not True:
+                    raise RuntimeError(f"{method} failed on a worker: {reply}")
+                confirmed &= reply is True
+        if worker_error is not None:
+            raise worker_error
+        if self._active_update_id is not None:
+            self._weight_reply_counts = tuple(counts)
+        return confirmed
+
+    async def init_weight_transfer_engine(
+        self,
+        init_request: WeightTransferInitRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        init_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
+        """Initialize weight transfer on all configured stages.
+
+        Args:
+            init_request: Backend-specific initialization information. Either
+                the raw ``init_info`` mapping (what omni's own weight-transfer
+                router and trainer clients pass positionally) or an upstream
+                ``WeightTransferInitRequest`` carrying it, matching the
+                ``EngineClient`` protocol signature.
+            init_info: Keyword-only alias of ``init_request``, kept for the
+                0.35 callers that pass the raw mapping as ``init_info=``.
+                Exactly one of the two must be supplied. ``None`` is not a
+                valid payload, so ``msgspec.UNSET`` marks "not passed".
+        """
+        if isinstance(init_request, msgspec.UnsetType):
+            if isinstance(init_info, msgspec.UnsetType):
+                raise TypeError(
+                    "init_weight_transfer_engine() missing required argument init_request= (or its alias init_info=)"
+                )
+            init_request = init_info
+        elif not isinstance(init_info, msgspec.UnsetType):
+            raise TypeError(
+                "init_weight_transfer_engine() got both init_request= and init_info=; pass the payload exactly once"
+            )
+        # Mappings are already the init_info payload; only a typed upstream
+        # request wraps it and must be unwrapped before the stage RPC.
+        payload = init_request if isinstance(init_request, Mapping) else init_request.init_info
+        with self._weight_operation():
+            if self._active_update_id is not None:
+                raise WeightUpdateConflictError("Cannot initialize during a weight update")
+            await self._weight_transfer_rpc("init_weight_transfer_engine", (payload,))
+
+    async def get_weight_version(self) -> str:
+        """Return the committed version to the upstream EngineClient API."""
+        return self._committed_weight_version()
+
+    def _committed_weight_version(self) -> str:
+        """Return the last committed policy version, even during an update."""
+        return str(getattr(self, "_weight_version", "0"))
+
+    def _check_weight_health(self) -> None:
+        if self._weight_reload_required:
+            raise WeightUpdateUnavailableError("Recreate the rollout engine before serving or updating weights")
+
+    def _check_weight_readiness(self) -> None:
+        self._check_weight_health()
+        if self._active_update_id is not None:
+            raise WeightUpdateUnavailableError("A weight update is in progress")
+
+    def weight_transfer_status(self) -> dict[str, object]:
+        return {
+            "weight_version": self._committed_weight_version(),
+            "active_update_id": self._active_update_id,
+            "inference_ready": not self._weight_reload_required and self._active_update_id is None,
+            "requires_recovery": self._weight_reload_required,
+        }
+
+    def _check_update_owner(self, update_id: str | None) -> None:
+        owner = UNNAMED_UPDATE_ID if update_id is None else update_id
+        if update_id == UNNAMED_UPDATE_ID or self._active_update_id != owner:
+            raise WeightUpdateConflictError("Weight update_id does not match the active session")
+
+    def _clear_weight_update(self) -> None:
+        self._active_update_id = None
+        self._weight_chunk_received = False
+        self._weight_targets = ()
+        self._weight_reply_counts = ()
+
+    async def _abort_stages(self) -> bool:
+        args = () if self._active_update_id == UNNAMED_UPDATE_ID else (self._active_update_id,)
+        return await self._weight_transfer_rpc("abort_weight_update", args)
+
+    async def _require_weight_reload(self) -> None:
+        self._weight_reload_required = True
+        if hasattr(self, "_pause_cond"):
+            await self._notify_generation_waiters()
+
+    async def _fail_weight_update(self, *, uncertain: bool = False) -> None:
+        untouched = False
+        try:
+            untouched = await self._abort_stages()
+            if self._active_update_id is not None and self._active_update_id != UNNAMED_UPDATE_ID:
+                self._aborted_update_ids.add(self._active_update_id)
+        except Exception:
+            logger.exception("Failed to clean up weight update %s", self._active_update_id)
+        finally:
+            self._clear_weight_update()
+            if uncertain or not untouched:
+                await self._require_weight_reload()
+
+    async def start_weight_update(self, update_id: str | None = None) -> dict[str, str]:
+        """Reserve the session before sending the first worker RPC."""
+        if update_id is not None and (
+            not isinstance(update_id, str) or not update_id.strip() or update_id == UNNAMED_UPDATE_ID
+        ):
+            raise ValueError("update_id must be a non-empty, non-reserved string")
+
+        with self._weight_operation():
+            self._check_weight_health()
+            session = update_id or UNNAMED_UPDATE_ID
+            if self._active_update_id is not None:
+                if update_id != self._active_update_id:
+                    raise WeightUpdateConflictError("Another weight update session is already active")
+            elif session in self._aborted_update_ids:
+                raise WeightUpdateConflictError("This update was aborted. Start with a fresh update_id.")
+            elif session in self._committed_update_ids:
+                return {
+                    "outcome": "COMMITTED",
+                    "weight_version": self._committed_update_ids[session],
+                    "update_id": session,
+                }
+            else:
+                if getattr(self, "_admitting", 0) or getattr(self, "request_states", None):
+                    raise WeightUpdateConflictError("Drain generation before starting a weight update")
+                self._weight_targets = self._weight_transfer_targets(self._weight_transfer_stage_ids())
+                self._active_update_id = session
+                try:
+                    if update_id is None:
+                        await self._weight_transfer_rpc("start_weight_update")
+                    else:
+                        await self._weight_transfer_rpc("start_weight_update_with_id", (update_id,))
+                except BaseException as exc:
+                    await self._fail_weight_update(
+                        uncertain=isinstance(exc, (TimeoutError, WeightUpdateUnavailableError))
+                    )
+                    raise
+                logger.info("Weight update started on %d replicas", len(self._weight_targets))
+            return {"outcome": "IN_PROGRESS", "weight_version": self._committed_weight_version(), "update_id": session}
+
+    async def update_weights(
+        self,
+        request: WeightTransferUpdateRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        update_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
+        """Check chunk ownership before forwarding the backend payload.
+
+        Args:
+            request: Backend-specific update information containing weight data.
+                Either the raw ``update_info`` mapping (what omni's own
+                weight-transfer router and trainer clients pass positionally) or
+                an upstream ``WeightTransferUpdateRequest`` carrying it — the
+                online RL router calls this with ``request=`` as a keyword.
+            update_info: Keyword-only alias of ``request``, kept for the 0.35
+                callers that pass the raw mapping as ``update_info=``. Exactly
+                one of the two must be supplied. ``None`` is not a valid
+                payload, so ``msgspec.UNSET`` marks "not passed".
+        """
+        if isinstance(request, msgspec.UnsetType):
+            if isinstance(update_info, msgspec.UnsetType):
+                raise TypeError("update_weights() missing required argument request= (or its alias update_info=)")
+            request = update_info
+        elif not isinstance(update_info, msgspec.UnsetType):
+            raise TypeError("update_weights() got both request= and update_info=; pass the payload exactly once")
+        # Mappings are already the update_info payload; only a typed upstream
+        # request wraps it and must be unwrapped before the stage RPC.
+        payload = request if isinstance(request, Mapping) else request.update_info
+        if isinstance(payload, list):
+            raise ValueError(
+                "AsyncOmni.update_weights() does not support per-rank list update_info payloads; pass a single mapping."
+            )
+        if not isinstance(payload, Mapping):
+            raise TypeError(f"update_weights() expected a mapping payload, got {type(payload).__name__}")
+        with self._weight_operation():
+            self._check_weight_health()
+            if self._active_update_id is None:
+                raise WeightUpdateConflictError("No weight update session is active")
+            self._check_update_owner(payload.get("update_id"))
+            if "update_id" in payload:
+                payload = {key: value for key, value in payload.items() if key != "update_id"}
+            try:
+                await self._weight_transfer_rpc("update_weights", (payload,))
+                is_ipc = any(key in payload for key in ("ipc_handles", "ipc_handles_pickled", "ipc_handles_wire"))
+                if not is_ipc or payload.get("names"):
+                    self._weight_chunk_received = True
+            except BaseException as exc:
+                await self._fail_weight_update(
+                    uncertain=isinstance(exc, (TimeoutError, WeightUpdateUnavailableError, asyncio.CancelledError))
+                )
+                raise
+
+    async def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        update_id: str | None = None,
+    ) -> dict[str, str]:
+        """Publish the version only after all workers have finished."""
+        with self._weight_operation():
+            self._check_weight_health()
+            if self._active_update_id is not None:
+                self._check_update_owner(update_id)
+            elif update_id is not None and update_id in self._committed_update_ids:
+                version = self._committed_update_ids[update_id]
+                if weight_version is not None and str(weight_version) != version:
+                    raise WeightUpdateConflictError("This update was committed with another weight version")
+                return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id}
+            if not self._weight_chunk_received:
+                raise WeightUpdateConflictError("Cannot publish a weight update without a nonempty chunk")
+            version = str(weight_version) if weight_version is not None else ""
+            if not version.strip():
+                version = self._committed_weight_version()
+                while version in self._published_weight_versions:
+                    version = str(int(version) + 1) if version.isdecimal() else f"{version}+1"
+            elif version in self._published_weight_versions:
+                raise WeightUpdateConflictError("This weight version has already been published")
+            try:
+                if update_id is None:
+                    await self._weight_transfer_rpc("finish_weight_update")
+                else:
+                    await self._weight_transfer_rpc("finish_weight_update_with_id", (update_id,))
+            except BaseException:
+                await self._fail_weight_update(uncertain=True)
+                raise
+            self._published_weight_versions.add(version)
+            self._weight_version = version
+            logger.info("Published weight version %r", version)
+            if update_id is not None:
+                self._committed_update_ids[update_id] = version
+            self._clear_weight_update()
+            return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id or UNNAMED_UPDATE_ID}
+
+    async def abort_weight_update(self, update_id: str | None = None) -> dict[str, object]:
+        """Close a matching session. Never infer rollback from cleanup alone."""
+        with self._weight_operation():
+            if self._active_update_id is None:
+                if update_id is not None and update_id in self._committed_update_ids:
+                    return {
+                        "outcome": "COMMITTED",
+                        "aborted": False,
+                        "committed_weight_version": self._committed_update_ids[update_id],
+                        **self.weight_transfer_status(),
+                    }
+                aborted = update_id in self._aborted_update_ids
+            else:
+                self._check_update_owner(update_id)
+                try:
+                    untouched = await self._abort_stages()
+                except BaseException:
+                    await self._require_weight_reload()
+                    raise
+                if not untouched:
+                    await self._require_weight_reload()
+                logger.info("Weight update aborted, recovery required: %s", self._weight_reload_required)
+                if update_id is not None:
+                    self._aborted_update_ids.add(update_id)
+                self._clear_weight_update()
+                aborted = True
+            return {
+                "outcome": "RELOAD_REQUIRED" if self._weight_reload_required else "ABORTED",
+                "aborted": aborted,
+                **self.weight_transfer_status(),
+            }
 
     async def do_log_stats(self) -> None:
         """Log statistics.

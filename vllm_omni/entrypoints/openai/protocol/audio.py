@@ -1,21 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import math
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import numpy as np
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 # Bound int request fields to avoid overflow issues.
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 
 _MAX_EMBEDDING_DIM = 8192
+# Structural bounds for pre-computed reference codes ([codebooks, frames]);
+# the adapter checks the deployed model's exact codebook count and lengths.
+_MAX_REF_AUDIO_CODEBOOKS = 64
+_MAX_REF_AUDIO_CODE_FRAMES = 1 << 16
+# The speech request and the WebSocket session config share the Qwen3-TTS text_lead field.
+_TEXT_LEAD_DESCRIPTION = (
+    "Qwen3-TTS CustomVoice with non_streaming_mode=false only: place the first k text "
+    "tokens before codec BOS, the prompt layout of checkpoints trained with a text lead. "
+    "At most the text's token count plus one. 0 or null keeps the stock streaming layout."
+)
 
 SUPPORTED_AUDIO_FORMATS: frozenset[str] = frozenset({"wav", "pcm", "flac", "mp3", "opus"})
 SUPPORTED_CHAT_AUDIO_FORMATS: frozenset[str] = SUPPORTED_AUDIO_FORMATS | {"pcm16"}
-DEFAULT_AUDIO_FORMAT: str = "wav"
+DEFAULT_AUDIO_FORMAT: Literal["wav", "pcm", "flac", "mp3", "opus"] = "wav"
 SpeechSampleRate = Annotated[int, Field(gt=0)]
 
 
@@ -108,7 +128,9 @@ class OpenAICreateSpeechRequest(BaseModel):
         description=(
             "Streaming output format. 'audio' streams raw pcm/wav bytes; "
             "'sse' streams OpenAI speech.audio.* SSE events. If omitted, stream=true "
-            "selects SSE and stream=false remains non-streaming."
+            "selects SSE and stream=false remains non-streaming. When set, this field "
+            "takes precedence over `stream`: stream=false with stream_format='audio' "
+            "still streams raw bytes."
         ),
     )
     stream: bool = Field(
@@ -153,16 +175,48 @@ class OpenAICreateSpeechRequest(BaseModel):
         ge=0.0,
         description="Target audio duration in seconds (MOSS-SoundEffect). Converted to ~12.5 frames/s internally.",
     )
+    token_count: StrictInt | None = Field(
+        default=None,
+        gt=0,
+        le=_INT64_MAX,
+        description="Optional target for new audio, in codec frames (12.5/s), for MOSS-TTS Local. "
+        "Does not change max_new_tokens. Resolve automatic estimates on the client before sending.",
+    )
     x_vector_only_mode: bool | None = Field(
         default=None,
         description="Use speaker embedding only without in-context learning (Base task)",
     )
+    cache_salt: str | None = Field(
+        default=None,
+        description="Caller-supplied prefix-cache salt namespace. Composed "
+        "with the server-derived conditioning identity (adapter-computed or "
+        "the derived default), so callers narrow sharing (tenants, sessions) "
+        "without dropping voice/input isolation.",
+    )
+
+    @field_validator("cache_salt", mode="before")
+    @classmethod
+    def _validate_cache_salt(cls, cache_salt):
+        from vllm.entrypoints.generate.base.protocol import validate_cache_salt
+
+        validate_cache_salt(cache_salt)
+        return cache_salt
+
     speaker_embedding: list[float] | list[list[float]] | None = Field(
         default=None,
         max_length=_MAX_EMBEDDING_DIM,
         description="Pre-computed speaker embedding vector (1024-dim for 0.6B, "
         "2048-dim for 1.7B). Skips speaker encoder extraction from ref_audio. "
         "Implies x_vector_only_mode=True. Mutually exclusive with ref_audio.",
+    )
+    ref_audio_codes: list[list[StrictInt]] | None = Field(
+        default=None,
+        description=(
+            "Pre-computed codec codes of the reference audio, shaped [codebooks, frames]: the raw "
+            "codebook indices from the deployed model's own codec. Skips reference encoding. "
+            "Requires ref_text; mutually exclusive with ref_audio, speaker_embedding and an "
+            "uploaded voice. Supported by Fish Audio Drama 3."
+        ),
     )
     max_new_tokens: int | None = Field(
         default=None,
@@ -174,8 +228,17 @@ class OpenAICreateSpeechRequest(BaseModel):
         default=None,
         ge=_INT64_MIN,
         le=_INT64_MAX,
-        description="Random seed for reproducible generation. When set, ensures "
-        "deterministic output for the same input text and seed value.",
+        description="Random seed for reproducible generation. A seed controls this request's "
+        "sampling randomness only; it keeps normal continuous-batching admission.",
+    )
+    seeded_isolation: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in to scheduler isolation for a seeded request: it waits for the "
+            "engine to drain and runs alone, which makes its output byte-reproducible under "
+            "concurrency but lowers throughput while it runs. Requires a seed: the request "
+            "is rejected if the flag is set without one. A seed alone does not isolate."
+        ),
     )
     initial_codec_chunk_frames: int | None = Field(
         default=None,
@@ -183,6 +246,17 @@ class OpenAICreateSpeechRequest(BaseModel):
         le=_INT64_MAX,
         description="Per-request initial chunk size override. If null, computed dynamically based on server load.",
     )
+
+    @model_validator(mode="after")
+    def _seeded_isolation_requires_seed(self) -> "OpenAICreateSpeechRequest":
+        """The isolation flag without a seed can never isolate (#11246)."""
+        if self.seeded_isolation and self.seed is None:
+            raise ValueError(
+                "seeded_isolation requires a seed: the flag opts a seeded request into "
+                "scheduler isolation, so there is nothing to isolate without one."
+            )
+        return self
+
     non_streaming_mode: bool | None = Field(
         default=None,
         description=(
@@ -191,10 +265,58 @@ class OpenAICreateSpeechRequest(BaseModel):
             "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
         ),
     )
+    text_lead: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=_INT64_MAX,
+        description=_TEXT_LEAD_DESCRIPTION,
+    )
     extra_params: dict[str, Any] | None = Field(
         default=None,
-        description=("Optional model-specific parameters passed directly to the model's extra_args."),
+        description=("Optional model-specific parameters and first-stage sampling overrides."),
     )
+    temperature: float | None = Field(
+        default=None,
+        ge=0,
+        allow_inf_nan=False,
+        strict=True,
+        description="First-stage temperature override; takes precedence over extra_params.temperature.",
+    )
+    repetition_penalty: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        strict=True,
+        description="First-stage repetition penalty override; takes precedence over extra_params.repetition_penalty.",
+    )
+
+    @model_validator(mode="after")
+    def _merge_sampling_overrides(self) -> "OpenAICreateSpeechRequest":
+        # Resolve precedence before validating so shadowed nested values do
+        # not reject an otherwise valid top-level override.
+        overrides = {
+            name: value for name in ("temperature", "repetition_penalty") if (value := getattr(self, name)) is not None
+        }
+        values = {**(self.extra_params or {}), **overrides}
+        # The serving layer assigns these overrides to a request-local
+        # sampling configuration. Reject non-numeric overrides at admission.
+        for name in ("temperature", "repetition_penalty"):
+            value = values.get(name)
+            if value is None:
+                continue
+            bound = "> 0" if name == "repetition_penalty" else ">= 0"
+            message = f"extra_params.{name} must be a finite number {bound}"
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(message)
+            number = float(value)
+            if not math.isfinite(number) or number < 0 or (name == "repetition_penalty" and number == 0):
+                raise ValueError(message)
+        # Canonicalize both public spellings before adapter validation so a
+        # model that rejects sampling overrides sees top-level fields too.
+        if overrides:
+            self.extra_params = values
+        return self
+
     word_timestamps: bool = Field(
         default=False,
         description=(
@@ -206,16 +328,36 @@ class OpenAICreateSpeechRequest(BaseModel):
             "/v1/audio/speech/stream path."
         ),
     )
-
-    @field_validator("stream_format")
-    @classmethod
-    def validate_stream_format(cls, v: str) -> str:
-        return v
+    watermarking: bool = Field(
+        default=True,
+        description="Whether the server's configured watermarking applies to this request.",
+    )
 
     @field_validator("ref_audio", mode="before")
     @classmethod
     def normalize_ref_audio(cls, v):
         return _normalize_ref_audio_value(v)
+
+    @field_validator("ref_audio_codes")
+    @classmethod
+    def validate_ref_audio_codes(cls, v: list[list[int]] | None) -> list[list[int]] | None:
+        """A non-empty rectangular grid; the adapter checks its values against the model's
+        codec (each codebook's size) before anything converts them."""
+        if v is None:
+            return None
+        if not v or not v[0]:
+            raise ValueError("'ref_audio_codes' must be a non-empty [codebooks, frames] array")
+        if len(v) > _MAX_REF_AUDIO_CODEBOOKS:
+            raise ValueError(
+                f"'ref_audio_codes' has {len(v)} rows; it is shaped [codebooks, frames] "
+                f"(at most {_MAX_REF_AUDIO_CODEBOOKS} codebooks)"
+            )
+        frames = len(v[0])
+        if any(len(row) != frames for row in v):
+            raise ValueError("'ref_audio_codes' rows (codebooks) must all have the same number of frames")
+        if frames > _MAX_REF_AUDIO_CODE_FRAMES:
+            raise ValueError(f"'ref_audio_codes' has {frames} frames; at most {_MAX_REF_AUDIO_CODE_FRAMES}")
+        return v
 
     @field_validator("speaker_embedding")
     @classmethod
@@ -228,15 +370,17 @@ class OpenAICreateSpeechRequest(BaseModel):
         if not v:
             return []
         if isinstance(v[0], list):
-            for item in v:
+            nested = cast(list[list[float]], v)
+            for item in nested:
                 if not item:
                     raise ValueError("'speaker_embedding' nested vectors must be non-empty")
                 if not all(math.isfinite(x) for x in item):
                     raise ValueError("'speaker_embedding' values must be finite (no NaN or Inf)")
-            return v
-        if not all(math.isfinite(x) for x in v):
+            return nested
+        flat = cast(list[float], v)
+        if not all(math.isfinite(x) for x in flat):
             raise ValueError("'speaker_embedding' values must be finite (no NaN or Inf)")
-        return v
+        return flat
 
     @model_validator(mode="before")
     @classmethod
@@ -335,6 +479,13 @@ class OpenAICreateSpeechRequest(BaseModel):
         if self.speaker_embedding is not None:
             if self.ref_audio is not None and not isinstance(self.ref_audio, list):
                 raise ValueError("'speaker_embedding' and 'ref_audio' are mutually exclusive")
+        if self.ref_audio_codes is not None:
+            if self.ref_audio is not None:
+                raise ValueError("'ref_audio_codes' and 'ref_audio' are mutually exclusive")
+            if self.speaker_embedding is not None:
+                raise ValueError("'ref_audio_codes' and 'speaker_embedding' are mutually exclusive")
+            if not self.ref_text or not self.ref_text.strip():
+                raise ValueError("'ref_audio_codes' requires 'ref_text' (transcript of the reference audio)")
         return self
 
     def is_raw_audio_stream(self) -> bool:
@@ -391,6 +542,16 @@ class OpenAICreateAudioGenerateRequest(BaseModel):
         default=0.0,
         description="Audio start time in seconds",
     )
+    num_frames: int | None = Field(
+        default=None,
+        ge=1,
+        description="Exact generation frame count for pipelines that support frame-based duration",
+    )
+    frame_rate: float | None = Field(
+        default=None,
+        gt=0,
+        description="Frame rate used with num_frames by pipelines that support frame-based duration",
+    )
     negative_prompt: str | None = Field(
         default=None,
         description="Negative prompt for classifier-free guidance",
@@ -407,11 +568,19 @@ class OpenAICreateAudioGenerateRequest(BaseModel):
         le=1000,
         description="Number of inference steps",
     )
+    extra_params: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional model-specific generation parameters",
+    )
     seed: int | None = Field(
         default=None,
         ge=_INT64_MIN,
         le=_INT64_MAX,
         description="Random seed for reproducibility",
+    )
+    watermarking: bool = Field(
+        default=True,
+        description="Whether the server's configured watermarking applies to this request.",
     )
 
     @field_validator("stream_format")
@@ -423,9 +592,18 @@ class OpenAICreateAudioGenerateRequest(BaseModel):
 
 
 class CreateAudio(BaseModel):
+    """Internal waveform encoding request with an optional explicit channel axis.
+
+    Two-dimensional inputs use either (channels, frames) or (frames, channels).
+    Without a declared layout, existing callers retain the legacy convention:
+    a first dimension of two means channels-first; otherwise channels-last.
+    """
+
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     audio_tensor: np.ndarray
+    # None retains legacy shape-based inference for existing serving callers.
+    audio_layout: Literal["channels_first", "channels_last"] | None = None
     sample_rate: int = 24000
     output_sample_rate: int | None = None
     response_format: str = "wav"
@@ -473,6 +651,7 @@ class SpeechBatchItem(BaseModel):
     max_new_tokens: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     initial_codec_chunk_frames: int | None = Field(default=None, ge=0, le=_INT64_MAX)
     non_streaming_mode: bool | None = None
+    watermarking: bool | None = None
 
 
 class BatchSpeechRequest(BaseModel):
@@ -494,6 +673,7 @@ class BatchSpeechRequest(BaseModel):
     max_new_tokens: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     initial_codec_chunk_frames: int | None = Field(default=None, ge=0, le=_INT64_MAX)
     non_streaming_mode: bool | None = None
+    watermarking: bool = True
 
 
 class SpeechInputTokenDetails(BaseModel):
@@ -569,11 +749,17 @@ class StreamingSpeechSessionConfig(BaseModel):
     """Configuration sent as the first WebSocket message for streaming TTS."""
 
     model: str | None = None
+    text_input_mode: Literal["buffered", "commitment"] = "buffered"
+    model_input_mode: Literal["complete", "incremental"] = "complete"
     voice: str | None = Field(default=None, validation_alias=AliasChoices("voice", "speaker"))
     task_type: Literal["CustomVoice", "VoiceDesign", "Base"] | None = None
     language: str | None = None
     instructions: str | None = None
     response_format: Literal["wav", "pcm", "flac", "mp3", "opus"] = DEFAULT_AUDIO_FORMAT
+    sample_rate: SpeechSampleRate | None = Field(
+        default=None,
+        description="Target sample rate of the returned audio. If omitted, use the model's native sample rate.",
+    )
     speed: float | None = Field(default=1.0, ge=0.25, le=4.0)
     max_new_tokens: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     initial_codec_chunk_frames: int | None = Field(
@@ -590,6 +776,12 @@ class StreamingSpeechSessionConfig(BaseModel):
             "When null, use model defaults: Base=False, CustomVoice/VoiceDesign=True."
         ),
     )
+    text_lead: StrictInt | None = Field(
+        default=None,
+        ge=0,
+        le=_INT64_MAX,
+        description=_TEXT_LEAD_DESCRIPTION,
+    )
     ref_audio: str | None = None
     ref_text: str | None = None
     x_vector_only_mode: bool | None = None
@@ -598,11 +790,22 @@ class StreamingSpeechSessionConfig(BaseModel):
         max_length=_MAX_EMBEDDING_DIM,
         description="Pre-computed speaker embedding vector. Mutually exclusive with ref_audio.",
     )
+    # The fields below mean the same as on OpenAICreateSpeechRequest; the
+    # handler validates them by building that request at session.config time.
+    ref_audio_codes: list[list[StrictInt]] | None = None
+    ref_audio_2: str | None = None
+    ambient_sound: str | None = None
+    duration_seconds: float | None = Field(default=None, ge=0.0)
+    token_count: StrictInt | None = Field(default=None, gt=0, le=_INT64_MAX)
+    cache_salt: str | None = None
+    temperature: float | None = Field(default=None, ge=0, allow_inf_nan=False, strict=True)
+    repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    extra_params: dict[str, Any] | None = None
     stream_audio: bool = Field(
         default=False,
         description=(
-            "If true, send raw PCM audio chunks progressively over WebSocket. "
-            "Requires response_format='pcm'. WebSocket streaming currently requires "
+            "If true, send PCM or WAV audio chunks progressively over WebSocket. "
+            "Requires response_format='pcm' or 'wav'. WebSocket streaming currently requires "
             "speed=1.0, including for models with native speed control."
         ),
     )
@@ -621,23 +824,50 @@ class StreamingSpeechSessionConfig(BaseModel):
         le=_INT64_MAX,
         description="Random seed forwarded to /v1/audio/speech for this session.",
     )
+    seeded_isolation: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in to scheduler isolation for a seeded session: its requests "
+            "wait for the engine to drain and run alone, which makes their output "
+            "byte-reproducible under concurrency but lowers throughput while they run. "
+            "Requires a seed. A seed alone does not isolate."
+        ),
+    )
+    watermarking: bool = Field(
+        default=True,
+        description="Whether the server's configured watermarking applies to this session's audio.",
+    )
     split_granularity: Literal["none", "sentence", "clause"] = Field(
         default="none",
         description=(
-            "How incoming input.text is segmented before TTS. 'none' (default) "
+            "Segmentation for complete buffered input. 'none' (default) "
             "buffers until input.done and runs one request, matching the "
             "long-form timbre-continuity path. 'sentence' emits a request at "
             "each sentence boundary (Latin .!? plus CJK/Indic/Arabic marks). "
-            "'clause' also splits on commas/semicolons for lower TTFA."
+            "'clause' also splits on commas/semicolons for lower TTFA. "
+            "Incremental model input currently requires 'none'; its text "
+            "delivery policy controls when input becomes available."
         ),
     )
 
     @model_validator(mode="after")
     def validate_streaming_constraints(self) -> "StreamingSpeechSessionConfig":
+        if self.seeded_isolation and self.seed is None:
+            raise ValueError(
+                "seeded_isolation requires a seed: the flag opts a seeded session into "
+                "scheduler isolation, so there is nothing to isolate without one."
+            )
+        if self.model_input_mode == "incremental":
+            if self.text_input_mode != "commitment":
+                raise ValueError("Incremental model input requires text_input_mode='commitment'")
+            if not self.stream_audio or self.response_format != "pcm":
+                raise ValueError("Incremental model input requires stream_audio=true and response_format='pcm'")
+            if self.split_granularity != "none" or self.word_timestamps:
+                raise ValueError("Incremental model input requires split_granularity='none' and word_timestamps=false")
         if self.stream_audio:
-            if self.response_format != "pcm":
+            if self.response_format not in ("pcm", "wav"):
                 raise ValueError(
-                    "WebSocket streaming audio (stream_audio=true) requires response_format='pcm'. "
+                    "WebSocket streaming audio (stream_audio=true) requires response_format='pcm' or 'wav'. "
                     f"Got response_format='{self.response_format}'."
                 )
             if self.speed is None:
@@ -647,4 +877,11 @@ class StreamingSpeechSessionConfig(BaseModel):
                     "WebSocket stream_audio=true currently requires speed=1.0; "
                     "native speed control is only available through HTTP streaming."
                 )
+        if (self.duration_seconds is not None or self.token_count is not None) and (
+            self.split_granularity != "none" or self.text_input_mode != "buffered"
+        ):
+            raise ValueError(
+                "duration_seconds and token_count set the length of a whole request, so they require "
+                "split_granularity='none' and text_input_mode='buffered'."
+            )
         return self

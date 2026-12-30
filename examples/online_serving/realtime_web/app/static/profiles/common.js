@@ -2,6 +2,14 @@
 (function (root) {
   'use strict';
   const profiles = root.OmniRealtimeProfiles = root.OmniRealtimeProfiles || {};
+  profiles.bytesToBase64 = (bytes) => {
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+    }
+    return btoa(binary);
+  };
   profiles.url = (config, location) => {
     const url = new URL(config.realtimePath || 'v1/realtime', location);
     if (url.protocol === 'http:') url.protocol = 'ws:';
@@ -37,9 +45,9 @@
       case 'response.audio_transcript.done': case 'response.output_audio_transcript.done':
         return action('text-final', { role: 'assistant', channel: 'audio', text: event.transcript || '' });
       case 'conversation.item.input_audio_transcription.delta':
-        return action('text', { role: 'user', text: event.delta || '' });
+        return action('text', { role: 'user', text: event.delta || '', itemId: event.item_id || '' });
       case 'conversation.item.input_audio_transcription.completed':
-        return action('text-final', { role: 'user', text: event.transcript || '' });
+        return action('text-final', { role: 'user', text: event.transcript || '', itemId: event.item_id || '' });
       case 'response.done': return action('done');
       case 'session.closed': return action('closed');
       case 'error': {

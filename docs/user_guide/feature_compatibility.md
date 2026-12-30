@@ -6,7 +6,7 @@ This guide explains the compatibility matrix of different diffusion features in 
 
 vLLM-Omni supports combining:
 
-- **Cache methods** (TeaCache, Cache-DiT) with **Parallelism methods** (Ulysses-SP, Ring-Attention, CFG-Parallel, Tensor Parallelism)
+- **Cache methods** (TeaCache, Cache-DiT) with **Parallelism methods** (Ulysses-SP, Ring-Attention, CFG-Parallel, Tensor Parallelism), subject to the [incompatibilities](#incompatibilities) below
 - **Multiple parallelism methods** together (e.g., Ulysses-SP + Ring-Attention, CFG-Parallel + Sequence Parallelism)
 - **LoRA adapters** with most acceleration features
 - **CPU offloading** with other memory optimization features
@@ -72,11 +72,14 @@ python examples/offline_inference/image_to_image/image_edit.py \
   --prompt "transform into autumn scene" \
   --negative-prompt "low quality" \
   --image input.png \
-  --cache-backend cache_dit \
   --cfg-parallel-size 2 \
   --ulysses-degree 2 \
   --cfg-scale 4.0
 ```
+
+Cache-DiT is intentionally omitted from this combination: it rejects CFG
+parallelism combined with sequence or tensor parallelism. See
+[Incompatibilities](#incompatibilities) for the alternatives.
 
 ### 4. Hybrid Ulysses + Ring + Vae tiling
 
@@ -141,9 +144,8 @@ vllm serve Qwen/Qwen-Image-Edit --omni --port 8091 \
 ### Multiple Parallelism Methods
 
 ```bash
-# CFG-Parallel + Ulysses-SP (4 GPUs total)
+# CFG-Parallel + Ulysses-SP (4 GPUs total; Cache-DiT is not included)
 vllm serve Qwen/Qwen-Image-Edit --omni --port 8091 \
-  --cache-backend cache_dit \
   --cfg-parallel-size 2 \
   --usp 2
 
@@ -154,11 +156,71 @@ vllm serve Qwen/Qwen-Image --omni --port 8091 \
   --ring 2
 ```
 
+Cache-DiT is omitted from the first command because it cannot be combined with
+CFG parallelism and Ulysses-SP; see
+[Incompatibilities](#incompatibilities).
+
+### MixFusion (Mixed-Resolution Step Batching)
+
+Best for: **Serving Qwen-Image with concurrent requests at different resolutions**
+
+MixFusion packs mixed-resolution requests into a single denoise step batch
+(ragged latents) instead of splitting them into separate resolution groups,
+raising throughput when traffic mixes resolutions.
+
+```bash
+# Server-level enablement
+vllm serve Qwen/Qwen-Image --omni --port 8091 \
+  --enable-mixfusion \
+  --mixfusion-min-chunk-tokens 256 \
+  --mixfusion-max-chunks 128
+```
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--enable-mixfusion` / `--no-enable-mixfusion` | off | Let the scheduler pack mixed-resolution requests into one step batch |
+| `--mixfusion-min-chunk-tokens` | 256 | Minimum packed-chunk token count below which a candidate is not packed |
+| `--mixfusion-max-chunks` | 128 | Maximum number of chunks in one packed forward |
+
+MixFusion requires a pipeline that declares `supports_mixfusion` (currently
+Qwen-Image only). On any other pipeline, server-level `--enable-mixfusion`
+fails at startup; a request-level `extra_args={"enable_mixfusion": True}` is a
+safe no-op and requests keep batching by resolution.
+
+MixFusion only mixes resolutions in step execution. When server-level
+`--enable-mixfusion` is set, step execution is enabled automatically (a
+warning is logged if it was off), so the command above works without
+`--step-execution`. Request-level `extra_args` in request mode remain a no-op.
+
+Constraints on the packed path:
+
+- **Model configuration**: the loaded model must expose a packing plan and
+  a request-layout declaration. SP, CFG parallel and conflicting forward
+  hooks keep requests on ordinary dense scheduling; the engine reports the
+  reason at initialization.
+- **Request inputs**: currently Qwen-Image text-to-image requests are eligible.
+  Other inputs keep the ordinary pipeline's support and compatibility limits.
+- **Chunk policy**: the scheduler checks the full candidate batch. Requests
+  that cannot join it remain waiting; a request that cannot meet the limits
+  alone uses dense execution. Dense batches retain resolution constraints.
+- **CFG**: sequential true-CFG is supported; CFG parallel is not packed.
+- **Attention backend**: native multi-document varlen is optional. Dense
+  backends use attention-only buckets (equal image lengths with text masks,
+  or exact joint lengths without masks). Mixed-resolution scheduling remains
+  enabled, including on NPU; there is no varlen-kernel speedup on this path.
+- **Runtime validation**: the worker builds a layout for the scheduler's
+  selected batch using actual prepared tensors. Chunk size is recomputed when
+  the layout changes, including removal of requests that fail preparation.
+  Unexpected token-count or runtime-capability changes fail explicitly rather than
+  silently splitting the denoise batch.
+
 ## Limitations
 
 ### Incompatibilities
 
 - **TeaCache + Cache-DiT**: These two cache methods cannot be used together. Only one cache backend can be active at a time. Attempting to enable both will result in an error.
+
+- **Cache-DiT + CFG-Parallel + Sequence/Tensor Parallelism**: The shared Cache-DiT backend rejects CFG parallelism combined with sequence or tensor parallelism for every Cache-DiT pipeline. Cache decisions are kept local to each CFG branch and are not synchronized across shards of that branch, so shards could choose different middle-block skips and leave collectives unbalanced. It raises `ValueError` when `cfg_parallel_size > 1` together with `sequence_parallel_size > 1` or `tensor_parallel_size > 1`. Disable Cache-DiT or set `sequence_parallel_size=1` and `tensor_parallel_size=1`. CFG parallelism alone and sequence or tensor parallelism alone remain supported with Cache-DiT where the model supports them.
 
 ### Partial Support
 
@@ -181,6 +243,8 @@ vllm serve Qwen/Qwen-Image --omni --port 8091 \
 - **VAE Patch Parallel Size ≤ DiT Process Group Size**: `vae_patch_parallel_size` reuses the DiT process group and cannot exceed it. Larger values are automatically clamped with a warning.
 
 - **Model-Specific TP Constraints**: Some models impose divisibility constraints on TP size. For example, Z-Image Turbo (`num_heads=30`) only supports `tensor_parallel_size=2`. Check [Supported Models](diffusion_features.md#supported-models) for per-model constraints.
+
+- **AURA_v2 Stage1 — Native Hybrid Prefix Cache, No Async Scheduling**: The AURA_v2 thinker (`AuraQwen3_5ForConditionalGeneration`) uses Qwen3.5 hybrid attention. It sets `uses_native_kv_cache_only`, and the shipped profiles set Stage1 `enable_prefix_caching: true`, so hits reuse vLLM's KV and GDN state. The omni single-group output cache does not apply. The shipped profiles keep Stage1 `async_scheduling: false`. The MRV2 two-token processor does not read the output list, so that setting is conservative and not measured for V2. The shipped profile keeps Stage1 temperature at 0.2 and sets `async_chunk: true` for Talker to Code2Wav. See [Full-Duplex Runtime (AURA_v2)](../design/aura_v2_duplex.md).
 
 ## Troubleshooting
 

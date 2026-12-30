@@ -7,6 +7,10 @@ description: Productionize a vLLM-Omni diffusion model after its Day-0 vertical 
 
 ## Scope
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 Use this skill to move a working model integration from Day-0 support to a
 measured, fail-closed production deployment. It is deliberately separate from
 [`add-diffusion-model`](../add-diffusion-model/SKILL.md); do not modify or copy
@@ -428,9 +432,13 @@ Maintain separate CI gates:
 
 1. Function: strict load, API/offline positive and negative contracts.
 2. Accuracy: fixed reference revision/assets/seed/schedule and scoped tolerance.
+   Reuse [diffusion-accuracy-test](../diffusion-accuracy-test/SKILL.md) for
+   reference alignment, calibration, and CI wiring.
 3. Performance: fixed best deployment plus memory-constrained/DLO row, raw JSON,
    explicit warmup, enough samples for each claimed statistic, and owned
-   regression thresholds.
+   regression thresholds. Reuse
+   [diffusion-perf-test](../diffusion-perf-test/SKILL.md) for workload/deployment
+   row selection, the `run_benchmark.py` schema, and Perf CI wiring.
 4. Reliability: long mixed-RPS soak, abort/disconnect/fault cleanup, memory and
    temporary-resource trend.
 

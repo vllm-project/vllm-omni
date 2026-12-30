@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import argparse
 import base64
 import io
@@ -118,12 +121,14 @@ def audio_to_base64_data_url(audio_data: tuple[np.ndarray, int]) -> str:
     audio_np, sample_rate = audio_data
     # Convert to int16 format for WAV
     if audio_np.dtype != np.int16:
-        # Normalize to [-1, 1] range if needed
-        if audio_np.dtype == np.float32 or audio_np.dtype == np.float64:
-            audio_np = np.clip(audio_np, -1.0, 1.0)
-            audio_np = (audio_np * 32767).astype(np.int16)
+        if np.issubdtype(audio_np.dtype, np.floating):
+            # Normalize to [-1, 1] range if needed
+            audio_f = np.clip(audio_np.astype(np.float64), -1.0, 1.0)
         else:
-            audio_np = audio_np.astype(np.int16)
+            # Integer PCM uses the full dtype range as full scale; pydub pads
+            # 24-bit sources to int32, so a bare astype(int16) would wrap.
+            audio_f = audio_np.astype(np.float64) / (1 << (np.iinfo(audio_np.dtype).bits - 1))
+        audio_np = np.clip(audio_f * 32768, -32768, 32767).astype(np.int16)
 
     # Write to WAV bytes
     buffered = io.BytesIO()
@@ -158,6 +163,17 @@ def video_to_base64_data_url(video_file: str) -> str:
         video_bytes = f.read()
     video_b64 = base64.b64encode(video_bytes).decode("utf-8")
     return f"data:{mime_type};base64,{video_b64}"
+
+
+def _pcm_to_float32(wav: np.ndarray) -> np.ndarray:
+    """Convert PCM samples to normalized float32.
+
+    Integer PCM uses the full dtype range as full scale (pydub pads 24-bit
+    uploads to int32); float input is already normalized.
+    """
+    if np.issubdtype(wav.dtype, np.integer):
+        return wav.astype(np.float32) / (1 << (np.iinfo(wav.dtype).bits - 1))
+    return wav.astype(np.float32)
 
 
 def process_audio_file(
@@ -220,7 +236,7 @@ def process_audio_file(
     if audio_np.ndim > 1:
         audio_np = audio_np[:, 0]
 
-    return audio_np.astype(np.float32), sample_rate
+    return _pcm_to_float32(audio_np), sample_rate
 
 
 def process_image_file(image_file: Image.Image | None) -> Image.Image | None:
@@ -252,6 +268,10 @@ def run_inference_api(
     """Run inference using OpenAI API client with multimodal support."""
     if not user_prompt.strip() and not audio_file and not image_file and not video_file:
         yield "Please provide at least a text prompt or multimodal input.", None
+
+    if stream:
+        # Clear the previous response before incremental updates use gr.skip().
+        yield "", None
 
     try:
         # Build message content list
@@ -368,7 +388,7 @@ def run_inference_api(
         else:
             # Streaming mode: yield incremental updates
             text_content = ""
-            audio_output = None
+            wav_params: dict[int, tuple[int, int, str]] = {}
 
             for chunk in chat_completion:
                 for choice in chunk.choices:
@@ -380,29 +400,43 @@ def run_inference_api(
                     # Handle audio modality
                     if getattr(chunk, "modality", None) == "audio" and content:
                         try:
-                            # Decode base64 audio
                             audio_data = base64.b64decode(content)
-                            # Load audio from bytes
-                            audio_np, sample_rate = sf.read(io.BytesIO(audio_data))
-                            # Convert to mono if needed
-                            if audio_np.ndim > 1:
-                                audio_np = audio_np[:, 0]
-                            audio_output = (int(sample_rate), audio_np.astype(np.float32))
-                            # Yield current text and audio
-                            yield text_content if text_content else "", audio_output
+                            if choice.index in wav_params:
+                                sample_rate, channels, subtype = wav_params[choice.index]
+                                audio_np, _ = sf.read(
+                                    io.BytesIO(audio_data),
+                                    format="RAW",
+                                    samplerate=sample_rate,
+                                    channels=channels,
+                                    subtype=subtype,
+                                    endian="LITTLE",
+                                    dtype="float32",
+                                )
+                            else:
+                                with sf.SoundFile(io.BytesIO(audio_data)) as audio_file:
+                                    sample_rate = int(audio_file.samplerate)
+                                    audio_np = audio_file.read(dtype="float32")
+                                    # Only the first WAV chunk carries its header.
+                                    # Cache parameters per choice for later PCM chunks.
+                                    if audio_file.format == "WAV":
+                                        wav_params[choice.index] = (
+                                            sample_rate,
+                                            audio_file.channels,
+                                            audio_file.subtype,
+                                        )
+                            yield text_content if text_content else "", (sample_rate, audio_np)
                         except Exception:  # pylint: disable=broad-except
                             # If audio processing fails, just yield text
-                            yield text_content if text_content else "", None
+                            yield text_content if text_content else "", gr.skip()
 
                     # Handle text modality
                     elif getattr(chunk, "modality", None) == "text":
                         if content:
                             text_content += content
-                            # Yield updated text content (keep existing audio if any)
-                            yield text_content, audio_output
+                            # Update text without sending the previous audio chunk again.
+                            yield text_content, gr.skip()
 
-            # Final yield with accumulated text and last audio (if any)
-            yield text_content if text_content else "No text output.", audio_output
+            yield text_content if text_content else "No text output.", gr.skip()
 
     except Exception as exc:  # pylint: disable=broad-except
         error_msg = f"Inference failed: {exc}"

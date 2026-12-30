@@ -19,7 +19,7 @@
 import copy
 import inspect
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +40,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput, auto_docstring, logging
 from transformers.utils.deprecation import deprecate_kwarg
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
 from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
 
@@ -47,6 +48,7 @@ from .configuration_qwen3_tts_tokenizer_v2 import (
     Qwen3TTSTokenizerV2Config,
     Qwen3TTSTokenizerV2DecoderConfig,
 )
+from .mimi_conv import use_integer_padding
 
 logger = logging.get_logger(__name__)
 
@@ -83,7 +85,7 @@ class Qwen3TTSTokenizerV2EncoderOutput(ModelOutput):
 class Qwen3TTSTokenizerV2DecoderOutput(ModelOutput):
     r"""
     audio_values (`List[torch.FloatTensor]`):
-        Decoded audio values, obtained using the decoder part of Qwen3TTSTokenizerV1.
+        Decoded audio values, obtained using the decoder part of Qwen3TTSTokenizerV2.
         Each tensor has shape (segment_length_i).
     """
 
@@ -230,8 +232,28 @@ class Qwen3TTSTokenizerV2CausalTransConvNet(nn.Module):
         self.left_pad = 0
         self.right_pad = int(pad)
 
-    def forward(self, hidden_state):
-        hidden_state = self.conv(hidden_state)
+    NPU_PADDED_BATCH_SIZE = 4
+    NPU_UPSAMPLE_LENGTHS = (37 * 640, 73 * 640)
+
+    def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        if (
+            hidden_state.device.type == "npu"
+            and hidden_state.dtype == torch.bfloat16
+            and not self.training
+            and not torch.is_grad_enabled()
+            and hidden_state.ndim == 3
+            and hidden_state.shape[0] in (2, 3)
+            and hidden_state.shape[1] == 192
+            and hidden_state.shape[2] in self.NPU_UPSAMPLE_LENGTHS
+            and self.conv.out_channels == 96
+            and self.conv.kernel_size == (6,)
+            and self.conv.stride == (3,)
+        ):
+            rows = hidden_state.shape[0]
+            padding = hidden_state[: self.NPU_PADDED_BATCH_SIZE - rows]
+            hidden_state = self.conv(torch.cat((hidden_state, padding), dim=0))[:rows]
+        else:
+            hidden_state = self.conv(hidden_state)
         if self.right_pad > 0:
             hidden_state = hidden_state[..., : hidden_state.shape[-1] - self.right_pad]
         return hidden_state.contiguous()
@@ -353,6 +375,7 @@ class Qwen3TTSTokenizerV2DecoderAttention(nn.Module):
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
+        force_eager_attention: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -371,7 +394,7 @@ class Qwen3TTSTokenizerV2DecoderAttention(nn.Module):
             key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_kwargs)
 
         attention_interface: Callable = eager_attention_forward
-        if self.config._attn_implementation != "eager":
+        if not force_eager_attention and self.config._attn_implementation != "eager":
             attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
 
         attn_output, attn_weights = attention_interface(
@@ -915,6 +938,7 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         self.post_init()
 
         # CUDA Graph support
+        self._npu_incremental = None
         self._cudagraph_enabled = False
         self._cudagraph_wrapper = None
 
@@ -1011,8 +1035,30 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         self._time_major_stack = TimeMajorConvStack(self)
         logger.info("Qwen3-TTS decoder: time-major (GEMM) conv stack enabled")
 
-    def _conv_decode(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Pre-transformer output ``[B, T, latent]`` -> unclamped waveform ``[B, 1, T * total_upsample]``."""
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
+        if self._npu_incremental is not None:
+            self._npu_incremental.close()
+            self._npu_incremental = None
+        return super()._apply(fn, recurse=recurse)
+
+    def compute_first_frame_conv_lengths(self) -> tuple[int, ...]:
+        """Minimum trailing input lengths for each upsampling block and final activation."""
+        need = int(self.total_upsample) + self.decoder[-1].padding
+        lengths = [need]
+        for i in range(len(self.decoder) - 3, 0, -1):
+            layer = self.decoder[i]
+            up = layer.block[1]
+            for j in range(2, len(layer.block)):
+                unit = layer.block[j]
+                need += unit.conv1.padding + unit.conv2.padding
+            stride = up.conv.stride[0]
+            need = (need + up.right_pad + stride - 1) // stride
+            lengths.append(need)
+        alignment = 16
+        return tuple((length + alignment - 1) // alignment * alignment for length in reversed(lengths))
+
+    def _conv_decode(self, hidden: torch.Tensor, *, keep: tuple[int, ...] = ()) -> torch.Tensor:
+        """Decode latent frames to an unclamped waveform, optionally discarding unused history."""
         if self._time_major_stack is not None:
             return self._time_major_stack(hidden)
         hidden = hidden.permute(0, 2, 1)
@@ -1020,8 +1066,10 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             for block in blocks:
                 hidden = block(hidden)
         wav = hidden
-        for block in self.decoder:
+        for i, block in enumerate(self.decoder):
             wav = block(wav)
+            if i < len(keep):
+                wav = wav[..., -keep[i] :]
         return wav
 
     def enable_cudagraph(
@@ -1087,14 +1135,16 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
 
     def _decode_icl_first_chunk(
         self,
-        codes,
-        caches,
-        prefix_frames,
-        prefix_cache=None,
-        prefix_hidden_mask=None,
-        prefix_attention_mask=None,
-        suffix_attention_mask=None,
-    ):
+        codes: torch.Tensor,
+        caches: dict[str, object],
+        prefix_frames: int,
+        prefix_cache: Cache | None = None,
+        prefix_hidden_mask: torch.Tensor | None = None,
+        prefix_attention_mask: torch.Tensor | None = None,
+        suffix_attention_mask: torch.Tensor | None = None,
+        *,
+        trim_first_audio: bool = False,
+    ) -> torch.Tensor:
         # The CUDA graph path may left-pad a shorter request prefix to the
         # captured sliding-window length.  Keep the decoder's physical layout
         # separate from the request metadata so eager fallbacks slice the
@@ -1145,6 +1195,9 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         caches.update({"past_key_values": prefix_cache})
         caches.update({"prefix_hidden": prefix_hidden})
 
+        if trim_first_audio:
+            wav = self._conv_decode(hidden, keep=self.compute_first_frame_conv_lengths())
+            return wav[..., -self.total_upsample :].clamp(min=-1, max=1)
         return self._conv_decode(hidden).clamp(min=-1, max=1)
 
     def _decode_xvec_first_chunk(self, codes: torch.Tensor, caches: dict) -> torch.Tensor:
@@ -1539,6 +1592,14 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             prefix_hidden_mask=hidden_mask,
             prefix_attention_mask=prefix_mask,
             suffix_attention_mask=suffix_mask,
+            trim_first_audio=(
+                batched_codes.device.type == "npu"
+                and not self.training
+                and self._time_major_stack is None
+                and prefix_length == self.config.sliding_window == 72
+                and initial_chunk_frames == 1
+                and self.total_upsample == 1920
+            ),
         )
         outputs: list[torch.Tensor] = []
         for row, (cache, prefix_pad) in enumerate(zip(request_caches, prefix_pads, strict=True)):
@@ -1667,6 +1728,9 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
                 max_batch_size=max_batch_size,
             )
 
+        if caches is not None and self._npu_incremental is not None:
+            return self._npu_incremental.decode_requests(codes, lengths, caches)
+
         if caches is not None:
             prefix_length = int(getattr(self.config, "sliding_window", 0) or 0)
             initial_codec_chunk_frames = int(getattr(self, "_initial_codec_chunk_frames", 1))
@@ -1741,16 +1805,40 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
         return [padded[row, :, : length * self.total_upsample] for row, length in enumerate(lengths)]
 
 
+# Speech checkpoints retain Mimi's flat names; Transformers 5.22 groups the
+# SEANet, transformer and downsample under the encoder.
+_NESTED_MIMI_ENCODER_MAPPER = WeightsMapper(
+    orig_to_new_prefix={
+        "encoder.layers.": "encoder.encoder_seanet.layers.",
+        "encoder_transformer.": "encoder.encoder_transformer.",
+        "downsample.": "encoder.downsample.",
+    }
+)
+
+
 class Qwen3TTSTokenizerV2Encoder(MimiModel):
     def __init__(self, config: MimiConfig):
+        config = copy.deepcopy(config)
+        config.decoder_config = None
         super().__init__(config)
-        self.config = config
+        if not hasattr(self.encoder, "encoder_seanet"):
+            # Flat Mimi constructs the unused decoder unconditionally.
+            self.decoder = None
+            self.decoder_transformer = None
+            self.upsample = None
+        use_integer_padding(self)
 
-        self.upsample = None
-        self.decoder_transformer = None
-        self.decoder = None
+    def flat_checkpoint_mapper(self) -> WeightsMapper:
+        return _NESTED_MIMI_ENCODER_MAPPER if hasattr(self.encoder, "encoder_seanet") else WeightsMapper()
 
-        self.post_init()
+    def encoder_stages(self) -> tuple[nn.Module, nn.Module, nn.Module]:
+        """SEANet, transformer and downsample, without 5.22's deprecated aliases."""
+        if hasattr(self.encoder, "encoder_seanet"):
+            return self.encoder.encoder_seanet, self.encoder.encoder_transformer, self.encoder.downsample
+        return self.encoder, self.encoder_transformer, self.downsample
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return AutoWeightsLoader(self).load_weights(weights, mapper=self.flat_checkpoint_mapper())
 
 
 @auto_docstring

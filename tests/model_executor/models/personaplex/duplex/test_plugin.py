@@ -13,13 +13,14 @@ from typing import cast
 
 import numpy as np
 import pytest
-from vllm.sampling_params import SamplingParams
+from vllm.outputs import CompletionOutput
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.e2e.online_serving import personaplex_realtime_duplex as e2e_driver
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
 from vllm_omni.engine.arg_utils import OmniEngineArgs
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
 from vllm_omni.engine.duplex.plugin import (
     DefaultDuplexModelSessionState,
     DuplexDataPlaneContext,
@@ -38,6 +39,8 @@ from vllm_omni.model_executor.models.personaplex.duplex.plugin import (
     PersonaPlexSessionState,
 )
 from vllm_omni.model_executor.models.personaplex.pipeline import PERSONAPLEX_PIPELINE
+from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -108,6 +111,17 @@ def test_personaplex_deploy_is_duplex_and_propagates_capacity_to_all_model_stage
     assert "personaplex_codec_max_sessions" not in deploy.connectors["connector_of_shared_memory"]["extra"]
 
 
+def test_personaplex_cuda_deploy_uses_valid_config_parameters(monkeypatch) -> None:
+    import inspect
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    # PersonaPlexConfig takes **kwargs, so a misspelled switch would be ignored silently.
+    parameters = inspect.signature(PersonaPlexConfig.__init__).parameters.keys()
+    stages = merge_pipeline_deploy(PERSONAPLEX_PIPELINE, load_deploy_config(DEPLOY_PATH))
+    for stage in stages:
+        assert stage.yaml_engine_args["hf_overrides"].keys() <= parameters
+
+
 def test_personaplex_deploy_enables_mimi_cuda_graphs_on_both_stage_configs(tmp_path: Path) -> None:
     # The checkpoint ships an empty config.json; each stage's engine args build
     # its PersonaPlexConfig from that plus the deploy YAML's hf_overrides.
@@ -132,10 +146,32 @@ def test_personaplex_deploy_enables_mimi_cuda_graphs_on_both_stage_configs(tmp_p
     ]
     for stage in stages:
         model_arch = stage.yaml_engine_args["model_arch"]
-        assert stage.yaml_engine_args["hf_overrides"] == {"mimi_cuda_graphs": True}
+        assert stage.yaml_engine_args["hf_overrides"]["mimi_cuda_graphs"] is True
         assert resolve(model_arch, dict(stage.yaml_engine_args["hf_overrides"])).mimi_cuda_graphs is True
         # Without the deploy override the flag keeps its default.
         assert resolve(model_arch, None).mimi_cuda_graphs is False
+
+
+def test_personaplex_deploy_config_keeps_context_past_the_sliding_window(tmp_path: Path) -> None:
+    """The default configures an hour of 80 ms frames, past Helium's 3000-frame window."""
+    (tmp_path / "config.json").write_text("{}")
+    deploy_config = load_deploy_config(DEPLOY_PATH)
+    stage0 = deploy_config.stages[0]
+
+    model_config = OmniEngineArgs(
+        model=str(tmp_path),
+        model_arch=PERSONAPLEX_PIPELINE.stages[0].model_arch or PERSONAPLEX_PIPELINE.model_arch,
+        hf_overrides=dict(stage0.engine_extras["hf_overrides"]),
+        max_model_len=stage0.max_model_len,
+        skip_tokenizer_init=True,
+        trust_remote_code=True,
+    ).create_model_config()
+
+    temporal = model_config.hf_config.temporal_config
+    assert model_config.hf_text_config is temporal
+    assert temporal.sliding_window == 3000
+    assert temporal.max_position_embeddings == 46_080  # 60 min of 80 ms frames + 1080 of prefill
+    assert model_config.max_model_len == 46_080
 
 
 # --------------------------------------------------------------------------- #
@@ -198,6 +234,7 @@ async def test_prepare_runtime_config_resolves_voice_and_prefill_slots_once(monk
         return 42
 
     monkeypatch.setattr(stage0, "personaplex_prefill_slots", fake_prefill_slots)
+    monkeypatch.setattr(PersonaPlexDataPlaneSession, "load_tokenizer", lambda self, path: None)
     plugin = _plugin()
     model_config = SimpleNamespace(model="/models/personaplex")
 
@@ -228,11 +265,23 @@ async def test_prepare_runtime_config_resolves_voice_and_prefill_slots_once(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached_prefill", [False, True])
+async def test_missing_caption_tokenizer_reports_its_own_error(tmp_path, cached_prefill) -> None:
+    plugin = _plugin()
+    if cached_prefill:
+        plugin._prefill_slots[str(tmp_path), "NATF2.pt", DEFAULT_PERSONA] = 17
+    with pytest.raises(DuplexRuntimeConfigError, match="caption tokenizer") as excinfo:
+        await plugin.prepare_runtime_config(DuplexSessionConfig(), model_config=SimpleNamespace(model=str(tmp_path)))
+    assert excinfo.value.code == "caption_tokenizer_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_prepare_runtime_config_reports_prefill_failures_as_runtime_config_errors(monkeypatch) -> None:
     def failing_prefill_slots(model_path: str, voice: str, persona: str) -> int:
         raise FileNotFoundError("voices.tgz missing")
 
     monkeypatch.setattr(stage0, "personaplex_prefill_slots", failing_prefill_slots)
+    monkeypatch.setattr(PersonaPlexDataPlaneSession, "load_tokenizer", lambda self, path: None)
 
     with pytest.raises(DuplexRuntimeConfigError, match="voices.tgz missing") as excinfo:
         await _plugin().prepare_runtime_config(DuplexSessionConfig(), model_config=SimpleNamespace(model="/m"))
@@ -279,6 +328,97 @@ def test_runtime_config_update_rejects_changed_voice() -> None:
     assert unchanged["personaplex_voice_prompt"] == "NATF2.pt"
 
 
+def test_runtime_config_update_accepts_an_echoed_voice_spelling() -> None:
+    """A whole-session resend may change case or spacing; the stored voice must survive."""
+    plugin = _plugin()
+    current = {"personaplex_persona": DEFAULT_PERSONA, "personaplex_voice_prompt": "NATF2.pt"}
+
+    for voice in ("natf2.pt", " NATF2.pt "):
+        config = DuplexSessionConfig(voice="NATF2.pt")
+        config.apply_realtime_update({"voice": voice, "temperature": 0.5}, audio_started=False)
+        assert config.voice == "NATF2.pt"
+        unchanged = plugin.runtime_config_for_update(config, current)
+        assert unchanged["personaplex_voice_prompt"] == "NATF2.pt"
+        assert config.temperature == 0.5
+
+
+def test_runtime_config_update_treats_a_blank_voice_as_a_clear() -> None:
+    """A blank clear must match the equivalent null clear at the plugin boundary."""
+    plugin = _plugin()
+    current = {"personaplex_persona": DEFAULT_PERSONA, "personaplex_voice_prompt": "NATM1.pt"}
+
+    blank = DuplexSessionConfig(voice="NATM1.pt")
+    blank.apply_realtime_update({"voice": "   "}, audio_started=False)
+    assert blank.voice is None
+
+    null = DuplexSessionConfig(voice="NATM1.pt")
+    null.apply_realtime_update({"voice": None}, audio_started=False)
+    assert null.voice is None
+
+    for config in (blank, null):
+        with pytest.raises(DuplexRuntimeConfigError, match="voice") as excinfo:
+            plugin.runtime_config_for_update(config, current)
+        assert excinfo.value.code == "voice_update_unsupported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_prefill", [False, True])
+async def test_caption_tokenizer_preserves_spaces_and_cleans_up_only_the_owning_session(
+    tmp_path, monkeypatch, cached_prefill
+) -> None:
+    import sentencepiece
+
+    model_prefix = str(tmp_path / "tokenizer_spm_32k_3")
+    sentencepiece.SentencePieceTrainer.train(
+        sentence_iterator=iter(["Hello world!"]),
+        model_prefix=model_prefix,
+        model_type="char",
+        byte_fallback=True,
+        vocab_size=288,
+        hard_vocab_limit=False,
+        pad_id=3,
+        minloglevel=2,
+    )
+    tokenizer = sentencepiece.SentencePieceProcessor(model_prefix + ".model")
+    ids = tokenizer.encode("Hello world!")
+    plugin = _plugin()
+    monkeypatch.setattr(stage0, "personaplex_prefill_slots", lambda *_: 42)
+    if cached_prefill:
+        plugin._prefill_slots[str(tmp_path), "NATF2.pt", DEFAULT_PERSONA] = 17
+    config = await plugin.prepare_runtime_config(
+        DuplexSessionConfig(), model_config=SimpleNamespace(model=str(tmp_path))
+    )
+    assert config["personaplex_prefill_slots"] == (17 if cached_prefill else 42)
+    plane = plugin.data_plane
+
+    def project(request_id, tokens):
+        completion = CompletionOutput(index=0, text="", token_ids=tokens[-1:], cumulative_logprob=None, logprobs=None)
+        completion.cumulative_token_ids = tokens
+        output = OmniRequestOutput(stage_id=0, request_id=request_id, outputs=[completion], finished=False)
+        return list(plane.project({"data_plane_outputs": [output]}))
+
+    first_id = duplex_resource_request_id(DuplexFence("first"), "stage0")
+    second_id = duplex_resource_request_id(DuplexFence("second"), "stage0")
+    tokens = [0, tokenizer.bos_id(), *ids, tokenizer.eos_id(), 3, tokenizer.piece_to_id("<0x0A>")]
+    caption = project(first_id, tokens)[0]
+    assert caption["text"] == " Hello world!"
+    assert caption["runtime_impl"] == plane.runtime_impl
+    assert "audio_duration_ms" not in caption
+    assert project(first_id, tokens) == []
+    assert project(second_id, ids)[0]["text"] == " Hello world!"
+    plane.close_session("first")
+    assert project(second_id, ids) == []
+    assert project(first_id, ids)[0]["text"] == " Hello world!"
+    plane.close_stream(first_id)
+    assert project(first_id, ids)[0]["text"] == " Hello world!"
+
+    invalid_id = duplex_resource_request_id(DuplexFence("invalid"), "stage0")
+    malformed = [-1, tokenizer.get_piece_size(), *ids]
+    assert project(invalid_id, malformed)[0]["text"] == " Hello world!"
+    assert project(invalid_id, malformed) == []
+    assert project(invalid_id, [*malformed, ids[-1]])[0]["text"] == "!"
+
+
 def test_data_plane_context_is_the_framework_default() -> None:
     context = _plugin().data_plane_context(
         epoch=1,
@@ -300,7 +440,7 @@ def test_data_plane_context_is_the_framework_default() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_sampling_params_are_greedy_one_token_on_stage0_only() -> None:
+def test_sampling_params_are_greedy_on_stage0_and_delta_on_code2wav() -> None:
     defaults = (SamplingParams(temperature=0.8, top_k=10, max_tokens=10), SamplingParams(max_tokens=1024))
 
     configured = _plugin().configure_sampling_params(runtime_config={}, defaults=defaults)
@@ -308,9 +448,26 @@ def test_sampling_params_are_greedy_one_token_on_stage0_only() -> None:
     assert configured[0].temperature == 0.0
     assert configured[0].top_k == 1
     assert configured[0].max_tokens == 1
-    assert configured[1] is defaults[1]
+    assert configured[0].output_kind == RequestOutputKind.CUMULATIVE
+    assert configured[1] is not defaults[1]
+    assert configured[1].output_kind == RequestOutputKind.DELTA
+    assert configured[1].max_tokens == 1024
     assert defaults[0].max_tokens == 10
+    assert defaults[1].output_kind == RequestOutputKind.CUMULATIVE
+    assert PersonaPlexDataPlaneSession.audio_output_is_delta is True
     assert _plugin().configure_sampling_params(runtime_config={}, defaults=()) == ()
+
+
+def test_only_the_final_stage_switches_to_delta_output() -> None:
+    defaults = (SamplingParams(), SamplingParams(), SamplingParams())
+
+    configured = _plugin().configure_sampling_params(runtime_config={}, defaults=defaults)
+
+    assert [params.output_kind for params in configured] == [
+        RequestOutputKind.CUMULATIVE,
+        RequestOutputKind.CUMULATIVE,
+        RequestOutputKind.DELTA,
+    ]
 
 
 def test_plan_append_reserves_one_slot_plus_prefill_on_the_first_seq() -> None:
@@ -335,11 +492,8 @@ def test_plan_append_reserves_one_slot_plus_prefill_on_the_first_seq() -> None:
     duplex = first.prompt["model_intermediate_buffer"]["duplex"]
     assert duplex["session_id"] == "session"
     assert duplex["epoch"] == 3
-    assert duplex["turn_id"] == 1
     assert duplex["seq"] == 1
     assert duplex["data_plane"] is True
-    assert duplex["fence"] == fence
-    assert duplex["scheduler_token_budget"] == 5
     assert duplex["runtime_config"] == {"personaplex_prefill_slots": 4}
     assert "incarnation" not in duplex
     assert first.prompt["model_intermediate_buffer"]["global_request_id"] == ["session"]

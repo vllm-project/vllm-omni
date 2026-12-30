@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 from typing import Any
 
 import torch
@@ -77,7 +80,7 @@ def _make_finished_sentinel() -> OmniPayloadStruct:
 
 def _flush_remaining_codes(
     transfer_manager: Any,
-    request_id: str,
+    request_id: str | None,
     chunk_size: int,
     left_context_size: int,
 ) -> OmniPayloadStruct:
@@ -111,20 +114,10 @@ def _flush_remaining_codes(
     )
 
 
-def _is_codes_empty(codes: Any) -> bool:
-    """Check whether code_predictor_codes should be treated as empty / invalid."""
-    if codes is None:
-        return True
-    if isinstance(codes, torch.Tensor):
-        return codes.numel() == 0 or not codes.any()
-    if hasattr(codes, "__len__") and len(codes) == 0:
-        return True
-    t = torch.tensor(codes, dtype=torch.long) if not isinstance(codes, torch.Tensor) else codes
-    return not t.any()
-
-
 def _to_code_tensor(codes: Any) -> torch.Tensor | None:
-    """Convert codes to a (B, 1, 8, 4) long tensor, or return None if shape is invalid."""
+    """Convert codes to a (B, 1, 8, 4) long tensor, or return None when absent or invalid."""
+    if codes is None:
+        return None
     code_tensor = codes.to(torch.long) if isinstance(codes, torch.Tensor) else torch.tensor(codes, dtype=torch.long)
     if code_tensor.ndim == 3:
         code_tensor = code_tensor.unsqueeze(0)
@@ -145,8 +138,6 @@ def llm2code2wav_async_chunk(
     Accumulates codes in connector per request_id,
     returns payload only when chunk_size is full or request is finished; returns None when waiting.
     """
-    # Null guard: chunk_transfer_adapter calls this every emit step
-    # including no-output steps where multimodal_output is None.
     if multimodal_output is None or not isinstance(multimodal_output, dict):
         if is_finished:
             connector = getattr(transfer_manager, "connector", None)
@@ -183,9 +174,6 @@ def llm2code2wav_async_chunk(
 
     request_id = getattr(request, "external_req_id", None)
 
-    # Text-only paths (e.g. modalities=["text"]) yield no codec pooling output;
-    # stage-0 still drives the chunk transfer adapter, so treat None as "no codes
-    # this step" rather than letting `.get()` raise AttributeError.
     po_codes = multimodal_output.get("codes", {}) if multimodal_output is not None else {}
     if "audio" not in po_codes:
         if is_finished:

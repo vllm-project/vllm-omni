@@ -4,13 +4,14 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_dlo_host_registration_options
+from vllm_omni.diffusion.hooks.base import HookRegistry
 
 from .component_utils import encoder_component_type
 from .config import (
@@ -60,6 +61,34 @@ class SupportsModelCpuOffload(Protocol):
     def disable_omni_model_cpu_offload(self) -> None: ...
 
 
+@runtime_checkable
+class BlockWeightPrefetchHook(Protocol):
+    """Block hook that prefetches the weights of ``next_block`` onto the device."""
+
+    next_block: nn.Module
+
+    def prefetch_ready_event(self) -> Any | None:
+        """Event signalling that the latest prefetch of ``next_block`` is on device.
+
+        ``None`` before the first prefetch.
+        """
+        ...
+
+
+def prefetch_ready_event(block: nn.Module, next_block: nn.Module) -> Any | None:
+    """Completion event of the latest prefetch of ``next_block``'s weights started by a hook on ``block``.
+
+    ``None`` when no hook on ``block`` prefetches ``next_block``.
+    """
+    registry: HookRegistry | None = getattr(block, "_hook_registry", None)
+    if registry is None:
+        return None
+    for hook in registry._hooks.values():
+        if isinstance(hook, BlockWeightPrefetchHook) and hook.next_block is next_block:
+            return hook.prefetch_ready_event()
+    return None
+
+
 @dataclass
 class OffloadConfig:
     strategy: OffloadStrategy
@@ -70,6 +99,7 @@ class OffloadConfig:
     # blocks from the loader-selected host backing with H2D only.
     dlo_use_allgather: bool = True
     dlo_resident_layers: int = 0  # leading DiT layers kept on device
+    chunk_size_bytes: int = 64 * 1024 * 1024
     # Optional per-worker ceiling for registering an HWR mmap. Zero means no
     # additional ceiling; pin_cpu_memory controls whether registration is tried.
     dlo_host_registration_limit_gib: float = 0.0
@@ -140,7 +170,10 @@ class OffloadConfig:
         resolved = resolve_offload(od_config)
         strategy = resolved.strategy
         public_config = resolved.public
-        enable_distributed_layerwise_offload = strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        enable_distributed_layerwise_offload = strategy in (
+            OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            OffloadStrategy.SUBMODULE,
+        )
         pin_cpu_memory = resolved.pin_memory
 
         parallel_config = getattr(od_config, "parallel_config", None)
@@ -202,6 +235,11 @@ class OffloadConfig:
                 "component in diffusion_offload_config, or disable HSDP."
             )
 
+        chunk_size_mb = od_config.dlo_chunk_size_mb
+        if type(chunk_size_mb) is not int or chunk_size_mb <= 0:
+            raise ValueError(f"dlo_chunk_size_mb must be a positive integer, got {chunk_size_mb!r}")
+        chunk_size_bytes = chunk_size_mb * 1024 * 1024
+
         return cls(
             strategy=strategy,
             pin_cpu_memory=pin_cpu_memory,
@@ -209,6 +247,7 @@ class OffloadConfig:
             dp_size=dp_size,
             dlo_use_allgather=dit_uses_allgather,
             dlo_resident_layers=dlo_resident_layers,
+            chunk_size_bytes=chunk_size_bytes,
             dlo_host_registration_limit_gib=dlo_host_registration_limit_gib,
             components=components,
             dlo_transfers=dlo_transfers,

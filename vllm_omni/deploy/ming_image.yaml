@@ -25,13 +25,14 @@ stages:
     enforce_eager: false
     diffusion_compile_granularity: regional
     diffusion_compile_dynamic: true
+    cache_backend:
+    cache_config:
     tensor_parallel_size: 1
     devices: "1"
     max_num_seqs: 1
     input_connectors:
       from_stage_0: shared_memory_connector
-    default_sampling_params:
-      seed: 42
+    # Leave the diffusion seed unset so edits do not reuse generation noise.
 
 connectors:
   shared_memory_connector:

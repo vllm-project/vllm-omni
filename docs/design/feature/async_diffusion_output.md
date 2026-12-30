@@ -22,7 +22,7 @@ The async diffusion output feature moves the D2H (Device→Host) copy and SHM pa
 ### HunyuanImage-3.0 (TP4)
 
 | Resolution | Async Off (QPS) | Async On (QPS) | Change |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1024×1024 | 0.4773 | 0.4802 | +0.60% |
 | 768×768 | 0.8370 | 0.8533 | +1.95% |
 
@@ -32,7 +32,7 @@ The async diffusion output feature moves the D2H (Device→Host) copy and SHM pa
 
 ### Execution Timeline
 
-```
+```text
 Before (synchronous D2H):
 [forward req1] [D2H+SHM pack req1] [forward req2] [D2H+SHM pack req2]
                                  ^^^^^^^^^^^^^^^^ GPU bubble
@@ -45,7 +45,7 @@ After (async D2H):
 
 ### Data Flow
 
-```
+```text
                     ┌─────────────────────────────────────────────────────┐
                     │                 Worker Process                      │
                     │                                                    │
@@ -92,6 +92,13 @@ After (async D2H):
 
 ### Key Components
 
+After emitting a scheduler wave's outputs, the engine drops its local
+`runner_output` reference before executing the next wave. It does not clear
+the shared result or its tensors. Output streams and the worker's asynchronous
+packing queue retain ownership until their consumers finish. In particular,
+an in-flight D2H copy may legitimately overlap the next generation and retain
+the previous video; the engine must not force that storage to be released.
+
 1. **AsyncDiffusionOutput** (`data.py`): Protocol envelope for `result_mq`. `kind` field routes messages:
    - `COMPUTE_DONE` — forward finished, GPU can start next request
    - `OUTPUT_READY` — D2H/SHM packing finished, final output available
@@ -106,6 +113,14 @@ After (async D2H):
    - `COMPUTE_DONE` / `RPC_RESULT` → resolves `_rpc_futures[rpc_id]`
    - `OUTPUT_READY` → resolves `_output_futures[async_output_id]` (with batch split via `_batch_split_map`)
    - Non-async messages → `_sync_result_buffer` for other RPCs
+
+   When a local shared-memory reader exposes a spin window, the pump disables
+   it so that waiting for the next result does not compete with image
+   postprocessing for the Python GIL. After each read, the pump waits up to
+   5 ms for a notification before rechecking shared memory. This handles
+   coalesced notifications for consecutive `COMPUTE_DONE` and `OUTPUT_READY`
+   messages. A timeout or a dequeue error restores the one-second idle
+   timeout for the next read.
 
 4. **collective_rpc() two-path dispatch** (`multiproc_executor.py`):
    - **Path 1**: `execute_model` / `execute_model_batch` → generates `rpc_id`, registers Future, waits for pump to deliver `compute_done`
@@ -134,6 +149,13 @@ When `execute_model_batch` returns a `COMPUTE_DONE` with a single `async_output_
 4. **Storage-Aware IPC Packing**:
    `pack_diffusion_output_shm()` evaluates `max(view_bytes, storage_bytes)` against `_SHM_TENSOR_THRESHOLD` (1 MB) to ensure that per-request slices sharing a large batch storage are moved to POSIX shared memory rather than serialized through pickle over the MessageQueue inline buffer.
 
+5. **Streaming RGB chunks**:
+   Step workers and the request-mode `CHUNK_READY` thread can prepare one fresh shared-memory segment ahead of the next large THWC `uint8` RGB NumPy array in a legacy output. The sender still copies the pixels before publishing the handle. The receiver unlinks the name and keeps the mapping alive through the last array or tensor view. The worker never overwrites a published segment.
+
+   On Linux, fresh allocations (including fallback writes) and speculative allocations reserve backing space with `posix_fallocate` before touching pages. Mapping a full tmpfs can succeed and then raise `SIGBUS` on first write. Failed speculative reservations are discarded. If a fresh reservation fails with `ENOSPC`, the synchronous worker propagates the error to the RPC handler before copying. The caller receives a small error reply. Enqueuing the original video batch would risk another write to the same full tmpfs through the result queue's shared-memory ring.
+
+   Borrowing requires at least four times the current array size free in `/dev/shm` after packing. This snapshot controls borrowing and prefetch only. Concurrent workers can exhaust that space. Each worker prepares at most one more segment for a non-final chunk on Linux. A larger chunk needs a fresh reservation. For a smaller chunk the sender truncates the unpublished file to the payload size after its last write, so a short tail cannot pin the whole previous reservation. Stream completion, request drain, step cancellation and shutdown discard unused reservations. A cleanup-only scheduler step can return an empty batch without another RGB payload, so the worker also discards the reservation on that path. The worker records ownership before submitting the preparation and keeps the future reachable through an interrupted wait. If starting the helper fails, the worker cancels unclaimed work or waits for an already running preparation, releases its result and disables further prefetch. Slow readers retain one mapping per borrowed chunk until their last view is released. Typed media and device tensors keep their existing copy and unpack semantics.
+
 ## Model Coverage
 
 ### Currently Supported (request-mode, `step_execution=False`)
@@ -143,7 +165,7 @@ All models running in request-mode (`step_execution=False`, the default) automat
 **Verified models**:
 
 | Model | Type | `supports_request_batch` |
-|---|---|---|
+| --- | --- | --- |
 | **HunyuanImage-3.0** | Image | `False` |
 | **Qwen-Image** | Image | `True` |
 | **LTX-2.3** | Video / Audio | `False` |
@@ -152,7 +174,11 @@ Other models with `step_execution=False` are also supported but not yet verified
 
 ### Not Yet Supported (step-mode, `step_execution=True`)
 
-When `step_execution=True` (or `streaming_output=True`, which auto-enables step-mode), models use `execute_stepwise` instead of `execute_model`, which is not in the async Path 1 whitelist. Async output is not applicable.
+When `step_execution=True`, models use `execute_stepwise` instead of
+`execute_model`, which is not in the async Path 1 whitelist. Async output is not
+applicable there. With `streaming_output=True`, pipelines implementing the
+existing Stepwise contract automatically select Stepwise. Request-only pipelines
+remain on Request and can emit in-order `CHUNK_READY` messages during the forward.
 
 **Verified**: Helios (`step_execution=True`, does not benefit from this feature).
 
@@ -166,12 +192,47 @@ Adapting step-mode requires additional design because:
 
 **Planned approach**: first cover only the final step's async D2H, keep intermediate steps synchronous. This matches the request-mode benefit pattern.
 
+## Request streaming output
+
+Pipelines supporting request streaming emit `CHUNK_READY` through the existing
+asynchronous output transport while the forward remains active. Intermediate
+chunks do not complete the request or update the Scheduler. The Engine delivers
+chunks in order and emits one terminal result after resolving the final execution
+outcome, without resending the video.
+
+This supports single-request execution on the multiprocessing executor and on
+the Ray executor (including multi-node). Ray carries ``CHUNK_READY`` over a
+driver-owned ``ray.util.queue.Queue`` with CPU tensors instead of the multiproc
+MessageQueue/SHM path. After the reply rank finishes putting chunks it enqueues
+a barrier sentinel; ``collective_rpc`` waits until the driver pump has delivered
+every prior chunk before returning the execute result, so the Engine does not
+retire stream state while chunks are still queued. Cooperative cancellation on
+Ray uses a per-worker local flag table updated through a dedicated actor
+concurrency group (not POSIX ``SharedMemory`` names). The engine handler and
+``wait_output_ready`` contract are the same. Batched requests retain final-output
+behavior. Request streaming does not pause or resume the computation plan in
+response to output pressure.
+
 ## Configuration
 
-No configuration needed. Async output is automatically enabled when `step_execution=False` (default).
+Client streaming (`streaming_output=True`):
+
+- Step-capable pipelines automatically enable Stepwise.
+- Request-only pipelines keep Request execution. Intermediate `CHUNK_READY`
+  media is emitted only when the pipeline binds the request chunk emitter
+  (currently CausVid); other request pipelines still return a single final.
+- CausVid streaming always uses `async_chunk_decode`. That path requires a
+  vertical topology or single-rank layer PP (`S=1`, `G=1`) and a non-tiled
+  single-owner VAE. Layer PP with `S=1` and `G>1`, or tiled/distributed VAE,
+  hard-fails rather than falling back to sync mid-request decode.
+- For non-streaming decode overlap only, set `extra_args.async_chunk_decode`.
+
+Request-mode async D2H/SHM packing (finals / side-stream transport, separate from
+client streaming) needs no extra flag: it is enabled when `step_execution=False`
+(default).
 
 | `step_execution` | Mode | Async Output | Pump Thread | Worker BG Thread |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `False` (default) | request-mode | ✅ enabled | ✅ started | ✅ started |
 | `True` | step-mode | ❌ disabled | ❌ not started | ❌ not started |
 
@@ -179,7 +240,9 @@ No configuration needed. Async output is automatically enabled when `step_execut
 
 - `vllm_omni/diffusion/data.py`: `AsyncDiffusionOutput`, `AsyncOutputKind`, `DiffusionOutput.async_output_id`
 - `vllm_omni/diffusion/worker/diffusion_worker.py`: `WorkerProc._return_result()`, `_async_output_loop()`, `_generate_async_output_id()`
-- `vllm_omni/diffusion/executor/multiproc_executor.py`: `ResultPumpThread`, `collective_rpc()` two-path dispatch, `wait_output_ready()`, `_batch_split_map`
+- `vllm_omni/diffusion/executor/multiproc_executor.py`: `ResultPumpThread`, `collective_rpc()` two-path dispatch, `_batch_split_map`
+- `vllm_omni/diffusion/executor/async_output_cache.py`: shared `wait_output_ready()` / `drop_output()` Future lifecycle for multiproc and Ray
+- `vllm_omni/diffusion/executor/ray_executor.py`: Ray `CHUNK_READY` queue/pump and queue-consumption barrier
 - `vllm_omni/diffusion/diffusion_engine.py`: `step()` / `step_streaming()` / `add_req_and_wait_for_response()` async output waiting
 - `vllm_omni/diffusion/sched/request_scheduler.py`: `update_from_output()` — `async_output_id` → `FINISHED_COMPLETED`
 - `vllm_omni/diffusion/ipc.py`: `pack_diffusion_output_shm()` side-stream D2H path
@@ -188,3 +251,12 @@ No configuration needed. Async output is automatically enabled when `step_execut
 - `vllm_omni/platforms/npu/platform.py`: `NPUOmniPlatform.record_device_event()`
 - `vllm_omni/diffusion/models/hunyuan_image3/pipeline_hunyuan_image3.py`: `get_hunyuan_image3_post_process_func()`, postprocess removal
 - `vllm_omni/diffusion/registry.py`: `_DIFFUSION_POST_PROCESS_FUNCS` postprocess registry
+
+Request chunks route by the active `request_id`; `rpc_id` remains an internal
+RPC/Future correlation id. No separate execution identity is registered.
+Before a forward returns or raises, its captured emit callbacks are closed and
+already submitted chunk messages are drained to the same result queue. The
+result pump processes these messages before the execution reply can retire the
+request. This ordering covers cancellation and errors as well as success.
+If draining times out, the Worker stops and the failure monitor tears down the
+group; it must not return a reusable Worker with old chunks still pending.

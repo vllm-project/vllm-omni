@@ -78,7 +78,7 @@ def test_get_streaming_codec_delta_len_increments_and_finishes(_streaming_contex
 
 
 def test_streaming_input_prefill_chunk_is_cached() -> None:
-    transfer_manager = SimpleNamespace(_pending_streaming_prefills={})
+    transfer_manager = SimpleNamespace(_pending_streaming_prefills={}, request_payload={})
     request = SimpleNamespace(
         external_req_id="rt-1",
         output_token_ids=[100],
@@ -108,13 +108,14 @@ def test_streaming_input_prefill_chunk_is_cached() -> None:
 
 def test_streaming_input_prefill_flushes_with_next_decode_chunk() -> None:
     transfer_manager = SimpleNamespace(
+        request_payload={},
         _pending_streaming_prefills={
             "rt-2": {
                 "embed": {"prefill": torch.ones(2, 3)},
                 "hidden_states": {"output": torch.full((2, 3), 2.0)},
                 "ids": {"all": [151644, 872, 100], "prompt": [151644, 872]},
             }
-        }
+        },
     )
     request = SimpleNamespace(
         external_req_id="rt-2",
@@ -270,7 +271,7 @@ def test_talker2code2wav_async_chunk_flushes_cached_tail_on_stop_token() -> None
 
 
 def test_thinker2talker_full_payload_packs_complete_tensors() -> None:
-    """Full-payload path drops the terminal thinker row before talker prefill."""
+    """Full-payload path keeps the terminal thinker row: MRv2 rows describe the step's input."""
     request = SimpleNamespace(
         request_id="thinker",
         prompt_token_ids=[151644, 872],
@@ -295,8 +296,8 @@ def test_thinker2talker_full_payload_packs_complete_tensors() -> None:
     assert payload["ids"]["all"] == [151644, 872, 3]
     assert payload["embed"]["prefill"].device.type == "cpu"
     assert payload["hidden_states"]["output"].device.type == "cpu"
-    assert payload["embed"]["prefill"].shape[0] == 2
-    assert payload["hidden_states"]["output"].shape[0] == 2
+    assert payload["embed"]["prefill"].shape[0] == 3
+    assert payload["hidden_states"]["output"].shape[0] == 3
 
 
 def test_thinker2talker_full_payload_uses_config_hidden_layer() -> None:
@@ -325,8 +326,7 @@ def test_thinker2talker_full_payload_uses_config_hidden_layer() -> None:
 
     assert payload is not None
     # Should use layer 6 (value 6.0), not layer 24 (value 24.0)
-    assert payload["hidden_states"]["output"].shape[0] == 2
-    assert torch.allclose(payload["hidden_states"]["output"], layer_6_data[:-1])
+    assert torch.equal(payload["hidden_states"]["output"], layer_6_data)
 
 
 def test_thinker2talker_token_only_preserves_voice_metadata() -> None:
@@ -350,6 +350,20 @@ def test_thinker2talker_token_only_preserves_voice_metadata() -> None:
         "speaker": ["ethan"],
         "language": ["English"],
     }
+
+
+def test_thinker2talker_token_only_accepts_plain_text_prompt() -> None:
+    source_outputs = [
+        SimpleNamespace(
+            request_id="req-plain-text",
+            prompt_token_ids=[1, 2],
+            outputs=[SimpleNamespace(cumulative_token_ids=[3])],
+        )
+    ]
+
+    [talker_prompt] = q3.thinker2talker_token_only(source_outputs, prompt="What is the capital of China?")
+
+    assert talker_prompt["additional_information"] is None
 
 
 def test_accumulator_replaces_keys_in_replace_set() -> None:
@@ -769,6 +783,7 @@ def test_qwen3_tts_code2wav_forward_decodes_connector_payload() -> None:
 
     from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav import (
         Qwen3TTSCode2Wav,
+        _SegmentRhoTracker,
     )
 
     class _Decoder:
@@ -800,6 +815,7 @@ def test_qwen3_tts_code2wav_forward_decodes_connector_payload() -> None:
     model._logged_codec_stats = True
     model._logged_malformed_codec_lengths = set()
     model._batch_stats_enabled = False
+    model._rho_stats = _SegmentRhoTracker(enabled=False)
     model._batch_stats_log_every = 0
     model._batch_stats_forwards = 0
     model._batch_stats_groups = 0
@@ -808,6 +824,7 @@ def test_qwen3_tts_code2wav_forward_decodes_connector_payload() -> None:
     model._batch_stats_decoded_frames = 0
     model._batch_stats_actual_frames = Counter()
     model._batch_stats_bucket_groups = Counter()
+    model._streaming_codec = None
 
     payload_codes = torch.tensor([1, 3, 2, 4], dtype=torch.long)
     out = model.forward(
@@ -983,6 +1000,7 @@ def test_cosyvoice3_full_payload_replace_keys_present() -> None:
 
 def test_ming_flash_omni_thinker2talker_token_only_smoke() -> None:
     """Smoke: ming_flash_omni token-only carries voice metadata."""
+    from vllm_omni.inputs.data import OmniTokensPrompt
     from vllm_omni.model_executor.stage_input_processors.ming_flash_omni import (
         thinker2talker_token_only,
     )
@@ -995,12 +1013,11 @@ def test_ming_flash_omni_thinker2talker_token_only_smoke() -> None:
         def __init__(self, text):
             self.outputs = [_Out(text)]
 
-    class _Prompt:
-        def __init__(self, info):
-            self.additional_information = info
-
     src = [_Wrap("hello world")]
-    prompt = _Prompt({"voice_name": "ZH_FEMALE", "prompt_text": "ref text"})
+    prompt = OmniTokensPrompt(
+        prompt_token_ids=[1],
+        additional_information={"voice_name": "ZH_FEMALE", "prompt_text": "ref text"},
+    )
     out = thinker2talker_token_only(src, prompt=prompt)
     assert len(out) == 1
     assert out[0]["prompt_token_ids"] == [0]
@@ -1126,3 +1143,18 @@ def test_talker2code2wav_async_chunk_without_validity_keeps_one_row_contract() -
 
     assert payload is not None  # two frames fill the initial chunk
     assert payload.codes.audio.tolist() == [5, 8, 6, 9, 7, 10]
+
+
+def test_qwen3_omni_resumed_codec_segment_restarts_initial_chunk():
+    request_id = "resumed-codec"
+    manager = _codec_transfer_manager(request_id, initial_frames=2, chunk_frames=4)
+    manager.put_req_chunk[request_id] = 8
+    manager.ramp_chunk_count = {}
+    request = _codec_request(request_id)
+    first = torch.tensor([[11, 12, 13]])
+    second = torch.tensor([[21, 22, 23]])
+
+    assert q3.talker2code2wav_async_chunk(manager, {"codes": {"audio": first}}, request) is None
+    chunk = q3.talker2code2wav_async_chunk(manager, {"codes": {"audio": second}}, request)
+    assert chunk.codes.audio.tolist() == [11, 21, 12, 22, 13, 23]
+    assert chunk.meta.left_context_size == 0

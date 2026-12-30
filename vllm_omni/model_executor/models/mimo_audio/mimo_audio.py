@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright 2025 Xiaomi Corporation.
+from __future__ import annotations
+
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from functools import cached_property
 from typing import Any
 
 import numpy as np
@@ -40,8 +41,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.cache import LRUCache
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
 
 from vllm_omni.inputs.mm_processor import OmniDummyInputsBuilder, OmniMultiModalProcessor
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
@@ -677,12 +676,6 @@ class MiMoAudioForConditionalGeneration(
         if token2wav_device is not None and self.token2wav is not None:
             self.token2wav.to(token2wav_device)
 
-    @cached_property
-    def sampler(self):
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -741,30 +734,6 @@ class MiMoAudioForConditionalGeneration(
 
             loaded_weights.update(token2wav_loaded)
 
-    @staticmethod
-    def insert_between(input_ids: torch.Tensor, group_size: int, value: int = -100):
-        if group_size < 0:
-            raise ValueError("group_size must be non-negative")
-
-        if not isinstance(input_ids, torch.Tensor):
-            input_ids = torch.tensor(input_ids)
-        if input_ids.dim() != 1:
-            raise ValueError("input_ids must be 1-D tensor or list")
-
-        L = input_ids.numel()
-        if group_size == 0 or L == 0:
-            return input_ids.clone()
-
-        new_len = L * (group_size + 1)
-        # Create output tensor filled with value, dtype & device consistent with input_ids
-        out = input_ids.new_full((new_len,), value)
-
-        # Place original elements at the first position of each block: 0, group_size+1, 2*(group_size+1), ...
-        positions = torch.arange(L, dtype=torch.long, device=input_ids.device) * (group_size + 1)
-        out[positions] = input_ids
-
-        return out
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -773,7 +742,7 @@ class MiMoAudioForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         generate_audio: bool = True,
         codec: torch.Tensor | None = None,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         sampler=None,
         additional_information: dict[str, object] | None = None,
@@ -832,6 +801,10 @@ class MiMoAudioForConditionalGeneration(
                     "model_outputs": audio_result.reshape(1, -1) if audio_result is not None else audio_result
                 },
             )
+
+    def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
+        if self.fused_thinker_talker is not None:
+            self.fused_thinker_talker.on_requests_finished(finished_req_ids)
 
     def generate_codes(
         self,
@@ -909,7 +882,7 @@ class MiMoAudioForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
     ) -> torch.Tensor | None:
         # logits = self.logits_processor(self.lm_head, hidden_states,
         #                                sampling_metadata)
