@@ -1185,9 +1185,6 @@ class Magi2Pipeline(
         if requested_fps is not None and float(requested_fps) != 12.5:
             raise OmniClientError(f"MAGI-2 Preview output is fixed at 12.5 fps; got {requested_fps}.")
         requested_frames = getattr(sampling, "num_frames", None)
-        # ``1`` is the shared image-model engine default and therefore means
-        # unset here. Serving validates an explicitly supplied frame count
-        # before applying MAGI-2's model-owned default.
         if requested_frames not in {None, 1, 125}:
             raise OmniClientError(f"MAGI-2 Preview output is fixed at 125 frames; got {requested_frames}.")
         requested_steps = sampling.num_inference_steps

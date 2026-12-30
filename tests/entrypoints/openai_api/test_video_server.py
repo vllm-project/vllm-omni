@@ -1382,6 +1382,27 @@ def test_r1_full_request_sampling_defaults(overrides, frames, seed):
 
 
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    "defaults,fields,expected",
+    [({}, {}, 81), ({}, {"num_frames": "1"}, 1), ({"num_frames": 17}, {}, 17)],
+)
+def test_wan_http_frame_count(test_client, mocker, endpoint, defaults, fields, expected):
+    from vllm_omni.diffusion.models.wan2_2.conditioning import effective_wan_dimensions
+
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "WanPipeline"
+    engine.default_sampling_params_list = [OmniDiffusionSamplingParams(**defaults)]
+    _mock_encode_video_bytes(mocker)
+    response = test_client.post(endpoint, data={"prompt": "A red ball rolls", **fields})
+    assert response.status_code == 200, response.text
+    if endpoint == "/v1/videos":
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+
+    sampling = engine.captured_sampling_params_list[0]
+    assert effective_wan_dimensions(sampling, 8, 4, (1, 2, 2)) == (480, 832, expected)
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
 @pytest.mark.parametrize("kind", ["video", "audio"])
 def test_r1_http_rejects_mixed_references_before_decode(endpoint, kind, test_client, mocker):
     engine = test_client.app.state.openai_serving_video._engine_client
@@ -1445,6 +1466,20 @@ def test_r1_http_rejects_video_upload_as_image(endpoint, test_client, mocker):
     assert "not a valid image" in response.text
     decode.assert_not_called()
     assert engine.captured_prompt is None
+
+
+def test_magi2_preview_http_frame_count(test_client, mocker):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "Magi2Pipeline"
+    _mock_encode_video_bytes(mocker)
+    response = test_client.post("/v1/videos/sync", data={"prompt": "A fox walks through snow"})
+    assert response.status_code == 200, response.text
+    sampling = engine.captured_sampling_params_list[0]
+    assert (sampling.num_frames, sampling.fps) == (125, 12.5)
+
+    response = test_client.post("/v1/videos/sync", data={"prompt": "A fox walks through snow", "num_frames": "1"})
+    assert response.status_code == 400
+    assert "requires 125 frames" in response.text
 
 
 def test_magi2_serving_applies_native_defaults_and_rejects_explicit_frame_mismatch():
@@ -1681,9 +1716,7 @@ def test_kandinsky6_serving_defers_checkpoint_defaults_and_preserves_explicit_va
     assert engine.captured_sampling_params_list is not None
     sampling = engine.captured_sampling_params_list[0]
     assert (sampling.width, sampling.height) == (None, None)
-    # The generic image-model sentinel is resolved to the checkpoint's video
-    # length by Kandinsky6TI2VAPipeline._resolve_generation_settings().
-    assert sampling.num_frames == 1
+    assert sampling.num_frames is None
     assert sampling.num_inference_steps is None
     assert sampling.fps == 24.0
 
@@ -2838,7 +2871,7 @@ def test_seconds_defaults_fps_and_frames(test_client, mocker: MockerFixture):
 
 @pytest.mark.parametrize(
     ("fields", "expected_frames", "expected_fps"),
-    [({}, 1, 30), ({"fps": "20"}, 40, 20), ({"num_frames": "13"}, 13, 30)],
+    [({}, None, 30), ({"fps": "20"}, 40, 20), ({"num_frames": "13"}, 13, 30)],
 )
 def test_sim_auto_video_duration_and_encoding_fps(
     test_client, mocker: MockerFixture, fields, expected_frames, expected_fps

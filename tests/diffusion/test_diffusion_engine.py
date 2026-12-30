@@ -1572,6 +1572,7 @@ def test_denoise_graph_warmup_profiles_submit_text_only_requests(monkeypatch):
 
     assert [(r.sampling_params.height, r.sampling_params.width) for r in requests] == [(512, 512), (768, 768)]
     assert [r.prompt["prompt"] for r in requests] == ["a fox", "a photo"]
+    assert all(r.sampling_params.num_frames == 1 for r in requests)
     assert all(r.sampling_params.num_inference_steps == 2 and r.is_dummy_run() for r in requests)
 
 

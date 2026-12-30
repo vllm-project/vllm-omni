@@ -1214,7 +1214,6 @@ class Wan22S2VPipeline(
 
         height = common.height or height
         width = common.width or width
-        # num_frames defaults to 1 (image-model sentinel); S2V needs many frames.
         req_num_frames = common.num_frames
         infer_frames = (
             infer_frames

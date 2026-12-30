@@ -44,7 +44,7 @@ class _SamplingStub:
     fps: float | None = None
     frame_rate: float | None = None
     resolved_frame_rate: float | None = None
-    num_frames: int = 1
+    num_frames: int | None = None
     num_inference_steps: int | None = None
     num_outputs_per_prompt: int = 1
     seed: int | None = 42

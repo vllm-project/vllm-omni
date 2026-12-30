@@ -148,7 +148,7 @@ def get_invoker_render_pre_process_func(od_config: OmniDiffusionConfig):
             or sampling.height not in (None, VIDEO_SIZE[1])
             or sampling.fps not in (None, FPS)
             or sampling.frame_rate not in (None, FPS)
-            or sampling.num_frames not in (1, count)
+            or sampling.num_frames not in (None, 1, count)
             or sampling.num_inference_steps not in (None, 4)
             or sampling.guidance_scale not in (None, 1.0)
             or sampling.guidance_scale_2 not in (None, 1.0)

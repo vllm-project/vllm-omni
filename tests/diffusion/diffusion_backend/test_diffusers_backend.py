@@ -557,6 +557,10 @@ class TestPipelineArgumentsHandling:
         assert kwargs["generator"].device.type == "cpu"
         assert kwargs["generator"].initial_seed() == 123
 
+        image = _make_request(prompt="a cat", sampling_params=OmniDiffusionSamplingParams())
+        image_kwargs = adapter._build_call_kwargs(DiffusionRequestBatch(requests=[image]))
+        assert "num_frames" not in image_kwargs
+
     def test_adapter_extract_input_reads_negative_prompt_fallback(self):
         # 1. test with diffusers_call_kwargs.negative_prompt is a correct list[str]
         adapter = DiffusersAdapterPipeline(

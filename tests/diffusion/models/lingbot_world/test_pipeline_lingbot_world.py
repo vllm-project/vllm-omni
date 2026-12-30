@@ -321,7 +321,7 @@ class _SamplingParams:
         *,
         height: int | None = 16,
         width: int | None = 16,
-        num_frames: int = 9,
+        num_frames: int | None = 9,
         num_inference_steps: int | None = 4,
         num_outputs_per_prompt: int = 1,
         seed: int | None = 17,
@@ -1579,6 +1579,12 @@ def test_request_validation_rejects_unsupported_contracts(request_batch, message
 
     with pytest.raises(ValueError, match=message):
         _pipeline(module)._parse_request(request_batch)
+
+
+def test_omitted_frames_generate_one_causal_block() -> None:
+    module = _load_pipeline_module()
+    parsed = _pipeline(module)._parse_request(_request(sampling=_SamplingParams(num_frames=None)))
+    assert parsed.num_frames == 9
 
 
 def test_request_validation_accepts_frames_beyond_previous_limit() -> None:

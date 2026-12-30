@@ -4644,6 +4644,7 @@ class TestForwardRouting:
                 ),
             )
         )
+        assert captured["format"]["num_frames"] == 3
         assert captured["diffuse_calls"][-1]["shared_kwargs"]["action_domain_ids"].tolist() == [7]
         assert output.output["payload"]["actions"].shape == (1, 2, 2)
         assert output.output["metadata"]["actions"] == {

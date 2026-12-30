@@ -87,7 +87,7 @@ Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
 | `audio_noise_mask` | file | null | MiniMax H3 or MAGI-2 audio mask in UTF-8 JSON. `0` preserves and `1` regenerates a token |
 | `width` | integer | model default | Output video width |
 | `height` | integer | model default | Output video height |
-| `num_frames` | integer | 1 | Number of generated frames |
+| `num_frames` | integer | Model default | Number of generated frames. Wan T2V uses 81 when omitted and honors an explicit 1. |
 | `fps` | number | model default | Output frames per second. MAGI-2 supports 25 and 12.5. |
 | `num_inference_steps` | integer | model default | Number of diffusion steps |
 | `guidance_scale` | number | null | CFG guidance scale for the low-noise stage |
