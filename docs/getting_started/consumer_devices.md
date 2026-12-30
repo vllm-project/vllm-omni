@@ -1,9 +1,10 @@
 # Consumer devices (8 GiB and below)
 
 vLLM-Omni is usually documented on data-centre GPUs. This page collects configuration notes for
-running speech models on small consumer GPUs. It is a starting point for experimenting on such a
-card, not a benchmark or a guarantee that a model fits: memory use and latency depend on the model,
-prompt length, precision and what else is using the card. Measure on your own hardware.
+running speech models on small consumer GPUs. It reports no benchmark results or measured latency or
+memory-fit figures. It is a starting point for experimenting on such a card, not a guarantee that a
+model fits: memory use and latency depend on the model, prompt length, precision and what else is
+using the card. Measure on your own hardware.
 
 Structured recipes record a minimum device memory per variant. Anything a recipe does not bound is
 *not yet measured*, not unsupported, so the absence of a number here is not evidence either way.
