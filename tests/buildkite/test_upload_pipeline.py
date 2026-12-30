@@ -1795,6 +1795,24 @@ def _commands_are_subsequence(needle: list[str], haystack: list[str]) -> bool:
     return all(command in remaining for command in needle)
 
 
+def test_sparse_extras_script_selects_both_h100_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    monkeypatch.setattr("upload_pipeline._plan_automatic_shard", lambda step: step)
+    script = ".buildkite/cuda/scripts/install_sparse_extras.py"
+    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    rendered = _render_test_pipeline(doc, changed_files=[script], pipeline_path=CUDA_READY_YAML)
+    jobs = {}
+    for step in _leaf_steps(rendered["steps"]):
+        commands = _step_commands(step)
+        for index, command in enumerate(commands):
+            if command.startswith(f"python3 {script} "):
+                jobs[command.split()[-1]] = commands[index + 1]
+
+    assert set(jobs) == {"fa4,cudnn-bsa", "fa4"}
+    assert "--sm90-gpus 1" in jobs["fa4,cudnn-bsa"]
+    assert "--sm90-gpus 2" in jobs["fa4"]
+
+
 def test_dockerfile_ci_only_retains_jobs_that_depend_on_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Dockerfile.ci-only change must keep every Ready job whose dependencies include it."""
     monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")

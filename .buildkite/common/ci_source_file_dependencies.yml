@@ -808,6 +808,8 @@ source_file_dependencies:
 
   diffusion_sparse_models:
     - *sparse_ulysses
+    - .buildkite/cuda/scripts/install_sparse_extras.py
+    - tools/prepare_ci_telemetry.py
     - tests/diffusion/models/cosmos3/conftest.py
     - tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py
     - tests/diffusion/models/cosmos3/test_cosmos3_transformer.py
@@ -818,6 +820,8 @@ source_file_dependencies:
 
   diffusion_model_test_h100:
     - *sparse_fa4
+    - .buildkite/cuda/scripts/install_sparse_extras.py
+    - tools/prepare_ci_telemetry.py
     - tests/diffusion/models/cosmos3/
     - tests/diffusion/models/minimax_h3/
     - recipes/attention/

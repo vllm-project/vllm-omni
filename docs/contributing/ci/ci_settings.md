@@ -208,6 +208,8 @@ Canonical layout (prefer these paths for new changes):
 
     At startup, CUDA jobs run `uv pip check` on the assembled image so the check includes the Omni wheel installed with `--no-deps`. The checker enforces the versions in `requirements/cuda-runtime.txt` and allows only the two known LMCache telemetry conflicts.
 
+    The two H100 sparse attention jobs also check dependencies after installing their extras. Before running the GPU checks, they compare the installed Omni files and their SHA-256 hashes with the pre-install snapshot. A replacement can keep the same CI version (`0.0.0`) and import path.
+
     Keep the wheel build separate from the CUDA dependencies. Both stages use the same Python paths. The final `COPY --link` steps let BuildKit reuse the cached CUDA layers without downloading them when only the source changes.
 
     The [release pipeline](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/release/release-pipeline.yml) checks the installed standard and XPU wheels before uploading each to S3. The standard job also builds a wheel from `git archive HEAD` and compares the package file list with the release wheel.
