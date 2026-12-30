@@ -85,7 +85,7 @@ def test_duplex_video_and_speech(omni_server, tmp_path: Path) -> None:
     args.session_extra_body = _SPEAK_AFTER_5S
     args.omit_transcript_hints = True
     args.turns = 2
-    args.turn_duration_ms = [0, 1000]
+    args.turn_duration_ms = [0] * args.turns
     args.video_frames_b64 = duplex_camera_frames(seconds=5, cache_dir=tmp_path / "camera")
     result = asyncio.run(run_demo(args))
     assert result["ok"], result
