@@ -119,7 +119,6 @@ def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
     _run_cancel_probe(omni_server, tools)
 
 
-@pytest.mark.skip(reason="Pending openbmb/MiniCPM-o-5_5 checkpoint cache on Ascend A3/A5 CI runners.")
 @hardware_test(res={"npu": "A3"}, num_cards=2)
 @hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_NPU_THINKER_SERVER], indirect=True)
