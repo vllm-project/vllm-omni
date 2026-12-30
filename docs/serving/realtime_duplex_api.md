@@ -594,6 +594,8 @@ To adjust these settings, edit the Code2Wav stage's `additional_config`
 in a copy of `minicpmo_5_5.yaml` and pass it to `--deploy-config`.
 For FP32, set `tts_flow_fp16` and `tts_hift_fp16` to `false`.
 To reduce startup memory, set `tts_warmup_variable_chunks: false`.
+`tts_max_flow_graphs` and `tts_max_hift_graphs` limit the captured Flow and
+HiFT shapes (defaults 192 and 64); additional shapes run eagerly.
 To disable graph capture entirely for the vocoder, set
 `tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
 
