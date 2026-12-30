@@ -519,6 +519,54 @@ async def test_owner_cleanup_precedes_slot_reuse(monkeypatch, mocker, outcome):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("callback", ["removed", "cleanup"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_retirement_blocks_waiting_and_later_registrations(monkeypatch, mocker, callback, cancel):
+    old = _worker(mocker, "tcp://old")
+    other = _worker(mocker, "tcp://other")
+    new = _worker(mocker, "tcp://new")
+    pool = StagePool(0, [old, other])
+    pool.bind_request_to_replica("old-request", 0)
+    factory = mocker.Mock(return_value=new)
+    controller = _controller(monkeypatch, pool, FakeHub(), factory)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def fail(*args):
+        entered.set()
+        await resume.wait()
+        raise RuntimeError("cleanup failed")
+
+    controller.install_membership_handlers(
+        output_queue=asyncio.Queue(),
+        cleanup_callback=fail if callback == "cleanup" else mocker.AsyncMock(),
+        replica_removed_callback=fail if callback == "removed" else None,
+    )
+    removal = asyncio.create_task(controller.handle_unregister(0, "tcp://old"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await controller.handle_register(0, 0)
+        await _wait_until(lambda: (0, "tcp://new") in controller._pending_addresses)
+        assert pool.clients == [None, other]
+        if cancel:
+            removal.cancel()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
+            await removal
+    finally:
+        resume.set()
+        await controller.drain_tasks(timeout=2)
+
+    assert pool.clients == [None, other]
+    new.shutdown.assert_called_once()
+    assert not controller._pending_addresses
+    assert not controller._retiring
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=2)
+    factory.assert_called_once_with(0, 0)
+    assert pool.clients == [None, other]
+
+
+@pytest.mark.asyncio
 async def test_handle_register_deduplicates_inflight_and_attached_replica(monkeypatch):
     pool = FakePool(stage_id=0)
     factory_started = threading.Event()

@@ -56,6 +56,7 @@ class MembershipController:
         self._attached_remote_replicas: set[tuple[int, int]] = set()
         self._remote_replica_keys_by_input_addr: dict[str, tuple[int, int]] = {}
         self._retiring: dict[tuple[int, int], set[asyncio.Event]] = {}
+        self._quarantined: set[tuple[int, int]] = set()
         self._pending_addresses: set[tuple[int, str]] = set()
         self._watch_generation = 0
         self._attach_start_generation: dict[tuple[int, int], int] = {}
@@ -90,6 +91,8 @@ class MembershipController:
             return
 
         key = (stage_id, replica_id)
+        if key in self._quarantined:
+            return
         if key in self._attached_remote_replicas:
             pool = self._pool_for_stage_id(stage_id)
             if pool is None or replica_id >= len(pool.clients) or pool.clients[replica_id] is not None:
@@ -119,13 +122,21 @@ class MembershipController:
 
     @contextmanager
     def retiring_replica(self, stage_id: int, replica_id: int) -> Iterator[None]:
-        """Keep the slot vacant until all overlapping cleanup paths have exited."""
+        """Allow reuse only if every overlapping cleanup succeeded."""
         key = (stage_id, replica_id)
         pending = self._retiring.setdefault(key, set())
         done = asyncio.Event()
         pending.add(done)
         try:
             yield
+        except BaseException:
+            self._quarantined.add(key)
+            logger.error(
+                "[MembershipController] cleanup incomplete for stage=%d replica=%d, quarantined until restart",
+                stage_id,
+                replica_id,
+            )
+            raise
         finally:
             pending.remove(done)
             if not pending:
@@ -297,9 +308,10 @@ class MembershipController:
                 old_addr = pool._input_addr_for_replica(replica_id)
                 if old_addr is not None:
                     await self.handle_unregister(stage_id, old_addr)
-            while pending := self._retiring.get((stage_id, replica_id)):
+            key = (stage_id, replica_id)
+            while pending := self._retiring.get(key):
                 await next(iter(pending)).wait()
-            if self._shutdown_event.is_set():
+            if self._shutdown_event.is_set() or key in self._quarantined:
                 return None
             pool.add_client(input_addr, client, replica_id=replica_id)
             published = True
