@@ -856,13 +856,14 @@ def test_minicpmo_5_5_npu_job_selection():
 
 
 @pytest.mark.parametrize("pipeline_path", [".buildkite/cuda/test-ready.yml", ".buildkite/npu/test-npu-ready.yml"])
-def test_minicpmo_5_5_ready_perf_shares_e2e_group_with_4_5(pipeline_path):
+def test_minicpmo_5_5_ready_perf_uses_performance_group(pipeline_path):
     pipeline = yaml.safe_load(Path(pipeline_path).read_text())
+    perf_group = next(
+        step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: Performance Test"
+    )
     e2e_group = next(step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: E2E Test")
-    labels = {step["label"] for step in e2e_group["steps"]}
-    assert "Omni · MiniCPM-o 4.5 Perf Test" in labels
-    assert "Omni · MiniCPM-o 5.5 Perf Test" in labels
-    assert all(step.get("group") != ":card_index_dividers: Performance Test" for step in pipeline["steps"])
+    assert "Omni · MiniCPM-o 5.5 Perf Test" in {step["label"] for step in perf_group["steps"]}
+    assert "Omni · MiniCPM-o 5.5 Perf Test" not in {step["label"] for step in e2e_group["steps"]}
 
 
 @pytest.mark.parametrize(
