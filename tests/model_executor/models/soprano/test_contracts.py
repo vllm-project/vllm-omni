@@ -105,6 +105,8 @@ def test_omni_metadata_does_not_change_native_forward(monkeypatch):
 
 
 def test_normalize_time_with_hours_minutes_and_seconds():
+    pytest.importorskip("inflect")
+    pytest.importorskip("unidecode")
     from vllm_omni.model_executor.models.soprano.text_normalizer import clean_text
 
     assert clean_text("Meet at 1:30:45.") == "meet at one thirty forty-five."
