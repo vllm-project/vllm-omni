@@ -148,6 +148,87 @@ class TestBuildEngineArgsDictNoMutate:
             "inject_omni_kv_connector_config on the returned dict mutated stage_config.engine_args"
         )
 
+    def test_inject_preserves_explicit_edge_when_resolver_returns_none(self):
+        """A NULL resolved edge must not erase an explicit omni_from/to_stage."""
+        engine_args = {
+            "omni_kv_config": {
+                "need_send_cache": True,
+                "omni_from_stage": 0,
+                "omni_to_stage": 1,
+            },
+        }
+        stage_cfg = _make_stage_config(engine_args)
+
+        from vllm_omni.engine.stage_init_utils import (
+            build_engine_args_dict,
+            inject_omni_kv_connector_config,
+        )
+
+        result = build_engine_args_dict(stage_cfg, model="dummy-model")
+        inject_omni_kv_connector_config(result, ({"host": "localhost"}, None, None), stage_id=0)
+
+        assert result["omni_kv_config"]["omni_from_stage"] == 0
+        assert result["omni_kv_config"]["omni_to_stage"] == 1
+
+
+def test_inject_uses_resolved_connector_for_single_edge():
+    from vllm_omni.engine.stage_init_utils import inject_omni_kv_connector_config
+
+    engine_args = {
+        "omni_kv_config": {
+            "connector_config": {"type": "ExplicitConnector", "host": "explicit"},
+        }
+    }
+    inject_omni_kv_connector_config(
+        engine_args,
+        ({"type": "SharedMemoryConnector", "wakeup_scope": "scope-1"}, "0", "1"),
+        stage_id=0,
+    )
+
+    kv = engine_args["omni_kv_config"]
+    assert kv["connector_config"] == {"type": "SharedMemoryConnector", "wakeup_scope": "scope-1"}
+
+
+def test_inject_inherits_launch_extras_for_explicit_connectors():
+    """Explicit P->D/D->DiT YAML must still share the resolved SHM scope."""
+    from vllm_omni.engine.stage_init_utils import inject_omni_kv_connector_config
+
+    engine_args = {
+        "omni_kv_config": {
+            "connector_config": {"type": "MooncakeStoreConnector", "host": "127.0.0.1"},
+            "send_connector_config": {"type": "SharedMemoryConnector"},
+        }
+    }
+    original_connector = dict(engine_args["omni_kv_config"]["connector_config"])
+    original_send = dict(engine_args["omni_kv_config"]["send_connector_config"])
+    inject_omni_kv_connector_config(
+        engine_args,
+        ({"type": "SharedMemoryConnector", "wakeup_scope": "scope-1", "role": "sender"}, "1", "2"),
+        stage_id=1,
+    )
+
+    kv = engine_args["omni_kv_config"]
+    assert kv["send_connector_config"]["wakeup_scope"] == "scope-1"
+    assert kv["connector_config"] == original_connector
+    assert engine_args["omni_kv_config"]["send_connector_config"] is not original_send
+
+
+def test_inject_keeps_explicit_wakeup_scope():
+    from vllm_omni.engine.stage_init_utils import inject_omni_kv_connector_config
+
+    engine_args = {
+        "omni_kv_config": {
+            "send_connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": "explicit"},
+        }
+    }
+    inject_omni_kv_connector_config(
+        engine_args,
+        ({"type": "SharedMemoryConnector", "wakeup_scope": "resolved"}, "1", "2"),
+        stage_id=1,
+    )
+
+    assert engine_args["omni_kv_config"]["send_connector_config"]["wakeup_scope"] == "explicit"
+
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("timeout", [120, 30])

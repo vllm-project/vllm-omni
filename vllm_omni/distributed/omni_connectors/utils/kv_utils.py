@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Utility helpers for KV cache manipulation, TP routing, and merge/slice."""
 
 from __future__ import annotations
@@ -20,7 +20,84 @@ from .initialization import compute_connector_zmq_port
 
 logger = init_logger(__name__)
 
-LayerKV = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+LayerKV = torch.Tensor | tuple[torch.Tensor, torch.Tensor] | list[torch.Tensor]
+
+# Layout kinds returned by ``resolve_layer_kv_layout``.  Every accepted layout
+# exposes K/V views with four dimensions and a known paged-block axis.
+LAYOUT_PAIR = "pair"
+LAYOUT_PACKED_4D = "packed4d"
+LAYOUT_STACKED_DIM0 = "stacked_dim0"
+LAYOUT_STACKED_DIM1 = "stacked_dim1"
+LAYOUT_STACKED_DIM0_HEAD_MAJOR = "stacked_dim0_head_major"
+LAYOUT_STACKED_DIM1_HEAD_MAJOR = "stacked_dim1_head_major"
+LAYOUT_DIM2_4D = "dim2_4d"
+LAYOUT_DIM2_5D = "dim2_5d"
+LAYOUT_STACKED = "stacked"
+
+# KVCacheLayout spellings that place H (the KV-head axis) before N
+# (the block-size axis).  ``HND`` is vLLM's legacy alias for ``LBHNC``.
+_HEAD_MAJOR_KV_CACHE_LAYOUTS = frozenset({"HND", "LBHNC", "BLHNC"})
+# Head-axis position in the original 5-D tensor for each head-major form.
+_HEAD_MAJOR_HEAD_AXIS = {
+    LAYOUT_STACKED_DIM0_HEAD_MAJOR: 2,
+    LAYOUT_STACKED_DIM1_HEAD_MAJOR: 2,
+    LAYOUT_DIM2_5D: 1,
+}
+
+
+def _normalize_kv_cache_layout_name(layout: Any) -> str | None:
+    name = getattr(layout, "name", layout)
+    if not isinstance(name, str):
+        return None
+    name = name.strip().upper()
+    return name or None
+
+
+def get_kv_cache_layout_name(cache_config: Any) -> str | None:
+    """Return the resolved ``CacheConfig.kv_cache_layout`` name, if any."""
+    if cache_config is None:
+        return None
+    layout = getattr(cache_config, "kv_cache_layout", None)
+    if layout is None:
+        getter = getattr(cache_config, "get_resolved_kv_cache_layout", None)
+        if callable(getter):
+            try:
+                layout = getter()
+            except ValueError:
+                return None
+    return _normalize_kv_cache_layout_name(layout)
+
+
+def get_local_kv_head_count(model_config: Any, vllm_config: Any) -> int | None:
+    """Return this rank's local KV-head count for the configured model."""
+    if model_config is None or vllm_config is None:
+        return None
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    getter = getattr(model_config, "get_num_kv_heads", None)
+    if parallel_config is None or not callable(getter):
+        return None
+    try:
+        head_count = getter(parallel_config)
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return None
+    if isinstance(head_count, int) and head_count > 0:
+        return head_count
+    return None
+
+
+@dataclass(frozen=True)
+class LayerKVLayout:
+    """Normalized, writable K/V views and the paged-block dimension.
+
+    Strict resolution always yields 4-D views. The backward-compatible
+    non-strict path may return lower-rank views for legacy layouts.
+    """
+
+    kind: str
+    key_blocks: torch.Tensor
+    value_blocks: torch.Tensor
+    block_axis: int
+
 
 # Per-sample KV for SamplingParams.n > 1 into a diffusion stage, for a sending
 # stage that opts in with ``omni_kv_config["per_sample_kv"]``: the stage pool
@@ -414,6 +491,307 @@ def slice_received_rank_shard(
         "block_ids": list(payload.get("block_ids", [])),
         "metadata": updated_metadata,
     }
+
+
+def _pair_block_axis(key_blocks: torch.Tensor, block_size: int | None) -> int:
+    if block_size is None:
+        return 1
+    head_axis_matches = key_blocks.shape[1] == block_size
+    block_axis_matches = key_blocks.shape[2] == block_size
+    if head_axis_matches and block_axis_matches:
+        # Canonical vLLM pair layout is [nb, block_size, H, D]; prefer it
+        # when H equals block_size and the shape alone cannot distinguish.
+        return 1
+    if head_axis_matches:
+        return 1
+    if block_axis_matches:
+        return 2
+    return 1
+
+
+def _resolve_legacy_layer_kv_layout(
+    layer_kv: LayerKV,
+    *,
+    req_id: str,
+    layer_idx: int,
+    block_size: int | None,
+) -> LayerKVLayout | None:
+    """Resolve the layouts accepted by the pre-PR normalizer.
+
+    This path deliberately keeps the old precedence and does not require
+    four-dimensional views.  Existing Omni models use these layouts; only the
+    Hunyuan PD path opts into the stricter resolver.
+    """
+    if isinstance(layer_kv, torch.Tensor):
+        if (
+            layer_kv.ndim == 4
+            and block_size is not None
+            and layer_kv.shape[2] == block_size
+            and layer_kv.shape[-1] % 2 == 0
+        ):
+            head_dim = layer_kv.shape[-1] // 2
+            key_blocks, value_blocks = layer_kv.transpose(1, 2).split(head_dim, dim=-1)
+            return LayerKVLayout(LAYOUT_PACKED_4D, key_blocks, value_blocks, 1)
+        if layer_kv.ndim >= 3 and layer_kv.shape[0] == 2:
+            return LayerKVLayout(LAYOUT_STACKED, layer_kv[0], layer_kv[1], 1)
+        if layer_kv.ndim >= 3 and layer_kv.shape[1] == 2:
+            return LayerKVLayout(LAYOUT_STACKED, layer_kv[:, 0], layer_kv[:, 1], 1)
+        return None
+    if isinstance(layer_kv, (tuple, list)):
+        if len(layer_kv) != 2:
+            return None
+        key_blocks, value_blocks = layer_kv
+        if (
+            not isinstance(key_blocks, torch.Tensor)
+            or not isinstance(value_blocks, torch.Tensor)
+            or key_blocks.ndim < 2
+            or value_blocks.ndim < 2
+        ):
+            return None
+        block_axis = _pair_block_axis(key_blocks, block_size) if key_blocks.ndim == 4 else 1
+        return LayerKVLayout(LAYOUT_PAIR, key_blocks, value_blocks, block_axis)
+    return None
+
+
+def resolve_layer_kv_layout(
+    layer_kv: LayerKV,
+    *,
+    req_id: str = "",
+    layer_idx: int = -1,
+    block_size: int | None = None,
+    strict: bool = True,
+    kv_cache_layout: str | None = None,
+    num_kv_heads: int | None = None,
+    _quiet: bool = False,
+) -> LayerKVLayout | None:
+    """Resolve a paged KV cache into writable K/V views and its block axis.
+
+    This is the single source of truth for the strict Hunyuan PD extraction and
+    receive-side write-back.  With ``strict=True`` (the default), accepted
+    layouts always produce four-dimensional K/V views so the block dimension is
+    unambiguous:
+
+    * packed 4-D ``[nb, H, bs, 2*D]`` (requires ``block_size`` to match dim 2);
+    * stacked 5-D ``[2, nb, bs, H, D]`` or ``[nb, 2, bs, H, D]``;
+    * Ascend dim-2 5-D ``[nb, H, 2, bs, D]``;
+    * Ascend dim-2 4-D ``[nb, H, 2, D]`` only when ``block_size == 1`` (there is
+      no block-size dimension; it maps to ``[nb, 1, H, D]`` K/V views);
+    * a tuple/list ``(K, V)`` of 4-D tensors.
+
+    When ``kv_cache_layout`` is a head-major layout (``HND``/``LBHNC``/``BLHNC``),
+    the resolver also accepts head-major 5-D forms ``[2, nb, H, bs, D]``,
+    ``[nb, 2, H, bs, D]``, and ``[nb, H, 2, bs, D]`` and fixes K/V pair block
+    axis to 2. The layout name does not identify which axis is K/V, so when a
+    head-major shape matches more than one of those forms the optional
+    ``num_kv_heads`` (the rank-local KV-head count) selects the form whose head
+    axis matches. If more than one interpretation remains (for example
+    ``[2, 2, 2, bs, D]`` with two local KV heads), the shape is rejected rather
+    than guessed. Callers that know the physical layout should pass it; when
+    omitted, the historical shape-only interpretation is retained for
+    compatibility with existing NHD/dim-2 callers.
+
+    A raw dim-2 4-D tensor with ``block_size != 1`` has no block-size dimension
+    and is rejected; its shape overlaps packed 4-D when ``block_size == 2``.
+    Five-dimensional shapes that match more than one K/V or block axis
+    interpretation are rejected instead of defaulting to an axis.  K/V pairs
+    retain the canonical ``[nb, block_size, H, D]`` block axis when ``H`` and
+    ``block_size`` overlap.  The received KV writer must therefore only accept
+    layouts that this helper accepts.
+
+    ``strict=False`` preserves the layouts accepted by the pre-PR normalizer:
+    legacy stacked tensors (including 3-D/4-D), packed 4-D, and K/V pairs of
+    two or more dimensions. It does not try the strict parser first, so
+    existing Omni KV callers keep their historical interpretation. The Hunyuan
+    send/receive paths opt into ``strict=True``.
+    """
+    warn = logger.debug if _quiet else logger.warning
+    layout_name = _normalize_kv_cache_layout_name(kv_cache_layout)
+    head_major = layout_name in _HEAD_MAJOR_KV_CACHE_LAYOUTS
+    if not strict:
+        legacy_layout = _resolve_legacy_layer_kv_layout(
+            layer_kv,
+            req_id=req_id,
+            layer_idx=layer_idx,
+            block_size=block_size,
+        )
+        if legacy_layout is not None:
+            return legacy_layout
+        warn(
+            "Layer %s for request %s has unsupported legacy KV shape %s",
+            layer_idx,
+            req_id,
+            tuple(layer_kv.shape) if isinstance(layer_kv, torch.Tensor) else type(layer_kv).__name__,
+        )
+        return None
+
+    if isinstance(layer_kv, torch.Tensor):
+        ndim = layer_kv.ndim
+        if ndim == 4:
+            if block_size is not None and layer_kv.shape[2] == block_size and layer_kv.shape[-1] % 2 == 0:
+                if block_size == 2 and layer_kv.shape[2] == 2:
+                    warn(
+                        "Layer %s for request %s has ambiguous 4-D KV shape %s with "
+                        "block_size=2 (packed vs dim-2); refusing to guess",
+                        layer_idx,
+                        req_id,
+                        tuple(layer_kv.shape),
+                    )
+                    return None
+                head_dim = layer_kv.shape[-1] // 2
+                key_blocks, value_blocks = layer_kv.transpose(1, 2).split(head_dim, dim=-1)
+                kind, block_axis = LAYOUT_PACKED_4D, 1
+            elif block_size == 1 and layer_kv.shape[2] == 2:
+                # There is no block-size dimension. With block_size=1 the
+                # original block axis is dim 0; the normalized K/V views gain a
+                # singleton block-size dim, so their block axis is 1.
+                key_blocks = layer_kv[:, :, 0, :].unsqueeze(1)
+                value_blocks = layer_kv[:, :, 1, :].unsqueeze(1)
+                kind, block_axis = LAYOUT_DIM2_4D, 1
+            elif layer_kv.shape[2] == 2:
+                warn(
+                    "Layer %s for request %s has unsupported dim-2 4-D KV shape %s; "
+                    "a paged block-size dimension is required (only block_size=1 is supported)",
+                    layer_idx,
+                    req_id,
+                    tuple(layer_kv.shape),
+                )
+                return None
+            else:
+                warn(
+                    "Layer %s for request %s has invalid 4-D KV shape %s: expected packed [nb, H, bs, 2*D]",
+                    layer_idx,
+                    req_id,
+                    tuple(layer_kv.shape),
+                )
+                return None
+        elif ndim == 5:
+            candidates: list[tuple[str, torch.Tensor, torch.Tensor, int, int]] = []
+            if head_major:
+                # The cache layout fixes the physical order but not whether K/V
+                # is the leading or a middle axis.  Accept only head-major
+                # interpretations and reject shapes where both remain possible
+                # after optional head-count filtering (for example
+                # [2, 2, 2, bs, D] with H=2), rather than letting the dim-2 NHD
+                # heuristic silently select the wrong block axis.
+                if layer_kv.shape[0] == 2:
+                    candidates.append(
+                        (
+                            LAYOUT_STACKED_DIM0_HEAD_MAJOR,
+                            layer_kv[0],
+                            layer_kv[1],
+                            2,
+                            3,
+                        )
+                    )
+                if layer_kv.shape[1] == 2:
+                    candidates.append(
+                        (
+                            LAYOUT_STACKED_DIM1_HEAD_MAJOR,
+                            layer_kv[:, 0],
+                            layer_kv[:, 1],
+                            2,
+                            3,
+                        )
+                    )
+                if layer_kv.shape[2] == 2:
+                    candidates.append(
+                        (
+                            LAYOUT_DIM2_5D,
+                            layer_kv[:, :, 0, :],
+                            layer_kv[:, :, 1, :],
+                            2,
+                            3,
+                        )
+                    )
+            else:
+                if layer_kv.shape[0] == 2:
+                    candidates.append((LAYOUT_STACKED_DIM0, layer_kv[0], layer_kv[1], 1, 2))
+                if layer_kv.shape[1] == 2:
+                    candidates.append((LAYOUT_STACKED_DIM1, layer_kv[:, 0], layer_kv[:, 1], 1, 2))
+                if layer_kv.shape[2] == 2:
+                    candidates.append(
+                        (
+                            LAYOUT_DIM2_5D,
+                            layer_kv[:, :, 0, :],
+                            layer_kv[:, :, 1, :],
+                            2,
+                            3,
+                        )
+                    )
+            if block_size is not None:
+                candidates = [candidate for candidate in candidates if layer_kv.shape[candidate[4]] == block_size]
+            if head_major and len(candidates) > 1 and num_kv_heads is not None:
+                candidates = [
+                    candidate
+                    for candidate in candidates
+                    if layer_kv.shape[_HEAD_MAJOR_HEAD_AXIS[candidate[0]]] == num_kv_heads
+                ]
+            if len(candidates) != 1:
+                warn(
+                    "Layer %s for request %s has unsupported or ambiguous 5-D KV shape %s with "
+                    "block_size=%s layout=%s; refusing to guess",
+                    layer_idx,
+                    req_id,
+                    tuple(layer_kv.shape),
+                    block_size,
+                    layout_name,
+                )
+                return None
+            kind, key_blocks, value_blocks, block_axis, _ = candidates[0]
+        else:
+            warn(
+                "Layer %s for request %s has unsupported stacked KV shape %s",
+                layer_idx,
+                req_id,
+                tuple(layer_kv.shape),
+            )
+            return None
+    elif isinstance(layer_kv, (tuple, list)):
+        if len(layer_kv) != 2:
+            warn(f"Layer {layer_idx} for request {req_id} has KV pair length {len(layer_kv)} (expected 2)")
+            return None
+        key_blocks, value_blocks = layer_kv
+        if not isinstance(key_blocks, torch.Tensor) or not isinstance(value_blocks, torch.Tensor):
+            warn(f"Layer {layer_idx} for request {req_id} has non-tensor KV pair entries")
+            return None
+        kind = LAYOUT_PAIR
+        if key_blocks.ndim != 4 or value_blocks.ndim != 4:
+            warn(
+                "Layer %s for request %s has unsupported pair KV shapes key=%s value=%s; expected 4-D paged blocks",
+                layer_idx,
+                req_id,
+                tuple(key_blocks.shape),
+                tuple(value_blocks.shape),
+            )
+            return None
+        if head_major:
+            if block_size is not None and key_blocks.shape[2] != block_size:
+                warn(
+                    "Layer %s for request %s has head-major KV pair shape %s with "
+                    "block_axis=2 but block_size=%s; refusing to guess",
+                    layer_idx,
+                    req_id,
+                    tuple(key_blocks.shape),
+                    block_size,
+                )
+                return None
+            block_axis = 2
+        else:
+            block_axis = _pair_block_axis(key_blocks, block_size)
+    else:
+        warn(f"Layer {layer_idx} for request {req_id} has unsupported KV type {type(layer_kv).__name__}")
+        return None
+
+    if key_blocks.ndim != 4 or value_blocks.ndim != 4:
+        warn(
+            "Layer %s for request %s has unsupported normalized KV shapes key=%s value=%s",
+            layer_idx,
+            req_id,
+            tuple(key_blocks.shape),
+            tuple(value_blocks.shape),
+        )
+        return None
+    return LayerKVLayout(kind, key_blocks, value_blocks, block_axis)
 
 
 def normalize_layer_kv(

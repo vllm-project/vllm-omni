@@ -56,6 +56,7 @@ from vllm_omni.config.stage_config import DiffusionStageRole, StageType, resolve
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.distributed.omni_connectors.utils.config import (
+    PER_LAUNCH_EXTRA_KEYS,
     TRANSFER_ENGINE_CONNECTOR_NAMES,
 )
 from vllm_omni.engine.arg_utils import OmniEngineArgs
@@ -509,29 +510,52 @@ def _inject_inferred_kv_tp_topology(
     if current_tp is None:
         return
 
-    peer_stage_id = None
-    from_tp = None
-    to_tp = None
-    if str(omni_from_stage) == str(stage_id):
-        peer_stage_id = omni_to_stage
-        from_tp = current_tp
-        to_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
-    elif str(omni_to_stage) == str(stage_id):
-        peer_stage_id = omni_from_stage
-        from_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
-        to_tp = current_tp
-    elif need_recv and engine_input_source:
-        peer_stage_id = engine_input_source[0]
-        from_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
-        to_tp = current_tp
+    current_tp_int = int(current_tp)
 
-    if from_tp is None or to_tp is None:
+    def _peer_tp(peer_stage_id: Any) -> int | None:
+        if peer_stage_id is None:
+            return None
+        peer_tp = _tp_size_for_stage(stage_configs, peer_stage_id)
+        return None if peer_tp is None else int(peer_tp)
+
+    # Send edge: current stage -> omni_to_stage.
+    send_pair: tuple[int, int] | None = None
+    if need_send and omni_to_stage is not None and str(omni_to_stage) != str(stage_id):
+        to_tp = _peer_tp(omni_to_stage)
+        if to_tp is not None:
+            send_pair = (current_tp_int, to_tp)
+
+    # Receive edge: upstream stage -> current stage.
+    recv_pair: tuple[int, int] | None = None
+    if need_recv:
+        recv_peer_stage_id: Any = None
+        if engine_input_source:
+            recv_peer_stage_id = engine_input_source[0]
+        elif omni_to_stage is not None and str(omni_to_stage) == str(stage_id):
+            recv_peer_stage_id = omni_from_stage
+        elif str(omni_from_stage) == str(stage_id):
+            try:
+                recv_peer_stage_id = int(stage_id) - 1
+            except (TypeError, ValueError):
+                recv_peer_stage_id = None
+        from_tp = _peer_tp(recv_peer_stage_id)
+        if from_tp is not None:
+            recv_pair = (from_tp, current_tp_int)
+
+    if send_pair is None and recv_pair is None:
         return
 
     if not isinstance(rank_mapping, dict):
         rank_mapping = {}
-    rank_mapping.setdefault("from_tp", int(from_tp))
-    rank_mapping.setdefault("to_tp", int(to_tp))
+    legacy_pair = send_pair if send_pair is not None else recv_pair
+    assert legacy_pair is not None
+    rank_mapping.setdefault("from_tp", int(legacy_pair[0]))
+    rank_mapping.setdefault("to_tp", int(legacy_pair[1]))
+    if send_pair is not None and recv_pair is not None:
+        rank_mapping.setdefault("send_from_tp", int(send_pair[0]))
+        rank_mapping.setdefault("send_to_tp", int(send_pair[1]))
+        rank_mapping.setdefault("recv_from_tp", int(recv_pair[0]))
+        rank_mapping.setdefault("recv_to_tp", int(recv_pair[1]))
 
     if hasattr(omni_kv, "__setitem__"):
         omni_kv["rank_mapping"] = rank_mapping
@@ -601,9 +625,38 @@ def inject_omni_kv_connector_config(
     omni_kv = engine_args_dict.get("omni_kv_config") or {}
     if not isinstance(omni_kv, dict):
         omni_kv = dict(omni_kv)
-    omni_kv["connector_config"] = omni_conn_cfg
-    omni_kv["omni_from_stage"] = omni_from
-    omni_kv["omni_to_stage"] = omni_to
+
+    # A dual-edge stage may need different connectors in each direction (Hunyuan
+    # D: Mooncake receive, SHM send). Keep its explicit configs and fill only
+    # per-launch labels from the resolved spec. Single-edge stages keep the
+    # historical behavior of using the fully resolved connector config.
+    def _inherit_launch_extras(cfg: Any) -> Any:
+        if not isinstance(cfg, dict) or not isinstance(omni_conn_cfg, dict):
+            return cfg
+        if cfg.get("type") != omni_conn_cfg.get("type"):
+            return cfg
+        merged = dict(cfg)
+        for key in PER_LAUNCH_EXTRA_KEYS:
+            if key in omni_conn_cfg:
+                merged.setdefault(key, omni_conn_cfg[key])
+        return merged
+
+    if omni_kv.get("send_connector_config"):
+        if omni_kv.get("connector_config"):
+            omni_kv["connector_config"] = _inherit_launch_extras(omni_kv["connector_config"])
+        omni_kv["send_connector_config"] = _inherit_launch_extras(omni_kv["send_connector_config"])
+        if not omni_kv.get("connector_config"):
+            omni_kv["connector_config"] = omni_conn_cfg
+    else:
+        omni_kv["connector_config"] = omni_conn_cfg
+        omni_kv.pop("send_connector_config", None)
+    # Do not erase an explicit edge declaration when the surrounding deploy
+    # config does not describe this edge (the resolver can legitimately return
+    # None for internally-wired PD pairs).
+    if omni_from is not None:
+        omni_kv["omni_from_stage"] = omni_from
+    if omni_to is not None:
+        omni_kv["omni_to_stage"] = omni_to
     omni_kv.setdefault("stage_id", stage_id)
     engine_args_dict["omni_kv_config"] = omni_kv
 

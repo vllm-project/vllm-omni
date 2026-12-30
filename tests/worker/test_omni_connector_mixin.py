@@ -22,6 +22,7 @@ import torch
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.data_entry_keys import OmniPayload
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
+    OmniKVCacheConfig,
     OmniKVTransferManager,
 )
 from vllm_omni.distributed.omni_connectors.model_runner import omni_connector_runtime
@@ -1617,6 +1618,41 @@ class TestRankAwareKVRouting(unittest.TestCase):
         self.assertEqual(host.get_rank_aware_kv_keys("req", from_stage=0, to_stage=1), expected)
         self.assertEqual(host._from_tp, 2)
         self.assertEqual(host._to_tp, 2)
+        host.shutdown_omni_connectors()
+
+    def test_middle_stage_uses_directional_manager_topologies(self):
+        config = OmniKVCacheConfig(
+            from_stage="1",
+            to_stage="2",
+            stage_id="1",
+            engine_input_source=[0],
+            need_recv_cache=True,
+            need_send_cache=True,
+            from_tp=2,
+            to_tp=4,
+            send_from_tp=2,
+            send_to_tp=4,
+            recv_from_tp=2,
+            recv_to_tp=2,
+        )
+        with patch(
+            "vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank",
+            return_value=1,
+        ):
+            manager = OmniKVTransferManager(config)
+
+        host = MixinHost()
+        host.init_omni_connectors(
+            model_config=_make_model_config(stage_id=1),
+            kv_transfer_manager=manager,
+        )
+        self.assertEqual(host.get_rank_aware_kv_keys("req", from_stage=0), ["req_0_0_1_1"])
+        self.assertEqual(
+            host.get_rank_aware_kv_send_keys("req", from_stage=1),
+            ["req_1_0_1_2", "req_1_0_1_3"],
+        )
+        self.assertEqual(host._effective_kv_tp(send=True), (2, 4))
+        self.assertEqual(host._effective_kv_tp(send=False), (2, 2))
         host.shutdown_omni_connectors()
 
     def test_send_keys_route_from_rank_gt_to_rank(self):
