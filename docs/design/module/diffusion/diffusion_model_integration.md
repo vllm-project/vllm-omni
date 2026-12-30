@@ -162,25 +162,6 @@ cached thought tokens or receiving incomplete image/CFG coverage is rejected
 before injection. Full recomputation can still drop thoughts. Standalone text
 requests and AR outputs without a completed CoT retain their template path.
 
-## Vidu-S3 RoPE on Ascend
-
-On Ascend 950, Vidu-S3 uses MindIE-SD
-`eagle_split_norm_rope_concat_v2` to split BF16 projections, normalize
-Q and K, and apply rotary embeddings. The Pro Avatar backbone rounds to
-BF16 before and after multiplying by the RMSNorm gain. It saves the raw
-video and audio keys only on cache writes so later windows can rotate
-them at new positions. Historical keys, reference inputs and the Editing
-and Mini backbones keep their existing paths.
-
-The shared Pro and Mini refiner uses the operator for video and, in Avatar,
-audio. It keeps Q and K in FP32 through rotation and returns BF16 tensors
-in batch, head, sequence, dimension order. It does not request a key cache.
-
-The Pro backbone asks the platform to register MindIE-SD when imported.
-Launchers that initialize CANN earlier should load MindIE-SD before NPU
-setup. Unsupported inputs, incompatible SDKs and missing tiling functions
-use the original computation. Other SDK execution errors propagate.
-
 ## Shared RMSNorm residual precision on NPU
 
 The shared `RMSNorm.forward_npu` uses `torch_npu.npu_add_rms_norm` when `x`
