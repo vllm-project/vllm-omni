@@ -1921,6 +1921,7 @@ def test_delta_keeps_repeated_meta_token_ids_scalar_for_special_token_lookup():
         "meta.listen_token_id": torch.tensor([151705]),
         "meta.chunk_eos_token_id": torch.tensor([151718]),
         "meta.turn_eos_token_id": torch.tensor([151719]),
+        "meta.duplex_tools_enabled": torch.tensor([0]),
     }
     state.add_multimodal_tensor(
         {
@@ -1937,6 +1938,7 @@ def test_delta_keeps_repeated_meta_token_ids_scalar_for_special_token_lookup():
     state.add_multimodal_tensor(
         {
             **special,
+            "meta.duplex_tools_enabled": torch.tensor([1]),
             "latent": torch.ones(1, 4),
             "latent_input_ids": torch.tensor([[4]]),
             "latent_positions": torch.tensor([[2]]),
@@ -1948,10 +1950,13 @@ def test_delta_keeps_repeated_meta_token_ids_scalar_for_special_token_lookup():
     mm_prefill = non_final_prefill.outputs[0].multimodal_output
     assert isinstance(mm_prefill["meta"]["listen_token_id"], torch.Tensor)
     assert mm_prefill["meta"]["listen_token_id"].tolist() == [151705]
+    assert isinstance(mm_prefill["meta"]["duplex_tools_enabled"], torch.Tensor)
+    assert mm_prefill["meta"]["duplex_tools_enabled"].tolist() == [1]
     assert _special_token_ids(dict(mm_prefill)) == {
         "listen_token_id": 151705,
         "chunk_eos_token_id": 151718,
         "turn_eos_token_id": 151719,
+        "duplex_tools_enabled": 1,
     }
 
     state.add_multimodal_tensor(
@@ -1969,6 +1974,7 @@ def test_delta_keeps_repeated_meta_token_ids_scalar_for_special_token_lookup():
         "listen_token_id": 151705,
         "chunk_eos_token_id": 151718,
         "turn_eos_token_id": 151719,
+        "duplex_tools_enabled": 1,
     }
 
 
