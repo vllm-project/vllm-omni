@@ -3164,9 +3164,10 @@ class OrchestratorBase:
         payload_sender_info: PayloadSenderInfo | None = None,
         replica_id: int | None = None,
         validate_input_tokens: Callable[[int], None] | None = None,
+        force_preprocess: bool = False,
     ) -> EngineCoreRequest:
         next_pool = self.stage_pools[next_stage_id]
-        if self._next_stage_input_is_tokens(next_input):
+        if not force_preprocess and self._next_stage_input_is_tokens(next_input):
             request = build_engine_core_request_from_tokens(
                 request_id=req_id,
                 prompt=next_input,

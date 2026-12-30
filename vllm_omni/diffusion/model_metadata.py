@@ -176,6 +176,8 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="image",
         attention_mask_free=True,
     ),
+    "DuoPipeline": DiffusionModelMetadata(final_output_type="video"),
+    "DuoCodecPipeline": DiffusionModelMetadata(final_output_type="video"),
     "PH3ImageModularPipeline": DiffusionModelMetadata(
         final_output_type="image",
         attention_mask_free=True,
