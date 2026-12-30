@@ -1935,13 +1935,20 @@ files stay at rank 96.
 ### Pika H3 Flex six-step adapter
 
 [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) ships one adapter directory per task
-(`ref2va/`, `fl2va/`), each holding a `manifest.json` and an `adapter.safetensors`. A Ref2VA server whose
-`--lora-path` names the `ref2va/` directory runs the release's own sampling contract for every request:
+(`ref2va/`, `fl2va/`), each holding a `manifest.json` and an `adapter.safetensors`. A server whose `--lora-path` names
+one of them runs the release's own sampling contract for every request: `ref2va/` on a Ref2VA server for Ref2VA
+requests, `fl2va/` on an FL2VA server for T2VA requests:
 
 ```bash
 vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
   --omni --task-type ref2va --trust-remote-code \
   --lora-backend peft --lora-path /models/Pika-H3-Flex/ref2va
+```
+
+```bash
+vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
+  --omni --task-type fl2va --trust-remote-code \
+  --lora-backend peft --lora-path /models/Pika-H3-Flex/fl2va
 ```
 
 - The manifest and the adapter's SHA-256 are checked at startup. The adapter is the server's fixed dynamic LoRA at
@@ -1953,27 +1960,39 @@ vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb65
   `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
   `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, request timeline guides,
   control, latent-mask editing (a `source_video` or `source_audio`, whatever its mask), `audio_mode=lock_source`
-  and `long_video_mode=continuation` are refused. A request with `long_video: true` must also send
+  and `long_video_mode=continuation` are refused. A Ref2VA request with `long_video: true` must also send
   `long_video_mode: full`.
-- `continue_from` and `continue_into` chains run under the same sampler. They carry their prefix and suffix as
-  internal timeline guides, and the rows that `continuation_pin` and `continue_into` hold are replaced in every
-  step's x0 before re-noising. `continue_from` runs in request and step execution; `continue_into` needs request
-  execution, as on every H3 server (`--step-execution` refuses it). A continued clip can cut to a new shot at its
-  first new frame, most often when `continue_into` regenerates a clip.
-- `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
-  stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
+- `continue_from` and `continue_into` chains, of Ref2VA requests under `ref2va/` and of T2VA requests under
+  `fl2va/`, run under the same sampler. They carry their prefix and suffix as internal timeline guides, and the
+  rows that `continuation_pin` and `continue_into` hold are replaced in every step's x0 before re-noising.
+  `continue_from` runs in request and step execution; `continue_into` needs request execution, as on every H3
+  server (`--step-execution` refuses it). A continued clip can cut to a new shot at its first new frame, most often
+  when `continue_into` regenerates a clip.
+- `ref2va/` requires `--task-type ref2va` and `fl2va/` requires `--task-type fl2va`. Both run their encoders in the
+  diffusion stage (`ref2va/` for text and references, `fl2va/` for text), and both refuse a separate encoder stage
+  (`text_encoder: false` or `vae_encoder: false`).
   Leave `--cache-backend` at `none`, and set neither `--lora-scale` nor a `latent_refine` default in
   `--additional-config`.
-- Image references are resized as the release does: short edge 1024 on canvases whose short edge is at most 544,
-  2048 otherwise, upscaling included, both axes rounded to 32. `reference_resize_mode` is refused.
-- Image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to 5760 pixels), which
-  are narrower than the release's 1:4 to 4:1; a request outside them gets a 400.
-- The release encodes references in upload order; this server packs them as described for Ref2VA references above.
-  When comparing a request with the release, upload the references to the release in the order this server packs
-  them.
+- `fl2va/` serves `task=t2va` only; a request without `task` and without image, video or audio inputs is T2VA. The
+  release's first- and last-frame conditioning (its i2va, l2va and fl2va modes) is not ported, so a `task=fl2va`
+  request, or one that sends images without a `task`, gets a 400.
+- Visual condition latents stay FP32 under `ref2va/` (`fp32_conditioning_v1`). Under `fl2va/` they are rounded to
+  BF16 (`bf16_conditioning_v1`), as its manifest specifies. A plain T2VA request carries no visual condition, so
+  the T2VA requests that reach that rounding are `continue_from` and `continue_into` chains: the overlap they carry
+  as internal timeline guides, the cached FP32 tail of the source clip (and, for `continue_into`, the head of the
+  next clip), is rounded to BF16 before its condition augmentation. Rows that `continuation_pin` and
+  `continue_into` hold in x0 keep their cached FP32 values.
+- Under `ref2va/`, image references are resized as the release does: short edge 1024 on canvases whose short edge
+  is at most 544, 2048 otherwise, upscaling included, both axes rounded to 32. Both adapters refuse
+  `reference_resize_mode`.
+- Under `ref2va/`, image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to
+  5760 pixels), which are narrower than the release's 1:4 to 4:1; a request outside them gets a 400.
+- Under `ref2va/`, the release encodes references in upload order, and this server packs them as described for
+  Ref2VA references above. When comparing a request with the release, upload the references to the release in the
+  order this server packs them.
 - The server sets `torch.backends.cuda.matmul.allow_tf32 = False` and `torch.backends.cudnn.allow_tf32 = True`
-  (PyTorch's defaults) for the whole diffusion worker process, and encodes image references with cuDNN TF32
-  allowed.
+  (PyTorch's defaults) for the whole diffusion worker process. Under `ref2va/` it encodes image references with
+  cuDNN TF32 allowed.
 - `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1` is refused at startup.
 - The manifest pins the base revision `42ed227ee7df40d41602854ae760620d6eb651fe`; a server started with another
   `--revision`, or from another Hub snapshot, logs a warning.

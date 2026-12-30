@@ -210,7 +210,7 @@ input keys, an explicit handle's `payload_keys` defines the required set.
 ```mermaid
 stateDiagram-v2
     [*] --> Published: put registers source
-    Published --> Released: unclaimed lease expires
+    Published --> Released: unclaimed lease expires or request release
     Published --> Claimed: atomic metadata query
     Claimed --> Reading: consumer submits READ
     Claimed --> Recovering: reply lost and caller abandons
@@ -232,6 +232,10 @@ claim, obtains the generation, and acknowledges it **without submitting a
 READ**. A lost completion reply is retried against that exact generation,
 not by acquiring a fresh payload with the same key. Existing claims may be
 recovered while a producer is closing; new claims may not.
+
+When every stage has finished with a request, the data-plane release path also
+reclaims its unclaimed pending payloads for that stage before their lease
+expires. Claimed payloads keep the existing completion-ACK ownership path.
 
 If a READ was submitted and its state is active or unknown, timeout does not
 release source or destination allocations. The deferred-transfer reaper keeps

@@ -285,6 +285,8 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
 class ViduGroupedMXFP8Linear(nn.Module):
     """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
 
+    quant_mode = "mxfp8"
+
     def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
         super().__init__()
         self.load_device = device
