@@ -20,6 +20,7 @@ import torch
 from vllm_omni.diffusion.distributed.member_batch import ExecutionBatch
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import prompt_update_versions
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.inputs.diffusion_defaults import resolve_true_cfg_scale
 
 
 def _normalize_prompt_embeds(x: torch.Tensor) -> torch.Tensor:
@@ -422,7 +423,7 @@ def _prepare_timesteps(
 
 
 def _cfg_scalars(state: StepRequestState) -> tuple[bool, float, bool]:
-    true_cfg_scale = state.sampling.resolve_true_cfg_scale(4.0)
+    true_cfg_scale = resolve_true_cfg_scale(state.sampling.true_cfg_scale, 4.0)
     cfg_normalize = bool(getattr(state.sampling, "cfg_normalize", False))
     return state.do_true_cfg, true_cfg_scale, cfg_normalize
 

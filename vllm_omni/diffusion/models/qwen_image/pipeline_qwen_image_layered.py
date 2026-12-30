@@ -48,6 +48,7 @@ from vllm_omni.diffusion.utils.size_utils import (
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.inputs.diffusion_defaults import resolve_true_cfg_scale
 from vllm_omni.model_executor.model_loader.weight_utils import (
     download_weights_from_hf_specific,
 )
@@ -673,7 +674,7 @@ the image\n<|vision_start|><|image_pad|><|vision_end|><|im_end|>\n<|im_start|>as
         num_inference_steps = req.sampling_params.num_inference_steps or 50
         sigmas = req.sampling_params.sigmas
         generator = req.sampling_params.generator
-        true_cfg_scale = req.sampling_params.resolve_true_cfg_scale(4.0)
+        true_cfg_scale = resolve_true_cfg_scale(req.sampling_params.true_cfg_scale, 4.0)
         guidance_scale = None
         if req.sampling_params.guidance_scale_provided:
             guidance_scale = req.sampling_params.guidance_scale

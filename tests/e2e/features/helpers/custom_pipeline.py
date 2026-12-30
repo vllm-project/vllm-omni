@@ -32,6 +32,7 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.qwen_image import QwenImagePipeline
 from vllm_omni.diffusion.worker.diffusion_worker import CustomPipelineWorkerExtension
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.diffusion_defaults import resolve_true_cfg_scale
 from vllm_omni.lora.request import LoRARequest as OmniLoRARequest
 
 logger = logging.getLogger(__name__)
@@ -255,8 +256,8 @@ class FlowMatchSDEDiscreteSchedulerForTest(FlowMatchEulerDiscreteScheduler):
 
 
 class OmniTensorLoRARequestForTest(OmniLoRARequest):
-    peft_config: dict = field(default=None)
-    lora_tensors: dict = field(default=None)
+    peft_config: dict | None = field(default=None)
+    lora_tensors: dict | None = field(default=None)
 
 
 def set_death_signal() -> None:
@@ -293,11 +294,11 @@ class vLLMOmniColocateWorkerExtensionForTest(CustomPipelineWorkerExtension):
     def start_counting_synchronize_device(self) -> bool:
         """Count pause-barrier runs on this rank (test-only)."""
         self._synchronize_device_calls = 0
-        inner = type(self).synchronize_device
+        inner = self.synchronize_device
 
         def _counted(timeout=None):
             self._synchronize_device_calls += 1
-            return inner(self, timeout=timeout)
+            return inner(timeout=timeout)
 
         self.synchronize_device = _counted
         return True
@@ -403,7 +404,8 @@ class QwenImagePipelineWithLogProbForTest(QwenImagePipeline):
             prompt_embeds, prompt_embeds_mask = self._get_qwen_prompt_embeds(prompt_ids, attention_mask=attention_mask)
 
         prompt_embeds = prompt_embeds[:, :max_sequence_length]
-        prompt_embeds_mask = prompt_embeds_mask[:, :max_sequence_length]
+        if prompt_embeds_mask is not None:
+            prompt_embeds_mask = prompt_embeds_mask[:, :max_sequence_length]
 
         _, seq_len, _ = prompt_embeds.shape
         prompt_embeds = prompt_embeds.repeat(1, num_images_per_prompt, 1)
@@ -506,13 +508,13 @@ class QwenImagePipelineWithLogProbForTest(QwenImagePipeline):
         all_latents = torch.stack(all_latents, dim=1)
 
         if all_log_probs[0] is not None:
-            all_log_probs = torch.stack(all_log_probs, dim=1)
+            trajectory_log_probs = torch.stack(all_log_probs, dim=1)
         else:
-            all_log_probs = None
+            trajectory_log_probs = None
 
         all_timesteps = torch.stack(all_timesteps).unsqueeze(0).expand(latents.shape[0], -1)
 
-        return latents, all_latents, all_log_probs, all_timesteps
+        return latents, all_latents, trajectory_log_probs, all_timesteps
 
     def forward(
         self,
@@ -572,7 +574,7 @@ class QwenImagePipelineWithLogProbForTest(QwenImagePipeline):
         generator = sp.generator or generator
         if generator is None and sp.seed is not None:
             generator = torch.Generator(device=self.device).manual_seed(sp.seed)
-        true_cfg_scale = sp.resolve_true_cfg_scale(true_cfg_scale)
+        true_cfg_scale = resolve_true_cfg_scale(sp.true_cfg_scale, true_cfg_scale)
         req_num_outputs = getattr(sp, "num_outputs_per_prompt", None)
         if req_num_outputs and req_num_outputs > 0:
             num_images_per_prompt = req_num_outputs

@@ -15,6 +15,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.diffusion.attention.schedule import InvalidAttentionScheduleError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.inputs.diffusion_defaults import resolve_true_cfg_scale
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -55,7 +56,7 @@ def test_quality_rejects_unsupported_request_level() -> None:
 def test_resolve_true_cfg_scale_only_defaults_none(value: float | None, default: float, expected: float) -> None:
     params = OmniDiffusionSamplingParams(true_cfg_scale=value)
 
-    assert params.resolve_true_cfg_scale(default) == expected
+    assert resolve_true_cfg_scale(params.true_cfg_scale, default) == expected
 
 
 def test_from_params_converts_sampling_params_seed_and_known_extra_args() -> None:

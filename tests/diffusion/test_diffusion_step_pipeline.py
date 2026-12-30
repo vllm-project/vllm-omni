@@ -1376,9 +1376,12 @@ class TestRunner:
         waits: list[object] = []
         state = object()
         runner.state_cache = {"req-1": state}
-        runner.pipeline = SimpleNamespace(
-            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
-        )
+
+        def step_wait(request_state: object) -> StepWait:
+            waits.append(request_state)
+            return StepWait()
+
+        runner.pipeline = SimpleNamespace(ar_diffusion_step_wait=step_wait)
         scheduled = _make_cached_scheduler_output(step_id=1)
 
         def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:

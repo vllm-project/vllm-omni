@@ -35,6 +35,7 @@ from vllm_omni.diffusion.models.utils import init_parameters, recursive_replace_
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.inputs.diffusion_defaults import resolve_true_cfg_scale
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
 logger = logging.getLogger(__name__)
@@ -545,7 +546,7 @@ class FluxPipeline(
         num_inference_steps = common_sampling_params.num_inference_steps or 28
         sigmas = common_sampling_params.sigmas
         guidance_scale = common_sampling_params.guidance_scale
-        true_cfg_scale = common_sampling_params.resolve_true_cfg_scale(1.0)
+        true_cfg_scale = resolve_true_cfg_scale(common_sampling_params.true_cfg_scale, 1.0)
         num_images_per_prompt = (
             common_sampling_params.num_outputs_per_prompt if common_sampling_params.num_outputs_per_prompt > 0 else 1
         )
