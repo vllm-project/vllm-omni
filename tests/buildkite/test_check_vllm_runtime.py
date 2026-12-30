@@ -6,8 +6,10 @@
 import importlib
 import importlib.util
 import runpy
+import subprocess
 import sys
 import sysconfig
+import venv
 from itertools import takewhile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -160,6 +162,47 @@ def _mock_runtime(monkeypatch, commit, version, cudnn):
     )
     for name in ("flashinfer", "vllm._C_stable_libtorch", "lmcache.cuda_ops"):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_buildkite_checkout_uses_installed_wheel(tmp_path, status):
+    checkout = tmp_path / "checkout"
+    source = checkout / "vllm_omni"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("raise AssertionError('imported checkout')\n")
+    env = tmp_path / "env"
+    venv.EnvBuilder(with_pip=False).create(env)
+    python = env / "bin/python3"
+    purelib = subprocess.check_output(
+        [python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True
+    ).strip()
+    package = Path(purelib) / "vllm_omni"
+    package.mkdir()
+    (package / "__init__.py").write_text("installed = True\n")
+    result = subprocess.run(
+        [
+            "bash",
+            "-ec",
+            """
+            . "$1"
+            python3 -c "import vllm_omni; assert vllm_omni.installed"
+            test vllm_omni -ef "$2"
+            touch timings.json
+            cd ..
+            exit "$3"
+            """,
+            "test",
+            SCRIPT.with_name("use_omni_wheel.sh"),
+            package,
+            str(status),
+        ],
+        cwd=checkout,
+        env={"PATH": f"{python.parent}:/usr/bin:/bin", "BUILDKITE_BUILD_CHECKOUT_PATH": str(checkout)},
+    )
+    assert result.returncode == status
+    assert (checkout / "timings.json").is_file()
+    assert not source.is_symlink()
+    assert "imported checkout" in (source / "__init__.py").read_text()
 
 
 def test_cuda_runtime_rejects_shadowed_wheel(monkeypatch, tmp_path):

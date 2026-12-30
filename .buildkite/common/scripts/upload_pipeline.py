@@ -108,6 +108,7 @@ from tests.helpers.mark import (  # noqa: E402
 
 LOG = "upload_pipeline"
 CUDA_RUNTIME_SETUP = ". .buildkite/cuda/scripts/setup_cuda_compat.sh"
+CUDA_WHEEL_SETUP = ". .buildkite/cuda/scripts/use_omni_wheel.sh"
 CUDA_DEPENDENCY_CHECK = "python3 tools/prepare_ci_telemetry.py --check-runtime"
 CUDA_RUNTIME_CHECK = "python3 .buildkite/cuda/scripts/check_vllm_runtime.py"
 
@@ -605,7 +606,7 @@ def _expand_mirror_hardwares(step: dict[str, Any]) -> dict[str, Any] | None:
     # alias; restore the conventional name after Buildkite has merged env.
     if any(preset_name == chip or preset_name.startswith(f"{chip}_") for chip in _cuda_mirror_chips()):
         commands = merged.get("commands")
-        setup = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_SETUP, CUDA_DEPENDENCY_CHECK, CUDA_RUNTIME_CHECK]
+        setup = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_SETUP, CUDA_WHEEL_SETUP, CUDA_DEPENDENCY_CHECK, CUDA_RUNTIME_CHECK]
         if isinstance(commands, list):
             merged["commands"] = [*setup, *commands]
         elif commands is None:
