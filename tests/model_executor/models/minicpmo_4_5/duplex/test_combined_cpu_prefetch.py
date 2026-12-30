@@ -111,3 +111,37 @@ def test_combined_prefetch_rejects_non_boolean_and_skips_turn_mode(monkeypatch, 
     turn_model = _build_stage0_model(monkeypatch, mocker, session_mode="turn", enabled=True)
     assert not hasattr(turn_model, "early_input_prefetch")
     warn.assert_called_once()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_overlap_audio_while_frame_is_still_decoding(monkeypatch, valid):
+    from concurrent.futures import Future
+
+    import numpy as np
+
+    from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+
+    runtime = stage0_vision_runtime()
+    state = _MiniCPMO45Stage0SessionState(session_id="camera")
+    runtime._overlap_camera_decode = True
+    ready: Future[list[object] | None] = Future()
+    assert ready.set_running_or_notify_cancel()
+    monkeypatch.setattr(runtime, "take_prefetched_vision", lambda duplex: None)
+    monkeypatch.setattr(runtime, "_take_early_vision_frames", lambda key, frames: ready)
+    monkeypatch.setattr(runtime, "_encode_processed_vision_batch", runtime._stage_vision_embeddings)
+    kwargs = runtime.frame_kwargs({"session_id": "camera", "seq": 1}, {"video_frames": ["frame"]})
+    assert kwargs == {"pending_frames": (1, ready)}
+    steps = runtime._stage_prefill_steps(state, np.zeros(4, dtype=np.float32), seq=1, **kwargs)
+    assert next(steps).state is state
+    ready.set_result([object()] if valid else None)
+    with pytest.raises(StopIteration) as stopped:
+        steps.send(torch.full((1, 2), 0.5))
+    result = stopped.value.value
+    assert result["success"] is valid
+    if valid:
+        assert state.audio_encoder_chunk_idx == state.audio_chunk_idx == 1
+        assert not state.audio_buffer.size
+        assert result["input_token_ids"].count(runtime.image_start_token_id) == 1
+    else:
+        assert result["request_error"] == "invalid omni duplex video frame payload"

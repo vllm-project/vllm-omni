@@ -924,3 +924,18 @@ def test_cfm_max_companions_forwarded_through_wrapper_construction(tmp_path, mon
 def test_negative_cfm_max_companions_rejected(tmp_path, monkeypatch, device_platform):
     with pytest.raises(ValueError, match="cfm_max_companions"):
         _build_backend(tmp_path, monkeypatch, {"cfm_max_companions": -1})
+
+
+@pytest.mark.parametrize(("extra", "expected"), [({}, 0.7), ({"token2wav_cfg_rate": 1.15}, 1.15)])
+def test_flow_guidance_override(tmp_path, monkeypatch, extra, expected):
+    decoder = SimpleNamespace(estimator=SimpleNamespace(), inference_cfg_rate=0.7)
+    flow = SimpleNamespace(parameters=lambda: iter([]), decoder=decoder)
+    monkeypatch.setattr(_FakeToken2Wav, "flow", flow)
+    _, token2wav = _build_backend(tmp_path, monkeypatch, extra)
+    assert token2wav.flow.decoder.inference_cfg_rate == expected
+
+
+@pytest.mark.parametrize("rate", [-0.1, float("inf"), float("nan")])
+def test_flow_rejects_invalid_guidance(tmp_path, monkeypatch, rate):
+    with pytest.raises(ValueError, match="token2wav_cfg_rate"):
+        _build_backend(tmp_path, monkeypatch, {"token2wav_cfg_rate": rate})

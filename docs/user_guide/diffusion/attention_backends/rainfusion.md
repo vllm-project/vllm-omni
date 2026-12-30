@@ -1,14 +1,14 @@
 # RainFusion Attention
 
-`RAINFUSION_ATTN` runs MindIE-SD RainFusion (`rf_v2`) block-sparse video
+`RAINFUSION_ATTN` runs MindIE-SD RainFusion block-sparse video
 attention on Ascend NPU. It pools 128-token key blocks, ranks them per query
 block, and attends to the highest-scoring blocks after arranging video tokens
 in `(t, h, w)` order.
 
 Only the video segment is sparse. Prefix rows such as text, visual conditions,
-and audio, plus first-frame blocks, remain dense. Unsupported calls—including
+and audio, plus first-frame blocks, remain dense. In the generic backend, calls including
 warmup steps, skipped layers, missing video geometry, and video segments below
-32 blocks—delegate to `FLASH_ATTN`, so compatible models can select RainFusion
+32 blocks delegate to `FLASH_ATTN`, so compatible models can select RainFusion
 globally.
 
 ## Configuration
@@ -16,7 +16,7 @@ globally.
 | Key | Valid values | Meaning |
 | --- | --- | --- |
 | `sparsity` | finite, `[0, 1]` | Nominal dropped-key-block fraction for video; default `0.8` |
-| `image_sparsity` | finite, `[0, 1]` | Reference-image block sparsity for MiniMax-H3. Default `0` keeps image blocks dense. See [packet KV](../parallelism/mindiesd.md#minimax-h3-reference-images-and-packet-kv). |
+| `image_sparsity` | finite, `[0, 1]` | Reference-image block sparsity for MiniMax-H3 and MAGI-2. Default `0` keeps image blocks dense. See [packet KV](../parallelism/mindiesd.md#minimax-h3-reference-images-and-packet-kv). |
 | `start_step` | integer, `>= 0` | Number of early denoise steps kept dense |
 | `end_step` | integer, `>= 0` | Number of final denoise steps kept dense (tail fallback) |
 | `precision` | `"bf16"`, `"fp16"`, `"fp8"`, `"mix"`, `"mxfp8"` | Kernel precision mode; default `"bf16"`. The distributed executor supports only the combinations below |
@@ -83,6 +83,33 @@ For common configuration and selector behavior, see the
 [attention backend overview](../attention_backends.md) and the
 [backend selection design](../../../design/feature/attention_backend_selection.md).
 For MiniMax-H3, `block_sparse.parallel` selects the [MindIE-SD executor](../parallelism/mindiesd.md).
+
+## MAGI-2
+
+MAGI-2 keeps its custom attention kernel and Ulysses communication.
+It shares `rainfusion_attention` in `rainfusion_attn.py` with MiniMax-H3 and
+Wan. The shared call accepts valid BSND rows and reads the local head counts
+after communication. Only the MAGI-2 adapter requests grouped attention with LSE. The generic
+backend still requires equal Q/K/V shapes, restores padding and returns one
+tensor. Its dense fallback remains unchanged.
+
+Select `RAINFUSION_ATTN` with `block_sparse.precision` set to `bf16` on
+A2/A3 or `mix` on Ascend 950. BF16 defaults to RF-v2 and accepts explicit
+`sparse_type="rf_v3"`. Mixed precision requires RF-v3. Leave `bsa_backend`
+unset. MindIE-SD selects the kernel. Install a build with [GQA and
+LSE](https://gitcode.com/Ascend/MindIE-SD/pull/1299) in `sparse_attention`.
+External sinks with `mix` require [mode 6](https://gitcode.com/Ascend/MindIE-SD/pull/1295)
+on both full and sparse steps. Set `sparsity` in [0, 1).
+Zero selects all blocks in
+original token order. The model applies each head's attention sink once
+using the LSE of the same visible keys. This path has no Flash fallback.
+Reference images and clips stay dense by default. With positive
+`sparsity`, setting `image_sparsity` above zero enables separate reference
+grids. Images use that rate and clips use the video rate. Audio and text
+remain protected. MAGI-2 uses one policy for the whole request.
+Leave `start_step` and `end_step` at zero. See the optional RainFusion
+sections in [Ascend 910B](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-910B.md#optional-rainfusion-attention) and
+[Ascend 950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-950DT.md#optional-rainfusion-attention) for examples.
 
 ## Wan2.2 T2V quantization on Ascend
 

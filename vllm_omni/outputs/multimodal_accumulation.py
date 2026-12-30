@@ -38,13 +38,17 @@ def _is_chunk_metadata_key(key: str) -> bool:
     return key in CHUNK_METADATA_KEYS
 
 
+def _is_persistent_snapshot_key(key: str) -> bool:
+    return key.startswith("meta.") and key.endswith("_token_id")
+
+
 def replace_snapshot_keys(
     accumulated: MultimodalPayload,
     incoming: MultimodalPayload,
 ) -> None:
     """Replace per-chunk metadata with the latest values."""
     for key in (*incoming.tensors, *incoming.metadata):
-        if _is_chunk_metadata_key(key):
+        if _is_chunk_metadata_key(key) or _is_persistent_snapshot_key(key):
             accumulated.tensors.pop(key, None)
             accumulated.metadata.pop(key, None)
 
@@ -139,6 +143,22 @@ def drain_delta_payload(payload: MultimodalPayload) -> None:
             payload.metadata["meta"] = filtered
         else:
             payload.metadata.pop("meta", None)
+
+
+_SEGMENT_LATENT_LEDGER_KEYS: tuple[str, ...] = (
+    "latent",
+    "latent_input_ids",
+    "latent_positions",
+)
+
+
+def drain_segment_latent_ledger(payload: MultimodalPayload) -> None:
+    """Drop consumed row-ledger latents before a new streaming segment."""
+    if "latent_input_ids" not in payload and "latent_positions" not in payload:
+        return
+    for key in _SEGMENT_LATENT_LEDGER_KEYS:
+        payload.tensors.pop(key, None)
+        payload.metadata.pop(key, None)
 
 
 def _payload_meta_value(payload: MultimodalPayload, key: str) -> Any:
