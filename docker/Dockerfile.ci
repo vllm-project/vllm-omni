@@ -185,8 +185,10 @@ if not (models / "minicpmo5_5.py").exists():
         assert hashlib.sha256(data).hexdigest() == expected, name
         (models / name).write_bytes(data)
 PY
-# Isolate CUDA-only minicpmo-utils so MiniCPM-o 4.5 keeps step-audio2.
-RUN uv pip install --target /opt/minicpmo-5-5 --no-deps 'minicpmo-utils==2.0.2'
+# Isolate CUDA-only minicpmo-utils so MiniCPM-o 4.5 keeps step-audio2,
+# and remove its bundled s3tokenizer so Omni's s3tokenizer==0.3.0 stays unshadowed.
+RUN uv pip install --target /opt/minicpmo-5-5 --no-deps 'minicpmo-utils==2.0.2' \
+    && rm -rf /opt/minicpmo-5-5/s3tokenizer
 
 # The final stage just copies the working dir on top of the
 # dependencies image. This uses --link so that we can skip

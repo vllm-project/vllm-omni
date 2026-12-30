@@ -65,6 +65,7 @@ def test_npu_ci_dockerfile_stages_minicpmo_5_5_backport_with_same_pin():
         assert "git apply" not in commands
         assert ".diff" not in commands
     assert "uv pip install --target /opt/minicpmo-5-5 --no-deps 'minicpmo-utils==2.0.2'" in cuda
+    assert "rm -rf /opt/minicpmo-5-5/s3tokenizer" in cuda
     npu_commands = "\n".join(line for line in npu.splitlines() if not line.lstrip().startswith("#"))
     assert "minicpmo-utils" not in npu_commands
     assert "/opt/minicpmo-5-5" not in npu_commands

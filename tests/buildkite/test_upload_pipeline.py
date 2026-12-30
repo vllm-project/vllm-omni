@@ -853,7 +853,13 @@ def test_minicpmo_5_5_dependencies_are_job_local(platform, pipeline_path):
     jobs = {step["label"] for step in steps if "MiniCPM-o 5.5" in step.get("label", "")}
     assert jobs
     if platform == "cuda":
-        assert {step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"} == jobs
+        # Only CUDA 5.5 duplex jobs use CausalVocoder/stepaudio2 from minicpmo-utils;
+        # turn jobs rely on system vLLM + Omni's cosyvoice2/s3tokenizer.
+        duplex_jobs = {label for label in jobs if "Duplex" in label}
+        assert duplex_jobs
+        assert {
+            step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"
+        } == duplex_jobs
         return
 
     # NPU installs the four 5.5 model files directly into vLLM and does not

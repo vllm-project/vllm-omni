@@ -772,9 +772,9 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             },
         ],
     },
-    # Standalone TP2 eager turn CI deploy (decoupled from minicpmo_5_5_audio.yaml
-    # so CUDA duplex Talker graphs, speculative decoding, and duplex session
-    # caps cannot leak into turn E2E or Seed-TTS C16 perf runs).
+    # Standalone TP2 eager turn CI deploy (decoupled from duplex deploy YAMLs
+    # so duplex session caps and codec pacing cannot leak into turn E2E or
+    # Seed-TTS C16 perf runs).
     "minicpmo_5_5_turn": {
         "pipeline": "minicpmo_5_5_turn",
         "session_mode": "turn",
