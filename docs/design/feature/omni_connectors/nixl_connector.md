@@ -164,6 +164,11 @@ transfers retain the complete destination bundle and source claim until terminal
 Zero-element tensors retain their shape/dtype/skeleton positions but never create
 DMA descriptors or registrations.
 
+Once every stage has finished with a request, the data-plane release path calls
+`cleanup_prefix()` with `{request_id}_{stage_id}_`. It releases only unclaimed
+pending payloads whose key ends in a numeric chunk id through the same release
+path, while claimed payloads stay owned until their completion ACK.
+
 After a lost metadata response, retries on the same consumer thread reuse the
 claim ID for that endpoint, key and requested generation until a reply arrives.
 This makes claim acquisition idempotent; subsequent independent reads still get
