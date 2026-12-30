@@ -1685,7 +1685,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         ) is not None and not supports_interaction_apply(pipeline):
                             raise ValueError("playback feedback requires an interactive chunked pipeline")
                         self._initialize_generator(state.sampling)
-                        with track_prompt_embed_cache_stats(state.prompt_embed_cache_stats):
+                        with (
+                            set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
+                            track_prompt_embed_cache_stats(state.prompt_embed_cache_stats),
+                        ):
                             pipeline.prepare_encode(state)
                 except Exception as exc:
                     per_req_exc = exc
@@ -2283,10 +2286,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             or received_at < 0
         ):
             raise ValueError("interaction received_at must be finite and non-negative")
-        self._interaction_coordinator.enqueue_parts(
-            state,
-            parts=parts,
-            event_id=interaction["event_id"],
-            received_at=float(received_at),
-            transition_chunks=interaction.get("transition_chunks"),
-        )
+        with set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config):
+            self._interaction_coordinator.enqueue_parts(
+                state,
+                parts=parts,
+                event_id=interaction["event_id"],
+                received_at=float(received_at),
+                transition_chunks=interaction.get("transition_chunks"),
+            )

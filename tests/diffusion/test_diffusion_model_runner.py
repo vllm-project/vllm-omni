@@ -3,12 +3,15 @@
 
 import logging
 import multiprocessing
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CompilationConfig, DeviceConfig, VllmConfig
+from vllm.ir.op import IrOp
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
 from tests.helpers.mark import hardware_test
@@ -1672,8 +1675,11 @@ def test_profile_run_executes_maximum_step_batch_without_resetting_peak(monkeypa
     assert observed_batch_rows == [(2, 2)]
     assert runner.state_cache == {}
     assert runner.input_batch is None
-    assert len(forward_context_calls) == 1
-    assert forward_context_calls[0][1]["in_diffusion_kv_memory_profile"] is True
+    assert [call[1].get("in_diffusion_kv_memory_profile") for call in forward_context_calls] == [
+        None,
+        None,
+        True,
+    ]
     runner._validate_diffusion_kv_metadata.assert_not_called()
     reset_peak_memory_stats.assert_not_called()
     synchronize.assert_called_once_with()
@@ -2414,12 +2420,13 @@ def test_profile_run_preserves_prepared_packing_contract(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
-def test_preparation_failure_recomputes_layout_for_surviving_request():
+def test_preparation_failure_recomputes_layout_for_surviving_request(monkeypatch):
     import inspect
 
     from vllm_omni.diffusion.mixfusion.chunked import ChunkedJointAdapter
     from vllm_omni.diffusion.mixfusion.plan import MixFusionRoot
 
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
     runner = _make_runner(cache_backend=None, cache_backend_name=None)
 
     class PreparePipeline:
@@ -2617,3 +2624,22 @@ def test_failed_tick_releases_pipeline_state_once_and_allows_id_reuse(monkeypatc
     result = runner.execute_stepwise(tick)[req.request_id]
     assert result.finished and result.result.error is None
     assert released == [req.request_id, req.request_id]
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_default_ir_op_priority_holds_on_another_thread_across_a_forward_context(monkeypatch):
+    op = IrOp.registry["rotary_embedding"]
+    monkeypatch.setattr(op, "_priority_impls", [])
+    vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"), compilation_config=CompilationConfig())
+    priorities = vllm_config.kernel_config.ir_op_priority
+    monkeypatch.setattr(priorities, "_iter_op_priorities", lambda: iter([(op, ["native"])]))
+
+    priorities.set_default()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        before = executor.submit(op.get_priority).result(timeout=5)
+        with real_set_forward_context(vllm_config=vllm_config):
+            inside = executor.submit(op.get_priority).result(timeout=5)
+        after = executor.submit(op.get_priority).result(timeout=5)
+
+    assert before == inside == after == ["native"]

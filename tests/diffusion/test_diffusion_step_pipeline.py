@@ -977,6 +977,44 @@ class TestRunner:
         assert runner.pipeline.scheduler_calls == 2
         assert runner.pipeline.decode_calls == 1
 
+    def test_pipeline_encoding_hooks_run_inside_the_forward_context(self, monkeypatch):
+        """Every hook that may run the text encoder sees the vLLM config, as it does in request mode."""
+        runner = _make_runner()
+        runner.od_config.streaming_output = True
+        active_configs: list[object] = []
+        seen: dict[str, object] = {}
+
+        @contextlib.contextmanager
+        def recording_forward_context(*, vllm_config, **kwargs):
+            del kwargs
+            active_configs.append(vllm_config)
+            try:
+                yield
+            finally:
+                active_configs.pop()
+
+        def record(hook: str) -> None:
+            seen[hook] = active_configs[-1] if active_configs else None
+
+        class _EncodingPipeline(_ThreeStepChunkPipeline):
+            def prepare_encode(self, state, **kwargs):
+                record("prepare_encode")
+                return super().prepare_encode(state, **kwargs)
+
+        class _EncodingCoordinator(_RecordingInteractionCoordinator):
+            def enqueue_parts(self, state, **kwargs):
+                record("submit_interaction")
+                super().enqueue_parts(state, **kwargs)
+
+        monkeypatch.setattr(model_runner_module, "set_forward_context", recording_forward_context)
+        runner.pipeline = _EncodingPipeline()
+        runner._interaction_coordinator = _EncodingCoordinator()
+
+        DiffusionModelRunner.execute_stepwise(runner, _make_scheduler_output(_make_step_request(), step_id=0))
+        runner.submit_interaction("req-1", {"event_id": "event-1", "event": {"prompt": "new prompt"}})
+
+        assert seen == dict.fromkeys(("prepare_encode", "submit_interaction"), runner.vllm_config)
+
     def test_unscheduled_step_leaves_attention_schedule_unbound(self):
         """Without a service schedule, the real forward context carries no schedule during denoise."""
         runner = _make_runner()

@@ -54,7 +54,7 @@ def memory_worker(weight_sharing, monkeypatch, mocker):
         logger=mocker.Mock(),
         current_omni_platform=mocker.Mock(),
         create_diffusion_vllm_config=mocker.Mock(return_value=config),
-        _resolve_ir_op_priority=mocker.Mock(return_value=[]),
+        _resolve_ir_op_priority=mocker.Mock(),
         set_forward_context=lambda **kwargs: nullcontext(),
         set_current_vllm_config=lambda cfg: nullcontext(),
         init_distributed_environment=mocker.Mock(),

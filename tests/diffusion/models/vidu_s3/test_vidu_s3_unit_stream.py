@@ -12,6 +12,8 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from vllm.config import CompilationConfig, DeviceConfig, VllmConfig
+from vllm.ir.op import IrOp
 
 from tests.diffusion.ar_diffusion.test_capability_runner import make_runner
 from tests.diffusion.models.vidu_s3.test_pipeline import _config_for
@@ -821,3 +823,46 @@ def test_every_rank_gets_the_tokenizer_verdict_of_rank_zero(tmp_path, monkeypatc
     )
     assert pipe._encode_sharded_update("text", group) is False
     assert tokenized == ([["text"]] if rank == 0 else [])
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_opening_and_update_encode_the_same_prompt_alike(tmp_path, monkeypatch, sharded):
+    """The text encoder dispatches its vLLM ops with one priority wherever a prompt is encoded."""
+    op = IrOp.registry["rotary_embedding"]
+    monkeypatch.setattr(op, "_priority_impls", [])
+    vllm_config = VllmConfig(device_config=DeviceConfig(device="cpu"), compilation_config=CompilationConfig())
+    priorities = vllm_config.kernel_config.ir_op_priority
+    monkeypatch.setattr(priorities, "_iter_op_priorities", lambda: iter([(op, ["native"])]))
+    if not sharded:
+        priorities.set_default()
+
+    class PriorityEncoder(torch.nn.Linear):
+        def forward(self, input_ids, attention_mask):
+            return torch.full((*input_ids.shape, 4), float(len(op.get_priority())))
+
+    pipe, _ = _pipeline(tmp_path, monkeypatch, "editing")
+    monkeypatch.setattr(pipe, "_encode_text", vidu.ViduS3Pipeline._encode_text.__get__(pipe))
+    pipe.text_encoder_sharded = sharded
+    pipe.text_encoder = PriorityEncoder(1, 1)
+    pipe.tokenizer = lambda prompts, **_kwargs: {
+        "input_ids": torch.ones(len(prompts), 2, dtype=torch.long),
+        "attention_mask": torch.ones(len(prompts), 2, dtype=torch.long),
+    }
+    stage = _Stage(pipe)
+    stage.runner.vllm_config = vllm_config
+    stage.open("s", "same prompt", {UNIT_VIDEO_FRAMES_KEY: [_png()], UNIT_REFERENCES_KEY: [_png()]})
+    stage.run()
+    opening = stage.runner.state_cache["s"].extra["vidu_s3"].prompt_embeds[0]
+    stage.send("s", {"prepare": "same prompt", "revision": 1})
+    stage.run()
+    if not sharded:
+        stage.wait_for_encoding()
+        stage.send("s", {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4})
+        stage.run()
+    stage.send("s", {UNIT_VIDEO_FRAMES_KEY: [_png()], "switch_revision": 1})
+    stage.run()
+    update = stage.runner.state_cache["s"].extra["vidu_s3"].prompt_embeds[0]
+
+    assert update is not opening
+    assert torch.equal(update, opening) and torch.all(opening == 1)
+    stage.abort("s")
