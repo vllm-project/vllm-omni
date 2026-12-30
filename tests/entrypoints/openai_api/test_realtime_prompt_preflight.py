@@ -2140,7 +2140,7 @@ def test_truncate_transcript_falls_back_without_tokens_or_duration() -> None:
     ],
 )
 async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
     invalidated: list[str] = []
     reached = asyncio.Event()
@@ -2224,7 +2224,7 @@ async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["revoked", "accepted", "cache_hit", "error"])
 async def test_transcription_unsent_audio(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    connection, renderer = _make_connection(websocket=_FakeWebSocket(), hf_config=SimpleNamespace())
+    connection, renderer = _make_connection(websocket=ScriptedWebSocket(), hf_config=SimpleNamespace())
     invalidated: list[str] = []
     reached = asyncio.Event()
     signal: asyncio.Future[None] | None = None
@@ -2276,7 +2276,7 @@ async def test_transcription_unsent_audio(scenario: str, monkeypatch: pytest.Mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["transcription", "response"])
 async def test_cancel_during_prompt_render_resends_audio(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    websocket = _ScriptedWebSocket([json.dumps({"type": "response.create"})])
+    websocket = ScriptedWebSocket([json.dumps({"type": "response.create"})])
     connection, renderer = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
     invalidations: list[list[str]] = []
     loop = asyncio.get_running_loop()

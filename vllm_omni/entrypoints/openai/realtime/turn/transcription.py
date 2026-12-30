@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Any
 
 from openai.types import realtime as types
 from vllm.logger import init_logger
