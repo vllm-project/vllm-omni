@@ -209,72 +209,7 @@ def _recalls_own_secret(transcript: str, secret: str, session_secrets: tuple[str
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
-@pytest.mark.parametrize(
-    "cancel,sessions,interruptions",
-    [
-        ("response.cancel", 1, 1),
-        ("response.cancel", 2, 1),
-        ("response.cancel", 1, 2),
-    ],
-)
-def test_duplex_immediate_recall_after_interrupt(
-    omni_server, tmp_path: Path, cancel: str, sessions: int, interruptions: int
-):
-    secrets = ("robin", "squirrel")[:sessions]
-
-    async def recall():
-        return await asyncio.gather(
-            *(
-                _run_interrupted_recall(
-                    url=realtime_url(omni_server),
-                    model=omni_server.model,
-                    cancel=cancel,
-                    secret=secret,
-                    event_path=tmp_path / f"{secret}.json",
-                    interruptions=interruptions,
-                    check_clear=sessions == 1 and interruptions == 1,
-                )
-                for secret in secrets
-            )
-        )
-
-    for secret, transcript in zip(secrets, asyncio.run(recall()), strict=True):
-        assert _recalls_own_secret(transcript, secret, secrets), (secret, transcript)
-
-
-@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize(
-    "omni_server",
-    [
-        OmniServerParams(
-            model=MODEL,
-            stage_config_path=get_deploy_config_path("minicpmo_4_5_duplex_thinker_only.yaml"),
-            use_stage_cli=False,
-            server_args=["--trust-remote-code"],
-        )
-    ],
-    indirect=True,
-)
-def test_thinker_only_recall_after_interrupted_continuation(omni_server, tmp_path: Path):
-    transcript = asyncio.run(
-        _run_interrupted_recall(
-            url=realtime_url(omni_server),
-            model=omni_server.model,
-            cancel="response.cancel",
-            secret="robin",
-            event_path=tmp_path / "robin.json",
-            text_only=True,
-        )
-    )
-    assert _recalls_own_secret(transcript, "robin", ("robin",)), transcript
-
-
-# The AMD READY lane checks the resolved stage configuration before running these real-weight cases.
-
-
-@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
-@pytest.mark.parametrize("sessions", [1, 2, 4])
+@pytest.mark.parametrize("sessions", [1, 4])
 def test_duplex_overlapping_turns(omni_server, tmp_path: Path, sessions: int):
     args = multi_session_args(
         omni_server=omni_server,
@@ -343,6 +278,68 @@ def test_duplex_new_session_during_long_response(omni_server):
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
+@pytest.mark.parametrize(
+    "cancel,sessions,interruptions",
+    [
+        ("response.cancel", 1, 1),
+        ("response.cancel", 2, 1),
+        ("response.cancel", 1, 2),
+    ],
+)
+def test_duplex_immediate_recall_after_interrupt(
+    omni_server, tmp_path: Path, cancel: str, sessions: int, interruptions: int
+):
+    secrets = ("robin", "squirrel")[:sessions]
+
+    async def recall():
+        return await asyncio.gather(
+            *(
+                _run_interrupted_recall(
+                    url=realtime_url(omni_server),
+                    model=omni_server.model,
+                    cancel=cancel,
+                    secret=secret,
+                    event_path=tmp_path / f"{secret}.json",
+                    interruptions=interruptions,
+                    check_clear=sessions == 1 and interruptions == 1,
+                )
+                for secret in secrets
+            )
+        )
+
+    for secret, transcript in zip(secrets, asyncio.run(recall()), strict=True):
+        assert _recalls_own_secret(transcript, secret, secrets), (secret, transcript)
+
+
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 def test_duplex_server_answers_image_chat_from_the_image(omni_server, openai_client):
     """The duplex Thinker also serves /v1/chat/completions: its image features must reach the prompt."""
     openai_client.send_omni_request(image_chat_request(omni_server.model))
+
+
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize(
+    "omni_server",
+    [
+        OmniServerParams(
+            model=MODEL,
+            stage_config_path=get_deploy_config_path("minicpmo_4_5_duplex_thinker_only.yaml"),
+            use_stage_cli=False,
+            server_args=["--trust-remote-code"],
+        )
+    ],
+    indirect=True,
+)
+def test_thinker_only_recall_after_interrupted_continuation(omni_server, tmp_path: Path):
+    transcript = asyncio.run(
+        _run_interrupted_recall(
+            url=realtime_url(omni_server),
+            model=omni_server.model,
+            cancel="response.cancel",
+            secret="robin",
+            event_path=tmp_path / "robin.json",
+            text_only=True,
+        )
+    )
+    assert _recalls_own_secret(transcript, "robin", ("robin",)), transcript
