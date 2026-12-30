@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from vllm_omni.diffusion.models.magi2.layers.cuda import nvfp4_stream as stream
 
@@ -18,6 +18,7 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
 
 def _checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(stream, "_flashinfer_build", lambda: "0.7.6.post1@abc123")
     monkeypatch.setattr(stream, "PAIR_LAYOUT", (((1,), torch.uint8, "U8"),) * 4 + (((1,), torch.float32, "F32"),))
     dense = tmp_path / "dense"
     dense.mkdir()
@@ -30,7 +31,45 @@ def _checkpoint(tmp_path, monkeypatch):
             for pair in range(8)
             for part, (shape, dtype, _) in enumerate(stream.PAIR_LAYOUT)
         }
-        save_file(tensors, experts / f"layer-{layer + 2:02}.safetensors")
+        save_file(tensors, experts / f"layer-{layer + 2:02}.safetensors", metadata=stream.expert_metadata())
+
+
+@pytest.mark.parametrize("w4a16", [False, True])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("format", None),
+        ("format_version", "2"),
+        ("flashinfer_build", "0.7.6.post1@different"),
+        ("weight_layout", "planar"),
+        ("scale_layout", "linear"),
+        ("scale_block_size", "32"),
+        ("weight_multiplier", "512"),
+    ],
+)
+def test_incompatible_expert_rejected_before_staging(tmp_path, monkeypatch, w4a16, key, value):
+    _checkpoint(tmp_path, monkeypatch)
+    experts = tmp_path / "experts"
+    metadata = {**stream.expert_metadata(), key: value} if value is not None else None
+    save_file(load_file(experts / "layer-02.safetensors"), experts / "layer-03.safetensors", metadata=metadata)
+    config = stream.StreamConfig(tmp_path, preload=True, w4a16=w4a16)
+    with pytest.raises(ValueError, match=rf"{key} .*layer-03.*Repack"):
+        stream.NVFP4Stream(config, (2, 3), torch.device("cpu"))
+
+
+def test_unknown_flashinfer_build_rejected(monkeypatch):
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__="0.7.6.post1", __git_commit__="unknown"))
+    with pytest.raises(RuntimeError, match="Git commit"):
+        stream.expert_metadata()
+
+
+def test_incompatible_flashinfer_api_rejected(monkeypatch):
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(__version__="0.7.6.post1", __git_commit__="abc123"))
+    monkeypatch.setitem(
+        sys.modules, "flashinfer.fused_moe.multi_head_latent_moe", SimpleNamespace(api=SimpleNamespace())
+    )
+    with pytest.raises(RuntimeError, match="streaming API"):
+        stream.expert_metadata()
 
 
 def test_offsets_and_truncated_read(tmp_path, monkeypatch):

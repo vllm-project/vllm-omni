@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import struct
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,7 @@ _STATS = "audio_latent_stats.safetensors"
 
 @pytest.fixture
 def checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(nvfp4_stream, "_flashinfer_build", lambda: "0.7.6.post1@abc123")
     moe = Magi2MoEConfig(
         num_heads=16,
         num_experts=2,
@@ -107,10 +109,16 @@ def test_pack_checkpoint(checkpoint, tmp_path, monkeypatch):
         pack.pack_checkpoint(tmp_path / "base", dest, device=torch.device("cpu"))
 
 
-def test_full_size_layout():
+def test_full_size_layout(monkeypatch):
+    monkeypatch.setattr(nvfp4_stream, "_flashinfer_build", lambda: "0.7.6.post1@abc123")
     data = pack._expert_header(8)
     assert struct.unpack("<Q", data[:8])[0] == len(data) - 8
     fields = json.loads(data[8:])
+    metadata = fields.pop("__metadata__")
+    assert metadata["format_version"] == "1"
+    assert metadata["flashinfer_build"] == "0.7.6.post1@abc123"
+    assert metadata["weight_multiplier"] == "1024"
+    assert metadata["scale_block_size"] == "16"
     assert len(fields) == 40
     assert fields["0.4"]["data_offsets"] == [0, 4]
     assert fields["7.4"]["data_offsets"] == [28, 32]
@@ -118,6 +126,34 @@ def test_full_size_layout():
     for name, field in fields.items():
         if not name.endswith(".4"):
             assert (len(data) + field["data_offsets"][0]) % 4096 == 0
+
+
+@pytest.mark.parametrize("existing_empty", [False, True])
+def test_interrupted_publication_is_retryable(checkpoint, tmp_path, monkeypatch, existing_empty):
+    dest = tmp_path / "packed"
+    if existing_empty:
+        dest.mkdir()
+
+    def prepare(*args, **kwargs):
+        return SimpleNamespace(experts=_packed(0))
+
+    monkeypatch.setattr(pack, "require_flashinfer", lambda: (prepare, None))
+
+    def interrupt(root, target):
+        assert root.parent == dest.parent and target == dest
+        assert (root / "dense" / _INDEX).is_file()
+        assert (root / "experts" / "layer-02.safetensors").is_file()
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            pack.pack_checkpoint(tmp_path, dest, device=torch.device("cpu"))
+    assert not list(tmp_path.glob(".packed-*"))
+    assert not dest.exists() or not list(dest.iterdir())
+    pack.pack_checkpoint(tmp_path, dest, device=torch.device("cpu"))
+    assert (dest / "dense" / _INDEX).is_file()
+    assert len(nvfp4_stream._offsets(dest / "experts" / "layer-02.safetensors")) == 8
 
 
 @pytest.mark.parametrize("failure", ["bound", "layout", "BF16"])

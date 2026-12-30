@@ -28,7 +28,7 @@ from safetensors.torch import save_file
 
 from .configuration import Magi2Config
 from .layers.cuda.flashinfer_moe import require_flashinfer
-from .layers.cuda.nvfp4_stream import PAIR_LAYOUT
+from .layers.cuda.nvfp4_stream import PAIR_LAYOUT, expert_metadata
 
 _CONFIG = Magi2Config()
 _INDEX = "model.safetensors.index.json"
@@ -37,7 +37,7 @@ _STATS = "audio_latent_stats.safetensors"
 
 def _expert_header(pairs: int) -> bytes:
     """Place all FP32 bounds before the page-aligned expert matrices."""
-    header = {}
+    header: dict[str, object] = {"__metadata__": expert_metadata()}
     offset = 0
     for parts in ((4,), (0, 1, 2, 3)):
         for pair in range(pairs):
@@ -115,13 +115,14 @@ def pack_checkpoint(source: Path, dest: Path, *, device: torch.device) -> None:
         layers[name].append((layer, prefix))
         del dense_map[prefix + "W_gate_up"], dense_map[prefix + "W_down"]
 
-    dest.mkdir(parents=True, exist_ok=True)
-    if (dest / "dense").exists() or (dest / "experts").exists():
-        raise FileExistsError(f"Refusing to overwrite an existing MAGI-2 cache in {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink() or (dest.exists() and (not dest.is_dir() or any(dest.iterdir()))):
+        raise FileExistsError(f"Refusing to overwrite a nonempty or invalid MAGI-2 cache destination: {dest}")
     prepare, _ = require_flashinfer()
-    with TemporaryDirectory(dir=dest) as staging:
-        dense = Path(staging) / "dense"
-        experts = Path(staging) / "experts"
+    with TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}-") as staging:
+        root = Path(staging)
+        dense = root / "dense"
+        experts = root / "experts"
         dense.mkdir()
         experts.mkdir()
         shutil.copyfile(source / _STATS, dense / _STATS)
@@ -134,8 +135,7 @@ def pack_checkpoint(source: Path, dest: Path, *, device: torch.device) -> None:
                     _pack_layer(shard, prefix, experts / f"layer-{layer:02}.safetensors", device, prepare)
                     print(f"Packed MAGI-2 NVFP4 layer {layer:02}", flush=True)
         (dense / _INDEX).write_text(json.dumps({"weight_map": dense_map}))
-        experts.rename(dest / "experts")
-        dense.rename(dest / "dense")
+        root.rename(dest)
 
 
 def main() -> None:

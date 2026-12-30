@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from itertools import chain
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -122,7 +123,9 @@ def test_checkpoint_backed_layers_restore_original_storage(encoder):
     expected = encoder(tokens)
     layers = encoder.model.language_model.layers
     original = [t.data_ptr() for t in chain(layers.parameters(), layers.buffers())]
-    staged = StreamedTextEncoder(encoder, "cpu", pin_memory=False, keep_checkpoint_views=True)
+    with patch.object(current_omni_platform, "Stream", wraps=current_omni_platform.Stream) as streams:
+        staged = StreamedTextEncoder(encoder, "cpu", pin_memory=False, keep_checkpoint_views=True)
+        streams.assert_called_once()
     assert not staged._omni_layerwise_hooks
     for fail in (False, True, False):
         layers[1].fail = fail

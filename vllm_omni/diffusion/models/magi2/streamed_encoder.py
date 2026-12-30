@@ -14,8 +14,8 @@ from vllm_omni.diffusion.offloader.plan_resolver import BlockStack, ResolvedComp
 from vllm_omni.platforms import current_omni_platform
 
 
-def _stage_checkpoint_layer(layer: nn.Module, device: torch.device) -> None:
-    stage = PinnedModuleStager(layer, device, pin_memory=False)
+def _stage_checkpoint_layer(layer: nn.Module, device: torch.device, copy_stream: torch.Stream) -> None:
+    stage = PinnedModuleStager(layer, device, pin_memory=False, copy_stream=copy_stream)
     layer.register_forward_pre_hook(lambda module, args: stage.load())
     layer.register_forward_hook(lambda module, args, output: stage.offload(), always_call=True)
 
@@ -42,7 +42,7 @@ class StreamedTextEncoder(nn.Module):
         self._stager = PinnedModuleStager(remainder, target, pin_memory=pin_memory)
         if keep_checkpoint_views:
             for layer in layers:
-                _stage_checkpoint_layer(layer, target)
+                _stage_checkpoint_layer(layer, target, self._stager.copy_stream)
             self._omni_layerwise_hooks = []
             return
         component = ResolvedComponent(

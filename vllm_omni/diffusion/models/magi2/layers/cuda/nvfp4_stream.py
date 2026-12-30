@@ -35,8 +35,41 @@ _PAIRS = 8
 _RING = 8
 _PAGE = 4096
 _BLOCK = 4 << 20
+_WEIGHT_MULTIPLIER = 1024
+_SCALE_BLOCK_SIZE = 16
 _Bank = tuple[torch.Tensor, ...]
 _reader = threading.local()
+
+
+def _flashinfer_build() -> str:
+    import flashinfer
+
+    version = getattr(flashinfer, "__version__", None)
+    commit = getattr(flashinfer, "__git_commit__", None) or getattr(flashinfer, "__git_version__", None)
+    if not version or "unknown" in version or not commit or commit == "unknown":
+        raise RuntimeError("MAGI-2 NVFP4 requires a FlashInfer build with a version and Git commit")
+    from flashinfer.fused_moe.multi_head_latent_moe import api
+
+    if not (
+        callable(getattr(api, "_resolve_backend", None))
+        and callable(getattr(getattr(api, "_route_cute", None), "split_router_weight", None))
+        and callable(getattr(api, "MultiHeadLatentMoEWeights", None))
+    ):
+        raise RuntimeError(f"FlashInfer {version}@{commit} lacks the MAGI-2 NVFP4 streaming API")
+    return f"{version}@{commit}"
+
+
+def expert_metadata() -> dict[str, str]:
+    """Safetensors metadata shared by the offline packer and both streaming modes."""
+    return {
+        "format": "magi2-flashinfer-nvfp4",
+        "format_version": "1",
+        "flashinfer_build": _flashinfer_build(),
+        "weight_layout": "gate-up-interleaved-e2m1-low-nibble-first",
+        "scale_layout": "e4m3-128x64-32x4x4",
+        "scale_block_size": str(_SCALE_BLOCK_SIZE),
+        "weight_multiplier": str(_WEIGHT_MULTIPLIER),
+    }
 
 
 @dataclass(frozen=True)
@@ -68,7 +101,9 @@ def _dequantize_matrix(packed: torch.Tensor, scales: torch.Tensor, weight_scale:
     from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
 
     linear = scales.permute(0, 3, 2, 1, 4).reshape(packed.shape[0], -1)
-    return dequantize_to_dtype(packed, linear, weight_scale, torch.bfloat16, block_size=16, swizzle=False)
+    return dequantize_to_dtype(
+        packed, linear, weight_scale, torch.bfloat16, block_size=_SCALE_BLOCK_SIZE, swizzle=False
+    )
 
 
 def _dequantize_pair(tensors: _Bank, weight_scale: torch.Tensor) -> _Bank:
@@ -111,6 +146,13 @@ def _offsets(path: Path) -> list[list[int]]:
             raise ValueError(f"Invalid MAGI-2 NVFP4 header size in {path}")
         header = json.loads(f.read(length))
         size = os.fstat(f.fileno()).st_size
+    metadata = header.get("__metadata__")
+    for key, expected in expert_metadata().items():
+        if not isinstance(metadata, dict) or metadata.get(key) != expected:
+            raise ValueError(
+                f"Incompatible MAGI-2 NVFP4 {key} in {path} (expected {expected!r}). "
+                "Repack the BF16 checkpoint with the current FlashInfer build."
+            )
     offsets = []
     ranges = []
     for pair in range(_PAIRS):
@@ -190,9 +232,11 @@ class NVFP4Stream:
     def __init__(self, config: StreamConfig, layers: tuple[int, ...], device: torch.device):
         self.config = config
         self.device = device
-        self.weight_scale = torch.full((), 1 / 1024, device=device, dtype=torch.float32) if config.w4a16 else None
         self.paths = [config.root / "experts" / f"layer-{i:02}.safetensors" for i in layers]
         self.offsets = [positions for path in self.paths for positions in _offsets(path)]
+        self.weight_scale = (
+            torch.full((), 1 / _WEIGHT_MULTIPLIER, device=device, dtype=torch.float32) if config.w4a16 else None
+        )
         self.gpu_limit = int(config.vram_gib * (1 << 30)) // _PAIR_BYTES
         self.ram_limit = int(config.ram_gib * (1 << 30)) // _PAIR_BYTES
         self.ram: dict[int, _Bank] = {}

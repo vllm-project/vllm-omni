@@ -7,13 +7,17 @@ Both cards use FlashInfer NVFP4 experts packed once from the original BF16 weigh
 
 | GPU | VRAM | Recommended host RAM | Storage during inference |
 | --- | ---: | ---: | --- |
-| RTX 5090 | 32 GB | 128 GiB | Fast local SSD for streaming |
+| RTX 5090 | 32 GB | 128 GiB | Fast local NVMe SSD for streaming |
 | RTX PRO 6000 Blackwell Server Edition | 96 GB | 320 GiB | All expert pairs fit in VRAM and RAM |
 
 - Use Linux and a [source build](MAGI-2-CUDA.md#install-from-source) of vLLM-Omni with `magi2_nvfp4_path` support.
   [Check FlashInfer](MAGI-2-CUDA.md#start-a-server) before packing. We used PyTorch 2.14.0+cu132, vLLM 0.36.0, FlashInfer 0.7.6.post1 and CuTe DSL 4.8.0.
 - Allow about 955 GiB for the [original checkpoint](README.md#prepare-the-checkpoint) and another 278 GiB on a local SSD for packed weights.
   On the 5090, keep Qwen on a filesystem that supports memory mapping.
+
+These RAM figures include the expert caches. With less RAM, lower `magi2_nvfp4_ram_gib`.
+Uncached pairs stream from SSD every step. The 5090 read 188.16 GiB in 78.57 s on step two,
+averaging 2.4 GiB/s over the whole step. The PRO 6000 needed no further expert reads after preload.
 
 ## Benchmarks
 
@@ -39,7 +43,7 @@ Both PRO 6000 runs used the same card and cache budgets.
 | [RTX PRO 6000](#rtx-pro-6000) | W4A4 | GPU resident | 27.1 / 217 GiB | ~7 min |
 
 The 5090 keeps BF16 activations for lower error and streams 223 of 288 expert pairs per step.
-SSD throughput affects latency. On the PRO 6000, all pairs fit in the caches. W4A4 took 12% less time than W4A16 on step two.
+On the PRO 6000, W4A4 took 12% less time than W4A16 on step two.
 
 With the model loaded, we estimate `text encoding + step 1 + 15 × step 2 + 25 s`.
 Separate Qwen runs took about 88 s on the 5090 and 17 s on the PRO 6000.
@@ -50,7 +54,8 @@ This excludes packing, startup and queueing. Full generation, HTTP serving and t
 
 ### Pack once
 
-[Download the components](README.md#prepare-the-checkpoint) and use the same FlashInfer build for packing and serving.
+[Download the components](README.md#prepare-the-checkpoint) and use the same FlashInfer version and Git commit for packing and serving.
+Choose a new or empty output directory. Repack older caches that lack versioned expert headers.
 Run only the server command for your GPU. Leave online quantization disabled.
 
 ```bash
@@ -107,7 +112,8 @@ Use the `id` in `t2va.job.json` to [poll and download the MP4](MAGI-2-requests.m
 
 The packer writes `dense/` and `experts/`. Keep both directories together.
 Serving also needs `text_encoder/`, `ear_vae/`, `turbo_vae/` and `vae/` under the model root.
-Only packing needs `base/`. Repack if the FlashInfer layout changes.
+Only packing needs `base/`. The packer stages both directories beside the destination and publishes them in one rename.
+Before staging any experts, the reader checks each shard's format, FlashInfer build, layout and scale metadata.
 
 Cache budgets round down to whole pairs of 864 MiB plus four bytes.
 Allow up to 6.75 GiB of pinned host buffers and 1.69 GiB of GPU staging buffers beyond the caches.
