@@ -3,6 +3,9 @@
 import asyncio
 import io
 import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -11,6 +14,20 @@ import pytest
 from examples.online_serving.cascaded_voice import client
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("as_module", [False, True], ids=["script", "module"])
+def test_client_help(as_module):
+    entry = ["-m", client.__name__] if as_module else [client.__file__]
+    result = subprocess.run(
+        [sys.executable, *entry, "--help"],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "--draft-after-ms" in result.stdout
 
 
 @pytest.mark.parametrize(
