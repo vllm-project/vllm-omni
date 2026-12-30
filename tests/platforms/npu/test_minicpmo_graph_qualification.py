@@ -302,6 +302,34 @@ def _make_fused_batch():
     return runner, descriptor, inputs, batch
 
 
+def test_a5_fused_batch_bounds_sampling_variants_and_reuses_hits(monkeypatch):
+    runner, descriptor, inputs, batch = _make_fused_batch()
+    runner._talker_fused_a5_disabled = False
+    runner._talker_fused_a5_verified = True
+    runner._talker_fused_a5_graphs = {}
+    runner._run_kstep_frames.return_value = "baseline"
+    packed = torch.zeros(talker_fused_batch.WIDTH, batch.num_reqs, 4, dtype=torch.long)
+    graph = Mock(metadata=runner.model_state.attn_metadata, packed=packed)
+    create_graph = Mock(return_value=graph)
+    monkeypatch.setattr(talker_fused_batch, "BatchedTalkerGraph", create_graph)
+    monkeypatch.setattr(talker_fused_batch, "commit_batch", Mock(return_value="fused"))
+    live = SimpleNamespace(sampler={})
+    monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=live))
+
+    def run(temperature):
+        live.sampler["params"] = (0, 0, 0, temperature, 0, 0, 0, 1.05)
+        return talker_fused_batch._run_a5_fused_step(runner, descriptor, inputs, batch, None)
+
+    limit = talker_fused_batch._A5_FUSED_GRAPH_LIMIT
+    for i in range(limit):
+        assert run(0.5 + i / 100) == "fused"
+    assert run(2.0) == "baseline"
+    assert run(0.5) == "fused"
+    assert len(runner._talker_fused_a5_graphs) == create_graph.call_count == limit
+    assert graph.graph.replay.call_count == limit + 1
+    runner._run_kstep_frames.assert_called_once()
+
+
 def test_fused_batch_noncontiguous_positions_preserve_cached_graph(monkeypatch):
     runner, descriptor, inputs, batch = _make_fused_batch()
     rows = batch.num_reqs

@@ -29,6 +29,7 @@ logger = init_logger(__name__)
 
 _A5_FUSED_ROW_BUCKETS = (8, 16, 32, 48, 64)
 _A5_FUSED_CAPACITIES = (512, 1024)
+_A5_FUSED_GRAPH_LIMIT = len(_A5_FUSED_ROW_BUCKETS) * len(_A5_FUSED_CAPACITIES)
 
 
 class BatchedTalkerGraph(CompactGraph):
@@ -316,7 +317,7 @@ def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     key = (graph_rows, capacity, temp, penalty)
     graphs = getattr(runner, "_talker_fused_a5_graphs", None)
     graph = graphs.get(key) if graphs is not None else None
-    if graphs is not None and key in graphs and graph is None:
+    if graphs is not None and graph is None and (key in graphs or len(graphs) >= _A5_FUSED_GRAPH_LIMIT):
         return baseline()
     if graph is not None and tuple(graph.metadata) != tuple(metadata):
         return baseline()
