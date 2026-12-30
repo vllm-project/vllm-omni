@@ -53,6 +53,12 @@ tokens per batch, without reducing the 40960-token context. With a
 sparse or separate prefill grid, a batch that would cross an alignment
 boundary falls back instead of adding more capture sizes. Dense shared
 grids keep the 8-token bucket only if truncation frees a capture slot.
+FULL uses the same token-keyed table for decode, even with separate
+decode request sizes. If any bucket fits the cap, larger buckets are
+removed for both paths. For example, a 512-token decode then runs eager.
+If every bucket exceeds 256, the runner warns, preserves the original
+table for decode and runs prefill eagerly.
+
 With `data_parallel_size > 1`, prefill bypasses replay because cross-rank
 padding can change the local shape. MRv2 requires
 `prefill_context_parallel_size=1` and rejects larger values at startup.

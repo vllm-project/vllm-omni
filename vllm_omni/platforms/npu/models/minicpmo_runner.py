@@ -105,7 +105,7 @@ def _install_talker_static_kernel_blacklist() -> None:
     logger.info(prefix)
 
 
-def _align_prefill_graphs(config: VllmConfig) -> frozenset[int]:
+def _align_prefill_graphs(config: VllmConfig) -> frozenset[int] | range:
     compilation = config.compilation_config
     if compilation.cudagraph_mode != CUDAGraphMode.FULL:
         return frozenset()
@@ -116,7 +116,13 @@ def _align_prefill_graphs(config: VllmConfig) -> frozenset[int]:
     coordinated = parallel.data_parallel_size > 1 or parallel.prefill_context_parallel_size > 1
     shared = sizes == compilation.cudagraph_capture_sizes
     buckets = {n for n in sizes if n <= _MAX_ALIGNED_PREFILL_TOKENS}
-    limit = max(buckets, default=0)
+    if not buckets:
+        logger.warning_once(
+            "No MiniCPM-o FULL bucket fits the %d-token prefill limit. Keeping decode graphs and using eager prefill.",
+            _MAX_ALIGNED_PREFILL_TOKENS,
+        )
+        return range(1, max(sizes) + 1)
+    limit = max(buckets)
     boundaries = range(16, limit + 1, 16)
     if shared and not coordinated and buckets.issuperset(range(8, limit + 1, 8)):
         keep_eight = len(buckets) < len(sizes)
@@ -140,7 +146,7 @@ def _align_prefill_graphs(config: VllmConfig) -> frozenset[int]:
 class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
     """Ascend Thinker and Talker execution policy."""
 
-    _eager_prefill_sizes: frozenset[int] = frozenset()
+    _eager_prefill_sizes: frozenset[int] | range = frozenset()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         cfg = kwargs.get("vllm_config") or (args[0] if args else None)

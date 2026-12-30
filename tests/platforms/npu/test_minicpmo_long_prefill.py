@@ -56,7 +56,14 @@ def test_coordinated_padding_bypasses_aligned_prefill(dp, pcp):
 
 @pytest.mark.parametrize(
     ("sizes", "decode_sizes"),
-    [([16, 48], None), ([16, 48], [8, 16, 32, 48]), ([16, 32, 48], None), ([1, 2, 4, *range(8, 257, 8)], None)],
+    [
+        ([16, 48], None),
+        ([16, 48], [8, 16, 32, 48]),
+        ([16, 32, 48], None),
+        ([1, 2, 4, *range(8, 257, 8)], None),
+        ([512, 1024], None),
+        ([512, 1024], [32, 64]),
+    ],
 )
 def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, sizes, decode_sizes):
     import torch
@@ -73,15 +80,16 @@ def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, si
     runner.decode_query_len = 16
     runner._visual_a16_prefill = False
     mode = minicpmo_runner.CUDAGraphMode.FULL
+    oversized = min(sizes) > 256
     config = SimpleNamespace(
         model_config=runner.model_config,
         parallel_config=runner.parallel_config,
-        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        scheduler_config=SimpleNamespace(max_num_seqs=64 if oversized else 16),
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
             prefill_cudagraph_capture_token_sizes=sizes,
             cudagraph_capture_sizes=decode_sizes or sizes,
-            decode_cudagraph_capture_request_sizes=[1, 3],
+            decode_cudagraph_capture_request_sizes=[32, 64] if oversized else [1, 3],
         ),
     )
     runner._eager_prefill_sizes = minicpmo_runner._align_prefill_graphs(config)
@@ -91,6 +99,14 @@ def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, si
     manager = runner.cudagraph_manager = cg.CudaGraphManager(config, torch.device("cpu"), mode, {16: 16})
     manager._graphs_captured = True
     assert len(manager._capture_descs[mode]) == len(sizes)
+    if oversized:
+        assert config.compilation_config.cudagraph_capture_sizes == (decode_sizes or sizes)
+        for n in (1, 256, 512, 1024):
+            assert runner._requires_eager_prefill(SimpleNamespace(has_prefill=True, num_tokens=n))
+        assert not runner._requires_eager_prefill(SimpleNamespace(has_prefill=False, num_tokens=512))
+        desc = manager.dispatch(32, 512, 16, 0)
+        assert desc.cg_mode == mode and desc.num_tokens == 512
+        return
     if dense:
         assert manager.dispatch(1, 8, None, 0).num_tokens == 15
         assert not runner._eager_prefill_sizes
