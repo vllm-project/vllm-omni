@@ -170,8 +170,22 @@ class Qwen2_5_OmniAdaLayerNormZero_Final(nn.Module):
 def _cache_bf16_weight(layer: nn.Module) -> None:
     """Cache a non-persistent BF16 copy of a CUDA FP32 projection weight."""
     weight = layer.weight
-    cached = weight.detach().bfloat16() if weight.is_cuda and weight.dtype == torch.float32 else None
-    layer.register_buffer("_dit_bf16_weight", cached, persistent=False)
+    cached = getattr(layer, "_dit_bf16_weight", None)
+    if not weight.is_cuda or weight.dtype != torch.float32:
+        layer.register_buffer("_dit_bf16_weight", None, persistent=False)
+        return
+    if (
+        cached is not None
+        and cached.device == weight.device
+        and cached.shape == weight.shape
+        and cached.dtype == torch.bfloat16
+        and (not cached.is_inference() or torch.is_inference_mode_enabled())
+    ):
+        cached.copy_(weight.detach())
+        return
+    layer.register_buffer("_dit_bf16_weight", None, persistent=False)
+    del cached
+    layer._dit_bf16_weight = weight.detach().bfloat16()
 
 
 def _project(layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -1293,7 +1307,6 @@ class Qwen2_5OmniToken2WavForConditionalGenerationVLLM(nn.Module, SupportsPP):
         self.invalidate_weight_caches()
         loader = _Vllm_AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        self.process_weights_after_loading()
         # Log load summary
         try:
             total_bytes = 0
