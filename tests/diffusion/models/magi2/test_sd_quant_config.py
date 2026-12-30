@@ -22,7 +22,7 @@ from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 from vllm_omni.platforms.npu.quant import mx_weight
 from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
 from vllm_omni.quantization import mxfp4_config, mxfp8_config
-from vllm_omni.quantization.factory import build_quant_config
+from vllm_omni.quantization.factory import build_quant_config, resolve_quant_config_from_disk
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -101,6 +101,16 @@ def test_resolve_serialized_preview(tmp_path, method):
     od.quantization_config = build_quant_config({"transformer": None, "default": "mxfp8"})
     with pytest.raises(ValueError, match="disabled"):
         pipeline._resolve_magi2_quant_config(od, tmp_path)
+
+
+@pytest.mark.parametrize("activation", ["fp4", "fp8"])
+def test_preview_mxfp4_auto_detection_matches_shared_resolver(tmp_path, activation):
+    disk = {"quant_method": "mxfp4", "act_quant": activation}
+    _write_config(tmp_path, disk)
+    with pytest.raises(TypeError, match="act_quant"):
+        resolve_quant_config_from_disk(None, disk)
+    with pytest.raises(TypeError, match="act_quant"):
+        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=None), tmp_path)
 
 
 def test_reject_w4a8_checkpoint(tmp_path):
