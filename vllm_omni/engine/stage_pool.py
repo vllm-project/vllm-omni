@@ -2058,7 +2058,7 @@ class StagePool:
                 async with self._watermark_lock:
                     self._discard_watermark_state(processed.reqs_to_abort)
 
-        if raw_outputs.scheduler_stats is not None:
+        if self.clients[replica_id] is client and raw_outputs.scheduler_stats is not None:
             processor.update_scheduler_stats(raw_outputs.scheduler_stats)
 
         if watermark_failed_request_ids:
