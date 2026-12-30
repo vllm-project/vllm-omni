@@ -2272,7 +2272,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         )
         if not self.od_config.streaming_output:
             raise ValueError("submit_interaction requires streaming_output=True")
-        if not self._supports_step_mode():
+        if not self._supports_step_mode() or self._prefers_request_streaming():
             raise ValueError("submit_interaction requires step execution support")
 
         state = self.state_cache.get(request_id)

@@ -45,7 +45,6 @@ import gc
 import hashlib
 import io
 import json
-import math
 import os
 import subprocess
 import threading
@@ -116,6 +115,16 @@ from .conditioning import (
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
 from .layers import enable_fp8_linear, enable_sm90_int8, validate_online_mxfp8
+from .stage_parallel import (
+    DEFAULT_STAGE_RANKS,
+    StageParallelLayout,
+    avatar_stage_transport,
+    group_rank,
+    init_stage_groups,
+    resolve_stage_layout,
+)
+from .stage_parallel import stage_portrait as _run_stage_portrait
+from .stage_parallel import stream_avatar_stages as _run_stream_avatar_stages
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -146,7 +155,7 @@ SAMPLES_PER_FRAME = AUDIO_SAMPLE_RATE // VIDEO_FPS
 MAX_REALTIME_FRAMES = 1441
 AR_ENGINE = "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
 AR_KV_BRANCH = "vidu"
-ASCEND_STAGE_RANKS = 4
+ASCEND_STAGE_RANKS = DEFAULT_STAGE_RANKS
 _RankZeroResult = TypeVar("_RankZeroResult")
 
 # Reading a request's media can fail on the client's side: unreadable files, or
@@ -352,6 +361,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     denoise_step_updates_state: ClassVar[bool] = True
     supports_request_cancellation: ClassVar[bool] = True
     ascend_avatar_stage_parallel: bool = False
+    stage_layout: StageParallelLayout | None = None
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
@@ -445,6 +455,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.avatar_backbone_group: dist.ProcessGroup | None = None
         self.avatar_refiner_group: dist.ProcessGroup | None = None
         self.avatar_transfer_group: dist.ProcessGroup | None = None
+        self.stage_layout: StageParallelLayout | None = None
         if self.ascend_avatar_stage_parallel and self.device.type != "npu":
             raise ValueError("Vidu S3 stage-parallel streaming requires an Ascend NPU")
         raw_dac_device = cfg.get("dac_device")
@@ -774,13 +785,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                         self.task,
                     )
             apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
-        if (
-            getattr(self, "ascend_avatar_stage_parallel", False)
-            and get_world_group().rank_in_group < ASCEND_STAGE_RANKS
-        ):
-            if self.avatar_refiner_group is None:
-                raise RuntimeError("Avatar decode requires the Refiner group")
-            codec.stage_decode_group = self.avatar_refiner_group
+        if getattr(self, "ascend_avatar_stage_parallel", False):
+            world_group = get_world_group()
+            if resolve_stage_layout(self, world_group).is_refiner(group_rank(world_group)):
+                if self.avatar_refiner_group is None:
+                    raise RuntimeError("Avatar decode requires the Refiner group")
+                codec.stage_decode_group = self.avatar_refiner_group
         return codec
 
     def load_backbone(self) -> nn.Module:
@@ -1225,170 +1235,32 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _stage_portrait(
         self, payload: dict, group: GroupCoordinator, w: int, h: int
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        reference = None
-        self.stage_reached = True
-
-        def encode() -> torch.Tensor:
-            nonlocal reference
-            portrait = payload.get("image", payload.get("image_path"))
-            try:
-                codec = self.stage_model("vae")
-            except OSError as exc:
-                raise RuntimeError("Could not load the Vidu S3 VAE checkpoint") from exc
-            try:
-                low, high = self.conditioning.get(
-                    "portrait",
-                    lambda: (payload["digests"]["portrait"], w, h),
-                    lambda: encode_portrait(codec, portrait, (w, h), self.device),
-                )
-            except OSError as exc:
-                raise OmniClientError("Could not read the Vidu S3 portrait") from exc
-            reference = high.contiguous()
-            return low.contiguous()
-
-        cond = run_on_rank_zero(group, encode, client_error=OmniClientError, tensor_payload=True, transport_guard=True)
-        if group.rank_in_group < ASCEND_STAGE_RANKS:
-            with avatar_stage_transport():
-                if group.rank_in_group != 0:
-                    reference = cond.new_empty((*cond.shape[:-2], 2 * cond.size(-2), 2 * cond.size(-1)))
-                assert reference is not None
-                dist.broadcast(reference, src=group.ranks[0], group=self.avatar_refiner_group)
-        return cond, reference
+        return _run_stage_portrait(
+            self,
+            payload,
+            group,
+            w,
+            h,
+            encode_portrait_fn=encode_portrait,
+            run_on_rank_zero_fn=run_on_rank_zero,
+        )
 
     def _init_avatar_groups(self, group: GroupCoordinator) -> None:
-        if self.avatar_transfer_group is not None:
-            return
-        refiner = group.ranks[:ASCEND_STAGE_RANKS]
-        backbone = group.ranks[ASCEND_STAGE_RANKS:]
-        backend = current_omni_platform.dist_backend
-        self.avatar_refiner_group = dist.new_group(refiner, backend=backend)
-        self.avatar_backbone_group = dist.new_group(backbone, backend=backend)
-        self.avatar_transfer_group = dist.new_group([refiner[0], backbone[0]], backend="gloo")
+        init_stage_groups(self, group)
 
     def stream_avatar_stages(self, payload: dict, group: GroupCoordinator) -> DiffusionOutput:
         """Overlap backbone window N+1 with refinement and decode of window N."""
-        source_rank = group.ranks[ASCEND_STAGE_RANKS]
-        output_rank = group.ranks[0]
-        is_backbone = group.rank_in_group >= ASCEND_STAGE_RANKS
-        rollout = self._prepare_rollout(payload, group)
-        emit = get_emit_chunk()
-        self.stage_reached = True
-        upscaler = None
-        status = torch.zeros((), dtype=torch.int32, device="cpu")
-        try:
-            with sync_stage_errors(
-                "Vidu S3 stage loading",
-                group.cpu_group,
-                status,
-                fatal_collective_error=DistributedExecutionError,
-            ):
-                if group.rank == output_rank and emit is None:
-                    raise RuntimeError("Vidu S3 requires a replying worker with request streaming")
-                if is_backbone:
-                    self.backbone = self.stage_model("backbone")
-                    if group.rank == source_rank:
-                        upscaler = self.resident_models.get("upscaler")
-                        if upscaler is None:
-                            from .dense_refiner import LatentUpscaler
-
-                            upscaler = LatentUpscaler.from_checkpoint(self.checkpoint.refiner, self.device)
-                            self.resident_models["upscaler"] = upscaler
-                else:
-                    self.refiner = self.stage_model("refiner")
-
-            total = (rollout.num_frames - 1) // (4 * BODY_FRAMES)
-            batch, channels, _, height, width = rollout.cond.shape
-            upscaled_shape = (batch, channels, BODY_FRAMES + 1, 2 * height, 2 * width)
-            wire_size = math.prod(upscaled_shape)
-            wire_device = wire_host = None
-            with sync_stage_errors(
-                "Vidu S3 latent receive buffers",
-                group.cpu_group,
-                status,
-                fatal_collective_error=DistributedExecutionError,
-            ):
-                if not is_backbone:
-                    self.vae = self.stage_model("vae")
-                    wire_device = torch.empty(wire_size, dtype=torch.float32, device=self.device)
-                if group.rank == output_rank:
-                    wire_host = torch.empty(wire_size, dtype=torch.float32, device="cpu")
-
-            upscaled = previous_lr = None
-            for index in range(total + 1):
-                try:
-                    check_request_cancellation()
-                except DiffusionRequestAbortedError:
-                    raise
-                except Exception as exc:
-                    raise DistributedExecutionError("Vidu S3 cancellation synchronization failed") from exc
-                transfer = None
-                with sync_stage_errors(
-                    "Vidu S3 window generation",
-                    group.cpu_group,
-                    status,
-                    fatal_collective_error=DistributedExecutionError,
-                ):
-                    if is_backbone and index < total:
-                        with avatar_stage_transport():
-                            next_latent = self._denoise_window(rollout, index)
-                        if upscaler is not None:
-                            lr = next_latent.float()
-                            window = lr if previous_lr is None else torch.cat((previous_lr, lr), dim=2)
-                            with torch.autocast(self.device.type, enabled=False):
-                                prepared = upscaler(window)
-                            previous_lr = lr[:, :, -1:].clone()
-                            transfer = prepared.flatten().to(device="cpu", dtype=torch.float32).contiguous()
-                    elif not is_backbone and index:
-                        if upscaled is None:
-                            raise RuntimeError("Vidu S3 refinement requires an upscaled backbone window")
-                        frame_start = rollout.emitted_frames
-                        frames = self._refine_window(
-                            rollout,
-                            None,
-                            index - 1,
-                            last=index == total,
-                            upscaled_latent=upscaled,
-                            transport_guard=True,
-                        )
-                        if group.rank == output_rank:
-                            assert emit is not None and rollout.soundtrack is not None
-                            audio_start = frame_start * SAMPLES_PER_FRAME
-                            audio_end = rollout.emitted_frames * SAMPLES_PER_FRAME
-                            audio = rollout.soundtrack[:, audio_start:audio_end].T.clone(
-                                memory_format=torch.contiguous_format
-                            )
-                            emit(
-                                DiffusionOutput(
-                                    output=(frames_to_rgb(frames[0]), audio, AUDIO_SAMPLE_RATE),
-                                    chunk_index=index - 1,
-                                    total_chunks=total,
-                                    finished=False,
-                                    video_output_index=0,
-                                )
-                            )
-                if index == total:
-                    break
-                with avatar_stage_transport():
-                    if group.rank == source_rank:
-                        assert transfer is not None
-                        dist.send(transfer, dst=output_rank, group=self.avatar_transfer_group)
-                    elif group.rank == output_rank:
-                        assert wire_host is not None and wire_device is not None
-                        dist.recv(wire_host, src=source_rank, group=self.avatar_transfer_group)
-                        wire_device.copy_(wire_host)
-                    if not is_backbone:
-                        assert wire_device is not None
-                        dist.broadcast(wire_device, src=output_rank, group=self.avatar_refiner_group)
-                        upscaled = wire_device.view(upscaled_shape)
-        finally:
-            if self.backbone is not None:
-                self.backbone.reset()
-            if self.refiner is not None:
-                self.refiner.reset()
-            if self.vae is not None:
-                self.vae.reset_causal_state()
-            self.backbone = self.refiner = self.vae = None
-        return DiffusionOutput(finished=True, chunk_index=total - 1, total_chunks=total)
+        return _run_stream_avatar_stages(
+            self,
+            payload,
+            group,
+            get_emit_chunk_fn=get_emit_chunk,
+            check_cancellation_fn=check_request_cancellation,
+            frames_to_rgb_fn=frames_to_rgb,
+            body_frames=BODY_FRAMES,
+            samples_per_frame=SAMPLES_PER_FRAME,
+            audio_sample_rate=AUDIO_SAMPLE_RATE,
+        )
 
     def run(self, payload: dict, group) -> tuple[bytes, int | None]:
         rollout = self._prepare_rollout(payload, group)
@@ -1688,15 +1560,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 # ---------------------------------------------------------------------------
 
 
-@contextmanager
-def avatar_stage_transport() -> Iterator[None]:
-    """Retire the worker group if another rank might be inside a stage collective."""
-    try:
-        yield
-    except Exception as exc:
-        raise DistributedExecutionError("Vidu S3 stage communication failed") from exc
-
-
 def validate_configuration(od_config: OmniDiffusionConfig, *, stage_parallel: bool = False) -> None:
     if od_config.dtype != torch.bfloat16:
         raise ValueError("Vidu S3 requires BF16")
@@ -1704,6 +1567,8 @@ def validate_configuration(od_config: OmniDiffusionConfig, *, stage_parallel: bo
         raise ValueError("Vidu S3 task_type must be 'avatar' or 'editing'")
     if stage_parallel:
         cfg = od_config.model_config or {}
+        if cfg.get("stage_residency") == "cpu_offload":
+            raise ValueError("Vidu S3 stage-parallel streaming does not support stage_residency='cpu_offload'")
         if (
             cfg.get("model_variant") != "avatar-mini"
             or cfg.get("keep_models_resident") is not True

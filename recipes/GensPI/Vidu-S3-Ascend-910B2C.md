@@ -79,7 +79,12 @@ For the official portrait, backbone preset `384` produces a 576 × 1024
 clip and `512` produces a 768 × 1376 clip. The deployment reserves 256 MiB for decoded
 media in flight. Admission checks the fixed budget for two in-flight windows
 (about 76 MiB at preset `512`, capped by the clip length).
-Adjust `default_sampling_params.streaming_max_output_bytes` in the deployment YAML to change the budget.
+Because request-mode streaming runs without playback feedback (`output_ack=False`),
+`default_sampling_params.streaming_max_output_bytes` bounds unread decoded chunks
+buffered inside the diffusion engine stream before handoff to the WebSocket encoder
+loop (aborting the request if exceeded), rather than downstream socket or client
+buffers after handoff. Adjust `default_sampling_params.streaming_max_output_bytes`
+in the deployment YAML to change this engine-side budget.
 Send `session.stop` to stop an active request.
 The workers check for cancellation before each window. For warm measurements,
 send one request before counting subsequent requests. Divide the wall time

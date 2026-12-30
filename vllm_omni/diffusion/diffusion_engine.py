@@ -2288,6 +2288,11 @@ class DiffusionEngine:
             if self._closed:
                 raise self._closed_error()
             if method == "submit_interaction":
+                if getattr(self, "execution_mode", None) == DiffusionExecutionMode.REQUEST_BATCH and not isinstance(
+                    getattr(self, "scheduler", None), StepScheduler
+                ):
+                    task.future.set_exception(ValueError("submit_interaction requires step execution"))
+                    return task
                 request_id = args[0] if args else (kwargs or {})["request_id"]
                 task.interaction_state = self.scheduler.get_request_state(request_id)
                 if task.interaction_state is None:

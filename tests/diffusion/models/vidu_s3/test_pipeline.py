@@ -1175,7 +1175,7 @@ def test_ascend_avatar_checks_in_flight_window_budget(tmp_path):
 
     sp.streaming_max_output_bytes = 256 * 1024**2
     assert build_payload(request, "avatar", stage_parallel=True)["resolution"] == "512"
-    stream = RequestStreamState(max_output_bytes=sp.streaming_max_output_bytes, output_ack=True)
+    stream = RequestStreamState(max_output_bytes=sp.streaming_max_output_bytes, output_ack=False)
     for index, frames in enumerate((13, 12, 12)):
         rgb = torch.empty(frames, 1376, 768, 3, device="meta", dtype=torch.uint8)
         audio = torch.empty(frames * pipeline_vidu_s3.SAMPLES_PER_FRAME, 2, device="meta", dtype=torch.float32)
@@ -1183,9 +1183,111 @@ def test_ascend_avatar_checks_in_flight_window_budget(tmp_path):
         action, _ = stream.accept_chunk("req", index, output, None, str(index))
         assert action == "emit"
     assert 64 * 1024**2 < stream.in_flight_bytes <= sp.streaming_max_output_bytes
+    for index in range(3):
+        stream.release_chunk(index)
+    assert stream.in_flight_bytes == 0
     sp.streaming_max_output_bytes = 64 * 1024**2
     with pytest.raises(OmniClientError, match="in-flight windows"):
         build_payload(request, "avatar", stage_parallel=True)
+
+
+def test_ascend_avatar_request_stream_slow_consumer_and_cancellation(od_config, monkeypatch):
+    from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, request_cancellation_scope
+    from vllm_omni.diffusion.request_streaming import RequestStreamState
+    from vllm_omni.platforms import current_omni_platform
+
+    pipeline, stages = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    pipeline.device = torch.device("cpu")
+    pipeline.avatar_transfer_group = object()
+    pipeline.avatar_refiner_group = object()
+    samples = pipeline_vidu_s3.SAMPLES_PER_FRAME
+    track = torch.zeros((2, 37 * samples), dtype=torch.float32)
+    rollout = SimpleNamespace(num_frames=37, emitted_frames=0, cond=torch.zeros(1, 2, 1, 2, 2), soundtrack=track)
+    single_window_bytes = 13 * 4 * 4 * 3 + 13 * samples * 2 * 4
+    stream = RequestStreamState(max_output_bytes=single_window_bytes + 1, output_ack=False)
+    signals = RequestCancellationRegistry()
+    observed_bytes: list[int] = []
+    buffered: list[int] = []
+
+    def slow_emit(output):
+        action, _ = stream.accept_chunk("slow-req", output.chunk_index, output, None, f"out-{output.chunk_index}")
+        observed_bytes.append(stream.in_flight_bytes)
+        if action == "emit":
+            buffered.append(output.chunk_index)
+        else:
+            assert action == "fail"
+            signals.cancel(["slow-req"])
+
+    def refine(state, latent, index, *, last, upscaled_latent, transport_guard=False):
+        del latent, last, upscaled_latent, transport_guard
+        count = 13 if index == 0 else 12
+        state.emitted_frames += count
+        return torch.zeros(1, 3, count, 4, 4)
+
+    monkeypatch.setattr(current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(pipeline, "_prepare_rollout", lambda payload, group: rollout)
+    monkeypatch.setattr(pipeline, "_refine_window", refine)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_emit_chunk", lambda: slow_emit)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "recv", lambda tensor, **kwargs: tensor.zero_())
+    monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
+    try:
+        token = signals.create("slow-req")
+        with request_cancellation_scope([token]):
+            with pytest.raises(pipeline_vidu_s3.DiffusionRequestAbortedError):
+                pipeline.stream_avatar_stages({}, _StageGroup())
+    finally:
+        signals.close()
+
+    assert buffered == [0]
+    assert observed_bytes[0] == single_window_bytes
+    assert stream.cancelled and stream.terminal_emitted
+    for chunk_index in buffered:
+        stream.release_chunk(chunk_index)
+    assert stream.in_flight_bytes == 0
+    assert pipeline.backbone is pipeline.refiner is pipeline.vae is None
+    assert len(stages) == 2 and all(stage.resets == 1 for stage in stages)
+
+
+def test_stage_parallel_layout_derives_roles_and_rejects_invalid_splits():
+    from dataclasses import FrozenInstanceError
+
+    from vllm_omni.diffusion.models.vidu_s3.stage_parallel import (
+        StageParallelLayout,
+        group_rank,
+        init_stage_groups,
+    )
+
+    eight = StageParallelLayout.from_world_ranks(range(8))
+    assert eight.refiner_ranks == (0, 1, 2, 3)
+    assert eight.backbone_ranks == (4, 5, 6, 7)
+    assert (eight.world_size, eight.refiner_size, eight.backbone_size) == (8, 4, 4)
+    assert (eight.output_rank, eight.source_rank, eight.transfer_ranks) == (0, 4, (0, 4))
+    assert eight.is_refiner(3) and not eight.is_backbone(3)
+    assert eight.is_backbone(4) and not eight.is_refiner(4)
+
+    four = StageParallelLayout.from_world_ranks([10, 11, 12, 13])
+    assert four.refiner_ranks == (10, 11) and four.backbone_ranks == (12, 13)
+    assert four.transfer_ranks == (10, 12)
+    assert group_rank(SimpleNamespace(rank_in_group=2, ranks=[10, 11, 12, 13])) == 12
+
+    with pytest.raises(FrozenInstanceError):
+        setattr(eight, "refiner_ranks", (0,))
+    with pytest.raises(ValueError, match="at least 2 ranks"):
+        StageParallelLayout.from_world_ranks([0])
+    with pytest.raises(ValueError, match="Invalid stage-parallel split"):
+        StageParallelLayout.from_world_ranks(range(4), refiner_size=4)
+    with pytest.raises(ValueError, match="unique and disjoint"):
+        StageParallelLayout(refiner_ranks=(0, 1), backbone_ranks=(1, 2))
+    with pytest.raises(ValueError, match="unique and disjoint"):
+        StageParallelLayout(refiner_ranks=(0, 0), backbone_ranks=(1, 2))
+
+    stub = SimpleNamespace(avatar_transfer_group=None, stage_layout=None)
+    world = SimpleNamespace(ranks=[0, 1, 2, 3])
+    with pytest.raises(ValueError, match="partition the world group ranks"):
+        init_stage_groups(stub, world, layout=four)
+    with pytest.raises(ValueError, match="output_rank must match rank 0"):
+        init_stage_groups(stub, world, layout=StageParallelLayout(refiner_ranks=(1, 0), backbone_ranks=(2, 3)))
 
 
 @pytest.mark.parametrize("degree, step_execution, resident", [(4, False, True), (8, True, True), (8, False, False)])
@@ -1195,6 +1297,19 @@ def test_ascend_avatar_rejects_incompatible_layout(tmp_path, degree, step_execut
     config.step_execution = step_execution
     config.streaming_output = True
     with pytest.raises(ValueError, match="stage-parallel streaming requires avatar-mini"):
+        validate_configuration(config, stage_parallel=True)
+
+
+def test_ascend_avatar_rejects_cpu_offload_stage_residency(tmp_path):
+    config = _config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=8))
+    config.model_config.update(
+        stage_parallel=True,
+        keep_models_resident=True,
+        stage_residency="cpu_offload",
+    )
+    config.step_execution = False
+    config.streaming_output = True
+    with pytest.raises(ValueError, match="stage_residency='cpu_offload'"):
         validate_configuration(config, stage_parallel=True)
 
 
@@ -2051,13 +2166,13 @@ def _run_ascend_avatar_ranks(rank, init_method):
         pipe.device = torch.device("cpu")
         pipe.task = "avatar"
         pipe.avatar_transfer_group = None
+        pipe.stage_layout = None
         pipe.vae = pipe.refiner = pipe.backbone = None
         pipe.keep_models_resident = True
         pipe.conditioning = pipeline_vidu_s3.ConditioningCache(0)
         pipe.resident_models = {}
         new_group = dist.new_group
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(pipeline_vidu_s3, "ASCEND_STAGE_RANKS", 2)
             patch.setattr(dist, "new_group", lambda ranks, backend: new_group(ranks, backend="gloo", timeout=timeout))
             patch.setattr(parallel_state, "get_world_group", lambda: group)
             patch.setattr(current_omni_platform, "synchronize", lambda: None)

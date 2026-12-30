@@ -1702,3 +1702,24 @@ def test_streaming_output_respects_prefers_request_streaming(
     assert od_config.step_execution is expected_step
     assert mode == (DiffusionExecutionMode.STEP_BATCH if expected_step else DiffusionExecutionMode.REQUEST_BATCH)
     assert warnings == []
+
+
+@pytest.mark.cpu
+def test_submit_interaction_rejected_in_request_execution_mode() -> None:
+    """Request-mode execution rejects mid-stream submit_interaction instead of queuing it."""
+    engine = object.__new__(DiffusionEngine)
+    engine._cv = threading.Condition()
+    engine._closed = False
+    engine.execution_mode = DiffusionExecutionMode.REQUEST_BATCH
+    engine._rpc_queue = queue.Queue()
+
+    task = engine._submit_rpc(
+        "submit_interaction",
+        5.0,
+        ("req-1", {"event_id": "evt-1", "event": {"prompt": "smile"}}),
+        None,
+        None,
+    )
+    with pytest.raises(ValueError, match="submit_interaction requires step execution"):
+        task.future.result(timeout=1.0)
+    assert engine._rpc_queue.empty()
