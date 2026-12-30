@@ -8,7 +8,9 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.distributed import utils
+from vllm_omni.diffusion.models.vidu_s3 import layers
 from vllm_omni.platforms.npu.models import vidu_s3
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -41,6 +43,17 @@ def test_independent_opt_in(setup_laser, refiner, backbone):
     for stage, enabled in (("refiner", refiner), ("backbone", backbone)):
         fallback.role = f"vidu_s3.{stage}"
         assert (vidu_s3.maybe_wrap_laser_attention(fallback, config) is not fallback) == enabled
+
+
+@pytest.mark.parametrize("npu", [True, False])
+def test_model_config_wiring(setup_laser, monkeypatch, npu):
+    fallback, config, _ = setup_laser
+    config.model_config["enable_refiner_laser_attention"] = True
+    monkeypatch.setattr(layers, "current_omni_platform", SimpleNamespace(is_npu=lambda: npu))
+    monkeypatch.setattr(layers, "Attention", Mock(return_value=fallback))
+    with set_current_diffusion_config(config):
+        layer = layers.build_vidu_attention(32, 128, role="vidu_s3.refiner")
+    assert (layer is not fallback) == npu
 
 
 def test_non_a2_keeps_both_roles(setup_laser, monkeypatch):

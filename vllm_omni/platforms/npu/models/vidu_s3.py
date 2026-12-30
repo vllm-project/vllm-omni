@@ -109,7 +109,6 @@ class _ViduLaserAttention(nn.Module):
         ):
             return self.fallback(q, k, v)
 
-        # MindIE-SD handles padding and converts V to FP16 internally.
         out = self.kernel(
             q.transpose(1, 2).contiguous(),
             k.transpose(1, 2).contiguous(),
