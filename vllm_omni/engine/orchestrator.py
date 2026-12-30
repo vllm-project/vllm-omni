@@ -1204,7 +1204,6 @@ class OrchestratorBase:
         ``_finish_raw_terminal_requests`` once routing is done.
         """
         pool = self.stage_pools[stage_id]
-        # A detach can clear the waiting gauge while output processing yields.
         source = pool.clients[replica_id] if self._prom_metrics is not None else None
         await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs)
         await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs)
@@ -1724,7 +1723,7 @@ class OrchestratorBase:
                         client = pool.clients[replica_id]
                         try:
                             output = pool.poll_diffusion_output(replica_id)
-                        except Exception as e:  # noqa: BLE001 - preserve the failing client for dispatch
+                        except Exception as e:  # noqa: BLE001
                             await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, client, e))
                             if not isinstance(e, EngineDeadError):
                                 return
@@ -1778,9 +1777,6 @@ class OrchestratorBase:
                     live.add(key)
                     existing = readers.get(key)
                     if existing is not None:
-                        # A finished reader has already queued its failure. Never
-                        # restart it for that client, but a replacement needs its
-                        # own reader even when the old task is already done.
                         if existing[1] is client:
                             continue
                         existing[0].cancel()
@@ -1866,8 +1862,6 @@ class OrchestratorBase:
                 # still waiting for dispatch rather than producer-side depth.
                 self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
 
-                # Membership can change while an event waits behind another
-                # request. A slot number alone does not identify its producer.
                 pool = self.stage_pools[stage_id]
                 if replica_id >= 0 and pool.clients[replica_id] is not source:
                     if kind == "error":
@@ -1933,7 +1927,6 @@ class OrchestratorBase:
                         replica_id,
                     )
                     raise
-                # Processing may itself have yielded to a detach and reattach.
                 if pool.clients[replica_id] is not source:
                     _reconcile_readers()
                     continue

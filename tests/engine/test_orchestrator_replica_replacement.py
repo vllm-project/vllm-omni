@@ -61,8 +61,6 @@ async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, e
             await asyncio.Event().wait()
         return batch
 
-    # The first read finishes in the reader task itself. In the error cases
-    # that task is already done by the time membership is reconciled.
     for client, read in ((old, read_old), (new, lambda: fresh)):
         batches = iter([read])
         client.get_diffusion_output_nowait.side_effect = lambda it=batches: next(it, lambda: None)()
