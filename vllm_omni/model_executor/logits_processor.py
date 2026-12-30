@@ -66,8 +66,12 @@ class NoRepeatNGramLogitsProcessor(LogitsProcessor):
             matches = torch.ones(len(candidates), dtype=torch.bool, device=logits.device)
             if n > 1:
                 matches = (candidates[:, :-1] == sequence[-(n - 1) :]).all(dim=-1)
-            banned = torch.zeros(logits.shape[-1], dtype=torch.uint8, device=logits.device)
-            banned.scatter_reduce_(0, candidates[:, -1].long(), matches.to(banned.dtype), reduce="amax")
+            banned = torch.zeros(logits.shape[-1], dtype=torch.bool, device=logits.device)
+            # ``scatter_reduce_(..., reduce="amax")`` has no CUDA kernel for
+            # bool tensors; setting the matched tail tokens is exactly the
+            # boolean-or that reduction computed (duplicate tail tokens are
+            # idempotent).
+            banned[candidates[matches, -1]] = True
             if whitelist:
                 allowed = [token for token in whitelist if 0 <= token < logits.shape[-1]]
                 banned[allowed] = 0
