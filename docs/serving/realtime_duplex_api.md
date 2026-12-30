@@ -957,6 +957,10 @@ two events the call is *pending*, and it settles exactly once:
 | `timed_out` | the deadline passed (only when `tool_result_timeout_s` is set) |
 | `cancelled` | the session's epoch advanced (an effective barge-in or `input.cancel`), or the client sent `function_call.cancel` |
 
+`output_index` on a call's events is its position in that response's final
+`output`: `0` when the call has its own response, otherwise `1` and up in
+publication order, after the assistant message at `0`.
+
 Admission is authoritative per session, and it is about the *call*, not about
 conversation history: only a call this session exposed can be answered, and only
 while it is still pending. A result for an unknown `call_id`, for a call the
@@ -1045,6 +1049,7 @@ It never contains client text.
 
 | Model | How the model sees it |
 | --- | --- |
+| AURA | A timeout, client failure or client cancellation fills the call's place in the batch with a notice. The notice does not start a response. |
 | Qwen3-Omni | As a tool message on the next prompt, for every reason except a suppressed repeat. A notice does not start a response by itself. |
 | Nemotron VoiceChat | On the function channel of the open request. After an epoch cancellation the model is told only if it repeats the call. |
 | JoyAI-VL-Interaction | As a delegated result on the next observation. After an epoch cancellation the question does not resurface, and the model is told only if it asks again. |
@@ -1070,18 +1075,19 @@ model sets them; a client only reads them.
 
 | Value | Meaning | Models |
 | --- | --- | --- |
-| `none` | The model has no tool support. Non-empty `tools` is refused with `tools_unsupported`. | MiniCPM-o, PersonaPlex, Aura |
-| `declared` | The client defines the tools. The model reads their name, description and parameters in its prompt and calls them by name. | Qwen3-Omni, Nemotron VoiceChat |
+| `none` | The model has no tool support. Non-empty `tools` is refused with `tools_unsupported`. | MiniCPM-o, PersonaPlex |
+| `declared` | The client defines the tools. The model reads their name, description and parameters in its prompt and calls them by name. | AURA, Qwen3-Omni, Nemotron VoiceChat |
 | `delegate_only` | The model has one built-in function, `delegate`, which hands a plain-language question to the application. Other tools are refused. | JoyAI-VL-Interaction, Realtime-Venus Omni |
 
 `function_call_output_continuation` values:
 
 | Value | What the client does after `function_call_output` | Models |
 | --- | --- | --- |
+| `client_response_create` | Return all successful results and wait for `duplex.function_call.settled` for each timeout, client failure or client cancellation. Once the current response has ended, send one bare `response.create` before the next user turn. | AURA |
 | `client_response_create` | Send `response.create`. The model is turn-based, and the result is used in the response that event opens. Without it, the result waits for the next user turn. | Qwen3-Omni |
 | `automatic` | No `response.create`. The result is fed into a later frame of the running request. Keep streaming input or silence for native model time. | Nemotron VoiceChat, Realtime-Venus Omni |
 | `next_observation` | Nothing more. The next camera commit carries the result. To have it spoken, send a short user turn such as "Answer now with the result you received." | JoyAI-VL-Interaction |
-| `none` | Not applicable: the model has no tool support. | MiniCPM-o, PersonaPlex, Aura |
+| `none` | Not applicable: the model has no tool support. | MiniCPM-o, PersonaPlex |
 
 Non-empty `tools` on a `none` model is refused with `tools_unsupported`.
 `tool_choice` other than `auto` is refused with `unsupported_tool_choice`, because
