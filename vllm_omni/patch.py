@@ -1110,3 +1110,13 @@ def _patch_fish_realtime_mtp_config_override() -> None:
 
 
 _patch_fish_realtime_mtp_config_override()
+
+
+def _patch_minicpmo_5_5_vllm_compat() -> None:
+    """Install lazy MiniCPM-o 5.5 vLLM 0.36.0 compatibility hook (no-op on vLLM >= 0.37.0)."""
+    from vllm_omni.utils.minicpmo5_5_compat import install_minicpmo5_5_vllm_patch
+
+    install_minicpmo5_5_vllm_patch()
+
+
+_patch_minicpmo_5_5_vllm_compat()
