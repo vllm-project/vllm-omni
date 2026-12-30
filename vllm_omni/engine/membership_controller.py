@@ -54,6 +54,7 @@ class MembershipController:
         self._attaching_remote_replicas: set[tuple[int, int]] = set()
         self._attached_remote_replicas: set[tuple[int, int]] = set()
         self._remote_replica_keys_by_input_addr: dict[str, tuple[int, int]] = {}
+        self._retiring: dict[tuple[int, int], asyncio.Event] = {}
         self._watch_generation = 0
         self._attach_start_generation: dict[tuple[int, int], int] = {}
         self._up_generation_by_input_addr: dict[tuple[int, str], int] = {}
@@ -88,12 +89,17 @@ class MembershipController:
 
         key = (stage_id, replica_id)
         if key in self._attached_remote_replicas:
-            logger.info(
-                "[MembershipController] ignoring register for attached replica stage=%d replica=%d",
-                stage_id,
-                replica_id,
-            )
-            return
+            pool = self._pool_for_stage_id(stage_id)
+            if pool is None or replica_id >= len(pool.clients) or pool.clients[replica_id] is not None:
+                logger.info(
+                    "[MembershipController] ignoring register for attached replica stage=%d replica=%d",
+                    stage_id,
+                    replica_id,
+                )
+                return
+            evicted_addr = pool._input_addr_for_replica(replica_id)
+            if evicted_addr is not None:
+                self._detach_replica(stage_id, evicted_addr)
         if key in self._attaching_remote_replicas:
             logger.info(
                 "[MembershipController] ignoring register while attach is in flight stage=%d replica=%d",
@@ -124,22 +130,34 @@ class MembershipController:
         effective_cleanup_callback = cleanup_callback if cleanup_callback is not None else self._cleanup_callback
         replica_id = pool.get_replica_id_by_addr(input_addr)
         client = pool.get_client_by_addr(input_addr)
-        affected = pool.invalidate_addr(input_addr)
-        self._detach_replica(stage_id, input_addr)
-        if client is not None and replica_id is not None and self._replica_removed_callback is not None:
-            # Ordering matters: a session owner closes the sessions pinned to this
-            # replica before the generic per-request cleanup runs, so the client
-            # observes a typed session close rather than an anonymous abort.
-            removed = self._replica_removed_callback(stage_id, replica_id)
-            if inspect.isawaitable(removed):
-                await removed
-        if affected and effective_cleanup_callback is not None:
-            await effective_cleanup_callback(affected)
-        if affected and effective_output_queue is not None:
-            for req_id in affected:
-                await effective_output_queue.put(
-                    ErrorMessage(error="stage replica disappeared", request_id=req_id, stage_id=stage_id)
-                )
+        if client is None or replica_id is None:
+            self._detach_replica(stage_id, input_addr)
+            return
+
+        key = (stage_id, replica_id)
+        retired = self._retiring[key] = asyncio.Event()
+        try:
+            affected = pool.release_replica_bindings(replica_id)
+            self._detach_replica(stage_id, input_addr)
+            if self._replica_removed_callback is not None:
+                removed = self._replica_removed_callback(stage_id, replica_id)
+                if inspect.isawaitable(removed):
+                    await removed
+            if affected and effective_cleanup_callback is not None:
+                await effective_cleanup_callback(affected)
+            if effective_output_queue is not None:
+                for req_id in affected:
+                    await effective_output_queue.put(
+                        ErrorMessage(error="stage replica disappeared", request_id=req_id, stage_id=stage_id)
+                    )
+        finally:
+            del self._retiring[key]
+            retired.set()
+
+    async def _unregister_observed(self, stage_id: int, addr: str, observed: StagePoolClient | None) -> None:
+        pool = self._pool_for_stage_id(stage_id)
+        if pool is not None and pool.get_client_by_addr(addr) is observed:
+            await self.handle_unregister(stage_id, addr)
 
     def shutdown(self) -> None:
         """Signal stop and close the hub."""
@@ -198,8 +216,15 @@ class MembershipController:
                 untracked_disappeared = (last_up - current) - attached
                 confirmed_attached_disappeared = self._observed_up_attached_addrs - current
                 for stage_id, addr in untracked_disappeared | confirmed_attached_disappeared:
+                    pool = self._pool_for_stage_id(stage_id)
+                    if pool is None:
+                        continue
+                    key = self._remote_replica_keys_by_input_addr.get(addr)
+                    if key is not None and key[0] == stage_id:
+                        self._attached_remote_replicas.discard(key)
+                        self._observed_up_attached_addrs.discard((stage_id, addr))
                     self._spawn_task(
-                        self.handle_unregister(stage_id, addr),
+                        self._unregister_observed(stage_id, addr, pool.get_client_by_addr(addr)),
                         label=f"unregister-s{stage_id}",
                     )
                 last_up = current
@@ -241,33 +266,36 @@ class MembershipController:
             logger.warning("[MembershipController] register: stage_id %d out of range", stage_id)
             return None
         client = await asyncio.to_thread(self._remote_replica_factory, stage_id, replica_id)
-        if self._shutdown_event.is_set():
-            try:
-                client.shutdown()
-            except Exception:
-                logger.exception(
-                    "[MembershipController] failed to shutdown late replica client stage=%d replica=%d",
-                    stage_id,
-                    replica_id,
-                )
-            return None
+        published = False
         try:
+            if self._shutdown_event.is_set():
+                return None
             input_addr = StagePool._client_input_addr(client)
             if input_addr is None:
                 raise RuntimeError(
                     f"remote replica factory for stage {stage_id} produced a client without input address"
                 )
+            retiring = self._retiring.get((stage_id, replica_id))
+            if retiring is not None:
+                await retiring.wait()
+            elif 0 <= replica_id < len(pool.clients) and pool.clients[replica_id] is not None:
+                old_addr = pool._input_addr_for_replica(replica_id)
+                if old_addr is not None:
+                    await self.handle_unregister(stage_id, old_addr)
+            if self._shutdown_event.is_set():
+                return None
             pool.add_client(input_addr, client, replica_id=replica_id)
-        except Exception:
-            try:
-                client.shutdown()
-            except Exception:
-                logger.exception(
-                    "[MembershipController] failed to shutdown rejected replica client stage=%d replica=%d",
-                    stage_id,
-                    replica_id,
-                )
-            raise
+            published = True
+        finally:
+            if not published:
+                try:
+                    client.shutdown()
+                except Exception:
+                    logger.exception(
+                        "[MembershipController] failed to shutdown unpublished client stage=%d replica=%d",
+                        stage_id,
+                        replica_id,
+                    )
         logger.info(
             "[MembershipController] attached remote replica stage=%d replica=%d addr=%s",
             stage_id,
@@ -285,7 +313,6 @@ class MembershipController:
         key = self._remote_replica_keys_by_input_addr.pop(input_addr, None)
         if key is not None:
             self._attached_remote_replicas.discard(key)
-            self._attaching_remote_replicas.discard(key)
             self._observed_up_attached_addrs.discard((stage_id, input_addr))
         pool = self._pool_for_stage_id(stage_id)
         if pool is None:

@@ -1014,14 +1014,14 @@ class StagePool:
         released_request_ids = list(dict.fromkeys(released_request_ids))
         for request_id in released_request_ids:
             self.release_binding(request_id)
-        # Sessions that lived here lost their history with the replica. Recording
-        # that lets a follow-up be told apart from a fresh start instead of
-        # silently continuing cold.
+        self._retire_replica_sessions(replica_id)
+        return released_request_ids
+
+    def _retire_replica_sessions(self, replica_id: int) -> None:
         for session_id, bound_replica_id in list(self._session_bindings.items()):
             if bound_replica_id == replica_id:
                 self._session_bindings.pop(session_id, None)
                 _remember_stale_session(self._stale_sessions, self._retired_sessions, session_id, bound_replica_id)
-        return released_request_ids
 
     def mark_replica_unavailable(self, replica_id: int) -> list[str]:
         """Evict a failed replica from admission and release its bindings."""
@@ -2550,5 +2550,6 @@ class StagePool:
         if not 0 <= replica_id < len(self.clients):
             raise ValueError(f"evict_replica: replica_id {replica_id} out of range (num_replicas={len(self.clients)})")
         self.shutdown_replica(replica_id)
+        self._retire_replica_sessions(replica_id)
         self.clients[replica_id] = None
         self._notify_membership_changed()
