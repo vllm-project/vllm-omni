@@ -96,7 +96,7 @@ class _ViduLaserAttention(nn.Module):
         if self.fallback.role == "vidu_s3.refiner":
             eligible = q.shape == k.shape and q.shape[1] >= 4000
         else:
-            eligible = q.shape[1] == 3096 and k.shape[1] in (10959, 14055, 17151, 20247, 23360)
+            eligible = 0 < q.shape[1] < k.shape[1]
         if (
             not eligible
             or q.shape[0] != 1

@@ -32,6 +32,7 @@ from .layers import (
     ViduS3BackboneBlock,
     build_vidu_attention,
     precompute_adaln,
+    select_vidu_video_attention,
     validate_online_mxfp8,
 )
 from .utils import (
@@ -917,6 +918,8 @@ class DenseAttention(nn.Module):
         self.local_heads = heads // (dist.get_world_size(cp_group) if cp_group is not None else 1)
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
         self._attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.backbone")
+        video_attention = select_vidu_video_attention(self._attention)
+        self._video_attention = None if video_attention is self._attention else video_attention
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = projections.linear("x_qkv", linear, hidden, 3 * hidden, dtype=dtype)
         if avatar:
@@ -1087,6 +1090,7 @@ class DenseAttention(nn.Module):
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
         identity = None if self.r_embed is None else self.r_embed.weight[0]
+        attend = self._video_attention or self._attention
         if prepared_kv is not None:
             k_slot = prepared_kv.key.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
             v_slot = prepared_kv.value.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
@@ -1106,7 +1110,7 @@ class DenseAttention(nn.Module):
             else:
                 v_slot.copy_(v)
                 current = None
-            out = self._attention(q[None], prepared_kv.key[None], prepared_kv.value[None])[0]
+            out = attend(q[None], prepared_kv.key[None], prepared_kv.value[None])[0]
             return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
         k, v = self.k_layernorm(k), v.contiguous()
         current = KV(k, v)
@@ -1130,7 +1134,7 @@ class DenseAttention(nn.Module):
             values.append(hv)
         keys.extend((k, conditions.audio.key, conditions.caption.key))
         values.extend((v, conditions.audio.value, conditions.caption.value))
-        out = self._attention(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
+        out = attend(q[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
         return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
 
     def prefill_editing(self, reference, caption, reference_rope, reference_segment):

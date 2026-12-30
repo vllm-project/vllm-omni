@@ -52,7 +52,7 @@ def test_model_config_wiring(setup_laser, monkeypatch, npu):
     monkeypatch.setattr(layers, "current_omni_platform", SimpleNamespace(is_npu=lambda: npu))
     monkeypatch.setattr(layers, "Attention", Mock(return_value=fallback))
     with set_current_diffusion_config(config):
-        layer = layers.build_vidu_attention(32, 128, role="vidu_s3.refiner")
+        layer = layers.select_vidu_video_attention(layers.build_vidu_attention(32, 128, role="vidu_s3.refiner"))
     assert (layer is not fallback) == npu
 
 
@@ -104,14 +104,14 @@ def test_preserve_default(setup_laser, monkeypatch, case):
     assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
 
 
-@pytest.mark.parametrize("kv", [10959, 14055, 17151, 20247, 23360, 16539])
+@pytest.mark.parametrize("kv", [4767, 7863, 10959, 14055, 17151, 20247, 23360, 16539, 8123])
 def test_stock_kernel_layout_and_fallback(setup_laser, kv):
     fallback, config, kernel = setup_laser
     stage = "refiner" if kv == 16539 else "backbone"
     fallback.role = f"vidu_s3.{stage}"
     config.model_config[f"enable_{stage}_laser_attention"] = True
     layer = vidu_s3.maybe_wrap_laser_attention(fallback, config)
-    tokens = kv if stage == "refiner" else 3096
+    tokens = kv if stage == "refiner" else (1728 if kv == 8123 else 3096)
     q = torch.empty(1, tokens, 32, 128, device="meta", dtype=torch.bfloat16)
     k = q.new_empty(1, kv, 32, 128)
     v = torch.empty_like(k)
@@ -124,7 +124,7 @@ def test_stock_kernel_layout_and_fallback(setup_laser, kv):
     assert kwargs == dict(
         head_first=True, scale=128**-0.5, opt_mode="manual", op_type="ascend_laser_attention", layout="BNSD"
     )
-    for inputs in ((q, k[:, :-1], v[:, :-1]), (q, k, v.half()), (q[:, :100], k[:, :100], v[:, :100])):
+    for inputs in ((q, k[:, :-1], v), (q, k, v.half()), (q[:, :100], k[:, :100], v[:, :100])):
         assert layer(*inputs) is fallback.return_value
         fallback.assert_called_with(*inputs)
     kernel.assert_called_once()

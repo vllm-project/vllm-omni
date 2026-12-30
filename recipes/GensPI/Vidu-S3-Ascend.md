@@ -154,8 +154,9 @@ model_config:
 
 Set either or both flags to `true` to use stock MindIE-SD LaserAttention
 on eligible BF16 calls. It converts V to FP16 internally. The refiner
-requires at least 4,000 tokens. The backbone targets 3,096 video queries
-with 10,959, 14,055, 17,151, 20,247 or 23,360 KV tokens. Other calls keep
+requires at least 4,000 tokens. The backbone accepts video windows with more
+KV tokens than queries, including different history lengths and resolutions.
+Caption, reference and audio calls keep
 the normal backend. Use the default attention configuration and leave
 `MINDIE_SD_FA_TYPE` unset. Keep conditioning on CPU or the same 910B.
 

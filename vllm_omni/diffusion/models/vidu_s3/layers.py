@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -62,9 +62,9 @@ def precompute_adaln(
     return precompute_device
 
 
-def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> nn.Module:
+def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attention:
     """Construct the shared diffusion Attention layer."""
-    attention = Attention(
+    return Attention(
         num_heads,
         head_dim,
         causal=False,
@@ -74,6 +74,10 @@ def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> nn.Modu
         role_category="self",
         skip_sequence_parallel=True,
     )
+
+
+def select_vidu_video_attention(attention: Attention) -> Callable[[Tensor, Tensor, Tensor], Tensor]:
+    """Select the video path separately from caption, reference and audio attention."""
     if current_omni_platform.is_npu():
         config = get_current_diffusion_config_or_none()
         if config is not None:
