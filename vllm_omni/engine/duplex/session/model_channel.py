@@ -85,6 +85,8 @@ from vllm_omni.protocol.duplex.action_records import ORIGIN_CLIENT, ORIGIN_ENGIN
 if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
+    from vllm_omni.engine.duplex.session.input_clock import StageProgress
+
 logger = init_logger(__name__)
 
 
@@ -1203,6 +1205,7 @@ class ModelChannel:
             expected_epoch=expected_epoch,
             model_turn_id=item.context.model_turn_id,
             projects_intermediate=item.stage_id < item.context.final_stage_id,
+            progress=item.progress,
         )
         if self._ctx.run.closing:
             return None
@@ -1274,6 +1277,7 @@ class ModelChannel:
         expected_epoch: int | None = None,
         model_turn_id: int | None = None,
         projects_intermediate: bool = False,
+        progress: StageProgress | None = None,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
@@ -1335,6 +1339,7 @@ class ModelChannel:
                 model_result,
                 expected_epoch=expected_epoch,
                 stage_turn_id=model_turn_id,
+                progress=progress,
             )
             emitted_response = emitted_response or did_emit
             close_reason = close_reason or close_reason_for_result
@@ -1658,6 +1663,7 @@ class ModelChannel:
         function_call: Mapping[str, object],
         *,
         data_plane_request_id: str | None,
+        progress: StageProgress | None,
     ) -> None:
         """Publish and free a non-resumable turn whose only output is a function call.
 
@@ -1677,7 +1683,11 @@ class ModelChannel:
             session.clear_request()
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
         await self._expose_function_call(
-            function_call, response_id=response_id, model_turn_id=model_turn_id, request_id=data_plane_request_id
+            function_call,
+            response_id=response_id,
+            model_turn_id=model_turn_id,
+            request_id=data_plane_request_id,
+            progress=progress,
         )
         if response_id is not None:
             self._out.emit(
@@ -1707,6 +1717,7 @@ class ModelChannel:
         response_id: str | None = None,
         model_turn_id: int | None = None,
         request_id: str | None = None,
+        progress: StageProgress | None = None,
     ) -> None:
         """Register a recognized call before publishing it.
 
@@ -1780,6 +1791,8 @@ class ModelChannel:
         if session.capabilities.supports_input_processing_ack and model_turn_id is not None:
             event["model_turn_id"] = model_turn_id
         self._out.emit(event)
+        if progress is not None:
+            progress.published_call_id = call_id
 
     async def _suppress_function_call(self, call_id: str, name: str, arguments: str, blocked_by: str) -> None:
         """Refuse a repeat without exposing or recording it.
@@ -1836,6 +1849,7 @@ class ModelChannel:
         expected_epoch: int | None = None,
         replaying_listen: bool = False,
         stage_turn_id: int | None = None,
+        progress: StageProgress | None = None,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1894,6 +1908,7 @@ class ModelChannel:
                     model_result,
                     function_call,
                     data_plane_request_id=request_id,
+                    progress=progress,
                 )
             else:
                 # A spoken prefix already owns this response. Publishing the
@@ -1904,6 +1919,7 @@ class ModelChannel:
                 await self._expose_function_call(
                     function_call,
                     request_id=request_id,
+                    progress=progress,
                     response_id=speech_response_id if isinstance(speech_response_id, str) else None,
                     model_turn_id=coerce_int(model_result.get("model_turn_id")),
                 )

@@ -3,7 +3,6 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -12,11 +11,13 @@ pytest.importorskip("vllm_ascend")
 
 import vllm.v1.worker.gpu.spec_decode.speculator  # noqa: F401
 import vllm_ascend.ops  # noqa: F401
-from vllm.config import CacheConfig, ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
+from vllm.config import set_current_vllm_config
+from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.worker import worker as ascend_worker
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.worker.v2 import attn_utils
 
 from tests.helpers.mark import hardware_marks
@@ -30,25 +31,25 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
 
 
 @pytest.fixture
-def config(monkeypatch):
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
-    monkeypatch.setattr(KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
-    return MagicMock(
-        spec=VllmConfig,
-        model_config=MagicMock(
-            spec=ModelConfig,
+def config():
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
             model_stage="llm",
             architectures=["MiniCPMO45OmniForConditionalGeneration"],
+            hf_config=SimpleNamespace(model_type="minicpmo"),
             hf_text_config=SimpleNamespace(model_type="qwen3"),
+            supports_kv_cache_grouping=False,
         ),
-        speculative_config=MagicMock(spec=SpeculativeConfig, method="dspark"),
+        speculative_config=SimpleNamespace(method="dspark"),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=MagicMock(
-            spec=CacheConfig,
+        cache_config=SimpleNamespace(
             cache_dtype="auto",
-            get_resolved_kv_cache_layout=lambda: SimpleNamespace(is_layer_compact=True, is_block_compact=True),
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+            prefix_cache_retention_interval=None,
         ),
-        parallel_config=MagicMock(spec=ParallelConfig, decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        additional_config={},
         kv_transfer_config=None,
     )
 
@@ -74,50 +75,27 @@ def test_budget_and_allocator_share_the_same_policy(config, specs, monkeypatch):
         "full": FullAttentionManager.layer_config(specs[0]),
         "window": MiniCPMO45DuplexWindowManager.layer_config(specs[1], sliding_window=specs[1].sliding_window),
     }
-    groups = [KVCacheGroup.from_layers({name: layer_config}) for name, layer_config in layer_configs.items()]
-    worker = ascend_worker.NPUWorker.__new__(ascend_worker.NPUWorker)
-    worker.vllm_config = config
-    worker.model_config = config.model_config
-    worker.use_v2_model_runner = True
-    worker.model_runner = SimpleNamespace(supports_standardized_shared_kv_backing=True)
-    worker.get_kv_cache_layer_configs = lambda: layer_configs
-    monkeypatch.setattr(ascend_worker, "get_kv_cache_groups", lambda *_: groups)
-    assert worker._scale_kv_cache_memory_for_multi_group(1024) == 512
     install_minicpmo_shared_kv(config)
     installed = attn_utils.can_share_full_and_sliding_kv_cache
     install_minicpmo_shared_kv(config)
     assert installed is attn_utils.can_share_full_and_sliding_kv_cache
     assert installed(config, iter(specs))
-    assert worker._scale_kv_cache_memory_for_multi_group(1024) == 1024
 
     blocks = 4
-    page_size = specs[0].page_size_bytes
-    cache = KVCacheConfig(
-        num_blocks=blocks,
-        kv_cache_groups=groups,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=blocks * page_size,
-                layers=[name],
-                layer_stride=blocks * page_size,
-                block_stride=page_size,
-                offset=0,
-            )
-            for name in ("full", "window")
-        ],
-    )
-    allocations = []
-
-    def allocate(size, alignment, device):
-        allocations.append(size)
-        return torch.zeros(size, dtype=torch.int8, device=device)
-
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    result = attn_utils._allocate_kv_cache(cache, {}, torch.device("cpu"))
-    assert allocations == [blocks * page_size]
+    with set_current_vllm_config(config):
+        builder = AscendKVCacheConfigBuilder()
+        groups = builder.get_kv_cache_groups(config, layer_configs, resolve_dcp_interleave=False)
+        assert len(groups) == 2
+        page_size = _pool_bytes_per_block_from_builder(builder, config, groups)
+        assert page_size == specs[0].page_size_bytes == specs[1].page_size_bytes
+        cache = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=blocks)
+        assert {tensor.size for tensor in cache.kv_cache_tensors} == {blocks * page_size}
+        result = attn_utils._allocate_kv_cache(cache, {}, torch.device("npu"))
     full_k, full_v = result["full"]
     window_k, window_v = result["window"]
+    assert full_k.untyped_storage().nbytes() == blocks * page_size
+    assert full_k.untyped_storage().data_ptr() == full_v.untyped_storage().data_ptr()
+    assert full_k.data_ptr() != full_v.data_ptr()
     assert full_k.data_ptr() == window_k.data_ptr()
     assert full_v.data_ptr() == window_v.data_ptr()
     assert full_k.is_contiguous() and full_v.is_contiguous()
@@ -128,6 +106,7 @@ def test_budget_and_allocator_share_the_same_policy(config, specs, monkeypatch):
     window_k[half_page : 2 * half_page].fill_(9)
     assert torch.all(full_k[:half_page] == 7)
     window_k[:half_page].fill_(3)
+    assert torch.all(full_k[:half_page] == 3)
     assert torch.all(window_k[half_page : 2 * half_page] == 9)
 
 

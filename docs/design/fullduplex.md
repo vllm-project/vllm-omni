@@ -1506,7 +1506,11 @@ for queue updates and the final validity check before delivery.
   its stable response ID. A response reserved during a resident interruption
   acquires its model turn when Stage0 confirms the interruption. A standalone tool
   call carries the same epoch and model turn ID on its response. Sage classifies
-  a delegate with an empty query as a listen. A turn that ends
+  a delegate with an empty query as a listen. For Sage delegate units, tool
+  admission records the published call ID on that output's queued progress.
+  Default-clock receipts carry the ID through the input-ordered drain.
+  Suppressed repeats keep their timing receipt without an ID. A call on
+  server-generated silence has no receipt. A turn that ends
   without output, including at the continuation limit, emits a terminal listen
   with the same epoch and turn ID. A later padding
   unit's listen can arrive while that response is still in the Talker.
@@ -1989,6 +1993,26 @@ INET listeners use the existing per-process `SO_REUSEPORT` path where available
 aware, so a locally full frontend can return `resource_exhausted` with
 `retryable: true` even when another has room. Clients reconnect with backoff;
 an established session never moves to another frontend.
+
+With `--duplex-capacity-routing`, the API process accepting a Realtime
+WebSocket waits for the initial settings before choosing an owner. It samples
+local capacity directly and asks peers over private Unix sockets. It caches
+reports briefly and subtracts its own pending opens when ranking owners.
+The owner's session manager and replica placement decide admission. The
+ingress tries other owners after an explicit capacity refusal, including
+owners whose report was full. If a frontend is full while a session is closing,
+a routed open gets an immediate refusal so it can try another owner. The
+closing session holds its slot until stage cleanup finishes. If the open reply
+never arrives, the ingress returns a retryable timeout and stops the
+attempt. The owner closes any session it opened. Trying another owner
+could create a duplicate session.
+
+On equal capacity, the accepting worker prefers itself. It runs the local
+handler directly on the client WebSocket. Only sessions owned by another
+worker relay frames over a private Unix socket. The owner inherits the
+client's trace. The client receives the owner's close code and reason.
+A close frame without a code maps to 1000. Losing the owner connection
+without a close frame after admission maps to 1011.
 
 When enabled, warmup runs against the local engine and owned groups rather than
 connecting through the public listener. PersonaPlex keeps its opt-in behavior:
@@ -3167,12 +3191,12 @@ The fast profiles change the synthesis configuration,
 so compare quality as well as latency before deploying them.
 
 The CUDA turn deployment targets high-concurrency verbatim speech.
-It needs two ~140 GB+ CUDA devices (to co-locate the BF16 Thinker at 0.65
-and Talker at 0.15 on GPU 0) and the NVIDIA MPS
-control daemon on the executable path. It relies on vLLM's breakable CUDA
-graph support (leave `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled). The Thinker verifies up to 15
-prompt n-gram tokens per step. The Talker shares its GPU. Two Code2Wav
-replicas share the other GPU and receive 50-code chunks, which can delay
+It needs two GPUs and the NVIDIA MPS control daemon on the executable path.
+The BF16 Thinker runs alone on GPU 0 with a memory budget of 0.93.
+The Talker (0.15) shares GPU 1 with two Code2Wav replicas (0.40 each).
+The Thinker relies on vLLM's breakable CUDA graphs (leave
+`VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled) and verifies up to 15
+prompt n-gram tokens per step. The replicas receive 50-code chunks, which can delay
 the first packet at low load. Reference-based routing preserves cache
 locality. Use the TTS template with greedy text decoding. The Talker
 samples separately at temperature 0.65. The batched vocoder uses FP16 Flow/HiFT
@@ -3288,12 +3312,15 @@ the next response.
 When the answer commits, including on playback acknowledgement, the Session
 attaches the calls and results to that answer's source. The snapshot keeps
 the original message indices and client-visible `session.history` unchanged.
-Qwen orders pairs by their prompt positions, keeping delivery order for
-ties. It replays them as `assistant.tool_calls` and `role=tool` after their
-originating messages within the turn. A result from an earlier turn stays
-with the answer that consumed it. When results trigger separate answers,
-each new batch follows the previously committed results, even if it came
-from an earlier question. Playback and compression preserve that order.
+Qwen replays pairs as `assistant.tool_calls` and `role=tool` after their
+originating messages within the turn. At each prompt position, responses
+appear in order of their first result. Calls of one response share one
+assistant message, followed by their results in delivery order, even if
+another response delivered a result in between. A result from an
+earlier turn stays with the answer that consumed it. When results
+trigger separate answers, each new batch follows the previously
+committed results, even if it came from an earlier question. Playback
+and compression preserve that order.
 Deleting the answer or originating item removes the corresponding steps
 and invalidates affected summaries.
 

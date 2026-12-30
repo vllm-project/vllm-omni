@@ -130,6 +130,22 @@ def test_extract_delegate_query_variants() -> None:
     assert extract_delegate_query("<|chunk_eos|></unit>") is None
 
 
+def test_extract_delegate_query_recovers_text_beside_an_oversized_integer() -> None:
+    assert extract_delegate_query('{"query":"check weather","id":' + "1" * 5000 + "}") == "check weather"
+
+
+def test_delegate_result_keeps_raw_arguments_starting_with_an_oversized_integer() -> None:
+    arguments = "1" * 5000 + " degrees"
+    payload = format_delegate_result_payload({"call_id": "call_1", "arguments": arguments, "output": "x"})
+    assert payload["query"] == arguments
+
+
+@pytest.mark.parametrize(("output", "content"), [(0, "0"), (False, "false"), (None, ""), ({"temp": 0}, '{"temp":0}')])
+def test_delegate_result_serializes_non_string_output(output: object, content: str) -> None:
+    payload = format_delegate_result_payload({"call_id": "call_1", "output": output})
+    assert payload["content"] == content
+
+
 def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     tok = _FakeSageTokenizer()
     payload = format_delegate_result_payload(
@@ -150,6 +166,62 @@ def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     # No injected special token ids inside the JSON body.
     assert 151748 not in ids[1:-1]
     assert 151645 not in ids[1:-1]
+
+
+@pytest.mark.parametrize(
+    ("output", "content"),
+    [
+        ('{"content":0,"unit":"C"}', '{"content":0,"unit":"C"}'),
+        ('{"content":"rows","query":"SELECT 1","task_id":"job-7"}', None),
+        ('{"content":"Timed out","status":"error"}', None),
+        ('{"event":"concert","seats":0}', None),
+        ('{"type":"reading","content":0}', None),
+        pytest.param('{"value":' + "1" * 5000 + "}", None, id="integer-beyond-the-python-digit-limit"),
+        ('{"content":0}', "0"),
+        ('{"content":false}', "false"),
+        ('{"content":null}', ""),
+        ('{"content":{"temp":0}}', '{"temp":0}'),
+        ('{"content":"Sunny"}', "Sunny"),
+        ('{"type":"delegate_result","content":0}', "0"),
+    ],
+)
+def test_tool_result_reaches_the_model_with_its_data_and_original_call(output: str, content: str | None) -> None:
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    tok = _FakeSageTokenizer()
+    plugin._tokenizers[""] = tok
+
+    updated = plugin.runtime_config_for_function_output(
+        DuplexSessionConfig(model="internlm/Sage-Interaction"),
+        {},
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": output},
+    )
+
+    (pending,) = updated[SAGE_PENDING_TOOL_RESULTS_KEY]
+    assert json.loads(tok.decode(pending["token_ids"]).removeprefix("tool\n")) == {
+        "type": "delegate_result",
+        "task_id": "call_1",
+        "status": "ok",
+        "query": "check weather",
+        "content": output if content is None else content,
+    }
+
+
+def test_delegate_envelope_keeps_the_original_call_identity() -> None:
+    envelope = {
+        "type": "delegate_result",
+        "task_id": "job-7",
+        "query": "from the backend",
+        "status": "error",
+        "content": "Timed out",
+        "event": "time_up",
+        "event_id": "evt_1",
+    }
+
+    payload = format_delegate_result_payload(
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": json.dumps(envelope)}
+    )
+
+    assert payload == {**envelope, "task_id": "call_1", "query": "check weather"}
 
 
 def test_capabilities_and_tool_validation() -> None:
@@ -417,6 +489,19 @@ async def test_committed_delegate_settles_its_own_model_turn(delegate_text: str,
         await close_harness(h)
 
 
+async def _deliver_delegate(h, tok: _FakeSageTokenizer, delegate_text: str):
+    from tests.engine.duplex.test_session_runner import listen_output
+
+    output = listen_output(h.stage0_request_id())
+    tokens = [151748, *tok.encode(delegate_text), 151718]
+    output.outputs[0].token_ids = tokens
+    output.outputs[0].stop_reason = 151718
+    output.multimodal_output = {"special_token_ids": {"delegate_token_id": 151748, "chunk_eos_token_id": 151718}}
+    return await h.deliver_and_settle(
+        output, stage_id=0, segment_finished=True, segment_token_ids=tokens[-1:], segment_output_metadata={}
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unit", ["vision", "audio"])
 @pytest.mark.parametrize(
@@ -429,7 +514,6 @@ async def test_delegate_unit_sends_its_receipt_after_the_call(unit: str, delegat
         append_audio,
         close_harness,
         commands,
-        listen_output,
         open_harness,
         types,
     )
@@ -448,24 +532,20 @@ async def test_delegate_unit_sends_its_receipt_after_the_call(unit: str, delegat
             append = append_audio()
             expected = {"audio_end_us": 1_000_000}
         await h.run(append)
-        output = listen_output(h.stage0_request_id())
-        tokens = [151748, *tok.encode(delegate_text), 151718]
-        output.outputs[0].token_ids = tokens
-        output.outputs[0].stop_reason = 151718
-        output.multimodal_output = {"special_token_ids": {"delegate_token_id": 151748, "chunk_eos_token_id": 151718}}
-        events = await h.deliver_and_settle(
-            output, stage_id=0, segment_finished=True, segment_token_ids=tokens[-1:], segment_output_metadata={}
-        )
+        events = await _deliver_delegate(h, tok, delegate_text)
 
         receipts = [event.to_realtime() for event in events if event.type == "input_audio_buffer.unit_done"]
         assert len(receipts) == 1
         receipts[0].pop("event_id")
-        assert receipts[0] == {"type": "input_audio_buffer.unit_done", "decision": decision, **expected}
         order = types(events)
         if decision == "delegate":
+            call = events[order.index("response.output_item.done")].to_realtime()["item"]
+            expected["call_id"] = call["call_id"]
+            assert order.index("response.function_call_arguments.done") < order.index("response.done")
             assert order.index("response.done") < order.index("input_audio_buffer.unit_done")
         else:
             assert "response.created" not in order
+        assert receipts[0] == {"type": "input_audio_buffer.unit_done", "decision": decision, **expected}
     finally:
         await close_harness(h)
 
@@ -473,26 +553,17 @@ async def test_delegate_unit_sends_its_receipt_after_the_call(unit: str, delegat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("extra_body", [{"unit_receipts": True}, {"clock": "input"}], ids=["receipts", "input-clock"])
 async def test_a_suppressed_repeat_is_still_a_delegate_unit(extra_body: dict[str, object]) -> None:
-    from tests.engine.duplex.test_session_runner import append_audio, close_harness, listen_output, open_harness
+    from tests.engine.duplex.test_session_runner import append_audio, close_harness, open_harness
 
     plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
     tok = _FakeSageTokenizer()
     plugin._tokenizers["/fake/sage"] = tok
     h = await open_harness(plugin=plugin, stage_count=3, extra_body=extra_body)
-    tokens = [151748, *tok.encode('{"query":"click the blue button"}'), 151718]
     calls, decisions = [], []
     try:
         for _ in range(2):
             await h.run(append_audio())
-            output = listen_output(h.stage0_request_id())
-            output.outputs[0].token_ids = tokens
-            output.outputs[0].stop_reason = 151718
-            output.multimodal_output = {
-                "special_token_ids": {"delegate_token_id": 151748, "chunk_eos_token_id": 151718}
-            }
-            events = await h.deliver_and_settle(
-                output, stage_id=0, segment_finished=True, segment_token_ids=tokens[-1:], segment_output_metadata={}
-            )
+            events = await _deliver_delegate(h, tok, '{"query":"click the blue button"}')
             sent = [event.to_realtime() for event in events]
             calls.append(sum(event["type"] == "response.function_call_arguments.done" for event in sent))
             decisions += [event["decision"] for event in sent if event["type"] == "input_audio_buffer.unit_done"]
@@ -501,6 +572,69 @@ async def test_a_suppressed_repeat_is_still_a_delegate_unit(extra_body: dict[str
         await close_harness(h)
     assert calls == [1, 0]
     assert decisions == ["delegate", "delegate"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_flush", [False, True], ids=["silence-then-repeat", "held-speech"])
+async def test_delegate_receipts_identify_only_their_own_published_call(hold_flush: bool) -> None:
+    from tests.engine.duplex.test_minicpmo_input_clock import _speak_segment_end
+    from tests.engine.duplex.test_session_runner import (
+        _is_silence_unit,
+        append_audio,
+        close_harness,
+        commands,
+        open_harness,
+        tts_output,
+        types,
+    )
+
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    tok = _FakeSageTokenizer()
+    plugin._tokenizers["/fake/sage"] = tok
+    h = await open_harness(plugin=plugin, stage_count=3, extra_body={"unit_receipts": True})
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True)
+        talker = SimpleNamespace(request_id=request_id, finished=False, outputs=[], multimodal_output={})
+        h.deliver(talker, stage_id=1, segment_finished=True)
+        flush = tts_output(request_id, samples=24000, text="hi", tts_is_last_chunk=True, finished=True)
+        if not hold_flush:
+            await h.deliver_and_settle(flush, stage_id=2)
+            assert _is_silence_unit(h.port.submissions[-1])
+
+        for frame in ("cam1", "cam2") if hold_flush else ("cam1",):
+            await h.run(
+                commands.AppendAudio(event_id=frame, format="pcm_f32le", sample_rate_hz=16000, video_frames=(frame,))
+            )
+        events = await _deliver_delegate(h, tok, '{"query":"click(20, 30)"}')
+        assert "input_audio_buffer.unit_done" not in types(events)
+        query = "click(40, 50)" if hold_flush else "click(20, 30)"
+        events += await _deliver_delegate(h, tok, json.dumps({"query": query}))
+        if hold_flush:
+            assert "input_audio_buffer.unit_done" not in types(events)
+            events += await h.deliver_and_settle(flush, stage_id=2)
+        else:
+            assert "duplex.function_call.suppressed" in types(events)
+
+        sent = [event.to_realtime() for event in events]
+        ids = [
+            e["item"]["call_id"]
+            for e in sent
+            if e["type"] == "response.output_item.done" and e["item"]["type"] == "function_call"
+        ]
+        receipts = [e for e in sent if e["type"] == "input_audio_buffer.unit_done"]
+        if hold_flush:
+            assert len(set(ids)) == len(ids) == 2
+            assert [e["decision"] for e in receipts] == ["speak", "delegate", "delegate"]
+            assert "call_id" not in receipts[0]
+            assert [(e["request_event_id"], e["call_id"]) for e in receipts[1:]] == [("cam1", ids[0]), ("cam2", ids[1])]
+        else:
+            assert len(ids) == len(receipts) == 1
+            assert receipts[0]["decision"] == "delegate" and receipts[0]["request_event_id"] == "cam1"
+            assert "call_id" not in receipts[0]
+    finally:
+        await close_harness(h)
 
 
 def test_stage0_prefill_wraps_audio_markers_and_prepends_tool_tokens() -> None:
