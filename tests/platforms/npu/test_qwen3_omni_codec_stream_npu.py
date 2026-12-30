@@ -194,14 +194,14 @@ def test_codec_stream_npu_warmup_captures_graphs_and_zeros_tables(monkeypatch, n
     fake_npu = npu_warmup_env.npu
     stream = CodecStream(capacity=4, first=4, steady=5)
     decode_calls: list[tuple[bool, int, int]] = []
-    history_ref: list[torch.Tensor] = []
+    history_ref: list[tuple[torch.Tensor, int]] = []
 
     def fake_decode(_model, codes, slots, starts, cold):
         del slots, starts
         decode_calls.append((cold, codes.shape[0], codes.shape[-1]))
         table = stream._table("history", codes.float(), (2, 3))
         if not history_ref:
-            history_ref.append(table)
+            history_ref.append((table, table.data_ptr()))
         table.fill_(7.0)
         return codes.float()
 
@@ -218,8 +218,9 @@ def test_codec_stream_npu_warmup_captures_graphs_and_zeros_tables(monkeypatch, n
     assert fake_npu.sync_calls == 8
     assert fake_npu.empty_cache_calls == 1
     assert fake_npu.device_contexts == [npu_warmup_env.model.code_offset.device]
-    assert stream.tables["history"] is history_ref[0]
-    assert stream.tables["history"].data_ptr() == history_ref[0].data_ptr()
+    expected_table, expected_ptr = history_ref[0]
+    assert stream.tables["history"] is expected_table
+    assert stream.tables["history"].data_ptr() == expected_ptr
     assert torch.equal(stream.tables["history"], torch.zeros_like(stream.tables["history"]))
 
 
@@ -463,57 +464,17 @@ def test_codec_stream_run_uses_pinned_non_blocking_staging(monkeypatch, device_t
 @pytest.mark.core_model
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    ("extra", "async_chunk", "enforce_eager", "expect_stream"),
+    ("ramp", "async_chunk", "enforce_eager", "expect_stream"),
     [
-        (
-            {
-                "codec_state_slots": 4,
-                "initial_codec_chunk_frames": 4,
-                "codec_chunk_frames": 25,
-                "codec_chunk_ramp": None,
-            },
-            True,
-            False,
-            True,
-        ),
-        (
-            {
-                "codec_state_slots": 4,
-                "initial_codec_chunk_frames": 4,
-                "codec_chunk_frames": 25,
-                "codec_chunk_ramp": [1, 25],
-            },
-            True,
-            False,
-            False,
-        ),
-        (
-            {
-                "codec_state_slots": 4,
-                "initial_codec_chunk_frames": 4,
-                "codec_chunk_frames": 25,
-                "codec_chunk_ramp": None,
-            },
-            True,
-            True,
-            False,
-        ),
-        (
-            {
-                "codec_state_slots": 4,
-                "initial_codec_chunk_frames": 4,
-                "codec_chunk_frames": 25,
-                "codec_chunk_ramp": None,
-            },
-            False,
-            False,
-            False,
-        ),
+        (None, True, False, True),
+        ([1, 25], True, False, False),
+        (None, True, True, False),
+        (None, False, False, False),
     ],
     ids=["npu-optin", "npu-ramp", "npu-eager", "npu-sync"],
 )
 def test_qwen3_omni_init_enables_codec_stream_on_npu_when_opted_in(
-    monkeypatch, extra, async_chunk, enforce_eager, expect_stream
+    monkeypatch, ramp, async_chunk, enforce_eager, expect_stream
 ):
     from vllm_omni.model_executor.models.qwen3_omni import qwen3_omni
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
@@ -522,6 +483,12 @@ def test_qwen3_omni_init_enables_codec_stream_on_npu_when_opted_in(
     monkeypatch.setattr(qwen3_omni.current_omni_platform, "is_npu", lambda: True)
     monkeypatch.setattr(qwen3_omni.current_omni_platform, "is_cuda", lambda: False)
 
+    extra: dict[str, object] = {
+        "codec_state_slots": 4,
+        "initial_codec_chunk_frames": 4,
+        "codec_chunk_frames": 25,
+        "codec_chunk_ramp": ramp,
+    }
     config = _make_vllm_config(
         hf_config=Qwen3OmniMoeConfig(),
         async_chunk=async_chunk,
