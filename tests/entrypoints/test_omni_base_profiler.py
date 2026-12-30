@@ -39,7 +39,7 @@ class TestOmniBaseProfiler:
         mocker.patch.object(OmniBase, "_create_engine", return_value=mock_engine)
         mocker.patch(
             "vllm_omni.entrypoints.omni_base.omni_snapshot_download",
-            side_effect=lambda model, *, revision=None: model,
+            side_effect=lambda model, *, revision=None: (model, None),
         )
         mocker.patch("vllm_omni.entrypoints.omni_base.weakref.finalize")
 
@@ -66,7 +66,7 @@ class TestOmniBaseProfiler:
         mocker.patch.object(OmniBase, "_create_engine", return_value=mock_engine)
         mocker.patch(
             "vllm_omni.entrypoints.omni_base.omni_snapshot_download",
-            side_effect=lambda model, *, revision=None: model,
+            side_effect=lambda model, *, revision=None: (model, None),
         )
         mocker.patch("vllm_omni.entrypoints.omni_base.weakref.finalize")
 

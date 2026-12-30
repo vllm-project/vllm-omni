@@ -1526,6 +1526,7 @@ def _build_multi_api_stage_runtime(args: TrackingNamespace, num_api_servers: int
         deploy_config_path=config_inputs.deploy_config_path,
         stage_overrides=config_inputs.stage_overrides,
         strategy_config_path=config_inputs.strategy_config_path,
+        verified_snapshot=config_inputs.verified_snapshot,
     )
 
     config_path = resolved.config_path
@@ -1570,6 +1571,7 @@ def _build_multi_api_stage_runtime(args: TrackingNamespace, num_api_servers: int
         async_chunk=async_chunk,
         tokenizer=getattr(args, "tokenizer", None),
         log_stats=not bool(getattr(args, "disable_log_stats", False)),
+        verified_snapshot=config_inputs.verified_snapshot,
     )
 
 

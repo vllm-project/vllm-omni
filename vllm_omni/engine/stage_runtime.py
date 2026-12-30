@@ -86,6 +86,7 @@ from vllm_omni.entrypoints.stage_utils import resolve_stage_physical_devices
 from vllm_omni.entrypoints.utils import inject_omni_kv_config
 from vllm_omni.outputs.output_metadata import FinalOutputModalityType
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
 logger = init_logger(__name__)
 
@@ -215,9 +216,11 @@ class StageRuntime:
         log_stats: bool = False,
         client_config: OmniClientConfig | None = None,
         watermark_config: WatermarkConfig | None = None,
+        verified_snapshot: VerifiedSnapshot | None = None,
     ) -> None:
         self._stage_configs = stage_configs
         self._model = model
+        self._verified_snapshot = verified_snapshot
         self._config_path = config_path
         self._stage_init_timeout = stage_init_timeout
         # Set by shutdown()/cancel_initialization(): stop launching further replicas.
@@ -1021,6 +1024,7 @@ class StageRuntime:
                     local_replica_count=(
                         local_replica_counts.get(stage_idx, num_replicas) if local_replica_counts is not None else None
                     ),
+                    verified_snapshot=self._verified_snapshot,
                 )
 
             for replica_id in range(num_replicas):
@@ -1703,6 +1707,7 @@ class DistStageRuntime(StageRuntime):
         omni_lb_policy: str = "random",
         request_queue: janus.Queue[EngineQueueMessage] | None = None,
         parallel_stage_init: bool = False,
+        verified_snapshot: VerifiedSnapshot | None = None,
     ) -> None:
         super().__init__(
             stage_configs=stage_configs,
@@ -1714,6 +1719,7 @@ class DistStageRuntime(StageRuntime):
             parallel_stage_init=parallel_stage_init,
             log_stats=log_stats,
             watermark_config=watermark_config,
+            verified_snapshot=verified_snapshot,
         )
         self._single_stage_id_filter = single_stage_id_filter
         self._omni_master_address = omni_master_address
@@ -2098,6 +2104,7 @@ def create_stage_runtime(
     log_stats: bool = False,
     client_config: OmniClientConfig | None = None,
     watermark_config: WatermarkConfig | None = None,
+    verified_snapshot: VerifiedSnapshot | None = None,
 ) -> StageRuntime:
     """Factory: select StageRuntime or DistStageRuntime."""
     if single_stage_mode:
@@ -2120,6 +2127,7 @@ def create_stage_runtime(
             omni_heartbeat_timeout=omni_heartbeat_timeout,
             omni_lb_policy=omni_lb_policy,
             request_queue=request_queue,
+            verified_snapshot=verified_snapshot,
         )
     return StageRuntime(
         stage_configs=stage_configs,
@@ -2132,4 +2140,5 @@ def create_stage_runtime(
         log_stats=log_stats,
         client_config=client_config,
         watermark_config=watermark_config,
+        verified_snapshot=verified_snapshot,
     )

@@ -70,6 +70,7 @@ from vllm_omni.inputs.data import OmniSamplingParams
 from vllm_omni.inputs.preprocess import build_omni_renderer
 from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.outputs.output_metadata import FinalOutputModalityType
+from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
 logger = init_logger(__name__)
 
@@ -118,6 +119,7 @@ def load_and_resolve_stage_configs(
     deploy_config_path: str | None,
     stage_overrides: Mapping[str, Mapping[str, Any]] | None,
     strategy_config_path: str | None,
+    verified_snapshot: VerifiedSnapshot | None = None,
 ) -> OmniConfigResolution:
     """Compatibility seam delegating to the single config resolver."""
     return resolve_omni_config(
@@ -127,6 +129,7 @@ def load_and_resolve_stage_configs(
         deploy_config_path=deploy_config_path,
         stage_overrides=stage_overrides,
         strategy_config_path=strategy_config_path,
+        verified_snapshot=verified_snapshot,
     )
 
 
@@ -158,6 +161,7 @@ class OmniEngineBase:
     _prom_metrics: Any = None
     _enable_orch_monitor: bool = False
     _client_config: OmniClientConfig | None = None
+    _verified_snapshot: VerifiedSnapshot | None = None
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
@@ -177,12 +181,14 @@ class OmniEngineBase:
         trust_remote_code: bool | None = None,
         client_config: OmniClientConfig | None = None,
         otlp_traces_endpoint: str | None = None,
+        verified_snapshot: VerifiedSnapshot | None = None,
         **kwargs: Any,
     ) -> None:
         from vllm_omni.tracing import create_tracer_provider
 
         self.model = model
         self.tokenizer = tokenizer
+        self._verified_snapshot = verified_snapshot
         # Cached by get_diffusion_od_config().
         self._diffusion_od_config_view: Any = None
         startup_timeout = int(init_timeout)
@@ -263,6 +269,7 @@ class OmniEngineBase:
             trust_remote_code=bool(trust_remote_code),
             deploy_config_path=deploy_config_path,
             revision=kwargs.get("revision"),
+            verified_snapshot=verified_snapshot,
         )
         self.pipeline_config = pipeline_config
         self.endpoint_restrictions = pipeline_config.endpoint_restrictions if pipeline_config is not None else ()
@@ -480,6 +487,7 @@ class OmniEngineBase:
             log_stats=self._log_stats,
             client_config=self._client_config,
             watermark_config=self._watermark_config,
+            verified_snapshot=self._verified_snapshot,
         )
         if self._weight_sharing_config is None:
             self._runtime.initialize()
@@ -785,6 +793,7 @@ class OmniEngineBase:
                 deploy_config_path=deploy_config_path,
                 stage_overrides=stage_overrides,
                 strategy_config_path=strategy_config_path,
+                verified_snapshot=self._verified_snapshot,
             ),
         )
         if isinstance(resolution, OmniConfigResolution):

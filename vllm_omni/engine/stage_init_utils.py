@@ -66,7 +66,7 @@ from vllm_omni.inputs.preprocess import build_omni_renderer, omni_renderer_cls
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization.inc_config import OmniINCConfig
-from vllm_omni.transformers_utils.repo_utils import get_verified_snapshot, hf_api
+from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot, hf_api
 from vllm_omni.watermarking.utils import to_vllm_watermark_config
 
 logger = init_logger(__name__)
@@ -1627,7 +1627,9 @@ def _stage_overrides_hub_env(stage_config: Any) -> bool:
     return any(key in stage_env and str(stage_env[key]) != os.environ.get(key) for key in _STAGE_HUB_ENV_KEYS)
 
 
-def _use_verified_snapshot(engine_args_dict: dict[str, Any], stage_config: Any) -> None:
+def _use_verified_snapshot(
+    engine_args_dict: dict[str, Any], stage_config: Any, verified_snapshot: VerifiedSnapshot | None
+) -> None:
     """Point a stage at the snapshot the startup Hub check already downloaded.
 
     ``omni_snapshot_download`` checks a Hub repo ID once and downloads its whole
@@ -1639,14 +1641,14 @@ def _use_verified_snapshot(engine_args_dict: dict[str, Any], stage_config: Any) 
     ``code_revision`` or hub environment keep resolving the repo ID themselves.
     """
     model = engine_args_dict.get("model")
-    if not isinstance(model, str) or engine_args_dict.get("download_dir") is not None:
+    if verified_snapshot is None or not isinstance(model, str) or engine_args_dict.get("download_dir") is not None:
         return
     revision = engine_args_dict.get("revision")
     if engine_args_dict.get("code_revision") not in (None, revision) or _stage_overrides_hub_env(stage_config):
         return
     if engine_args_dict.get("tokenizer") is None and engine_args_dict.get("tokenizer_revision") not in (None, revision):
         return
-    snapshot_path = get_verified_snapshot(model, revision)
+    snapshot_path = verified_snapshot.local_path(model, revision)
     if snapshot_path is None:
         return
     engine_args_dict["model"] = snapshot_path
@@ -1667,11 +1669,13 @@ def build_vllm_config(
     api_process_rank: int = 0,
     watermark_config: WatermarkConfig | None = None,
     local_replica_count: int | None = None,
+    verified_snapshot: VerifiedSnapshot | None = None,
 ) -> tuple[Any, type]:
     """Build engine args, then create VllmConfig and executor_class.
 
     ``local_replica_count`` scopes device validation to this host without
-    changing the stage's cluster-wide replica count.
+    changing the stage's cluster-wide replica count. ``verified_snapshot`` is
+    the snapshot this startup's prefetch checked.
 
     Returns:
         (vllm_config, executor_class)
@@ -1686,7 +1690,7 @@ def build_vllm_config(
         )
 
     filtered_engine_args_dict = filter_dataclass_kwargs(OmniEngineArgs, engine_args_dict)
-    _use_verified_snapshot(filtered_engine_args_dict, stage_config)
+    _use_verified_snapshot(filtered_engine_args_dict, stage_config, verified_snapshot)
     if api_process_count != 1 or api_process_rank != 0:
         filtered_engine_args_dict["_api_process_count"] = api_process_count
         filtered_engine_args_dict["_api_process_rank"] = api_process_rank

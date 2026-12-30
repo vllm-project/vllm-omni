@@ -46,7 +46,7 @@ from vllm_omni.metrics.utils import (
 )
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.outputs import OmniRequestOutput
-from vllm_omni.transformers_utils.repo_utils import clear_verified_snapshots, record_verified_snapshot
+from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 if TYPE_CHECKING:
@@ -80,10 +80,9 @@ def _weak_shutdown_engine(engine: OmniEngineBase) -> None:
         pass
 
 
-def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str:
-    clear_verified_snapshots()
+def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> tuple[str, VerifiedSnapshot | None]:
     if os.path.exists(model_id):
-        return model_id
+        return model_id, None
 
     # Object-storage models must remain URIs until each stage constructs its
     # ModelConfig. vLLM then materializes only config/tokenizer files locally
@@ -91,7 +90,7 @@ def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str
     # as a Hugging Face repo here either fails validation or downloads through
     # the wrong backend before the stage processes are created.
     if is_runai_obj_uri(model_id):
-        return model_id
+        return model_id, None
 
     # TODO: this is just a workaround for quickly use modelscope, we should support
     # modelscope in weight loading feature instead of using `snapshot_download`
@@ -103,19 +102,20 @@ def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str
         from modelscope.hub.snapshot_download import snapshot_download
 
         if revision is not None:
-            return snapshot_download(model_id, revision=revision)
-        return snapshot_download(model_id)
+            return snapshot_download(model_id, revision=revision), None
+        return snapshot_download(model_id), None
 
     # Modular Diffusers repositories describe independently loadable
     # components. Let the selected pipeline download only its component
     # sources instead of eagerly materializing the entire repository.
     try:
         if file_or_path_exists(model_id, "modular_model_index.json", revision=revision):
-            return model_id
+            return model_id, None
     except (huggingface_hub.errors.GatedRepoError, huggingface_hub.errors.RepositoryNotFoundError):
         # Preserve the more helpful errors raised by the full-download path.
         pass
 
+    snapshot = None
     try:
         snapshot_path = download_weights_from_hf_specific(
             model_name_or_path=model_id,
@@ -124,7 +124,7 @@ def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str
             revision=revision,
             require_all=True,
         )
-        record_verified_snapshot(model_id, revision, snapshot_path)
+        snapshot = VerifiedSnapshot.from_download(model_id, revision, snapshot_path)
     except huggingface_hub.errors.GatedRepoError:
         raise ValueError(
             f"Access to model '{model_id}' is restricted. "
@@ -139,7 +139,7 @@ def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str
             model_id,
         )
 
-    return model_id
+    return model_id, snapshot
 
 
 OutputMessageHandleResult = tuple[Literal[True], None, None, None] | tuple[Literal[False], str, int, ClientRequestState]
@@ -209,7 +209,7 @@ class OmniBase(PDDisaggregationMixin):
 
         if "log_requests" in kwargs:
             raise TypeError("`log_requests` has been removed in Omni/AsyncOmni. Use `log_stats`.")
-        model = omni_snapshot_download(model, revision=kwargs.get("revision"))
+        model, verified_snapshot = omni_snapshot_download(model, revision=kwargs.get("revision"))
         self._initialize_output_state()
         self.model = model
         self.log_stats = log_stats
@@ -237,6 +237,7 @@ class OmniBase(PDDisaggregationMixin):
             log_stats=log_stats,
             collect_stage_metrics=collect_stage_metrics,
             watermark_config=watermark_config,
+            verified_snapshot=verified_snapshot,
             **kwargs,
         )
         self._shutdown_called = False

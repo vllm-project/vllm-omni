@@ -1060,13 +1060,10 @@ def hub_requests(monkeypatch):
     return sent
 
 
-@pytest.fixture
-def verified_snapshots(monkeypatch):
-    from vllm_omni.transformers_utils import repo_utils
+def _verified(path, revision=None, repo_id="org/model"):
+    from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
-    snapshots: dict[tuple[str, str | None], tuple[str, tuple[str, ...]]] = {}
-    monkeypatch.setattr(repo_utils, "_verified_snapshots", snapshots, raising=False)
-    return snapshots
+    return VerifiedSnapshot.from_download(repo_id, revision, str(path))
 
 
 def _build_from_verified_snapshot(tmp_path, mocker, monkeypatch, revision, tokenizer_revision):
@@ -1089,7 +1086,8 @@ def _build_from_verified_snapshot(tmp_path, mocker, monkeypatch, revision, token
     ).save_pretrained(snapshot)
     mocker.patch.object(omni_base, "file_or_path_exists", return_value=False)
     mocker.patch.object(omni_base, "download_weights_from_hf_specific", return_value=str(snapshot))
-    assert omni_base.omni_snapshot_download(repo_id, revision=revision) == repo_id
+    model, verified_snapshot = omni_base.omni_snapshot_download(repo_id, revision=revision)
+    assert model == repo_id
     stage_args = []
 
     def model_config_only(self, *args, **kwargs):
@@ -1110,6 +1108,7 @@ def _build_from_verified_snapshot(tmp_path, mocker, monkeypatch, revision, token
                 "skip_tokenizer_init": True,
                 "enforce_eager": True,
             },
+            verified_snapshot=verified_snapshot,
         )[0]
 
     return repo_id, str(snapshot), stage_args, build
@@ -1121,7 +1120,7 @@ def _build_from_verified_snapshot(tmp_path, mocker, monkeypatch, revision, token
     ids=["default", "revision", "same-tokenizer-revision"],
 )
 def test_build_vllm_config_loads_verified_snapshot_without_hub(
-    tmp_path, mocker, monkeypatch, hub_requests, verified_snapshots, revision, tokenizer_revision
+    tmp_path, mocker, monkeypatch, hub_requests, revision, tokenizer_revision
 ):
     """A repo already checked by omni_snapshot_download builds its stage config offline."""
     repo_id, snapshot, _, build = _build_from_verified_snapshot(
@@ -1138,9 +1137,7 @@ def test_build_vllm_config_loads_verified_snapshot_without_hub(
     assert model_config.served_model_name == repo_id
 
 
-def test_build_vllm_config_resolves_implicit_tokenizer_revision_on_hub(
-    tmp_path, mocker, monkeypatch, hub_requests, verified_snapshots
-):
+def test_build_vllm_config_resolves_implicit_tokenizer_revision_on_hub(tmp_path, mocker, monkeypatch, hub_requests):
     """An omitted tokenizer pinned to another revision is not read from the model snapshot."""
     repo_id, _, stage_args, build = _build_from_verified_snapshot(tmp_path, mocker, monkeypatch, "A", "B")
 
@@ -1188,15 +1185,13 @@ def test_build_vllm_config_resolves_implicit_tokenizer_revision_on_hub(
         "implicit-tokenizer-same-revision",
     ],
 )
-def test_use_verified_snapshot_only_rewrites_the_checked_repo(tmp_path, verified_snapshots, overrides, expected):
+def test_use_verified_snapshot_only_rewrites_the_checked_repo(tmp_path, overrides, expected):
     from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
-    from vllm_omni.transformers_utils.repo_utils import record_verified_snapshot
 
-    record_verified_snapshot("org/model", None, str(tmp_path))
-    record_verified_snapshot("org/model", "v1", str(tmp_path))
+    snapshot = _verified(tmp_path, "v1" if overrides.get("revision") == "v1" else None)
     engine_args = {"model": "org/model", **overrides}
 
-    _use_verified_snapshot(engine_args, None)
+    _use_verified_snapshot(engine_args, None, snapshot)
 
     for key, value in expected.items():
         assert engine_args.get(key) == (str(tmp_path) if value == "SNAPSHOT" else value)
@@ -1216,7 +1211,7 @@ def test_use_verified_snapshot_only_rewrites_the_checked_repo(tmp_path, verified
     ],
 )
 def test_use_verified_snapshot_only_reads_the_current_startup(
-    tmp_path, mocker, monkeypatch, verified_snapshots, current_revision, current_download, expected
+    tmp_path, mocker, monkeypatch, current_revision, current_download, expected
 ):
     from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
     from vllm_omni.entrypoints import omni_base
@@ -1235,12 +1230,71 @@ def test_use_verified_snapshot_only_reads_the_current_startup(
         ],
     )
     omni_base.omni_snapshot_download("org/model", revision="main")
-    omni_base.omni_snapshot_download("org/model", revision=current_revision)
+    _, current = omni_base.omni_snapshot_download("org/model", revision=current_revision)
     engine_args = {"model": "org/model", "revision": "main"}
 
-    _use_verified_snapshot(engine_args, None)
+    _use_verified_snapshot(engine_args, None, current)
 
     assert engine_args["model"] == str(snapshots.get(expected, expected))
+
+
+def test_interleaved_startups_each_read_their_own_snapshot(tmp_path, mocker, monkeypatch, hub_requests):
+    import concurrent.futures
+    import threading
+
+    from transformers import LlamaConfig
+
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
+    from vllm_omni.entrypoints import omni_base
+
+    repo_id = "org/interleaved-startups"
+    snapshots = {revision: tmp_path / revision for revision in ("main", "release")}
+    for snapshot in snapshots.values():
+        LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(snapshot)
+    monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
+    mocker.patch.object(omni_base, "file_or_path_exists", return_value=False)
+    both_prefetching = threading.Barrier(2, timeout=30)
+    recorded = {"main": threading.Event(), "release": threading.Event()}
+
+    def download(*, revision, **_kwargs):
+        both_prefetching.wait()
+        if revision == "release":
+            assert recorded["main"].wait(30)
+        return str(snapshots[revision])
+
+    mocker.patch.object(omni_base, "download_weights_from_hf_specific", side_effect=download)
+
+    def startup(revision):
+        _, verified_snapshot = omni_base.omni_snapshot_download(repo_id, revision=revision)
+        recorded[revision].set()
+        assert all(event.wait(30) for event in recorded.values())
+        engine_args = {"model": repo_id, "revision": "main"}
+        _use_verified_snapshot(engine_args, None, verified_snapshot)
+        hf_config = StageConfigFactory.get_hf_config(
+            repo_id, False, revision="main", verified_snapshot=verified_snapshot
+        )
+        return engine_args["model"], hf_config is not None
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        main_startup = pool.submit(startup, "main")
+        release_startup = pool.submit(startup, "release")
+        results = {"main": main_startup.result(timeout=60), "release": release_startup.result(timeout=60)}
+
+    assert results == {"main": (str(snapshots["main"]), True), "release": (repo_id, False)}
+
+
+def test_omni_base_hands_its_snapshot_to_its_engine(tmp_path, mocker):
+    from vllm_omni.entrypoints import omni_base
+
+    snapshot = _verified(tmp_path)
+    mocker.patch.object(omni_base, "omni_snapshot_download", return_value=("org/model", snapshot))
+    create_engine = mocker.patch.object(omni_base.OmniBase, "_create_engine", side_effect=RuntimeError("engine"))
+
+    with pytest.raises(RuntimeError, match="engine"):
+        omni_base.OmniBase(model="org/model")
+
+    assert create_engine.call_args.kwargs["verified_snapshot"] is snapshot
 
 
 @pytest.mark.parametrize(
@@ -1255,60 +1309,57 @@ def test_use_verified_snapshot_only_reads_the_current_startup(
         "VLLM_USE_MODELSCOPE",
     ],
 )
-def test_use_verified_snapshot_skips_stage_with_its_own_hub_env(tmp_path, monkeypatch, verified_snapshots, key):
+def test_use_verified_snapshot_skips_stage_with_its_own_hub_env(tmp_path, monkeypatch, key):
     from vllm_omni.config.omni_config import OmniStageRuntimeConfig
     from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
-    from vllm_omni.transformers_utils.repo_utils import record_verified_snapshot
 
-    record_verified_snapshot("org/model", None, str(tmp_path))
+    snapshot = _verified(tmp_path)
     stage_config = SimpleNamespace(
         runtime_config=OmniStageRuntimeConfig(env={key: "stage-value", "VLLM_XPU_USE_SAMPLER_KERNEL": "0"})
     )
     monkeypatch.delenv(key, raising=False)
     own_env = {"model": "org/model"}
-    _use_verified_snapshot(own_env, stage_config)
+    _use_verified_snapshot(own_env, stage_config, snapshot)
     monkeypatch.setenv(key, "stage-value")
     same_env = {"model": "org/model"}
-    _use_verified_snapshot(same_env, stage_config)
+    _use_verified_snapshot(same_env, stage_config, snapshot)
 
     assert own_env["model"] == "org/model"
     assert same_env["model"] == str(tmp_path)
 
 
-def test_use_verified_snapshot_ignores_unrelated_stage_env(tmp_path, verified_snapshots):
+def test_use_verified_snapshot_ignores_unrelated_stage_env(tmp_path):
     from vllm_omni.config.omni_config import OmniStageRuntimeConfig
     from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
-    from vllm_omni.transformers_utils.repo_utils import record_verified_snapshot
 
-    record_verified_snapshot("org/model", None, str(tmp_path))
     engine_args = {"model": "org/model"}
 
     _use_verified_snapshot(
-        engine_args, SimpleNamespace(runtime_config=OmniStageRuntimeConfig(env={"VLLM_XPU_USE_SAMPLER_KERNEL": "0"}))
+        engine_args,
+        SimpleNamespace(runtime_config=OmniStageRuntimeConfig(env={"VLLM_XPU_USE_SAMPLER_KERNEL": "0"})),
+        _verified(tmp_path),
     )
 
     assert engine_args["model"] == str(tmp_path)
 
 
-def test_use_verified_snapshot_skips_deleted_snapshot(tmp_path, verified_snapshots):
+def test_use_verified_snapshot_skips_deleted_snapshot(tmp_path):
     from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
-    from vllm_omni.transformers_utils.repo_utils import record_verified_snapshot
 
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
-    record_verified_snapshot("org/model", None, str(snapshot))
+    verified_snapshot = _verified(snapshot)
     snapshot.rmdir()
     engine_args = {"model": "org/model"}
 
-    _use_verified_snapshot(engine_args, None)
+    _use_verified_snapshot(engine_args, None, verified_snapshot)
 
     assert engine_args == {"model": "org/model"}
 
 
 @pytest.mark.parametrize("damage", ["removed-config", "missing-blob"])
-def test_use_verified_snapshot_skips_partially_removed_snapshot(tmp_path, verified_snapshots, damage):
+def test_use_verified_snapshot_skips_partially_removed_snapshot(tmp_path, damage):
     from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
-    from vllm_omni.transformers_utils.repo_utils import get_verified_snapshot, record_verified_snapshot
 
     blobs = tmp_path / "blobs"
     snapshot = tmp_path / "snapshots" / "abc123"
@@ -1318,56 +1369,56 @@ def test_use_verified_snapshot_skips_partially_removed_snapshot(tmp_path, verifi
         blob = blobs / name.replace("/", "-")
         blob.write_text("{}")
         (snapshot / name).symlink_to(blob)
-    record_verified_snapshot("org/model", None, str(snapshot))
-    assert get_verified_snapshot("org/model", None) == str(snapshot)
+    verified_snapshot = _verified(snapshot)
+    assert verified_snapshot.local_path("org/model", None) == str(snapshot)
     if damage == "removed-config":
         (snapshot / "config.json").unlink()
     else:
         (blobs / "tokenizer-tokenizer.json").unlink()
     engine_args = {"model": "org/model"}
 
-    _use_verified_snapshot(engine_args, None)
+    _use_verified_snapshot(engine_args, None, verified_snapshot)
 
     assert engine_args == {"model": "org/model"}
-    assert get_verified_snapshot("org/model", None) is None
+    assert verified_snapshot.local_path("org/model", None) is None
 
 
-def test_get_hf_config_reads_verified_snapshot_without_hub(tmp_path, hub_requests, verified_snapshots):
+def test_get_hf_config_reads_verified_snapshot_without_hub(tmp_path, hub_requests):
     from transformers import LlamaConfig
 
     from vllm_omni.config.config_factory import StageConfigFactory
-    from vllm_omni.transformers_utils.repo_utils import record_verified_snapshot
 
     repo_id = "org/tiny-llama-verified-config"
     LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    record_verified_snapshot(repo_id, None, str(tmp_path))
 
-    hf_config = StageConfigFactory.get_hf_config(repo_id, False)
+    hf_config = StageConfigFactory.get_hf_config(repo_id, False, verified_snapshot=_verified(tmp_path, repo_id=repo_id))
 
     assert hub_requests == []
     assert hf_config is not None and hf_config.model_type == "llama"
 
 
 @pytest.mark.parametrize("revision", [None, "release"])
-def test_omni_snapshot_download_records_verified_snapshot(tmp_path, mocker, monkeypatch, verified_snapshots, revision):
+def test_omni_snapshot_download_returns_verified_snapshot(tmp_path, mocker, monkeypatch, revision):
     from vllm_omni.entrypoints import omni_base
-    from vllm_omni.transformers_utils.repo_utils import get_verified_snapshot
 
     monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
     mocker.patch.object(omni_base, "file_or_path_exists", return_value=False)
     mocker.patch.object(omni_base, "download_weights_from_hf_specific", return_value=str(tmp_path))
 
-    assert omni_base.omni_snapshot_download("org/model", revision=revision) == "org/model"
-    assert get_verified_snapshot("org/model", revision) == str(tmp_path)
-    assert get_verified_snapshot("org/model", "other") is None
+    model, verified_snapshot = omni_base.omni_snapshot_download("org/model", revision=revision)
+
+    assert model == "org/model"
+    assert verified_snapshot is not None
+    assert verified_snapshot.local_path("org/model", revision) == str(tmp_path)
+    assert verified_snapshot.local_path("org/model", "other") is None
+    assert verified_snapshot.local_path("org/other", revision) is None
 
 
-def test_omni_snapshot_download_skips_snapshot_after_permission_error(mocker, monkeypatch, verified_snapshots):
+def test_omni_snapshot_download_skips_snapshot_after_permission_error(mocker, monkeypatch):
     from vllm_omni.entrypoints import omni_base
 
     monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
     mocker.patch.object(omni_base, "file_or_path_exists", return_value=False)
     mocker.patch.object(omni_base, "download_weights_from_hf_specific", side_effect=PermissionError)
 
-    assert omni_base.omni_snapshot_download("org/model") == "org/model"
-    assert verified_snapshots == {}
+    assert omni_base.omni_snapshot_download("org/model") == ("org/model", None)

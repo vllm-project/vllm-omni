@@ -3,6 +3,7 @@
 """Utilities for model repo interaction."""
 
 import os
+from dataclasses import dataclass
 
 from huggingface_hub import HfApi
 
@@ -22,32 +23,33 @@ def hf_api() -> HfApi:
     return _hf_api
 
 
-_verified_snapshots: dict[tuple[str, str | None], tuple[str, tuple[str, ...]]] = {}
+@dataclass(frozen=True)
+class VerifiedSnapshot:
+    """The Hub snapshot one startup's prefetch checked and downloaded.
 
-
-def clear_verified_snapshots() -> None:
-    """Forget the snapshots recorded by earlier startups in this process."""
-    _verified_snapshots.clear()
-
-
-def record_verified_snapshot(repo_id: str, revision: str | None, snapshot_path: str) -> None:
-    """Remember the snapshot directory a startup Hub check resolved ``repo_id`` to, and its files."""
-    files = tuple(os.path.join(root, name) for root, _, names in os.walk(snapshot_path) for name in names)
-    _verified_snapshots[(repo_id, revision)] = (snapshot_path, files)
-
-
-def get_verified_snapshot(repo_id: str, revision: str | None) -> str | None:
-    """Return the snapshot recorded for ``repo_id`` at ``revision``, if all its files are still on disk.
-
-    Lets later startup steps read the files that check already verified
-    instead of asking the Hub again for every config, file list and weight.
-    A snapshot that lost a file or a blob since the check returns None, so
-    callers keep resolving the repo ID.
+    The startup that ran the check passes it to its own config discovery and
+    stages, so they read the files that check verified instead of asking the
+    Hub again for every config, file list and weight.
     """
-    entry = _verified_snapshots.get((repo_id, revision))
-    if entry is None:
-        return None
-    snapshot_path, files = entry
-    if not os.path.isdir(snapshot_path) or not all(os.path.exists(path) for path in files):
-        return None
-    return snapshot_path
+
+    repo_id: str
+    revision: str | None
+    path: str
+    files: tuple[str, ...]
+
+    @classmethod
+    def from_download(cls, repo_id: str, revision: str | None, path: str) -> "VerifiedSnapshot":
+        files = tuple(os.path.join(root, name) for root, _, names in os.walk(path) for name in names)
+        return cls(repo_id, revision, path, files)
+
+    def local_path(self, repo_id: str, revision: str | None) -> str | None:
+        """Return the snapshot directory for ``repo_id`` at ``revision``.
+
+        Returns None for any other repo or revision, and once a file or blob
+        of the snapshot is gone, so callers keep resolving the repo ID.
+        """
+        if (repo_id, revision) != (self.repo_id, self.revision):
+            return None
+        if not os.path.isdir(self.path) or not all(os.path.exists(path) for path in self.files):
+            return None
+        return self.path

@@ -204,7 +204,9 @@ class FakeAsyncOmniEngine:
 def _patch_engine(monkeypatch: pytest.MonkeyPatch, engine: FakeAsyncOmniEngine) -> None:
     monkeypatch.setattr("vllm_omni.entrypoints.omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
     monkeypatch.setattr("vllm_omni.entrypoints.async_omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
-    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: model)
+    monkeypatch.setattr(
+        "vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: (model, None)
+    )
     # Don't add random UUIDs to requests calling .generate since we usually
     # just want to check for present requests anyway, and would need to just
     # strip the UUID. Explicit checks against the mapping are in tests for
@@ -1290,6 +1292,7 @@ class _FakeStagePool:
     def __init__(self, clients: list, stage_id: int = 0):
         self.clients = clients
         self.stage_id = stage_id
+        self.stage_vllm_config: Any = None
 
 
 def test_async_omni_errored_property_alive():

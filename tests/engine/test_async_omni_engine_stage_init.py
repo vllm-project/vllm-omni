@@ -38,6 +38,7 @@ from vllm_omni.engine.stage_init_utils import (
 )
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.engine.stage_runtime import StageRuntime
+from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -484,6 +485,7 @@ def test_async_omni_engine_initialize_stages_passes_log_stats_and_client_config_
     engine._client_config = engine_mod.OmniClientConfig(client_count=2, client_index=1, stage_addresses={})
     engine._watermark_config = WatermarkConfig({"audio": {"algorithm": "audioseal"}})
     engine._parallel_stage_init = False
+    engine._verified_snapshot = VerifiedSnapshot("dummy-model", None, "/snapshot", ())
 
     captured: dict[str, object] = {}
     runtime = types.SimpleNamespace(stage_pools=[], stage_metadata=[make_stage_metadata()], initialize=lambda: None)
@@ -500,6 +502,7 @@ def test_async_omni_engine_initialize_stages_passes_log_stats_and_client_config_
     assert captured["log_stats"] is True
     assert captured["client_config"] is engine._client_config
     assert captured["watermark_config"] is engine._watermark_config
+    assert captured["verified_snapshot"] is engine._verified_snapshot
 
 
 def test_async_omni_engine_initialize_stages_retains_stage0_prompt_transform(monkeypatch):
@@ -635,6 +638,41 @@ def test_build_logical_stage_init_plans_handles_stage_without_devices(monkeypatc
 
     assert [replica.replica_id for replica in stage_plans[0].replicas] == [0, 1, 2]
     assert [replica.stage_cfg.runtime.devices for replica in stage_plans[0].replicas] == [None, None, None]
+
+
+def test_build_logical_stage_init_plans_passes_the_runtime_snapshot(monkeypatch):
+    import vllm_omni.engine.stage_runtime as runtime_mod
+
+    stage_cfg = types.SimpleNamespace(stage_id=0, stage_type="llm", engine_args={}, runtime=types.SimpleNamespace())
+    verified_snapshot = VerifiedSnapshot("dummy-model", None, "/snapshot", ())
+    runtime = StageRuntime(
+        stage_configs=[stage_cfg],
+        model="dummy-model",
+        config_path="dummy-config",
+        stage_init_timeout=1,
+        async_chunk=False,
+        verified_snapshot=verified_snapshot,
+    )
+    built: list[object] = []
+    monkeypatch.setattr(runtime_mod, "extract_legacy_stage_metadata", lambda cfg: _make_llm_metadata(cfg.stage_id))
+    monkeypatch.setattr(runtime_mod, "get_stage_connector_spec", lambda **_: {})
+    monkeypatch.setattr(runtime_mod, "resolve_omni_kv_config_for_stage", lambda *_: (None, None, None))
+    monkeypatch.setattr(runtime_mod, "build_engine_args_dict", lambda *_, **__: {})
+
+    def build_vllm_config(*_args, **kwargs):
+        built.append(kwargs["verified_snapshot"])
+        return types.SimpleNamespace(), object
+
+    monkeypatch.setattr(runtime_mod, "build_vllm_config", build_vllm_config)
+
+    replicas_per_stage, replica_devices_map = compute_replica_layout([stage_cfg])
+    runtime._build_logical_stage_init_plans(
+        omni_transfer_config=None,
+        replicas_per_stage=replicas_per_stage,
+        replica_devices_map=replica_devices_map,
+    )
+
+    assert built == [verified_snapshot]
 
 
 def test_collect_initialized_clients_for_cleanup_deduplicates_clients():

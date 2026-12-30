@@ -39,6 +39,7 @@ def _resolve(monkeypatch, kwargs: dict[str, Any]) -> dict[str, Any]:
     engine = SimpleNamespace(
         _create_default_diffusion_stage_cfg=AsyncOmniEngine._create_default_diffusion_stage_cfg,
         _apply_strategy_lb_policy=lambda *_args, **_kw: None,
+        _verified_snapshot=None,
     )
     AsyncOmniEngine._resolve_stage_configs(
         engine,
