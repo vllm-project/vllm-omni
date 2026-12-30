@@ -1471,6 +1471,27 @@ class Magi2FourierRope(nn.Module):
 _PRE_ADAPTER_VIDEO_ROWS = 1792
 
 
+def _can_optimize_video_projection(x: torch.Tensor, linear: nn.Linear) -> bool:
+    """Only split or bypass a stateless FP32 projection under the default inference policy."""
+    return (
+        _optimized_kernels_enabled(x)
+        and type(linear) is nn.Linear
+        and "forward" not in vars(linear)
+        and not linear.training
+        and not torch.is_grad_enabled()
+        and not torch.is_autocast_enabled("cuda")
+        and torch.get_float32_matmul_precision() == "highest"
+        and not linear._forward_pre_hooks
+        and not linear._forward_hooks
+        and not nn.modules.module._global_forward_pre_hooks
+        and not nn.modules.module._global_forward_hooks
+        and x.dtype == torch.float32
+        and linear.weight.dtype == torch.float32
+        and linear.bias is not None
+        and linear.bias.dtype == torch.float32
+    )
+
+
 def _video_projection_chunk_sizes(rows: int) -> list[int]:
     """Balance the last two chunks to avoid a one- or two-row GEMM with different FP32 rounding."""
     if rows <= _PRE_ADAPTER_VIDEO_ROWS:
@@ -1504,7 +1525,7 @@ class Magi2PreAdapter(nn.Module):
             outputs[TEXT].copy_(self.text_embedder(text.float()))
         for kind, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
             rows = ctx.sizes[kind]
-            if kind == VIDEO and rows > _PRE_ADAPTER_VIDEO_ROWS and _optimized_kernels_enabled(x):
+            if kind == VIDEO and rows > _PRE_ADAPTER_VIDEO_ROWS and _can_optimize_video_projection(x, linear):
                 if HAS_TRITON:
                     from .layers.cuda.video_projection import try_project_video
 

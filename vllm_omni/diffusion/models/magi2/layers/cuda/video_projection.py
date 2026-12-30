@@ -30,18 +30,9 @@ def _project_video(
 
 
 def try_project_video(x: torch.Tensor, index: torch.Tensor, linear: nn.Linear, out: torch.Tensor) -> bool:
-    """Return False before launch for unsupported layouts, modules or precision policies."""
+    """Try the SM80 layout after the caller has checked whether the linear may be split."""
     if (
-        type(linear) is not nn.Linear
-        or linear.training
-        or linear._forward_pre_hooks
-        or linear._forward_hooks
-        or torch.is_grad_enabled()
-        or torch.is_autocast_enabled("cuda")
-        or torch.get_float32_matmul_precision() != "highest"
-        or not x.is_cuda
-        or x.dtype != torch.float32
-        or x.ndim != 2
+        x.ndim != 2
         or x.size(1) < 48
         or x.stride(1) != 1
         or index.ndim != 1
@@ -58,8 +49,6 @@ def try_project_video(x: torch.Tensor, index: torch.Tensor, linear: nn.Linear, o
         weight.shape != (24576, 48)
         or bias is None
         or bias.shape != (24576,)
-        or weight.dtype != torch.float32
-        or bias.dtype != torch.float32
         or not weight.is_contiguous()
         or not bias.is_contiguous()
         or not (out.device == index.device == weight.device == bias.device == x.device)
