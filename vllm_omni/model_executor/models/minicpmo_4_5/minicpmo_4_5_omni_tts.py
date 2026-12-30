@@ -2084,6 +2084,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 return False
             if state.get("finished"):
                 if zero_id is None:
+                    from vllm_omni.platforms.npu import is_a5
+
+                    if not is_a5(inputs_embeds.device):
+                        return False
                     zero_id = torch.zeros(1, dtype=torch.long, device=inputs_embeds.device)
                 sampled_ids.append(zero_id)
                 finished_rows.append(row)

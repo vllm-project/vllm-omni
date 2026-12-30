@@ -201,18 +201,27 @@ def test_talker_bucket_padding_requires_owned_kv_page(size, bucket, page_size, s
 
 
 @pytest.mark.parametrize("first_finished", [False, True])
-def test_kstep_finished_rows_decline_batch_without_writing(first_finished):
+@pytest.mark.parametrize("a5", [False, True])
+def test_kstep_finished_rows_respect_device_path(monkeypatch, first_finished, a5):
     from tests.model_executor.models.minicpmo_4_5.test_talker_kstep_feedback import _make_talker
+    from vllm_omni.platforms import npu
 
+    monkeypatch.setattr(npu, "is_a5", lambda device: a5)
     model = _make_talker(k_step_frames=2, scripted_samples=[]).to("npu")
+    with torch.no_grad():
+        model.emb_code[0].weight[0].fill_(7)
     model._request_audio_states = {
-        "a": {"finished": first_finished, "_kstep_last_code": torch.tensor([3], device="npu")},
+        "a": {"finished": first_finished, "_kstep_last_code": torch.tensor([43], device="npu")},
         "b": {"finished": True},
     }
     target = torch.ones(4, 4, device="npu")
     infos = [{"req_id": "a"}, {"req_id": "b"}]
-    assert not model.write_kstep_frame_embeddings(target, [(0, 2), (2, 4)], infos, 1)
-    torch.testing.assert_close(target, torch.ones_like(target))
+    assert model.write_kstep_frame_embeddings(target, [(0, 2), (2, 4)], infos, 1) is a5
+    expected = torch.ones_like(target)
+    if a5:
+        expected[1] = 0 if first_finished else 2
+        expected[3] = 0
+    torch.testing.assert_close(target, expected)
 
 
 @pytest.mark.parametrize(
@@ -303,6 +312,7 @@ def _make_fused_batch():
 
 
 def test_a5_fused_batch_bounds_sampling_variants_and_reuses_hits(monkeypatch):
+    monkeypatch.setattr(talker_fused_batch, "is_a5", lambda: True)
     runner, descriptor, inputs, batch = _make_fused_batch()
     runner._talker_fused_a5_disabled = False
     runner._talker_fused_a5_verified = True
@@ -318,7 +328,7 @@ def test_a5_fused_batch_bounds_sampling_variants_and_reuses_hits(monkeypatch):
 
     def run(temperature):
         live.sampler["params"] = (0, 0, 0, temperature, 0, 0, 0, 1.05)
-        return talker_fused_batch._run_a5_fused_step(runner, descriptor, inputs, batch, None)
+        return talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None)
 
     limit = talker_fused_batch._A5_FUSED_GRAPH_LIMIT
     for i in range(limit):
@@ -331,6 +341,7 @@ def test_a5_fused_batch_bounds_sampling_variants_and_reuses_hits(monkeypatch):
 
 
 def test_fused_batch_noncontiguous_positions_preserve_cached_graph(monkeypatch):
+    monkeypatch.setattr(talker_fused_batch, "is_a5", lambda: False)
     runner, descriptor, inputs, batch = _make_fused_batch()
     rows = batch.num_reqs
     packed = torch.zeros(talker_fused_batch.WIDTH, rows, 4, dtype=torch.long)
@@ -356,6 +367,7 @@ def test_fused_batch_noncontiguous_positions_preserve_cached_graph(monkeypatch):
 
 @pytest.mark.parametrize("mismatch", ["", "codec", "stops", "kv", "codec,stops,kv"])
 def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
+    monkeypatch.setattr(talker_fused_batch, "is_a5", lambda: False)
     runner, descriptor, inputs, batch = _make_fused_batch()
     rows, width = batch.num_reqs, talker_fused_batch.WIDTH
     slots = inputs["positions"]
@@ -548,6 +560,7 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
     ],
 )
 def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, replica_route, session_mode, mismatch):
+    monkeypatch.setattr(talker_batched_decode, "is_a5", lambda: False)
     monkeypatch.setattr(torch.npu, "Stream", lambda: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: None)
     tokens = rows * 16
