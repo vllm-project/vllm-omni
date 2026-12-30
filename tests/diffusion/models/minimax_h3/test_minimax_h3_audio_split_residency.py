@@ -100,6 +100,7 @@ def _vae(
     *,
     projection: bool = True,
     root_buffer: bool = False,
+    extra_remote_child: bool = False,
     encode_only: bool = False,
     tied_storage: bool = False,
     extra_buffers: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -111,6 +112,8 @@ def _vae(
     vae.model = vae.remote.model
     if parameterless_encoder:
         vae.model.encoder = nn.Identity()
+    if extra_remote_child:
+        vae.remote.projection = nn.Linear(4, 4)
     if root_buffer:
         vae.model.register_buffer("root", torch.ones(1))
     if encode_only:
@@ -197,6 +200,17 @@ def test_root_state_and_partial_adapters_keep_whole_staging(options):
     assert vae._stager.loaded
     vae.encoder_component.offload_to_cpu()
     assert not vae._stager.loaded
+
+
+def test_extra_remote_child_stages_with_the_whole_adapter():
+    vae = _vae(extra_remote_child=True)
+    assert vae._encoder_stager is vae._decoder_stager is None
+    weight = vae.remote.projection.weight
+    master = _pointer(weight)
+    vae.encoder_component.load_to_device()
+    assert _pointer(weight) != master
+    vae.encoder_component.offload_to_cpu()
+    assert _pointer(weight) == master
 
 
 @pytest.mark.parametrize("storage", ["independent", "same_tensor", "shared_backing"])
