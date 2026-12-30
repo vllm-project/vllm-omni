@@ -526,7 +526,8 @@ def test_commit_cuda_kstep_carries_live_metadata():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("eos_frame", [0, 1, 2])
-def test_native_model_graph_eos_restores_request_rng(eos_frame):
+@pytest.mark.parametrize("unit_aligned", [False, True])
+def test_native_model_graph_eos_restores_request_rng(eos_frame, unit_aligned):
     from types import MethodType, SimpleNamespace
 
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
@@ -543,6 +544,7 @@ def test_native_model_graph_eos_restores_request_rng(eos_frame):
     generators = {name: torch.Generator(device="cuda").manual_seed(seed) for name, seed in (("a", 123), ("b", 456))}
     references = {name: torch.Generator(device="cuda").manual_seed(seed) for name, seed in (("a", 123), ("b", 456))}
     model = SimpleNamespace(
+        config=SimpleNamespace(duplex_talker_nonterminal_graph=True, duplex_talker_unit_graph=True),
         _request_audio_states={},
         _request_codec_history={},
         _codec_temperature=0.8,
@@ -583,10 +585,14 @@ def test_native_model_graph_eos_restores_request_rng(eos_frame):
         order = ("a", "b") if iteration < 2 else ("b", "a")
         model._request_audio_states.clear()
         model._request_codec_history.clear()
+        infos: list[dict[str, object]] = [{"request_id": name} for name in order]
+        if unit_aligned:
+            for info in infos:
+                info.update(native_duplex=True, duplex={"epoch": 0, "turn_id": 1}, meta={"unit_aligned": True})
         state = model.prepare_cuda_kstep(
             hidden,
             3,
-            model_intermediate_buffer=[{"request_id": name} for name in order],
+            model_intermediate_buffer=infos,
             request_token_spans=[(0, 1), (1, 2)],
         )
         assert state is not None
@@ -628,9 +634,11 @@ def test_native_model_graph_eos_restores_request_rng(eos_frame):
             # invalid; a pre-finished row is fully invalid.
             flags = valid.cpu().bool().tolist()
             assert all(not f for f in flags[flags.index(False) :]) if False in flags else True
-        # Commit only defers the host bookkeeping (RNG rewind included); the
-        # next host-state reader would land it, so drive that seam explicitly
-        # before asserting generator states.
+        if unit_aligned:
+            for info, count in zip(infos, (eos_frame, 3), strict=True):
+                codes = info["audio_codes"]
+                assert isinstance(codes, dict)
+                assert codes["current"].tolist() == [7] * count
         _flush_cuda_kstep_host_pending(model)
         for row, name in enumerate(order):
             draws = eos_frame + 1 if row == 0 else 3

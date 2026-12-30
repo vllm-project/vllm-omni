@@ -850,12 +850,11 @@ class Flux2KleinPipeline(
         multiple_of = self.vae_scale_factor * 2
         crops_coords = None
         resize_mode = "crop"
-        condition_images = None
+        condition_images = []
         if image is not None:
             for img in image:
                 self.image_processor.check_image_input(img)
 
-            condition_images = []
             for img in image:
                 image_width, image_height = img.size
                 if image_width * image_height > 1024 * 1024:
@@ -907,17 +906,6 @@ class Flux2KleinPipeline(
 
         original_latent_ids = latent_ids
 
-        image_latents = None
-        image_latent_ids = None
-        if condition_images is not None:
-            image_latents, image_latent_ids = self.prepare_image_latents(
-                images=condition_images,
-                batch_size=batch_size * num_images_per_prompt,
-                generator=generator,
-                device=device,
-                dtype=self.vae.dtype,
-            )
-
         # Preprocess reference_image
         if reference_image is not None and not (
             isinstance(reference_image, torch.Tensor) and reference_image.size(1) == self.latent_channels
@@ -943,27 +931,25 @@ class Flux2KleinPipeline(
                 crops_coords=crops_coords,
                 resize_mode=resize_mode,
             )
-        else:
-            pass
-
-        reference_image_latents = None
-        reference_image_latent_ids = None
         if reference_image is not None:
-            reference_image_latents, reference_image_latent_ids = self.prepare_image_latents(
-                images=[reference_image],
+            condition_images.append(reference_image)
+
+        condition_latents = None
+        if condition_images:
+            condition_latents, image_latent_ids = self.prepare_image_latents(
+                images=condition_images,
                 batch_size=batch_size * num_images_per_prompt,
                 generator=generator,
                 device=device,
                 dtype=self.vae.dtype,
             )
 
-        if reference_image_latent_ids is not None:
-            latent_ids = torch.cat([latent_ids, reference_image_latent_ids], dim=1)
-        elif image_latent_ids is not None:
             latent_ids = torch.cat([latent_ids, image_latent_ids], dim=1)
 
         mask = None
+        image_latents = None
         if mask_condition is not None:
+            image_latents = condition_latents[:, : latents.size(1)]
             mask = self.prepare_mask_latents(
                 mask_condition,
                 batch_size * num_images_per_prompt,
@@ -995,6 +981,7 @@ class Flux2KleinPipeline(
         self._num_timesteps = len(timesteps)
 
         # 7. Denoising loop
+        initial_noise = latents if mask is not None else None
         # We set the index here to remove DtoH sync, helpful especially during compilation.
         # Check out more details here: https://github.com/huggingface/diffusers/pull/11696
         self.scheduler.set_begin_index(0)
@@ -1008,10 +995,8 @@ class Flux2KleinPipeline(
             latent_model_input = latents.to(self.transformer.dtype)
             latent_image_ids = latent_ids
 
-            if reference_image_latents is not None:
-                latent_model_input = torch.cat([latents, reference_image_latents], dim=1)
-            elif image_latents is not None:
-                latent_model_input = torch.cat([latents, image_latents], dim=1).to(self.transformer.dtype)
+            if condition_latents is not None:
+                latent_model_input = torch.cat([latents, condition_latents], dim=1).to(self.transformer.dtype)
 
             positive_kwargs = {
                 "hidden_states": latent_model_input,
@@ -1038,9 +1023,7 @@ class Flux2KleinPipeline(
                 negative_kwargs = None
 
             # For editing pipelines, we need to slice the output to remove condition latents
-            output_slice = (
-                latents.size(1) if (image_latents is not None or reference_image_latents is not None) else None
-            )
+            output_slice = latents.size(1) if condition_latents is not None else None
 
             noise_pred = self.predict_noise_maybe_with_cfg(
                 do_true_cfg=self.do_classifier_free_guidance,
@@ -1058,9 +1041,8 @@ class Flux2KleinPipeline(
             if mask is not None and image_latents is not None:
                 init_latents_proper = image_latents
                 if i < len(timesteps) - 1:
-                    noise_timestep = timesteps[i + 1]
                     init_latents_proper = self.scheduler.scale_noise(
-                        init_latents_proper, torch.tensor([noise_timestep], device=device), latents
+                        init_latents_proper, timesteps[i + 1 : i + 2], initial_noise
                     )
                 latents = (1 - mask) * init_latents_proper + mask * latents
 
