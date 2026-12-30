@@ -27,6 +27,7 @@ _GENERATION = "venus_function_generation"
 _SUBMITTED = "_venus_submitted_result_generation"
 _MAX_RESULT_CHARS = 4000
 _MAX_QUEUED_TOKENS = 4096
+_MAX_QUEUED_RESULTS = 8
 
 
 class _FunctionResult(TypedDict):
@@ -208,8 +209,9 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
             raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_function_call_output")
         records = _records(current)
         budget = _MAX_QUEUED_TOKENS - sum(len(record["token_ids"]) for record in records)
-        token_ids = _encode_result(tokenizer, item, output, budget)
-        if len(records) >= 8 or len(token_ids) > budget:
+        has_space = len(records) < _MAX_QUEUED_RESULTS and budget > 0
+        token_ids = _encode_result(tokenizer, item, output, budget) if has_space else None
+        if token_ids is None or len(token_ids) > budget:
             raise DuplexRuntimeConfigError(
                 "delegate results exceed the pending token budget", code="function_response_backlog"
             )

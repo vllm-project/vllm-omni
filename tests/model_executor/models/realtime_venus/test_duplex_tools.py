@@ -67,10 +67,11 @@ def test_arbitrary_tool_declarations_are_rejected_on_open_and_update(plugin, too
         plugin.runtime_config_for_update(DuplexSessionConfig(model="venus", extra_body={"realtime_tools": tools}), {})
 
 
-def test_result_backlog_is_bounded_and_does_not_overwrite_pending_results(plugin):
+def test_result_backlog_is_bounded_and_does_not_overwrite_pending_results(plugin, monkeypatch):
     current: dict[str, object] = {}
     for _ in range(8):
         current = result(plugin, current)
+    monkeypatch.setattr(plugin._tokenizers[""], "encode", lambda *a, **kw: pytest.fail("full queue encoded a result"))
     with pytest.raises(DuplexRuntimeConfigError, match="pending token budget"):
         result(plugin, current)
     pending = current["venus_function_results"]

@@ -3242,10 +3242,12 @@ Accepted Venus results are tokenized as `<backend>result</backend>` into a
 bounded private runtime queue. When delegations overlap across turns, the
 frame carries the original question from the session ledger and the answer,
 for example `<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>`.
-Both fields count toward the existing token budget. If the frame would exceed
-the remaining queue budget, Venus shortens the middle of the question and adds
-the call ID to distinguish similar questions. It never truncates the answer.
-A full queue still applies backpressure. The delimiters are encoded separately.
+Both fields count toward the existing token budget. If a frame would exceed
+the remaining space, Venus shortens the middle of the question and includes
+the call ID so that frames with identical excerpts remain distinct. It never
+truncates the answer. A full queue still applies backpressure. If the answer
+and its shortest label cannot fit even in an empty queue, the client must
+retry with a shorter answer. The delimiters are encoded separately.
 Reserved token spellings in the body remain ordinary text.
 Results wait for a projected turn-end or genuine model-listen boundary;
 synthetic segment-complete listen events only schedule another unit and leave
