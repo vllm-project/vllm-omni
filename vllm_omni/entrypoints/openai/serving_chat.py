@@ -18,7 +18,7 @@ import torch
 from fastapi import Request
 from openai.types.chat.chat_completion_audio import ChatCompletionAudio as OpenAIChatCompletionAudio
 from PIL import Image
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from vllm.exceptions import GenerationError, RetryableRequestError
 from vllm.parser.utils import (
     count_chat_history_tool_calls as get_history_tool_calls_cnt,
@@ -320,6 +320,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         ) and not self._tool_parser_supports_required_and_named():
             return True
         return False
+
+    @staticmethod
+    def _is_audio_only_tool_request(request: ChatCompletionRequest) -> bool:
+        modalities = getattr(request, "modalities", None) or []
+        return (
+            "audio" in modalities and "text" not in modalities and bool(request.tools) and request.tool_choice != "none"
+        )
 
     @staticmethod
     def _stage_get(obj: Any, key: str, default: Any = None) -> Any:
@@ -1850,11 +1857,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         for modality in request.modalities:
             first_iteration_dict[modality] = True
+        audio_only_tools = self._is_audio_only_tool_request(request)
+        if audio_only_tools:
+            first_iteration_dict["text"] = True
+        expected_modalities = set(first_iteration_dict)
 
         # Send response for each token for each request.n (index)
         num_choices = 1 if request.n is None else request.n
         previous_num_tokens = [0] * num_choices
         finish_reason_sent = [False] * num_choices
+        role_sent_with_tool_calls = [False] * num_choices
+        audio_truncated = [False] * num_choices
         modality_finished: list[set[str]] = [set() for _ in range(num_choices)]
         modality_seen: list[set[str]] = [set() for _ in range(num_choices)]
         stop_reason_emitted: list[bool] = [False] * num_choices
@@ -1968,11 +1981,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         if res.encoder_prompt_token_ids is not None:
                             num_prompt_tokens += len(res.encoder_prompt_token_ids)
 
+                    if audio_only:
+                        num_prompt_tokens = max(num_prompt_tokens, audio_usage.prompt_total())
                     num_cached_tokens = res.num_cached_tokens
                     num_cache_creation_tokens = res.num_cache_creation_tokens
                     # Send first response for each choice with role
                     # NOTE: num_choices defaults to 1 so this usually executes once per request
-                    for i in range(num_choices):
+                    for i in range(0 if audio_only_tools else num_choices):
                         choice_data = ChatCompletionResponseStreamChoice(
                             index=i,
                             delta=DeltaMessage(
@@ -2008,7 +2023,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                     # Send response to echo the input portion of the
                     # last message
-                    if request.echo:
+                    if request.echo and not audio_only_tools:
                         last_msg_content: str | list[dict[str, str]] = ""
                         if conversation and "content" in conversation[-1] and conversation[-1].get("role") == role:
                             last_msg_content = conversation[-1]["content"] or ""
@@ -2520,7 +2535,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                         ) + remaining_call
 
                             tool_calls_made = bool(
-                                auto_tools_called
+                                (auto_tools_called and not audio_only_tools)
                                 or tools_streamed[i]
                                 or (self.use_harmony and harmony_tools_streamed[i])
                             )
@@ -2534,12 +2549,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             # comply with OpenAI streaming spec: exactly one
                             # chunk per choice carries a terminal finish_reason.
                             modality_finished[i].add("text")
-                            if modality_seen[i] < set(request.modalities) or not all(
+                            if modality_seen[i] < expected_modalities or not all(
                                 m in modality_finished[i] for m in modality_seen[i]
                             ):
                                 finish_reason_ = None
                             else:
                                 stop_reason_emitted[i] = True
+                                if audio_truncated[i] and finish_reason_ != "tool_calls":
+                                    finish_reason_ = "length"
                             choice_data = ChatCompletionResponseStreamChoice(
                                 index=i,
                                 delta=delta_message,
@@ -2580,6 +2597,20 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                         if unsent:
                                             delta_message.content = (delta_message.content or "") + unsent
                         choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
+                        if audio_only_tools:
+                            tool_calls = choice_data.delta.tool_calls
+                            if not tool_calls and choice_data.finish_reason is None:
+                                continue
+                            delta_message = DeltaMessage(tool_calls=tool_calls) if tool_calls else DeltaMessage()
+                            if tool_calls and not role_sent_with_tool_calls[i]:
+                                delta_message.role = role
+                                role_sent_with_tool_calls[i] = True
+                            choice_data = ChatCompletionResponseStreamChoice(
+                                index=i,
+                                delta=delta_message,
+                                finish_reason=choice_data.finish_reason,
+                                stop_reason=choice_data.stop_reason,
+                            )
                         chunk = OmniChatCompletionStreamResponse(
                             id=request_id,
                             object=chunk_object_type,
@@ -2664,22 +2695,29 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     # comply with OpenAI streaming spec.
                     for choice in choices_data:
                         if choice.finish_reason is not None:
+                            if audio_only:
+                                choice.finish_reason = _audio_only_finish_reason(
+                                    choice.finish_reason, audio_usage.entry_finish_reason
+                                )
                             modality_finished[choice.index].add("audio")
-                        if modality_seen[choice.index] < set(request.modalities) or not all(
+                        if audio_only_tools and choice.finish_reason == "abort":
+                            modality_seen[choice.index].add("text")
+                            modality_finished[choice.index].add("text")
+                            finish_reason_sent[choice.index] = True
+                        if audio_only_tools and choice.finish_reason == "length":
+                            audio_truncated[choice.index] = True
+                        if modality_seen[choice.index] < expected_modalities or not all(
                             m in modality_finished[choice.index] for m in modality_seen[choice.index]
                         ):
                             choice.finish_reason = None
                         else:
                             stop_reason_emitted[choice.index] = True
-                            if audio_only:
-                                choice.finish_reason = _audio_only_finish_reason(
-                                    choice.finish_reason, audio_usage.entry_finish_reason
-                                )
-                            elif text_finish_reason[choice.index] == "length":
+                            if text_finish_reason[choice.index] == "length" and (
+                                not audio_only_tools or choice.finish_reason in (None, "stop", "length")
+                            ):
                                 choice.finish_reason = "length"
-                            elif text_finish_reason[choice.index] == "tool_calls" and choice.finish_reason in (
-                                None,
-                                "stop",
+                            elif text_finish_reason[choice.index] == "tool_calls" and (
+                                audio_truncated[choice.index] or choice.finish_reason in (None, "stop")
                             ):
                                 choice.finish_reason = "tool_calls"
                     # Record per-chunk PCM byte count + arrival timestamp for
@@ -2724,7 +2762,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         )
                         if stream_choice.finish_reason is not None:
                             modality_finished[stream_choice.index].add("image")
-                        if modality_seen[stream_choice.index] < set(request.modalities) or not all(
+                        if modality_seen[stream_choice.index] < expected_modalities or not all(
                             m in modality_finished[stream_choice.index] for m in modality_seen[stream_choice.index]
                         ):
                             stream_choice.finish_reason = None
@@ -2765,7 +2803,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         index=i,
                         delta=DeltaMessage(),
                         finish_reason=(
-                            text_finish_reason[i] if text_finish_reason[i] in ("length", "tool_calls") else "stop"
+                            "length"
+                            if audio_truncated[i]
+                            else text_finish_reason[i]
+                            if text_finish_reason[i] in ("length", "tool_calls")
+                            else "stop"
                         ),
                     )
                     stop_chunk = OmniChatCompletionStreamResponse(
@@ -2795,16 +2837,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     sample_rate=(req_state_audio_ref.audio_sample_rate or _metric_defs.DEFAULT_AUDIO_SAMPLE_RATE),
                 )
 
-            # once the final token is handled, if stream_options.include_usage
-            # is sent, send the usage
+            num_completion_tokens = sum(previous_num_tokens)
+            if audio_only:
+                num_completion_tokens = max(num_completion_tokens, audio_usage.entry_total())
             if include_usage:
-                completion_tokens = sum(previous_num_tokens)
-                if audio_only:
-                    completion_tokens = max(completion_tokens, audio_usage.entry_total())
                 final_usage = UsageInfo(
                     prompt_tokens=num_prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=num_prompt_tokens + completion_tokens,
+                    completion_tokens=num_completion_tokens,
+                    total_tokens=num_prompt_tokens + num_completion_tokens,
                 )
                 final_usage.prompt_tokens_details = _make_prompt_tokens_details(
                     self.enable_prompt_tokens_details,
@@ -2826,9 +2866,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 yield f"data: {final_usage_data}\n\n"
 
             # report to FastAPI middleware aggregate usage across all choices
-            num_completion_tokens = sum(previous_num_tokens)
-            if audio_only:
-                num_completion_tokens = max(num_completion_tokens, audio_usage.entry_total())
             request_metadata.final_usage_info = UsageInfo(
                 prompt_tokens=num_prompt_tokens,
                 completion_tokens=num_completion_tokens,
@@ -2923,6 +2960,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         audio_only = requested_modalities == {"audio"} and (request.n or 1) == 1
         audio_usage = SpeechOutputTokenCounter()
+        audio_only_tools = self._is_audio_only_tool_request(request)
+        if audio_only_tools:
+            requested_modalities = {*request.modalities, "text"}
 
         for omni_outputs in final_outputs:
             choices_data = []
@@ -2967,6 +3007,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             stop_reason=None,
                         )
                     ]
+                if audio_only_tools:
+                    choices_data = [
+                        ChatCompletionResponseChoice(
+                            index=choice.index,
+                            message=ChatMessage(role=role, tool_calls=choice.message.tool_calls),
+                            finish_reason=choice.finish_reason,
+                            stop_reason=choice.stop_reason,
+                        )
+                        for choice in choices_data
+                    ]
             elif omni_outputs.final_output_type == "audio":
                 if audio_only:
                     audio_usage.observe(omni_outputs)
@@ -3010,25 +3060,22 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             choices.extend(choices_data)
 
         if skipped_audio_indexes and skipped_audio_indexes.difference(
-            choice.index for choice in choices if choice.message.content or choice.message.tool_calls
+            choice.index
+            for choice in choices
+            if choice.message.content
+            or choice.message.tool_calls
+            or (audio_only_tools and choice.finish_reason == "length")
         ):
             return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
-            choices = self._merge_audio_choices(choices, pending_audio_choices)
-        if audio_only:
-            prompt_tokens = max(audio_usage.prompt_total(), usage.prompt_tokens)
-            completion_tokens = audio_usage.entry_total()
-            if prompt_tokens or completion_tokens:
-                usage = UsageInfo(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    total_tokens=prompt_tokens + completion_tokens,
-                )
+            choices = self._merge_audio_choices(choices, pending_audio_choices, audio_only=audio_only)
+        if audio_only and audio_usage.entry_stage_id is not None:
+            usage.prompt_tokens = max(audio_usage.prompt_total(), usage.prompt_tokens)
+            usage.completion_tokens = max(audio_usage.entry_total(), usage.completion_tokens)
+            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+            if usage.prompt_tokens_details is None:
                 usage.prompt_tokens_details = _make_prompt_tokens_details(
-                    self.enable_prompt_tokens_details,
-                    None,
-                    None,
-                    mm_token_counts,
+                    self.enable_prompt_tokens_details, None, None, mm_token_counts
                 )
 
         response_metrics = self._filter_stage_metrics_detail(response_metrics, request)
@@ -3221,7 +3268,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 arguments=content,
                             )
                         )
-                    ],
+                    ]
+                    if content is not None or not self._is_audio_only_tool_request(request)
+                    else [],
                 )
 
             elif request.tool_choice == "required" and self._tool_parser_supports_required_and_named():
@@ -3229,8 +3278,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                 # the fields of FunctionDefinition are a superset of the
                 # tool call outputs and can be used for parsing
-                assert content is not None
-                tool_calls: list[FunctionDefinition] = TypeAdapter(list[FunctionDefinition]).validate_json(content)
+                tool_calls: list[FunctionDefinition] = []
+                try:
+                    tool_calls = TypeAdapter(list[FunctionDefinition]).validate_json(content or "")
+                except ValidationError:
+                    if not self._is_audio_only_tool_request(request):
+                        raise
                 tool_call_ids = []
                 for tool_call in tool_calls:
                     tool_call_ids.append(
@@ -3318,7 +3371,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             )
             choices.append(choice_data)
 
-        if request.echo:
+        if request.echo and not self._is_audio_only_tool_request(request):
             last_msg_content: str | list[dict[str, str]] = ""
             if conversation and "content" in conversation[-1] and conversation[-1].get("role") == role:
                 last_msg_content = conversation[-1]["content"] or ""
@@ -3356,6 +3409,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         self,
         choices: list[ChatCompletionResponseChoice],
         audio_choices: list[OmniChatCompletionResponseChoice],
+        *,
+        audio_only: bool = False,
     ) -> list[ChatCompletionResponseChoice]:
         """Fold audio outputs into the matching text choice (#7376).
 
@@ -3377,6 +3432,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     audio_metadata=audio_choice.audio_metadata,
                 )
                 merged.message.audio = audio_choice.message.audio
+                if audio_only:
+                    if audio_choice.finish_reason == "abort":
+                        merged.finish_reason = "abort"
+                    elif audio_choice.finish_reason == "length" and merged.finish_reason in (None, "stop"):
+                        merged.finish_reason = "length"
                 choices[i] = merged
                 break
             else:
