@@ -483,6 +483,17 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 else:
                     default = list(self.default_sampling_params_list)
                     default[0] = sampling_params
+                    pd_pair = self._get_pd_separation_pair()
+                    if pd_pair is not None and pd_pair[0] == 0:
+                        # A bare SamplingParams describes logical stage 0. Mirror a
+                        # *clone* into Decode when that AR stage is split, retaining
+                        # Decode-owned YAML defaults (pd_resume_from_prefill, seed,
+                        # detokenization/stop presentation) without losing the
+                        # caller's sampling controls.
+                        decode_params = self._clone_sampling_params_with_decode_contract(
+                            sampling_params, default[pd_pair[1]]
+                        )
+                        default[pd_pair[1]] = decode_params
                     sampling_params_list = default
 
             # Expand sampling params for PD disaggregation (user may provide N-1 params)

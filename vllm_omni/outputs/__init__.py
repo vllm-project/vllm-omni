@@ -114,6 +114,18 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
     # Parallel to ``req_ids``: True when this step sampled a unit for that request.
     # A False entry with no payload sampled nothing; True with no payload is a transit loss.
     action_capture_expected: list[bool] | None = None
+    # PD continuation requests whose prompt KV was confirmed in D's cache
+    # during this receive-only step. The scheduler admits their first decode
+    # forward only after seeing this ack.
+    pd_kv_ready_req_ids: set[str] | None = None
+    # PD continuation requests whose background receive is still pending.
+    # They must not be forwarded or treated as failed while they remain here.
+    pd_kv_pending_req_ids: set[str] | None = None
+    pd_kv_forwarded_req_ids: set[str] | None = None
+    # PD continuation requests whose prompt KV could not be confirmed during
+    # this step. Values are concise failure reasons used to fail the request
+    # instead of leaving it wedged in the receive-only admission gate.
+    pd_kv_failed_req_ids: dict[str, str] | None = None
 
     @classmethod
     def with_kv_conn_output_only(cls, kv_connector_output: Any) -> "OmniModelRunnerOutput":
