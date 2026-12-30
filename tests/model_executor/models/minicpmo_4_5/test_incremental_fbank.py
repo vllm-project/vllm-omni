@@ -84,3 +84,19 @@ def test_silence_then_speech_rebuilds_power_cache(remote) -> None:
             assert inc._ifb_valid == 0
         else:
             assert inc._ifb_valid > 0
+
+
+def test_digital_silence_across_floor_switch_and_speech_onset(remote) -> None:
+    ref, inc = _mel(remote, incremental=False), _mel(remote, incremental=True)
+    for step in range(9):
+        samples = np.zeros(ref.get_chunk_size(), dtype=np.float32)
+        if step == 6:
+            samples[-1000] = 0.01
+        expected, expected_info = ref.process(samples)
+        got, got_info = inc.process(samples)
+        assert torch.equal(got, expected) and got_info == expected_info
+        assert torch.equal(inc._extract_full(), ref._extract_full())
+        if step < 6:
+            assert inc._ifb_valid == 0
+        else:
+            assert inc._ifb_valid > 0

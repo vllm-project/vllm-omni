@@ -982,3 +982,23 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
         assert entries and entries == target.model._action_capture_producer.take_step()
     if case == "stop":
         assert expected[-1] == CHUNK_EOS
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_forced_listen_skips_candidate_sort_preserving_rng(monkeypatch, early):
+    payloads: dict[int, dict[str, object]] | None = {0: {"listen_top_k": 1}} if early else None
+    reference, expected_states, expected_md, inputs = _setup(42, payloads=payloads)
+    model, states, md, _ = _setup(42, payloads=payloads)
+    logits = inputs[0].fill_(float("-inf"))
+    logits[:, LISTEN] = 0.0
+    expected = _run(reference, expected_md, [logits])
+    model._minicpmo45_duplex_pinned_rows = dict.fromkeys(range(6), "force_listen")
+    with monkeypatch.context() as mp:
+        mp.setattr(model, "_duplex_top_k_top_p_candidates", lambda *a, **kw: pytest.fail("sorted a forced listen"))
+        assert _run(model, md, [logits]) == expected
+    assert all(torch.equal(md.generators[r].get_state(), expected_md.generators[r].get_state()) for r in range(6))
+    assert {r: vars(s) for r, s in states.items()} == {r: vars(s) for r, s in expected_states.items()}
+    model._minicpmo45_duplex_pinned_rows.clear()
+    md.output_token_ids = [[] for _ in range(6)]
+    expected_md.output_token_ids = [[] for _ in range(6)]
+    assert _run(model, md, inputs[1:]) == _run(reference, expected_md, inputs[1:])

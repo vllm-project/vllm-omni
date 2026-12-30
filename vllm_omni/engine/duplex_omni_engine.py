@@ -13,13 +13,25 @@ correlated RPC, session commands one-way) and which orchestrator to build
 from __future__ import annotations
 
 import asyncio
+import os
 import queue
+import shutil
 import uuid
+from collections.abc import Collection, Mapping
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 
-from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+from vllm_omni.config.stage_config import (
+    _DEPLOY_DIR,
+    _STAGE_OVERRIDE_PATTERN,
+    DeployConfig,
+    DuplexSessionRuntimeConfig,
+    _apply_platform_overrides,
+)
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.duplex.config import (
     DuplexCapabilities,
@@ -65,11 +77,93 @@ _DEFAULT_OPEN_TIMEOUT_S = 60.0
 _COMMAND_PUT_TIMEOUT_S = 30.0
 
 
+def _free_cuda_memory() -> int:
+    from vllm.utils.import_utils import import_pynvml
+
+    from vllm_omni.entrypoints.stage_utils import resolve_stage_physical_devices
+    from vllm_omni.platforms import current_omni_platform
+
+    if current_omni_platform.device_name != "cuda":
+        return 0
+    device = resolve_stage_physical_devices(0, "0")
+    if not device or not (device.isdecimal() or device.startswith("GPU-")):
+        return 0
+    nvml = import_pynvml()
+    try:
+        nvml.nvmlInit()
+        try:
+            handle = (
+                nvml.nvmlDeviceGetHandleByIndex(int(device))
+                if device.isdecimal()
+                else nvml.nvmlDeviceGetHandleByUUID(device)
+            )
+            return int(nvml.nvmlDeviceGetMemoryInfo(handle).free)
+        finally:
+            nvml.nvmlShutdown()
+    except nvml.NVMLError as exc:
+        logger.warning("Could not size CUDA deployment from free device memory: %s", exc)
+        return 0
+
+
+_NUMA_BIND_KEYS = ("numa_bind", "numa_bind_nodes", "numa_bind_cpus")
+
+
+def _stage_cuda_device_indices(deploy: DeployConfig, stage_overrides: Mapping[str, Any]) -> set[int] | None:
+    """Return logical CUDA device indices across all stages when none carry explicit NUMA overrides."""
+    from vllm_omni.entrypoints.stage_utils import _is_cpu_devices, _parse_device_list
+
+    resolved = _apply_platform_overrides(deepcopy(deploy), platform="cuda")
+    if not resolved.stages:
+        return None
+    indices: set[int] = set()
+    for stage in resolved.stages:
+        override = stage_overrides.get(str(stage.stage_id)) or {}
+        if any(override.get(k) is not None for k in _NUMA_BIND_KEYS) or any(
+            stage.engine_extras.get(k) is not None for k in _NUMA_BIND_KEYS
+        ):
+            return None
+        devices = override.get("devices", stage.devices)
+        if devices is None or _is_cpu_devices(devices) or not isinstance(devices, (int, str)):
+            return None
+        parsed = _parse_device_list(devices)
+        if not parsed or not all(item.isdecimal() for item in parsed):
+            return None
+        indices.update(int(item) for item in parsed)
+    return indices or None
+
+
+def _duplex_numa_node(device_indices: Collection[int] = (0,)) -> int | None:
+    """Prefer the shared GPU CPU node only when the launcher is unrestricted and stages share locality."""
+    from vllm.platforms import current_platform
+
+    if not device_indices or not hasattr(os, "sched_getaffinity") or not shutil.which("numactl"):
+        return None
+    try:
+        if not Path("/sys/devices/system/node/node1").exists() or len(os.sched_getaffinity(0)) != os.cpu_count():
+            return None
+        nodes = current_platform.get_all_device_numa_nodes()
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return None
+    if not nodes:
+        return None
+    selected_nodes: set[int] = set()
+    for idx in device_indices:
+        if idx < 0 or idx >= len(nodes):
+            return None
+        node = nodes[idx]
+        if type(node) is not int or node < 0:
+            return None
+        selected_nodes.add(node)
+    return next(iter(selected_nodes)) if len(selected_nodes) == 1 else None
+
+
 class DuplexOmniEngine(AsyncOmniEngine):
     """Engine for full-duplex models; sessions run inside ``DuplexOrchestrator``."""
 
     _stage0_sender_in_orchestrator = True
     plugin: DuplexModelPlugin | None = None
+    _collect_stats: bool = False
+    _selected_memory_defaults: Mapping[str, Any] | None = None
     #: Set by ``_validate_deployment`` from the deploy config before any stage starts.
     duplex_session_config: DuplexSessionRuntimeConfig
     #: Local startup warmup uses the same ownership and budget as session admission.
@@ -79,10 +173,13 @@ class DuplexOmniEngine(AsyncOmniEngine):
     duplex_weight_sync_fence: DuplexWeightSyncFence
 
     # Any: **kwargs is forwarded verbatim to ``OmniEngineBase.__init__``.
-    def __init__(self, model: str, *, duplex_audio_encoder: EncodeAudio, **kwargs: Any) -> None:
+    def __init__(
+        self, model: str, *, duplex_audio_encoder: EncodeAudio, duplex_collect_stats: bool = False, **kwargs: Any
+    ) -> None:
         # Injected by ``DuplexOmni`` (entrypoint layer): the engine package
         # knows how to hand model audio to the plugin, not how to encode it.
         self._audio_encoder = duplex_audio_encoder
+        self._collect_stats = duplex_collect_stats
         super().__init__(model, **kwargs)
 
     # ---- orchestrator construction (orchestrator thread) ----
@@ -106,11 +203,96 @@ class DuplexOmniEngine(AsyncOmniEngine):
                 "DuplexOmniEngine requires a deploy config with session_mode: duplex "
                 f"(got {getattr(deploy_config, 'session_mode', None)!r})"
             )
+        if self.single_stage_mode:
+            deploy_config.duplex_session.validate_distributed_stats(collect_stats=self._collect_stats)
+        if self._collect_stats:
+            deploy_config.duplex_session = replace(deploy_config.duplex_session, collect_stats=True)
         self.duplex_session_config = deploy_config.duplex_session
         self.plugin = load_duplex_plugin(plugin_path, self._audio_encoder)
         self.plugin.configure_pipeline(pipeline_config)
         self.plugin.configure_server(self.duplex_session_config)
         validate_duplex_replica_policy(self.plugin, self.duplex_session_config)
+
+    def _apply_deployment_defaults(self, kwargs: dict[str, Any]) -> None:
+        """Apply built-in CUDA memory defaults before plugin validation and stage resolution."""
+        self._selected_memory_defaults = None
+        deploy = self.deploy_config
+        pipeline = self.pipeline_config
+        if deploy is None or pipeline is None:
+            return
+        default_name = pipeline.default_deploy_config_name
+        defaults = ((deploy.platforms or {}).get("cuda") or {}).get("duplex_memory_defaults")
+        stage_defaults = (defaults or {}).get("stage_overrides") or {}
+        if (
+            not defaults
+            or defaults.get("pipeline") != pipeline.model_type
+            or not default_name
+            or not self._deploy_config_source
+            or Path(self._deploy_config_source).resolve() != (_DEPLOY_DIR / default_name).resolve()
+            or self.single_stage_mode
+            or self._single_stage_id_filter is not None
+            or self._client_config
+            or kwargs.get("strategy_config")
+            or kwargs.get("stage_overrides")
+            or any(value is not None and _STAGE_OVERRIDE_PATTERN.fullmatch(key) for key, value in kwargs.items())
+            or any(kwargs.get(key) is not None for stage in stage_defaults.values() for key in stage)
+            # The small prefill budget requires splitting large image/video items.
+            or kwargs.get("disable_chunked_mm_input")
+            or kwargs.get("enable_chunked_prefill") is False
+            or any(
+                kwargs.get(key) is not None
+                for key in (
+                    "devices",
+                    "max_num_seqs",
+                    "gpu_memory_utilization",
+                    "tensor_parallel_size",
+                    "pipeline_parallel_size",
+                    "data_parallel_size",
+                )
+            )
+            or _free_cuda_memory() < defaults["min_free_gib"] * 1024**3
+        ):
+            return
+        overrides = stage_defaults
+        bind = defaults.get("prefer_gpu_local_cpus") and all(kwargs.get(k) is None for k in _NUMA_BIND_KEYS)
+        device_indices = _stage_cuda_device_indices(deploy, overrides) if bind else None
+        node = _duplex_numa_node(device_indices) if device_indices is not None else None
+        if node is not None:
+            logger.info("%s selected CPU NUMA node %d for colocated stages", pipeline.model_type, node)
+            overrides = {
+                str(stage.stage_id): {
+                    **overrides.get(str(stage.stage_id), {}),
+                    "numa_bind": True,
+                    "numa_bind_nodes": [node],
+                }
+                for stage in deploy.stages
+            }
+        cap = defaults["max_sessions"]
+        deploy.duplex_session = replace(deploy.duplex_session, max_sessions=cap)
+        self._selected_memory_defaults = defaults
+        kwargs["stage_overrides"] = overrides
+        logger.info("Selected CUDA duplex capacity of %d sessions for %s", cap, pipeline.model_type)
+
+    def _resolve_stage_configs(
+        self,
+        model: str,
+        kwargs: dict[str, Any],
+        *,
+        trust_remote_code: bool | None,
+    ) -> tuple[str, list[Any]]:
+        path, stages = super()._resolve_stage_configs(model, kwargs, trust_remote_code=trust_remote_code)
+        defaults = self._selected_memory_defaults
+        if defaults is not None:
+            cap = defaults["max_sessions"]
+            stage_overrides = defaults.get("stage_overrides") or {}
+            for stage in stages:
+                stage.model_config.duplex_max_sessions = cap
+                # A null override is omitted by the generic config merge. In this
+                # built-in profile it explicitly clears inherited speculation.
+                options = stage_overrides.get(str(stage.stage_id), {})
+                if "speculative_config" in options and options["speculative_config"] is None:
+                    stage.speculative_config = None
+        return path, stages
 
     def _initialize_stages(self, stage_init_timeout: int) -> None:
         assert self.plugin is not None, "_validate_deployment() must run before the stages are initialized"

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from collections import OrderedDict
 from concurrent.futures import Future
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
@@ -17,6 +18,70 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO4
 from vllm_omni.platforms.npu import ascend_warmup_patch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_default_reference_is_private_and_invalidated():
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime.processor = SimpleNamespace(process_audio=lambda refs: refs[0])
+    encode = Mock(side_effect=lambda samples: torch.from_numpy(samples).reshape(1, -1))
+    runtime.stage_model = runtime.thinker = SimpleNamespace(get_audio_hidden_states=encode)
+    runtime.clear_reference_cache()
+    samples = np.array([1.0, 2.0], dtype=np.float32)
+    state = stage0._MiniCPMO45Stage0SessionState(session_id="first")
+    other = stage0._MiniCPMO45Stage0SessionState(session_id="second")
+    expected = torch.tensor([[1.0, 2.0]])
+    runtime._default_reference_embeddings(samples, state).zero_()
+    runtime._default_reference_embeddings(samples.copy(), other).zero_()
+    assert torch.equal(runtime._default_reference_embeddings(samples, state), expected)
+    assert encode.call_count == 1
+    runtime.clear_reference_cache()
+    assert torch.equal(runtime._default_reference_embeddings(samples, state), expected)
+    assert torch.equal(runtime._default_reference_embeddings(samples * 2, other), expected * 2)
+    assert encode.call_count == 3
+
+    runtime.processor = None
+    runtime._stage_ref_audio_embeddings = Mock(return_value=expected)
+    changed = samples * 2
+    for session in (state, other):
+        runtime._default_reference_embeddings(changed, session)
+        runtime._stage_ref_audio_embeddings.assert_called_with(changed, state=session)
+    assert runtime._stage_ref_audio_embeddings.call_count == 2
+
+
+@pytest.mark.parametrize("context_caching", [False, True])
+def test_prepare_session_context_reuses_default_reference_with_context_cache(context_caching):
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime._stage_runtime_ready = lambda: True
+    runtime._require_special_token_ids = lambda: None
+    runtime._encode_text = lambda text: [len(text)]
+    runtime._embed_token = lambda token_id: torch.tensor([[float(token_id), 0.0]])
+    runtime._as_2d_tensor = lambda tensor: tensor
+    runtime.unit_token_id = 99
+    runtime._cache_default_reference = True
+    runtime._shared_context_cache = OrderedDict()
+    runtime.clear_reference_cache()
+    samples = np.array([1.0, 2.0], dtype=np.float32)
+    runtime._decode_ref_audio_from_session_config = lambda _cfg: samples
+    runtime.processor = SimpleNamespace(process_audio=lambda refs: refs[0])
+    encode = Mock(side_effect=lambda audio: torch.from_numpy(audio).reshape(1, -1))
+    runtime.stage_model = runtime.thinker = SimpleNamespace(get_audio_hidden_states=encode)
+
+    first = stage0._MiniCPMO45Stage0SessionState(session_id="first")
+    second = stage0._MiniCPMO45Stage0SessionState(session_id="second")
+    third = stage0._MiniCPMO45Stage0SessionState(session_id="third")
+    rt = {"duplex_default_reference": True, "duplex_context_caching": context_caching}
+    runtime._prepare_session_context(first, {"instructions": "Prompt A"}, runtime_config=rt)
+    runtime._prepare_session_context(second, {"instructions": "Prompt longer"}, runtime_config=rt)
+    runtime._prepare_session_context(third, {"instructions": "Prompt A"}, runtime_config=rt)
+
+    expected = torch.tensor([[1.0, 2.0]])
+    assert encode.call_count == 1
+    assert first.context_token_ids != second.context_token_ids
+    assert third.context_token_ids == first.context_token_ids
+    assert torch.equal(first.context_prefix_embeds[1], expected)
+    assert torch.equal(second.context_prefix_embeds[1], expected)
+    assert first.context_prefix_embeds[1].data_ptr() != second.context_prefix_embeds[1].data_ptr()
+    assert len(runtime._shared_context_cache) == (2 if context_caching else 0)
 
 
 def test_unfinished_prefetch_is_discarded_and_falls_back():
