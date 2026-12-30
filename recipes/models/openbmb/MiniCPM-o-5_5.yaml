@@ -23,7 +23,7 @@ meta:
     ascend_910b: supported
     ascend_950dt: supported
   supported_variants:
-    h100: [default, thinker]
+    h100: [default, thinker, duplex]
     h200: &cuda_profiles [default, thinker, duplex, turn]
     b200: *cuda_profiles
     gb200: *cuda_profiles
@@ -93,11 +93,14 @@ variants:
   duplex:
     label: "Speech (CUDA graphs)"
     precision: bf16
-    vram_minimum_gb: 240
+    vram_minimum_gb: 160
     supported_hardware: *cuda_pairs
     description: >-
-      Realtime speech with CUDA graphs and pipelined synthesis. GPU 0 needs
-      more than 80 GB for the unsharded BF16 Thinker, KV cache and graphs.
+      Realtime speech with CUDA graphs and pipelined synthesis on two 80 GB+
+      GPUs (16 sessions, 32,768 context). On >80 GB GPUs (such as H200), pass
+      --deploy-config vllm_omni/deploy/minicpmo_5_5_h200.yaml (keep
+      VLLM_OMNI_MINICPMO_5_5_SESSION_MODE unset or "duplex") for 32 sessions
+      and 98,304 context.
     extra_env:
       VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: "duplex"
   turn:
@@ -306,9 +309,12 @@ troubleshooting:
     when:
       hardware: [h100]
     body: |
-      Without a profile selector the runtime starts graph-based speech.
-      Use the TP2 speech deployment or the TP2 Thinker to split the weights
-      across both GPUs.
+      The default `duplex` profile skips multimodal profiling and caps context
+      at 32,768 tokens to fit on an 80 GB GPU 0, while `minicpmo_5_5_h200.yaml`
+      requires >80 GB on GPU 0. If large multimodal inputs or longer contexts
+      still exhaust GPU 0 memory, use the TP2 speech deployment
+      (`minicpmo_5_5_audio.yaml`) or the TP2 Thinker to split weights across
+      both GPUs.
 
 omni:
   port: 8099
@@ -379,9 +385,11 @@ guide: |
 
   ### NVIDIA prerequisites
 
-  - Use two visible NVIDIA GPUs per server. On two 80 GB H100s, choose
-    TP2 speech or Thinker only. Without a profile selector the runtime
-    defaults to CUDA-graph speech.
+  - Use two visible NVIDIA GPUs per server. Without a profile selector the
+    runtime defaults to CUDA-graph speech (`minicpmo_5_5.yaml`, 16 sessions,
+    32,768 context) targeting two 80 GB H100s. Use `minicpmo_5_5_h200.yaml`
+    on >80 GB GPUs (32 sessions, 98,304 context) or choose TP2 speech / Thinker
+    only for 98,304 context on 80 GB H100s.
   - Use a trusted checkpoint with `text_model_type: qwen3_5_moe_text` and
     `downsample_mode: 16x`. For a local snapshot, replace
     `openbmb/MiniCPM-o-5_5` with the same path in the server, client and
@@ -399,7 +407,8 @@ guide: |
   | --- | --- | --- | ---: | --- |
   | Speech (TP2) | Thinker rank 0 + Talker | Thinker rank 1 + vocoder | 98,304 | 8 realtime sessions |
   | Thinker only (TP2) | Thinker rank 0 | Thinker rank 1 | 98,304 | 8 realtime sessions |
-  | Speech (CUDA graphs) | Full Thinker | Talker + vocoder | 98,304 | 32 realtime sessions |
+  | Speech (CUDA graphs) | Full Thinker | Talker + vocoder | 32,768 | 16 realtime sessions |
+  | Speech (CUDA graphs, H200) | Full Thinker | Talker + vocoder | 98,304 | 32 realtime sessions |
   | Turn-based chat and TTS | Full Thinker | Talker + two vocoder replicas | 4,096 | 64 sequences per stage |
 
   The checkpoint's 262,144 positions exceed the serving limits above.
@@ -413,8 +422,9 @@ guide: |
   result before the next observation. The Talker's 4,096 positions per turn
   cover text conditions and audio codes.
 
-  **CUDA-graph speech** requires more than 80 GB on GPU 0. The unsharded
-  Thinker uses a memory fraction of 0.91. GPU 1 holds the Talker (0.25) and
+  **CUDA-graph speech** targets two 80 GB GPUs (such as 80 GB H100s). The unsharded
+  TP1 Thinker uses a memory fraction of 0.94, a 32,768-token context, a 2,048-token
+  batch budget, and `skip_mm_profiling: true`. GPU 1 holds the Talker (0.25) and
   vocoder (0.58). The profile targets FlashAttention 3 on Hopper. Check the
   attention backend on other architectures.
 
@@ -438,5 +448,6 @@ guide: |
 
   - [MiniCPM-o 5.5 realtime API and turn-mode setup](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#minicpm-o-55)
   - [Deployment profiles](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5.yaml)
+  - [H200 deployment profile](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5_h200.yaml)
   - [TP2 speech deployment](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5_audio.yaml)
   - [Omni-DuplexEval benchmark](https://github.com/vllm-project/vllm-omni/blob/main/docs/cli/bench/serve.md#omni-duplexeval-realtime-benchmark)

@@ -51,14 +51,19 @@ python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 
 ## Hardware and qualification
 
-Use the two TP2 launch commands below for a pair of 80 GB NVIDIA H100 GPUs.
-Launching without either selector defaults to a different
+Use the two TP2 launch commands below on a pair of 80 GB NVIDIA H100 GPUs when
+you want Thinker weights sharded across both GPUs with a 98,304-token context
+and multimodal profiling enabled. Launching without either selector defaults to
+the 16-session, 32,768-token CUDA-graph
 [three-stage deployment](../../docs/serving/realtime_duplex_api.md#minicpm-o-55)
-that requires the unsharded Thinker, caches and graphs to fit on GPU 0.
-The TP2 speech
-profile sets `gpu_memory_utilization` to 0.67 for each Thinker rank,
-0.15 for the Talker and 0.18 for the vocoder. When running multiple
-instances, assign each instance a separate pair of visible GPUs.
+(`minicpmo_5_5.yaml`), which places the unsharded BF16 Thinker on GPU 0
+and skips multimodal profiling. Large multimodal inputs can exhaust GPU memory.
+The TP2 speech profile sets `gpu_memory_utilization` to 0.67 for each
+Thinker rank, 0.15 for the Talker and 0.18 for the vocoder. The Talker's
+explicit 4 GiB KV cache takes precedence over automatic cache sizing.
+The Talker uses CUDA graphs for decode while the Thinker and FP32 vocoder
+run in eager mode. When running multiple instances, assign each instance
+a separate pair of visible GPUs.
 
 On two 80 GB H100s, the speech profile at `133588dc5` completed five
 two-turn audio sessions with the bundled voice. In each of two batches
