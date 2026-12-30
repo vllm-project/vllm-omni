@@ -50,6 +50,13 @@ def _make_scheduler() -> OmniARScheduler:
     sched._kv_transfer_req_ids = set()
     sched._free_input_coordinator_request = MagicMock()
     sched.input_coordinator = None
+    # State a real OmniARScheduler.__init__ always creates; the PR-added
+    # finished-status branch touches it before the _should_transfer_kv lambda.
+    sched.requests_needing_kv_transfer = {}
+    sched.pending_stop_after_extraction = set()
+    sched.active_kv_transfers = set()
+    sched.waiting_for_transfer_free = set()
+    sched.transfer_triggered_requests = set()
     return sched
 
 

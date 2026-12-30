@@ -58,6 +58,7 @@ def _scheduler(
         supports_multimodal_inputs=False,
         return_sampling_mask=False,
         recompute_preemption=mode,
+        enforce_eager=False,
         **(model_overrides or {}),
     )
     config.scheduler_config = SchedulerConfig(
