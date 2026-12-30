@@ -927,3 +927,120 @@ def test_diffusion_model_runner_eager_rust_shm_init(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(OmniConnectorFactory, "create_connector", Mock(side_effect=OSError("boom")))
     with pytest.raises(RuntimeError, match="Failed to initialize RustShmConnector for diffusion stage 1"):
         _make_runner(1, send=False)
+
+
+@skip_without_native
+def test_gpu_ipc_cpu_fallback_control_plane_and_poison(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    mod = "vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector._load_cuda_ipc_module"
+    monkeypatch.setattr(mod, lambda: types.SimpleNamespace(is_cuda_ipc_available=lambda: False))
+    shm = _unique_shm("ipc_cpu_fb")
+    wcfg = {"role": "writer", "shm_name": shm, "num_slots": 2, "slot_payload_bytes": 16384, "gpu_ipc": True}
+    w, r = RustShmConnector(wcfg), RustShmConnector({"role": "reader", "shm_name": shm, "gpu_ipc": True})
+    try:
+        assert not w.supports_gpu_ipc and not r.supports_gpu_ipc and not w._pool.has_ipc()
+        t = torch.arange(32, dtype=torch.float32)
+        ok, _, meta = w.put("0", "1", "fb_k", {"x": t})
+        assert ok and meta is not None and (got := r.get("0", "1", "fb_k", meta)) is not None
+        assert torch.equal(got[0]["x"], t)
+        del got
+        gc.collect()
+    finally:
+        r.close()
+        w.close()
+
+    ipc_shm = _unique_shm("ipc_ctrl")
+    wp, rp = _vllm_omni_native.RustShmPool.create(ipc_shm, 2, 4096, 4096, True, True), None
+    try:
+        rp = _vllm_omni_native.RustShmPool.attach(ipc_shm, True)
+        wp.publish_ipc_writer(os.getpid(), 0, b"\x01" * 16, 8192, 4096, b"\x02" * 64, b"\x03" * 128)
+        assert wp.reserve_ipc_slot() == (0, 0)
+        wp.abort_ipc_slot(0)
+        assert wp.reserve_ipc_slot()[0] == 1
+        lease = rp.claim_by_descriptor(wp.commit_ipc_slot(1, b"ipc_raw", b"m", 5, 0, 1, 128), 0)
+        assert lease is not None and lease.is_ipc is True and lease.payload_len == 128
+        pytest.raises(ValueError, lease.slice_exporter, 0, 1)
+        lease.complete_ipc()
+        lease.release()
+        for exp in ((0, 0), (1, 1)):
+            assert wp.reserve_ipc_slot() == exp
+            wp.abort_ipc_slot(exp[0])
+        rp.publish_ipc_reader(0, os.getpid(), 0, b"\x04" * 16, b"\x05" * 128)
+        assert wp.ipc_reader_info(0)["state"] == 1
+        assert wp.is_ipc_stopping() is False and rp.is_ipc_stopping() is False
+        wp.mark_ipc_stopping()
+        assert wp.is_ipc_stopping() is True and rp.is_ipc_stopping() is True
+        assert rp.is_closed() is True and wp.is_closed() is False
+        with pytest.raises(RuntimeError, match="closed"):
+            wp.reserve_ipc_slot()
+        rp.mark_ipc_reader_closed(0)
+        assert wp.ipc_reader_info(0)["state"] == 4
+        wp.poison_ipc()
+        assert rp.is_ipc_poisoned() is True
+        with pytest.raises(RuntimeError, match="closed|poisoned"):
+            wp.reserve_ipc_slot()
+    finally:
+        rp is not None and rp.close()
+        wp.close()
+    assert w.prealloc_non_torch_gpu_bytes() == 0 and r.prealloc_non_torch_gpu_bytes() == 0
+    scfg = {"role": "writer", "shm_name": _unique_shm("s"), "gpu_ipc": True, "gpu_ipc_strict": True}
+    with pytest.raises(RuntimeError, match="gpu_ipc_strict"):
+        RustShmConnector(scfg)
+
+
+def test_diffusion_output_defers_to_cpu_only_when_gpu_ipc_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace as Ns
+
+    from vllm_omni.diffusion.data import DiffusionOutput, defer_diffusion_output_to_cpu
+    from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin
+
+    cpu_calls, orig = [], torch.Tensor.cpu
+    monkeypatch.setattr(torch.Tensor, "cpu", lambda s, *a, **k: (cpu_calls.append(s.data_ptr()), orig(s, *a, **k))[1])
+
+    def _run(gpu_ipc: bool, ok: bool, custom: dict[str, Any], send: bool = True) -> tuple[DiffusionOutput, list[Any]]:
+        sent: list[Any] = []
+        put = lambda _f, _t, k, d: (sent.append(d), (ok, 16, {"k": k}) if ok else (False, 0, None))[1]  # noqa: E731
+        s = DiffusionStagePayloadMixin()
+        s.od_config = Ns(stage_id=0, stage_output_payload_keys=("prompt_embeds",))  # type: ignore[misc]
+        s._kv_transfer_manager = Ns(send_stages=("0", "1"), connector=Ns(supports_gpu_ipc=gpu_ipc, put=put))
+        s._synchronous_payload_transport, s._local_rank = True, 0
+        s.is_data_transfer_rank = lambda: True  # type: ignore[method-assign]
+        s._broadcast_tp_payload_packet = lambda pkt, **kw: pkt  # type: ignore[method-assign]
+        assert s._stage_payload_keeps_device_tensors() is gpu_ipc
+        with defer_diffusion_output_to_cpu(s._stage_payload_keeps_device_tensors()):
+            out = DiffusionOutput(output=None, custom_output=custom, to_cpu=True)
+        if send:
+            assert (not cpu_calls and out._deferred_to_cpu) if gpu_ipc else not out._deferred_to_cpu
+            s._maybe_send_stage_payload([Ns(request_id="r1", external_req_id="r1")], [out])  # type: ignore[list-item]
+        return out, sent
+
+    t0, t1, t2, t3 = torch.ones(4), torch.ones(4), torch.zeros(2), torch.ones(4)
+    assert not _run(False, True, {"prompt_embeds": t0}, send=False)[0]._deferred_to_cpu and t0.data_ptr() in cpu_calls
+    cpu_calls.clear()
+    out_on, sent_on = _run(True, True, {"prompt_embeds": t1, "keep": t2})
+    assert not out_on._deferred_to_cpu and sent_on[0]["prompt_embeds"] is t1
+    assert t1.data_ptr() not in cpu_calls and t2.data_ptr() in cpu_calls
+    cpu_calls.clear()
+    assert not _run(True, False, {"prompt_embeds": t3})[0]._deferred_to_cpu and t3.data_ptr() in cpu_calls
+
+
+@skip_without_native
+def test_ipc_dekker_begin_attach_vs_stopping() -> None:
+    shm = _unique_shm("dekker_attach")
+    w = _vllm_omni_native.RustShmPool.create(shm, 2, 1024, 1024, False, True)
+    r = _vllm_omni_native.RustShmPool.attach(shm, False)
+    try:
+        r.begin_ipc_reader_attach(0, os.getpid())
+        assert r.ipc_reader_info(0)["state"] == 2
+        assert r.ipc_reader_info(0)["reader_pid"] == os.getpid()
+        r.mark_ipc_reader_closed(0)
+        assert r.ipc_reader_info(0)["state"] == 4
+
+        w.mark_ipc_stopping()
+        with pytest.raises(RuntimeError):
+            r.begin_ipc_reader_attach(1, os.getpid())
+        assert w.ipc_reader_info(1)["state"] == 4
+    finally:
+        r.close()
+        w.close()

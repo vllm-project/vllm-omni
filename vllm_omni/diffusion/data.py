@@ -8,6 +8,8 @@ import os
 import random
 import warnings
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -2365,6 +2367,18 @@ class ARDiffusionChunkMetadata:
         }
 
 
+_DEFER_DIFFUSION_OUTPUT_TO_CPU: ContextVar[bool] = ContextVar("_defer_diffusion_output_to_cpu", default=False)
+
+
+@contextmanager
+def defer_diffusion_output_to_cpu(enabled: bool = True) -> Iterator[None]:
+    token = _DEFER_DIFFUSION_OUTPUT_TO_CPU.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _DEFER_DIFFUSION_OUTPUT_TO_CPU.reset(token)
+
+
 @dataclass
 class DiffusionOutput:
     """
@@ -2443,6 +2457,7 @@ class DiffusionOutput:
     # In-process ownership only; never part of the pipeline constructor contract.
     _ready_event: torch.Event | None = field(default=None, init=False, repr=False, compare=False)
     _ready_tensors: tuple[torch.Tensor, ...] = field(default=(), init=False, repr=False, compare=False)
+    _deferred_to_cpu: bool = field(default=False, init=False, repr=False, compare=False)
 
     def _record_device_ready(self) -> None:
         """Capture the producer stream before UNI hands output to another thread."""
@@ -2527,7 +2542,12 @@ class DiffusionOutput:
             raise ValueError("Typed diffusion media cannot carry a model-specific post_process_func")
         if not self.to_cpu:
             return
+        if _DEFER_DIFFUSION_OUTPUT_TO_CPU.get():
+            self._deferred_to_cpu = True
+            return
+        self.move_to_cpu()
 
+    def move_to_cpu(self) -> None:
         def _maybe_to_cpu(value: Any) -> Any:
             if isinstance(value, torch.Tensor):
                 return value.detach().cpu()
@@ -2548,6 +2568,7 @@ class DiffusionOutput:
         self.trajectory_latents = _maybe_to_cpu(self.trajectory_latents)
         self.trajectory_log_probs = _maybe_to_cpu(self.trajectory_log_probs)
         self.custom_output = _maybe_to_cpu(self.custom_output)
+        self._deferred_to_cpu = False
 
     @classmethod
     def from_exception(cls, exc: BaseException) -> "DiffusionOutput":

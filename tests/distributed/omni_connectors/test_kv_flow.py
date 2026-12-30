@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import json
 import struct
 
@@ -606,3 +609,250 @@ def test_manager_extraction_no_connector(kv_config, common_constants):
     )
 
     assert req_id in processed
+
+
+@pytest.mark.parametrize(
+    ("connector_cfg", "exc_cls"),
+    [
+        ({"type": "RustShmConnector", "wakeup_scope": "/tmp/failfast"}, RuntimeError),
+        ({"type": "RustShmConnector", "wakeup_scope": "/tmp/failfast"}, OSError),
+        ({"type": "MooncakeTransferEngineConnector", "gpu_ipc": True}, RuntimeError),
+        ({"type": "MooncakeTransferEngineConnector", "extra": {"gpu_ipc_strict": True}}, OSError),
+    ],
+)
+def test_strict_connector_init_fails_fast_on_non_value_errors(monkeypatch, connector_cfg, exc_cls):
+    """RustShmConnector and gpu_ipc/gpu_ipc_strict configs must raise immediately
+    on any connector init error rather than silently degrading to _connector=False."""
+
+    def _boom(spec):
+        raise exc_cls(f"init failure for {spec.name}")
+
+    monkeypatch.setattr(
+        kv_transfer_manager_module.OmniConnectorFactory,
+        "create_connector",
+        staticmethod(_boom),
+    )
+
+    cfg = OmniKVCacheConfig(
+        connector_config=connector_cfg,
+        from_stage="0",
+        to_stage="1",
+        stage_id=0,
+        need_send_cache=True,
+    )
+    with pytest.raises(exc_cls, match="init failure"):
+        OmniKVTransferManager(cfg)
+
+
+def test_ensure_connector_ready_backward_compat_and_fail_fast(monkeypatch):
+    """ensure_connector_ready() is a no-op when unconfigured and fails fast on error."""
+    unconfigured = OmniKVTransferManager(OmniKVCacheConfig(connector_config=None, need_send_cache=True))
+    assert unconfigured.ensure_connector_ready() is None
+
+    def _boom(spec):
+        raise RuntimeError(f"cannot create {spec.name}")
+
+    monkeypatch.setattr(
+        kv_transfer_manager_module.OmniConnectorFactory,
+        "create_connector",
+        staticmethod(_boom),
+    )
+    mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={"type": "SharedMemoryConnector"},
+            from_stage="0",
+            to_stage="1",
+            stage_id=0,
+            need_send_cache=True,
+        )
+    )
+    with pytest.raises(RuntimeError, match="cannot create SharedMemoryConnector"):
+        mgr.ensure_connector_ready()
+
+    # Calling handle_finished_requests_kv_transfer must also refuse to silently skip.
+    with pytest.raises(RuntimeError, match="refusing to skip KV transfer"):
+        mgr.handle_finished_requests_kv_transfer(
+            {"req-1": {"block_ids": [0], "seq_len": 4}},
+            kv_caches=[],
+            block_size=4,
+            cache_dtype="float32",
+        )
+
+
+def test_gpu_managed_buffer_deserialize_and_release_share_device_context(monkeypatch):
+    """Non-CPU ManagedBuffer deserialization and release() must both execute under
+    buf_tensor.device and restore the previous active device afterward."""
+    trace: list[tuple[str, int]] = []
+    active_device = {"index": 0}
+
+    fake_platform = type(
+        "_FakePlatform",
+        (),
+        {
+            "current_device": staticmethod(lambda: active_device["index"]),
+            "set_device": staticmethod(
+                lambda dev: (
+                    active_device.__setitem__("index", dev.index),
+                    trace.append(("set_device", dev.index)),
+                )
+            ),
+        },
+    )()
+    monkeypatch.setattr(kv_transfer_manager_module, "current_omni_platform", fake_platform)
+
+    class _FakeCudaTensor:
+        device = torch.device("cuda", 1)
+
+    class _FakeManagedBuffer:
+        def __init__(self):
+            self.tensor = _FakeCudaTensor()
+            self.release_calls = 0
+
+        def release(self):
+            self.release_calls += 1
+            trace.append(("release", active_device["index"]))
+
+    def _fake_from_bytes_device(t):
+        trace.append(("from_bytes_device", active_device["index"]))
+        return {
+            "request_id": "req-gpu-buf",
+            "layer_blocks": {"key_cache": [torch.ones(2, 2)], "value_cache": [torch.ones(2, 2)]},
+            "block_ids": [0],
+            "metadata": {"seq_len": 2},
+        }
+
+    monkeypatch.setattr(KVCacheTransferData, "from_bytes_device", staticmethod(_fake_from_bytes_device))
+
+    buf = _FakeManagedBuffer()
+
+    class _Connector:
+        def get(self, from_stage, to_stage, get_key, metadata=None):
+            del from_stage, to_stage, get_key, metadata
+            return buf, 64
+
+    mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={"type": "mock"},
+            from_stage="0",
+            stage_id="1",
+            need_recv_cache=True,
+            recv_timeout=1.0,
+        )
+    )
+    mgr._connector = _Connector()
+
+    data, size = mgr.receive_kv_cache_for_request("req-gpu-buf", target_device=torch.device("cpu"))
+
+    assert data is not None and size == 64
+    assert buf.release_calls == 1
+    assert active_device["index"] == 0
+    assert trace == [
+        ("set_device", 1),
+        ("from_bytes_device", 1),
+        ("release", 1),
+        ("set_device", 0),
+    ]
+
+
+def test_gpu_managed_buffer_releases_once_inside_device_guard_on_deserialize_error(monkeypatch):
+    """If from_bytes_device raises, release() still executes inside buf_tensor.device
+    exactly once and the previous device is restored."""
+    trace: list[tuple[str, int]] = []
+    active_device = {"index": 0}
+
+    fake_platform = type(
+        "_FakePlatform",
+        (),
+        {
+            "current_device": staticmethod(lambda: active_device["index"]),
+            "set_device": staticmethod(
+                lambda dev: (
+                    active_device.__setitem__("index", dev.index),
+                    trace.append(("set_device", dev.index)),
+                )
+            ),
+        },
+    )()
+    monkeypatch.setattr(kv_transfer_manager_module, "current_omni_platform", fake_platform)
+
+    class _FakeCudaTensor:
+        device = torch.device("cuda", 2)
+
+    class _FakeManagedBuffer:
+        def __init__(self):
+            self.tensor = _FakeCudaTensor()
+            self.release_calls = 0
+
+        def release(self):
+            self.release_calls += 1
+            trace.append(("release", active_device["index"]))
+
+    def _failing_from_bytes_device(_t):
+        trace.append(("from_bytes_device", active_device["index"]))
+        raise ValueError("corrupted gpu buffer")
+
+    monkeypatch.setattr(KVCacheTransferData, "from_bytes_device", staticmethod(_failing_from_bytes_device))
+
+    buf = _FakeManagedBuffer()
+
+    class _Connector:
+        def get(self, from_stage, to_stage, get_key, metadata=None):
+            del from_stage, to_stage, get_key, metadata
+            return buf, 64
+
+    mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={"type": "mock"},
+            from_stage="0",
+            stage_id="1",
+            need_recv_cache=True,
+            recv_timeout=1.0,
+        )
+    )
+    mgr._connector = _Connector()
+
+    data, size = mgr.receive_kv_cache_for_request("req-gpu-err", target_device=torch.device("cpu"))
+
+    assert (data, size) == (None, 0)
+    assert buf.release_calls == 1
+    assert active_device["index"] == 0
+    assert trace == [
+        ("set_device", 2),
+        ("from_bytes_device", 2),
+        ("release", 2),
+        ("set_device", 0),
+    ]
+
+
+def test_non_kv_rust_shm_payload_manager_preserves_none_on_oserror(monkeypatch):
+    """Non-KV payload managers (need_send_cache=False, need_recv_cache=False,
+    gpu_ipc=False) return None from .connector on OSError so callers such as
+    DiffusionModelRunner can close and wrap the error, while ensure_connector_ready()
+    still fails fast."""
+
+    def _boom(_spec):
+        raise OSError("boom")
+
+    monkeypatch.setattr(
+        kv_transfer_manager_module.OmniConnectorFactory,
+        "create_connector",
+        staticmethod(_boom),
+    )
+
+    mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={
+                "type": "RustShmConnector",
+                "role": "receiver",
+                "wakeup_scope": "/tmp/non_kv_payload",
+            },
+            from_stage="0",
+            to_stage="1",
+            stage_id=1,
+            need_send_cache=False,
+            need_recv_cache=False,
+        )
+    )
+    assert mgr.connector is None
+    with pytest.raises(RuntimeError, match="boom"):
+        mgr.ensure_connector_ready()

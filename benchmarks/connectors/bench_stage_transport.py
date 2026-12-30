@@ -48,9 +48,9 @@ def _exact_leaf_checksums(obj: Any) -> list[float]:
     return [float(t.sum(dtype=torch.float32).item()) for t in _walk_tensors(obj)]
 
 
-def _make_payload(nbytes: int) -> dict[str, torch.Tensor]:
-    elems = max(1, nbytes // 4)
-    return {"k": torch.ones(elems, dtype=torch.bfloat16), "v": torch.full((elems,), 2.0, dtype=torch.bfloat16)}
+def _make_payload(nbytes: int, device: torch.device | None = None) -> dict[str, torch.Tensor]:
+    elems, dt = max(1, nbytes // 4), torch.bfloat16
+    return {"k": torch.ones(elems, dtype=dt, device=device), "v": torch.full((elems,), 2.0, dtype=dt, device=device)}
 
 
 def _make_omni_payload(nbytes: int) -> dict[str, Any]:
@@ -69,7 +69,7 @@ def _make_omni_payload(nbytes: int) -> dict[str, Any]:
     }
 
 
-def _make_kv_payload(nbytes: int, num_layers: int) -> tuple[Any, int]:
+def _make_kv_payload(nbytes: int, num_layers: int, device: torch.device | None = None) -> tuple[Any, int]:
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import KVCacheTransferData
 
     active_layers = [i for i in range(num_layers) if i % 8 != 7]
@@ -83,8 +83,8 @@ def _make_kv_payload(nbytes: int, num_layers: int) -> tuple[Any, int]:
             key_cache.append(None)
             value_cache.append(None)
         else:
-            k = torch.full((elems,), float((i % 7) + 1), dtype=torch.bfloat16)
-            v = torch.full((elems,), float((i % 5) + 0.5), dtype=torch.bfloat16)
+            k = torch.full((elems,), float((i % 7) + 1), dtype=torch.bfloat16, device=device)
+            v = torch.full((elems,), float((i % 5) + 0.5), dtype=torch.bfloat16, device=device)
             key_cache.append(k)
             value_cache.append(v)
             total += k.numel() * k.element_size() + v.numel() * v.element_size()
@@ -95,6 +95,19 @@ def _make_kv_payload(nbytes: int, num_layers: int) -> tuple[Any, int]:
         metadata={"num_layers": num_layers, "seq_len": 64, "dtype": "bfloat16"},
     )
     return kv_data, total
+
+
+def _conn_health(obj: Any) -> dict[str, Any]:
+    inner = getattr(obj, "connector", obj)
+    return inner.health() if inner is not None and hasattr(inner, "health") else {}
+
+
+def _to_device_recursive(obj: Any, device: torch.device) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device).contiguous() if obj.device != device else obj
+    if isinstance(obj, dict):
+        return {k: _to_device_recursive(v, device) for k, v in obj.items()}
+    return [_to_device_recursive(v, device) for v in obj] if isinstance(obj, list) else obj
 
 
 def _pin_cpu(cpu_id: int | None) -> None:
@@ -114,19 +127,26 @@ def _worker_main(reader_id: int, cpu_id: int | None, cmd_q: mp.Queue, ack_q: mp.
     from vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector import RustShmConnector
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVCacheConfig, OmniKVTransferManager
+    from vllm_omni.platforms import current_omni_platform
 
     ack_q.put(("booted", reader_id))
     conn: Any = None
     kv_mgr: Any = None
     mode, is_py, full_read = "raw", True, False
+    gpu_dev: torch.device | None = None
     cpu0, min0, maj0 = _rusage()
     while (msg := cmd_q.get()) is not None:
         op = msg[0]
         if op == "open":
             _, mode, backend, cfg, full_read = msg
             is_py = backend.startswith("py_shm")
+            gpu_dev = None
+            if mode in ("gpu_tensor", "gpu_kv"):
+                dev_idx = int(cfg.get("gpu_device", 1))
+                current_omni_platform.set_device(dev_idx)
+                gpu_dev = torch.device("cuda", dev_idx)
             t0 = time.perf_counter()
-            if mode == "kv_transfer":
+            if mode in ("kv_transfer", "gpu_kv"):
                 kv_mgr = OmniKVTransferManager(
                     OmniKVCacheConfig(
                         connector_config=cfg,
@@ -147,10 +167,13 @@ def _worker_main(reader_id: int, cpu_id: int | None, cmd_q: mp.Queue, ack_q: mp.
             ack_q.put(("reset_ok", reader_id))
         elif op == "recv":
             _, key, meta, verify_exact = msg
-            if mode == "kv_transfer":
-                obj, _ = kv_mgr.receive_kv_cache_for_request(key)
+            if mode in ("kv_transfer", "gpu_kv"):
+                obj, _ = kv_mgr.receive_kv_cache_for_request(key, target_device=gpu_dev)
                 assert obj is not None
-                chk: Any = _exact_leaf_checksums(obj) if verify_exact else _touch_payload(obj, full_read)
+                gpu_dev is not None and current_omni_platform.synchronize()
+                chk: Any = (
+                    _exact_leaf_checksums(obj) if verify_exact else (0.0 if gpu_dev else _touch_payload(obj, full_read))
+                )
                 del obj
                 ack_q.put(("ack", reader_id, chk))
             else:
@@ -158,16 +181,18 @@ def _worker_main(reader_id: int, cpu_id: int | None, cmd_q: mp.Queue, ack_q: mp.
                     gen = conn.get_wakeup_generation()
                     got = conn.get("0", "1", key, meta) if is_py else conn.get_lease("0", "1", key, meta)
                     if got is not None:
-                        if is_py:
-                            obj, _ = got
-                            del got
-                            chk = _exact_leaf_checksums(obj) if verify_exact else _touch_payload(obj, full_read)
-                            del obj
-                        else:
-                            obj, _, lease = got
-                            del got
-                            chk = _exact_leaf_checksums(obj) if verify_exact else _touch_payload(obj, full_read)
-                            del obj
+                        obj, lease = (got[0], None) if is_py else (got[0], got[2])
+                        del got
+                        if gpu_dev is not None:
+                            obj = _to_device_recursive(obj, gpu_dev)
+                            current_omni_platform.synchronize()
+                        chk = (
+                            _exact_leaf_checksums(obj)
+                            if verify_exact
+                            else (0.0 if gpu_dev else _touch_payload(obj, full_read))
+                        )
+                        del obj
+                        if lease is not None:
                             lease.release()
                         ack_q.put(("ack", reader_id, chk))
                         break
@@ -177,6 +202,7 @@ def _worker_main(reader_id: int, cpu_id: int | None, cmd_q: mp.Queue, ack_q: mp.
                         time.sleep(0.0005)
         elif op == "close":
             cpu1, min1, maj1 = _rusage()
+            health = _conn_health(kv_mgr if kv_mgr is not None else conn)
             if kv_mgr is not None:
                 kv_mgr.close()
                 kv_mgr = None
@@ -184,7 +210,7 @@ def _worker_main(reader_id: int, cpu_id: int | None, cmd_q: mp.Queue, ack_q: mp.
                 conn.close()
                 conn = None
             gc.collect()
-            ack_q.put(("closed", reader_id, cpu1 - cpu0, min1 - min0, maj1 - maj0))
+            ack_q.put(("closed", reader_id, cpu1 - cpu0, min1 - min0, maj1 - maj0, health))
 
 
 def _run_case(
@@ -202,11 +228,17 @@ def _run_case(
     from vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector import RustShmConnector
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVCacheConfig, OmniKVTransferManager
+    from vllm_omni.platforms import current_omni_platform
+
+    is_gpu_mode = mode in ("gpu_tensor", "gpu_kv")
+    src_dev = torch.device("cuda", 0) if is_gpu_mode else None
+    if is_gpu_mode:
+        current_omni_platform.set_device(0)
 
     kv_data: Any = None
-    if mode == "kv_transfer":
-        kv_data, actual_bytes = _make_kv_payload(nbytes, kv_layers)
-        expected_chk = _touch_payload(kv_data.layer_blocks, full_read)
+    if mode in ("kv_transfer", "gpu_kv"):
+        kv_data, actual_bytes = _make_kv_payload(nbytes, kv_layers, device=src_dev)
+        expected_chk = 0.0 if is_gpu_mode else _touch_payload(kv_data.layer_blocks, full_read)
         expected_leaves = _exact_leaf_checksums(kv_data.layer_blocks)
         payload: Any = kv_data
     elif mode == "omni_payload":
@@ -215,43 +247,52 @@ def _run_case(
         expected_chk = _touch_payload(payload, full_read)
         expected_leaves = _exact_leaf_checksums(payload)
     else:
-        payload = _make_payload(nbytes)
+        payload = _make_payload(nbytes, device=src_dev)
         actual_bytes = sum(t.numel() * t.element_size() for t in payload.values())
-        expected_chk = _touch_payload(payload, full_read)
+        expected_chk = 0.0 if is_gpu_mode else _touch_payload(payload, full_read)
         expected_leaves = _exact_leaf_checksums(payload)
 
     sender: Any = None
     kv_sender: Any = None
     scope = f"bench_{uuid.uuid4().hex[:12]}"
     slots = 2 if nbytes >= 128 * 1024 * 1024 else (4 if nbytes >= 4 * 1024 * 1024 else 16)
+    is_gpu_ipc = backend == "rust_gpu_ipc"
+    ipc_extra = (
+        dict(gpu_ipc=True, gpu_ipc_strict=True, gpu_slot_bytes=actual_bytes + 65536, gpu_ipc_handshake_timeout_s=5.0)
+        if is_gpu_ipc
+        else {}
+    )
+    gpu_r = {"gpu_device": 1} if is_gpu_mode else {}
     t0 = time.perf_counter()
-    if mode == "kv_transfer":
+    if mode in ("kv_transfer", "gpu_kv"):
         if backend.startswith("py_shm"):
             atomic = backend == "py_shm_atomic"
             scfg = {"type": "SharedMemoryConnector", "wakeup_scope": scope, "atomic_chunk_shm": atomic}
-            rcfg: dict[str, Any] = dict(scfg)
+            rcfg: dict[str, Any] = {**scfg, **gpu_r}
         else:
-            base = {
+            scfg = {
                 "type": "RustShmConnector",
                 "wakeup_scope": scope,
                 "num_slots": slots,
-                "slot_payload_bytes": actual_bytes + 64 * 1024,
+                "slot_payload_bytes": 256 * 1024 if is_gpu_ipc else actual_bytes + 64 * 1024,
                 "slot_meta_bytes": 16 * 1024,
                 "prefault": True,
+                **ipc_extra,
+                **({"gpu_device": 0} if is_gpu_ipc else {}),
             }
-            scfg = dict(base)
-            rcfg = {**base, "copy_on_read": backend == "rust_shm_copy"}
+            rcfg = {**scfg, "copy_on_read": backend == "rust_shm_copy", **gpu_r}
         cmd_qs[0].put(("open", mode, backend, rcfg, full_read))
         reader_init_ms = [ack_q.get(timeout=30)[2]]
         t0 = time.perf_counter()
         kv_sender = OmniKVTransferManager(
             OmniKVCacheConfig(connector_config=scfg, from_stage="0", to_stage="1", stage_id=0, need_send_cache=True)
         )
+        _ = kv_sender.connector
         sender_init_ms = (time.perf_counter() - t0) * 1000.0
     else:
         if backend.startswith("py_shm"):
             atomic = backend == "py_shm_atomic"
-            rcfg = {"stage_id": 1, "wakeup_scope": scope, "atomic_chunk_shm": atomic}
+            rcfg = {"stage_id": 1, "wakeup_scope": scope, "atomic_chunk_shm": atomic, **gpu_r}
             for i in range(fanout):
                 cmd_qs[i].put(("open", mode, backend, {**rcfg, "reader_id": i}, full_read))
             reader_init_ms = [ack_q.get(timeout=30)[2] for _ in range(fanout)]
@@ -293,9 +334,11 @@ def _run_case(
                     "role": "writer",
                     "shm_name": shm_name,
                     "num_slots": slots,
-                    "slot_payload_bytes": actual_bytes + 64 * 1024,
+                    "slot_payload_bytes": 256 * 1024 if is_gpu_ipc else actual_bytes + 64 * 1024,
                     "slot_meta_bytes": 16 * 1024,
                     "prefault": True,
+                    **ipc_extra,
+                    **({"gpu_device": 0} if is_gpu_ipc else {}),
                 }
             )
             sender_init_ms = (time.perf_counter() - t0) * 1000.0
@@ -304,6 +347,8 @@ def _run_case(
                 "shm_name": shm_name,
                 "prefault": True,
                 "copy_on_read": backend == "rust_shm_copy",
+                **({"gpu_ipc": True} if is_gpu_ipc else {}),
+                **gpu_r,
             }
             for i in range(fanout):
                 cmd_qs[i].put(("open", mode, backend, {**rcfg, "reader_id": i}, full_read))
@@ -311,19 +356,22 @@ def _run_case(
 
     def _round(step: int, *, verify_exact: bool = False) -> float:
         ts = time.perf_counter()
-        if mode == "kv_transfer":
+        if mode in ("kv_transfer", "gpu_kv"):
             req_id = f"kv_{step}"
             cmd_qs[0].put(("recv", req_id, None, verify_exact))
             kv_sender._transfer_kv_cache(kv_data, req_id)
         elif backend.startswith("py_shm"):
+            send_obj = {k: v.detach().cpu().contiguous() for k, v in payload.items()} if is_gpu_mode else payload
             for i in range(fanout):
                 key = f"b_{step}_{i}"
-                ok, _, meta = sender.put("0", "1", key, payload)
+                ok, _, meta = sender.put("0", "1", key, send_obj)
                 assert ok
                 cmd_qs[i].put(("recv", key, None if mode == "omni_payload" else meta, verify_exact))
         else:
+            to_cpu = is_gpu_mode and not is_gpu_ipc
+            send_obj = {k: v.detach().cpu().contiguous() for k, v in payload.items()} if to_cpu else payload
             key = f"r_{step}"
-            ok, _, meta = sender.put("0", "1", key, payload, expected_readers=fanout)
+            ok, _, meta = sender.put("0", "1", key, send_obj, expected_readers=fanout)
             assert ok
             for i in range(fanout):
                 cmd_qs[i].put(("recv", key, None if mode == "omni_payload" else meta, verify_exact))
@@ -334,7 +382,7 @@ def _run_case(
                 assert len(chk) == len(expected_leaves)
                 for got_v, exp_v in zip(chk, expected_leaves, strict=True):
                     assert abs(got_v - exp_v) <= max(1e-3, 1e-4 * abs(exp_v))
-            else:
+            elif not is_gpu_mode:
                 assert abs(chk - expected_chk) <= max(1e-3, 1e-4 * abs(expected_chk))
         return (time.perf_counter() - ts) * 1000.0
 
@@ -354,13 +402,19 @@ def _run_case(
             lats.append(_round(step))
         wall_s = time.perf_counter() - tw0
         sc1, smn1, smj1 = _rusage()
+        sender_health = _conn_health(kv_sender if kv_sender is not None else sender)
         for i in range(fanout):
             cmd_qs[i].put(("close",))
         rcpu, rmin, rmaj = 0.0, 0, 0
+        r_healths: list[dict[str, Any]] = []
         for _ in range(fanout):
-            tag, _, rc, rmn, rmj = ack_q.get(timeout=20)
+            tag, _, rc, rmn, rmj, rh = ack_q.get(timeout=20)
             assert tag == "closed"
             rcpu, rmin, rmaj = rcpu + rc, rmin + rmn, rmaj + rmj
+            r_healths.append(rh)
+        if is_gpu_ipc:
+            assert sender_health.get("gpu_ipc_puts", 0) >= iters and sender_health.get("l2_fallback_puts", 0) == 0
+            assert all(rh.get("gpu_ipc_gets", 0) >= iters for rh in r_healths)
     finally:
         if kv_sender is not None:
             kv_sender.close()
@@ -398,7 +452,7 @@ def _run_case(
 def main() -> None:
     logging.getLogger("vllm_omni").setLevel(logging.WARNING)
     p = argparse.ArgumentParser(description="Benchmark Omni stage-to-stage SHM connectors.")
-    p.add_argument("--mode", choices=["raw", "omni_payload", "kv_transfer"], default="raw")
+    p.add_argument("--mode", choices=["raw", "omni_payload", "kv_transfer", "gpu_tensor", "gpu_kv"], default="raw")
     p.add_argument("--backends", default="py_shm,py_shm_atomic,rust_shm_zc,rust_shm_copy")
     p.add_argument("--sizes", default="16K,256K,4M,16M,128M,512M")
     p.add_argument("--fanouts", default="1,4")
@@ -414,7 +468,8 @@ def main() -> None:
 
     backends = [b.strip() for b in args.backends.split(",") if b.strip()]
     sizes = [_sz(s) for s in args.sizes.split(",") if s.strip()]
-    fanouts = [1] if args.mode == "kv_transfer" else [int(f) for f in args.fanouts.split(",") if f.strip()]
+    f_list = [int(f) for f in args.fanouts.split(",") if f.strip()]
+    fanouts = [1] if args.mode in ("kv_transfer", "gpu_kv", "gpu_tensor") else f_list
     cpus = [int(c) for c in args.cpus.split(",") if c.strip()] or None
 
     _pin_cpu(cpus[0] if cpus else None)

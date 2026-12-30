@@ -15,11 +15,18 @@ use std::time::{Duration, Instant};
 use super::{ConnectorError, TransferDescriptor, TransferKind, MAX_GENERATION, MAX_READERS};
 
 const POOL_MAGIC: [u8; 8] = *b"OMNISHM1";
-const POOL_VERSION: u32 = 1;
+const POOL_VERSION: u32 = 2;
 const PAGE_SIZE: usize = 4096;
 const CACHE_LINE: usize = 64;
 const MAX_SLOTS: usize = 4096;
 pub const MAX_KEY_BYTES: usize = 256;
+pub const IPC_HANDLE_BYTES: usize = 64;
+pub const IPC_UUID_BYTES: usize = 16;
+pub const IPC_READER_EMPTY: u32 = 0;
+pub const IPC_READER_READY: u32 = 1;
+const IPC_READER_PUBLISHING: u32 = 2;
+pub const IPC_READER_UNAVAILABLE: u32 = 3;
+pub const IPC_READER_CLOSED: u32 = 4;
 
 #[inline]
 const fn checked_align_up(v: usize, align: usize) -> Option<usize> {
@@ -64,7 +71,12 @@ struct PoolHeader {
     _pad0: u32,
     next_gen: AtomicU64,
     total_size: u64,
-    _pad1: [u8; 32],
+    ipc_offset: u64,
+    ipc_bytes: u64,
+    ipc_writer_ready: AtomicU32,
+    ipc_poisoned: AtomicU32,
+    ipc_stopping: AtomicU32,
+    _pad1: [u8; 4],
 }
 
 #[repr(C, align(64))]
@@ -76,11 +88,21 @@ struct SlotMeta {
     meta_len: AtomicU32,
     codec: AtomicU16,
     flags: AtomicU16,
-    _pad: [u8; 28],
+    done_mask: AtomicU8,
+    kind: AtomicU8,
+    reserved: AtomicU8,
+    _pad: [u8; 25],
 }
+
+#[repr(C, align(64))]
+struct IpcWriterHeader { writer_pid: u32, device_index: u32, slab_bytes: u64, slab_slot_bytes: u64, writer_uuid: [u8; IPC_UUID_BYTES], mem_handle: [u8; IPC_HANDLE_BYTES], _pad: [u8; 24] }
+#[repr(C, align(64))]
+struct IpcReaderEntry { ready: AtomicU32, reader_pid: AtomicU32, device_index: AtomicU32, _pad0: u32, reader_uuid: [u8; IPC_UUID_BYTES], _pad1: [u8; 32] }
 
 const _: () = assert!(std::mem::size_of::<PoolHeader>() == 128);
 const _: () = assert!(std::mem::size_of::<SlotMeta>() == 64);
+const _: () = assert!(std::mem::size_of::<IpcWriterHeader>() == 128);
+const _: () = assert!(std::mem::size_of::<IpcReaderEntry>() == 64);
 
 #[derive(Debug, Clone)]
 pub struct ShmPoolConfig {
@@ -89,7 +111,13 @@ pub struct ShmPoolConfig {
     pub slot_payload_bytes: usize,
     pub slot_meta_bytes: usize,
     pub prefault: bool,
+    pub ipc_enabled: bool,
 }
+
+#[derive(Debug, Clone)]
+pub struct IpcWriterInfo { pub writer_pid: u32, pub device_index: u32, pub writer_uuid: [u8; IPC_UUID_BYTES], pub slab_bytes: u64, pub slab_slot_bytes: u64, pub mem_handle: [u8; IPC_HANDLE_BYTES], pub ready_event_handles: Vec<u8> }
+#[derive(Debug, Clone)]
+pub struct IpcReaderInfo { pub state: u32, pub reader_pid: u32, pub device_index: u32, pub reader_uuid: [u8; IPC_UUID_BYTES], pub done_event_handles: Vec<u8> }
 
 #[derive(Debug, Clone, Copy)]
 pub struct PoolStats {
@@ -128,6 +156,23 @@ impl MmapRegion {
         let h = self.header();
         unsafe { self.ptr.add(h.data_offset as usize + idx * h.slot_stride as usize) }
     }
+    fn ipc_writer_hdr_ptr(&self) -> *mut IpcWriterHeader { unsafe { self.ptr.add(self.header().ipc_offset as usize) as *mut IpcWriterHeader } }
+    fn ipc_ready_events_ptr(&self) -> *mut u8 { unsafe { self.ptr.add(self.header().ipc_offset as usize + std::mem::size_of::<IpcWriterHeader>()) } }
+    fn ipc_reader_entry_ptr(&self, reader_id: usize) -> *mut IpcReaderEntry {
+        let h = self.header();
+        unsafe { self.ptr.add(h.ipc_offset as usize + std::mem::size_of::<IpcWriterHeader>() + (h.num_slots as usize) * IPC_HANDLE_BYTES + reader_id * std::mem::size_of::<IpcReaderEntry>()) as *mut IpcReaderEntry }
+    }
+    fn ipc_done_events_ptr(&self, reader_id: usize) -> *mut u8 {
+        let (h, ns) = (self.header(), self.header().num_slots as usize);
+        unsafe { self.ptr.add(h.ipc_offset as usize + std::mem::size_of::<IpcWriterHeader>() + ns * IPC_HANDLE_BYTES + MAX_READERS * std::mem::size_of::<IpcReaderEntry>() + reader_id * ns * IPC_HANDLE_BYTES) }
+    }
+    fn unclaim_slot(&self, slot_idx: usize, generation: u64, reader_id: u8) {
+        let (bit, sm) = (1u8 << reader_id, self.slot_meta(slot_idx));
+        let mut cur = sm.state.load(Ordering::Acquire);
+        while state_gen(cur) == generation && (state_claimed(cur) & bit) != 0 {
+            match sm.state.compare_exchange_weak(cur, pack_state(generation, state_pending(cur), state_claimed(cur) & !bit), Ordering::AcqRel, Ordering::Acquire) { Ok(_) => break, Err(a) => cur = a }
+        }
+    }
     fn unlink_once(&self) {
         if self.unlink_on_drop && !self.unlinked.swap(true, Ordering::AcqRel) {
             unsafe { libc::shm_unlink(self.shm_name.as_ptr()); }
@@ -147,7 +192,7 @@ pub struct SlotPin {
     slot_idx: usize,
     generation: u64,
     reader_id: u8,
-    key_len: usize,
+    kind: TransferKind,
     meta_len: usize,
     payload_offset: usize,
     payload_len: usize,
@@ -161,16 +206,18 @@ unsafe impl Sync for SlotPin {}
 impl SlotPin {
     #[inline] pub fn slot_idx(&self) -> usize { self.slot_idx }
     #[inline] pub fn generation(&self) -> u64 { self.generation }
+    #[inline] pub fn kind(&self) -> TransferKind { self.kind }
     #[inline] pub fn codec(&self) -> u16 { self.codec }
     #[inline] pub fn flags(&self) -> u16 { self.flags }
     #[inline] pub fn payload_len(&self) -> usize { self.payload_len }
+    #[inline] pub fn host_payload_len(&self) -> usize { if self.kind == TransferKind::Ipc { 0 } else { self.payload_len } }
     #[inline]
     pub fn payload_ptr(&self) -> *const u8 {
         unsafe { self.region.slot_data_ptr(self.slot_idx).add(self.payload_offset) }
     }
     #[inline]
     pub fn payload_bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.payload_ptr(), self.payload_len) }
+        unsafe { std::slice::from_raw_parts(self.payload_ptr(), self.host_payload_len()) }
     }
     #[inline]
     pub fn metadata_bytes(&self) -> &[u8] {
@@ -179,20 +226,18 @@ impl SlotPin {
             std::slice::from_raw_parts(p, self.meta_len)
         }
     }
+    pub fn complete_ipc(&self) -> Result<(), ConnectorError> {
+        if self.kind != TransferKind::Ipc { return Err(ConnectorError::InvalidArgument("complete_ipc called on non-IPC slot")); }
+        let (bit, sm) = (1u8 << self.reader_id, self.region.slot_meta(self.slot_idx));
+        let st = sm.state.load(Ordering::Acquire);
+        if state_gen(st) != self.generation || (state_claimed(st) & bit) == 0 { return Err(ConnectorError::InvalidDescriptor("IPC slot claim is no longer active")); }
+        sm.done_mask.fetch_or(bit, Ordering::Release); Ok(())
+    }
 }
 
 impl Drop for SlotPin {
     fn drop(&mut self) {
-        let bit = 1u8 << self.reader_id;
-        let sm = self.region.slot_meta(self.slot_idx);
-        let mut cur = sm.state.load(Ordering::Acquire);
-        while state_gen(cur) == self.generation && (state_claimed(cur) & bit) != 0 {
-            let next = pack_state(self.generation, state_pending(cur), state_claimed(cur) & !bit);
-            match sm.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(a) => cur = a,
-            }
-        }
+        self.region.unclaim_slot(self.slot_idx, self.generation, self.reader_id);
     }
 }
 
@@ -204,41 +249,49 @@ pub struct ShmPool {
     local_closed: AtomicBool,
 }
 
-fn compute_layout(num_slots: usize, meta: usize, payload: usize) -> Result<(usize, usize, usize, usize, usize), ConnectorError> {
-    if num_slots == 0 || num_slots > MAX_SLOTS {
-        return Err(ConnectorError::InvalidArgument("num_slots must be in 1..=4096"));
+struct PoolLayout { meta_al: usize, pay_al: usize, stride: usize, ipc_off: usize, ipc_bytes: usize, data_off: usize, total: usize }
+
+fn compute_layout(num_slots: usize, meta: usize, payload: usize, ipc_enabled: bool) -> Result<PoolLayout, ConnectorError> {
+    if num_slots == 0 || num_slots > MAX_SLOTS || meta < MAX_KEY_BYTES {
+        return Err(ConnectorError::InvalidArgument("invalid num_slots or slot_meta_bytes"));
     }
-    if meta < MAX_KEY_BYTES {
-        return Err(ConnectorError::InvalidArgument("slot_meta_bytes must be >= 256"));
-    }
-    let meta_al = checked_align_up(meta, CACHE_LINE).ok_or(ConnectorError::InvalidArgument("meta overflow"))?;
-    let pay_al = checked_align_up(payload, CACHE_LINE).ok_or(ConnectorError::InvalidArgument("payload overflow"))?;
-    let stride = meta_al.checked_add(pay_al).ok_or(ConnectorError::InvalidArgument("stride overflow"))?;
-    let slots_b = num_slots.checked_mul(std::mem::size_of::<SlotMeta>()).ok_or(ConnectorError::InvalidArgument("slots overflow"))?;
-    let hdr_and_slots = std::mem::size_of::<PoolHeader>().checked_add(slots_b).ok_or(ConnectorError::InvalidArgument("header overflow"))?;
-    let data_off = checked_align_up(hdr_and_slots, CACHE_LINE).ok_or(ConnectorError::InvalidArgument("data_offset overflow"))?;
-    let total = num_slots.checked_mul(stride).and_then(|b| data_off.checked_add(b)).ok_or(ConnectorError::InvalidArgument("size overflow"))?;
-    Ok((meta_al, pay_al, stride, data_off, total))
+    let err = || ConnectorError::InvalidArgument("layout overflow");
+    let (meta_al, pay_al) = (checked_align_up(meta, CACHE_LINE).ok_or_else(err)?, checked_align_up(payload, CACHE_LINE).ok_or_else(err)?);
+    let stride = meta_al.checked_add(pay_al).ok_or_else(err)?;
+    let hdr_and_slots = std::mem::size_of::<PoolHeader>().checked_add(num_slots.checked_mul(std::mem::size_of::<SlotMeta>()).ok_or_else(err)?).ok_or_else(err)?;
+    let (ipc_off, ipc_bytes, data_off) = if ipc_enabled {
+        let ready_b = num_slots.checked_mul(IPC_HANDLE_BYTES).ok_or_else(err)?;
+        let raw_ipc = std::mem::size_of::<IpcWriterHeader>()
+            .checked_add(ready_b).and_then(|v| v.checked_add(MAX_READERS * std::mem::size_of::<IpcReaderEntry>()))
+            .and_then(|v| v.checked_add(MAX_READERS.checked_mul(ready_b)?)).ok_or_else(err)?;
+        let ipc_b = checked_align_up(raw_ipc, CACHE_LINE).ok_or_else(err)?;
+        let off = checked_align_up(hdr_and_slots, CACHE_LINE).ok_or_else(err)?;
+        (off, ipc_b, checked_align_up(off.checked_add(ipc_b).ok_or_else(err)?, CACHE_LINE).ok_or_else(err)?)
+    } else {
+        (0, 0, checked_align_up(hdr_and_slots, CACHE_LINE).ok_or_else(err)?)
+    };
+    let total = num_slots.checked_mul(stride).and_then(|b| data_off.checked_add(b)).ok_or_else(err)?;
+    Ok(PoolLayout { meta_al, pay_al, stride, ipc_off, ipc_bytes, data_off, total })
 }
 
 impl ShmPool {
     pub fn create(cfg: &ShmPoolConfig) -> Result<Self, ConnectorError> {
-        let (meta_al, pay_al, stride, data_off, total) = compute_layout(cfg.num_slots, cfg.slot_meta_bytes, cfg.slot_payload_bytes)?;
+        let layout = compute_layout(cfg.num_slots, cfg.slot_meta_bytes, cfg.slot_payload_bytes, cfg.ipc_enabled)?;
         let shm_name = sanitize_shm_name(&cfg.shm_name)?;
         let pool_id = random_pool_id()?;
         let fd = unsafe {
             libc::shm_open(shm_name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600)
         };
         if fd < 0 { return Err(ConnectorError::Io(last_errno())); }
-        let frc = fallocate_retry(fd, total);
+        let frc = fallocate_retry(fd, layout.total);
         if frc != 0 {
             unsafe { libc::close(fd); libc::shm_unlink(shm_name.as_ptr()); }
             return Err(ConnectorError::Io(frc));
         }
-        let region = map_region(fd, total, shm_name, true)?;
+        let region = map_region(fd, layout.total, shm_name, true)?;
         unsafe {
             if cfg.prefault {
-                for off in (PAGE_SIZE..total).step_by(PAGE_SIZE) {
+                for off in (PAGE_SIZE..layout.total).step_by(PAGE_SIZE) {
                     ptr::write_volatile(region.ptr.add(off), 0u8);
                 }
             }
@@ -246,12 +299,17 @@ impl ShmPool {
             ptr::addr_of_mut!((*h).magic).write(POOL_MAGIC);
             ptr::addr_of_mut!((*h).version).write(POOL_VERSION);
             ptr::addr_of_mut!((*h).num_slots).write(cfg.num_slots as u32);
-            ptr::addr_of_mut!((*h).slot_meta_bytes).write(meta_al as u64);
-            ptr::addr_of_mut!((*h).slot_payload_bytes).write(pay_al as u64);
-            ptr::addr_of_mut!((*h).slot_stride).write(stride as u64);
-            ptr::addr_of_mut!((*h).data_offset).write(data_off as u64);
+            ptr::addr_of_mut!((*h).slot_meta_bytes).write(layout.meta_al as u64);
+            ptr::addr_of_mut!((*h).slot_payload_bytes).write(layout.pay_al as u64);
+            ptr::addr_of_mut!((*h).slot_stride).write(layout.stride as u64);
+            ptr::addr_of_mut!((*h).data_offset).write(layout.data_off as u64);
             ptr::addr_of_mut!((*h).pool_id).write(pool_id);
-            ptr::addr_of_mut!((*h).total_size).write(total as u64);
+            ptr::addr_of_mut!((*h).total_size).write(layout.total as u64);
+            ptr::addr_of_mut!((*h).ipc_offset).write(layout.ipc_off as u64);
+            ptr::addr_of_mut!((*h).ipc_bytes).write(layout.ipc_bytes as u64);
+            (*h).ipc_writer_ready.store(0, Ordering::Relaxed);
+            (*h).ipc_poisoned.store(0, Ordering::Relaxed);
+            (*h).ipc_stopping.store(0, Ordering::Relaxed);
             (*h).closed.store(0, Ordering::Relaxed);
             (*h).wake_seq.store(0, Ordering::Relaxed);
             (*h).next_gen.store(1, Ordering::Relaxed);
@@ -292,9 +350,16 @@ impl ShmPool {
             return Err(ConnectorError::InvalidDescriptor("SHM header mismatch"));
         }
         let (ns, sm, sp) = (h.num_slots as usize, h.slot_meta_bytes as usize, h.slot_payload_bytes as usize);
-        let (exp_meta, exp_pay, exp_stride, exp_off, exp_total) = compute_layout(ns, sm, sp)
+        let layout = compute_layout(ns, sm, sp, h.ipc_bytes != 0)
             .map_err(|_| ConnectorError::InvalidDescriptor("invalid SHM header geometry"))?;
-        if sm != exp_meta || sp != exp_pay || h.slot_stride as usize != exp_stride || h.data_offset as usize != exp_off || total != exp_total {
+        if sm != layout.meta_al
+            || sp != layout.pay_al
+            || h.slot_stride as usize != layout.stride
+            || h.ipc_offset as usize != layout.ipc_off
+            || h.ipc_bytes as usize != layout.ipc_bytes
+            || h.data_offset as usize != layout.data_off
+            || total != layout.total
+        {
             return Err(ConnectorError::InvalidDescriptor("SHM header bounds check failed"));
         }
         if prefault {
@@ -307,8 +372,131 @@ impl ShmPool {
 
     pub fn pool_id(&self) -> [u8; 16] { self.region.header().pool_id }
     pub fn num_slots(&self) -> usize { self.region.header().num_slots as usize }
+    pub fn has_ipc(&self) -> bool { self.region.header().ipc_bytes != 0 }
+    pub fn is_ipc_poisoned(&self) -> bool { self.region.header().ipc_poisoned.load(Ordering::Acquire) != 0 }
+    pub fn is_ipc_stopping(&self) -> bool {
+        self.has_ipc() && self.region.header().ipc_stopping.load(Ordering::SeqCst) != 0
+    }
+    fn wake_all(&self) { let h = self.region.header(); h.wake_seq.fetch_add(1, Ordering::Release); futex_wake_all(&h.wake_seq); }
+    pub fn poison_ipc(&self) { self.region.header().ipc_poisoned.store(1, Ordering::Release); self.wake_all(); }
+    pub fn mark_ipc_stopping(&self) {
+        if self.has_ipc() {
+            self.region.header().ipc_stopping.store(1, Ordering::SeqCst);
+            self.wake_all();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_ipc_writer(
+        &self, writer_pid: u32, device_index: u32, writer_uuid: [u8; IPC_UUID_BYTES],
+        slab_bytes: u64, slab_slot_bytes: u64, mem_handle: [u8; IPC_HANDLE_BYTES], ready_event_handles: &[u8],
+    ) -> Result<(), ConnectorError> {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, ns) = (self.region.header(), self.num_slots());
+        if !self.is_writer || !self.has_ipc() || h.ipc_writer_ready.load(Ordering::Acquire) != 0
+            || ready_event_handles.len() != ns * IPC_HANDLE_BYTES || slab_slot_bytes == 0
+            || slab_bytes < (ns as u64).saturating_mul(slab_slot_bytes)
+        { return Err(ConnectorError::InvalidArgument("invalid IPC writer publish")); }
+        unsafe {
+            self.region.ipc_writer_hdr_ptr().write(IpcWriterHeader { writer_pid, device_index, slab_bytes, slab_slot_bytes, writer_uuid, mem_handle, _pad: [0; 24] });
+            ptr::copy_nonoverlapping(ready_event_handles.as_ptr(), self.region.ipc_ready_events_ptr(), ready_event_handles.len());
+        }
+        h.ipc_writer_ready.store(1, Ordering::Release);
+        self.wake_all(); Ok(())
+    }
+    pub fn ipc_writer_info(&self) -> Option<IpcWriterInfo> {
+        let h = self.region.header();
+        if h.ipc_bytes == 0 || h.ipc_writer_ready.load(Ordering::Acquire) == 0 { return None; }
+        let mut ready_event_handles = vec![0u8; self.num_slots() * IPC_HANDLE_BYTES];
+        let wh = unsafe { ptr::copy_nonoverlapping(self.region.ipc_ready_events_ptr(), ready_event_handles.as_mut_ptr(), ready_event_handles.len()); &*self.region.ipc_writer_hdr_ptr() };
+        Some(IpcWriterInfo { writer_pid: wh.writer_pid, device_index: wh.device_index, writer_uuid: wh.writer_uuid, slab_bytes: wh.slab_bytes, slab_slot_bytes: wh.slab_slot_bytes, mem_handle: wh.mem_handle, ready_event_handles })
+    }
+    pub fn begin_ipc_reader_attach(&self, reader_id: u8, reader_pid: u32) -> Result<(), ConnectorError> {
+        if !self.has_ipc() || reader_id as usize >= MAX_READERS {
+            return Err(ConnectorError::InvalidArgument("invalid IPC reader_id"));
+        }
+        let ep = self.region.ipc_reader_entry_ptr(reader_id as usize);
+        let entry = unsafe { &*ep };
+        if entry
+            .ready
+            .compare_exchange(IPC_READER_EMPTY, IPC_READER_PUBLISHING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ConnectorError::InvalidArgument("IPC reader slot already registered"));
+        }
+        entry.reader_pid.store(reader_pid, Ordering::SeqCst);
+        if self.is_closed() || self.is_ipc_stopping() {
+            entry.ready.store(IPC_READER_CLOSED, Ordering::SeqCst);
+            self.wake_all();
+            return Err(ConnectorError::PoolClosed);
+        }
+        Ok(())
+    }
+    pub fn publish_ipc_reader(&self, reader_id: u8, reader_pid: u32, device_index: u32, reader_uuid: [u8; IPC_UUID_BYTES], done_event_handles: &[u8]) -> Result<(), ConnectorError> {
+        let expected = self.num_slots() * IPC_HANDLE_BYTES;
+        if !self.has_ipc() || reader_id as usize >= MAX_READERS || done_event_handles.len() != expected { return Err(ConnectorError::InvalidArgument("invalid IPC reader registration")); }
+        let ep = self.region.ipc_reader_entry_ptr(reader_id as usize);
+        let entry = unsafe { &*ep };
+        let prev = entry.ready.load(Ordering::SeqCst);
+        if prev == IPC_READER_EMPTY {
+            if entry.ready.compare_exchange(IPC_READER_EMPTY, IPC_READER_PUBLISHING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return Err(ConnectorError::InvalidArgument("IPC reader slot already registered"));
+            }
+            entry.reader_pid.store(reader_pid, Ordering::SeqCst);
+            if self.is_closed() || self.is_ipc_stopping() {
+                entry.ready.store(IPC_READER_CLOSED, Ordering::SeqCst);
+                self.wake_all();
+                return Err(ConnectorError::PoolClosed);
+            }
+        } else if prev != IPC_READER_PUBLISHING {
+            return Err(ConnectorError::InvalidArgument("IPC reader slot already registered"));
+        } else if self.is_closed() || self.is_ipc_stopping() {
+            return Err(ConnectorError::PoolClosed);
+        }
+        entry.reader_pid.store(reader_pid, Ordering::SeqCst); entry.device_index.store(device_index, Ordering::Relaxed);
+        unsafe { ptr::addr_of_mut!((*ep).reader_uuid).write(reader_uuid); ptr::copy_nonoverlapping(done_event_handles.as_ptr(), self.region.ipc_done_events_ptr(reader_id as usize), expected); }
+        entry.ready.store(IPC_READER_READY, Ordering::SeqCst); self.wake_all(); Ok(())
+    }
+    pub fn publish_ipc_reader_unavailable(&self, reader_id: u8, reader_pid: u32) -> Result<(), ConnectorError> {
+        if !self.has_ipc() || reader_id as usize >= MAX_READERS { return Err(ConnectorError::InvalidArgument("invalid IPC reader_id")); }
+        let entry = unsafe { &*self.region.ipc_reader_entry_ptr(reader_id as usize) };
+        let prev = entry.ready.load(Ordering::SeqCst);
+        if prev == IPC_READER_EMPTY {
+            if entry.ready.compare_exchange(IPC_READER_EMPTY, IPC_READER_PUBLISHING, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                entry.reader_pid.store(reader_pid, Ordering::Relaxed);
+                entry.ready.store(IPC_READER_UNAVAILABLE, Ordering::SeqCst);
+                self.wake_all();
+            }
+        } else if prev == IPC_READER_PUBLISHING {
+            entry.reader_pid.store(reader_pid, Ordering::Relaxed);
+            entry.ready.store(IPC_READER_UNAVAILABLE, Ordering::SeqCst);
+            self.wake_all();
+        }
+        Ok(())
+    }
+    pub fn mark_ipc_reader_closed(&self, reader_id: u8) -> Result<(), ConnectorError> {
+        if !self.has_ipc() || reader_id as usize >= MAX_READERS {
+            return Err(ConnectorError::InvalidArgument("invalid IPC reader_id"));
+        }
+        let entry = unsafe { &*self.region.ipc_reader_entry_ptr(reader_id as usize) };
+        if entry.ready.swap(IPC_READER_CLOSED, Ordering::SeqCst) != IPC_READER_CLOSED {
+            self.wake_all();
+        }
+        Ok(())
+    }
+    pub fn ipc_reader_info(&self, reader_id: u8) -> Result<IpcReaderInfo, ConnectorError> {
+        if !self.has_ipc() || reader_id as usize >= MAX_READERS { return Err(ConnectorError::InvalidArgument("invalid IPC reader_id")); }
+        let ep = self.region.ipc_reader_entry_ptr(reader_id as usize);
+        let (entry, state, reader_pid) = (unsafe { &*ep }, unsafe { (*ep).ready.load(Ordering::SeqCst) }, unsafe { (*ep).reader_pid.load(Ordering::SeqCst) });
+        if state != IPC_READER_READY { return Ok(IpcReaderInfo { state, reader_pid, device_index: 0, reader_uuid: [0; IPC_UUID_BYTES], done_event_handles: Vec::new() }); }
+        let mut done_event_handles = vec![0u8; self.num_slots() * IPC_HANDLE_BYTES];
+        unsafe { ptr::copy_nonoverlapping(self.region.ipc_done_events_ptr(reader_id as usize), done_event_handles.as_mut_ptr(), done_event_handles.len()); }
+        Ok(IpcReaderInfo { state, reader_pid, device_index: entry.device_index.load(Ordering::Relaxed), reader_uuid: unsafe { (*ep).reader_uuid }, done_event_handles })
+    }
     pub fn is_closed(&self) -> bool {
-        self.local_closed.load(Ordering::Acquire) || self.region.header().closed.load(Ordering::Acquire) != 0
+        self.local_closed.load(Ordering::Acquire)
+            || self.region.header().closed.load(Ordering::Acquire) != 0
+            || (!self.is_writer && self.is_ipc_stopping())
     }
     pub fn close(&self) {
         self.local_closed.store(true, Ordering::Release);
@@ -329,11 +517,48 @@ impl ShmPool {
         let Some(deadline) = Instant::now().checked_add(timeout) else { return false; };
         loop {
             if h.wake_seq.load(Ordering::Acquire) != expected { return true; }
-            if self.is_closed() { return false; }
+            if self.is_closed() || (self.has_ipc() && self.is_ipc_poisoned()) { return false; }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else { return false; };
             if rem.is_zero() { return false; }
             futex_wait(&h.wake_seq, expected, rem);
         }
+    }
+
+    fn find_free_slot_locked(&self) -> Result<usize, ConnectorError> {
+        let (n, start) = (self.num_slots(), self.cursor.load(Ordering::Relaxed) as usize % self.num_slots());
+        let slot_idx = (0..n).map(|o| (start + o) % n).find(|&i| {
+            let sm = self.region.slot_meta(i);
+            let st = sm.state.load(Ordering::Acquire);
+            state_pending(st) == 0 && state_claimed(st) == 0 && sm.reserved.load(Ordering::Acquire) == 0
+        }).ok_or(ConnectorError::PoolFull)?;
+        self.cursor.store(((slot_idx + 1) % n) as u32, Ordering::Relaxed);
+        Ok(slot_idx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_and_publish_locked(
+        &self, slot_idx: usize, key: &[u8], metadata: &[u8], payload_slices: &[&[u8]],
+        kind: TransferKind, codec: u16, flags: u16, reader_mask: u8, payload_len: u64,
+    ) -> Result<TransferDescriptor, ConnectorError> {
+        let (h, sm) = (self.region.header(), self.region.slot_meta(slot_idx));
+        let gen = h.next_gen.fetch_add(1, Ordering::Relaxed);
+        if gen == 0 || gen > MAX_GENERATION { return Err(ConnectorError::GenerationExhausted); }
+        sm.state.store(pack_state(gen, 0, 0), Ordering::Release);
+        fence(Ordering::Release);
+        let (base, meta_cap) = (self.region.slot_data_ptr(slot_idx), h.slot_meta_bytes as usize);
+        unsafe {
+            for (dst, &src) in std::slice::from_raw_parts(base as *const AtomicU8, key.len()).iter().zip(key.iter()) { dst.store(src, Ordering::Relaxed); }
+            if !metadata.is_empty() { ptr::copy_nonoverlapping(metadata.as_ptr(), base.add(MAX_KEY_BYTES), metadata.len()); }
+            let mut dst = base.add(meta_cap);
+            for s in payload_slices { if !s.is_empty() { ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len()); dst = dst.add(s.len()); } }
+        }
+        sm.key_tag.store(fnv1a_64(key), Ordering::Relaxed); sm.key_len.store(key.len() as u32, Ordering::Relaxed);
+        sm.meta_len.store(metadata.len() as u32, Ordering::Relaxed); sm.payload_len.store(payload_len, Ordering::Relaxed);
+        sm.codec.store(codec, Ordering::Relaxed); sm.flags.store(flags, Ordering::Relaxed); sm.kind.store(kind as u8, Ordering::Relaxed);
+        if kind == TransferKind::Ipc { sm.done_mask.store(0, Ordering::Relaxed); sm.reserved.store(0, Ordering::Relaxed); }
+        sm.state.store(pack_state(gen, reader_mask, 0), Ordering::Release);
+        self.wake_all();
+        Ok(TransferDescriptor { kind, flags, pool_id: h.pool_id, generation: gen, slot: slot_idx as u32, reader: reader_mask.trailing_zeros() as u16, codec, payload_offset: if kind == TransferKind::Ipc { 0 } else { meta_cap as u64 }, payload_bytes: payload_len, metadata_bytes: metadata.len() as u32, extension_bytes: 0 })
     }
 
     pub fn put_slices(
@@ -341,104 +566,84 @@ impl ShmPool {
     ) -> Result<TransferDescriptor, ConnectorError> {
         if !self.is_writer { return Err(ConnectorError::InvalidArgument("put on reader pool")); }
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_closed() { return Err(ConnectorError::PoolClosed); }
-        if key.is_empty() || key.len() > MAX_KEY_BYTES {
-            return Err(ConnectorError::InvalidArgument("key length must be in 1..=256"));
+        if self.is_closed() || self.is_ipc_stopping() { return Err(ConnectorError::PoolClosed); }
+        if key.is_empty() || key.len() > MAX_KEY_BYTES || reader_mask == 0 {
+            return Err(ConnectorError::InvalidArgument("invalid key or reader_mask"));
         }
-        if reader_mask == 0 { return Err(ConnectorError::InvalidArgument("reader_mask must be non-zero")); }
         let h = self.region.header();
         let (meta_cap, pay_cap) = (h.slot_meta_bytes as usize, h.slot_payload_bytes as usize);
-        let meta_total = MAX_KEY_BYTES
-            .checked_add(metadata.len())
-            .ok_or(ConnectorError::InvalidArgument("meta overflow"))?;
-        if meta_total > meta_cap {
-            return Err(ConnectorError::MetadataTooLarge { size: meta_total, capacity: meta_cap });
-        }
+        let meta_total = MAX_KEY_BYTES.checked_add(metadata.len()).ok_or(ConnectorError::InvalidArgument("meta overflow"))?;
+        if meta_total > meta_cap { return Err(ConnectorError::MetadataTooLarge { size: meta_total, capacity: meta_cap }); }
         let mut pay_total = 0usize;
         for s in payload_slices {
             pay_total = pay_total.checked_add(s.len()).ok_or(ConnectorError::InvalidArgument("payload overflow"))?;
         }
-        if pay_total > pay_cap {
-            return Err(ConnectorError::PayloadTooLarge { size: pay_total, capacity: pay_cap });
-        }
-
-        let n = h.num_slots as usize;
-        let start = self.cursor.load(Ordering::Relaxed) as usize % n;
-        let slot_idx = (0..n)
-            .map(|o| (start + o) % n)
-            .find(|&i| {
-                let st = self.region.slot_meta(i).state.load(Ordering::Acquire);
-                state_pending(st) == 0 && state_claimed(st) == 0
-            })
-            .ok_or(ConnectorError::PoolFull)?;
-
-        let gen = h.next_gen.fetch_add(1, Ordering::Relaxed);
-        if gen == 0 || gen > MAX_GENERATION { return Err(ConnectorError::GenerationExhausted); }
-
-        let sm = self.region.slot_meta(slot_idx);
-        sm.state.store(pack_state(gen, 0, 0), Ordering::Release);
-        fence(Ordering::Release);
-
-        let base = self.region.slot_data_ptr(slot_idx);
-        unsafe {
-            let key_atoms = std::slice::from_raw_parts(base as *const AtomicU8, key.len());
-            for (dst, &src) in key_atoms.iter().zip(key.iter()) {
-                dst.store(src, Ordering::Relaxed);
-            }
-            if !metadata.is_empty() {
-                ptr::copy_nonoverlapping(metadata.as_ptr(), base.add(MAX_KEY_BYTES), metadata.len());
-            }
-            let mut dst = base.add(meta_cap);
-            for s in payload_slices {
-                if !s.is_empty() {
-                    ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
-                    dst = dst.add(s.len());
-                }
-            }
-        }
-        sm.key_tag.store(fnv1a_64(key), Ordering::Relaxed);
-        sm.key_len.store(key.len() as u32, Ordering::Relaxed);
-        sm.meta_len.store(metadata.len() as u32, Ordering::Relaxed);
-        sm.payload_len.store(pay_total as u64, Ordering::Relaxed);
-        sm.codec.store(codec, Ordering::Relaxed);
-        sm.flags.store(flags, Ordering::Relaxed);
-        sm.state.store(pack_state(gen, reader_mask, 0), Ordering::Release);
-
-        self.cursor.store(((slot_idx + 1) % n) as u32, Ordering::Relaxed);
-        h.wake_seq.fetch_add(1, Ordering::Release);
-        futex_wake_all(&h.wake_seq);
-
-        Ok(TransferDescriptor {
-            kind: TransferKind::Shm, flags, pool_id: h.pool_id, generation: gen,
-            slot: slot_idx as u32, reader: reader_mask.trailing_zeros() as u16, codec,
-            payload_offset: meta_cap as u64, payload_bytes: pay_total as u64,
-            metadata_bytes: metadata.len() as u32, extension_bytes: 0,
-        })
+        if pay_total > pay_cap { return Err(ConnectorError::PayloadTooLarge { size: pay_total, capacity: pay_cap }); }
+        let slot_idx = self.find_free_slot_locked()?;
+        self.write_and_publish_locked(slot_idx, key, metadata, payload_slices, TransferKind::Shm, codec, flags, reader_mask, pay_total as u64)
     }
 
-    fn build_pin(&self, slot_idx: usize, generation: u64, reader_id: u8) -> SlotPin {
-        let h = self.region.header();
-        let sm = self.region.slot_meta(slot_idx);
-        SlotPin {
-            region: Arc::clone(&self.region), slot_idx, generation, reader_id,
-            key_len: sm.key_len.load(Ordering::Relaxed) as usize,
-            meta_len: sm.meta_len.load(Ordering::Relaxed) as usize,
-            payload_offset: h.slot_meta_bytes as usize,
-            payload_len: sm.payload_len.load(Ordering::Relaxed) as usize,
-            codec: sm.codec.load(Ordering::Relaxed),
-            flags: sm.flags.load(Ordering::Relaxed),
+    fn ipc_writer_check(&self) -> Result<(), ConnectorError> {
+        if !self.is_writer || !self.has_ipc() { return Err(ConnectorError::InvalidArgument("requires IPC writer pool")); }
+        if self.is_closed() || self.is_ipc_stopping() { return Err(ConnectorError::PoolClosed); }
+        if self.is_ipc_poisoned() { return Err(ConnectorError::IpcPoisoned); }
+        Ok(())
+    }
+    pub fn reserve_ipc_slot(&self) -> Result<(usize, u8), ConnectorError> {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ipc_writer_check()?;
+        if self.region.header().ipc_writer_ready.load(Ordering::Acquire) == 0 { return Err(ConnectorError::InvalidArgument("IPC writer not published")); }
+        let (slot_idx, sm) = { let i = self.find_free_slot_locked()?; (i, self.region.slot_meta(i)) };
+        sm.reserved.store(1, Ordering::Release);
+        Ok((slot_idx, sm.done_mask.load(Ordering::Acquire)))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ipc_slot(&self, slot_idx: usize, key: &[u8], metadata: &[u8], codec: u16, flags: u16, reader_mask: u8, gpu_payload_bytes: u64) -> Result<TransferDescriptor, ConnectorError> {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ipc_writer_check()?;
+        if key.is_empty() || key.len() > MAX_KEY_BYTES || reader_mask == 0 || slot_idx >= self.num_slots() || self.region.slot_meta(slot_idx).reserved.load(Ordering::Acquire) == 0 {
+            return Err(ConnectorError::InvalidArgument("invalid IPC commit arguments"));
         }
+        let meta_cap = self.region.header().slot_meta_bytes as usize;
+        let meta_total = MAX_KEY_BYTES.checked_add(metadata.len()).ok_or(ConnectorError::InvalidArgument("meta overflow"))?;
+        if meta_total > meta_cap { return Err(ConnectorError::MetadataTooLarge { size: meta_total, capacity: meta_cap }); }
+        let slab_slot_bytes = unsafe { (*self.region.ipc_writer_hdr_ptr()).slab_slot_bytes };
+        if gpu_payload_bytes > slab_slot_bytes { return Err(ConnectorError::PayloadTooLarge { size: gpu_payload_bytes as usize, capacity: slab_slot_bytes as usize }); }
+        self.write_and_publish_locked(slot_idx, key, metadata, &[], TransferKind::Ipc, codec, flags, reader_mask, gpu_payload_bytes)
+    }
+    pub fn abort_ipc_slot(&self, slot_idx: usize) -> Result<(), ConnectorError> {
+        if !self.is_writer || !self.has_ipc() { return Err(ConnectorError::InvalidArgument("requires IPC writer pool")); }
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if slot_idx >= self.num_slots() { return Err(ConnectorError::InvalidArgument("slot_idx out of range")); }
+        self.region.slot_meta(slot_idx).reserved.store(0, Ordering::Release); Ok(())
+    }
+
+    fn build_pin(&self, slot_idx: usize, generation: u64, reader_id: u8) -> Result<SlotPin, ConnectorError> {
+        let (h, sm) = (self.region.header(), self.region.slot_meta(slot_idx));
+        let kind = TransferKind::from_u8(sm.kind.load(Ordering::Relaxed)).ok_or(ConnectorError::InvalidDescriptor("corrupted slot transfer kind"))?;
+        let (klen, meta_len, payload_len) = (sm.key_len.load(Ordering::Relaxed) as usize, sm.meta_len.load(Ordering::Relaxed) as usize, sm.payload_len.load(Ordering::Relaxed) as usize);
+        if klen == 0 || klen > MAX_KEY_BYTES || MAX_KEY_BYTES.saturating_add(meta_len) > h.slot_meta_bytes as usize {
+            return Err(ConnectorError::InvalidDescriptor("slot metadata out of bounds"));
+        }
+        let max_pay = if kind == TransferKind::Ipc {
+            if !self.has_ipc() || h.ipc_writer_ready.load(Ordering::Acquire) == 0 { return Err(ConnectorError::InvalidDescriptor("IPC slot on non-IPC pool")); }
+            unsafe { (*self.region.ipc_writer_hdr_ptr()).slab_slot_bytes as usize }
+        } else { h.slot_payload_bytes as usize };
+        if payload_len > max_pay { return Err(ConnectorError::InvalidDescriptor("slot payload out of bounds")); }
+        Ok(SlotPin { region: Arc::clone(&self.region), slot_idx, generation, reader_id, kind, meta_len, payload_offset: if kind == TransferKind::Ipc { 0 } else { h.slot_meta_bytes as usize }, payload_len, codec: sm.codec.load(Ordering::Relaxed), flags: sm.flags.load(Ordering::Relaxed) })
     }
 
     pub fn claim_by_descriptor(&self, desc: &TransferDescriptor, reader_id: u8) -> Result<Option<Arc<SlotPin>>, ConnectorError> {
         if self.local_closed.load(Ordering::Acquire) { return Err(ConnectorError::PoolClosed); }
-        if desc.kind != TransferKind::Shm { return Err(ConnectorError::InvalidDescriptor("kind is not SHM")); }
+        if desc.kind != TransferKind::Shm && desc.kind != TransferKind::Ipc {
+            return Err(ConnectorError::InvalidDescriptor("unsupported descriptor kind"));
+        }
+        if desc.kind == TransferKind::Ipc && self.is_ipc_poisoned() { return Err(ConnectorError::IpcPoisoned); }
         if reader_id as usize >= MAX_READERS { return Err(ConnectorError::InvalidArgument("reader_id must be in 0..8")); }
         let h = self.region.header();
         let slot_idx = desc.slot as usize;
-        if desc.pool_id != h.pool_id || slot_idx >= h.num_slots as usize
-            || desc.payload_offset != h.slot_meta_bytes
-            || desc.payload_bytes > h.slot_payload_bytes
+        let exp_offset = if desc.kind == TransferKind::Ipc { 0 } else { h.slot_meta_bytes };
+        if desc.pool_id != h.pool_id || slot_idx >= h.num_slots as usize || desc.payload_offset != exp_offset
             || (desc.metadata_bytes as u64) > h.slot_meta_bytes
         {
             return Err(ConnectorError::InvalidDescriptor("descriptor does not match pool bounds"));
@@ -451,12 +656,14 @@ impl ShmPool {
             let next = pack_state(desc.generation, state_pending(cur) & !bit, state_claimed(cur) | bit);
             match sm.state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
-                    let pin = self.build_pin(slot_idx, desc.generation, reader_id);
-                    if MAX_KEY_BYTES + pin.meta_len > h.slot_meta_bytes as usize
-                        || pin.key_len > MAX_KEY_BYTES
-                        || pin.payload_len != desc.payload_bytes as usize
-                        || pin.meta_len != desc.metadata_bytes as usize
-                    {
+                    let pin = match self.build_pin(slot_idx, desc.generation, reader_id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.region.unclaim_slot(slot_idx, desc.generation, reader_id);
+                            return Err(e);
+                        }
+                    };
+                    if pin.kind != desc.kind || pin.payload_len != desc.payload_bytes as usize || pin.meta_len != desc.metadata_bytes as usize {
                         drop(pin);
                         return Err(ConnectorError::InvalidDescriptor("slot metadata mismatch"));
                     }
@@ -496,11 +703,23 @@ impl ShmPool {
                 if (state_pending(s2) & bit) == 0 || &buf[..klen] != key { break; }
                 let next = pack_state(g1, state_pending(s2) & !bit, state_claimed(s2) | bit);
                 if sm.state.compare_exchange_weak(s2, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    let pin = Arc::new(self.build_pin(idx, g1, reader_id));
+                    let pin = match self.build_pin(idx, g1, reader_id) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.region.unclaim_slot(idx, g1, reader_id);
+                            return Err(e);
+                        }
+                    };
+                    if pin.kind == TransferKind::Ipc && self.is_ipc_poisoned() {
+                        drop(pin);
+                        return Err(ConnectorError::IpcPoisoned);
+                    }
+                    let pin = Arc::new(pin);
                     let desc = TransferDescriptor {
-                        kind: TransferKind::Shm, flags: pin.flags, pool_id: h.pool_id, generation: g1,
+                        kind: pin.kind, flags: pin.flags, pool_id: h.pool_id, generation: g1,
                         slot: idx as u32, reader: reader_id as u16, codec: pin.codec,
-                        payload_offset: h.slot_meta_bytes, payload_bytes: pin.payload_len as u64,
+                        payload_offset: if pin.kind == TransferKind::Ipc { 0 } else { h.slot_meta_bytes },
+                        payload_bytes: pin.payload_len as u64,
                         metadata_bytes: pin.meta_len as u32, extension_bytes: 0,
                     };
                     return Ok(Some((pin, desc)));
@@ -550,11 +769,12 @@ impl ShmPool {
         let n = h.num_slots as usize;
         let (mut free, mut pending, mut claimed) = (0, 0, 0);
         for i in 0..n {
-            let st = self.region.slot_meta(i).state.load(Ordering::Acquire);
-            let (p, c) = (state_pending(st), state_claimed(st));
-            if p == 0 && c == 0 { free += 1; } else {
+            let sm = self.region.slot_meta(i);
+            let st = sm.state.load(Ordering::Acquire);
+            let (p, c, r) = (state_pending(st), state_claimed(st), sm.reserved.load(Ordering::Acquire));
+            if p == 0 && c == 0 && r == 0 { free += 1; } else {
                 if p != 0 { pending += 1; }
-                if c != 0 { claimed += 1; }
+                if c != 0 || r != 0 { claimed += 1; }
             }
         }
         PoolStats {
@@ -635,7 +855,7 @@ mod tests {
     #[test]
     fn fanout_cancel_and_reader_close_isolation() {
         let name = uname("fanout");
-        let w = ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 2, slot_payload_bytes: 4096, slot_meta_bytes: 512, prefault: true }).unwrap();
+        let w = ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 2, slot_payload_bytes: 4096, slot_meta_bytes: 512, prefault: true, ipc_enabled: false }).unwrap();
         let r = ShmPool::attach(&name, true).unwrap();
         let payload = vec![0x5Au8; 1024];
         let desc = w.put_slices(b"req_0", b"meta", &[&payload], 0, 0, 0b11).unwrap();
@@ -656,11 +876,11 @@ mod tests {
 
     #[test]
     fn key_lookup_bounds_overflow_and_corrupted_attach() {
-        assert!(compute_layout(1, usize::MAX, 64).is_err());
+        assert!(compute_layout(1, usize::MAX, 64, false).is_err());
         let name = uname("bounds");
-        let w = ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 1, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true }).unwrap();
+        let w = ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 1, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true, ipc_enabled: false }).unwrap();
         assert!(matches!(
-            ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 1, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: false }),
+            ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 1, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: false, ipc_enabled: false }),
             Err(ConnectorError::Io(libc::EEXIST))
         ));
         let r = ShmPool::attach(&name, true).unwrap();
@@ -673,7 +893,7 @@ mod tests {
         w.put_slices(b"k2", b"", &[b"ok"], 0, 0, 1).unwrap();
 
         let bad_name = uname("corrupt");
-        let bad_w = ShmPool::create(&ShmPoolConfig { shm_name: bad_name.clone(), num_slots: 1, slot_payload_bytes: 64, slot_meta_bytes: 512, prefault: false }).unwrap();
+        let bad_w = ShmPool::create(&ShmPoolConfig { shm_name: bad_name.clone(), num_slots: 1, slot_payload_bytes: 64, slot_meta_bytes: 512, prefault: false, ipc_enabled: false }).unwrap();
         unsafe { (*(bad_w.region.ptr as *mut PoolHeader)).num_slots = 9999; }
         assert!(matches!(ShmPool::attach(&bad_name, false), Err(ConnectorError::InvalidDescriptor(_))));
     }
@@ -681,7 +901,7 @@ mod tests {
     #[test]
     fn concurrent_put_scan_cancel_stress_and_close_wakeup() {
         let name = uname("stress");
-        let w = Arc::new(ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 4, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true }).unwrap());
+        let w = Arc::new(ShmPool::create(&ShmPoolConfig { shm_name: name.clone(), num_slots: 4, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true, ipc_enabled: false }).unwrap());
         let r = Arc::new(ShmPool::attach(&name, true).unwrap());
         let done = Arc::new(AtomicBool::new(false));
         let (wp, wc, rc, dp, dc, dcl) = (Arc::clone(&w), Arc::clone(&w), Arc::clone(&r), Arc::clone(&done), Arc::clone(&done), Arc::clone(&done));
@@ -751,5 +971,118 @@ mod tests {
         assert!(r.wait_for_change(g, Duration::from_millis(200)));
         let g2 = r.wakeup_generation();
         assert!(!r.wait_for_change(g2, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn ipc_control_plane_reserve_commit_done_mask_abort_and_poison() {
+        let mk = |tag, ipc| {
+            let n = uname(tag);
+            let c = ShmPoolConfig { shm_name: n.clone(), num_slots: 1, slot_payload_bytes: 256, slot_meta_bytes: 512, prefault: true, ipc_enabled: ipc };
+            (ShmPool::create(&c).unwrap(), ShmPool::attach(&n, true).unwrap())
+        };
+        let ((w, r), (mh, rh, dh)) = (mk("ipc", true), ([0x11u8; IPC_HANDLE_BYTES], [0x22u8; IPC_HANDLE_BYTES], [0x44u8; IPC_HANDLE_BYTES]));
+        assert!(w.has_ipc() && r.has_ipc() && r.ipc_writer_info().is_none());
+        w.publish_ipc_writer(100, 0, [0x33u8; IPC_UUID_BYTES], 4096, 4096, mh, &rh).unwrap();
+        let wi = r.ipc_writer_info().unwrap();
+        assert_eq!((wi.writer_pid, wi.slab_slot_bytes, wi.mem_handle, wi.ready_event_handles.as_slice()), (100, 4096, mh, &rh[..]));
+        r.publish_ipc_reader(0, 200, 1, [0x55u8; IPC_UUID_BYTES], &dh).unwrap();
+        r.publish_ipc_reader(1, 201, 2, [0x66u8; IPC_UUID_BYTES], &dh).unwrap();
+        assert_eq!((w.ipc_reader_info(0).unwrap().state, w.reserve_ipc_slot().unwrap()), (IPC_READER_READY, (0, 0)));
+        assert!(matches!(w.reserve_ipc_slot(), Err(ConnectorError::PoolFull)) && matches!(w.put_slices(b"shm", b"", &[b"a"], 0, 0, 1), Err(ConnectorError::PoolFull)));
+        w.abort_ipc_slot(0).unwrap();
+        assert_eq!(w.reserve_ipc_slot().unwrap(), (0, 0));
+        assert!(matches!(w.commit_ipc_slot(0, b"k", b"m", 5, 0, 0b11, 8192), Err(ConnectorError::PayloadTooLarge { .. })));
+        let desc = w.commit_ipc_slot(0, b"ipc_0", b"meta0", 5, 0, 0b11, 1024).unwrap();
+        assert_eq!((desc.kind, desc.payload_offset, desc.payload_bytes), (TransferKind::Ipc, 0, 1024));
+        let p0 = r.claim_by_descriptor(&desc, 0).unwrap().unwrap();
+        assert_eq!((p0.kind(), p0.payload_len(), p0.host_payload_len(), p0.metadata_bytes()), (TransferKind::Ipc, 1024, 0, &b"meta0"[..]));
+        p0.complete_ipc().unwrap(); drop(p0);
+        let (p1, d1) = r.claim_by_key(b"ipc_0", 1).unwrap().unwrap();
+        assert_eq!((d1.kind, d1.payload_bytes), (TransferKind::Ipc, 1024));
+        p1.complete_ipc().unwrap(); drop(p1);
+        w.put_slices(b"l2", b"", &[b"ok"], 0, 0, 1).unwrap();
+        assert_eq!(r.claim_by_key(b"l2", 0).unwrap().unwrap().1.kind, TransferKind::Shm);
+        assert_eq!(w.reserve_ipc_slot().unwrap(), (0, 0b11));
+        let desc2 = w.commit_ipc_slot(0, b"ipc_1", b"m1", 5, 0, 1, 512).unwrap();
+        let g = r.wakeup_generation();
+        w.poison_ipc();
+        assert!(r.is_ipc_poisoned() && r.wait_for_change(g, Duration::from_millis(50)) && !r.wait_for_change(r.wakeup_generation(), Duration::from_secs(2)));
+        assert!(matches!(w.reserve_ipc_slot(), Err(ConnectorError::IpcPoisoned)) && matches!(r.claim_by_descriptor(&desc2, 0), Err(ConnectorError::IpcPoisoned)) && matches!(r.claim_by_key(b"ipc_1", 0), Err(ConnectorError::IpcPoisoned)));
+        let (cw, cr) = mk("corrupt_key", false);
+        cw.put_slices(b"bad", b"m", &[b"ok"], 0, 0, 1).unwrap();
+        cw.region.slot_meta(0).meta_len.store(9999, Ordering::Relaxed);
+        assert!(matches!(cr.claim_by_key(b"bad", 0), Err(ConnectorError::InvalidDescriptor(_))) && cw.stats().claimed_slots == 0);
+    }
+
+    #[test]
+    fn ipc_teardown_stopping_reader_closed_and_futex_wakeup() {
+        let name = uname("ipc_teardown");
+        let cfg = ShmPoolConfig {
+            shm_name: name.clone(),
+            num_slots: 2,
+            slot_payload_bytes: 256,
+            slot_meta_bytes: 512,
+            prefault: true,
+            ipc_enabled: true,
+        };
+        let w = Arc::new(ShmPool::create(&cfg).unwrap());
+        let r = Arc::new(ShmPool::attach(&name, true).unwrap());
+        let rh = [0x22u8; 2 * IPC_HANDLE_BYTES];
+        let dh = [0x44u8; 2 * IPC_HANDLE_BYTES];
+        w.publish_ipc_writer(100, 0, [0x33u8; IPC_UUID_BYTES], 8192, 4096, [0x11u8; IPC_HANDLE_BYTES], &rh)
+            .unwrap();
+        r.publish_ipc_reader(0, 200, 1, [0x55u8; IPC_UUID_BYTES], &dh).unwrap();
+        assert!(!w.is_ipc_stopping() && !r.is_ipc_stopping() && !r.is_closed());
+        assert_eq!(w.ipc_reader_info(0).unwrap().state, IPC_READER_READY);
+
+        let r_gen = r.wakeup_generation();
+        w.mark_ipc_stopping();
+        assert!(w.is_ipc_stopping() && r.is_ipc_stopping());
+        assert!(!w.is_closed() && r.is_closed());
+        assert!(r.wait_for_change(r_gen, Duration::from_millis(100)));
+        assert!(!r.wait_for_change(r.wakeup_generation(), Duration::from_secs(2)));
+        assert!(matches!(w.put_slices(b"k", b"", &[b"a"], 0, 0, 1), Err(ConnectorError::PoolClosed)));
+        assert!(matches!(w.reserve_ipc_slot(), Err(ConnectorError::PoolClosed)));
+        assert!(matches!(
+            r.publish_ipc_reader(1, 201, 1, [0x66u8; IPC_UUID_BYTES], &dh),
+            Err(ConnectorError::PoolClosed)
+        ));
+        assert_eq!(w.ipc_reader_info(1).unwrap().state, IPC_READER_CLOSED);
+        assert!(matches!(r.begin_ipc_reader_attach(2, 202), Err(ConnectorError::PoolClosed)));
+        assert_eq!(w.ipc_reader_info(2).unwrap().state, IPC_READER_CLOSED);
+
+        let w_gen = w.wakeup_generation();
+        let w_wait = Arc::clone(&w);
+        let waiter = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let woke = w_wait.wait_for_change(w_gen, Duration::from_secs(2));
+            (woke, t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        r.mark_ipc_reader_closed(0).unwrap();
+        let (woke, elapsed) = waiter.join().unwrap();
+        assert!(woke && elapsed < Duration::from_millis(500));
+        assert_eq!(w.ipc_reader_info(0).unwrap().state, IPC_READER_CLOSED);
+
+        let gen_after = w.wakeup_generation();
+        r.mark_ipc_reader_closed(0).unwrap();
+        assert_eq!(w.wakeup_generation(), gen_after);
+        assert!(matches!(r.mark_ipc_reader_closed(8), Err(ConnectorError::InvalidArgument(_))));
+
+        let non_ipc_name = uname("non_ipc_teardown");
+        let non_ipc = ShmPool::create(&ShmPoolConfig {
+            shm_name: non_ipc_name,
+            num_slots: 1,
+            slot_payload_bytes: 256,
+            slot_meta_bytes: 512,
+            prefault: false,
+            ipc_enabled: false,
+        })
+        .unwrap();
+        non_ipc.mark_ipc_stopping();
+        assert!(!non_ipc.is_ipc_stopping());
+        assert!(matches!(non_ipc.mark_ipc_reader_closed(0), Err(ConnectorError::InvalidArgument(_))));
+        r.close();
+        w.close();
     }
 }

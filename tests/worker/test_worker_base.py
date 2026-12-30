@@ -901,3 +901,182 @@ def test_xpu_generation_worker_warmup_skips_kv_cache_and_sampler_warmup(monkeypa
 
     assert calls == ["profile_run", "capture_auxiliary_graphs"]
     assert times.encoder == 0.0 and times.language_model >= 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Connector pre-allocated non-Torch GPU memory accounting                     #
+# --------------------------------------------------------------------------- #
+class _FakePreallocConnector:
+    def __init__(self, nbytes: int):
+        self._nbytes = nbytes
+
+    def prealloc_non_torch_gpu_bytes(self) -> int:
+        return self._nbytes
+
+
+def test_connector_prealloc_sums_unique_active_connectors_without_lazy_init():
+    """Sum prealloc_non_torch_gpu_bytes across data-plane and KV connectors,
+    deduplicating shared instances by id() and never invoking lazy .connector."""
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    shared = _FakePreallocConnector(2 * GIB)
+    kv_only = _FakePreallocConnector(1 * GIB)
+    no_hook = SimpleNamespace()
+
+    class _StrictManager:
+        def __init__(self, conn):
+            self._connector = conn
+
+        @property
+        def connector(self):
+            pytest.fail("Accounting must inspect _connector without triggering lazy .connector")
+
+    worker.model_runner._omni_data_plane = SimpleNamespace(
+        _omni_connector=shared,
+        _kv_transfer_manager=_StrictManager(shared),  # duplicate id(shared)
+    )
+    worker.model_runner.kv_transfer_manager = _StrictManager(kv_only)
+    worker.model_runner._kv_transfer_manager = _StrictManager(None)
+    worker.model_runner._omni_connector = no_hook
+
+    assert worker._connector_prealloc_non_torch_gpu_bytes() == 3 * GIB
+
+
+def test_parallel_init_adds_connector_prealloc_non_torch_memory(monkeypatch):
+    """Under quiescent_window=True, raw cudaMalloc slabs allocated before
+    before_profile cancel out of (after_profile - before_profile) and must be
+    added back to non_torch_increase, total_consumed, and the KV budget."""
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(2 * GIB))
+    worker.profile_in_quiescent_window()
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(from_init=12 * GIB, before_window=14 * GIB, after_window=15 * GIB, torch_peak=2 * GIB),
+    )
+
+    # weights(10G) + torch_peak(2G) + window_delta(1G) + prealloc(2G) = 15G.
+    assert worker.determine_available_memory() == 15 * GIB
+    assert worker.non_torch_memory == 3 * GIB
+    assert worker.total_consumed == 13 * GIB
+
+
+def test_sequential_init_does_not_double_count_connector_prealloc_memory(monkeypatch):
+    """Under quiescent_window=False, init_snapshot is taken in init_device()
+    BEFORE model_runner/connector creation, so profile_result.non_torch_increase
+    already includes the pre-allocated slab (zero double-counting)."""
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(2 * GIB))
+    # from_init=3G already contains 2G prealloc + 1G kernel/runtime non-torch.
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(from_init=3 * GIB, before_window=2 * GIB, after_window=3 * GIB, torch_peak=2 * GIB),
+    )
+
+    assert worker.determine_available_memory() == 30 * GIB - (10 + 2 + 3) * GIB
+    assert worker.non_torch_memory == 3 * GIB
+    assert worker.total_consumed == 13 * GIB
+
+
+def test_sequential_init_floors_at_connector_prealloc_when_peer_frees_memory(monkeypatch, caplog):
+    """If an external process frees memory between init_snapshot and profiling,
+    the stage must still reserve at least its own known pre-allocated slab."""
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(2 * GIB))
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(from_init=-10 * GIB, before_window=12 * GIB, after_window=2 * GIB, torch_peak=2 * GIB),
+    )
+
+    with caplog.at_level("WARNING", logger=base.logger.name):
+        available = worker.determine_available_memory()
+
+    assert worker.non_torch_memory == 2 * GIB
+    assert worker.total_consumed == 12 * GIB
+    assert available == 30 * GIB - (10 + 2 + 2) * GIB
+    assert "Counting 0 for this stage" in caplog.text
+
+
+def test_fixed_kv_cache_memory_warns_when_exceeding_requested_memory_with_prealloc(monkeypatch, caplog):
+    """Explicit kv_cache_memory_bytes that fits in device free memory but exceeds
+    requested_memory once connector prealloc is counted logs a clear warning."""
+    worker = _make_worker(requested_memory=16 * GIB, kv_cache_memory_bytes=6 * GIB, model_memory_usage=9 * GIB)
+    worker.init_snapshot = SimpleNamespace(total_memory=40 * GIB, free_memory=30 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(3 * GIB))
+    monkeypatch.setattr(base, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
+
+    with caplog.at_level("WARNING", logger=base.logger.name):
+        out = worker.determine_available_memory()
+
+    # 9G weights + 3G prealloc + 6G kv = 18G > 16G requested (still <= 30G free).
+    assert out == 6 * GIB
+    assert worker.non_torch_memory == 3 * GIB
+    assert "exceeds requested_memory" in caplog.text
+
+
+def test_fixed_kv_cache_memory_raises_when_infeasible_with_connector_prealloc(monkeypatch):
+    """Explicit kv_cache_memory_bytes that cannot fit alongside weights and
+    connector pre-allocated GPU memory raises ValueError."""
+    worker = _make_worker(requested_memory=16 * GIB, kv_cache_memory_bytes=10 * GIB, model_memory_usage=8 * GIB)
+    worker.init_snapshot = SimpleNamespace(total_memory=20 * GIB, free_memory=20 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(4 * GIB))
+    monkeypatch.setattr(base, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
+
+    # 8G weights + 4G prealloc + 10G kv = 22G > 20G init free.
+    with pytest.raises(ValueError, match="exceeds initial free device memory"):
+        worker.determine_available_memory()
+
+
+def test_fixed_kv_cache_memory_raises_when_exceeding_live_device_free_memory(monkeypatch):
+    """When device is non-CPU and live available memory (driver free + reusable
+    PyTorch cached blocks) after profile_run is smaller than kv_cache_memory_bytes,
+    raise ValueError."""
+    worker = _make_worker(requested_memory=30 * GIB, kv_cache_memory_bytes=10 * GIB, model_memory_usage=4 * GIB)
+    worker.device = SimpleNamespace(type="cuda", index=0)
+    worker.init_snapshot = SimpleNamespace(total_memory=40 * GIB, free_memory=40 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(2 * GIB))
+    monkeypatch.setattr(base, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
+    # driver_free (6G) + reusable_torch (10G - 8G = 2G) = 8G < 10G kv_cache.
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda _dev: (6 * GIB, 40 * GIB))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _dev: 10 * GIB)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _dev: 8 * GIB)
+
+    with pytest.raises(ValueError, match="exceeds remaining available device memory"):
+        worker.determine_available_memory()
+
+
+def test_fixed_kv_cache_memory_counts_reusable_torch_cache_blocks(monkeypatch):
+    """Freed activation blocks retained by PyTorch's caching allocator after
+    profile_run() are reusable for KV cache and must not cause a false ValueError
+    when driver_free < kv_cache_memory_bytes <= driver_free + reusable_torch."""
+    worker = _make_worker(requested_memory=30 * GIB, kv_cache_memory_bytes=10 * GIB, model_memory_usage=4 * GIB)
+    worker.device = SimpleNamespace(type="cuda", index=0)
+    worker.init_snapshot = SimpleNamespace(total_memory=40 * GIB, free_memory=40 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(2 * GIB))
+    monkeypatch.setattr(base, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
+    # driver_free (6G) < 10G, but driver_free (6G) + reusable_torch (14G - 8G = 6G) = 12G >= 10G.
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda _dev: (6 * GIB, 40 * GIB))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _dev: 14 * GIB)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _dev: 8 * GIB)
+
+    assert worker.determine_available_memory() == 10 * GIB
+    assert worker.non_torch_memory == 2 * GIB
+
+
+def test_fixed_kv_cache_memory_quiescent_window_trusts_live_available_over_stale_init(monkeypatch):
+    """Under parallel_stage_init (quiescent_window=True), a co-located peer can
+    transiently depress init_snapshot.free_memory; when live available_now has
+    enough room, fixed kv_cache_memory_bytes must not raise falsely."""
+    worker = _make_worker(requested_memory=30 * GIB, kv_cache_memory_bytes=10 * GIB, model_memory_usage=8 * GIB)
+    worker.device = SimpleNamespace(type="cuda", index=0)
+    worker.init_snapshot = SimpleNamespace(total_memory=40 * GIB, free_memory=12 * GIB)
+    worker.model_runner.kv_transfer_manager = SimpleNamespace(_connector=_FakePreallocConnector(2 * GIB))
+    worker.profile_in_quiescent_window()
+    monkeypatch.setattr(base, "current_omni_platform", SimpleNamespace(is_rocm=lambda: False))
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda _dev: (14 * GIB, 40 * GIB))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _dev: 8 * GIB)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _dev: 8 * GIB)
+
+    assert worker.determine_available_memory() == 10 * GIB
+    assert worker.non_torch_memory == 2 * GIB

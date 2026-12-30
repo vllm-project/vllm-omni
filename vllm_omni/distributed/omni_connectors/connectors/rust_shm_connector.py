@@ -14,6 +14,7 @@ import math
 import os
 import stat
 import struct
+import threading
 import time
 import uuid
 import warnings
@@ -33,9 +34,16 @@ _CODEC_SINGLE_TENSOR = 1
 _CODEC_TENSOR_DICT = 2
 _CODEC_SERDE_BYTES = 3
 _CODEC_STRUCTURED = 4
+_CODEC_GPU_IPC = 5
+_IPC_READER_EMPTY = 0
+_IPC_READER_READY = 1
+_IPC_READER_PUBLISHING = 2
+_IPC_READER_UNAVAILABLE = 3
+_IPC_READER_CLOSED = 4
 _TENSOR_ALIGN = 64
 _ZERO_PAD = bytes(_TENSOR_ALIGN)
 _TENSOR_EXT_CODE = 0x54
+_EXT_CPU_TENSOR_INLINE = 0x55
 _ROLE_MAP = {"writer": "writer", "sender": "writer", "reader": "reader", "receiver": "reader"}
 
 _DTYPE_TO_ID: dict[torch.dtype, int] = {}
@@ -60,6 +68,7 @@ for _code, _name in (
         _ID_TO_DTYPE[_code] = _dt
 
 _ENTRY_HDR = struct.Struct("<BBIQQ")
+_CPU_TENSOR_HDR = struct.Struct("<BB")
 _DIM_U64 = struct.Struct("<Q")
 _U32 = struct.Struct("<I")
 
@@ -215,6 +224,128 @@ def _decode_structured(meta: bytes, lease: Any, payload_len: int, *, copy_on_rea
     return obj
 
 
+def _load_cuda_ipc_module() -> Any:
+    return importlib.import_module("vllm_omni.platforms.cuda.ipc")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+            return not any(ln.startswith("State:") and ln.split(":", 1)[1].lstrip().startswith("Z") for ln in f)
+    except OSError:
+        return False
+
+
+def _encode_gpu_ipc(
+    data: Any, device_index: int, max_payload_bytes: int, max_meta_bytes: int
+) -> tuple[bytes, list[torch.Tensor], list[tuple[int, int, int]], int] | None:
+    entries, tensors, copy_items, offset = [], [], [], 0
+
+    def _walk(obj: Any) -> Any:
+        nonlocal offset
+        if isinstance(obj, torch.Tensor):
+            if obj.dtype not in _DTYPE_TO_ID:
+                raise TypeError
+            obj = obj if obj.is_contiguous() else obj.detach().contiguous()
+            if obj.device.type == "cpu":
+                mv, dt_id, nb, sh = _tensor_raw_view(obj)
+                if len(sh) > 16 or nb > max_meta_bytes:
+                    raise ValueError
+                hdr = _CPU_TENSOR_HDR.pack(dt_id, len(sh)) + b"".join(_DIM_U64.pack(d) for d in sh)
+                return msgspec.msgpack.Ext(_EXT_CPU_TENSOR_INLINE, hdr + bytes(mv))
+            if obj.device.type != "cuda" or obj.device.index != device_index:
+                raise TypeError
+            nb = obj.numel() * obj.element_size()
+            offset += (-offset) % _TENSOR_ALIGN
+            if offset + nb > max_payload_bytes:
+                raise ValueError
+            entries.append((b"", _DTYPE_TO_ID[obj.dtype], tuple(int(d) for d in obj.shape), offset, nb))
+            if nb:
+                tensors.append(obj)
+                copy_items.append((int(obj.data_ptr()), offset, nb))
+                offset += nb
+            return msgspec.msgpack.Ext(_TENSOR_EXT_CODE, _U32.pack(len(entries) - 1))
+        if isinstance(obj, dict):
+            return {k: _walk(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_walk(v) for v in obj]
+        if obj is None or isinstance(obj, (bool, int, float, str, bytes, bytearray)):
+            return obj
+        raise TypeError
+
+    try:
+        skel = _walk(data)
+        skel_bytes = msgspec.msgpack.encode(skel) if entries else None
+    except (TypeError, ValueError):
+        return None
+    if skel_bytes is None:
+        return None
+    meta = _U32.pack(len(skel_bytes)) + skel_bytes + _encode_tensor_table(entries)
+    return (meta, tensors, copy_items, offset) if 256 + len(meta) <= max_meta_bytes else None
+
+
+def _decode_gpu_ipc(meta: bytes, packed_gpu: torch.Tensor, payload_len: int) -> Any:
+    if len(meta) < 4 or 4 + (skel_len := _U32.unpack_from(meta, 0)[0]) > len(meta):
+        raise ValueError("Corrupted GPU IPC payload skeleton")
+    entries, seen = _decode_tensor_table(meta[4 + skel_len :], payload_len), set()
+
+    def _hook(code: int, data: memoryview) -> torch.Tensor:
+        if code == _EXT_CPU_TENSOR_INLINE:
+            if len(data) < _CPU_TENSOR_HDR.size:
+                raise ValueError("Truncated inline CPU tensor")
+            dt_id, nd = _CPU_TENSOR_HDR.unpack_from(data, 0)
+            dt, hdr = _ID_TO_DTYPE.get(dt_id), _CPU_TENSOR_HDR.size + nd * 8
+            if dt is None or nd > 16 or len(data) < hdr:
+                raise ValueError("Invalid inline CPU tensor header")
+            sh = tuple(_DIM_U64.unpack_from(data, _CPU_TENSOR_HDR.size + i * 8)[0] for i in range(nd))
+            numel = math.prod(sh) if sh else 1
+            nb = numel * torch.empty((), dtype=dt).element_size()
+            if len(data) - hdr != nb:
+                raise ValueError("Inline CPU tensor length mismatch")
+            if nb == 0:
+                return torch.empty(sh, dtype=dt)
+            return torch.frombuffer(bytearray(data[hdr:]), dtype=dt, count=numel).reshape(sh)
+        if code != _TENSOR_EXT_CODE or len(data) != 4:
+            raise ValueError("Malformed GPU IPC tensor ext")
+        (idx,) = _U32.unpack(data)
+        if idx >= len(entries) or idx in seen:
+            raise ValueError(f"Invalid or duplicate GPU IPC tensor index {idx}")
+        seen.add(idx)
+        _, dt, sh, off, nb = entries[idx]
+        if nb == 0:
+            return torch.empty(sh, dtype=dt, device=packed_gpu.device)
+        return packed_gpu[off : off + nb].view(dt).reshape(sh)
+
+    obj = msgspec.msgpack.decode(meta[4 : 4 + skel_len], ext_hook=_hook)
+    if len(seen) != len(entries):
+        raise ValueError("Unreferenced GPU IPC tensor entries")
+    return obj
+
+
+def _has_gpu_tensor(obj: Any) -> bool:
+    if isinstance(obj, torch.Tensor):
+        return obj.device.type != "cpu"
+    seq = obj.values() if isinstance(obj, dict) else (obj if isinstance(obj, (list, tuple)) else ())
+    return any(_has_gpu_tensor(v) for v in seq)
+
+
+def _stage_cpu_for_l2(data: Any) -> Any:
+    def _cpu(t: torch.Tensor) -> torch.Tensor:
+        return t.detach().cpu().contiguous() if t.device.type != "cpu" or not t.is_contiguous() else t
+
+    if isinstance(data, torch.Tensor):
+        return _cpu(data)
+    if (
+        isinstance(data, dict)
+        and data
+        and all(isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in data.items())
+    ):
+        return {k: _cpu(v) for k, v in data.items()}
+    return data
+
+
 def _ensure_private_dir(path: str) -> None:
     os.makedirs(path, mode=0o700, exist_ok=True)
     info = os.lstat(path)
@@ -291,6 +422,10 @@ class RustShmConnector(OmniConnectorBase):
         self._vis_dir: str | None = None
         self._marker_fd: int | None = None
         self._marker_path: str | None = None
+        self._ipc_writer = self._ipc_reader = self._ipc_writer_pid = self._attach_thread = None
+        self._ipc_reader_registered = False
+        self._ipc_quarantined = False
+        self._ipc_reader_pids, self._attach_lock, self._attach_stop = {}, threading.RLock(), threading.Event()
         self.config = dict(config)
         raw_role = str(self.config.get("role", "writer")).lower()
         if raw_role not in _ROLE_MAP:
@@ -318,28 +453,172 @@ class RustShmConnector(OmniConnectorBase):
         self.slot_meta_bytes = int(self.config.get("slot_meta_bytes", 16 * 1024))
         self.prefault = bool(self.config.get("prefault", True))
         self.copy_on_read = bool(self.config.get("copy_on_read", False))
+        self.gpu_ipc = bool(self.config.get("gpu_ipc", False))
+        self.gpu_ipc_strict = bool(self.config.get("gpu_ipc_strict", False))
+        self.gpu_slot_bytes = int(self.config.get("gpu_slot_bytes", self.slot_payload_bytes))
+        self.gpu_ipc_handshake_timeout_s = float(self.config.get("gpu_ipc_handshake_timeout_s", 0.5))
+        self.ipc_teardown_timeout_s = float(self.config.get("ipc_teardown_timeout_s", 1.0))
+        raw_dev = self.config.get("gpu_device")
+        self.gpu_device_index: int | None = None if raw_dev is None else int(raw_dev)
+        if self.gpu_ipc and self.gpu_device_index is None and (ci := _load_cuda_ipc_module()).is_cuda_ipc_available():
+            self.gpu_device_index = ci.current_device_index()
         self._serde = OmniSerde()
-        self._metrics: dict[str, int] = {"puts": 0, "gets": 0, "bytes_transferred": 0}
+        self._metrics: dict[str, int] = {
+            k: 0 for k in ("puts", "gets", "bytes_transferred", "gpu_ipc_puts", "gpu_ipc_gets", "l2_fallback_puts")
+        }
         if self.role == "writer":
-            self._pool = self._native.RustShmPool.create(
-                self.shm_name, self.num_slots, self.slot_payload_bytes, self.slot_meta_bytes, self.prefault
-            )
-            self._attached_pool_id = bytes(self._pool.pool_id)
+            pre_slab = self._create_ipc_writer_slab() if self.gpu_ipc else None
             try:
+                pargs = (self.shm_name, self.num_slots, self.slot_payload_bytes, self.slot_meta_bytes, self.prefault)
+                self._pool = self._native.RustShmPool.create(*pargs, pre_slab is not None)
+                self._attached_pool_id = bytes(self._pool.pool_id)
+                if pre_slab is not None:
+                    self._pool.publish_ipc_writer(
+                        os.getpid(),
+                        pre_slab.device_index,
+                        pre_slab.device_uuid,
+                        pre_slab.slab_bytes,
+                        pre_slab.slot_bytes,
+                        pre_slab.mem_handle,
+                        pre_slab.ready_event_handles,
+                    )
+                    self._ipc_writer = pre_slab
                 self._publish_marker()
             except Exception:
-                self._pool.close()
-                self._pool = None
-                self._closed = True
+                (slab := self._ipc_writer or pre_slab) is not None and slab.close(poisoned=True)
+                self._pool is not None and self._pool.close()
+                self._ipc_writer, self._pool, self._closed = None, None, True
                 raise
         else:
             self._publish_marker()
             try:
                 self._try_attach()
             except Exception:
+                self._ipc_reader is not None and self._ipc_reader.close(poisoned=True)
                 self._drop_marker()
-                self._closed = True
+                self._ipc_reader, self._closed = None, True
                 raise
+            if self._pool is None and self.gpu_ipc and _load_cuda_ipc_module().is_cuda_ipc_available():
+                self._attach_thread = threading.Thread(target=self._attach_loop, daemon=True)
+                self._attach_thread.start()
+
+    @property
+    def supports_gpu_ipc(self) -> bool:
+        if not self.gpu_ipc:
+            return False
+        if self.role == "writer":
+            return self._ipc_writer is not None
+        return self._ipc_reader is not None if self._pool else _load_cuda_ipc_module().is_cuda_ipc_available()
+
+    def prealloc_non_torch_gpu_bytes(self) -> int:
+        return int(self._ipc_writer.slab_bytes) if self._ipc_writer is not None else 0
+
+    def _create_ipc_writer_slab(self) -> Any:
+        cuda_ipc = _load_cuda_ipc_module()
+        if not cuda_ipc.is_cuda_ipc_available():
+            if self.gpu_ipc_strict:
+                raise RuntimeError("RustShmConnector gpu_ipc_strict=True requires CUDA IPC")
+            return None
+        dev = self.gpu_device_index if self.gpu_device_index is not None else cuda_ipc.current_device_index()
+        return cuda_ipc.CudaIpcWriterSlab(dev, self.num_slots, self.gpu_slot_bytes)
+
+    def _attach_loop(self) -> None:
+        while not self._attach_stop.is_set() and not self._closed and not self._epoch_lost:
+            try:
+                if self._try_attach():
+                    return
+            except Exception as exc:
+                logger.warning("RustShmConnector deferred reader attach failed (%s)", exc)
+                return
+            self._attach_stop.wait(0.02)
+
+    def _init_ipc_reader(self, pool: Any) -> None:
+        cuda_ipc = _load_cuda_ipc_module() if self.gpu_ipc else None
+        if cuda_ipc is None or not cuda_ipc.is_cuda_ipc_available():
+            return pool.publish_ipc_reader_unavailable(self.reader_id, os.getpid())
+        info, dl = pool.ipc_writer_info(), time.monotonic() + max(0.0, self.gpu_ipc_handshake_timeout_s)
+        while (
+            info is None
+            and not self._attach_stop.is_set()
+            and not pool.is_closed()
+            and not pool.is_ipc_stopping()
+            and not pool.is_ipc_poisoned()
+        ):
+            gen, info, rem = int(pool.wakeup_generation()), pool.ipc_writer_info(), dl - time.monotonic()
+            if info is not None or rem <= 0:
+                break
+            pool.wait_for_change(gen, min(0.01, rem))
+        if self._attach_stop.is_set() or pool.is_closed() or pool.is_ipc_stopping() or pool.is_ipc_poisoned():
+            return
+        if info is None or int(info["writer_pid"]) == os.getpid():
+            return pool.publish_ipc_reader_unavailable(self.reader_id, os.getpid())
+        self._ipc_writer_pid = int(info["writer_pid"])
+        dev = self.gpu_device_index if self.gpu_device_index is not None else cuda_ipc.current_device_index()
+        try:
+            pool.begin_ipc_reader_attach(self.reader_id, os.getpid())
+        except Exception:
+            return
+        slab = None
+        try:
+            args = (dev, int(pool.num_slots()), int(info["slab_slot_bytes"]), bytes(info["mem_handle"]))
+            slab = cuda_ipc.CudaIpcReaderSlab(*args, bytes(info["ready_event_handles"]), bytes(info["writer_uuid"]))
+            pool.publish_ipc_reader(self.reader_id, os.getpid(), dev, slab.device_uuid, slab.done_event_handles)
+            self._ipc_reader = slab
+            self._ipc_reader_registered = True
+        except Exception as exc:
+            closed_ok = True
+            if slab is not None:
+                closed_ok = bool(slab.close(poisoned=True))
+            if not closed_ok:
+                pool.poison_ipc()
+            elif pool.is_ipc_stopping() or pool.is_closed():
+                pool.mark_ipc_reader_closed(self.reader_id)
+            else:
+                logger.warning("RustShmConnector GPU IPC reader init failed (%s); falling back to L2 SHM", exc)
+                pool.publish_ipc_reader_unavailable(self.reader_id, os.getpid())
+
+    def _check_ipc_readers_alive(self, expected_readers: int) -> None:
+        for rid in range(expected_readers):
+            if (pid := self._ipc_reader_pids.get(rid)) is not None and not _is_pid_alive(pid):
+                self._pool.poison_ipc()
+                raise RuntimeError(f"RustShmConnector IPC reader_id={rid} (pid={pid}) died; epoch poisoned")
+
+    def _ensure_ipc_readers_ready(self, expected_readers: int) -> bool:
+        if self._ipc_writer is None or self._pool is None:
+            return False
+        deadline = time.monotonic() + max(0.0, self.gpu_ipc_handshake_timeout_s)
+        while True:
+            if self._pool.is_ipc_poisoned():
+                raise RuntimeError("RustShmConnector GPU IPC epoch is poisoned")
+            gen, all_ready = int(self._pool.wakeup_generation()), True
+            for rid in range(expected_readers):
+                info = self._pool.ipc_reader_info(rid)
+                st = int(info["state"])
+                if st in (_IPC_READER_UNAVAILABLE, _IPC_READER_CLOSED):
+                    return False
+                if st != _IPC_READER_READY:
+                    all_ready = False
+                    break
+                if (rpid := int(info["reader_pid"])) == os.getpid():
+                    return False
+                if not _is_pid_alive(rpid):
+                    self._pool.poison_ipc()
+                    raise RuntimeError(f"RustShmConnector IPC reader_id={rid} (pid={rpid}) died; epoch poisoned")
+                self._ipc_reader_pids[rid] = rpid
+                if not self._ipc_writer.has_reader_done_events(rid):
+                    try:
+                        self._ipc_writer.register_reader_done_events(rid, bytes(info["done_event_handles"]))
+                    except Exception as exc:
+                        if self.gpu_ipc_strict:
+                            self._pool.poison_ipc()
+                            raise
+                        logger.warning("RustShmConnector done_event open failed (%s); falling back to L2 SHM", exc)
+                        return False
+            if all_ready:
+                return True
+            if (rem := deadline - time.monotonic()) <= 0:
+                return False
+            self._pool.wait_for_change(gen, min(0.02, rem))
 
     def _visibility_directory(self) -> str:
         scope = self.config.get("wakeup_scope")
@@ -398,9 +677,13 @@ class RustShmConnector(OmniConnectorBase):
         return any(_is_marker_live(path) for path in glob.iglob(pattern))
 
     def _try_attach(self) -> bool:
+        with self._attach_lock:
+            return self._try_attach_locked()
+
+    def _try_attach_locked(self) -> bool:
         if self._pool is not None:
             return True
-        if self._closed or self._epoch_lost or self._attached_pool_id is not None:
+        if self._closed or self._epoch_lost or self._attached_pool_id is not None or self._attach_stop.is_set():
             return False
         if self._has_scope:
             if not _is_marker_live(self._writer_marker_path):
@@ -413,8 +696,15 @@ class RustShmConnector(OmniConnectorBase):
             if not os.path.exists(f"{self.shm_directory}{self.shm_name}") or f"errno={errno.ENOENT}" in str(exc):
                 return False
             raise
-        self._pool = pool
+        if pool.has_ipc():
+            try:
+                self._init_ipc_reader(pool)
+            except Exception:
+                pool.close()
+                raise
         self._attached_pool_id = bytes(pool.pool_id)
+        self._pool = pool
+        self._attach_stop.set()
         return True
 
     def _is_pool_closed(self) -> bool:
@@ -425,7 +715,18 @@ class RustShmConnector(OmniConnectorBase):
         if self._pool.is_closed():
             self._epoch_lost = True
             return True
+        if (
+            self._pool.has_ipc()
+            and self._pool.is_ipc_poisoned()
+            and (self._ipc_reader is not None or self._ipc_writer is not None)
+        ):
+            self._epoch_lost = True
+            return True
         if self._has_scope and not _is_marker_live(self._writer_marker_path):
+            self._epoch_lost = True
+            return True
+        if self._ipc_writer_pid is not None and not _is_pid_alive(self._ipc_writer_pid):
+            self._pool.poison_ipc()
             self._epoch_lost = True
             return True
         return False
@@ -492,11 +793,60 @@ class RustShmConnector(OmniConnectorBase):
             return _decode_structured(
                 lease.metadata_bytes(), lease, payload_len, copy_on_read=copy_on_read
             ), payload_len
+        if codec == _CODEC_GPU_IPC:
+            if not lease.is_ipc or self._ipc_reader is None:
+                self._pool.poison_ipc()
+                raise RuntimeError("Received GPU IPC slot without active CUDA IPC reader slab")
+            try:
+                packed_gpu = self._ipc_reader.read_slot(int(lease.slot), payload_len)
+                obj = _decode_gpu_ipc(lease.metadata_bytes(), packed_gpu, payload_len)
+                lease.complete_ipc()
+            except Exception:
+                self._pool.poison_ipc()
+                raise
+            self._metrics["gpu_ipc_gets"] += 1
+            return obj, payload_len
         if codec == _CODEC_RAW_BYTES:
             return lease.copy_payload_bytes(), payload_len
         if codec == _CODEC_SERDE_BYTES:
             return self._serde.deserialize(lease.copy_payload_bytes()), payload_len
         raise ValueError(f"Unknown RustShmConnector payload codec={codec}")
+
+    def _ipc_writer_put(
+        self, put_key: str, data: Any, expected_readers: int
+    ) -> tuple[bool, int, dict[str, Any] | None] | None:
+        if self._pool.is_ipc_poisoned():
+            raise RuntimeError("RustShmConnector GPU IPC epoch is poisoned")
+        if not _has_gpu_tensor(data):
+            return None
+        w = self._ipc_writer
+        if self._ensure_ipc_readers_ready(expected_readers) and (
+            enc := _encode_gpu_ipc(data, w.device_index, w.slot_bytes, self.slot_meta_bytes)
+        ):
+            meta, tensors, copy_items, pay_sz = enc
+            try:
+                slot_idx, prev_mask = self._pool.reserve_ipc_slot()
+            except MemoryError:
+                self._check_ipc_readers_alive(expected_readers)
+                raise
+            try:
+                w.write_slot(slot_idx, prev_mask, tensors, copy_items)
+                mask = (1 << expected_readers) - 1
+                desc = self._pool.commit_ipc_slot(slot_idx, put_key.encode(), meta, _CODEC_GPU_IPC, 0, mask, pay_sz)
+            except Exception:
+                try:
+                    self._pool.abort_ipc_slot(slot_idx)
+                finally:
+                    self._pool.poison_ipc()
+                raise
+            self._metrics["puts"] += 1
+            self._metrics["gpu_ipc_puts"] += 1
+            self._metrics["bytes_transferred"] += pay_sz
+            return True, pay_sz, {"descriptor": desc, "size": pay_sz, "shm_name": self.shm_name}
+        if self.gpu_ipc_strict:
+            raise RuntimeError("RustShmConnector gpu_ipc_strict=True refused L2 SHM fallback")
+        self._metrics["l2_fallback_puts"] += 1
+        return None
 
     def put(
         self, from_stage: str, to_stage: str, put_key: str, data: Any, *, expected_readers: int = 1
@@ -513,6 +863,11 @@ class RustShmConnector(OmniConnectorBase):
                 put_key,
             )
             return False, 0, None
+        if self._ipc_writer is not None:
+            ipc_res = self._ipc_writer_put(put_key, data, expected_readers)
+            if ipc_res is not None:
+                return ipc_res
+            data = _stage_cpu_for_l2(data)
         codec, meta, buffers, payload_size = self._encode_payload(data)
         desc = self._pool.put_buffers(put_key.encode("utf-8"), meta, buffers, codec, 0, (1 << expected_readers) - 1)
         self._metrics["puts"] += 1
@@ -611,7 +966,7 @@ class RustShmConnector(OmniConnectorBase):
             return False
         if generation < 0:
             return True
-        if not self._has_scope:
+        if not self._has_scope and self._ipc_writer_pid is None:
             return bool(self._pool.wait_for_change(generation, rem_timeout))
         deadline = time.monotonic() + rem_timeout
         while not self._is_pool_closed():
@@ -619,7 +974,7 @@ class RustShmConnector(OmniConnectorBase):
             if rem <= 0:
                 return False
             if self._pool.wait_for_change(generation, min(0.05, rem)):
-                return True
+                return not self._is_pool_closed()
         return False
 
     def cleanup(self, request_id: str) -> bool:
@@ -643,17 +998,93 @@ class RustShmConnector(OmniConnectorBase):
         }
 
     def close(self) -> None:
+        self._attach_stop.set()
+        if self._attach_thread is not None and self._attach_thread is not threading.current_thread():
+            self._attach_thread.join(timeout=1.0)
+        with self._attach_lock:
+            self._close_locked()
+
+    def _has_live_unclosed_ipc_readers(self) -> list[tuple[int, int, int]]:
+        if self._pool is None or not self._pool.has_ipc():
+            return []
+        pending: list[tuple[int, int, int]] = []
+        for rid in range(8):
+            info = self._pool.ipc_reader_info(rid)
+            st = int(info["state"])
+            rpid = int(info["reader_pid"])
+            if st == _IPC_READER_PUBLISHING:
+                if rpid == 0 or _is_pid_alive(rpid):
+                    pending.append((rid, st, rpid))
+            elif st == _IPC_READER_READY and _is_pid_alive(rpid):
+                pending.append((rid, st, rpid))
+        return pending
+
+    def _close_ipc_writer_locked(self, poisoned: bool) -> None:
+        assert self._ipc_writer is not None and self._pool is not None
+        self._pool.mark_ipc_stopping()
+        try:
+            self._ipc_writer.drain(poisoned=poisoned)
+        except Exception as exc:
+            logger.warning("RustShmConnector writer stream drain failed during close (%s); poisoning IPC", exc)
+            poisoned = True
+            self._pool.poison_ipc()
+        deadline = time.monotonic() + max(0.0, self.ipc_teardown_timeout_s)
+        unclosed: list[tuple[int, int, int]] = []
+        while True:
+            gen = int(self._pool.wakeup_generation())
+            unclosed = self._has_live_unclosed_ipc_readers()
+            if not unclosed:
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            if self._pool.is_ipc_poisoned():
+                time.sleep(min(0.01, rem))
+            else:
+                self._pool.wait_for_change(gen, min(0.02, rem))
+        if unclosed:
+            logger.warning(
+                "RustShmConnector IPC teardown timed out after %.3fs with live unclosed readers %s; "
+                "poisoning IPC and quarantining exported CUDA slab",
+                self.ipc_teardown_timeout_s,
+                unclosed,
+            )
+            self._pool.poison_ipc()
+            self._ipc_quarantined = True
+            self._ipc_writer.close(poisoned=True, skip_exported_free=True)
+        else:
+            self._ipc_writer.close(poisoned=poisoned, skip_exported_free=False)
+        self._ipc_writer = None
+
+    def _close_locked(self) -> None:
         if not self._closed:
+            poisoned = bool(self._pool is not None and self._pool.has_ipc() and self._pool.is_ipc_poisoned())
             try:
                 if self.role == "writer":
                     try:
-                        self._drop_marker()
+                        if self._ipc_writer is not None and self._pool is not None:
+                            self._close_ipc_writer_locked(poisoned)
                     finally:
-                        if self._pool is not None:
-                            self._pool.close()
+                        try:
+                            self._drop_marker()
+                        finally:
+                            if self._pool is not None:
+                                self._pool.close()
+                            if self._ipc_writer is not None:
+                                self._ipc_writer.close(poisoned=True, skip_exported_free=True)
+                                self._ipc_writer = None
                 else:
                     try:
+                        reader_closed_ok = True
+                        if self._ipc_reader is not None:
+                            reader_closed_ok = bool(self._ipc_reader.close(poisoned=poisoned))
+                            self._ipc_reader = None
                         if self._pool is not None:
+                            if self._ipc_reader_registered and self._pool.has_ipc():
+                                if reader_closed_ok:
+                                    self._pool.mark_ipc_reader_closed(self.reader_id)
+                                else:
+                                    self._pool.poison_ipc()
                             self._pool.close()
                     finally:
                         self._drop_marker()

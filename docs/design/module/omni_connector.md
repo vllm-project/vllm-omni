@@ -100,3 +100,12 @@ Linux local SHM backend (`SharedMemoryConnector` remains the default).
   64B-aligned raw tensor views, bypassing `OmniSerde` and
   `KVCacheTransferData.to_bytes()`/`to_gpu_tensor()` while retaining slot pins
   through `_ShmSliceExporter`.
+- **Opt-in L1 GPU IPC slab (`gpu_ipc=True`):** Keeps `rust-omni`/`rust-native`
+  pure-CPU by storing only bounded per-epoch CUDA IPC handles and per-slot
+  `done_mask`/poison state in SHM while `vllm_omni/platforms/cuda/ipc.py` owns
+  the writer GPU slab (`cudaMalloc` + `cudaIpcMemHandle_t`), per-slot
+  `ready_event`s, and per-reader `done_event`s. Codec 5 (`_CODEC_GPU_IPC`)
+  transfers GPU tensors via async D2D copies and stream event waits without
+  CPU staging or host sync, falls back cleanly to L2 SHM when peers are
+  CPU-only/same-PID/non-P2P or payloads exceed `gpu_slot_bytes`, and fails
+  closed when an IPC epoch is poisoned or a peer dies.

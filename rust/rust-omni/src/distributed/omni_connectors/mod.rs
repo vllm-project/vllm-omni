@@ -109,6 +109,7 @@ pub enum ConnectorError {
     InvalidArgument(&'static str),
     PoolClosed,
     GenerationExhausted,
+    IpcPoisoned,
     Io(i32),
 }
 
@@ -126,6 +127,7 @@ impl fmt::Display for ConnectorError {
             Self::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             Self::PoolClosed => write!(f, "SHM pool is closed"),
             Self::GenerationExhausted => write!(f, "SHM pool generation counter exhausted"),
+            Self::IpcPoisoned => write!(f, "SHM pool IPC epoch is poisoned"),
             Self::Io(e) => write!(f, "OS I/O error errno={e}"),
         }
     }

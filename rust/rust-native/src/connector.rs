@@ -12,8 +12,10 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use rust_omni::distributed::omni_connectors::shm::{ShmPool, ShmPoolConfig, SlotPin};
-use rust_omni::distributed::omni_connectors::{ConnectorError, TransferDescriptor};
+use rust_omni::distributed::omni_connectors::shm::{
+    ShmPool, ShmPoolConfig, SlotPin, IPC_HANDLE_BYTES, IPC_UUID_BYTES,
+};
+use rust_omni::distributed::omni_connectors::{ConnectorError, TransferDescriptor, TransferKind};
 
 const MAX_TIMEOUT_SECS: f64 = 86_400.0 * 365.0;
 
@@ -26,6 +28,7 @@ fn to_py_err(err: ConnectorError) -> PyErr {
         | ConnectorError::InvalidArgument(_) => PyValueError::new_err(err.to_string()),
         ConnectorError::PoolClosed
         | ConnectorError::GenerationExhausted
+        | ConnectorError::IpcPoisoned
         | ConnectorError::Io(_) => PyRuntimeError::new_err(err.to_string()),
     }
 }
@@ -101,6 +104,11 @@ impl PyShmReadLease {
     #[getter] fn flags(&self) -> PyResult<u16> { Ok(self.pin()?.flags()) }
     #[getter] fn generation(&self) -> PyResult<u64> { Ok(self.pin()?.generation()) }
     #[getter] fn slot(&self) -> PyResult<usize> { Ok(self.pin()?.slot_idx()) }
+    #[getter] fn is_ipc(&self) -> PyResult<bool> { Ok(self.pin()?.kind() == TransferKind::Ipc) }
+
+    fn complete_ipc(&self) -> PyResult<()> {
+        self.pin()?.complete_ipc().map_err(to_py_err)
+    }
 
     fn metadata_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         Ok(PyBytes::new(py, self.pin()?.metadata_bytes()))
@@ -111,7 +119,7 @@ impl PyShmReadLease {
     fn slice_exporter(&self, offset: usize, len: usize) -> PyResult<ShmSliceExporter> {
         let pin = self.pin()?;
         let end = offset.checked_add(len).ok_or_else(|| PyValueError::new_err("slice range overflow"))?;
-        if end > pin.payload_len() {
+        if end > pin.host_payload_len() {
             return Err(PyValueError::new_err("slice exceeds slot payload bounds"));
         }
         Ok(ShmSliceExporter { pin: Arc::clone(pin), offset, len, shape: [len as isize], strides: [1] })
@@ -146,11 +154,11 @@ impl PyRustShmPool {
 #[pymethods]
 impl PyRustShmPool {
     #[staticmethod]
-    #[pyo3(signature = (shm_name, num_slots, slot_payload_bytes, slot_meta_bytes=4096, prefault=true))]
+    #[pyo3(signature = (shm_name, num_slots, slot_payload_bytes, slot_meta_bytes=4096, prefault=true, ipc_enabled=false))]
     fn create(
-        py: Python<'_>, shm_name: &str, num_slots: usize, slot_payload_bytes: usize, slot_meta_bytes: usize, prefault: bool,
+        py: Python<'_>, shm_name: &str, num_slots: usize, slot_payload_bytes: usize, slot_meta_bytes: usize, prefault: bool, ipc_enabled: bool,
     ) -> PyResult<Self> {
-        let cfg = ShmPoolConfig { shm_name: shm_name.to_string(), num_slots, slot_payload_bytes, slot_meta_bytes, prefault };
+        let cfg = ShmPoolConfig { shm_name: shm_name.to_string(), num_slots, slot_payload_bytes, slot_meta_bytes, prefault, ipc_enabled };
         let pool = py.allow_threads(move || ShmPool::create(&cfg)).map_err(to_py_err)?;
         let cached_pool_id = pool.pool_id();
         Ok(Self { pool: Mutex::new(Some(Arc::new(pool))), cached_pool_id })
@@ -165,6 +173,7 @@ impl PyRustShmPool {
         Ok(Self { pool: Mutex::new(Some(Arc::new(pool))), cached_pool_id })
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (key, metadata, buffers, codec=0, flags=0, reader_mask=1))]
     fn put_buffers<'py>(
         &self, py: Python<'py>, key: &[u8], metadata: &[u8], buffers: Vec<Bound<'py, PyAny>>, codec: u16, flags: u16, reader_mask: u8,
@@ -215,6 +224,53 @@ impl PyRustShmPool {
     fn is_closed(&self) -> bool {
         self.snapshot().is_none_or(|p| p.is_closed())
     }
+    fn has_ipc(&self) -> bool { self.snapshot().is_some_and(|p| p.has_ipc()) }
+    fn num_slots(&self) -> usize { self.snapshot().map_or(0, |p| p.num_slots()) }
+    fn is_ipc_poisoned(&self) -> bool { self.snapshot().is_none_or(|p| p.is_ipc_poisoned()) }
+    fn poison_ipc(&self) { if let Some(p) = self.snapshot() { p.poison_ipc(); } }
+    fn is_ipc_stopping(&self) -> bool { self.snapshot().is_some_and(|p| p.is_ipc_stopping()) }
+    fn mark_ipc_stopping(&self) { if let Some(p) = self.snapshot() { p.mark_ipc_stopping(); } }
+    fn begin_ipc_reader_attach(&self, reader_id: u8, reader_pid: u32) -> PyResult<()> {
+        self.active()?.begin_ipc_reader_attach(reader_id, reader_pid).map_err(to_py_err)
+    }
+    fn mark_ipc_reader_closed(&self, reader_id: u8) -> PyResult<()> {
+        self.active()?.mark_ipc_reader_closed(reader_id).map_err(to_py_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_ipc_writer(&self, writer_pid: u32, device_index: u32, writer_uuid: &[u8], slab_bytes: u64, slab_slot_bytes: u64, mem_handle: &[u8], ready_event_handles: &[u8]) -> PyResult<()> {
+        let uuid: [u8; IPC_UUID_BYTES] = writer_uuid.try_into().map_err(|_| PyValueError::new_err("writer_uuid must be 16 bytes"))?;
+        let mh: [u8; IPC_HANDLE_BYTES] = mem_handle.try_into().map_err(|_| PyValueError::new_err("mem_handle must be 64 bytes"))?;
+        self.active()?.publish_ipc_writer(writer_pid, device_index, uuid, slab_bytes, slab_slot_bytes, mh, ready_event_handles).map_err(to_py_err)
+    }
+    fn ipc_writer_info<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(i) = self.active()?.ipc_writer_info() else { return Ok(None); };
+        let d = PyDict::new(py);
+        d.set_item("writer_pid", i.writer_pid)?; d.set_item("device_index", i.device_index)?;
+        d.set_item("writer_uuid", PyBytes::new(py, &i.writer_uuid))?; d.set_item("slab_bytes", i.slab_bytes)?;
+        d.set_item("slab_slot_bytes", i.slab_slot_bytes)?; d.set_item("mem_handle", PyBytes::new(py, &i.mem_handle))?;
+        d.set_item("ready_event_handles", PyBytes::new(py, &i.ready_event_handles))?;
+        Ok(Some(d))
+    }
+    fn publish_ipc_reader(&self, reader_id: u8, reader_pid: u32, device_index: u32, reader_uuid: &[u8], done_event_handles: &[u8]) -> PyResult<()> {
+        let uuid: [u8; IPC_UUID_BYTES] = reader_uuid.try_into().map_err(|_| PyValueError::new_err("reader_uuid must be 16 bytes"))?;
+        self.active()?.publish_ipc_reader(reader_id, reader_pid, device_index, uuid, done_event_handles).map_err(to_py_err)
+    }
+    fn publish_ipc_reader_unavailable(&self, reader_id: u8, reader_pid: u32) -> PyResult<()> {
+        self.active()?.publish_ipc_reader_unavailable(reader_id, reader_pid).map_err(to_py_err)
+    }
+    fn ipc_reader_info<'py>(&self, py: Python<'py>, reader_id: u8) -> PyResult<Bound<'py, PyDict>> {
+        let (i, d) = (self.active()?.ipc_reader_info(reader_id).map_err(to_py_err)?, PyDict::new(py));
+        d.set_item("state", i.state)?; d.set_item("reader_pid", i.reader_pid)?; d.set_item("device_index", i.device_index)?;
+        d.set_item("reader_uuid", PyBytes::new(py, &i.reader_uuid))?; d.set_item("done_event_handles", PyBytes::new(py, &i.done_event_handles))?;
+        Ok(d)
+    }
+    fn reserve_ipc_slot(&self) -> PyResult<(usize, u8)> { self.active()?.reserve_ipc_slot().map_err(to_py_err) }
+    #[allow(clippy::too_many_arguments)]
+    fn commit_ipc_slot<'py>(&self, py: Python<'py>, slot_idx: usize, key: &[u8], metadata: &[u8], codec: u16, flags: u16, reader_mask: u8, gpu_payload_bytes: u64) -> PyResult<Bound<'py, PyBytes>> {
+        Ok(PyBytes::new(py, &self.active()?.commit_ipc_slot(slot_idx, key, metadata, codec, flags, reader_mask, gpu_payload_bytes).map_err(to_py_err)?.encode()))
+    }
+    fn abort_ipc_slot(&self, slot_idx: usize) -> PyResult<()> { self.active()?.abort_ipc_slot(slot_idx).map_err(to_py_err) }
 
     fn wait_for_change(&self, py: Python<'_>, expected: u32, timeout_s: f64) -> PyResult<bool> {
         if !timeout_s.is_finite() || timeout_s < 0.0 {

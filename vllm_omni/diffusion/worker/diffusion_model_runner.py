@@ -52,7 +52,12 @@ from vllm_omni.diffusion.cache.prompt_embed_cache import (
 from vllm_omni.diffusion.cache.selector import get_cache_backend
 from vllm_omni.diffusion.cancellation import check_request_cancellation, request_cancellation_scope
 from vllm_omni.diffusion.compile import regionally_compile
-from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
+from vllm_omni.diffusion.data import (
+    DiffusionOutput,
+    DiffusionRequestAbortedError,
+    OmniDiffusionConfig,
+    defer_diffusion_output_to_cpu,
+)
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.diffusion_kv.model_runner_backend import DiffusionKVModelRunnerBackend
@@ -1302,6 +1307,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 ),
                 count_denoise_steps(enabled=summary_enabled) as denoise_steps,
                 track_prompt_embed_cache_stats(prompt_cache_stats),
+                defer_diffusion_output_to_cpu(self._stage_payload_keeps_device_tensors()),
             ):
                 with record_function(record_name):
                     try:
@@ -2210,11 +2216,16 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             if should_decode:
                                 decode_exc: Exception | None = None
                                 try:
-                                    with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
+                                    with (
+                                        track_prompt_embed_cache_stats(req.prompt_embed_cache_stats),
+                                        defer_diffusion_output_to_cpu(self._stage_payload_keeps_device_tensors()),
+                                    ):
                                         result = pipeline.post_decode(req)
                                     if result is not None and result.error is None:
                                         result = self._prepare_output_for_transport(result, req.sampling)
                                         self._attach_stepwise_metadata(req, result)
+                                    elif result is not None and getattr(result, "_deferred_to_cpu", False):
+                                        result.move_to_cpu()
                                 except Exception as exc:
                                     if world_group is not None and isinstance(exc, DiffusionRequestAbortedError):
                                         raise
@@ -2269,6 +2280,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             if finished and result is not None and result.error is None:
                                 self._maybe_empty_cache_before_stage_end([req], [result])
                                 self._maybe_send_stage_payload([req], [result])  # type: ignore[list-item]
+                            elif result is not None and getattr(result, "_deferred_to_cpu", False):
+                                result.move_to_cpu()
                             runner_output_list.append(
                                 RunnerOutput(
                                     request_id=req.request_id,
