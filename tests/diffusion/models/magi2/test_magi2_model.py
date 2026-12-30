@@ -341,6 +341,36 @@ def test_cache_mode_routes_nonvideo_rows(mode, offload, storage):
         cache_dit.disable_cache(result.targets[0])
 
 
+@pytest.mark.parametrize("copy_engine", [False, True])
+def test_video_cache_limits_eager_transfers_to_replay(copy_engine):
+    from dataclasses import replace
+
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+    from vllm_omni.diffusion.distributed import a2a_permute
+    from vllm_omni.diffusion.models.magi2.video_cache import VideoCache, VideoCachePlan
+
+    model = _oracle()
+    model.layout = replace(model.layout, copy_engine=copy_engine)
+    config = DiffusionCacheConfig(
+        scm_steps_mask=[1, 0], scm_steps_policy="static", Fn_compute_blocks=1, Bn_compute_blocks=1
+    )
+    plan = VideoCachePlan(model, config)
+    x, _, coords, ids, _, valid = _inputs(video_rows=48, references=False)
+    cache = VideoCache(model, plan, coords, ids, valid, video_rows=48)
+    cache.save_suffix(x, step=1)
+    cache.kv[plan.first] = (x, x)
+
+    def abort(*args):
+        assert a2a_permute._EAGER_CE.get() is copy_engine
+        assert cache.ctx.replay_kv is not None
+        raise RuntimeError("aborted")
+
+    with patch.object(plan.layers[0], "forward", side_effect=abort), pytest.raises(RuntimeError, match="aborted"):
+        cache.replay(x, step=1)
+    assert cache.ctx.replay_kv is None
+    assert not a2a_permute._EAGER_CE.get()
+
+
 def test_video_cache_rejects_adaptive_schedule_and_missing_back_blocks():
     from vllm_omni.diffusion.data import DiffusionCacheConfig
     from vllm_omni.diffusion.models.magi2.video_cache import VideoCachePlan

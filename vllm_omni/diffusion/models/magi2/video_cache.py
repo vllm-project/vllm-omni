@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -46,6 +47,7 @@ class VideoCachePlan:
         if not 0 < self.first < self.end < len(model.layers):
             raise ValueError("MAGI-2 modality caching requires nonempty front, middle and back blocks")
         self.layers = tuple(model.layers)[self.first : self.end]
+        self.copy_engine = layout.copy_engine
         model.layers[self.end].register_forward_pre_hook(self._before_back)
 
     def _before_back(self, module: torch.nn.Module, args: tuple) -> None:
@@ -152,10 +154,21 @@ class VideoCache:
             dist.broadcast(suffix, src=dist.get_global_rank(group.group, owner), group=group.group)
         assert suffix is not None
         local = F.pad(suffix, (0, 0, 0, self.pad)).chunk(group.world_size)[group.rank]
-        for index, layer in enumerate(self.plan.layers, self.plan.first):
-            self.ctx.replay_kv = load_kv(self.kv[index], hidden.device)
-            local = layer(local, self.rope, self.ctx)
-        self.ctx.replay_kv = None
+        # Full-length back blocks replace the short CE plans after every hit.
+        # Keep the same sharding and avoid synchronizing to capture transient graphs.
+        if self.plan.copy_engine:
+            from vllm_omni.diffusion.distributed.a2a_permute import eager_ce_transfers
+
+            transfers = eager_ce_transfers()
+        else:
+            transfers = nullcontext()
+        with transfers:
+            try:
+                for index, layer in enumerate(self.plan.layers, self.plan.first):
+                    self.ctx.replay_kv = load_kv(self.kv[index], hidden.device)
+                    local = layer(local, self.rope, self.ctx)
+            finally:
+                self.ctx.replay_kv = None
         updated = gather_sequence(local, self.ctx.split_sizes, group)
         if group.rank == owner:
             hidden[self.offset : self.offset + self.rows].copy_(updated[: self.rows])

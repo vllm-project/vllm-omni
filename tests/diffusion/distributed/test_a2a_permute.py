@@ -163,6 +163,19 @@ def test_ce_reuses_plans_and_graphs_across_qkv_gate_output_cycles(request: pytes
         retained = tuple((plan, plan.graph) for plan in plans)
         assert all(plan.graph.replay.call_count == step + 1 for plan in plans)
 
+    # Transient layouts skip both existing graphs and new captures. Preserve
+    # zero-copy semantics and restore the policy even on exceptional exit.
+    with pytest.raises(RuntimeError, match="aborted"):
+        with a2a_permute.eager_ce_transfers():
+            with a2a_permute.eager_ce_transfers():
+                a2a_permute._exchange_ce((x,), "group", 2, zero_copy=True)
+                assert transfers.call_args.kwargs == {"copy_out": False}
+            a2a_permute._exchange_ce((x[:, :4],), "group", 2)
+            assert transfers.call_args.kwargs == {"copy_out": True}
+            raise RuntimeError("aborted")
+    assert transfers.call_count == 8
+    assert captures.call_count == 3
+
     # A new gate layout replaces only its own slot; history remains bounded.
     a2a_permute._exchange_ce((x[:, :4],), "group", 2)
     plans = tuple(workspace.ce_plans.values())
