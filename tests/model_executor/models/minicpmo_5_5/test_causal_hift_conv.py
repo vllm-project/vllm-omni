@@ -10,6 +10,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.causal_hift_conv import (
     fused_causal_conv1d_ieee,
     patch_causal_hift_convs,
 )
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
@@ -17,8 +18,12 @@ pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_ca
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_causal_hift_conv_resblock_upsample_parity_cudagraph_and_mutation():
     import torch.nn.utils.parametrize as parametrize
-    from stepaudio2.causal_vocoder.convolution import CausalConv1d, CausalConv1dUpsample
-    from stepaudio2.causal_vocoder.generator import ResBlock
+
+    try:
+        from stepaudio2.causal_vocoder.convolution import CausalConv1d, CausalConv1dUpsample
+        from stepaudio2.causal_vocoder.generator import ResBlock
+    except ImportError as exc:
+        pytest.skip(f"stepaudio2.causal_vocoder unavailable: {exc}")
 
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -47,11 +52,15 @@ def test_causal_hift_conv_resblock_upsample_parity_cudagraph_and_mutation():
                 _ = opt_rb(x_static)
             torch.accelerator.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                y_static = opt_rb(x_static)
-            x_static.normal_(std=0.25)
-            graph.replay()
-            torch.testing.assert_close(y_static, ref_rb(x_static), rtol=1e-4, atol=1e-4)
+            try:
+                with pause_gc_during_capture(), torch.cuda.graph(graph):
+                    y_static = opt_rb(x_static)
+                x_static.normal_(std=0.25)
+                graph.replay()
+                torch.testing.assert_close(y_static, ref_rb(x_static), rtol=1e-4, atol=1e-4)
+            finally:
+                torch.accelerator.synchronize()
+                graph.reset()
 
         # In-place weight mutation must invalidate packed (K, C_out, C_in) cache.
         with torch.no_grad():
@@ -97,7 +106,10 @@ def test_causal_hift_conv_resblock_upsample_parity_cudagraph_and_mutation():
 )
 def test_causal_hift_conv_uses_tensor_device_context():
     """A tensor on cuda:1 must launch correctly while cuda:0 is current."""
-    from stepaudio2.causal_vocoder.convolution import CausalConv1d
+    try:
+        from stepaudio2.causal_vocoder.convolution import CausalConv1d
+    except ImportError as exc:
+        pytest.skip(f"stepaudio2.causal_vocoder unavailable: {exc}")
 
     prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
     prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32

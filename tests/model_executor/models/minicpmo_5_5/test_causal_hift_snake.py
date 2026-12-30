@@ -10,6 +10,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.causal_hift_snake import (
     fused_snake_fp32_exact,
     patch_causal_hift_snakes,
 )
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
@@ -18,7 +19,10 @@ pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_ca
 @pytest.mark.parametrize("alpha_logscale", [False, True])
 @torch.inference_mode()
 def test_causal_hift_fused_snake_0ulp_bitwise_and_cudagraph(alpha_logscale: bool):
-    from stepaudio2.causal_vocoder.activation import Snake
+    try:
+        from stepaudio2.causal_vocoder.activation import Snake
+    except ImportError as exc:
+        pytest.skip(f"stepaudio2.causal_vocoder unavailable: {exc}")
 
     torch.manual_seed(42)
     ref_mod = Snake(64, alpha_logscale=alpha_logscale).cuda().eval()
@@ -42,12 +46,16 @@ def test_causal_hift_fused_snake_0ulp_bitwise_and_cudagraph(alpha_logscale: bool
         _ = opt_mod(x_static)
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        y_static = opt_mod(x_static)
-    x_static.normal_()
-    graph.replay()
-    expected_g = ref_mod(x_static)
-    assert torch.equal(y_static.view(torch.int32), expected_g.view(torch.int32))
+    try:
+        with pause_gc_during_capture(), torch.cuda.graph(graph):
+            y_static = opt_mod(x_static)
+        x_static.normal_()
+        graph.replay()
+        expected_g = ref_mod(x_static)
+        assert torch.equal(y_static.view(torch.int32), expected_g.view(torch.int32))
+    finally:
+        torch.accelerator.synchronize()
+        graph.reset()
 
     # In-place alpha mutation must invalidate cached alpha_eff/inv_alpha.
     opt_mod.alpha.neg_()
@@ -69,7 +77,10 @@ def test_causal_hift_fused_snake_0ulp_bitwise_and_cudagraph(alpha_logscale: bool
 @torch.inference_mode()
 def test_causal_hift_fused_snake_uses_tensor_device_context():
     """A tensor on cuda:1 must launch correctly while cuda:0 is current."""
-    from stepaudio2.causal_vocoder.activation import Snake
+    try:
+        from stepaudio2.causal_vocoder.activation import Snake
+    except ImportError as exc:
+        pytest.skip(f"stepaudio2.causal_vocoder unavailable: {exc}")
 
     with torch.accelerator.device_index(0):
         device = torch.device("cuda:1")
