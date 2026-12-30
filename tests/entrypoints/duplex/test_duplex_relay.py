@@ -114,7 +114,7 @@ class Client:
 @pytest.fixture
 def topology(monkeypatch):
     @asynccontextmanager
-    async def start(*, timeout=2):
+    async def start(*, timeout=2, index=0):
         owners = [Owner(0), Owner(1)]
         async with AsyncExitStack() as stack:
             paths = []
@@ -127,18 +127,18 @@ def topology(monkeypatch):
                 paths.append(f"ws://127.0.0.1:{port}")
 
             def dial(path, target, *, headers=None):
-                assert path != paths[0], "The accepting worker should never connect to itself"
-                if not owners[1].reachable:
+                assert path != paths[index], "The accepting worker should never connect to itself"
+                if not owners[paths.index(path)].reachable:
                     raise OSError("owner unavailable")
                 return connect(path + target, compression=None, proxy=None, additional_headers=headers)
 
             monkeypatch.setattr(relay, "_connect", dial)
             router = relay.DuplexRelay(
                 paths,
-                0,
-                ready=lambda: owners[0].ready,
-                capacity=owners[0].capacity,
-                handle=owners[0].handle,
+                index,
+                ready=lambda: owners[index].ready,
+                capacity=owners[index].capacity,
+                handle=owners[index].handle,
                 admission_timeout=timeout,
             )
 
@@ -221,6 +221,42 @@ async def test_validation_error_does_not_fall_back(topology):
         async with open_client(autostart=False, model="invalid") as client:
             assert (await client.receive())["error"]["code"] == "invalid_session_config"
         assert [owner.opens for owner in owners] == [1, 0]
+
+
+@pytest.mark.asyncio
+async def test_equal_capacity_prefers_local_owner_over_lower_index(topology):
+    async with topology(index=1) as (owners, open_client):
+        async with open_client() as client:
+            assert (await client.receive())["owner"] == 1
+            assert [owner.opens for owner in owners] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_warming_local_owner_cannot_accept_after_peer_refuses(topology):
+    async with topology() as (owners, open_client):
+        owners[0].ready = False
+        owners[1].active = 1
+        async with open_client() as client:
+            assert (await client.receive())["error"]["code"] == "resource_exhausted"
+            assert [owner.opens for owner in owners] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_local_concurrent_send_cannot_overtake_session_created(topology, monkeypatch):
+    async def handle(owner, websocket, *, relay_refusal):
+        await websocket.accept()
+        # The router holds the first reply until admission completes. A second
+        # sender must wait even if it runs before that reply reaches the client.
+        await asyncio.gather(
+            websocket.send_json({"type": "session.created"}),
+            websocket.send_json({"type": "session.updated"}),
+        )
+
+    monkeypatch.setattr(Owner, "handle", handle)
+    async with topology() as (_, open_client):
+        async with open_client() as client:
+            assert (await client.receive())["type"] == "session.created"
+            assert (await client.receive())["type"] == "session.updated"
 
 
 @pytest.mark.asyncio
