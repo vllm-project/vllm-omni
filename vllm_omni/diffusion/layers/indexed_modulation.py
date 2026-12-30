@@ -484,12 +484,15 @@ def _indexed_gate_impl(
         return torch.empty_like(x)
 
     if current_omni_platform.is_npu():
-        try:
-            from mindiesd.layers.index_modulation import indexed_gate as mindiesd_indexed_gate
-        except ImportError:
-            pass
-        else:
-            return mindiesd_indexed_gate(x, gate, other, indices)
+        # mindiesd only accepts BF16 x/gate/other; curve AdaLN produces an FP32
+        # gate, so keep mixed-dtype inputs on the Triton path.
+        if x.dtype == gate.dtype == other.dtype == torch.bfloat16:
+            try:
+                from mindiesd.layers.index_modulation import indexed_gate as mindiesd_indexed_gate
+            except ImportError:
+                pass
+            else:
+                return mindiesd_indexed_gate(x, gate, other, indices)
 
     output = torch.empty_like(x)
     # Measured and checked bit-identical on NVIDIA only; ROCm keeps the row kernel.
@@ -566,12 +569,16 @@ def _rms_norm_indexed_scale_shift_impl(
     if current_omni_platform.is_npu():
         if x.shape[0] == 0:
             return torch.empty_like(x)
-        try:
-            from mindiesd.layers.index_modulation import rms_norm_indexed_scale_shift as mindiesd_rms_norm
-        except ImportError:
-            pass
-        else:
-            return mindiesd_rms_norm(x, weight, shift, scale, indices, eps)
+        # mindiesd only accepts BF16 x/weight/shift/scale. Curve AdaLN emits
+        # FP32 modulation here; keep it on the Triton path, which computes the
+        # affine in FP32 and rounds the output once.
+        if x.dtype == weight.dtype == shift.dtype == scale.dtype == torch.bfloat16:
+            try:
+                from mindiesd.layers.index_modulation import rms_norm_indexed_scale_shift as mindiesd_rms_norm
+            except ImportError:
+                pass
+            else:
+                return mindiesd_rms_norm(x, weight, shift, scale, indices, eps)
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
     if rows:

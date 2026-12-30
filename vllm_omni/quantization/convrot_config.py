@@ -274,3 +274,245 @@ class ConvRotInt4OnlineLinearMethod(LazyWeightMixin, BaseInt8LinearMethod):
         # INT4 values are exact in INT8, so INT8 tensor cores compute the W4A4 product.
         out = ops.cutlass_scaled_mm(qx, weight.t(), x_scale, layer.weight_scale, x.dtype, bias)
         return out.reshape(*x.shape[:-1], -1)
+
+
+CONVROT_CHUNK_ROWS = 2048
+HADAMARD_CACHE_SIZE = 16
+
+
+@functools.lru_cache(maxsize=HADAMARD_CACHE_SIZE)
+def device_hadamard(group: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Share the small rotation matrix across layers on the same device."""
+    return regular_hadamard(group).to(device=device, dtype=dtype)
+
+
+_ROTATE_QUANT_DST_DTYPE_INT8 = 1
+_ROTATE_QUANT_MIN_FEATURES = 128
+_ROTATE_QUANT_MAX_FEATURES = 16000
+_ROTATE_QUANT_MIN_GROUP_SIZE = 16
+
+
+def _can_use_npu_rotate_quant(
+    x: torch.Tensor, h: torch.Tensor, group_size: int, torch_npu: Any
+) -> bool:
+    """Whether ``torch_npu.npu_rotate_quant`` accepts these inputs."""
+    if not hasattr(torch_npu, "npu_rotate_quant"):
+        return False
+    if not isinstance(group_size, int) or group_size < _ROTATE_QUANT_MIN_GROUP_SIZE:
+        return False
+    if group_size % 8 != 0:
+        return False
+    if x.numel() == 0:
+        return False
+    if x.shape[-1] < _ROTATE_QUANT_MIN_FEATURES or x.shape[-1] > _ROTATE_QUANT_MAX_FEATURES:
+        return False
+    if x.shape[-1] % group_size != 0:
+        return False
+    if h.shape != (group_size, group_size):
+        return False
+    if h.device != x.device or h.dtype != x.dtype:
+        return False
+    return True
+
+
+def ascend_convrot_int8_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    group_size: int,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Row-wise dynamic INT8 linear for serialized ConvRot weights on Ascend.
+
+    ``weight`` is an already rotated ``[N, K]`` INT8 tensor and
+    ``weight_scale`` is scalar or per-output-channel FP32. Activations are
+    rotated by the matching regular Hadamard matrix and quantized per row
+    (fused through ``npu_rotate_quant`` when available), then multiplied by
+    ``npu_quant_matmul``.
+    """
+    try:
+        import torch_npu
+    except ImportError as exc:  # pragma: no cover - NPU only
+        raise RuntimeError("Ascend INT8 ConvRot requires torch-npu") from exc
+
+    orig_shape = x.shape
+    if x.shape[-1] != weight.shape[-1]:
+        raise ValueError(
+            "Input and weight inner dimensions must match, "
+            f"got {x.shape[-1]} and {weight.shape[-1]}"
+        )
+    weight = weight.to(device=x.device)
+    if weight.storage_offset() != 0 or not weight.is_contiguous():
+        # DLO stages weights as as_strided views with a nonzero storage offset;
+        # npu_quant_matmul mis-reads those on Ascend.
+        weight = weight.clone().contiguous()
+    weight_scale = weight_scale.to(device=x.device, dtype=torch.float32)
+    if weight_scale.storage_offset() != 0 or not weight_scale.is_contiguous():
+        weight_scale = weight_scale.clone().contiguous()
+    weight_scale = weight_scale.reshape(-1)
+    if weight_scale.numel() not in (1, weight.shape[0]):
+        raise ValueError(
+            "INT8 weight scale must be scalar or per-output-channel, "
+            f"got {tuple(weight_scale.shape)} for weight shape {tuple(weight.shape)}"
+        )
+    x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+    if x.shape[-1] % group_size != 0:
+        raise ValueError(
+            f"ConvRot group size {group_size} does not divide input features {x.shape[-1]}"
+        )
+    hadamard = device_hadamard(group_size, x.device, x.dtype)
+    if _can_use_npu_rotate_quant(x_2d, hadamard, group_size, torch_npu):
+        quantized_x, activation_scale = torch_npu.npu_rotate_quant(
+            x_2d,
+            hadamard.contiguous(),
+            dst_dtype=_ROTATE_QUANT_DST_DTYPE_INT8,
+            axis=-1,
+            round_mode="rint",
+            scale_alg=0,
+            dst_type_max=0.0,
+            transpose_y=False,
+        )
+    else:
+        if not hasattr(torch_npu, "npu_dynamic_quant"):
+            raise RuntimeError("torch-npu does not provide npu_dynamic_quant")
+        rotated = rotate(x_2d, hadamard)
+        quantized_x, activation_scale = torch_npu.npu_dynamic_quant(rotated)
+    if not hasattr(torch_npu, "npu_quant_matmul"):
+        raise RuntimeError("torch-npu does not provide npu_quant_matmul")
+    npu_bias = None
+    if bias is not None:
+        npu_bias = bias.to(device=x.device, dtype=out_dtype).reshape(-1).contiguous()
+    result = torch_npu.npu_quant_matmul(
+        quantized_x,
+        weight.t(),
+        weight_scale.contiguous(),
+        pertoken_scale=activation_scale.reshape(-1).contiguous(),
+        bias=npu_bias,
+        output_dtype=out_dtype,
+    )
+    return result.reshape(*orig_shape[:-1], weight.shape[0])
+
+
+class SerializedConvRotInt8Config(DiffusionInt8Config):
+    """Already rotated INT8 weights with FP32 output-channel scales."""
+
+    is_checkpoint_quantized = True
+
+    def __init__(self, modules: dict[str, int]) -> None:
+        super().__init__(is_checkpoint_int8_serialized=True)
+        if not modules:
+            raise ValueError("SerializedConvRotInt8Config requires at least one quantized module")
+        self.modules: dict[str, int] = {}
+        for prefix, group in modules.items():
+            if not isinstance(prefix, str) or not prefix:
+                raise ValueError(f"Invalid ConvRot module prefix: {prefix!r}")
+            if isinstance(group, bool) or not isinstance(group, int):
+                raise ValueError(f"ConvRot group size for {prefix} must be an integer, got {group!r}")
+            regular_hadamard(group)
+            self.modules[prefix.removeprefix("transformer.")] = group
+
+    @classmethod
+    def get_name(cls) -> QuantizationMethods:
+        return "serialized_convrot_int8"  # type: ignore[return-value]
+
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
+        if not isinstance(layer, LinearBase):
+            return None
+        group = self.modules.get(prefix.removeprefix("transformer."))
+        if group is None:
+            return UnquantizedLinearMethod()
+        if current_omni_platform.is_npu():
+            return SerializedConvRotInt8LinearMethod(self, group, on_npu=True)
+        if current_omni_platform.is_cuda():
+            return SerializedConvRotInt8LinearMethod(self, group, on_npu=False)
+        raise NotImplementedError("Serialized INT8 ConvRot requires CUDA or Ascend NPU")
+
+    @classmethod
+    def from_dit(cls, path: str | Path) -> SerializedConvRotInt8Config:
+        import json
+        from pathlib import Path as _Path
+
+        from safetensors import safe_open
+
+        modules: dict[str, int] = {}
+        with safe_open(str(_Path(path)), framework="pt", device="cpu") as handle:
+            keys = set(handle.keys())
+            for key in sorted(keys):
+                if not key.endswith(".comfy_quant"):
+                    continue
+                prefix = key.removesuffix(".comfy_quant")
+                metadata = json.loads(bytes(handle.get_tensor(key).cpu().numpy().tobytes()))
+                if not isinstance(metadata, dict):
+                    raise ValueError(f"{prefix}.comfy_quant must be a JSON object")
+                if metadata.get("format") != "int8_tensorwise" or metadata.get("convrot") is not True:
+                    raise ValueError(f"unsupported quantization on {prefix}: {metadata}")
+                group = metadata.get("convrot_groupsize", DEFAULT_ROTATION_GROUP_SIZE)
+                if isinstance(group, bool) or not isinstance(group, int):
+                    raise ValueError(f"{prefix} has invalid convrot_groupsize {group!r}")
+                regular_hadamard(group)
+                weight_key = prefix + ".weight"
+                scale_key = prefix + ".weight_scale"
+                if weight_key not in keys or scale_key not in keys:
+                    raise ValueError(f"incomplete INT8 ConvRot projection: {prefix}")
+                weight_slice = handle.get_slice(weight_key)
+                scale_slice = handle.get_slice(scale_key)
+                if weight_slice.get_dtype() != "I8" or scale_slice.get_dtype() != "F32":
+                    raise ValueError(f"{prefix} must store I8 weights with F32 scales")
+                rows, width = weight_slice.get_shape()
+                if scale_slice.get_shape() != [rows, 1]:
+                    raise ValueError(f"{prefix}.weight_scale must have shape [{rows}, 1], got {scale_slice.get_shape()}")
+                if width % group:
+                    raise ValueError(f"{prefix} input width {width} is not divisible by ConvRot group {group}")
+                modules[prefix] = group
+        if not modules:
+            raise ValueError(f"no INT8 ConvRot projections found in {path}")
+        return cls(modules)
+
+
+class SerializedConvRotInt8LinearMethod(BaseInt8LinearMethod):
+    """Rotate only activations; keep checkpoint INT8 weights in row order."""
+
+    def __init__(self, config: SerializedConvRotInt8Config, group: int, *, on_npu: bool) -> None:
+        super().__init__(config)
+        self.group = int(group)
+        self.on_npu = bool(on_npu)
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        if layer.weight.shape[-1] % self.group:
+            raise ValueError(
+                f"ConvRot input features {layer.weight.shape[-1]} are not divisible by group {self.group}"
+            )
+        layer.weight.data = layer.weight.data.contiguous()
+        layer.weight_scale.data = layer.weight_scale.data.reshape(-1, 1).to(torch.float32).contiguous()
+        layer._already_called_process_weights_after_loading = True
+
+    def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        if self.on_npu:
+            return ascend_convrot_int8_linear(
+                x,
+                layer.weight,
+                layer.weight_scale,
+                bias,
+                group_size=self.group,
+                out_dtype=x.dtype,
+            )
+        flat = x.reshape(-1, x.shape[-1])
+        output = x.new_empty((flat.shape[0], layer.weight.shape[0]))
+        hadamard = device_hadamard(self.group, x.device, x.dtype)
+        for start in range(0, flat.shape[0], CONVROT_CHUNK_ROWS):
+            rows = slice(start, start + CONVROT_CHUNK_ROWS)
+            rotated = rotate(flat[rows], hadamard)
+            quantized, scale, _ = ops.scaled_int8_quant(rotated.contiguous(), None, symmetric=True)
+            output[rows] = ops.cutlass_scaled_mm(
+                quantized,
+                layer.weight.t(),
+                scale_a=scale,
+                scale_b=layer.weight_scale,
+                out_dtype=x.dtype,
+                bias=bias,
+            )
+        return output.reshape(*x.shape[:-1], output.shape[-1])

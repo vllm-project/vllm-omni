@@ -13,3 +13,11 @@ __all__ = [
     "get_minimax_h3_post_process_func",
     "reference_video",
 ]
+
+# LoRA-in-weight fold bank (int8 convrot + dense); U24_LORA_FOLD=sr to enable.
+from .lora_fold_int8 import install_manager_hook as _install_curve_compose_hook
+from .lora_fold_int8 import install_pipeline_hook as _install_lora_fold_hook
+
+_install_lora_fold_hook(MiniMaxH3Pipeline)
+# curve-native AdaLN sidecar merge on multi-adapter compose (see lora_fold_int8.py)
+_install_curve_compose_hook()

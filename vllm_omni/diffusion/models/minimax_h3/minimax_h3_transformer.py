@@ -286,7 +286,12 @@ MINIMAX_H3_FP32_PARAM_NAMES = frozenset(
     }
 )
 MINIMAX_H3_FP32_BUFFER_NAMES = frozenset(
-    {"rope.inv_freq", "final_layer.video_out.coefficients", "final_layer.audio_out.coefficients"}
+    {
+        "rope.inv_freq",
+        "final_layer.video_out.coefficients",
+        "final_layer.audio_out.coefficients",
+        "time_embedder.adaln_t_table",
+    }
 )
 _LOCAL_SP_PREPARE_HOOK = "sp_input---local_sp_prepare"
 
@@ -484,6 +489,39 @@ class MiniMaxH3TimeEmbedder(nn.Module):
         hidden = nn.functional.silu(hidden)
         out, _ = self.proj_out(hidden)
         return out
+
+
+class MiniMaxH3CurveTimeEmbedder(nn.Module):
+    """FP32 interpolation table used by ComfyUI-pruned H3 checkpoints.
+
+    The dense 2688-dim time embedder is replaced by a shared
+    ``[table_size, table_dim]`` curve read at ``t = 1 - sigma``. The resulting
+    low-rank row feeds each block's FP32 AdaLN projection directly, without a
+    SiLU.
+    """
+
+    def __init__(
+        self,
+        arch: MiniMaxH3DiTArchConfig,
+        *,
+        prefix: str = "time_embedder",
+    ) -> None:
+        super().__init__()
+        self.table_size = int(arch.adaln_table_size)
+        self.table_dim = int(arch.adaln_table_dim)
+        if self.table_size < 2 or self.table_dim <= 0:
+            raise ValueError("curve AdaLN requires a table with >=2 rows and positive width")
+        self.register_buffer(
+            "adaln_t_table",
+            torch.empty(self.table_size, self.table_dim, dtype=_FP32_DTYPE),
+        )
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        """t: [M] -> [M, table_dim] fp32 (linear interpolation, clamped to the ends)."""
+        table = self.adaln_t_table
+        position = t.to(_FP32_DTYPE).clamp(0.0, 1.0) * (table.shape[0] - 1)
+        lower = position.floor().to(torch.long).clamp(max=table.shape[0] - 2)
+        return torch.lerp(table[lower], table[lower + 1], (position - lower).to(table.dtype).unsqueeze(-1))
 
 
 def _sdpa_varlen_attention(
@@ -769,6 +807,11 @@ class MiniMaxH3FinalLayer(nn.Module):
         """
         shift, scale = self.adaln_proj(t_emb)
         h = self.norm(x)
+        # Curve checkpoints modulate with FP32 shift/scale; promote the
+        # normalized activations so that contribution is not rounded to BF16
+        # before the final projections.
+        if getattr(self.adaln_proj, "input_dtype", None) == _FP32_DTYPE:
+            h = h.to(_FP32_DTYPE)
         h = indexed_scale_shift_(h, shift, scale, inverse_indices)
         # Preserve full precision through both final output projections.
         h = h.to(_FP32_DTYPE)
@@ -965,9 +1008,12 @@ class MiniMaxH3DiTModel(nn.Module):
             if diffusers_weights is None
             else diffusers_weights
         )
+        from vllm_omni.quantization.convrot_config import SerializedConvRotInt8Config
+
         from .checkpoint_quantization import FastH3NVFP4Config
 
         self._serialized_weight_map = quant_config.weight_map if isinstance(quant_config, FastH3NVFP4Config) else {}
+        self._serialized_convrot = isinstance(quant_config, SerializedConvRotInt8Config)
         from .qat import is_serialized_mxfp4
 
         self._serialized_mxfp4 = is_serialized_mxfp4(quant_config)
@@ -1139,9 +1185,10 @@ class MiniMaxH3DiTModel(nn.Module):
             quant_config=quant_config,
             prefix="condition_proj",
         )
-        self.time_embedder = MiniMaxH3TimeEmbedder(
-            arch,
-            prefix="time_embedder",
+        self.time_embedder = (
+            MiniMaxH3CurveTimeEmbedder(arch, prefix="time_embedder")
+            if arch.adaln_curve
+            else MiniMaxH3TimeEmbedder(arch, prefix="time_embedder")
         )
         self.rope = MiniMaxH3Rope(arch.rope_inv_freq_len)
         self.token_refiner = MiniMaxH3TokenRefiner(
@@ -1349,6 +1396,8 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, param in self.named_parameters():
             if name in MINIMAX_H3_FP32_PARAM_NAMES and param.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {param.dtype}.")
+            if self.arch.adaln_curve and ".adaln_proj.linear." in name and param.dtype != _FP32_DTYPE:
+                raise ValueError(f"{name} must stay fp32 for a curve AdaLN checkpoint, got {param.dtype}.")
         for name, buffer in self.named_buffers():
             if name in MINIMAX_H3_FP32_BUFFER_NAMES and buffer.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {buffer.dtype}.")
@@ -1379,11 +1428,20 @@ class MiniMaxH3DiTModel(nn.Module):
             else frozenset()
         )
         strict_offline = getattr(self, "_strict_offline_loading", False)
+        curve_checkpoint = bool(getattr(self.arch, "adaln_curve", False))
+        comfy_layout = curve_checkpoint or bool(getattr(self, "_serialized_convrot", False))
         for name, loaded_weight in weights:
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
             ):
                 raise ValueError("startup-merge requires original floating checkpoint weights")
+            if name.endswith(".comfy_quant"):
+                # ComfyUI quantization metadata, not a model tensor.
+                continue
+            if name == "adaln_t_table":
+                # The curve checkpoint stores the table at the top level; the
+                # module owns it as time_embedder.adaln_t_table.
+                name = "time_embedder.adaln_t_table"
             source_name = name
             layout = "plain"
             if ".attn.sla_module." in name:
@@ -1460,7 +1518,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's
                 # loader so each scale stays aligned with its weight rows.
-                if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
+                # ComfyUI pruned and serialized-ConvRot checkpoints already
+                # store the runtime [Q-all, K-all, V-all] row layout.
+                if comfy_layout:
+                    weight_loader(param, loaded_weight)
+                elif name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
                     loaded_weight = _reorder_grouped_qkv_to_qkv(
@@ -1498,7 +1560,13 @@ class MiniMaxH3DiTModel(nn.Module):
                 ).T.contiguous()
                 weight_loader(param, loaded_weight)
             elif name.endswith((".mlp.fc1.weight", ".mlp.fc1.weight_scale", ".mlp.fc1.weight_dual_scale")):
-                if name.endswith(".weight_scale") and loaded_weight.numel() == 1:
+                if comfy_layout:
+                    # ComfyUI pruned and serialized-ConvRot checkpoints already
+                    # store [gate, up] in one tensor, and an int8 weight_scale
+                    # is [2*FFN, 1]. Load the full tensor; the fused
+                    # ColumnParallelLinear owns it.
+                    weight_loader(param, loaded_weight)
+                elif name.endswith(".weight_scale") and loaded_weight.numel() == 1:
                     weight_loader(param, loaded_weight)
                 else:
                     if loaded_weight.shape[0] % 2:

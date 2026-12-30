@@ -157,6 +157,11 @@ class MiniMaxH3DiTArchConfig:
     timestep_input_dim: int = 256
     time_embed_hidden_size: int = 5376
     time_embed_dim: int = 2688
+    # ComfyUI pruned checkpoints replace the dense time embedder and the
+    # 2688-wide AdaLN projection input with a small FP32 interpolation table.
+    adaln_curve: bool = False
+    adaln_table_size: int = 1025
+    adaln_table_dim: int = 8
     adaln_out_features: int = 18 * 5376
     final_adaln_out_features: int = 2 * 5376
     rope_inv_freq_len: int = 16
@@ -193,6 +198,16 @@ class MiniMaxH3DiTArchConfig:
             raise ValueError("an audio-free MiniMax H3 DiT cannot use the FastH3 pdd_steps heads")
         if len(arch.patch_size) != 3:
             raise ValueError(f"patch_size must contain three values, got {arch.patch_size!r}")
+        if type(arch.adaln_curve) is not bool:
+            raise ValueError(f"adaln_curve must be a bool, got {arch.adaln_curve!r}")
+        if arch.adaln_curve:
+            if arch.adaln_table_size < 2:
+                raise ValueError(f"adaln_table_size must be at least 2, got {arch.adaln_table_size!r}")
+            if arch.adaln_table_dim <= 0:
+                raise ValueError(f"adaln_table_dim must be positive, got {arch.adaln_table_dim!r}")
+            # The curve projection consumes the table row directly; there is no
+            # 2688-dim time embedder to feed it.
+            arch.time_embed_dim = arch.adaln_table_dim
         return arch
 
 
@@ -768,12 +783,22 @@ class MiniMaxH3AdalnProj(nn.Module):
         self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
         self._weight_stager: PinnedModuleStager | None = None
         self._host_signature: tuple[Any, ...] | None = None
+        self.register_buffer("_curve_native_a", None, persistent=False)
+        self.register_buffer("_curve_native_b", None, persistent=False)
+        self.register_buffer("_curve_native_diff_b", None, persistent=False)
+        self._curve_native_scale: float = 0.0
         if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
             raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
+        self._curve = bool(getattr(arch, "adaln_curve", False))
+        self.input_dtype = _FP32_DTYPE if self._curve else _BF16_DTYPE
+        if self._curve and (self._offload_weights or self._online_checkpoint):
+            raise ValueError("MiniMax H3 curve AdaLN requires resident AdaLN projections")
+        if self._curve and quant_config is not None:
+            raise ValueError("MiniMax H3 curve AdaLN requires unquantized FP32 AdaLN weights")
         if self._online_checkpoint:
             # SGLang-style online AdaLN: do not retain the 24.2 GiB projection weights.
             self.linear = None
@@ -786,10 +811,81 @@ class MiniMaxH3AdalnProj(nn.Module):
                     out_features,
                     bias=True,
                     gather_output=True,
-                    params_dtype=_BF16_DTYPE,
-                    quant_config=quant_config,
+                    params_dtype=self.input_dtype,
+                    quant_config=None if self._curve else quant_config,
                     prefix=f"{prefix}.linear",
                 )
+
+    def set_curve_lora_native(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        diff_b: torch.Tensor | None = None,
+        scale: float = 1.0,
+    ) -> None:
+        """Attach a curve-native AdaLN LoRA (A [r, table_dim], B [out, r], diff_b [out])."""
+        if not self._curve:
+            raise ValueError("curve-native AdaLN LoRA requires a curve AdaLN checkpoint")
+        if self.linear is None:
+            raise RuntimeError("curve-native AdaLN LoRA requires a resident AdaLN projection")
+        if a.ndim != 2 or b.ndim != 2:
+            raise ValueError("curve-native LoRA A/B must be 2-D")
+        in_features = int(self.linear.input_size)
+        out_features = int(self.linear.output_size)
+        if a.shape[1] != in_features or b.shape[0] != out_features:
+            raise ValueError(
+                f"curve-native LoRA shape mismatch: A{tuple(a.shape)} B{tuple(b.shape)} "
+                f"in={in_features} out={out_features}"
+            )
+        if a.shape[0] != b.shape[1]:
+            raise ValueError(f"curve-native LoRA rank mismatch: A{tuple(a.shape)} B{tuple(b.shape)}")
+        if diff_b is not None:
+            diff_b = diff_b.reshape(-1)
+            if diff_b.shape[0] != out_features:
+                raise ValueError(
+                    f"curve-native diff_b shape mismatch: {tuple(diff_b.shape)} vs out={out_features}"
+                )
+        device = self.linear.weight.device
+        self._curve_native_a = a.to(device=device, dtype=torch.float32)
+        self._curve_native_b = b.to(device=device, dtype=torch.float32)
+        self._curve_native_diff_b = (
+            None if diff_b is None else diff_b.to(device=device, dtype=torch.float32)
+        )
+        self._curve_native_scale = float(scale)
+        if self._adaln_cache is not None:
+            self._adaln_cache.clear()
+
+    def clear_curve_lora_native(self) -> None:
+        self._curve_native_a = None
+        self._curve_native_b = None
+        self._curve_native_diff_b = None
+        self._curve_native_scale = 0.0
+        if self._adaln_cache is not None:
+            self._adaln_cache.clear()
+
+    def _curve_native_delta(self, x: torch.Tensor) -> torch.Tensor | None:
+        if (
+            self._curve_native_a is None
+            or self._curve_native_b is None
+            or self._curve_native_scale == 0.0
+        ):
+            return None
+        a = self._curve_native_a
+        b = self._curve_native_b
+        if a.device != x.device:
+            a = a.to(x.device)
+            b = b.to(x.device)
+            self._curve_native_a = a
+            self._curve_native_b = b
+        low = nn.functional.linear(x.to(a.dtype), a)
+        delta = nn.functional.linear(low, b)
+        if self._curve_native_diff_b is not None:
+            diff_b = self._curve_native_diff_b
+            if diff_b.device != delta.device:
+                diff_b = diff_b.to(delta.device)
+                self._curve_native_diff_b = diff_b
+            delta = delta + diff_b.to(delta.dtype)
+        return delta * self._curve_native_scale
 
     def _apply(self, fn, recurse=True):
         self._weight_stager = None
@@ -840,6 +936,16 @@ class MiniMaxH3AdalnProj(nn.Module):
         if stager is not None:
             stager.load()
         try:
+            if self._curve:
+                outputs = []
+                for embedding in embeddings:
+                    x = embedding.to(_FP32_DTYPE)
+                    out = self.linear(x)[0]
+                    native_delta = self._curve_native_delta(x)
+                    if native_delta is not None:
+                        out = out + native_delta.to(out.dtype)
+                    outputs.append(out)
+                return tuple(outputs)
             return tuple(self.linear(nn.functional.silu(embedding).to(_BF16_DTYPE))[0] for embedding in embeddings)
         finally:
             if stager is not None:
