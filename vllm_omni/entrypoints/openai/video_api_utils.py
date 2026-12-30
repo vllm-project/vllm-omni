@@ -628,8 +628,6 @@ def _coerce_video_to_frames(video: Any) -> list[np.ndarray]:
     dtype; the standard muxer takes the uint8 frames as they are.
     """
     if isinstance(video, torch.Tensor):
-        # Rank-3 tensors are one frame, same as ndarrays. ``list()`` would
-        # split the height axis and disagree with ``_count_array_video_frames``.
         return _frames_from_normalized_array(_normalize_video_tensor(video))
     if isinstance(video, np.ndarray):
         video_array = _normalize_video_array(video)
@@ -1102,9 +1100,8 @@ class FragmentedMP4VideoEncoder:
     ) -> bytes:
         """Encode one generated video chunk (plus its audio, if any) and return newly emitted fMP4 bytes.
 
-        The audio track is created with the first chunk that carries audio and
-        must then be present on every later chunk; the chunk's samples are
-        appended after its frames so both timelines advance together.
+        The first video frame determines the stream dimensions. Audio can
+        start with that frame and must then accompany each later video chunk.
         Returned bytes may include buffered packets from an earlier call and
         omit the current tail until a later call or close().
         """
@@ -1124,6 +1121,8 @@ class FragmentedMP4VideoEncoder:
                 raise ValueError("Audio arrived after the fMP4 header was written without an audio track.")
         if self._muxer is None:
             if frames_u8 is None:
+                if audio_np is not None:
+                    raise ValueError("Cannot encode audio before the first video frame.")
                 return b""
             muxer_kwargs: dict[str, Any] = {}
             if audio_np is not None:

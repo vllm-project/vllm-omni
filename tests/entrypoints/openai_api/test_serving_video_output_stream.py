@@ -2418,15 +2418,12 @@ def _video_payload(shape: tuple[int, ...], kind: str) -> np.ndarray | torch.Tens
         pytest.param((8, 16, 16, 3), 8, (8, 16, 16, 3), id="frames-first"),
         pytest.param((16, 16, 3), 1, (16, 16, 3), id="single-frame-hwc"),
         pytest.param((3, 16, 16), 1, (3, 16, 16), id="single-frame-chw"),
-        # Leading and trailing axes are both 3 or 4. Trailing channels win,
-        # so these stay frames-first instead of being read as (C, T, H, W).
         pytest.param((3, 8, 16, 3), 3, (3, 8, 16, 3), id="ambiguous-3-t-h-3"),
         pytest.param((3, 8, 16, 4), 3, (3, 8, 16, 4), id="ambiguous-3-t-h-4"),
         pytest.param((4, 8, 16, 3), 4, (4, 8, 16, 3), id="ambiguous-4-t-h-3"),
         pytest.param((4, 8, 16, 4), 4, (4, 8, 16, 4), id="ambiguous-4-t-h-4"),
         pytest.param((3, 4, 16, 3), 3, (3, 4, 16, 3), id="ambiguous-3-4-h-3"),
         pytest.param((4, 3, 16, 4), 4, (4, 3, 16, 4), id="ambiguous-4-3-h-4"),
-        # Both channel-first layouts match; the leading axis is channels.
         pytest.param((3, 4, 8, 16), 4, (4, 8, 16, 3), id="leading-channel-over-second"),
         pytest.param((4, 3, 8, 16), 3, (3, 8, 16, 4), id="leading-rgba-over-second"),
     ],
@@ -2484,6 +2481,31 @@ def test_empty_video_chunk_with_real_encoder(mocker: MockerFixture, shape: tuple
         assert metadata["num_frames"] == metadata["byte_length"] == 0
         assert chunk == b""
         assert ws.receive_json()["type"] == "session.done"
+
+
+def test_leading_audio_without_frames_fails_before_chunk_metadata(mocker: MockerFixture) -> None:
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="leading-audio",
+            images=[],
+            multimodal_output={
+                "video": np.empty((3, 0, 16, 16), dtype=np.uint8),
+                "audio": np.zeros(2400, dtype=np.float32),
+                "metadata": {"audio": {"sample_rate": 24000}},
+            },
+            final_output_type="video",
+            finished=True,
+        )
+
+    app, _, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=generate)
+    engine.streaming_encoder_factory.side_effect = video_api_utils.create_streaming_video_encoder
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/video") as ws:
+        ws.send_json({"type": "session.start", "prompt": "A forest."})
+        assert ws.receive_json()["type"] == "video.start"
+        error = ws.receive_json()
+        assert error["type"] == "error"
+        assert "before the first video frame" in error["message"]
 
 
 def test_num_video_frames_counts_a_frame_list() -> None:
