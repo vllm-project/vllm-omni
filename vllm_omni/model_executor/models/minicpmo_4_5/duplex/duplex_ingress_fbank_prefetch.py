@@ -7,7 +7,7 @@ import copy
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from threading import Lock
+from threading import BoundedSemaphore, Event, Lock
 from typing import Any
 
 import numpy as np
@@ -37,6 +37,7 @@ class AudioSnapshot:
 class AudioPlan:
     snapshot: AudioSnapshot
     work: Future
+    discarded: Event
 
 
 def _fork(processor):
@@ -50,7 +51,9 @@ def _fork(processor):
 
 
 @torch.inference_mode()
-def prepare(runtime, processor, payload, snapshot):
+def prepare(runtime, payload, snapshot, discarded):
+    if discarded.is_set():
+        return None
     try:
         waveform = runtime._decode_audio_payload(payload)
     except ValueError:
@@ -58,6 +61,7 @@ def prepare(runtime, processor, payload, snapshot):
     if not len(waveform) or len(snapshot.audio_tail) + len(waveform) < snapshot.unit_samples:
         return None
     wave = np.concatenate((snapshot.audio_tail, waveform))[: snapshot.unit_samples]
+    processor = snapshot.fork
     if not (np.any(wave) or np.any(processor._streaming_mel_processor.buffer)):
         return None
     with torch.device("cpu"):
@@ -73,15 +77,17 @@ class IngressFbankPrefetch:
         self.lock = Lock()
         self.snapshots = OrderedDict()
         self.pending = OrderedDict()
+        self.slots = BoundedSemaphore(MAX_QUEUED)
+        self.disabled = False
 
     def release(self, session):
         with self.lock:
             self.snapshots.pop(session, None)
             for key in [key for key in self.pending if key[0] == session]:
-                self.pending.pop(key).work.cancel()
+                self.pending.pop(key).discarded.set()
 
     def publish(self, runtime, state, identity):
-        if identity is None or identity[0] is None or state.audio_encoder_chunk_idx <= 0:
+        if self.disabled or identity is None or identity[0] is None or state.audio_encoder_chunk_idx <= 0:
             return
         processor = state.streaming_processor
         mel = getattr(processor, "_streaming_mel_processor", None)
@@ -91,17 +97,22 @@ class IngressFbankPrefetch:
         if extractor is not getattr(processor, "audio_processor", None) or getattr(extractor, "dither", None) != 0.0:
             return
         epoch, seq = identity
-        snapshot = AudioSnapshot(
-            epoch,
-            seq,
-            processor,
-            _fork(processor),
-            mel.buffer,
-            mel.get_state(),
-            state.audio_buffer.copy(),
-            runtime._streaming_chunk_size(processor),
-            state.audio_encoder_chunk_idx,
-        )
+        try:
+            snapshot = AudioSnapshot(
+                epoch,
+                seq,
+                processor,
+                _fork(processor),
+                mel.buffer,
+                mel.get_state(),
+                state.audio_buffer.copy(),
+                runtime._streaming_chunk_size(processor),
+                state.audio_encoder_chunk_idx,
+            )
+        except Exception as error:  # noqa: BLE001
+            self.release(state.session_id)
+            logger.warning_once("Skipping MiniCPM-o fbank snapshot (%s)", type(error).__name__)
+            return
         with self.lock:
             session = state.session_id
             self.snapshots[session] = snapshot
@@ -118,21 +129,35 @@ class IngressFbankPrefetch:
         session, epoch, seq = key
         with self.lock:
             snapshot = self.snapshots.get(session)
-            if snapshot is None or epoch != snapshot.epoch or seq != snapshot.seq + 1 or key in self.pending:
+            if (
+                self.disabled
+                or snapshot is None
+                or epoch != snapshot.epoch
+                or seq != snapshot.seq + 1
+                or key in self.pending
+            ):
                 return
             if len(self.pending) >= MAX_QUEUED:
                 done = next((k for k, job in self.pending.items() if job.work.done()), None)
                 if done is None:
                     return
                 del self.pending[done]
-            # Transfer the private fork once, even if submit fails after queueing.
-            processor = self.snapshots.pop(session).fork
+            if not self.slots.acquire(blocking=False):
+                return
+            self.snapshots.pop(session)
+            discarded = Event()
             audio_payload = {"audio": audio, "format": payload.get("format")}
             try:
-                work = self.pool.submit(prepare, runtime, processor, audio_payload, snapshot)
+                work = self.pool.submit(prepare, runtime, audio_payload, snapshot, discarded)
             except (RuntimeError, OSError):
+                discarded.set()
+                self.slots.release()
+                self.disabled = True
+                self.snapshots.clear()
+                logger.warning_once("Disabling MiniCPM-o fbank prefetch after worker startup failure")
                 return
-            self.pending[key] = AudioPlan(snapshot, work)
+            work.add_done_callback(lambda _: self.slots.release())
+            self.pending[key] = AudioPlan(snapshot, work, discarded)
 
     def take(self, state, identity, processor, samples, index):
         if identity is None:
@@ -142,19 +167,20 @@ class IngressFbankPrefetch:
             entry = self.pending.pop(key, None)
         if entry is None:
             return None
-        snapshot = entry.snapshot
-        mel = getattr(processor, "_streaming_mel_processor", None)
-        if (
-            processor is not snapshot.origin
-            or mel is None
-            or mel.buffer is not snapshot.feature_buffer
-            or mel.get_state() != snapshot.state
-            or index != snapshot.chunk_index
-            or not entry.work.done()
-        ):
-            entry.work.cancel()
+        if not entry.work.done():
+            entry.discarded.set()
             return None
+        snapshot = entry.snapshot
         try:
+            mel = getattr(processor, "_streaming_mel_processor", None)
+            if (
+                processor is not snapshot.origin
+                or index != snapshot.chunk_index
+                or mel is None
+                or mel.buffer is not snapshot.feature_buffer
+                or mel.get_state() != snapshot.state
+            ):
+                return None
             result = entry.work.result()
         except Exception as error:  # noqa: BLE001
             logger.warning_once("MiniCPM-o ingress fbank prefetch failed (%s)", type(error).__name__)

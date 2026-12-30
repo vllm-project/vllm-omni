@@ -838,6 +838,7 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
         ("npu", _DEPLOY, {}, "yaml_inherited", True),
         ("npu", _DEPLOY, {}, "yaml_shadowed", True),
         ("npu", _DEPLOY, {}, "unsupported", True),
+        ("npu", _DEPLOY, {}, "yaml_compile", True),
         ("npu", _DEPLOY, {}, "yaml_cap", True),
         ("npu", _DEPLOY, {"stage_0_enforce_eager": True}, "explicit", True),
         *[
@@ -877,8 +878,13 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         overlay: dict = {"base_config": str(path)}
         if deployment == "yaml_shadowed":
             overlay["stages"] = [{"stage_id": 0, "speculative_config": {**spec, "num_speculative_tokens": 5}}]
-        elif deployment == "yaml_spec":
-            overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, "speculative_config": spec}]}}
+        elif deployment in ("yaml_spec", "yaml_compile"):
+            option = (
+                {"speculative_config": spec}
+                if deployment == "yaml_spec"
+                else {"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}}
+            )
+            overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, **option}]}}
         elif deployment == "yaml_cap":
             overlay = yaml.safe_load(path.read_text(encoding="utf-8"))
             stage = next(s for s in overlay["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
@@ -929,7 +935,17 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
     explicit_spec = deployment in ("cli_spec", "yaml_spec", "memory_spec")
-    use_full_profile = prepared and (explicit_spec or deployment in ("default", "yaml_inherited", "yaml_shadowed"))
+    use_full_profile = prepared and deployment in (
+        "default",
+        "yaml_inherited",
+        "yaml_shadowed",
+        "cli_spec",
+        "yaml_spec",
+    )
+    if deployment in ("yaml_compile", "memory_spec"):
+        assert thinker.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+    if deployment == "memory_spec":
+        assert thinker.speculative_config_overridden
     if deployment == "yaml_shadowed":
         assert original_spec == spec
     if explicit_spec:

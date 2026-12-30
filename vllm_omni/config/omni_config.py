@@ -1973,6 +1973,17 @@ def _stage_engine_values(
         scheduler_engine_fields = _SCHEDULER_ENGINE_FIELDS
         runtime_engine_fields = _RUNTIME_ENGINE_FIELDS - {"additional_config"}
         lora_engine_fields = frozenset()
+
+    def explicitly_configured(option: str) -> bool:
+        if stage_cli_overrides and option in stage_cli_overrides:
+            return True
+        return (
+            deploy is not None
+            and pipeline is not None
+            and pipeline.model_type == "minicpmo_4_5"
+            and deploy.has_explicit_stage_option(topology.stage_id, option, pipeline.default_deploy_config_name)
+        )
+
     return _StageEngineValues(
         quantization=cast(
             _QuantizationEngineOverrides,
@@ -1998,13 +2009,8 @@ def _stage_engine_values(
         lora=cast(_LoRAEngineOverrides, _select_engine_overrides(engine, lora_engine_fields)),
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
-        compilation_config_overridden=bool(stage_cli_overrides and "compilation_config" in stage_cli_overrides),
-        speculative_config_overridden=bool(stage_cli_overrides and "speculative_config" in stage_cli_overrides)
-        or (
-            deploy is not None
-            and pipeline is not None
-            and deploy.has_explicit_speculation(topology.stage_id, pipeline.default_deploy_config_name)
-        ),
+        compilation_config_overridden=explicitly_configured("compilation_config"),
+        speculative_config_overridden=explicitly_configured("speculative_config"),
         kernel_config=_copy_value(engine.get("kernel_config")),
         profiler_config=_copy_value(engine.get("profiler_config")),
         # Same category as the other vLLM config objects above: pass it through

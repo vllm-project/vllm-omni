@@ -2630,7 +2630,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if self.thinker.vpm is not None:
                 self.thinker._disable_grouped_vision()
             helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-            if helper is not None:
+            if helper is not None and helper._whisper_paged_kv:
                 helper._batched_audio_encoder_fn = None
         self._duplex_weights_loaded = True
         if (

@@ -1078,10 +1078,14 @@ class DeployConfig:
     individual ``StageDeployConfig`` entries under ``stages:``.
     """
 
-    def has_explicit_speculation(self, stage_id: int, default_name: str | None) -> bool:
-        if not hasattr(self, "_speculation_sources"):
-            return any(s.stage_id == stage_id and "speculative_config" in s.engine_extras for s in self.stages)
-        source = getattr(self, "_effective_speculation_sources", {}).get(stage_id)
+    def has_explicit_stage_option(self, stage_id: int, option: str, default_name: str | None) -> bool:
+        if not hasattr(self, "_stage_option_sources"):
+            return any(
+                stage.stage_id == stage_id
+                and (getattr(stage, option, None) is not None or option in stage.engine_extras)
+                for stage in self.stages
+            )
+        source = getattr(self, "_effective_stage_option_sources", {}).get((stage_id, option))
         return source is not None and (not default_name or source != (_DEPLOY_DIR / default_name).resolve())
 
     # Async chunk's default depends on whether or not the pipeline supports it.
@@ -1437,22 +1441,26 @@ def _normalize_deploy_overlay(raw: dict[str, Any], pipeline_name: Any) -> None:
                     _normalize_deploy_option_keys(options, pipeline.deploy_config_key_aliases)
 
 
+_TRACKED_STAGE_OPTIONS = ("compilation_config", "speculative_config")
+
+
 def resolve_deploy_yaml(
-    path: str | Path, *, _speculation_sources: dict[tuple[str | None, int], Path] | None = None
+    path: str | Path, *, _stage_option_sources: dict[tuple[str | None, int, str], Path] | None = None
 ) -> dict[str, Any]:
     """Load a deploy YAML with optional ``base_config`` inheritance."""
     raw_dict = to_dict(load_yaml_config(path))
 
-    if _speculation_sources is not None:
+    if _stage_option_sources is not None:
         for platform, section in [(None, raw_dict), *(raw_dict.get("platforms") or {}).items()]:
             for stage in (section or {}).get("stages") or ():
                 if not isinstance(stage, dict) or "stage_id" not in stage:
                     continue
-                if any(
-                    isinstance(options, dict) and "speculative_config" in options
-                    for options in (stage, stage.get("engine_args"), stage.get("engine_extras"))
-                ):
-                    _speculation_sources.setdefault((platform, stage["stage_id"]), Path(path).resolve())
+                for option in _TRACKED_STAGE_OPTIONS:
+                    if any(
+                        isinstance(options, dict) and option in options
+                        for options in (stage, stage.get("engine_args"), stage.get("engine_extras"))
+                    ):
+                        _stage_option_sources.setdefault((platform, stage["stage_id"], option), Path(path).resolve())
 
     base_path = raw_dict.pop("base_config", None)
     if base_path is None:
@@ -1466,7 +1474,7 @@ def resolve_deploy_yaml(
 
     # Resolve relative to the overlay file's directory
     base_path = Path(path).parent / base_path
-    base_dict = resolve_deploy_yaml(base_path, _speculation_sources=_speculation_sources)
+    base_dict = resolve_deploy_yaml(base_path, _stage_option_sources=_stage_option_sources)
     _normalize_deploy_overlay(raw_dict, raw_dict.get("pipeline", base_dict.get("pipeline")))
 
     # Merge top-level scalars: overlay wins. Structured sections are merged
@@ -1494,8 +1502,8 @@ def resolve_deploy_yaml(
 
 def load_deploy_config(path: str | Path) -> DeployConfig:
     """Load a deploy YAML (with optional base_config inheritance)."""
-    speculation_sources: dict[tuple[str | None, int], Path] = {}
-    raw_dict = resolve_deploy_yaml(path, _speculation_sources=speculation_sources)
+    stage_option_sources: dict[tuple[str | None, int, str], Path] = {}
+    raw_dict = resolve_deploy_yaml(path, _stage_option_sources=stage_option_sources)
     if "stage_args" in raw_dict:
         raise ValueError(
             f"Deploy config {path} uses the removed `stage_args` schema; "
@@ -1543,7 +1551,7 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
                 value = int(value or 0)
             kwargs[name] = value
     deploy = DeployConfig(**kwargs)
-    object.__setattr__(deploy, "_speculation_sources", speculation_sources)
+    object.__setattr__(deploy, "_stage_option_sources", stage_option_sources)
     return deploy
 
 
@@ -1704,9 +1712,9 @@ def _apply_platform_overrides(
         ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
-    sources = getattr(deploy, "_speculation_sources", {})
-    effective = {sid: sources.get((None, sid)) for sid in base_by_id}
-    object.__setattr__(deploy, "_effective_speculation_sources", effective)
+    sources = getattr(deploy, "_stage_option_sources", {})
+    effective = {(sid, key): path for (scope, sid, key), path in sources.items() if scope is None}
+    object.__setattr__(deploy, "_effective_stage_option_sources", effective)
     for index, ps in enumerate(platform_stages):
         base = base_by_id.get(ps["stage_id"])
         if base is None:
@@ -1719,8 +1727,9 @@ def _apply_platform_overrides(
                 po.overrides["model_config"] = _get_recursively_merged_dict(inherited_model, profile_model)
         _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
-        if "speculative_config" in po.overrides or "speculative_config" in (po.overrides.get("engine_extras") or {}):
-            effective[base.stage_id] = sources.get((platform, base.stage_id))
+        for option in _TRACKED_STAGE_OPTIONS:
+            if option in po.overrides or option in (po.overrides.get("engine_extras") or {}):
+                effective[base.stage_id, option] = sources.get((platform, base.stage_id, option))
         if po.devices is not None:
             base.devices = po.devices
         if po.env is not None:

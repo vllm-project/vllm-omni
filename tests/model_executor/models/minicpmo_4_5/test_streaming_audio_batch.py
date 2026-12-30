@@ -508,6 +508,7 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
     runtime._colocated_npu_duplex = True
     runtime._whisper_paged_kv = True
     thinker = _thinker()
+    thinker.apm.embed_positions = nn.Embedding(1500, 32)
     pool = PagedWhisperHistory(thinker.apm)
     graph = SimpleNamespace(history=pool, run=lambda hidden, lengths, batch: hidden)
 
@@ -524,16 +525,16 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
     runtime._batched_audio_encoder_fn = encode
     single = mocker.patch.object(runtime, "_stage_audio_embeddings", return_value=None)
     states = [_MiniCPMO45Stage0SessionState(session_id=str(i)) for i in range(pool.slots)]
-    feature = {"audio_features": torch.zeros(1, N_MELS, 22), "audio_feature_lens": torch.tensor([22])}
+    feature = {"audio_features": torch.zeros(1, N_MELS, 102), "audio_feature_lens": torch.tensor([102])}
 
     def steps(state, audio, *, seq):
         output = yield _MiniCPMO45AudioEncodeRequest(feature, state)
         return {"success": output is not None}
 
     runtime._stage_prefill_steps = steps
-    for state in states:
+    for i, state in enumerate(states):
         cache = pool.new_session()
-        cache.length = pool.max_positions - 10
+        cache.length = 1450 if i % 2 == 0 else 300
         state.audio_past_key_values = cache
     original = [state.audio_past_key_values for state in states]
     runtime.stage_prefill_batch([(state, None, {"seq": 1}) for state in states])
@@ -542,7 +543,7 @@ def test_stage0_paged_whisper_wraps_all_sessions(mocker):
     assert runtime._batched_audio_encoder_fn is encode
     active = [state.audio_past_key_values for state in states]
     assert active == original
-    assert all(cache.length == 10 for cache in active)
+    assert [cache.length for cache in active] == [50, 350] * (pool.slots // 2)
     assert len(pool._live) == pool.slots
 
 

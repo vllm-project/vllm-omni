@@ -2408,9 +2408,9 @@ The frame path qualifies BF16 preprocessing per layout against the checkpoint pr
 A separate pool of up to four workers prepares audio features from a private
 snapshot. The runner accepts a ready result only for matching stream state and
 PCM. Whisper encodes one or two ready units without waiting for another session.
-After a weight reload, the worker uses ordinary vision and per-session audio
-instead of replaying graphs that captured projections from the previous weights.
-Restart the worker to restore those optimizations.
+A weight reload retires vision and paged Whisper graphs that captured the old
+weights. Paged sessions fall back to per-session audio until restart. With paging
+disabled, native audio batching remains available across reloads.
 The bundled NPU profile enables Whisper paging on Stage 0. To opt out, set
 `enable_whisper_paged_kv: false` directly on Stage 0 under `platforms.npu.stages`
 and restart the worker. This keeps native audio batching and skips both the

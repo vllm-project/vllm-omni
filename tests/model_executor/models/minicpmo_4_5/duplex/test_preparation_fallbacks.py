@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from threading import BoundedSemaphore, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -340,21 +340,56 @@ def test_grouped_vision_failure_retries_without_cached_graph():
     ordinary.assert_called_once()
 
 
-def test_ingress_fbank_worker_cannot_mutate_live_audio():
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_ingress_fbank_prefetch import _fork
+def test_ingress_capacity_waits_for_dequeue_and_snapshot_failure_falls_back(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import duplex_ingress_fbank_prefetch as ingress
 
-    extractor = SimpleNamespace(filters=np.ones(2))
-    mel = SimpleNamespace(buffer=np.ones(8), feature_extractor=extractor)
+    monkeypatch.setattr(ingress, "MAX_QUEUED", 1)
+
+    class StreamingMelProcessorExact(SimpleNamespace):
+        def get_state(self):
+            return {}
+
+    extractor = SimpleNamespace(dither=0.0, filters=np.ones(2))
+    mel = StreamingMelProcessorExact(feature_extractor=extractor, buffer=np.zeros(4))
     processor = SimpleNamespace(_streaming_mel_processor=mel, audio_processor=extractor)
-    worker = _fork(processor)
-    assert worker.audio_processor is worker._streaming_mel_processor.feature_extractor
-    assert not np.shares_memory(worker._streaming_mel_processor.buffer, mel.buffer)
-    worker._streaming_mel_processor.buffer.fill(0)
-    worker.audio_processor.filters.fill(0)
-    assert mel.buffer.all() and extractor.filters.all()
+    state = SimpleNamespace(
+        session_id="s", streaming_processor=processor, audio_encoder_chunk_idx=1, audio_buffer=np.zeros(0)
+    )
+    runtime = SimpleNamespace(_streaming_chunk_size=lambda _: 16000, _decode_audio_payload=lambda _: np.zeros(0))
+    gate = Event()
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(gate.wait, 5)
+        prefetch = ingress.IngressFbankPrefetch(pool)
+
+        def enqueue(seq):
+            prefetch.publish(runtime, state, (0, seq - 1))
+            prefetch.enqueue(runtime, ("s", 0, seq), {"audio": "AA=="})
+
+        try:
+            enqueue(1)
+            worker = prefetch.pending["s", 0, 1].snapshot.fork
+            assert worker.audio_processor is worker._streaming_mel_processor.feature_extractor
+            assert not np.shares_memory(worker._streaming_mel_processor.buffer, mel.buffer)
+            assert not np.shares_memory(worker.audio_processor.filters, extractor.filters)
+            assert prefetch.take(state, (0, 1), processor, None, 1) is None
+            enqueue(2)
+            assert not prefetch.pending
+        finally:
+            gate.set()
+        pool.submit(gate.wait).result(timeout=5)
+        enqueue(3)
+        prefetch.pending["s", 0, 3].work.result(timeout=5)
+        probe = Mock(side_effect=RuntimeError("state unavailable"))
+        monkeypatch.setattr(mel, "get_state", probe)
+        assert prefetch.take(state, (0, 3), processor, None, 1) is None
+        probe.assert_called_once()
+        prefetch.publish(runtime, state, (0, 3))
+        assert probe.call_count == 2
+        assert not prefetch.pending and not prefetch.snapshots
 
 
-def test_bf16_reload_retires_vision_and_whisper_graphs():
+@pytest.mark.parametrize("paging", [True, False])
+def test_bf16_reload_retires_only_weight_dependent_graphs(paging):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
         MiniCPMO45OmniLLMForConditionalGeneration as Thinker,
@@ -366,13 +401,15 @@ def test_bf16_reload_retires_vision_and_whisper_graphs():
     model = SimpleNamespace(
         _colocated_npu_duplex=True, thinker=thinker, vllm_config=SimpleNamespace(lora_config=None, additional_config={})
     )
-    helper = model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(_batched_audio_encoder_fn=Mock())
+    helper = model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(
+        _batched_audio_encoder_fn=Mock(), _whisper_paged_kv=paging
+    )
     finalize = MiniCPMO45OmniForConditionalGeneration.process_weights_after_loading
     finalize(model)
     assert thinker._fixed_grid_runner is not None
-    assert helper._batched_audio_encoder_fn is not None
+    encoder = helper._batched_audio_encoder_fn
     finalize(model)
-    assert MiniCPMO45Stage0DuplexRuntime._batched_audio_encoder(helper) is None
+    assert MiniCPMO45Stage0DuplexRuntime._batched_audio_encoder(helper) is (None if paging else encoder)
     assert thinker._fixed_grid_runner is vision._encoder_graph is vision._grouped_vision_weights is None
 
 
