@@ -141,6 +141,15 @@ def _split_call_anchors(
     return kept, expired
 
 
+def _prune_call_sources(runtime: dict[str, object], anchors: Mapping[str, int]) -> bool:
+    """Keep sources only for pending calls, without mutating a shared snapshot."""
+    sources = runtime.get("qwen_call_sources")
+    if not isinstance(sources, Mapping) or sources.keys() <= anchors.keys():
+        return False
+    runtime["qwen_call_sources"] = {key: value for key, value in sources.items() if key in anchors}
+    return True
+
+
 _EXPIRED_CALL_LIMIT = 64
 
 
@@ -623,8 +632,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         updated["qwen_call_anchors"] = kept
         if source_id is not None:
             sources = updated.get("qwen_call_sources")
-            merged = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
-            updated["qwen_call_sources"] = {key: value for key, value in merged.items() if key in kept}
+            updated["qwen_call_sources"] = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
+        if expired:
+            _prune_call_sources(updated, kept)
         _remember_expired(updated, expired)
         return updated
 
@@ -756,6 +766,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                     result["qwen_call_anchors"] = merged_anchors
                 else:
                     result.pop("qwen_call_anchors", None)
+            if expired_ids:
+                changed |= _prune_call_sources(result, merged_anchors)
         current_expired = current.get("qwen_expired_call_ids")
         current_ids = (
             [item for item in current_expired if isinstance(item, str)] if isinstance(current_expired, list) else []
@@ -966,6 +978,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             expired: list[str] = []
             if receipt_len is not None:
                 kept, expired = _split_call_anchors(kept, history_len=receipt_len, window=self._tool_anchor_window)
+            if expired:
+                _prune_call_sources(updated, kept)
             _remember_expired(updated, expired)
             if kept:
                 updated["qwen_call_anchors"] = kept
