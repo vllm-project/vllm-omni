@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import ast
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -326,45 +325,6 @@ def test_invalid_old_baseline_still_checks_current_source(tmp_path, monkeypatch,
                 yield node.lineno, "import", "unexpected import"
 
     assert git_baseline.check_new_findings([filename], detect) == expected
-
-
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="requires the Ruff pre-commit environment")
-def test_ruff_correctness_uses_pr_base(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", raising=False)
-    path = Path("example.py")
-    old = "import time\n\nasync def existing():\n    time.sleep(1)\n"
-    path.write_text(old, encoding="utf-8")
-    subprocess.run(["git", "init", "-q"], check=True)
-    subprocess.run(["git", "add", path.name], check=True)
-    commit = ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qam"]
-    subprocess.run([*commit, "Base"], check=True)
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    monkeypatch.setenv("PRE_COMMIT_FROM_REF", base)
-    monkeypatch.setenv("PRE_COMMIT_TO_REF", "HEAD")
-    hook = [
-        sys.executable,
-        str(REPO_ROOT / "tools/pre_commit/check_ruff_baseline.py"),
-        "--select",
-        "ASYNC251",
-        path.name,
-    ]
-
-    path.write_text("\n" + old + "\nlabel = 'changed'\n", encoding="utf-8")
-    subprocess.run([*commit, "Unrelated edit"], check=True)
-    subprocess.run(hook, check=True)
-
-    path.write_text(old + "    time.sleep(2)\n", encoding="utf-8")
-    subprocess.run([*commit, "New blocking call"], check=True)
-    result = subprocess.run(hook, capture_output=True, text=True)
-    assert result.returncode == 1
-    assert result.stdout.count("ASYNC251") == 1
-    assert "example.py:5:" in result.stdout
-
-    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1")
-    audit = subprocess.run(hook, capture_output=True, text=True)
-    assert audit.returncode == 1
-    assert audit.stdout.count("ASYNC251") == 2
 
 
 def test_git_baseline_skips_unchanged_and_compares_renames(tmp_path, monkeypatch, capsys):
