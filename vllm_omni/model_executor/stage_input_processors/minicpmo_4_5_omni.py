@@ -1786,8 +1786,9 @@ def _next_turn_chunk(
 
     The newest sampled token has no Thinker row until the next step, so an open
     block waits for it and the closing block is never empty. Blocks start after
-    ``<|tts_bos|>``; a reply without it goes out when the Thinker finishes,
-    since a template may still emit the marker after a preamble.
+    ``<|tts_bos|>``, searched as in ``llm2tts`` from the last prompt token on; a
+    reply without it goes out when the Thinker finishes, since a template may
+    still emit the marker after a preamble.
 
     ``state["context"]`` bounds the Talker context the blocks sent so far can
     take: each open block's condition, its code cap and the step that samples
@@ -1819,7 +1820,7 @@ def _next_turn_chunk(
     start = state.get("start")
     if start is None:
         tts_bos_id, _ = _turn_tts_boundaries(mm_output)
-        searched = int(state.get("searched", 0))
+        searched = int(state.get("searched", max(len(prompt_ids) - 1, 0)))
         unseen = [*prompt_ids[searched:], *reply_ids[max(searched - len(prompt_ids), 0) :]]
         for index, token_id in enumerate(unseen, searched):
             if token_id == tts_bos_id:

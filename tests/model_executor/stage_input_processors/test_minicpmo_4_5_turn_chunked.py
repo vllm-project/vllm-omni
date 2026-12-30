@@ -242,6 +242,18 @@ def test_reply_without_tts_bos_is_spoken_whole_from_its_first_token() -> None:
     assert blocks[0][2]["turn_chunk_close"] is True
 
 
+@pytest.mark.parametrize("prompt", [[5, TTS_BOS, 7, 151645, 6], [5, TTS_BOS, 7, 6]], ids=["quoted", "prefilled"])
+def test_tts_bos_before_the_prompt_end_does_not_start_the_reply(prompt) -> None:
+    thinker = _Thinker(prompt)
+    context = _context()
+    reply = list(range(100, 125))
+    emitted, _ = _speak(thinker, context, reply)
+
+    blocks = [_handoff(tts_input) for tts_input in emitted]
+    assert [ids for ids, _, _ in blocks] == [reply]
+    assert blocks[0][1][:, 0].tolist() == list(range(len(prompt), len(prompt) + len(reply)))
+
+
 def test_preamble_before_a_late_tts_bos_is_not_spoken() -> None:
     thinker = _Thinker([5, 6])
     context = _context()

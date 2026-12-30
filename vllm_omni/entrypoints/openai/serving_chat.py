@@ -344,15 +344,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _stage_takes_partial_source_outputs(cls, stage: Any) -> bool:
         """Whether a stage's input processor consumes unfinished upstream outputs."""
         qualname = cls._stage_get(stage, "custom_process_input_func")
-        if qualname is None:
-            qualname = cls._stage_get(cls._stage_get(stage, "stage_pipeline_config"), "custom_process_input_func")
-        if not isinstance(qualname, str) or not qualname:
-            return bool(getattr(qualname, "accepts_partial_source_outputs", False))
-        try:
-            processor = resolve_obj_by_qualname(qualname)
-        except (ImportError, AttributeError, ValueError):
+        if not qualname:
             return False
-        return bool(getattr(processor, "accepts_partial_source_outputs", False))
+        return bool(getattr(resolve_obj_by_qualname(qualname), "accepts_partial_source_outputs", False))
 
     def _pipeline_capabilities(self, model_arch: str | None) -> PipelineCapabilities:
         engine = getattr(self.engine_client, "engine", None)
