@@ -27,7 +27,7 @@ pytestmark = pytest.mark.omni
 
 _SPEAK_AFTER_5S = {"force_listen_count": 5, "ls_speak_threshold": 0.0}
 
-# CUDA duplex uses the default checkpoint-discovered minicpmo_5_5.yaml duplex
+# CUDA Ready uses the default checkpoint-discovered minicpmo_5_5.yaml duplex
 # profile (TP1 Thinker on GPU 0, Talker + vocoder on GPU 1, 16 sessions).
 _SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
@@ -35,6 +35,9 @@ _SERVER = OmniServerParams(
     stage_init_timeout=1800,
     init_timeout=1800,
 )
+
+# Merge covers the explicit TP2 speech profile with the same two-GPU budget.
+_TP2_SERVER = _SERVER._replace(stage_config_path=get_deploy_config_path("minicpmo_5_5_audio.yaml"))
 
 # Ascend CI does not bundle an NPU port of minicpmo-utils's causal StepAudio2
 # decoder, so NPU duplex exercises the Thinker-only realtime pipeline.
@@ -76,7 +79,7 @@ def test_duplex_concurrent_speech_and_resume(omni_server, tmp_path: Path) -> Non
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
+@pytest.mark.parametrize("omni_server", [_TP2_SERVER], indirect=True)
 def test_duplex_video_and_speech(omni_server, tmp_path: Path) -> None:
     args = demo_args(
         omni_server=omni_server,
@@ -115,7 +118,7 @@ def _run_cancel_probe(
 
 @pytest.mark.advanced_model
 @hardware_test(res={"cuda": "H100"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
+@pytest.mark.parametrize("omni_server", [_TP2_SERVER], indirect=True)
 @pytest.mark.parametrize("tools", [False, True])
 def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
     _run_cancel_probe(omni_server, tools)

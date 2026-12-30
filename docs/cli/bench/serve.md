@@ -748,7 +748,11 @@ The CUDA MiniCPM-o 5.5 Omni-DuplexEval nightly
 (`tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json`)
 uses the default 16-session [duplex profile](../../serving/realtime_duplex_api.md#minicpm-o-55).
 The Thinker runs on GPU 0, the Talker and vocoder share GPU 1, and the VL judge
-runs on GPU 2. The NPU and AMD nightlies keep MiniCPM-o 4.5.
+runs on GPU 2. CUDA also runs the original MiniCPM-o 4.5 nightly
+(`tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json`), shared
+with NPU and AMD. It uses one device for the model and one for the judge.
+The 4.5 job applies an eight-session limit and enables statistics on a
+temporary copy of `minicpmo_4_5.yaml`.
 Both versions measure 15 samples at concurrency 1 without judging, then replay
 the same 120 `PR_correction` IDs as Qwen3-Omni with the `question` mix.
 The judged replay uses concurrency 16 for 5.5 and 8 for 4.5.

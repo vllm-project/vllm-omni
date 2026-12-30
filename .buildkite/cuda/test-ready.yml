@@ -393,13 +393,10 @@ steps:
         cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_5_5_duplex_function, ci_cuda]
         timeout_in_minutes: 60
-        artifact_paths:
-          - tests/e2e/online_serving/results/minicpmo_5_5_duplex/**/*.json
         env:
           PYTHONPATH: /opt/minicpmo-5-5
         commands:
-          - mkdir -p tests/e2e/online_serving/results
-          - pytest -sv tests/e2e/online_serving/test_minicpmo_5_5_duplex.py -m 'core_model and cuda' --run-level advanced_model --basetemp=tests/e2e/online_serving/results/minicpmo_5_5_duplex
+          - pytest -sv tests/e2e/online_serving/test_minicpmo_5_5_duplex.py -m 'core_model and cuda' --run-level advanced_model
         mirror_hardwares: h100_2
 
       - label: "TTS · Qwen3-TTS CustomVoice E2E Test"

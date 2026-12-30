@@ -2,7 +2,7 @@
 
 The MiniCPM-o nightly runs **15 performance samples at concurrency 1**
 without judging, then replays **120 `PR_correction` samples** at concurrency
-**16 for 5.5 on CUDA** or **8 for 4.5 on NPU and AMD**. The judge evaluates
+**16 for 5.5 on CUDA** or **8 for 4.5 on CUDA, NPU and AMD**. The judge evaluates
 the same responses after performance timing ends. All sessions must complete
 and receive a score. The correction success rate must be finite.
 MiniCPM-o skips the per-session `client_ttfp_ms` check because native duplex
@@ -22,20 +22,31 @@ soundtrack IDs** (30 RTD + 36 PR) and their calibrated floors. Callers that set
 | File | Responsibility |
 | --- | --- |
 | `tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json` | CUDA nightly for 5.5 on three GPUs |
-| `tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json` | NPU and AMD nightlies for 4.5 on two devices |
+| `tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json` | CUDA, NPU and AMD nightlies for 4.5 on two devices |
 | `omni_duplex_eval_ci_config.json` | Optional 66-ID soundtrack dataset, protocol pin, sample IDs and quality thresholds |
 | `validation.py` | Coverage, protocol, score-file and RTD/PR quality checks |
 | `test_omni_duplex_eval_ci.py` | CPU regressions for the accuracy contract |
 | `tests/dfx/conftest.py` | Common result metadata and artifact publication |
 
-For CUDA, use the [5.5 speech prerequisites](../../../../recipes/OpenBMB/MiniCPM-o-5_5-H100.md#checkpoint-and-software)
+For MiniCPM-o 4.5 on CUDA, run from the repository root with two visible GPUs.
+
+```bash
+export BENCHMARK_DIR=tests/dfx/perf/results
+export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/omni_duplex_eval/results
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
+  --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json \
+  -m "full_model and H100 and B200 and cuda and omni and cards_2" \
+  --run-level full_model
+```
+
+For MiniCPM-o 5.5 on CUDA, use the [5.5 speech prerequisites](../../../../recipes/OpenBMB/MiniCPM-o-5_5-H100.md#checkpoint-and-software)
 and ensure the worker can access `openbmb/MiniCPM-o-5_5`. Run from the repository root
 with three visible GPUs. Leave `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset
 to select the [duplex profile](../../../../vllm_omni/deploy/minicpmo_5_5.yaml).
 The Thinker runs on GPU 0, the Talker and vocoder share GPU 1, and the judge
 runs on GPU 2.
 
-Both workloads share the default `minicpmo_5_5.yaml` `duplex` profile with
+Both 5.5 workloads share the default `minicpmo_5_5.yaml` `duplex` profile with
 `max_sessions` and all three `max_num_seqs` values set to 16, TP1 Thinker
 `gpu_memory_utilization=0.94`, `max_num_batched_tokens=2048`,
 `max_model_len=32768`, and `skip_mm_profiling=true` to leave more room for
@@ -63,7 +74,7 @@ judging coverage. It records the correction rate and performance measurements
 until hardware-specific 5.5 baselines are available.
 
 For A3, select the 4.5 configuration and `-m "full_model and npu and A3 and cards_2"`.
-On A3 and AMD the model uses the first device and the judge uses the second.
+On all 4.5 jobs the model uses the first device and the judge uses the second.
 Setting `duplex_eval_evaluate: true` writes a separate accuracy artifact from
 the same responses and judge scores. The MiniCPM nightly records its
 120 correction scores on CUDA, NPU and AMD. The Qwen3-Omni nightly also
