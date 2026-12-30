@@ -102,10 +102,10 @@ def _prepare_static_prefix(scheduler, req: Request, bound: int | None) -> None:
     ):
         return
     groups = scheduler.kv_cache_manager.coordinator.single_type_managers
-    if len(groups) != 2 or any(g.block_size != scheduler.block_size for g in groups):
+    if len(groups) < 2 or any(g.block_size != scheduler.block_size for g in groups):
         return
     kv = next((i for i, g in enumerate(groups) if isinstance(g, FullAttentionManager)), None)
-    if kv is None or not isinstance(groups[1 - kv], MambaManager):
+    if kv is None or any(not isinstance(g, MambaManager) for i, g in enumerate(groups) if i != kv):
         return
     parsed = static_context(getattr(req, "model_intermediate_buffer", None), req.num_prompt_tokens)
     if parsed is None:
@@ -204,18 +204,22 @@ class MiniCPMO55SchedulerPrefixPolicy:
         kv, b, session, epoch, signature = request._local_duplex_layout
         ids = blocks.get_block_ids()
         count = n // b
-        if len(ids) != 2 or not count or n % b or n > request.prefix_cache_hit_limit or min(map(len, ids)) < count:
+        if len(ids) != len(scheduler.kv_cache_manager.coordinator.single_type_managers):
+            return 0
+        if not count or n % b or n > request.prefix_cache_hit_limit or min(map(len, ids)) < count:
             return 0
         full = tuple(ids[kv][:count])
-        last = ids[1 - kv][count - 1]
-        if last <= 0 or any(block <= 0 for block in full):
+        states = tuple(group[count - 1] for i, group in enumerate(ids) if i != kv)
+        if any(block <= 0 for block in full):
             return 0
         pool = scheduler.kv_cache_manager.block_pool
         for index in range(count):
             if pool.is_block_unmaterialized(blocks.blocks[kv][index]):
                 return index * b
+        if any(block <= 0 or pool.is_block_unmaterialized(pool.blocks[block]) for block in states):
+            return n - b
         request._local_duplex_hit = DuplexPrefixHit(
-            request.request_id, session, epoch, n, request.num_prompt_tokens, b, kv, full, last, signature
+            request.request_id, session, epoch, n, request.num_prompt_tokens, b, kv, full, states, signature
         )
         return n
 

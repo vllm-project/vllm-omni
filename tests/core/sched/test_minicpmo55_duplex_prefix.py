@@ -38,6 +38,8 @@ def _scheduler(
     async_mode=False,
     enabled=True,
     checkpoints=False,
+    gdn_groups=1,
+    kv_group=0,
     model_arch=MINICPMO55_ARCH,
     prefix_policy=MINICPMO_5_5_THINKER_ONLY_PIPELINE.stages[0].scheduler_prefix_policy,
 ):
@@ -75,9 +77,8 @@ def _scheduler(
     attn = AttentionSpec(block_size=block, num_kv_heads=1, head_size=16, dtype=torch.float16)
     recurrent = MambaSpec(block_size=block, shapes=((block, 32),), dtypes=(torch.float16,))
     groups = [
-        KVCacheGroup({"attn": attn}, ManagerConfig(FullAttentionManager, FullAttentionManager.Params()), block),
         KVCacheGroup(
-            {"gdn": recurrent},
+            {f"gdn_{i}": recurrent},
             ManagerConfig(
                 MambaManager,
                 MambaManager.Params(
@@ -87,8 +88,13 @@ def _scheduler(
                 ),
             ),
             block,
-        ),
+        )
+        for i in range(gdn_groups)
     ]
+    groups.insert(
+        kv_group,
+        KVCacheGroup({"attn": attn}, ManagerConfig(FullAttentionManager, FullAttentionManager.Params()), block),
+    )
     kv = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
@@ -157,7 +163,54 @@ def _prime_every_block(scheduler, **kwargs):
     scheduler.finish_requests(["source"], RequestStatus.FINISHED_ABORTED)
     scheduler.max_num_scheduled_tokens = 512
     pool = scheduler.kv_cache_manager.block_pool
-    return [pool.get_cached_block(key, [0, 1]) for key in source.block_hashes[: STATIC // BLOCK]]
+    groups = list(range(len(scheduler.kv_cache_manager.coordinator.single_type_managers)))
+    return [pool.get_cached_block(key, groups) for key in source.block_hashes[: STATIC // BLOCK]]
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("kv_group", "evicted", "expected"),
+    [
+        (0, (), 64),
+        (3, ((3, 1),), 48),
+        (1, ((3, 0), (2, 2), (1, 3)), 16),
+        (2, ((2, 2), (1, 3)), 16),
+        (0, ((3, 3), (2, 3), (1, 3), (0, 3)), 0),
+    ],
+)
+def test_joint_gdn_boundary(async_mode, kv_group, evicted, expected):
+    scheduler = _scheduler(async_mode=async_mode, gdn_groups=3, kv_group=kv_group)
+    cached = _prime_every_block(scheduler)
+    scheduler.kv_cache_manager.block_pool.evict_blocks({cached[row][gid].block_id for row, gid in evicted})
+    scheduler.add_request(_request("target"))
+    (item,) = scheduler.schedule().scheduled_new_reqs
+    assert item.num_computed_tokens == expected
+    hit = item.local_duplex_hit
+    if not expected:
+        assert hit is None
+        return
+    assert hit.matches(item) and hit.kv_group == kv_group
+    row = cached[expected // BLOCK - 1]
+    assert hit.recurrent_blocks == tuple(block.block_id for gid, block in enumerate(row) if gid != kv_group)
+
+
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("bad_group", [0, 2, 3])
+def test_worker_rejects_one_stale_gdn_group(thinker, async_mode, bad_group):
+    scheduler = _scheduler(async_mode=async_mode, gdn_groups=3, kv_group=1)
+    _prime_every_block(scheduler)
+    for name in ("stale", "peer"):
+        scheduler.add_request(_request(name))
+    stale, peer = scheduler.schedule().scheduled_new_reqs
+    assert stale.num_computed_tokens == peer.num_computed_tokens == STATIC
+    stale.block_ids[bad_group][STATIC // BLOCK - 1] = stale.block_ids[1][0]
+    assert not stale.local_duplex_hit.matches(stale)
+    thinker.accept_local_duplex_prefix(stale)
+    thinker.accept_local_duplex_prefix(peer)
+    (failed, errors), (bad, good) = _run_prefill(thinker, stale, peer)
+    assert failed.tolist() == [True, False] and set(errors) == {stale.req_id}
+    assert "canvas_positions" not in bad
+    assert torch.equal(good["canvas_positions"], torch.arange(STATIC, PROMPT).expand(3, -1))
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
@@ -194,7 +247,7 @@ def test_only_jointly_cached_rows_are_admitted(async_mode, evicted, expected):
     if expected:
         assert hit.matches(data)
         assert hit.num_tokens == expected
-        assert hit.recurrent_block == cached[expected // BLOCK - 1][1].block_id
+        assert hit.recurrent_blocks == (cached[expected // BLOCK - 1][1].block_id,)
     else:
         assert hit is None
 
@@ -265,8 +318,9 @@ def test_retry_after_block_recycling_discards_the_first_hit():
     assert data.local_duplex_hit is None
 
 
-def test_abort_does_not_release_another_sessions_blocks():
-    scheduler = _scheduler()
+@pytest.mark.parametrize("gdn_groups", [1, 3])
+def test_abort_does_not_release_another_sessions_blocks(gdn_groups):
+    scheduler = _scheduler(gdn_groups=gdn_groups)
     pool = scheduler.kv_cache_manager.block_pool
     _prime_every_block(scheduler)
     scheduler.add_request(_request("a"))
@@ -276,7 +330,7 @@ def test_abort_does_not_release_another_sessions_blocks():
     assert hit.matches(second)
     assert not hit.matches(first)
     scheduler.finish_requests([first.req_id], RequestStatus.FINISHED_ABORTED)
-    pinned = {*hit.kv_blocks, hit.recurrent_block}
+    pinned = {*hit.kv_blocks, *hit.recurrent_blocks}
     recycled = pool.get_new_blocks(pool.get_num_free_blocks())
     assert pinned.isdisjoint(b.block_id for b in recycled)
     pool.free_blocks(recycled)
@@ -284,8 +338,10 @@ def test_abort_does_not_release_another_sessions_blocks():
     assert all(pool.blocks[i].ref_cnt == 0 for i in pinned)
 
 
-def test_interleaved_sessions_respect_content_and_cache_salt():
-    scheduler = _scheduler()
+@pytest.mark.parametrize("gdn_groups", [1, 3])
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_interleaved_sessions_respect_content_and_cache_salt(gdn_groups, async_mode):
+    scheduler = _scheduler(gdn_groups=gdn_groups, async_mode=async_mode)
     _prime_every_block(scheduler)
     scheduler.add_request(_request("new-tenant", salt="other"))
     scheduler.add_request(_request("new-clip", ref=1))
@@ -473,9 +529,36 @@ def test_rejected_prefill_preserves_a_recycled_detached_checkpoint():
     pool.free_blocks(recycled)
 
 
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("reject", [False, True])
+def test_all_gdn_checkpoints_require_confirmed_prefill(async_mode, reject):
+    scheduler = _scheduler(async_mode=async_mode, checkpoints=True, gdn_groups=3)
+    scheduler.add_request(_request("writer"))
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"writer": PROMPT}
+    checkpoints = step.mamba_prefill_checkpoints
+    assert set(checkpoints) == {1, 2, 3}
+    assert all(group["writer"][0] == STATIC for group in checkpoints.values())
+    reader = _request("reader")
+    scheduler.add_request(reader)
+    assert scheduler._get_local_prefix_cache_hit(reader)[1] == 0
+    scheduler.update_from_output(step, _prefill_output("writer", {"writer": "rejected"} if reject else None))
+    if not reject:
+        scheduler.finish_requests(["writer"], RequestStatus.FINISHED_ABORTED)
+    (item,) = scheduler.schedule().scheduled_new_reqs
+    assert item.num_computed_tokens == (0 if reject else STATIC)
+    if reject:
+        assert item.local_duplex_hit is None
+    else:
+        hit = item.local_duplex_hit
+        assert hit.matches(item)
+        assert hit.recurrent_blocks == tuple(checkpoints[i]["writer"][1] for i in (1, 2, 3))
+
+
 @pytest.mark.parametrize("reject_first", [True, False])
-def test_async_rejection_discards_only_unconfirmed_detached_checkpoints(reject_first):
-    scheduler = _scheduler(async_mode=True, checkpoints=True)
+@pytest.mark.parametrize("gdn_groups", [1, 3])
+def test_async_rejection_discards_only_unconfirmed_detached_checkpoints(reject_first, gdn_groups):
+    scheduler = _scheduler(async_mode=True, checkpoints=True, gdn_groups=gdn_groups)
     scheduler.max_num_scheduled_tokens = 2 * BLOCK
     req = _request("writer")
     scheduler.add_request(req)
@@ -491,7 +574,7 @@ def test_async_rejection_discards_only_unconfirmed_detached_checkpoints(reject_f
     pool = scheduler.kv_cache_manager.block_pool
     verified = 0 if reject_first else 2
     for index, key in enumerate(req.block_hashes[: STATIC // BLOCK]):
-        for group in (0, 1):
+        for group in range(gdn_groups + 1):
             assert (pool.get_cached_block(key, [group]) is not None) == (index < verified)
     scheduler.add_request(_request("retry"))
     (retry,) = scheduler.schedule().scheduled_new_reqs

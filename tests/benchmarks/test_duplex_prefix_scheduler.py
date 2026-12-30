@@ -120,7 +120,7 @@ def test_rejected_reply_is_not_a_successful_sample(measured, primed):
     assert row["reused"] == (32 if primed else 0)
 
 
-@pytest.mark.parametrize("change", ["session_id", "epoch", "context_digest", "recurrent_block", "missing"])
+@pytest.mark.parametrize("change", ["session_id", "epoch", "context_digest", "recurrent_blocks", "missing"])
 def test_stale_proof(measured, monkeypatch, change):
     s = _scheduler()
     ticket(measured, "prime", "cold")
@@ -133,7 +133,8 @@ def test_stale_proof(measured, monkeypatch, change):
     def alter(output):
         item = output.scheduled_new_reqs[0]
         assert item.local_duplex_hit is not None
-        item.local_duplex_hit = None if change == "missing" else replace(item.local_duplex_hit, **{change: -1})
+        value = (-1,) if change == "recurrent_blocks" else -1
+        item.local_duplex_hit = None if change == "missing" else replace(item.local_duplex_hit, **{change: value})
         measure(output)
 
     monkeypatch.setattr(s, "_measure", alter)

@@ -14,7 +14,7 @@ from vllm_omni.engine import AdditionalInformationPayload, PayloadSenderInfo
 
 @dataclass(frozen=True, slots=True)
 class DuplexPrefixHit:
-    """Local admission proof. The recurrent checkpoint and attention blocks share one boundary."""
+    """Recurrent checkpoints follow block-table order, skipping the attention group."""
 
     request_id: str
     session_id: str
@@ -24,7 +24,7 @@ class DuplexPrefixHit:
     block_size: int
     kv_group: int
     kv_blocks: tuple[int, ...]
-    recurrent_block: int
+    recurrent_blocks: tuple[int, ...]
     context_digest: bytes
 
     def matches(self, data: NewRequestData) -> bool:
@@ -36,12 +36,14 @@ class DuplexPrefixHit:
             and self.prompt_len == data.prompt_len == len(data.prefill_token_ids)
             and 0 < self.num_tokens == data.num_computed_tokens == self.block_size * count < self.prompt_len
             and not data.replay_start
-            and self.kv_group in (0, 1)
-            and len(groups) == 2
+            and 0 <= self.kv_group < len(groups)
+            and len(groups) >= 2
+            and len(self.recurrent_blocks) == len(groups) - 1
             and min(map(len, groups)) >= count
             and all(block > 0 for block in self.kv_blocks)
             and tuple(groups[self.kv_group][:count]) == self.kv_blocks
-            and groups[1 - self.kv_group][count - 1] == self.recurrent_block > 0
+            and all(block > 0 for block in self.recurrent_blocks)
+            and tuple(group[count - 1] for i, group in enumerate(groups) if i != self.kv_group) == self.recurrent_blocks
         )
 
 

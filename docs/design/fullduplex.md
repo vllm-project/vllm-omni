@@ -3240,10 +3240,12 @@ request's cache salt. It keeps the original placeholder IDs for execution
 and excludes live observations from the reusable range. Sessions that
 require isolation must use separate cache salts or keep caching disabled.
 
-The local cache manager selects a contiguous attention prefix ending at
-a retained recurrent checkpoint. Eviction can shorten that prefix to an
-earlier checkpoint or zero. The scheduler sends the selected block IDs,
-request, session, epoch and context digest with the new request. The
+The local cache manager selects a contiguous prefix in one full-attention
+group. Every GDN group must retain a checkpoint at the same boundary.
+If any group loses its checkpoint, lookup falls back to the last common
+boundary or zero. Each new request carries the attention block IDs and
+one checkpoint ID per GDN group in block-table order. The proof also
+identifies the request, session, epoch and context digest. The
 Thinker checks the admission once, builds the complete Canvas at the
 original prompt origin and slices it at the scheduled offset. A mismatch
 after admission fails the affected first prefill because the worker cannot
