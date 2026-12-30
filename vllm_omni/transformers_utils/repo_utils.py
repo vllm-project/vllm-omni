@@ -22,21 +22,32 @@ def hf_api() -> HfApi:
     return _hf_api
 
 
-_verified_snapshots: dict[tuple[str, str | None], str] = {}
+_verified_snapshots: dict[tuple[str, str | None], tuple[str, tuple[str, ...]]] = {}
+
+
+def clear_verified_snapshots() -> None:
+    """Forget the snapshots recorded by earlier startups in this process."""
+    _verified_snapshots.clear()
 
 
 def record_verified_snapshot(repo_id: str, revision: str | None, snapshot_path: str) -> None:
-    """Remember the snapshot directory a startup Hub check resolved ``repo_id`` to."""
-    _verified_snapshots[(repo_id, revision)] = snapshot_path
+    """Remember the snapshot directory a startup Hub check resolved ``repo_id`` to, and its files."""
+    files = tuple(os.path.join(root, name) for root, _, names in os.walk(snapshot_path) for name in names)
+    _verified_snapshots[(repo_id, revision)] = (snapshot_path, files)
 
 
 def get_verified_snapshot(repo_id: str, revision: str | None) -> str | None:
-    """Return the snapshot recorded for ``repo_id`` at ``revision``, if still on disk.
+    """Return the snapshot recorded for ``repo_id`` at ``revision``, if all its files are still on disk.
 
     Lets later startup steps read the files that check already verified
     instead of asking the Hub again for every config, file list and weight.
+    A snapshot that lost a file or a blob since the check returns None, so
+    callers keep resolving the repo ID.
     """
-    snapshot_path = _verified_snapshots.get((repo_id, revision))
-    if snapshot_path is None or not os.path.isdir(snapshot_path):
+    entry = _verified_snapshots.get((repo_id, revision))
+    if entry is None:
+        return None
+    snapshot_path, files = entry
+    if not os.path.isdir(snapshot_path) or not all(os.path.exists(path) for path in files):
         return None
     return snapshot_path

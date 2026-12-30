@@ -46,7 +46,7 @@ from vllm_omni.metrics.utils import (
 )
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.outputs import OmniRequestOutput
-from vllm_omni.transformers_utils.repo_utils import record_verified_snapshot
+from vllm_omni.transformers_utils.repo_utils import clear_verified_snapshots, record_verified_snapshot
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 if TYPE_CHECKING:
@@ -81,6 +81,7 @@ def _weak_shutdown_engine(engine: OmniEngineBase) -> None:
 
 
 def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str:
+    clear_verified_snapshots()
     if os.path.exists(model_id):
         return model_id
 

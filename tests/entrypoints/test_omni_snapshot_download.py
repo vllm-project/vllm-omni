@@ -172,11 +172,11 @@ def download_backend(monkeypatch: pytest.MonkeyPatch):
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
-    monkeypatch.setattr(
-        omni_base,
-        "download_weights_from_hf_specific",
-        lambda **_kwargs: picked.append("huggingface"),
-    )
+    def huggingface_download(**_kwargs: Any) -> str:
+        picked.append("huggingface")
+        return "/hf-cache/snapshot"
+
+    monkeypatch.setattr(omni_base, "download_weights_from_hf_specific", huggingface_download)
     monkeypatch.setattr(
         omni_base,
         "file_or_path_exists",

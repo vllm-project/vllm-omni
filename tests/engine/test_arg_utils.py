@@ -1064,7 +1064,7 @@ def hub_requests(monkeypatch):
 def verified_snapshots(monkeypatch):
     from vllm_omni.transformers_utils import repo_utils
 
-    snapshots: dict[tuple[str, str | None], str] = {}
+    snapshots: dict[tuple[str, str | None], tuple[str, tuple[str, ...]]] = {}
     monkeypatch.setattr(repo_utils, "_verified_snapshots", snapshots, raising=False)
     return snapshots
 
@@ -1203,6 +1203,47 @@ def test_use_verified_snapshot_only_rewrites_the_checked_repo(tmp_path, verified
 
 
 @pytest.mark.parametrize(
+    ("current_revision", "current_download", "expected"),
+    [
+        ("release", "new", "org/model"),
+        ("main", "new", "new"),
+        ("main", PermissionError, "org/model"),
+    ],
+    ids=[
+        "other-revision-after-earlier-startup",
+        "same-revision-newer-snapshot",
+        "same-revision-unverified",
+    ],
+)
+def test_use_verified_snapshot_only_reads_the_current_startup(
+    tmp_path, mocker, monkeypatch, verified_snapshots, current_revision, current_download, expected
+):
+    from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
+    from vllm_omni.entrypoints import omni_base
+
+    snapshots = {name: tmp_path / name for name in ("old", "new")}
+    for snapshot in snapshots.values():
+        snapshot.mkdir()
+    monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
+    mocker.patch.object(omni_base, "file_or_path_exists", return_value=False)
+    mocker.patch.object(
+        omni_base,
+        "download_weights_from_hf_specific",
+        side_effect=[
+            str(snapshots["old"]),
+            str(snapshots[current_download]) if isinstance(current_download, str) else current_download,
+        ],
+    )
+    omni_base.omni_snapshot_download("org/model", revision="main")
+    omni_base.omni_snapshot_download("org/model", revision=current_revision)
+    engine_args = {"model": "org/model", "revision": "main"}
+
+    _use_verified_snapshot(engine_args, None)
+
+    assert engine_args["model"] == str(snapshots.get(expected, expected))
+
+
+@pytest.mark.parametrize(
     "key",
     [
         "HF_HOME",
@@ -1262,6 +1303,33 @@ def test_use_verified_snapshot_skips_deleted_snapshot(tmp_path, verified_snapsho
     _use_verified_snapshot(engine_args, None)
 
     assert engine_args == {"model": "org/model"}
+
+
+@pytest.mark.parametrize("damage", ["removed-config", "missing-blob"])
+def test_use_verified_snapshot_skips_partially_removed_snapshot(tmp_path, verified_snapshots, damage):
+    from vllm_omni.engine.stage_init_utils import _use_verified_snapshot
+    from vllm_omni.transformers_utils.repo_utils import get_verified_snapshot, record_verified_snapshot
+
+    blobs = tmp_path / "blobs"
+    snapshot = tmp_path / "snapshots" / "abc123"
+    (snapshot / "tokenizer").mkdir(parents=True)
+    blobs.mkdir()
+    for name in ("config.json", "model.safetensors", "tokenizer/tokenizer.json"):
+        blob = blobs / name.replace("/", "-")
+        blob.write_text("{}")
+        (snapshot / name).symlink_to(blob)
+    record_verified_snapshot("org/model", None, str(snapshot))
+    assert get_verified_snapshot("org/model", None) == str(snapshot)
+    if damage == "removed-config":
+        (snapshot / "config.json").unlink()
+    else:
+        (blobs / "tokenizer-tokenizer.json").unlink()
+    engine_args = {"model": "org/model"}
+
+    _use_verified_snapshot(engine_args, None)
+
+    assert engine_args == {"model": "org/model"}
+    assert get_verified_snapshot("org/model", None) is None
 
 
 def test_get_hf_config_reads_verified_snapshot_without_hub(tmp_path, hub_requests, verified_snapshots):

@@ -120,7 +120,10 @@ An explicit model revision applies to startup prefetch and pipeline discovery.
 In Hugging Face offline mode, these steps use the cached snapshot for that
 revision. Online, once startup prefetch has checked a Hub repo ID and
 downloaded its snapshot, HF config discovery and stage engine args read that
-snapshot instead of asking the Hub again. The repo ID stays the served model
+snapshot instead of asking the Hub again. Each prefetch first drops the
+snapshots recorded by earlier startups in the same process, so a stage only
+reads a snapshot checked by its own startup, and only while all of that
+snapshot's files are still on disk. The repo ID stays the served model
 name and the name used for pipeline matching. A stage keeps resolving the repo
 ID itself when it sets its own `download_dir`, revision or `code_revision`, a
 different `tokenizer_revision` without naming a tokenizer, or when its
