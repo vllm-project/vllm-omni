@@ -1410,8 +1410,8 @@ class Magi2TransformerLayer(nn.Module):
         mlp_out = _run_module(self.mlp, pending, ctx)
         s = Magi2HyperConnection.post(s, mlp_out, h_post, h_res)
         result = s.reshape(rows, -1)
-        if cache is not None and self.layer_index == cache.plan.first - 1 and not cache.plan.mask[ctx.step_index]:
-            cache.save_suffix(result)
+        if cache is not None and self.layer_index == cache.plan.first - 1:
+            cache.save_suffix(result, ctx.step_index)
         return result
 
 

@@ -12,6 +12,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from vllm.logger import init_logger
 
+from .cache_modes import SuffixPrediction
+from .kv_storage import KVMode, KVPolicy, load_kv, store_kv
 from .parallel import gather_sequence
 
 if TYPE_CHECKING:
@@ -25,21 +27,24 @@ logger = init_logger(__name__)
 class VideoCachePlan:
     """Keep the original middle blocks available when Cache-DiT wraps the stack."""
 
-    def __init__(self, model: Magi2Transformer, config: DiffusionCacheConfig) -> None:
+    def __init__(
+        self, model: Magi2Transformer, config: DiffusionCacheConfig, *, policy: KVPolicy | None = KVPolicy("gpu")
+    ) -> None:
+        self.policy = policy
         layout = model.layout
         if layout.tp.world_size != 1 or layout.outer.world_size != 1 or layout.overlap or layout.advanced:
-            raise ValueError("magi2_audio_never_skip requires TP1 and pure Ulysses without overlap chunks")
+            raise ValueError("MAGI-2 modality caching requires TP1 and pure Ulysses without overlap chunks")
         if (
             not config.scm_steps_mask
             or config.scm_steps_policy != "static"
             or config.force_refresh_step_hint is not None
         ):
-            raise ValueError("magi2_audio_never_skip requires a static scm_steps_mask without forced refresh")
+            raise ValueError("MAGI-2 modality caching requires a static scm_steps_mask without forced refresh")
         self.mask = tuple(config.scm_steps_mask)
         self.first = config.Fn_compute_blocks
         self.end = len(model.layers) - config.Bn_compute_blocks
         if not 0 < self.first < self.end < len(model.layers):
-            raise ValueError("magi2_audio_never_skip requires nonempty front, middle and back blocks")
+            raise ValueError("MAGI-2 modality caching requires nonempty front, middle and back blocks")
         self.layers = tuple(model.layers)[self.first : self.end]
         model.layers[self.end].register_forward_pre_hook(self._before_back)
 
@@ -47,8 +52,8 @@ class VideoCachePlan:
         """Replay in layer order before the back block's offload wrapper waits for its weights."""
         hidden, _, ctx = args
         cache = ctx.video_cache
-        if cache is not None and cache.plan is self and not self.mask[ctx.step_index]:
-            cache.replay(hidden, ctx.step_index)
+        if cache is not None and cache.plan is self:
+            cache.finish_middle(hidden, ctx.step_index)
 
 
 class VideoCache:
@@ -63,7 +68,7 @@ class VideoCache:
         valid: int,
         video_rows: int,
     ) -> None:
-        from .modeling import TEXT, VIDEO, ForwardContext
+        from .modeling import AUDIO, TEXT, VIDEO, ForwardContext
 
         self.plan = plan
         self.group = group = model.layout.sp
@@ -71,10 +76,14 @@ class VideoCache:
         self.rows = valid - video_rows
         self.offset = video_rows - (group.world_size - 1) * (len(modality) // group.world_size)
         if self.offset < 0 or self.rows <= 0:
-            raise ValueError("magi2_audio_never_skip requires the audio/text suffix to fit on the last rank")
+            raise ValueError("MAGI-2 modality caching requires the audio/text suffix to fit on the last rank")
         ids = modality[video_rows:valid]
         if (ids == VIDEO).any() or (ids[1:] < ids[:-1]).any():
-            raise ValueError("magi2_audio_never_skip requires video followed by audio and text without references")
+            raise ValueError("MAGI-2 modality caching requires video followed by audio and text without references")
+        self.storage: KVMode | None = "disabled" if plan.policy is None else None
+        self.predictor: SuffixPrediction | None = None
+        if group.rank == group.world_size - 1 and (plan.policy is None or plan.policy.offload == "never"):
+            self.predictor = SuffixPrediction(int((ids == AUDIO).sum()))
         self.pad = -self.rows % group.world_size
         share = (self.rows + self.pad) // group.world_size
         local = slice(group.rank * share, (group.rank + 1) * share)
@@ -89,17 +98,46 @@ class VideoCache:
         if not plan.mask[step]:
             if index == plan.first:
                 raise RuntimeError(f"MAGI-2 expected a Cache-DiT hit at step {step}")
-        elif plan.first <= index < plan.end and step + 1 < len(plan.mask) and not plan.mask[step + 1]:
+        elif (
+            self.storage != "disabled"
+            and plan.first <= index < plan.end
+            and step + 1 < len(plan.mask)
+            and not plan.mask[step + 1]
+        ):
             return self, index
         return None
 
     def capture(self, index: int, k: torch.Tensor, v: torch.Tensor) -> None:
         """Own the post-RoPE prefix before the copy engine reuses its temporary buffers."""
-        self.kv[index] = (k[: self.video_rows].clone(), v[: self.video_rows].clone())
+        if self.storage is None:
+            policy = self.plan.policy
+            assert policy is not None
+            self.storage = policy.select(k, v, self.video_rows, len(self.plan.layers), self.group)
+            if self.storage != "disabled":
+                self.predictor = None
+                self.suffix = None
+            if self.group.rank == 0:
+                logger.info("MAGI-2 video KV storage selected: %s", self.storage)
+        if self.storage != "disabled":
+            self.kv[index] = store_kv(k, v, self.video_rows, self.storage)
 
-    def save_suffix(self, hidden: torch.Tensor) -> None:
-        if self.group.rank == self.group.world_size - 1:
+    def save_suffix(self, hidden: torch.Tensor, step: int) -> None:
+        if self.group.rank == self.group.world_size - 1 and (self.predictor is not None or not self.plan.mask[step]):
             self.suffix = hidden[self.offset : self.offset + self.rows].clone()
+
+    def finish_middle(self, hidden: torch.Tensor, step: int) -> None:
+        """Overwrite only the non-video prediction before the back blocks consume it."""
+        if self.predictor is not None:
+            assert self.suffix is not None
+            rows = hidden[self.offset : self.offset + self.rows]
+            if self.plan.mask[step]:
+                self.predictor.update(step, rows - self.suffix)
+            else:
+                rows.copy_(self.suffix + self.predictor.predict(step))
+                logger.info("MAGI-2 predicted audio with ts_o1 and text with plain at step %d", step)
+            self.suffix = None
+        elif not self.plan.mask[step] and self.storage != "disabled":
+            self.replay(hidden, step)
 
     def replay(self, hidden: torch.Tensor, step: int) -> None:
         """Replace the predicted non-video rows before the first back block."""
@@ -115,7 +153,7 @@ class VideoCache:
         assert suffix is not None
         local = F.pad(suffix, (0, 0, 0, self.pad)).chunk(group.world_size)[group.rank]
         for index, layer in enumerate(self.plan.layers, self.plan.first):
-            self.ctx.replay_kv = self.kv[index]
+            self.ctx.replay_kv = load_kv(self.kv[index], hidden.device)
             local = layer(local, self.rope, self.ctx)
         self.ctx.replay_kv = None
         updated = gather_sequence(local, self.ctx.split_sizes, group)

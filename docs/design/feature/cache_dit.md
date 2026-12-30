@@ -340,7 +340,7 @@ Complete examples in the codebase:
 | **MammothModa2** | `cachedit.model_specific::enable_cache_for_mammothmoda2` | Sub-stack + paired CFG | Generation-runner pipeline; lifecycle owned by `pipeline_mammothmoda2_dit.py` |
 | **Stable Diffusion 3.5** | `cachedit.backend::set_separate_cfg` | Per-request CFG flag | Default enabler; `pipeline_sd3.py` sets the flag for every request |
 
-For MAGI-2 Base text-to-video, `magi2_audio_never_skip` requires an explicit
+For MAGI-2 Base text-to-video, `magi2_cache_mode="recompute"` requires an explicit
 static [step mask](../../user_guide/diffusion/cache_acceleration/cache_dit.md#3-scm-step-computation-masking)
 and nonempty front, middle and back blocks. Before a run of cache hits,
 each Ulysses rank saves its video KV heads after RoPE and head exchange.
@@ -349,6 +349,20 @@ blocks. All ranks run the middle blocks on these rows against the saved
 video KV. The last rank replaces the predicted audio and text rows before
 the back blocks. The packed request metadata owns the KV buffers and
 releases them after each run of hits or when the request is discarded.
+
+With 40 layers, two front and two back blocks, a static mask of
+`1111111101001001` uses all layers on 11 steps. Steps 8, 10, 11, 13 and
+14 (counting from zero) reuse video from steps 7, 9, 9, 12 and 12.
+The middle 36 blocks use second-order TaylorSeer for video. The first
+and last two blocks always update all modalities.
+
+Before the first capture, all ranks check whether video KV fits on their
+devices. If any rank lacks space, every rank switches to the split policy
+for the request. This predicts audio with first-order TaylorSeer and reuses
+the last text residual. The default keeps KV transfers off the host.
+Set `magi2_kv_offload="fallback"` to allow per-layer CPU staging instead.
+For controlled comparisons, `magi2_cache_mode="split"` forces the split
+policy and `"unified"` uses the regular Cache-DiT predictor for all rows.
 
 ---
 

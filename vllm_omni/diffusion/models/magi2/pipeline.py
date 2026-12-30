@@ -627,16 +627,14 @@ class Magi2VideoPipeline(
         config = _base_transformer_config(od_config)
         config.validate()
         self.transformer = build_base_transformer(config, od_config)
-        replay = _pipeline_arg(od_config, "magi2_audio_never_skip", False)
-        if not isinstance(replay, bool):
-            raise ValueError("magi2_audio_never_skip must be a boolean")
-        self._audio_never_skip = replay
-        if replay:
-            from .video_cache import VideoCachePlan
+        from .cache_modes import configure_cache_mode
 
+        options = {**(od_config.additional_config or {}), **(od_config.custom_pipeline_args or {})}
+        if options.get("magi2_cache_mode") is not None or options.get("magi2_audio_never_skip"):
             if od_config.cache_backend != "cache_dit" or not od_config.enforce_eager:
-                raise ValueError("magi2_audio_never_skip requires eager Cache-DiT")
-            self.transformer.video_cache_plan = VideoCachePlan(self.transformer, od_config.cache_config)
+                raise ValueError("MAGI-2 cache modes require eager Cache-DiT")
+        configure_cache_mode(self.transformer, od_config.cache_config, options)
+        self._audio_never_skip = self.transformer.video_cache_plan is not None
         dense_patterns = _DENSE_WEIGHT_PATTERNS
         if self.transformer.int4_checkpoint is not None:
             self._offload_plan = self.transformer.int4_checkpoint.offload_plan(self._offload_plan)
@@ -1401,7 +1399,7 @@ class Magi2VideoPipeline(
             width, height = region.model_size
         media = _resolve_media(multimodal, extra, region=region)
         if getattr(self, "_audio_never_skip", False) and (media.images or media.audios or media.videos or media.edit):
-            raise OmniClientError("magi2_audio_never_skip supports text-to-video requests only")
+            raise OmniClientError("MAGI-2 modality caching supports text-to-video requests only")
         if media.edit is not None and getattr(self, "_hsdp_dp", False):
             raise OmniClientError("MAGI-2 latent-mask editing requires a single HSDP data replica")
         fps = _resolve_fps(sampling, extra)

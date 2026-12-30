@@ -269,6 +269,78 @@ def test_video_cache_recomputes_audio_and_text():
     _check_video_cache(_oracle(), _oracle())
 
 
+@pytest.mark.parametrize(
+    ("mode", "offload", "storage"),
+    [
+        ("recompute", None, "gpu"),
+        ("recompute", "always", "cpu"),
+        ("recompute", "fallback", "cpu"),
+        ("recompute", "never", "disabled"),
+        ("split", None, "disabled"),
+        ("unified", None, None),
+    ],
+)
+@torch.no_grad()
+def test_cache_mode_routes_nonvideo_rows(mode, offload, storage):
+    import cache_dit
+
+    from vllm_omni.diffusion.cache.cachedit.model_specific import enable_cache_for_magi2
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+    from vllm_omni.diffusion.models.magi2.cache_modes import configure_cache_mode
+
+    model = _oracle()
+    config = DiffusionCacheConfig(
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+        max_warmup_steps=4,
+        enable_taylorseer=True,
+        taylorseer_order=2,
+        scm_steps_mask=[1, 1, 1, 1, 0, 0, 1],
+        scm_steps_policy="static",
+    )
+    options = {"magi2_cache_mode": mode}
+    if offload:
+        options["magi2_kv_offload"] = offload
+        if offload != "always":
+            options["magi2_kv_max_gib"] = 1 / 1024**3
+    configure_cache_mode(model, config, options)
+    x, text, coords, ids, times, valid = _inputs(padding=2, video_rows=48, references=False)
+    metadata = model.prepare_metadata(coords, ids, valid, 48)
+    pipe = type("Magi2VideoTestPipeline", (), {"transformer": model})()
+    fronts, backs, rows = [], [], []
+    hooks = [
+        model.layers[0].register_forward_hook(lambda _, args, out: fronts.append(out.clone())),
+        model.layers[1].register_forward_hook(lambda _, args, out: rows.append(len(out))),
+        model.layers[-1].register_forward_pre_hook(lambda _, args: backs.append(args[0].clone())),
+    ]
+    result = enable_cache_for_magi2(pipe, config)
+    try:
+        result.refresh(pipe, 7, verbose=False)
+        for step in range(7):
+            x[ids == AUDIO] += 0.25
+            model(x, text, coords, ids, times, valid, video_rows=48, packed_metadata=metadata)
+            if step == 4:
+                cache = metadata[0].video_cache
+                assert (cache.storage if cache else None) == storage
+        replay = storage in ("gpu", "cpu")
+        assert rows == [64] * 4 + ([14, 14] if replay else []) + [64]
+        if storage == "disabled":
+            residual = backs[3] - fronts[3]
+            delta = residual.float() - (backs[2] - fronts[2]).float()
+            for step in (4, 5):
+                prediction = residual.clone()
+                audio = residual[ids == AUDIO].float() + delta[ids == AUDIO] * (step - 3)
+                prediction[ids == AUDIO] = audio.to(residual.dtype)
+                expected = fronts[step] + prediction
+                torch.testing.assert_close(backs[step][48:valid], expected[48:valid], rtol=0, atol=0)
+        if metadata[0].video_cache is not None:
+            assert not metadata[0].video_cache.kv
+    finally:
+        for hook in hooks:
+            hook.remove()
+        cache_dit.disable_cache(result.targets[0])
+
+
 def test_video_cache_rejects_adaptive_schedule_and_missing_back_blocks():
     from vllm_omni.diffusion.data import DiffusionCacheConfig
     from vllm_omni.diffusion.models.magi2.video_cache import VideoCachePlan
