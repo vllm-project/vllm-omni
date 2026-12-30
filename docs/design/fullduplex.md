@@ -1485,11 +1485,11 @@ for queue updates and the final validity check before delivery.
       front end, the admission check or the runner refuses, or that is dropped
       as silence, leaves no trace: the next append continues the last accepted
       one. An append kept only in part ends the stream.
-    - A client commit starts a new stream once it has emptied the buffer. So
-      does whatever empties it without a commit: a clear, `input.cancel`, a
-      barge-in that drops the input, and a reply that ends on a sound too short
-      for a turn. An interruption that keeps the input keeps the stream, and so
-      does a server VAD commit, because the microphone goes on.
+    - A client commit that leaves the buffer empty starts a new stream. So does
+      whatever empties it without a commit: a clear, `input.cancel`, a barge-in
+      that drops the input, and a reply that ends on a sound too short for a
+      turn. An interruption that keeps the input keeps the stream, and so does
+      a server VAD commit, because the microphone goes on.
     - A change of sample rate, an append in `pcm_f32le`, audio inside a
       conversation item (a complete clip, converted on its own) and the first
       append after a resume start a new stream too.
