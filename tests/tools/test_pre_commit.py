@@ -398,7 +398,13 @@ def test_ruff_baseline_checks_only_new_findings(tmp_path, monkeypatch):
         ],
         check=True,
     )
-    hook = [sys.executable, str(REPO_ROOT / "tools/pre_commit/check_ruff_baseline.py"), path.name]
+    hook = [
+        sys.executable,
+        str(REPO_ROOT / "tools/pre_commit/check_ruff_baseline.py"),
+        "--select",
+        "PGH003,PGH004,B017",
+        path.name,
+    ]
     allowed = (
         "import pytest\n"
         "a = value  # type: ignore[assignment]\n"

@@ -46,6 +46,7 @@ repos:
       alias: ruff-explicit-checks
       name: Ruff (new blanket suppressions and broad exception assertions)
       entry: python tools/pre_commit/check_ruff_baseline.py
+      args: [--select, "PGH003,PGH004,B017"]
       types_or: [python, pyi]
     - id: ruff-format
 
