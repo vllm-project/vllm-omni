@@ -47,6 +47,21 @@ def test_gate_passes_on_current_tree():
     assert check_tts_adapter.main([]) == 0
 
 
+def test_denoise_progress_scheduler_typing(tmp_path: Path) -> None:
+    mypy = pytest.importorskip("mypy.api")
+    source = REPO_ROOT / "vllm_omni" / "diffusion" / "forward_context.py"
+    out, err, status = mypy.run(
+        [
+            "--config-file=",
+            "--follow-imports=skip",
+            "--ignore-missing-imports",
+            f"--cache-dir={tmp_path}",
+            str(source),
+        ]
+    )
+    assert status == 0, out + err
+
+
 def test_budgets_are_not_exceeded():
     serving = REPO_ROOT / "vllm_omni" / "entrypoints" / "openai" / "serving_speech.py"
     assert (

@@ -640,6 +640,9 @@ def set_forward_context_attention_layout(attention_layout: int | None) -> None:
 
 
 class DenoiseProgressMixin:
+    if TYPE_CHECKING:
+        scheduler: Any
+
     def record_denoise_step(
         self,
         step_idx: int | None,
