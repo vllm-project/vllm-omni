@@ -2,8 +2,8 @@
 
 > Experimental: validated on eight Ascend 910B2C NPUs (64 GiB each, 721
 > frames at 24 FPS, seed 42). Measured warm medians: 576 × 1024 achieves
-> realtime at 31.83 FPS (RTF 0.7539, first A/V 1.073 s, gap p95 402.6 ms);
-> 768 × 1376 is non-realtime at 17.84 FPS (RTF 1.3454, first A/V 1.575 s).
+> realtime at 32.48 FPS (RTF 0.7390, first A/V 1.086 s, gap p95 406.6 ms);
+> 768 × 1376 is non-realtime at 18.46 FPS (RTF 1.2998, first A/V 1.986 s).
 > This profile runs with `step_execution: false`, so playback feedback and
 > mid-stream prompt updates are not supported. Audio PCM matches Ulysses 8,
 > while decoded video is non-pixel-identical vs Ulysses 8 due to 4+4 sharding.

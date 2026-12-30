@@ -904,7 +904,7 @@ class TestStreamingVideoOutputWebSocket:
             "streaming_output": True,
             "model_config": {"model_variant": "avatar-mini", "stage_parallel": True},
         }
-        stage_configs = [
+        stage_configs: list[object] = [
             SimpleNamespace(
                 stage_type="diffusion",
                 final_output=True,
