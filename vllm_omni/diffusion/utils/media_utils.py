@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, wait
 from fractions import Fraction
 from typing import Any, NamedTuple, cast
 
@@ -701,16 +702,16 @@ def mux_video_audio_ffmpeg_bytes(
             return output.read()
 
 
-def _join_thread(thread: threading.Thread) -> None:
-    """Join ``thread``, retrying if the caller is interrupted while waiting.
-
-    A bare ``join()`` can raise ``KeyboardInterrupt`` before the worker exits,
-    leaving it running against a container that is about to close.
-    """
+def _wait_for_audio(audio: Future[None], *, cancel_pending: bool) -> None:
     interrupted: BaseException | None = None
-    while thread.is_alive():
+    while True:
         try:
-            thread.join()
+            # An interrupted start may still launch the worker. Cancel before it claims the codec.
+            if cancel_pending and audio.cancel():
+                break
+            if audio.done():
+                break
+            wait([audio], timeout=0.1)
         except BaseException as exc:
             interrupted = interrupted or exc
     if interrupted is not None:
@@ -776,7 +777,6 @@ def mux_av_video_audio_bytes(
             a_stream.layout = layout
 
         audio_packets: list[av.Packet] = []
-        audio_error: list[BaseException] = []
 
         def encode_audio(*, collect_only: bool = False) -> None:
             if a_stream is not None and audio_waveform is not None:
@@ -800,36 +800,38 @@ def mux_av_video_audio_bytes(
                     else:
                         container.mux(packet)
 
-        def encode_audio_worker() -> None:
+        def encode_audio_worker(audio: Future[None]) -> None:
+            if not audio.set_running_or_notify_cancel():
+                return
             try:
                 encode_audio(collect_only=True)
             except BaseException as exc:
-                audio_error.append(exc)
+                audio.set_exception(exc)
+            else:
+                audio.set_result(None)
 
-        audio_thread: threading.Thread | None = None
-        if parallel_audio and a_stream is not None and audio_waveform is not None:
-            # Open the codecs and write the header before the worker can encode.
-            container.start_encoding()
-            audio_thread = threading.Thread(target=encode_audio_worker, name="vllm-omni-aac", daemon=True)
-            audio_thread.start()
-        elif encode_audio_first:
-            encode_audio()
-
+        audio: Future[None] | None = None
+        started = False
         try:
+            if parallel_audio and a_stream is not None and audio_waveform is not None:
+                container.start_encoding()
+                audio = Future()
+                threading.Thread(target=encode_audio_worker, args=(audio,), name="vllm-omni-aac", daemon=True).start()
+                started = True
+            elif encode_audio_first:
+                encode_audio()
+
             for frame in video_frames:
                 for packet in v_stream.encode(frame):
                     container.mux(packet)
             for packet in v_stream.encode():
                 container.mux(packet)
-        except BaseException:
-            if audio_thread is not None:
-                _join_thread(audio_thread)
-            raise
+        finally:
+            if audio is not None:
+                _wait_for_audio(audio, cancel_pending=not started)
 
-        if audio_thread is not None:
-            _join_thread(audio_thread)
-            if audio_error:
-                raise audio_error[0]
+        if audio is not None:
+            audio.result()
             for packet in audio_packets:
                 container.mux(packet)
         elif not encode_audio_first:

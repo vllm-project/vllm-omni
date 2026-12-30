@@ -4,8 +4,10 @@
 import hashlib
 import io
 import shutil
+import signal
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from threading import Event
 from types import SimpleNamespace
@@ -302,34 +304,74 @@ def test_parallel_audio_joins_worker_before_closing_container(monkeypatch) -> No
     assert not any(thread.name == "vllm-omni-aac" for thread in threading.enumerate())
 
 
-def test_join_thread_retries_after_interrupt() -> None:
-    from vllm_omni.diffusion.utils.media_utils import _join_thread
+@pytest.mark.parametrize("during_start", [False, True])
+def test_parallel_audio_defers_sigint_until_codec_finished(monkeypatch, during_start) -> None:
+    from vllm_omni.diffusion.utils import media_utils
 
-    release = Event()
+    waiting = Event()
+    interrupted = Event()
     finished = Event()
 
-    def work() -> None:
-        release.wait(timeout=5)
-        finished.set()
+    def hook(stream, frame):
+        if frame is not None:
+            assert waiting.wait(5)
+            if hasattr(signal, "pthread_kill"):
+                signal.pthread_kill(main_ident, signal.SIGINT)
+            else:
+                signal.raise_signal(signal.SIGINT)
+            assert interrupted.wait(5)
+            time.sleep(0.05)
+        else:
+            finished.set()
+        return []
 
-    thread = threading.Thread(target=work)
-    thread.start()
-    real_join = thread.join
-    calls = []
+    def interrupt(signum, frame):
+        interrupted.set()
+        raise KeyboardInterrupt
 
-    def interrupting_join(timeout=None):
-        calls.append(timeout)
-        if len(calls) < 2:
-            raise KeyboardInterrupt
-        release.set()
-        return real_join(timeout)
+    main_ident = threading.get_ident()
+    real_start = threading.Thread.start
+    real_wait = media_utils.wait
 
-    thread.join = interrupting_join
+    def start(thread):
+        real_start(thread)
+        if during_start and thread.name == "vllm-omni-aac":
+            waiting.set()
+            for _ in range(100):
+                time.sleep(0.01)
+            pytest.fail("SIGINT was not delivered during start")
+
+    def wait(*args, **kwargs):
+        waiting.set()
+        return real_wait(*args, **kwargs)
+
+    _install_audio_stream_proxy(monkeypatch, hook)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(media_utils, "wait", wait)
+    previous = signal.signal(signal.SIGINT, interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _mux_with_audio(_frames(), parallel_audio=True)
+        assert interrupted.is_set()
+        assert finished.is_set()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def test_parallel_audio_cancels_late_worker_on_interrupted_start(monkeypatch) -> None:
+    pending = []
+    encoded = Event()
+
+    def start(thread):
+        pending.append(thread)
+        raise KeyboardInterrupt
+
+    _install_audio_stream_proxy(monkeypatch, lambda stream, frame: encoded.set())
+    monkeypatch.setattr(threading.Thread, "start", start)
     with pytest.raises(KeyboardInterrupt):
-        _join_thread(thread)
-    assert len(calls) >= 2, "the interrupted join was not retried"
-    assert finished.is_set()
-    assert not thread.is_alive()
+        _mux_with_audio(_frames(), parallel_audio=True)
+    pending.pop().run()
+    assert not encoded.is_set()
 
 
 def test_parallel_audio_skips_worker_without_audio() -> None:
