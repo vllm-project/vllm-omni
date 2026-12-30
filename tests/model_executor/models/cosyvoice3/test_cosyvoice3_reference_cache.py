@@ -235,8 +235,6 @@ def test_stage0_reference_routing(processor, monkeypatch):
 
 
 def test_stage0_reference_mixed_batch():
-    from collections import OrderedDict
-
     from transformers import BatchFeature
     from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
@@ -269,7 +267,7 @@ def test_stage0_reference_mixed_batch():
         model_stage="cosyvoice3_talker",
         model=SimpleNamespace(speech_embedding=torch.nn.Embedding(32, 4)),
         _reference_encoder=SimpleNamespace(run=encode),
-        _mrv2_encoded_conditioning=OrderedDict(),
+        _mrv2_encoded_conditioning={},
         _split_prompt_conditioning=module.CosyVoice3Model._split_prompt_conditioning,
     )
     owner._encode_references = module.CosyVoice3Model._encode_references.__get__(owner)

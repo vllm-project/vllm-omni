@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections import OrderedDict
+import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import replace
@@ -294,7 +294,12 @@ def _audio_conditioning(proc, audio, model_dir: str, config, mm_kwargs: Mapping[
 
 
 _PROMPT_SCRATCH_TOKENS = 1 << 20
-_MRV2_CONDITIONING_ENTRIES = 4096
+
+
+def _release_conditioning(cache: dict, key: int, entry: tuple) -> None:
+    # A later encoding may already have reused the same storage address.
+    if cache.get(key) is entry:
+        del cache[key]
 
 
 def _generated_only_penalty_writes(state) -> None:
@@ -1244,7 +1249,7 @@ class CosyVoice3Model(
             state.apply_staged_writes = MethodType(_generated_only_penalty_writes, state)
         # MRv2 hands make_omni_output no multimodal kwargs; carry each prompt's
         # conditioning from the encoder call to its batch row instead.
-        self._mrv2_encoded_conditioning = OrderedDict()
+        self._mrv2_encoded_conditioning = {}
         if getattr(self, "_dspark_config", None) is not None:
             if not cosyvoice3_standard_sampling(self.config):
                 from vllm_omni.model_executor.models.cosyvoice3.dspark import (
@@ -1333,16 +1338,15 @@ class CosyVoice3Model(
                 conditioning = self._split_prompt_conditioning(
                     speech_token, speech_feat, speaker, kwargs.get("speech_token_len")
                 )
+                # Iterating a batched tensor twice creates distinct Python views.
+                # Return the exact objects whose lifetime we track in the encoder cache.
+                if isinstance(embeddings, torch.Tensor):
+                    embeddings = list(embeddings)
                 for item, embedding in enumerate(embeddings):
-                    # The encoder cache hands this item's tensor back (whole) to
-                    # embed_input_ids, where its storage identifies the prompt.
-                    # Identical references share one cached tensor, so entries
-                    # stay until a newer encoding reuses the storage.
                     key = embedding.data_ptr()
-                    encoded[key] = tuple(None if values is None else values[item] for values in conditioning)
-                    encoded.move_to_end(key)
-                while len(encoded) > _MRV2_CONDITIONING_ENTRIES:
-                    encoded.popitem(last=False)
+                    entry = tuple(None if values is None else values[item] for values in conditioning)
+                    encoded[key] = entry
+                    weakref.finalize(embedding, _release_conditioning, encoded, key, entry)
             return embeddings
         else:
             raise RuntimeError(f"embed_multimodal is only valid for {self.model_stage}.")
@@ -1446,7 +1450,6 @@ class CosyVoice3Model(
                     conditioning = encoded.get(key)
                     if conditioning is None:
                         raise ValueError("CosyVoice3 MRv2 prefill lost its prompt conditioning")
-                    encoded.move_to_end(key)
                     self._mrv2_step_conditioning.append(conditioning)
                 prefix_len = 2 + speech.shape[0]
                 # The processor marks SOS, TASK_ID and all speech placeholders.

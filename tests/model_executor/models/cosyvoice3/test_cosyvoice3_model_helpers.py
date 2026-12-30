@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+import gc
 from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -820,6 +820,28 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
         model._align_prompt_conditioning(conditioning[:-1])
 
 
+@torch.inference_mode()
+def test_mrv2_conditioning_follows_encoder_cache_lifetime():
+    model = _make_talker_model()
+    model.model = SimpleNamespace(speech_embedding=nn.Embedding(16, 4))
+    cache = model._mrv2_encoded_conditioning = {}
+    # Mirror the runner extending its output list from a batched encoder result.
+    outputs = []
+    outputs.extend(model.embed_multimodal(speech_token=torch.tensor([[2, 3], [4, 5]])))
+    first, second = [item.data_ptr() for item in outputs]
+    gc.collect()
+    assert set(cache) == {first, second}
+    del outputs[0]
+    gc.collect()
+    assert set(cache) == {second}
+    # Simulate a new registration at the same address before the old callback.
+    replacement = (None, None, None, None)
+    cache[second] = replacement
+    outputs.clear()
+    gc.collect()
+    assert cache[second] is replacement
+
+
 def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model = _make_talker_model()
     speech = nn.Embedding.from_pretrained(torch.arange(100 * 4, dtype=torch.float32).reshape(100, 4))
@@ -827,7 +849,7 @@ def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model.model = SimpleNamespace(
         speech_embedding=speech, sos=0, task_id=1, llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=text))
     )
-    model._mrv2_encoded_conditioning = OrderedDict()
+    model._mrv2_encoded_conditioning = {}
     tokens = [torch.tensor([2, 3]), torch.tensor([4, 5, 6])]
     feats = [torch.full((4, 2), 1.0), torch.full((6, 2), 2.0)]
     speakers = [torch.full((1, 3), 1.0), torch.full((1, 3), 2.0)]
