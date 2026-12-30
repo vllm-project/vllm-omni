@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+base_config: llada3_live_duplex.yaml
+pipeline: llada3_live_speech
+async_chunk: false
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.58
+  - stage_id: 1
+    devices: "0"
+    gpu_memory_utilization: 0.38
+    enforce_eager: true
+    enable_prefix_caching: false
+    async_scheduling: false
+    skip_tokenizer_init: true
+    max_num_seqs: 1
+    max_model_len: 4096
+    max_num_batched_tokens: 4096
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1
+      detokenize: false

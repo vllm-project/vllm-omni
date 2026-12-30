@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Use the checkpoint's thinker/ subdirectory. Replay audio spans have no
+# content hash in the placeholder IDs, so prefix reuse must remain disabled.
+pipeline: llada3_live
+async_chunk: true
+trust_remote_code: false
+dtype: bfloat16
+enable_prefix_caching: false
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    # Avoid a large fused_moe_120 JIT build on consumer Blackwell GPUs.
+    moe_backend: triton
+    max_num_seqs: 1
+    max_model_len: 32768
+    max_num_batched_tokens: 4096
+    enable_chunked_prefill: true
+    enable_prefix_caching: false
+    enforce_eager: true
+    async_scheduling: false
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 13
+      detokenize: false
+      ignore_eos: false

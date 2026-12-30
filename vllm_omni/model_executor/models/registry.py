@@ -294,6 +294,9 @@ _OMNI_MODELS = {
         "ming_tts_audio_vae",
         "MingAudioVAEModel",
     ),
+    ## LLaDA3.0-Live
+    "LLaDA3LiveTalkerStage": ("llada3_live", "stage1", "LLaDA3LiveTalkerStage"),
+    "LLaDA3LiveForConditionalGeneration": ("llada3_live", "thinker", "LLaDA3LiveForConditionalGeneration"),
     ## Ming3 audio
     "BailingMoeV3AudioForConditionalGeneration": (
         "ming3_audio",

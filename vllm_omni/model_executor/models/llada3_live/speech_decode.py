@@ -1,0 +1,347 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2025-2026 SGLang-Omni Team
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Adapted for vLLM-Omni from inclusionAI/LLaDA3.0-Live@978590d, hf/llada_live_tts.
+"""Incremental 12.5 Hz synthesis owned by the generation worker."""
+
+from collections import deque
+from collections.abc import Iterable
+
+import torch
+from torch import nn
+from transformers import PreTrainedTokenizerFast
+
+from .speech_weights import Checkpoint, waveform_states
+
+
+def rotate_delta(key: torch.Tensor, delta: torch.Tensor, layout: str) -> torch.Tensor:
+    dim = key.shape[-1]
+    freq = 1.0 / (1000000.0 ** (torch.arange(0, dim, 2, device=key.device, dtype=torch.float32) / dim))
+    angles = delta.to(torch.float32).reshape(1, 1, -1, 1) * freq.reshape(1, 1, 1, -1)
+    c, s = angles.cos(), angles.sin()
+    x = key.float()
+    if layout == "half":
+        a, b = x.chunk(2, dim=-1)
+        out = torch.cat((a * c - b * s, b * c + a * s), dim=-1)
+    elif layout == "interleaved":
+        a, b = x[..., 0::2], x[..., 1::2]
+        out = torch.stack((a * c - b * s, b * c + a * s), dim=-1).flatten(-2)
+    else:
+        raise ValueError(f"Unknown RoPE layout: {layout}")
+    return out.to(key.dtype)
+
+
+def _compact_kv(cache, indices, prefix_len, layout):
+    """Keep the fixed prefix and recent KV pairs, rotating only shifted keys."""
+    # The prefix includes the leading Talker sentinel, if present. It never
+    # changes position. The retained suffix has one constant displacement.
+    delta = torch.arange(prefix_len, indices.numel(), device=indices.device) - indices[prefix_len:]
+    if cache[0].is_cuda:
+        # Gather across layers in one launch. Do not hold the temporary stack
+        # while rotating keys, or mutate the cached speaker prefix.
+        slab = torch.stack(cache).index_select(3, indices)
+        keys = slab[::2, :, :, prefix_len:, :]
+        keys.copy_(rotate_delta(keys, delta, layout))
+        return list(slab.unbind())
+
+    # Separate layer buffers avoid an extra full-history copy on CPU.
+    values = [x.index_select(2, indices) for x in cache]
+    for key in values[::2]:
+        view = key[:, :, prefix_len:]
+        view.copy_(rotate_delta(view, delta, layout))
+    return values
+
+
+def sample_codec0_with_seg(
+    logits: torch.Tensor,
+    seen_mask: torch.Tensor | None,
+    *,
+    allow_eos: bool,
+    allow_seg_eos: bool,
+    vocab_size: int,
+    eos_id: int,
+    seg_eos_id: int,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    repetition_penalty: float,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    x = logits[0, 0].float()
+    if repetition_penalty != 1.0 and seen_mask is not None:
+        penalized = torch.where(x < 0, x * repetition_penalty, x / repetition_penalty)
+        x = torch.where(seen_mask, penalized, x)
+
+    cols = torch.arange(x.shape[-1], device=x.device)
+    allowed = cols < vocab_size
+    if allow_eos:
+        allowed = allowed | (cols == eos_id)
+    if allow_seg_eos:
+        allowed = allowed | (cols == seg_eos_id)
+    x = x.masked_fill(~allowed, -torch.inf)
+    x = x / max(temperature, 1e-5)
+
+    if top_k > 0 and top_k < x.shape[-1]:
+        vals, idx = torch.topk(x, top_k)
+    else:
+        vals, idx = torch.sort(x, descending=True)
+
+    probs = torch.softmax(vals, dim=-1)
+    if 0.0 < top_p < 1.0:
+        cum = torch.cumsum(probs, dim=-1)
+        keep = (cum - probs) <= top_p
+        keep[0] = True
+        probs = torch.where(keep, probs, torch.zeros_like(probs))
+        probs = probs / probs.sum()
+
+    pick = torch.multinomial(probs, 1, generator=generator)
+    return idx.gather(-1, pick).reshape(1, 1)
+
+
+def _pieces(text, offset, chinese):
+    """Split on the same boundaries as live Chinese conditioning."""
+    start = 0
+    if chinese:
+        for index, char in enumerate(text):
+            offset += 1
+            if (offset >= 100 and char in "。！？；\n、") or (offset >= 196 and char in "，,、：: ") or offset >= 292:
+                yield text[start : index + 1], True, 0
+                start = index + 1
+                offset = 0
+    if start < len(text):
+        yield text[start:], False, offset
+
+
+def _trim(cache, fixed, recent, layout):
+    length = cache[0].shape[2]
+    if fixed + recent >= length:
+        return cache
+    device = cache[0].device
+    keep = torch.cat((torch.arange(fixed, device=device), torch.arange(length - recent, length, device=device)))
+    return _compact_kv(cache, keep, fixed, layout)
+
+
+class SpeechDecoder(nn.Module):
+    """Read-only weights. Each stream owns its sampling, KV, convolution and overlap state."""
+
+    def __init__(self, path, device):
+        super().__init__()
+        checkpoint = Checkpoint(path)
+        self.tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(checkpoint.tokenizer / "tokenizer.json"))
+        with torch.device("cpu"):
+            self.embedding, self.backbone, self.acoustic, conditioning = checkpoint.load()
+        for key, tensor in conditioning.items():
+            self.register_buffer(key, tensor, persistent=False)
+        self.register_buffer(
+            "freq", 1.0 / (1e6 ** (torch.arange(0, 128, 2, dtype=torch.float32, device=device) / 128)), persistent=False
+        )
+        self.to(device)
+        self.eval()
+
+    def _backbone(self, values, cache):
+        past = cache[0].size(2)
+        length = values.size(1)
+        positions = torch.arange(past - 1, past - 1 + length, device=values.device)
+        angles = positions.float()[None, None, :, None] * self.freq
+        angles = torch.cat((angles, angles), -1)
+        mask = values.new_zeros((1, 1, length, past + length))
+        mask[..., 0] = -1e4  # Leading sentinel stays masked through reindexing.
+        hidden, logits, *updated = self.backbone(values, mask, angles.cos(), angles.sin(), *cache)
+        return hidden, logits, updated
+
+    def _prefix(self, speaker, language, instruct):
+        key = f"header_{speaker.strip().lower()}_{language}"
+        if key not in self._buffers:
+            raise ValueError("Unknown Talker speaker or language")
+        header = self._buffers[key]
+        if instruct:
+            ids = self.tokenizer(f"<|im_start|>user\n{instruct}<|im_end|>\n", return_tensors="pt").input_ids
+            header = torch.cat((self.embedding(ids.to(header.device)), header), 1)
+        if header.size(1) > 128:
+            raise ValueError("Talker prefix exceeds 128 tokens")
+        empty = [header.new_zeros((1, 8, 1, 128))] * 56
+        hidden, _, cache = self._backbone(header, empty)
+        pos = torch.arange(header.size(1), device=header.device)[None]
+        angle = pos.float()[..., None] * self.freq
+        return cache, self.acoustic.prefill(hidden, pos, angle.cos(), angle.sin())
+
+    def _embed_fragment(self, text, count):
+        raw = f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
+        ids = self.tokenizer(raw, return_tensors="pt").input_ids[:, 3:-5]
+        cut = 4 - count
+        if 0 < cut <= ids.size(1):
+            ids = torch.cat((ids[:, :cut], ids.new_full((1, 1), 151671), ids[:, cut:]), 1)
+        if count + ids.size(1) > 4096:
+            raise ValueError("Talker segment exceeds 4096 tokens")
+        return self.embedding(ids.to(self.freq.device)).split(1, 1) if ids.numel() else ()
+
+    def begin(self, language, instruct="", speaker="llada_female", seed=43):
+        return SpeechStream(self, language, instruct, speaker, seed)
+
+    def synthesize_stream(self, fragments: Iterable[str], *, language, instruct="", speaker="llada_female"):
+        """Offline convenience API using the same frame step as Stage 1."""
+        stream = self.begin(language, instruct, speaker)
+        for text in fragments:
+            stream.append(text, False)
+            while (frame := stream.step()) is not None:
+                yield frame.cpu().numpy()
+        stream.append("", True)
+        while (frame := stream.step()) is not None:
+            yield frame.cpu().numpy()
+
+
+class SpeechStream:
+    """One utterance. None means the worker can park until another text append."""
+
+    @torch.inference_mode()
+    def __init__(self, model, language, instruct, speaker, seed):
+        self.model = model
+        self.chinese = language == "chinese"
+        self.cache, self.mtp = model._prefix(speaker, language, instruct)
+        self.prefix = self.cache[0].size(2) - 1
+        self.anchor = self.prefix + 64
+        self.wave = [model.freq.new_zeros(shape) for _, shape in waveform_states()]
+        self.detail = model.freq.new_zeros((1, 1, 2048))
+        self.feedback = model.codec_bos
+        self.generator = torch.Generator(device=model.freq.device).manual_seed(seed)
+        self.frames = 0
+        self.values = deque()
+        self.fragments = deque()
+        self.characters = 0
+        self.boundary = False
+        self.final = False
+        self.finished = False
+        self._reset_segment()
+
+    def _reset_segment(self):
+        self.count = 0
+        self.space = ""
+        self.seen = deque(maxlen=128)
+        self.silence = 0
+        self.tail = False
+        self.segment_frame = 0
+        self.segment_start = self.cache[0].size(2) - 1
+
+    def append(self, text, end):
+        if self.final or self.finished:
+            raise RuntimeError("Talker stream already ended")
+        for piece, boundary, offset in _pieces(text, self.characters, self.chinese):
+            if self.boundary and not self.fragments and not piece.strip():
+                continue
+            self.fragments.append((piece, boundary))
+            self.characters = offset
+        self.final = end
+
+    def _next_input(self):
+        if self.tail:
+            return self.model.pad
+        while not self.values:
+            if self.boundary or not self.fragments:
+                if not self.fragments and not self.final:
+                    return None
+                if not self.segment_frame:
+                    self.finished = True
+                    return None
+                self.tail = True
+                if self.fragments:
+                    return self.model.embedding(torch.tensor([[151690]], device=self.feedback.device))
+                return self.model.eos
+            piece, self.boundary = self.fragments.popleft()
+            text = self.space + piece.replace("#3", "，").replace("#4", "。")
+            stripped = text.rstrip(" ")
+            self.space = text[len(stripped) :]
+            if stripped:
+                values = self.model._embed_fragment(stripped, self.count)
+                self.count += len(values)
+                self.values.extend(values)
+        return self.values.popleft()
+
+    def _compact(self, recent):
+        self.cache = _trim(self.cache, self.anchor + 1, recent, "half")
+        self.mtp = _trim(self.mtp, self.prefix, 32, "interleaved")
+
+    def _advance(self):
+        if not self.fragments:
+            self.finished = True
+            return
+        length = self.cache[0].size(2) - 1
+        if self.segment_start == self.prefix:
+            self.anchor = min(self.anchor, length)
+        elif max(self.segment_start, length - 256) > self.anchor:
+            self._compact(min(256, length - self.segment_start))
+        self.feedback = self.model.segment
+        self.boundary = False
+        self._reset_segment()
+
+    @torch.inference_mode()
+    def step(self):
+        while not self.finished:
+            if self.frames >= (18000 if self.chinese else 22000):
+                raise ValueError("Talker frame budget exhausted")
+            value = self._next_input()
+            if value is None:
+                return None
+            hidden, logits, self.cache = self.model._backbone(self.feedback + value, self.cache)
+            allow = self.tail and self.segment_frame >= 2
+            mask = torch.zeros_like(logits[0, 0], dtype=torch.bool)
+            if self.seen:
+                mask[list(self.seen)] = True
+            code = sample_codec0_with_seg(
+                logits,
+                mask if self.seen else None,
+                allow_eos=allow and not self.fragments,
+                allow_seg_eos=allow and bool(self.fragments),
+                vocab_size=2048,
+                eos_id=2150,
+                seg_eos_id=2158,
+                temperature=0.7,
+                top_k=30,
+                top_p=0.9,
+                repetition_penalty=1.05,
+                generator=self.generator,
+            )
+            selected = int(code.item())
+            if selected in (2150, 2158):
+                self._advance()
+                continue
+            self.seen.append(selected)
+            pcm = self._decode(hidden, code)
+            self.frames += 1
+            self.segment_frame += 1
+            length = self.cache[0].size(2) - 1
+            if length >= self.anchor + 256 + 48:
+                self._compact(256)
+                self.segment_start = max(self.anchor, self.segment_start - (length - self.anchor - 256))
+            if self.tail:
+                self.silence = self.silence + 1 if pcm.square().mean().item() < 0.003**2 else 0
+                if self.silence >= 38:
+                    self._advance()
+            return pcm
+        return None
+
+    def _decode(self, hidden, code):
+        size = self.mtp[0].size(2)
+        noise = hidden.new_empty((1, 15, 50)).uniform_(1e-6, 1 - 1e-6, generator=self.generator)
+        pos = torch.tensor([[size]], device=hidden.device)
+        angle = pos.float()[..., None] * self.model.freq
+        previous = torch.arange(size, device=hidden.device)[None]
+        bias = hidden.new_zeros((1, 1, 1, 72))
+        bias[..., : max(0, 71 - self.frames)] = -1e4
+        _, self.feedback, self.detail, wav, *state = self.model.acoustic(
+            hidden,
+            code,
+            self.detail,
+            hidden.new_full((1, 1), 1 / 0.7),
+            -torch.log(-torch.log(noise)),
+            pos,
+            previous,
+            torch.ones_like(previous, dtype=torch.bool),
+            hidden.new_full((1, 1), self.frames),
+            bias,
+            angle.cos(),
+            angle.sin(),
+            *self.mtp,
+            *self.wave,
+        )
+        self.mtp, self.wave = state[:38], state[38:]
+        return wav[0].float()
