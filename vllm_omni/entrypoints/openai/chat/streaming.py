@@ -38,6 +38,7 @@ from vllm.utils.collection_utils import as_list
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.entrypoints.openai.protocol import OmniChatCompletionStreamResponse
+from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
 from vllm_omni.metrics import definitions as _metric_defs
 from vllm_omni.metrics.modality import observe_audio_first_packet, observe_audio_streaming_finalize
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
@@ -46,6 +47,13 @@ if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
 logger = init_logger(__name__)
+
+
+def audio_only_finish_reason(audio_reason: str | None, entry_reason: str | None) -> str | None:
+    """Report entry-stage truncation only when audio has no stronger terminal reason."""
+    if entry_reason == "length" and audio_reason in (None, "stop"):
+        return "length"
+    return audio_reason
 
 
 @dataclass
@@ -115,6 +123,8 @@ async def stream_chat_completion(
 
     # Send response for each token for each request.n (index)
     num_choices = 1 if request.n is None else request.n
+    audio_only = set(request.modalities) == {"audio"} and num_choices == 1
+    audio_usage = SpeechOutputTokenCounter()
     previous_num_tokens = [0] * num_choices
     progress = [_ChoiceProgress(audio_only_tools=audio_only_tools) for _ in range(num_choices)]
     wav_header_sent: set[int] = set()
@@ -192,6 +202,10 @@ async def stream_chat_completion(
                 logger.warning(f"final output type: {final_output_type} is not needed by the request")
                 continue
 
+            if audio_only and final_output_type == "audio":
+                audio_usage.observe(omni_res)
+                num_prompt_tokens = max(num_prompt_tokens, audio_usage.prompt_total())
+
             if omni_res.metrics:
                 last_metrics = omni_res.metrics
 
@@ -214,6 +228,8 @@ async def stream_chat_completion(
                     if res.encoder_prompt_token_ids is not None:
                         num_prompt_tokens += len(res.encoder_prompt_token_ids)
 
+                if audio_only:
+                    num_prompt_tokens = max(num_prompt_tokens, audio_usage.prompt_total())
                 num_cached_tokens = res.num_cached_tokens
                 num_cache_creation_tokens = res.num_cache_creation_tokens
                 # Send first response for each choice with role
@@ -761,6 +777,8 @@ async def stream_chat_completion(
                     # handle usage stats if requested & if continuous
                     if include_continuous_usage:
                         completion_tokens = previous_num_tokens[i]
+                        if audio_only:
+                            completion_tokens = max(completion_tokens, audio_usage.entry_total())
                         chunk.usage = UsageInfo(
                             prompt_tokens=num_prompt_tokens,
                             completion_tokens=completion_tokens,
@@ -826,6 +844,10 @@ async def stream_chat_completion(
                     continue
                 wav_header_sent.update(header_emitted_indices)
                 for choice in choices_data:
+                    if audio_only and choice.finish_reason is not None:
+                        choice.finish_reason = audio_only_finish_reason(
+                            choice.finish_reason, audio_usage.entry_finish_reason
+                        )
                     choice.finish_reason = progress[choice.index].finish("audio", choice.finish_reason, requested)
                 # Record per-chunk PCM byte count + arrival timestamp for
                 # audio_underrun_s / audio_continuity_ok_total at finalize.
@@ -843,11 +865,13 @@ async def stream_chat_completion(
                     modality=final_output_type,
                     metrics=serving._filter_stage_metrics_detail(omni_res.metrics, request),
                 )
-                chunk.usage = UsageInfo(
-                    prompt_tokens=num_prompt_tokens,
-                    completion_tokens=0,
-                    total_tokens=num_prompt_tokens,
-                )
+                if not audio_only or (include_continuous_usage and audio_usage.entry_stage_id is not None):
+                    completion_tokens = max(sum(previous_num_tokens), audio_usage.entry_total()) if audio_only else 0
+                    chunk.usage = UsageInfo(
+                        prompt_tokens=num_prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=num_prompt_tokens + completion_tokens,
+                    )
                 data = chunk.model_dump_json(exclude_unset=True)
                 yield f"data: {data}\n\n"
 
@@ -923,14 +947,14 @@ async def stream_chat_completion(
                 sample_rate=(req_state_audio_ref.audio_sample_rate or _metric_defs.DEFAULT_AUDIO_SAMPLE_RATE),
             )
 
-        # once the final token is handled, if stream_options.include_usage
-        # is sent, send the usage
+        num_completion_tokens = sum(previous_num_tokens)
+        if audio_only:
+            num_completion_tokens = max(num_completion_tokens, audio_usage.entry_total())
         if include_usage:
-            completion_tokens = sum(previous_num_tokens)
             final_usage = UsageInfo(
                 prompt_tokens=num_prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=num_prompt_tokens + completion_tokens,
+                completion_tokens=num_completion_tokens,
+                total_tokens=num_prompt_tokens + num_completion_tokens,
             )
             final_usage.prompt_tokens_details = _make_prompt_tokens_details(
                 serving.enable_prompt_tokens_details,
@@ -952,7 +976,6 @@ async def stream_chat_completion(
             yield f"data: {final_usage_data}\n\n"
 
         # report to FastAPI middleware aggregate usage across all choices
-        num_completion_tokens = sum(previous_num_tokens)
         request_metadata.final_usage_info = UsageInfo(
             prompt_tokens=num_prompt_tokens,
             completion_tokens=num_completion_tokens,
