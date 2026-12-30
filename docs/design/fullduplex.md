@@ -1479,10 +1479,11 @@ for queue updates and the final validity check before delivery.
   no distortion and uneven appends add no samples. It starts with the filter's
   look-ahead as silence. Each append therefore still completes its units at
   once, with the audio at most 1.25 ms late.
-    - A client commit, clear or `input.cancel`, an append at another rate or in
-      `pcm_f32le`, and a new connection each start a new stream and drop that
-      last 1.25 ms or less. Draining it at a commit would add up to 20 samples,
-      which opens another padded unit when the audio ends on a unit boundary.
+    - A client commit, clear or `input.cancel`, a change of sample rate, an
+      append in `pcm_f32le`, and a new connection each start a new stream and
+      drop that last 1.25 ms or less. Draining it at a commit would add up to 20
+      samples, which opens another padded unit when the audio ends on a unit
+      boundary.
     - A barge-in may keep the buffered audio, so the wire stream runs on. The
       typed stream restarts only when the runner drops the buffer.
     - A `session.update` changes the stream only once it is accepted.
