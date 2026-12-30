@@ -48,7 +48,7 @@ curl --fail http://127.0.0.1:8091/v1/audio/speech \
   }' --output breeze.wav
 ```
 
-The `voice` field selects a speaker tag, such as `S0` or `[S0]`; omitting it
+The `voice` field selects a speaker tag, `S0` to `S9` or `[S0]` to `[S9]`; omitting it
 uses `[S0]`. These are checkpoint prompt tags, not a catalog of named voices.
 Any other name must be an uploaded voice; unknown names, including lowercase
 tags and voice names from other models, are rejected. A speaker tag always wins

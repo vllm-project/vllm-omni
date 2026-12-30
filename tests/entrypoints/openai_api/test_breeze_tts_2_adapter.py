@@ -60,7 +60,7 @@ def adapter():
     return result
 
 
-@pytest.mark.parametrize("voice,tag", [(None, "S0"), ("default", "S0"), ("", "S0"), ("S3", "S3"), ("[S2]", "S2")])
+@pytest.mark.parametrize("voice,tag", [(None, "S0"), ("default", "S0"), ("", "S0"), ("S9", "S9"), ("[S2]", "S2")])
 def test_speaker_tags_reach_the_conditioning_prompt(adapter, voice, tag):
     request = OpenAICreateSpeechRequest(input="Hello.", voice=voice)
     assert adapter.validate(request) is None
@@ -242,9 +242,18 @@ def test_uploaded_voice_without_transcript_is_rejected(uploaded):
     assert "no transcript" in uploaded.validate(OpenAICreateSpeechRequest(input="Hi.", voice="clara"))
 
 
-@pytest.mark.parametrize("voice", ["af_bella", "Sam", "S", "[clara]"])
+@pytest.mark.parametrize("voice", ["af_bella", "Sam", "S", "[clara]", "S10", "[S10]", "[S1", "S1]"])
 def test_unknown_voice_name_is_rejected(adapter, voice):
     assert "Unknown voice" in adapter.validate(OpenAICreateSpeechRequest(input="Hi.", voice=voice))
+
+
+@pytest.mark.parametrize("voice", ["s10", "S10"])
+def test_upload_named_like_an_out_of_range_tag_is_used_in_any_case(uploaded, voice):
+    server = uploaded.ctx.server
+    server.uploaded_speakers["s10"] = server.uploaded_speakers["clara"]
+    request = OpenAICreateSpeechRequest(input="Hi.", voice=voice)
+    assert uploaded.validate(request) is None
+    assert request._registered_voice_reference.name == "s10"
 
 
 def test_speaker_tag_wins_over_an_upload_with_the_same_name(uploaded):

@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 import pybase64 as base64
+import regex as re
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from vllm.inputs import TokensPrompt
 from vllm.logger import init_logger
@@ -28,9 +29,8 @@ logger = init_logger(__name__)
 
 
 def _is_speaker_tag(voice: str) -> bool:
-    """Whether ``voice`` is a checkpoint speaker tag, such as ``S0`` or ``[S0]``."""
-    tag = voice.removeprefix("[").removesuffix("]")
-    return voice in ("", "default") or (tag[:1] == "S" and tag[1:].isdecimal())
+    """Whether ``voice`` is the default or a speaker tag: ``S0`` to ``S9``, bare or fully bracketed."""
+    return voice in ("", "default") or re.fullmatch(r"S[0-9]|\[S[0-9]\]", voice) is not None
 
 
 @register_tts_adapter
