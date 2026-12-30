@@ -154,8 +154,6 @@ class VideoCache:
             dist.broadcast(suffix, src=dist.get_global_rank(group.group, owner), group=group.group)
         assert suffix is not None
         local = F.pad(suffix, (0, 0, 0, self.pad)).chunk(group.world_size)[group.rank]
-        # Full-length back blocks replace the short CE plans after every hit.
-        # Keep the same sharding and avoid synchronizing to capture transient graphs.
         if self.plan.copy_engine:
             from vllm_omni.diffusion.distributed.a2a_permute import eager_ce_transfers
 
