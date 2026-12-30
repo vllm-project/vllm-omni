@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from vllm.logger import init_logger
@@ -54,7 +55,8 @@ class MembershipController:
         self._attaching_remote_replicas: set[tuple[int, int]] = set()
         self._attached_remote_replicas: set[tuple[int, int]] = set()
         self._remote_replica_keys_by_input_addr: dict[str, tuple[int, int]] = {}
-        self._retiring: dict[tuple[int, int], asyncio.Event] = {}
+        self._retiring: dict[tuple[int, int], set[asyncio.Event]] = {}
+        self._pending_addresses: set[tuple[int, str]] = set()
         self._watch_generation = 0
         self._attach_start_generation: dict[tuple[int, int], int] = {}
         self._up_generation_by_input_addr: dict[tuple[int, str], int] = {}
@@ -115,6 +117,21 @@ class MembershipController:
             label=f"register-s{stage_id}-r{replica_id}",
         )
 
+    @contextmanager
+    def retiring_replica(self, stage_id: int, replica_id: int) -> Iterator[None]:
+        """Keep the slot vacant until all overlapping cleanup paths have exited."""
+        key = (stage_id, replica_id)
+        pending = self._retiring.setdefault(key, set())
+        done = asyncio.Event()
+        pending.add(done)
+        try:
+            yield
+        finally:
+            pending.remove(done)
+            if not pending:
+                del self._retiring[key]
+            done.set()
+
     async def handle_unregister(
         self,
         stage_id: int,
@@ -134,9 +151,7 @@ class MembershipController:
             self._detach_replica(stage_id, input_addr)
             return
 
-        key = (stage_id, replica_id)
-        retired = self._retiring[key] = asyncio.Event()
-        try:
+        with self.retiring_replica(stage_id, replica_id):
             affected = pool.release_replica_bindings(replica_id)
             self._detach_replica(stage_id, input_addr)
             if self._replica_removed_callback is not None:
@@ -150,9 +165,6 @@ class MembershipController:
                     await effective_output_queue.put(
                         ErrorMessage(error="stage replica disappeared", request_id=req_id, stage_id=stage_id)
                     )
-        finally:
-            del self._retiring[key]
-            retired.set()
 
     async def _unregister_observed(self, stage_id: int, addr: str, observed: StagePoolClient | None) -> None:
         pool = self._pool_for_stage_id(stage_id)
@@ -267,6 +279,7 @@ class MembershipController:
             return None
         client = await asyncio.to_thread(self._remote_replica_factory, stage_id, replica_id)
         published = False
+        reserved: tuple[int, str] | None = None
         try:
             if self._shutdown_event.is_set():
                 return None
@@ -275,18 +288,24 @@ class MembershipController:
                 raise RuntimeError(
                     f"remote replica factory for stage {stage_id} produced a client without input address"
                 )
-            retiring = self._retiring.get((stage_id, replica_id))
-            if retiring is not None:
-                await retiring.wait()
-            elif 0 <= replica_id < len(pool.clients) and pool.clients[replica_id] is not None:
+            if (stage_id, input_addr) in self._pending_addresses:
+                raise ValueError(f"input address {input_addr!r} is already being attached to stage {stage_id}")
+            reserved = (stage_id, input_addr)
+            self._pending_addresses.add(reserved)
+            if 0 <= replica_id < len(pool.clients) and pool.clients[replica_id] is not None:
+                pool.validate_client_address(input_addr, replica_id)
                 old_addr = pool._input_addr_for_replica(replica_id)
                 if old_addr is not None:
                     await self.handle_unregister(stage_id, old_addr)
+            while pending := self._retiring.get((stage_id, replica_id)):
+                await next(iter(pending)).wait()
             if self._shutdown_event.is_set():
                 return None
             pool.add_client(input_addr, client, replica_id=replica_id)
             published = True
         finally:
+            if reserved is not None:
+                self._pending_addresses.remove(reserved)
             if not published:
                 try:
                     client.shutdown()

@@ -2145,6 +2145,18 @@ class OrchestratorBase:
         if self.weight_sharing is not None:
             self.weight_sharing.fail(f"stage {stage_id}, replica {replica_id}: {error}")
             raise RuntimeError("shared-weight stage failed; terminating the sharing group") from error
+        membership = self._membership
+        with membership.retiring_replica(stage_id, replica_id) if membership is not None else nullcontext():
+            await self._cleanup_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
+
+    async def _cleanup_dead_replica(
+        self,
+        stage_id: int,
+        replica_id: int,
+        error: EngineDeadError,
+        *,
+        failed_request_id: str | None = None,
+    ) -> None:
         pool = self.stage_pools[stage_id]
         logger.error(
             "[Orchestrator] Stage-%s replica-%s is dead; evicting it and failing its in-flight requests: %s",

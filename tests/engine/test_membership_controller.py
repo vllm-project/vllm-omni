@@ -272,6 +272,7 @@ def _worker(mocker, address):
         client_addresses={"input_address": address},
         shutdown=mocker.Mock(),
         add_request_async=mocker.AsyncMock(),
+        abort_requests_async=mocker.AsyncMock(),
     )
 
 
@@ -336,28 +337,66 @@ async def test_disappearance_cannot_transfer_history(monkeypatch, mocker, dynami
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("notify", [False, True])
-async def test_local_eviction_retires_idle_sessions_before_slot_reuse(monkeypatch, mocker, notify):
+async def test_local_death_blocks_publication_until_request_cleanup(monkeypatch, mocker, notify):
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    from tests.helpers.stage_metadata import make_stage_metadata
+    from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorRequestState
     from vllm_omni.engine.stage_pool import StageUnavailableError
 
     old, new = _worker(mocker, "tcp://worker"), _worker(mocker, "tcp://worker")
     pool = StagePool(0, [])
-    hub = FakeHub()
-    monkeypatch.setattr(
-        hub, "get_replicas_for_stage", lambda stage: _snapshot(_replica(stage, "tcp://worker")), raising=False
-    )
-    controller = _controller(monkeypatch, pool, hub, mocker.Mock(side_effect=[old, new]))
+    controller = _controller(monkeypatch, pool, FakeHub(), mocker.Mock(side_effect=[old, new]))
     await controller.handle_register(0, 0)
     await controller.drain_tasks(timeout=1)
+    errors: asyncio.Queue = asyncio.Queue()
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=errors,
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[pool],
+        stage_metadata=[make_stage_metadata(stage_type="diffusion")],
+        membership_controller=controller,
+    )
     pool.bind_session_replica("idle", 0)
     pool.bind("active", "tcp://worker")
-    pool.evict_replica(0)
-    assert pool.get_bound_replica_id("active") == 0
-    pool.release_binding("active")
-    if notify:
-        await controller.handle_unregister(0, "tcp://worker")
-    await controller.handle_register(0, 0)
-    await controller.drain_tasks(timeout=1)
+    orchestrator.request_states["active"] = OrchestratorRequestState(request_id="active", stage_submit_ts={0: 1.0})
+    evicted, resume, ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pause_cleanup(*args):
+        evicted.set()
+        await resume.wait()
+
+    read_address = StagePool._client_input_addr
+
+    def observe_candidate(client):
+        if client is new:
+            ready.set()
+        return read_address(client)
+
+    monkeypatch.setattr(StagePool, "_client_input_addr", staticmethod(observe_candidate))
+    monkeypatch.setattr(orchestrator, "_invalidate_dit_load", pause_cleanup)
+    death = asyncio.create_task(orchestrator._handle_dead_replica(0, 0, EngineDeadError("lost worker")))
+    try:
+        await asyncio.wait_for(evicted.wait(), timeout=2)
+        assert pool.get_bound_replica_id("active") == 0
+        if notify:
+            await controller.handle_unregister(0, "tcp://worker")
+        await controller.handle_register(0, 0)
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        assert pool.clients == [None]
+    finally:
+        resume.set()
+        await death
+        await controller.drain_tasks(timeout=2)
+
+    assert errors.get_nowait().request_id == "active"
+    assert errors.empty()
+    assert not orchestrator.request_states
+    assert pool.get_bound_replica_id("active") is None
     assert pool.clients == [new]
+    new.abort_requests_async.assert_not_awaited()
+    assert pool.is_session_stale("idle")
     with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
         pool.session_replica_id("idle", allow_cold=False)
     old.shutdown.assert_called_once()
@@ -365,11 +404,73 @@ async def test_local_eviction_retires_idle_sessions_before_slot_reuse(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["attach", "shutdown", "conflict", "unregister-first"])
+async def test_conflicting_registration_preserves_live_owner(monkeypatch, mocker):
+    old, other = _worker(mocker, "tcp://old"), _worker(mocker, "tcp://taken")
+    candidate = _worker(mocker, "tcp://taken")
+    pool = StagePool(0, [old, other])
+    pool.bind_request_to_replica("active", 0)
+    pool.bind_session_replica("movie", 0)
+    hub = FakeHub()
+    monkeypatch.setattr(
+        hub, "get_replicas_for_stage", lambda stage: _snapshot(_replica(stage, "tcp://old")), raising=False
+    )
+    controller = _controller(monkeypatch, pool, hub, lambda *_: candidate)
+    errors: asyncio.Queue = asyncio.Queue()
+    cleanup, removed = mocker.AsyncMock(), mocker.AsyncMock()
+    controller.install_membership_handlers(
+        output_queue=errors, cleanup_callback=cleanup, replica_removed_callback=removed
+    )
+
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=2)
+
+    candidate.shutdown.assert_called_once()
+    assert pool.clients == [old, other]
+    old.shutdown.assert_not_called()
+    other.shutdown.assert_not_called()
+    assert pool.get_bound_client("active") is old
+    assert pool.session_replica_id("movie", allow_cold=False) == 0
+    removed.assert_not_awaited()
+    cleanup.assert_not_awaited()
+    assert errors.empty()
+
+
+@pytest.mark.asyncio
+async def test_inflight_address_claim_preserves_other_slot(monkeypatch, mocker):
+    old, other = _worker(mocker, "tcp://a"), _worker(mocker, "tcp://b")
+    first, second = _worker(mocker, "tcp://new"), _worker(mocker, "tcp://new")
+    pool = StagePool(0, [old, other])
+    controller = _controller(monkeypatch, pool, FakeHub(), lambda stage, slot: [first, second][slot])
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def removed(stage, slot):
+        if slot == 0:
+            entered.set()
+            await resume.wait()
+
+    controller.install_membership_handlers(
+        output_queue=asyncio.Queue(), cleanup_callback=mocker.AsyncMock(), replica_removed_callback=removed
+    )
+    await controller.handle_register(0, 0)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await controller.handle_register(0, 1)
+        await _wait_until(lambda: (0, 1) not in controller._attaching_remote_replicas)
+        assert pool.clients == [None, other]
+        other.shutdown.assert_not_called()
+        second.shutdown.assert_called_once()
+    finally:
+        resume.set()
+        await controller.drain_tasks(timeout=2)
+    assert pool.clients == [first, other]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["attach", "shutdown", "unregister-first"])
 async def test_owner_cleanup_precedes_slot_reuse(monkeypatch, mocker, outcome):
     old = _worker(mocker, "tcp://old")
     other = _worker(mocker, "tcp://taken")
-    new = _worker(mocker, "tcp://taken" if outcome == "conflict" else "tcp://new")
+    new = _worker(mocker, "tcp://new")
     factory = mocker.Mock(return_value=new)
     pool = StagePool(0, [old, other])
     pool.bind_request_to_replica("old-request", 0)
@@ -409,7 +510,7 @@ async def test_owner_cleanup_precedes_slot_reuse(monkeypatch, mocker, outcome):
     assert errors.empty()
     assert pool.is_session_stale("old-session")
     assert not controller._retiring
-    if outcome in ("conflict", "shutdown"):
+    if outcome == "shutdown":
         new.shutdown.assert_called_once()
         assert pool.clients == [None, other]
     else:

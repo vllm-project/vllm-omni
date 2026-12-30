@@ -519,14 +519,8 @@ class StagePool:
         self._addr_to_replica_id[input_addr] = replica_id
         self._replica_id_to_addr[replica_id] = input_addr
 
-    def add_client(self, input_addr: str, client: Any, *, replica_id: int | None = None) -> int:
-        """Register a head-side client for ``input_addr``.
-
-        Returns the assigned ``replica_id`` (index into :attr:`clients`).
-        A coordinator-provided ``replica_id`` restores that exact slot after
-        unregister/re-register. Without one, a known address keeps its slot
-        and a new address takes the first vacant slot.
-        """
+    def validate_client_address(self, input_addr: str, replica_id: int | None) -> int | None:
+        """Check a proposed attachment without displacing the current worker."""
         if not input_addr:
             raise ValueError("input_addr must be a non-empty string")
         if replica_id is not None and replica_id < 0:
@@ -537,6 +531,17 @@ class StagePool:
             raise ValueError(
                 f"input address {input_addr!r} is already assigned to replica {existing}, not {replica_id}"
             )
+        return existing
+
+    def add_client(self, input_addr: str, client: Any, *, replica_id: int | None = None) -> int:
+        """Register a head-side client for ``input_addr``.
+
+        Returns the assigned ``replica_id`` (index into :attr:`clients`).
+        A coordinator-provided ``replica_id`` restores that exact slot after
+        unregister/re-register. Without one, a known address keeps its slot
+        and a new address takes the first vacant slot.
+        """
+        existing = self.validate_client_address(input_addr, replica_id)
         if replica_id is None:
             replica_id = existing
         if replica_id is None:
