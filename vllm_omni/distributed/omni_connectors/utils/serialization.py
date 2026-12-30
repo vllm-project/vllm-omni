@@ -128,14 +128,12 @@ class OmniMsgpackEncoder:
             "shape": list(arr.shape),
             "data": arr.tobytes(),
         }
-        # Mode P stores palette indexes in the pixel buffer. Without the color
-        # table (and optional transparency), decode reconstructs a default
-        # palette and the image colors change.
         if img.mode == "P":
-            palette = img.getpalette()
+            palette_mode = img.palette.mode if img.palette is not None else "RGB"
+            palette = img.getpalette(rawmode=palette_mode)
             if palette is not None:
                 encoded["palette"] = bytes(palette)
-                encoded["palette_mode"] = img.palette.mode if img.palette is not None else "RGB"
+                encoded["palette_mode"] = palette_mode
             if "transparency" in img.info:
                 encoded["transparency"] = img.info["transparency"]
         return encoded

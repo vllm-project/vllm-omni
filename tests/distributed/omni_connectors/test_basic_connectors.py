@@ -160,6 +160,32 @@ def test_palette_pil_image_serialization_preserves_transparency():
     assert restored.convert("RGBA").tobytes() == bytes((255, 0, 0, 0, 0, 0, 255, 255))
 
 
+@pytest.mark.parametrize("apply_transparency", [False, True])
+def test_palette_png_round_trip_preserves_alpha(apply_transparency: bool):
+    """Preserve per-index alpha stored in PNG metadata or in the palette itself."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = Image.new("P", (3, 1))
+    image.putpalette([255, 0, 0, 0, 255, 0, 0, 0, 255])
+    image.putdata([0, 1, 2])
+    alpha = bytes([0, 128, 255])
+    png = BytesIO()
+    image.save(png, format="PNG", transparency=alpha)
+
+    with Image.open(png) as source:
+        assert source.info["transparency"] == alpha
+        if apply_transparency:
+            source.apply_transparency()
+            assert source.palette is not None and source.palette.mode == "RGBA"
+        expected = source.convert("RGBA").tobytes()
+        restored = OmniSerializer.deserialize(OmniSerializer.serialize(source))
+
+        assert restored.mode == "P"
+        assert restored.convert("RGBA").tobytes() == expected
+
+
 def test_create_shm_connector():
     """Test creating SharedMemoryConnector via Factory."""
     spec = ConnectorSpec(name="SharedMemoryConnector")
