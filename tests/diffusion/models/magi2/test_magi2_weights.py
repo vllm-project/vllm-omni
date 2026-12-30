@@ -132,7 +132,6 @@ def test_serialized_fp8_experts(tmp_path, monkeypatch, serialized_checkpoint, fr
 @torch.no_grad()
 @pytest.mark.parametrize("from_directory", [False, True])
 def test_serialized_fp8_partially_padded_rank(tmp_path, monkeypatch, from_directory):
-    # With 16 heads over three ranks, rank 2 owns heads 12..15 and pads two more.
     cfg = _tiny_config()
     cfg = replace(cfg, moe=replace(cfg.moe, num_heads=16, split_merge_intermediate_size=128))
     online, state = _make_serialized_checkpoint(cfg, monkeypatch)
@@ -156,13 +155,15 @@ def test_serialized_fp8_partially_padded_rank(tmp_path, monkeypatch, from_direct
 
     assert load() == set(state)
     actual = model.state_dict()
-    # Six experts per head: 24 real rows followed by 12 virtual rows.
+    real_heads, padded_heads = 4, 2
+    real_rows = real_heads * cfg.moe.num_experts
+    padded_rows = padded_heads * cfg.moe.num_experts
     for name in online.expert_weight_names():
         for key in (name, f"{name}_scale"):
             source = state[key]
             fill = 1e-12 / 448 if key.endswith("_scale") else 0
-            expected = source.new_full((36, *source.shape[1:]), fill)
-            expected[:24].copy_(source[72:])
+            expected = source.new_full((real_rows + padded_rows, *source.shape[1:]), fill)
+            expected[:real_rows].copy_(source[-real_rows:])
             assert torch.equal(actual[key].view(torch.uint8), expected.view(torch.uint8)), key
 
     state[f"{online.expert_weight_names()[0]}_scale"][-1, -1] = 0
