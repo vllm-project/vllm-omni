@@ -37,7 +37,6 @@ class Magi2MoEConfig:
     # Maximum rows per NPU expert call after head exchange. Zero disables chunking.
     chunk_rows: int = 250_000
     offline_fp8_block128: bool = False
-    # Shared and modality experts and both attention projections use MXFP8 in either NPU MX mode.
     npu_precision_mode: str | None = None
 
     def __post_init__(self) -> None:

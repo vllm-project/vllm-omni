@@ -60,7 +60,6 @@ def test_mx_expert_weight_bytes(_mx_device, fp4):
     layer = torch.nn.Module()
     _pack_experts(layer, "gate", gate, fp4=fp4)
 
-    # D512 encodes ties to even, the first FP4 value in the low nibble, and minimum scale code 1.
     expected = torch.zeros(48 if fp4 else 96, dtype=torch.uint8)
     codes = [0x80, 0x20, 0x42, 0x74] if fp4 else [0x00, 0x80, 0x50, 0x5C, 0x62, 0x66, 0x6A, 0x76]
     expected[: len(codes)] = torch.tensor(codes, dtype=torch.uint8)

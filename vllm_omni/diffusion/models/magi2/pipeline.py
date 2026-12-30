@@ -621,7 +621,6 @@ class Magi2VideoPipeline(
 
             enable_mhmoe_if_available(self.transformer)
             if self.transformer.config.moe.npu_precision_mode:
-                # The mmap path bypasses the model loader and cannot create MX weights and scales.
                 backing = {**self._offload_plan.component_backing, "transformer": BackingKind.PINNED}
                 self._offload_plan = replace(self._offload_plan, component_backing=backing)
         self.transformer.eval().requires_grad_(False)

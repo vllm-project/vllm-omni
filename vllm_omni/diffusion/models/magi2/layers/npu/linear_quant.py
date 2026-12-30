@@ -17,7 +17,6 @@ if TYPE_CHECKING:
     from ...modeling import Magi2GroupedLinear, Magi2Transformer
 
 
-# torch_npu.npu_grouped_matmul ABI for contiguous modality segments.
 _GROUP_BY_ROWS = 0
 _GROUP_LIST_COUNTS = 1
 _SINGLE_OUTPUT = 2
@@ -38,10 +37,8 @@ class GroupedMXFP8Method:
         if layer.num_modality == 1:
             packed, scale = self._pack(weights[0])
         else:
-            # Stack on the host once, before DLO inventories and binds the buffers.
             parts, scales = zip(*(self._pack(weight) for weight in weights), strict=True)
             packed, scale = torch.stack(parts), torch.stack(scales)
-        # Keep the original projection, including its hooks and sharding metadata.
         del layer.weight
         layer.register_buffer("weight", packed, persistent=False)
         layer.register_buffer("weight_scale", scale, persistent=False)
@@ -65,7 +62,6 @@ class GroupedMXFP8Method:
 
         import torch_npu
 
-        # Quantize all rows together along K. Read the currently bound DLO tensors.
         xq, xs = self.linear_method._quantize_activation(x)
         return torch_npu.npu_grouped_matmul(
             [xq],

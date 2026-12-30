@@ -42,11 +42,8 @@ def _quantize_mx(tile: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, 
         **({"dst_type_max": _MXFP4_UOS_QMAX} if fp4 else {}),
     )
     weight.copy_(packed.view(torch.uint8))
-    # The NPU pairs E8M0 codes, padding the last pair for an odd number of groups.
     scale.copy_(scales.view(torch.uint8).flatten(-2)[..., : scale.size(-1)])
 
-    # D512's reference uses a minimum scale of 2^-126 (E8M0 code 1).
-    # Re-encode tiny nonzero groups at that scale before changing their codes.
     if scale.amin().item() == 0:
         mask = scale == 0
         groups = tile.unflatten(-1, (-1, _MX_GROUP_SIZE))[mask]
@@ -66,7 +63,6 @@ def _pack_experts(layer: Magi2MoELayer, name: str, *sources: torch.Tensor, fp4: 
     ):
         raise ValueError(f"MAGI-2 {name} requires matching BF16 CPU matrices with K divisible by {_MX_GROUP_SIZE}")
     count = sum(len(x) for x in sources)
-    # DLO rebinds the buffers outside inference mode. Keep normal tensor version counters.
     with torch.inference_mode(False):
         weight = torch.empty(count, outputs, width // (2 if fp4 else 1), dtype=torch.uint8, device="cpu")
         scale = torch.empty(count, outputs, width // _MX_GROUP_SIZE, dtype=torch.uint8, device="cpu")

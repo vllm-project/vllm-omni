@@ -163,7 +163,6 @@ class _ModalitySizes(list[int]):
 
     def __init__(self, counts: torch.Tensor) -> None:
         super().__init__(counts.tolist())
-        # NPU grouped matmul consumes bincount's original int64 counts. MUSA needs int32.
         self.npu_group_counts = counts
         self.group_size = counts.to(torch.int32)
 
@@ -911,7 +910,6 @@ class Magi2MultiHeadMoE(nn.Module):
         )
         device = "cpu" if config.stage_experts_on_cpu else None
         if self.npu_precision_mode:
-            # Keep checkpoint names and shapes for strict loading without materializing BF16 banks.
             device = "meta"
         self.W_gate_up = nn.Parameter(
             torch.empty(local_experts, 2 * self.d_expert, self.d_head, dtype=dtype, device=device)

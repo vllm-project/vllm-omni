@@ -97,7 +97,6 @@ def test_unsupported_mx(monkeypatch, platform, spec, options, error):
 
 @pytest.fixture
 def mx_modules(monkeypatch):
-    # Preserve shard markers on CPU. The A5 test checks the actual encoding.
     def quantize(x, *, dst_type, block_size, **kwargs):
         markers = x[..., ::2] if dst_type is npu.float4_e2m1fn_x2 else x
         scales = x[..., ::block_size].abs().byte() + 1

@@ -258,14 +258,11 @@ def enable_mhmoe_if_available(transformer: Magi2Transformer) -> None:
         and not moe.copy_engine
         and (moe.chunk_rows == 0 or moe.chunk_rows >= group.world_size)
         and not (moe.online_fp8 or moe.online_mxfp8)
-        # D512 checks heads and experts per head separately.
         and moe.local_heads <= 13
         and moe.num_experts <= 256
         and moe.supports_npu_experts()
         and (_mhmoe_available(mode) if moe.npu_precision_mode else _mhmoe_available())
     )
-    # All ranks probe the same modes in order and stop on the same collective.
-    # An eligible BF16 group still needs just one agreement.
     enabled = any(agree_enabled(group, eligible and mode == choice) for choice in _D512_OPS)
     if moe.npu_precision_mode:
         if not enabled:
