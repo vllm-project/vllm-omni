@@ -1038,6 +1038,7 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(
 ):
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
 
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
     path = get_deploy_config_path(deploy_name)
     deploy = load_deploy_config(path)

@@ -2071,20 +2071,34 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if width <= frame or first < 0 or first + (len(spans) - 1) * width >= inputs_embeds.shape[0]:
             return False
         sampled_ids = []
+        finished_rows = []
+        zero_id: torch.Tensor | None = None
         for row, ((start, end), info) in enumerate(zip(spans, infos)):
             if int(start) + frame != first + row * width or int(end) - int(start) != width:
                 return False
             if not isinstance(info, dict) or info.get("_omni_is_prefill", False):
                 return False
             state = self._request_audio_states.get(_request_key(info, row))
-            if not isinstance(state, dict) or state.get("finished") or "_gpu_slot" in state:
+            if not isinstance(state, dict) or "_gpu_slot" in state:
                 return False
+            if state.get("finished"):
+                if zero_id is None:
+                    zero_id = torch.zeros(1, dtype=torch.long, device=inputs_embeds.device)
+                sampled_ids.append(zero_id)
+                finished_rows.append(row)
+                continue
             code = state.get("_kstep_last_code")
             if not isinstance(code, torch.Tensor) or code.device != inputs_embeds.device or code.numel() != 1:
                 return False
             sampled_ids.append(code.reshape(1))
         last = first + (len(spans) - 1) * width
-        inputs_embeds[first : last + 1 : width].copy_(self.emb_code[0](torch.cat(sampled_ids)))
+        embedded = self.emb_code[0](torch.cat(sampled_ids))
+        if finished_rows:
+            if len(finished_rows) == len(spans):
+                embedded.zero_()
+            else:
+                embedded[finished_rows] = 0
+        inputs_embeds[first : last + 1 : width].copy_(embedded)
         return True
 
     def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any]:
@@ -3089,6 +3103,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # Keep one batched projection, but omit rows that exit without sampling.
         projection_rows: list[int] = []
         projection_indices: dict[int, int] = {}
+        projection_meta: list[tuple[int, str, dict[str, Any]]] = []
         for index, info in enumerate(infos):
             if not isinstance(info, dict):
                 continue
@@ -3107,6 +3122,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 # EOS and runs the utterance to the max-token ceiling.
                 state = dict(info.get("audio_state", {}) or {})
                 request_states[request_id] = state
+            self._merge_request_codec_params(
+                state,
+                request_sampling_params[index] if request_sampling_params is not None else None,
+                max_tokens_remaining=(
+                    request_max_tokens_remaining[index] if request_max_tokens_remaining is not None else None
+                ),
+            )
             info["audio_state"] = state
             if state.get("finished") or not sample_eligible[index]:
                 continue
@@ -3115,10 +3137,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 continue
             projection_indices[index] = len(projection_rows)
             projection_rows.append(end - 1)
-        host_sampling = current_omni_platform.is_npu()
+            projection_meta.append((index, request_id, state))
+        host_sampling = current_omni_platform.is_npu() and hidden.device.type == "npu"
         if host_sampling:
             empty_delta = self._host_sample_empty_delta
         head_logits_all = None
+        npu_batch_results: dict[int, tuple[int, bool, bool, torch.Tensor]] | None = None
         if projection_rows:
             first_row = projection_rows[0]
             last_row = projection_rows[-1]
@@ -3150,9 +3174,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 if output is not None:
                     return output
             if host_sampling:
-                # Each NumPy sampler consumes a distinct row of this host buffer.
-                # Copy all logits at once so the frame waits for the device once.
-                head_logits_all = head_logits_all.detach().cpu()
+                if len(projection_rows) >= 2 and head_logits_all.device.type == "npu":
+                    npu_batch_results = self._sample_audio_codes_npu_batch(head_logits_all, infos, projection_meta)
+                if npu_batch_results is None:
+                    # Each NumPy sampler consumes a distinct row of this host buffer.
+                    # Copy all logits at once so the frame waits for the device once.
+                    head_logits_all = head_logits_all.detach().cpu()
         for index, info in enumerate(infos):
             if not isinstance(info, dict):
                 stop_rows.append(row_continue)
@@ -3171,13 +3198,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if not isinstance(state, dict):
                 state = dict(info.get("audio_state", {}) or {})
                 request_states[request_id] = state
-            self._merge_request_codec_params(
-                state,
-                request_sampling_params[index] if request_sampling_params is not None else None,
-                max_tokens_remaining=(
-                    request_max_tokens_remaining[index] if request_max_tokens_remaining is not None else None
-                ),
-            )
             if state.get("finished"):
                 # Keep the terminal flag high for every row this finished
                 # request still occupies (until vLLM's sampler finishes it and
@@ -3243,27 +3263,30 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             projection_index = projection_indices[index]
             frame_logits = head_logits_all[projection_index : projection_index + 1]
             if host_sampling:
-                # NPU: host-side codec sampling (PR #9990's path). The host
-                # sampler owns the eos/stop/limit transition, so no pending
-                # row is queued; the delta and state commit immediately.
-                host_id, host_finished, host_emit = self._sample_audio_code_host(
-                    hidden_state=hidden[end - 1 : end],
-                    history=codes,
-                    request_id=request_id,
-                    request_state=state,
-                    step=step,
-                    min_tokens=min_tokens,
-                    max_tokens=max_tokens,
-                    eos_window_masked=eos_window_masked,
-                    lg_dev=frame_logits.reshape(-1),
-                )
-                # The host already knows the token index. Take a view into
-                # persistent device IDs instead of uploading a scalar per row.
-                ids = getattr(self, "_host_sample_device_ids", None)
-                if ids is None or ids.device != hidden.device or ids.numel() != head_logits_all.shape[-1]:
-                    ids = torch.arange(head_logits_all.shape[-1], dtype=torch.long, device=hidden.device)
-                    self._host_sample_device_ids = ids
-                sampled = ids.narrow(0, host_id, 1).reshape(())
+                if npu_batch_results is not None:
+                    host_id, host_finished, host_emit, sampled = npu_batch_results[index]
+                else:
+                    # NPU: host-side codec sampling (PR #9990's path). The host
+                    # sampler owns the eos/stop/limit transition, so no pending
+                    # row is queued; the delta and state commit immediately.
+                    host_id, host_finished, host_emit = self._sample_audio_code_host(
+                        hidden_state=hidden[end - 1 : end],
+                        history=codes,
+                        request_id=request_id,
+                        request_state=state,
+                        step=step,
+                        min_tokens=min_tokens,
+                        max_tokens=max_tokens,
+                        eos_window_masked=eos_window_masked,
+                        lg_dev=frame_logits.reshape(-1),
+                    )
+                    # The host already knows the token index. Take a view into
+                    # persistent device IDs instead of uploading a scalar per row.
+                    ids = getattr(self, "_host_sample_device_ids", None)
+                    if ids is None or ids.device != hidden.device or ids.numel() != head_logits_all.shape[-1]:
+                        ids = torch.arange(head_logits_all.shape[-1], dtype=torch.long, device=hidden.device)
+                        self._host_sample_device_ids = ids
+                    sampled = ids.narrow(0, host_id, 1).reshape(())
                 sampled_id = int(host_id)
                 full_ids = state.get("codec_full_ids")
                 if isinstance(full_ids, list):
@@ -3814,6 +3837,262 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         )
         device_states[request_id] = result.state
         return result
+
+    def _sample_audio_codes_npu_batch(
+        self,
+        logits: torch.Tensor,
+        infos: list[Any],
+        projection_meta: list[tuple[int, str, dict[str, Any]]],
+    ) -> dict[int, tuple[int, bool, bool, torch.Tensor]] | None:
+        """Batched on-device NPU Gumbel-max codec sampling for K-step batches.
+
+        Replaces the per-row D2H logits transfer and Python/NumPy loop when every
+        projected row uses full-vocab categorical or greedy sampling (no top-k/top-p
+        truncation or min_p/frequency/presence penalties). Applies exact stop censoring
+        and 16-token sliding-window repetition penalty on device and transfers only the
+        sampled int64 ids back to the host.
+        """
+        vocab_size = int(logits.shape[-1])
+        states_map = getattr(self, "_request_host_codec_states", None)
+        if states_map is None:
+            states_map = {}
+            self._request_host_codec_states = states_map
+
+        row_entries: list[tuple[int, dict[str, Any], tuple[int, ...], int, tuple[int, ...], bool, int]] = []
+        temps: list[float] = []
+        pen_rows: list[list[tuple[int, float]]] = []
+        eos_mask_entries: list[tuple[int, tuple[int, ...]]] = []
+        has_penalty = False
+        has_stochastic = False
+
+        validated: list[
+            tuple[
+                int,
+                int,
+                str,
+                dict[str, Any],
+                tuple[Any, ...],
+                int,
+                int,
+                int,
+                bool,
+            ]
+        ] = []
+        for p_idx, (index, request_id, state) in enumerate(projection_meta):
+            existing = states_map.get(request_id)
+            params = existing.get("params") if isinstance(existing, dict) else None
+            if params is None:
+                eos_token_id = int(self._codec_eos_id)
+                min_tokens_stop_ids = _codec_stop_ids(state)
+                stop_ids = tuple(dict.fromkeys((eos_token_id, *min_tokens_stop_ids)))
+                temperature = _codec_float_param(state, "codec_temperature", self._codec_temperature)
+                top_k = _codec_int_param(state, "codec_top_k", self._codec_top_k)
+                top_p = _codec_float_param(state, "codec_top_p", self._codec_top_p)
+                min_p = _codec_float_param(state, "codec_min_p", 0.0)
+                repetition_penalty = _codec_float_param(
+                    state, "codec_repetition_penalty", self._codec_repetition_penalty
+                )
+                frequency_penalty = _codec_float_param(state, "codec_frequency_penalty", 0.0)
+                presence_penalty = _codec_float_param(state, "codec_presence_penalty", 0.0)
+                ignore_eos = _codec_bool_param(state, "codec_ignore_eos", False)
+                params = (
+                    stop_ids,
+                    eos_token_id,
+                    min_tokens_stop_ids,
+                    temperature,
+                    top_k,
+                    top_p,
+                    min_p,
+                    repetition_penalty,
+                    frequency_penalty,
+                    presence_penalty,
+                    ignore_eos,
+                )
+            (
+                stop_ids,
+                eos_token_id,
+                min_tokens_stop_ids,
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty,
+                frequency_penalty,
+                presence_penalty,
+                ignore_eos,
+            ) = params
+            if (
+                (0 < top_k < vocab_size)
+                or (0.0 < float(top_p) < 1.0)
+                or min_p > 0.0
+                or frequency_penalty
+                or presence_penalty
+            ):
+                return None
+
+            step = _codec_int_param(state, "step", 0)
+            min_tokens = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
+            max_tokens = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
+            drain = int(state.get("turn_end_drain") or _DRAIN_NONE)
+            eos_window_masked = drain == _DRAIN_BOUNDARY_MASK and _turn_end_boundary_eos_masked(step)
+            if drain == _DRAIN_UNTIL_SILENT:
+                confirmed = getattr(self, "_request_codec_history", {}).get(request_id) or []
+                silent_run, quiet_run = _trailing_code_runs(
+                    step, confirmed[-step:] if step > 0 else [], self.silent_codec_ids, self.quiet_codec_ids
+                )
+                if quiet_run >= _TURN_END_QUIET_STOP_FRAMES:
+                    return None
+                eos_window_masked = silent_run < _TURN_END_SILENT_FRAMES
+            validated.append((p_idx, index, request_id, state, params, step, min_tokens, max_tokens, eos_window_masked))
+
+        for p_idx, index, request_id, state, params, step, min_tokens, max_tokens, eos_window_masked in validated:
+            hstate = states_map.get(request_id)
+            if hstate is None:
+                seed = _codec_int_param(state, "codec_seed", getattr(self, "_codec_seed", 42))
+                codes = state.get("codes")
+                if not isinstance(codes, torch.Tensor):
+                    codes = (infos[index].get("audio_codes", {}) or {}).get("accumulated")
+                window: list[int] = []
+                if isinstance(codes, torch.Tensor) and codes.numel() > 0:
+                    window = [int(t) for t in codes.detach().to(torch.long).reshape(-1).cpu().tolist()]
+                    window = window[-HISTORY_WINDOW:]
+                hstate = {
+                    "history": window,
+                    "step": int(step),
+                    "finished": False,
+                    "bins": {},
+                    "generator": random.Random(int(seed)),
+                    "condition_seq": state.get("host_condition_seq"),
+                    "params": params,
+                }
+                states_map[request_id] = hstate
+            elif hstate.get("params") is None:
+                hstate["params"] = params
+            (
+                stop_ids,
+                eos_token_id,
+                min_tokens_stop_ids,
+                temperature,
+                _top_k,
+                _top_p,
+                _min_p,
+                repetition_penalty,
+                _frequency_penalty,
+                _presence_penalty,
+                ignore_eos,
+            ) = params
+            if eos_window_masked or step < int(min_tokens):
+                eos_mask_entries.append((p_idx, stop_ids))
+
+            hstate["step"] = int(step)
+            hist = hstate["history"]
+            row_pen: list[tuple[int, float]] = []
+            if repetition_penalty != 1.0 and hist:
+                counts: dict[int, int] = {}
+                for tid in hist:
+                    counts[tid] = counts.get(tid, 0) + 1
+                row_pen = [(tid, float(repetition_penalty**cnt)) for tid, cnt in counts.items()]
+                has_penalty = True
+            pen_rows.append(row_pen)
+            temps.append(float(temperature))
+            if temperature > 0.0:
+                has_stochastic = True
+            row_entries.append((index, hstate, stop_ids, eos_token_id, min_tokens_stop_ids, ignore_eos, max_tokens))
+
+        if not getattr(self, "_npu_batch_codec_sample_logged", False):
+            self._npu_batch_codec_sample_logged = True
+            logger.info("[npu-batch-sample] batched NPU Gumbel-max codec sampling armed")
+
+        device = logits.device
+        num_rows = len(row_entries)
+        if eos_mask_entries:
+            mask_r: list[int] = []
+            mask_c: list[int] = []
+            for p_idx, stop_ids in eos_mask_entries:
+                for sid in stop_ids:
+                    if 0 <= sid < vocab_size:
+                        mask_r.append(p_idx)
+                        mask_c.append(sid)
+            if mask_r:
+                r_t = torch.tensor(mask_r, dtype=torch.long, device=device)
+                c_t = torch.tensor(mask_c, dtype=torch.long, device=device)
+                logits[r_t, c_t] = float("-inf")
+
+        if has_penalty:
+            max_w = max(len(r) for r in pen_rows)
+            ids_grid: list[list[int]] = []
+            alpha_grid: list[list[float]] = []
+            inv_alpha_grid: list[list[float]] = []
+            for row_pen in pen_rows:
+                if row_pen:
+                    pad_tid, pad_alpha = row_pen[0]
+                    pad_inv = 1.0 / pad_alpha
+                    tids = [t for t, _ in row_pen]
+                    alphas = [a for _, a in row_pen]
+                    invs = [1.0 / a for a in alphas]
+                    rem = max_w - len(row_pen)
+                    if rem:
+                        tids.extend([pad_tid] * rem)
+                        alphas.extend([pad_alpha] * rem)
+                        invs.extend([pad_inv] * rem)
+                else:
+                    tids = [0] * max_w
+                    alphas = [1.0] * max_w
+                    invs = [1.0] * max_w
+                ids_grid.append(tids)
+                alpha_grid.append(alphas)
+                inv_alpha_grid.append(invs)
+            pen_ids = torch.tensor(ids_grid, dtype=torch.long, device=device)
+            pen_alphas = torch.tensor(alpha_grid, dtype=logits.dtype, device=device)
+            pen_invs = torch.tensor(inv_alpha_grid, dtype=logits.dtype, device=device)
+            vals = logits.gather(1, pen_ids)
+            penalized = torch.where(vals >= 0, vals * pen_invs, vals * pen_alphas)
+            logits.scatter_(1, pen_ids, penalized)
+
+        if has_stochastic:
+            gen = getattr(self, "_npu_batch_codec_generator", None)
+            if gen is None:
+                gen = torch.Generator(device=device)
+                gen.manual_seed(int(getattr(self, "_codec_seed", 42)))
+                self._npu_batch_codec_generator = gen
+            if all(t == temps[0] and t > 0.0 for t in temps):
+                logits.mul_(1.0 / temps[0])
+                exp_noise = torch.empty_like(logits).exponential_(1.0, generator=gen)
+                logits.sub_(torch.log(exp_noise.clamp_min_(1e-12)))
+            else:
+                safe_temps = torch.tensor(
+                    [t if t > 0.0 else 1.0 for t in temps], dtype=logits.dtype, device=device
+                ).unsqueeze(1)
+                stoch_mask = torch.tensor(
+                    [1.0 if t > 0.0 else 0.0 for t in temps], dtype=logits.dtype, device=device
+                ).unsqueeze(1)
+                logits.div_(safe_temps)
+                exp_noise = torch.empty_like(logits).exponential_(1.0, generator=gen)
+                logits.sub_(torch.log(exp_noise.clamp_min_(1e-12)) * stoch_mask)
+
+        sampled_dev = logits.argmax(dim=-1)
+        sampled_ids = sampled_dev.cpu().tolist()
+
+        results: dict[int, tuple[int, bool, bool, torch.Tensor]] = {}
+        for p_idx in range(num_rows):
+            index, hstate, _stop_ids, eos_token_id, min_tokens_stop_ids, ignore_eos, max_tokens = row_entries[p_idx]
+            sampled_id = int(sampled_ids[p_idx])
+            is_eos = (not ignore_eos) and sampled_id == eos_token_id
+            is_stop = any(sampled_id == int(token_id) for token_id in min_tokens_stop_ids)
+            active = not hstate["finished"]
+            next_step = hstate["step"] + 1 if active else hstate["step"]
+            reached_limit = active and next_step >= int(max_tokens)
+            finished = hstate["finished"] or is_eos or is_stop or reached_limit
+            emit = active and not is_eos and not is_stop and not reached_limit
+            hstate["step"] = next_step
+            hstate["finished"] = finished
+            if emit:
+                hist = hstate["history"]
+                hist.append(sampled_id)
+                if len(hist) > HISTORY_WINDOW:
+                    del hist[: len(hist) - HISTORY_WINDOW]
+            results[index] = (sampled_id, finished, emit, sampled_dev.narrow(0, p_idx, 1).reshape(()))
+        return results
 
     def _sample_audio_code_host(
         self,

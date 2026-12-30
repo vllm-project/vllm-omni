@@ -40,6 +40,8 @@ class UnitGraphs:
         self._stream = None
         self._pool = None
         self._capture_disabled = False
+        self._npu = None
+        self._npu_captured: set[Hashable] = set()
 
     def run_with_upload(
         self, key: Hashable, fn: Callable[..., Tensors], device: torch.device, host: torch.Tensor, *args: torch.Tensor
@@ -58,6 +60,46 @@ class UnitGraphs:
         return self.run(key, fn, host.to(device, non_blocking=True), *args)
 
     def run(self, key: Hashable, fn: Callable[..., Tensors], *args: torch.Tensor) -> Tensors:
+        if args and all(x.device.type == "npu" for x in args):
+            if (
+                self._capture_disabled
+                or len({x.device for x in args}) != 1
+                or not hasattr(torch.npu, "graph_pool_handle")
+                or torch.npu.is_current_stream_capturing()
+            ):
+                return fn(*args)
+            from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import NPUEncoderGraphRunners
+            from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+            if not NPUExactGraphRunner.is_supported():
+                self._capture_disabled = True
+                return fn(*args)
+            if self._npu is None:
+                self._npu = NPUEncoderGraphRunners(
+                    max_graphs=self.limit,
+                    component_name="MiniCPM-o 5.5 " + self.name,
+                    disable_config_hint="disable the matching duplex encoder graph",
+                )
+            device = args[0].device
+            npu_key = (device, torch.npu.current_stream(device).npu_stream)
+            signature = (key, tuple((x.shape, x.dtype, x.device) for x in args))
+            if signature not in self._npu_captured:
+                if len(self._seen) >= 256:
+                    self._seen.clear()
+                self._seen[signature] += 1
+                if self._seen[signature] < 3:
+                    return fn(*args)
+            runner = self._npu.get(npu_key)
+            if runner is None:
+                return fn(*args)
+            try:
+                out = runner.run(self.name, args, (key,), fn)
+            except RuntimeError as exc:
+                self._capture_disabled = True
+                logger.warning("Disabling %s NPU graph capture after failure: %s", self.name, exc)
+                return fn(*args)
+            self._npu_captured.add(signature)
+            return out
         if not args or any(not x.is_cuda for x in args) or torch.cuda.is_current_stream_capturing():
             return fn(*args)
         signature = (key, tuple((x.shape, x.dtype, x.device) for x in args))

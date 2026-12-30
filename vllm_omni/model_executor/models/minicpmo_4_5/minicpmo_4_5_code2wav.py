@@ -468,6 +468,8 @@ class MiniCPMO45Code2Wav(nn.Module):
             "hift_graph_continuation_frames": list(extra.get("hift_graph_continuation_frames") or ()),
             "hift_graph_exact_batch_sizes": list(extra.get("hift_graph_exact_batch_sizes") or (1,)),
         }
+        if "hift_graph_width_bucket" in extra:
+            self._connector_config["hift_graph_width_bucket"] = int(extra["hift_graph_width_bucket"])
         if "flow_cache_suffix_frames" in extra:
             self._connector_config["flow_cache_suffix_frames"] = extra["flow_cache_suffix_frames"]
         if self._connector_config["codec_chunk_frames"] <= 0 or self._connector_config["codec_left_context_frames"] < 0:
@@ -508,7 +510,10 @@ class MiniCPMO45Code2Wav(nn.Module):
             raise ValueError("code2wav_encoder_padded_flow_history must be zero or a positive even number")
         self._chunk_encoder_graph_config = {
             "padded_flow_history": padded_history,
-            "padded_flow_continuations": os.getenv("VLLM_OMNI_REPLICA_ID", "0") == "0"
+            "padded_flow_continuations": (
+                os.getenv("VLLM_OMNI_REPLICA_ID", "0") == "0"
+                or not read_bool_flag(extra, "secondary_vocoder_tight_memory", False)
+            )
             and read_bool_flag(extra, "code2wav_encoder_padded_flow_continuations", False),
             "enabled": read_bool_flag(extra, "enable_code2wav_encoder_graph", False),
             "max_graphs": int(extra.get("code2wav_encoder_max_graphs", 8)),
@@ -712,7 +717,9 @@ class MiniCPMO45Code2Wav(nn.Module):
             ) as handle:
                 temporary_path = Path(handle.name)
             try:
-                if isinstance(getattr(self, "backend", None), BatchedToken2Wav) and self.backend.speech_window.is_cuda:
+                if isinstance(
+                    getattr(self, "backend", None), BatchedToken2Wav
+                ) and self.backend.speech_window.device.type in {"cuda", "npu"}:
                     from vllm_omni.utils.audio import float32_to_pcm16_bytes
                     from vllm_omni.utils.pcm_wave import mono_pcm16_header
 
@@ -1188,7 +1195,25 @@ class MiniCPMO45Code2Wav(nn.Module):
             )
             if len(groups) != 1:
                 raise _batch_error("npu_cross_reference_shape_mismatch")
-            return self.backend.decode_ragged_batch(tokens, features, states, last_chunks=last_chunks)
+            wrapper = self.backend._whole_euler_graph_wrapper
+            if wrapper is not None and len(items) > (wrapper.max_graph_batch or 0) > 0:
+                audios, next_states = [], []
+                for start in range(0, len(items), wrapper.max_graph_batch):
+                    end = start + wrapper.max_graph_batch
+                    selected_features = features[start:end] if isinstance(features, list) else features
+                    chunk, new_states = self.backend.decode_ragged_batch(
+                        tokens[start:end],
+                        selected_features,
+                        states[start:end],
+                        last_chunks=last_chunks[start:end],
+                        discard_final=True,
+                    )
+                    audios.extend(chunk)
+                    next_states.extend(new_states)
+                return audios, next_states
+            return self.backend.decode_ragged_batch(
+                tokens, features, states, last_chunks=last_chunks, discard_final=True
+            )
         if (
             ragged
             or (isinstance(features, list) and self.backend._whole_euler_ragged_active())
@@ -1685,13 +1710,13 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._states[request_id] = state
 
         def metadata(values, dtype):
-            if ids.is_cuda and len(items) > 1:
+            if ids.device.type in {"cuda", "npu"} and len(items) > 1:
                 return torch.tensor(values, dtype=dtype, device="cpu")
             return [torch.tensor(value, dtype=dtype) for value in values]
 
         rates = (
             sample_rate.repeat(len(outputs))
-            if ids.is_cuda and len(items) > 1
+            if ids.device.type in {"cuda", "npu"} and len(items) > 1
             else [sample_rate.clone() for _ in outputs]
         )
         return OmniOutput(
@@ -2101,11 +2126,14 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._setup_cache_size,
                 os.getenv("VLLM_OMNI_REPLICA_ID", "0"),
             )
-        if current_omni_platform.is_cuda() and read_bool_flag(extra, "hift_cuda_fp16_convolutions", False):
+        if (current_omni_platform.is_cuda() or current_omni_platform.is_npu()) and read_bool_flag(
+            extra, "hift_cuda_fp16_convolutions", False
+        ):
             token2wav.hift.enable_cuda_fp16_convolutions(
-                channels_last_resblocks=read_bool_flag(extra, "hift_cuda_channels_last_resblocks", False)
+                channels_last_resblocks=current_omni_platform.is_cuda()
+                and read_bool_flag(extra, "hift_cuda_channels_last_resblocks", False)
             )
-            logger.info("MiniCPM-o HiFT CUDA convolutions use FP16 with FP32 excitation and spectral synthesis")
+            logger.info("MiniCPM-o HiFT convolutions use FP16 with FP32 excitation and spectral synthesis")
         self.backend = BatchedToken2Wav(
             token2wav,
             trt_stepper=trt_stepper,

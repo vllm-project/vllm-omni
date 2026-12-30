@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Inference-only MiniCPM DiT projections and attention on Ascend."""
 
+import math
 from typing import cast
 
 import torch
@@ -239,7 +240,7 @@ def _causal_conv(conv: nn.Conv1d, history: torch.Tensor, frames: int) -> torch.T
 
 def _frames_major_cache(cnn_cache, width: int):
     """All blocks' ``(N, C, W)`` caches as one contiguous ``(depth, N, W, C)`` tensor: one transpose per body."""
-    if width <= 0:
+    if cnn_cache is None or width <= 0:
         return None
     if not isinstance(cnn_cache, torch.Tensor):
         caches = list(cnn_cache)
@@ -262,7 +263,184 @@ def _attach_history(old: torch.Tensor | None, current: torch.Tensor, width: int)
     return torch.cat((old, current), dim=1)
 
 
-def attention_npu(attn, hidden, att_cache, attn_mask, kv, slots=None):
+def _can_use_a5_fia(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+) -> bool:
+    """Whether Ascend 950 (A5) FP16/BF16 FIA can execute this BNSD DiT attention."""
+    if (
+        query.device.type != "npu"
+        or query.dtype not in {torch.float16, torch.bfloat16}
+        or keys.dtype != query.dtype
+        or values.dtype != query.dtype
+        or query.ndim != 4
+        or keys.ndim != 4
+        or values.ndim != 4
+        or (attn_mask is not None and attn_mask.dtype != torch.bool)
+    ):
+        return False
+    from vllm_omni.platforms.npu import is_a5
+
+    return is_a5()
+
+
+def _a5_fia_contiguous_kv(
+    keys: torch.Tensor,
+    values: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Return contiguous ``(keys, values, full_kv_len)`` for A5 FIA.
+
+    ``WholeEulerExecutionArena`` slices ``storage[..., :2*B, :, :K, :]`` along
+    the sequence axis of a wider contiguous arena ``(B, H, full_cap, D)``.
+    Re-viewing back to ``full_cap`` along axis 2 is zero-copy and contiguous,
+    and ``actual_seq_lengths_kv=[K] * B`` restricts FIA to the live prefix.
+    """
+    if keys.is_contiguous() and values.is_contiguous():
+        return keys, values, int(keys.shape[2])
+    bsz, heads, live_k, head_dim = keys.shape
+    full_k = int(keys.stride(1)) // head_dim if head_dim > 0 else 0
+    expected_stride = (heads * full_k * head_dim, full_k * head_dim, head_dim, 1)
+    if (
+        full_k >= live_k
+        and keys.shape == values.shape
+        and keys.stride() == expected_stride
+        and values.stride() == expected_stride
+    ):
+        needed_elems = bsz * heads * full_k * head_dim
+        k_total = keys.untyped_storage().size() // keys.element_size()
+        v_total = values.untyped_storage().size() // values.element_size()
+        if keys.storage_offset() + needed_elems <= k_total and values.storage_offset() + needed_elems <= v_total:
+            return (
+                keys.as_strided((bsz, heads, full_k, head_dim), expected_stride),
+                values.as_strided((bsz, heads, full_k, head_dim), expected_stride),
+                full_k,
+            )
+    return keys.contiguous(), values.contiguous(), live_k
+
+
+def _build_a5_fia_mask(
+    attn_mask: torch.Tensor | None,
+    *,
+    batch: int,
+    q_len: int,
+    live_k: int,
+    full_k: int,
+) -> torch.Tensor | None:
+    """Invert a PyTorch keep-mask to FIA's True=masked-out contiguous BNSD bool mask."""
+    if attn_mask is None:
+        return None
+    mask = _expand_attn_mask_for_npu(attn_mask, q_len, live_k)
+    if mask is None:
+        return None
+    if int(mask.shape[-1]) < live_k:
+        tail_shape = (*mask.shape[:-1], live_k - int(mask.shape[-1]))
+        mask = torch.cat([mask, torch.zeros(tail_shape, dtype=mask.dtype, device=mask.device)], dim=-1)
+    inv = ~mask
+    if int(inv.shape[0]) == 1 and batch > 1:
+        inv = inv.expand(batch, -1, -1, -1)
+    if full_k > live_k:
+        inv = F.pad(inv, (0, full_k - live_k), value=True)
+    return inv.contiguous()
+
+
+def _sdpa_npu(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    values: torch.Tensor,
+    mask: torch.Tensor | None,
+    *,
+    fia_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute DiT SDPA using A5 FIA when eligible, else standard PyTorch SDPA."""
+    if _can_use_a5_fia(query, keys, values, mask):
+        import torch_npu
+
+        q = query if query.is_contiguous() else query.contiguous()
+        keys_c, values_c, full_k = _a5_fia_contiguous_kv(keys, values)
+        bsz, heads, q_len, head_dim = q.shape
+        live_k = int(keys.shape[2])
+        atten_mask = fia_mask
+        if atten_mask is None and mask is not None:
+            atten_mask = _build_a5_fia_mask(mask, batch=int(bsz), q_len=int(q_len), live_k=live_k, full_k=full_k)
+        kwargs: dict[str, object] = {
+            "num_heads": int(heads),
+            "input_layout": "BNSD",
+            "scale": 1.0 / math.sqrt(int(head_dim)),
+            "sparse_mode": 0,
+        }
+        if atten_mask is not None:
+            kwargs["atten_mask"] = atten_mask
+        if full_k > live_k:
+            kwargs["actual_seq_lengths_kv"] = [live_k] * int(bsz)
+        out, _ = torch_npu.npu_fused_infer_attention_score(q, keys_c, values_c, **kwargs)
+        return out
+    return F.scaled_dot_product_attention(query, keys, values, attn_mask=mask)
+
+
+def _packed_qkv_linear(attn: nn.Module, hidden: torch.Tensor) -> torch.Tensor:
+    """Project QKV with one packed GEMM when frozen projections match."""
+    batch, frames, _ = hidden.shape
+    if supports_packed_qkv(attn):
+        weight, bias = packed_qkv(attn)
+        return F.linear(hidden.reshape(batch * frames, -1), weight, bias).view(batch, frames, -1)
+    return torch.cat([attn.to_q(hidden), attn.to_k(hidden), attn.to_v(hidden)], dim=-1)
+
+
+def _conv_mlp_block_npu(
+    block: nn.Module,
+    x: torch.Tensor,
+    x_att: torch.Tensor,
+    mod: torch.Tensor,
+    next_mod: torch.Tensor,
+    next_eps: float,
+    old_block: torch.Tensor | None,
+    frames: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """Run one fused DiT block's residual Conv + MLP + AddLayerNorm body on NPU."""
+    conv_layers = block.conv.block
+    conv1, conv_norm, conv2 = conv_layers[1], conv_layers[3], conv_layers[6]
+    block_width = int(conv1.kernel_size[0]) - 1
+    in_ch = conv1.in_channels
+    old1 = None if old_block is None else old_block[..., :in_ch].to(x.dtype)
+    old2 = None if old_block is None else old_block[..., in_ch:].to(x.dtype)
+    if x_att.dtype != x.dtype:
+        x_att = x_att.to(x.dtype)
+    x, conv_in = _add_layer_norm(x, x_att, mod[_SCALE_CONV], mod[_SHIFT_CONV], block.norm3.eps, gate=mod[_GATE_MSA])
+    history = _attach_history(old1, conv_in, block_width)
+    conv_hidden = _causal_conv(conv1, history, frames)
+    if conv_hidden.dtype != x.dtype:
+        conv_hidden = conv_hidden.to(x.dtype)
+    conv_weight, conv_bias = _norm_affine(conv_norm, conv_hidden)
+    if conv_weight.dtype != conv_hidden.dtype:
+        conv_weight = conv_weight.to(conv_hidden.dtype)
+        conv_bias = conv_bias.to(conv_hidden.dtype)
+    conv_hidden = F.mish(
+        F.layer_norm(conv_hidden, (int(conv_hidden.shape[-1]),), conv_weight, conv_bias, conv_norm.eps)
+    )
+    if conv_hidden.dtype != x.dtype:
+        conv_hidden = conv_hidden.to(x.dtype)
+    history2 = _attach_history(old2, conv_hidden, block_width)
+    conv2_out = _causal_conv(conv2, history2, frames)
+    if conv2_out.dtype != x.dtype:
+        conv2_out = conv2_out.to(x.dtype)
+    x, mlp_in = _add_layer_norm(x, conv2_out, mod[_SCALE_MLP], mod[_SHIFT_MLP], block.norm2.eps, gate=mod[_GATE_CONV])
+    mlp_out = _mlp(block.mlp, mlp_in)
+    if mlp_out.dtype != x.dtype:
+        mlp_out = mlp_out.to(x.dtype)
+    x, hidden = _add_layer_norm(
+        x,
+        mlp_out,
+        next_mod[_SCALE_MSA],
+        next_mod[_SHIFT_MSA],
+        next_eps,
+        gate=mod[_GATE_MLP],
+    )
+    return x, hidden, history, history2, block_width, in_ch
+
+
+def attention_npu(attn, hidden, att_cache, attn_mask, kv, slots=None, *, fia_mask: torch.Tensor | None = None):
     """Packed-QKV attention over a split ``(2, N, H, capacity, D)`` K/V cache.
 
     ``kv``/``att_cache`` keep K and V in separate leading halves, so attention
@@ -273,11 +451,7 @@ def attention_npu(attn, hidden, att_cache, attn_mask, kv, slots=None):
     if slots is not None:
         raise RuntimeError("MiniCPM NPU fused body does not support the CFM attention slot pool")
     batch, frames, _ = hidden.shape
-    if supports_packed_qkv(attn):
-        weight, bias = packed_qkv(attn)
-        qkv = F.linear(hidden.reshape(batch * frames, -1), weight, bias).view(batch, frames, -1)
-    else:
-        qkv = torch.cat([attn.to_q(hidden), attn.to_k(hidden), attn.to_v(hidden)], dim=-1)
+    qkv = _packed_qkv_linear(attn, hidden)
     keys, values = kv[0], kv[1]
     capacity = int(keys.shape[-2])
     cached = 0 if att_cache is None else int(att_cache.shape[-2])
@@ -306,21 +480,24 @@ def attention_npu(attn, hidden, att_cache, attn_mask, kv, slots=None):
         q_norm=attn.q_norm,
         k_norm=attn.k_norm,
     )
-    mask = _expand_attn_mask_for_npu(attn_mask, frames, capacity)
-    if mask is not None and int(mask.shape[-1]) != capacity:
-        tail = capacity - int(mask.shape[-1])
-        tail_shape = (*mask.shape[:-1], tail)
-        filler = (
-            torch.full(tail_shape, -float("inf"), dtype=mask.dtype, device=mask.device)
-            if mask.dtype.is_floating_point
-            else torch.zeros(tail_shape, dtype=mask.dtype, device=mask.device)
-        )
-        mask = torch.cat([mask, filler], dim=-1)
-    if mask is not None and int(mask.shape[-1]) != capacity:
-        raise ValueError(
-            f"NPU fused attention mask/cache mismatch: mask has {mask.shape[-1]} keys, cache has {capacity}"
-        )
-    out = F.scaled_dot_product_attention(query, keys, values, attn_mask=mask)
+    if fia_mask is not None and _can_use_a5_fia(query, keys, values, attn_mask):
+        out = _sdpa_npu(query, keys, values, attn_mask, fia_mask=fia_mask)
+    else:
+        mask = _expand_attn_mask_for_npu(attn_mask, frames, capacity)
+        if mask is not None and int(mask.shape[-1]) != capacity:
+            tail = capacity - int(mask.shape[-1])
+            tail_shape = (*mask.shape[:-1], tail)
+            filler = (
+                torch.full(tail_shape, -float("inf"), dtype=mask.dtype, device=mask.device)
+                if mask.dtype.is_floating_point
+                else torch.zeros(tail_shape, dtype=mask.dtype, device=mask.device)
+            )
+            mask = torch.cat([mask, filler], dim=-1)
+        if mask is not None and int(mask.shape[-1]) != capacity:
+            raise ValueError(
+                f"NPU fused attention mask/cache mismatch: mask has {mask.shape[-1]} keys, cache has {capacity}"
+            )
+        out = _sdpa_npu(query, keys, values, mask)
     out = out.transpose(1, 2).reshape(batch * frames, -1)
     return F.linear(out, attn.proj.weight, attn.proj.bias).view(batch, frames, -1)
 
@@ -385,42 +562,43 @@ def blocks_forward_chunk_fused_npu(
 
     first = modulation[0]
     hidden = F.layer_norm(x, (channels,), first[_SCALE_MSA], first[_SHIFT_MSA], blocks[0].norm1.eps)
+    shared_fia_mask: torch.Tensor | None = None
+    if (
+        attn_mask is not None
+        and x.dtype == att_cache_buffer[0][0].dtype
+        and _can_use_a5_fia(att_cache_buffer[0][0], att_cache_buffer[0][0], att_cache_buffer[0][1], attn_mask)
+    ):
+        kv0_k, kv0_v = att_cache_buffer[0][0], att_cache_buffer[0][1]
+        _, _, full_k = _a5_fia_contiguous_kv(kv0_k, kv0_v)
+        shared_fia_mask = _build_a5_fia_mask(
+            attn_mask,
+            batch=rows,
+            q_len=frames,
+            live_k=int(kv0_k.shape[-2]),
+            full_k=full_k,
+        )
     for block_index, block in enumerate(blocks):
         mod = modulation[block_index]
-        x_att = attention_npu(block.attn, hidden, att_cache[block_index], attn_mask, att_cache_buffer[block_index])
+        x_att = attention_npu(
+            block.attn,
+            hidden,
+            att_cache[block_index],
+            attn_mask,
+            att_cache_buffer[block_index],
+            fia_mask=shared_fia_mask,
+        )
 
-        # CausalConvBlock: [conv1, LayerNorm, Mish, conv2] over (N, W + T, C) histories.
-        conv_layers = block.conv.block
-        conv1, conv_norm, conv2 = conv_layers[1], conv_layers[3], conv_layers[6]
-        block_width = int(conv1.kernel_size[0]) - 1
-        old1 = None if old is None else old[block_index][..., : conv1.in_channels]
-        old2 = None if old is None else old[block_index][..., conv1.in_channels :]
-        x, conv_in = _add_layer_norm(x, x_att, mod[_SCALE_CONV], mod[_SHIFT_CONV], block.norm3.eps, gate=mod[_GATE_MSA])
-        history = _attach_history(old1, conv_in, block_width)
-        conv_hidden = _causal_conv(conv1, history, frames)
-        conv_weight, conv_bias = _norm_affine(conv_norm, conv_hidden)
-        conv_hidden = F.mish(
-            F.layer_norm(conv_hidden, (int(conv_hidden.shape[-1]),), conv_weight, conv_bias, conv_norm.eps)
-        )
-        history2 = _attach_history(old2, conv_hidden, block_width)
-        x, mlp_in = _add_layer_norm(
-            x,
-            _causal_conv(conv2, history2, frames),
-            mod[_SCALE_MLP],
-            mod[_SHIFT_MLP],
-            block.norm2.eps,
-            gate=mod[_GATE_CONV],
-        )
-        mlp_out = _mlp(block.mlp, mlp_in)
-        # Table row ``depth`` holds the final layer's shift and 1 + scale where a block keeps its MSA pair.
         last = block_index + 1 == depth
-        x, hidden = _add_layer_norm(
+        next_eps = estimator.final_layer.norm_final.eps if last else blocks[block_index + 1].norm1.eps
+        x, hidden, history, history2, block_width, in_ch = _conv_mlp_block_npu(
+            block,
             x,
-            mlp_out,
-            modulation[block_index + 1][_SCALE_MSA],
-            modulation[block_index + 1][_SHIFT_MSA],
-            estimator.final_layer.norm_final.eps if last else blocks[block_index + 1].norm1.eps,
-            gate=mod[_GATE_MLP],
+            x_att,
+            mod,
+            modulation[block_index + 1],
+            next_eps,
+            None if old is None else old[block_index],
+            frames,
         )
 
         if staged:
@@ -430,11 +608,108 @@ def blocks_forward_chunk_fused_npu(
             if block_width not in cache_index:
                 cache_index[block_width] = causal_cache_index(lengths, block_width)
             cnn_out = cnn_cache_buffer[block_index]
-            cnn_out[:, : conv1.in_channels].copy_(gather_causal_cache(history, cache_index[block_width]))
-            cnn_out[:, conv1.in_channels :].copy_(gather_causal_cache(history2, cache_index[block_width]))
+            cnn_out[:, :in_ch].copy_(gather_causal_cache(history, cache_index[block_width]))
+            cnn_out[:, in_ch:].copy_(gather_causal_cache(history2, cache_index[block_width]))
 
     if staged:
         cnn_cache_buffer.unflatten(2, (2, split)).copy_(
             staging.view(depth, 2, rows, width, split).permute(0, 2, 1, 4, 3)
         )
+    return estimator.final_layer.linear(hidden).transpose(1, 2)
+
+
+def blocks_forward_chunk_causal_npu(
+    estimator: nn.Module,
+    x: torch.Tensor,
+    t: torch.Tensor,
+    mask: torch.Tensor | None,
+    cnn_cache,
+    att_cache,
+    cnn_cache_buffer: torch.Tensor,
+    att_cache_buffer: torch.Tensor,
+) -> torch.Tensor:
+    """Fused Ascend DiT body for CosyVoice2's streaming ``blocks_forward_chunk``.
+
+    Matches ``cosyvoice2.flow.decoder_dit.DiT.blocks_forward_chunk`` with
+    packed-QKV GEMM, A5 FP16 FIA (when eligible), im2col conv GEMMs,
+    ``npu_add_layer_norm``, and frames-major CNN cache staging while keeping
+    CosyVoice2's packed ``[K | V]`` ``att_cache`` layout intact.
+    """
+    x = estimator.in_proj(x.transpose(1, 2))
+    rows, frames, channels = x.shape
+    modulation = dit_modulation(estimator, t[:1])
+    if modulation.dtype != x.dtype:
+        modulation = modulation.to(x.dtype)
+    blocks = estimator.blocks
+    depth = len(blocks)
+    conv1, conv2 = blocks[0].conv.block[1], blocks[0].conv.block[6]
+    width = int(conv1.kernel_size[0]) - 1
+    split = conv1.in_channels
+    old = _frames_major_cache(cnn_cache, width)
+    staged = (
+        width > 0
+        and isinstance(cnn_cache_buffer, torch.Tensor)
+        and conv1.in_channels == conv2.in_channels
+        and all(b.conv.block[1].kernel_size == b.conv.block[6].kernel_size == conv1.kernel_size for b in blocks)
+    )
+    if staged:
+        staging = x.new_empty((depth, 2, rows, width, split))
+
+    first = modulation[0]
+    hidden = F.layer_norm(x, (channels,), first[_SCALE_MSA], first[_SHIFT_MSA], blocks[0].norm1.eps)
+    if hidden.dtype != x.dtype:
+        hidden = hidden.to(x.dtype)
+    for block_index, block in enumerate(blocks):
+        mod = modulation[block_index]
+        attn = block.attn
+        qkv = _packed_qkv_linear(attn, hidden)
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = attn.q_norm(attn.to_heads(q))
+        k = attn.k_norm(attn.to_heads(k))
+        v = attn.to_heads(v)
+        if q.dtype != v.dtype:
+            q = q.to(v.dtype)
+        if k.dtype != v.dtype:
+            k = k.to(v.dtype)
+        block_att_cache = None if att_cache is None else att_cache[block_index]
+        if block_att_cache is not None:
+            k_old, v_old = block_att_cache.chunk(2, dim=-1)
+            if k_old.dtype != k.dtype:
+                k_old = k_old.to(k.dtype)
+                v_old = v_old.to(v.dtype)
+            k = torch.cat((k, k_old), dim=2)
+            v = torch.cat((v, v_old), dim=2)
+        kv_len = int(k.shape[2])
+        new_att = torch.cat((k, v), dim=-1)
+        att_cache_buffer[block_index][:, :, :kv_len, :].copy_(new_att)
+        expanded_mask = _expand_attn_mask_for_npu(mask, frames, kv_len) if mask is not None else None
+        out = _sdpa_npu(q, k, v, expanded_mask)
+        x_att = F.linear(
+            out.transpose(1, 2).reshape(rows * frames, -1),
+            attn.proj.weight,
+            attn.proj.bias,
+        ).view(rows, frames, -1)
+
+        last = block_index + 1 == depth
+        next_eps = estimator.final_layer.norm_final.eps if last else blocks[block_index + 1].norm1.eps
+        x, hidden, history, history2, block_width, in_ch = _conv_mlp_block_npu(
+            block,
+            x,
+            x_att,
+            mod,
+            modulation[block_index + 1],
+            next_eps,
+            None if old is None else old[block_index],
+            frames,
+        )
+        if staged:
+            staging[block_index, 0].copy_(history[:, -width:, :])
+            staging[block_index, 1].copy_(history2[:, -width:, :])
+        elif block_width > 0:
+            cnn_out = cnn_cache_buffer[block_index]
+            cnn_out[:, :in_ch].copy_(history[:, -block_width:, :].transpose(1, 2))
+            cnn_out[:, in_ch:].copy_(history2[:, -block_width:, :].transpose(1, 2))
+
+    if staged:
+        cnn_cache_buffer.unflatten(2, (2, split)).copy_(staging.permute(0, 2, 1, 4, 3))
     return estimator.final_layer.linear(hidden).transpose(1, 2)

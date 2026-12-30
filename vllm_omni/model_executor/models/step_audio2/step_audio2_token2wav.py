@@ -614,7 +614,32 @@ class StepAudio2Token2WavCore(nn.Module):
     # 200 wavs), so only the first ``_MAX_S3_GRAPHS`` frame counts seen get
     # captured and every later distinct length runs eager — the cap guards
     # against pathological callers capturing a graph per length.
-    _MAX_S3_GRAPHS = 2
+    _MAX_S3_GRAPHS = 16
+
+    @staticmethod
+    def _s3_encode_graphable(tok, mels: torch.Tensor, mels_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run S3 AudioEncoderV2 + quantizer without host-syncing ``lengths.max().item()``."""
+        enc = tok.encoder
+        if type(enc).__name__ != "AudioEncoderV2":
+            h, code_len = enc(mels, mels_lens)
+            return tok.quantizer.encode(h), code_len
+        from s3tokenizer.utils import make_non_pad_mask, mask_to_bias
+
+        x_len = mels_lens
+        mask = make_non_pad_mask(x_len, max_len=int(mels.size(2))).unsqueeze(1)
+        x = torch.nn.functional.gelu(enc.conv1(mels * mask))
+        x_len = (x_len + 2 - 1 * (3 - 1) - 1) // enc.stride + 1
+        mask = make_non_pad_mask(x_len, max_len=int(x.size(2))).unsqueeze(1)
+        x = torch.nn.functional.gelu(enc.conv2(x * mask))
+        x_len = (x_len + 2 - 1 * (3 - 1) - 1) // 2 + 1
+        mask = make_non_pad_mask(x_len, max_len=int(x.size(2))).unsqueeze(1)
+        x = x.permute(0, 2, 1)
+        freqs_cis = enc.freqs_cis
+        mask_pad = mask.transpose(1, 2)
+        mask = mask_to_bias(mask, x.dtype)
+        for block in enc.blocks:
+            x = block(x, mask.unsqueeze(1), mask_pad, freqs_cis[: x.size(1)])
+        return tok.quantizer.encode(x), x_len
 
     @torch.inference_mode()
     def _quantize_s3_graph(self, mels: torch.Tensor, mels_lens: torch.Tensor):
@@ -629,15 +654,16 @@ class StepAudio2Token2WavCore(nn.Module):
         if self._s3_cuda_graph is not None:
             return self._s3_cuda_graph(mels, mels_lens)
         tok = self.audio_tokenizer
+        orig_batch = int(mels.shape[0])
         frames = int(mels.shape[2])
+        graph_batch = (
+            1 << (orig_batch - 1).bit_length() if self.device.type == "npu" and 1 < orig_batch <= 8 else orig_batch
+        )
+        key: int | tuple[int, int] = frames if graph_batch == 1 else (graph_batch, frames)
         with self._s3_graph_lock:
-            entry = self._s3_graphs.get(frames)
+            entry = self._s3_graphs.get(key)
             if entry is None:
-                if (
-                    self.device.type != "npu"
-                    or frames in self._s3_failed
-                    or len(self._s3_graphs) >= self._MAX_S3_GRAPHS
-                ):
+                if self.device.type != "npu" or key in self._s3_failed or len(self._s3_graphs) >= self._MAX_S3_GRAPHS:
                     # Eager on freshly allocated tensors: no shared static
                     # buffers are touched, so no event chaining is needed
                     # (chaining here would re-serialize replicas for nothing).
@@ -662,16 +688,19 @@ class StepAudio2Token2WavCore(nn.Module):
                         enc.freqs_cis = enc.freqs_cis.to(self.device)
                     # The captured graph owns its inputs, so they cannot alias
                     # the caller's per-request tensors.
-                    static_mels = mels.clone()
-                    static_lens = mels_lens.clone()
+                    if graph_batch > orig_batch:
+                        pad = graph_batch - orig_batch
+                        static_mels = torch.cat((mels, mels[:1].expand(pad, -1, -1)), dim=0).contiguous()
+                        static_lens = torch.cat((mels_lens, mels_lens[:1].expand(pad)), dim=0).contiguous()
+                    else:
+                        static_mels = mels.clone()
+                        static_lens = mels_lens.clone()
                     for _ in range(2):
-                        h, code_len = enc(static_mels, static_lens)
-                        tok.quantizer.encode(h)
+                        self._s3_encode_graphable(tok, static_mels, static_lens)
                     torch.npu.synchronize()
                     graph = torch.npu.NPUGraph()
                     with torch.npu.graph(graph):
-                        h, code_len = enc(static_mels, static_lens)
-                        static_code = tok.quantizer.encode(h)
+                        static_code, code_len = self._s3_encode_graphable(tok, static_mels, static_lens)
                     torch.npu.synchronize()
                     entry = (graph, static_mels, static_lens, static_code, code_len)
                     # Captured kernels are recorded, not executed, so
@@ -684,23 +713,23 @@ class StepAudio2Token2WavCore(nn.Module):
                     # bucket registered, or later same-length requests
                     # would replay a broken graph instead of falling back.
                     graph.replay()
-                    code = static_code.clone()
-                    code_len = entry[4].clone()
-                    self._s3_graphs[frames] = entry
+                    code = static_code[:orig_batch].clone()
+                    code_len = entry[4][:orig_batch].clone()
+                    self._s3_graphs[key] = entry
                     self._s3_replay_calls += 1
                     self._s3_graph_done = stream.record_event() if stream is not None else None
                     logger.info(
-                        "S3 quantize graph captured for %d frames (replays so far: %d, eager calls: %d)",
-                        frames,
+                        "S3 quantize graph captured for %s frames (replays so far: %d, eager calls: %d)",
+                        key,
                         self._s3_replay_calls,
                         self._s3_eager_calls,
                     )
                     return code, code_len
                 except Exception as exc:  # noqa: BLE001
-                    self._s3_failed.add(frames)
+                    self._s3_failed.add(key)
                     logger.warning(
-                        "S3 quantize graph capture failed for %d frames (%s); falling back to eager for this bucket",
-                        frames,
+                        "S3 quantize graph capture failed for %s frames (%s); falling back to eager for this bucket",
+                        key,
                         exc,
                     )
                     h, code_len = tok.encoder(mels, mels_lens)
@@ -710,11 +739,14 @@ class StepAudio2Token2WavCore(nn.Module):
             if stream is not None and self._s3_graph_done is not None:
                 stream.wait_event(self._s3_graph_done)
             graph, static_mels, static_lens, static_code, static_len = entry
-            static_mels.copy_(mels)
-            static_lens.copy_(mels_lens)
+            static_mels[:orig_batch].copy_(mels)
+            static_lens[:orig_batch].copy_(mels_lens)
+            if graph_batch > orig_batch:
+                static_mels[orig_batch:].copy_(mels[:1])
+                static_lens[orig_batch:].copy_(mels_lens[:1])
             graph.replay()
-            code = static_code.clone()
-            code_len = static_len.clone()
+            code = static_code[:orig_batch].clone()
+            code_len = static_len[:orig_batch].clone()
             self._s3_graph_done = stream.record_event() if stream is not None else None
             self._s3_replay_calls += 1
             if self._s3_replay_calls in (1, 10, 100, 1000):

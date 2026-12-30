@@ -59,12 +59,12 @@ class CampplusTorch:
     # ``_MAX_GRAPH_BUCKETS`` frame counts seen get captured and every later
     # distinct length runs eager — the cap guards against pathological
     # callers capturing a graph per length.
-    _MAX_GRAPH_BUCKETS = 2
+    _MAX_GRAPH_BUCKETS = 16
 
     def __init__(self, model: CAMPPlus, device: str | torch.device):
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
-        self._graphs: dict[int, tuple] = {}
+        self._graphs: dict[int | tuple[int, int], tuple] = {}
         # ``get_campplus_torch`` caches this wrapper process-wide, so several
         # Token2Wav replicas share one instance. Their private streams all
         # write the same static inputs, and capture + replay is not atomic
@@ -72,7 +72,7 @@ class CampplusTorch:
         self._graph_lock = threading.Lock()
         # Frame counts whose capture already failed; retrying them on every
         # request both burns latency and can leave the stream half-captured.
-        self._graph_failed: set[int] = set()
+        self._graph_failed: set[int | tuple[int, int]] = set()
         # Replay/eager call counters, logged on capture and at milestones so
         # a benchmark log shows the realized replay rate per run.
         self._replay_calls = 0
@@ -93,20 +93,24 @@ class CampplusTorch:
             pinned.copy_(feat)
             feat = pinned.to(self.device, non_blocking=True)
         # Model weights are fp32; guard against any upstream bf16 activation.
-        batch = feat.unsqueeze(0).float()
-        # CAM++ is ~33ms eager on NPU while its output is input-length
-        # invariant (61..494 frames all ~31ms) — i.e. launch-bound. A captured
-        # graph replays in ~10.7ms with bit-identical output. Eager fallback
-        # off-NPU / on capture failure / bucket overflow. Capture and replay
-        # both run on the caller's current stream (the private CAM++ stream),
-        # so they stay aligned.
+        return self.encode_batch(feat.unsqueeze(0).float())
+
+    @torch.inference_mode()
+    def encode_batch(self, batch: torch.Tensor) -> torch.Tensor:
+        """Encode ``[B, T, 80]`` device-resident fbank features -> ``[B, 192]`` embeddings."""
+        batch = batch.float()
+        orig_batch = int(batch.shape[0])
         frames = int(batch.shape[1])
+        graph_batch = (
+            1 << (orig_batch - 1).bit_length() if self.device.type == "npu" and 1 < orig_batch <= 8 else orig_batch
+        )
+        key: int | tuple[int, int] = frames if graph_batch == 1 else (graph_batch, frames)
         with self._graph_lock:
-            entry = self._graphs.get(frames)
+            entry = self._graphs.get(key)
             if entry is None:
                 if (
                     self.device.type != "npu"
-                    or frames in self._graph_failed
+                    or key in self._graph_failed
                     or len(self._graphs) >= self._MAX_GRAPH_BUCKETS
                 ):
                     # Eager on freshly allocated tensors: no shared static
@@ -123,7 +127,12 @@ class CampplusTorch:
                 if stream is not None and self._graph_done is not None:
                     stream.wait_event(self._graph_done)
                 try:
-                    static_in = batch.clone()
+                    if graph_batch > orig_batch:
+                        static_in = torch.cat(
+                            (batch, batch[:1].expand(graph_batch - orig_batch, -1, -1)), dim=0
+                        ).contiguous()
+                    else:
+                        static_in = batch.clone()
                     for _ in range(2):
                         self.model(static_in)
                     torch.npu.synchronize()
@@ -142,22 +151,22 @@ class CampplusTorch:
                     # registered, or later same-length requests would
                     # replay a broken graph instead of falling back.
                     graph.replay()
-                    out = static_out.clone()
-                    self._graphs[frames] = entry
+                    out = static_out[:orig_batch].clone()
+                    self._graphs[key] = entry
                     self._replay_calls += 1
                     self._graph_done = stream.record_event() if stream is not None else None
                     logger.info(
-                        "CAM++ graph captured for %d frames (replays so far: %d, eager calls: %d)",
-                        frames,
+                        "CAM++ graph captured for %s frames (replays so far: %d, eager calls: %d)",
+                        key,
                         self._replay_calls,
                         self._eager_calls,
                     )
                     return out
                 except Exception as exc:  # noqa: BLE001
-                    self._graph_failed.add(frames)
+                    self._graph_failed.add(key)
                     logger.warning(
-                        "CAM++ graph capture failed for %d frames (%s); falling back to eager for this bucket",
-                        frames,
+                        "CAM++ graph capture failed for %s frames (%s); falling back to eager for this bucket",
+                        key,
                         exc,
                     )
                     return self.model(batch)
@@ -165,9 +174,11 @@ class CampplusTorch:
             if stream is not None and self._graph_done is not None:
                 stream.wait_event(self._graph_done)
             graph, static_in, static_out = entry
-            static_in.copy_(batch)
+            static_in[:orig_batch].copy_(batch)
+            if graph_batch > orig_batch:
+                static_in[orig_batch:].copy_(batch[:1])
             graph.replay()
-            out = static_out.clone()
+            out = static_out[:orig_batch].clone()
             self._graph_done = stream.record_event() if stream is not None else None
             self._replay_calls += 1
             if self._replay_calls in (1, 10, 100, 1000):

@@ -4153,23 +4153,36 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
                 and weight.dtype == torch.bfloat16
                 and self.apm.config._attn_implementation == "sdpa"
             )
-        return requested is not None or self.apm.conv1.weight.device.type in ("cuda", "cpu")
+        weight = self.apm.conv1.weight
+        if weight.device.type == "npu":
+            from vllm_omni.platforms.npu import is_a5
+
+            return requested is not None or is_a5(weight.device)
+        return requested is not None or weight.device.type in ("cuda", "cpu")
 
     def build_streaming_audio_graph_encoder(self, *, unit_frames: int) -> bool:
-        """Capture CUDA graphs of the streaming encoder's steady unit. Failures stay eager."""
+        """Capture CUDA/NPU graphs of the streaming encoder's steady unit. Failures stay eager."""
         self._duplex_audio_cuda_graph_encoder = None
         config = self.config
         enabled = bool(getattr(config, "duplex_audio_encoder_cuda_graph", True)) and not self._enforce_eager
         if not self.supports_streaming_audio_batch() or not enabled:
             return False
-        if self.apm.conv1.weight.device.type != "cuda":
+        device = self.apm.conv1.weight.device
+        if device.type == "npu":
+            from vllm_omni.platforms.npu import is_a5
+
+            if not is_a5(device):
+                logger.info("MiniCPM-o streaming audio encoder graph disabled on non-A5 NPU; staying eager")
+                return False
+        elif device.type != "cuda":
             logger.info("MiniCPM-o streaming audio encoder CUDA graph needs a CUDA device; staying eager")
             return False
         batch_sizes = getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes", None)
         max_sessions = getattr(self, "_duplex_max_sessions", None)
         if batch_sizes is None and max_sessions is not None:
             batch_sizes = streaming_audio.batch_sizes_for_sessions(max_sessions)
-        allocated = torch.accelerator.memory_allocated(self.apm.conv1.weight.device)
+        mem_api = torch.npu if device.type == "npu" else torch.accelerator
+        allocated = mem_api.memory_allocated(device)
         try:
             wrapper = streaming_audio.StreamingAudioGraphEncoder(
                 self.apm,
@@ -4189,14 +4202,15 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             return False
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(
-            "Captured MiniCPM-o streaming audio encoder CUDA graphs: unit_frames=%d batch_sizes=%s "
+            "Captured MiniCPM-o streaming audio encoder %s graphs: unit_frames=%d batch_sizes=%s "
             "cache_buckets=%s pinned_h2d=%s isolated_pool=%s, took %.2f GiB",
+            device.type.upper(),
             unit_frames,
             wrapper.batch_sizes,
             wrapper.cache_buckets,
             wrapper.pinned_h2d,
             wrapper.isolated_pool,
-            (torch.accelerator.memory_allocated(self.apm.conv1.weight.device) - allocated) / (1 << 30),
+            (mem_api.memory_allocated(device) - allocated) / (1 << 30),
         )
         return True
 

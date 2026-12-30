@@ -24,7 +24,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms.npu.attention import static_shape_decode
-from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+from vllm_omni.platforms.npu.attention.static_shape_backend import (
+    OmniStaticShapeAttentionBackendImpl,
+    new_talker_frame_mask,
+)
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
@@ -56,7 +59,7 @@ class LiveStep(LiveRequest):
     metadata: dict
 
 
-def prepare_request(talker, info, row, *, runner=None):
+def prepare_request(talker, info, row, *, runner=None, allow_gumbel: bool = False):
     if not isinstance(info, dict) or info.get("_omni_is_prefill"):
         return None
     if info.get("native_duplex"):
@@ -74,13 +77,31 @@ def prepare_request(talker, info, row, *, runner=None):
         logger.info_once("[talker-fused-decode] host sampling history unavailable at step entry")
         return None
     eos = talker._codec_eos_id
+    params = sampler.get("params")
+    if allow_gumbel:
+        params_ok = (
+            isinstance(params, tuple)
+            and len(params) == 11
+            and params[0] == (eos,)
+            and params[1] == eos
+            and params[2] in ((), (eos,))
+            and params[3] >= 0.0
+            and params[4] <= 0
+            and float(params[5]) >= 1.0
+            and params[6] == 0.0
+            and params[8] == 0.0
+            and params[9] == 0.0
+            and params[10] is False
+        )
+    else:
+        params_ok = params == ((eos,), eos, (), 0.8, 100, 0.8, 0.0, 1.05, 0.0, 0.0, False)
     if (
         state.get("finished")
         or state.get("turn_end_drain")
         or state.get("codec_repetition_detection")
         or sampler.get("finished")
         or sampler["step"] != state["step"]
-        or sampler.get("params") != ((eos,), eos, (), 0.8, 100, 0.8, 0.0, 1.05, 0.0, 0.0, False)
+        or not params_ok
     ):
         logger.info_once(
             "[talker-fused-decode] request gate: model_step=%s sampler_step=%s settings=%s",
@@ -184,9 +205,7 @@ class TalkerFusedGraph:
         self.window = torch.empty(3, dtype=torch.int32, device=device)
         self.frame_indices = torch.arange(WIDTH, dtype=torch.int32, device=device)
         self.active = torch.ones(1, dtype=torch.bool, device=device)
-        self.bias = torch.empty(
-            (1, talker._tts_config.num_attention_heads, 1, capacity), dtype=live.embeds.dtype, device=device
-        )
+        self.bias = new_talker_frame_mask(live.embeds, 1, talker._tts_config.num_attention_heads, capacity)
         self.lse = torch.empty(1, dtype=live.embeds.dtype, device=device)
         self.sampler = make_device_sampler(self.eos, 0.8, 100, 0.8, 1.05, device)
         self.metadata = []

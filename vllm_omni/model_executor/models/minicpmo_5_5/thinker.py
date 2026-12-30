@@ -61,7 +61,7 @@ class DuplexThinker(MiniCPMO5_5):
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
         self._vision_graphs = None
         if not self._enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_vision_graphs", False):
-            self._vision_graphs = UnitGraphs("duplex vision", 8)
+            self._vision_graphs = UnitGraphs("duplex vision", 24)
 
     def init_audio_module(self, *, vllm_config: VllmConfig, prefix: str = ""):
         audio = self.config.audio_config
@@ -90,7 +90,7 @@ class DuplexThinker(MiniCPMO5_5):
         if (
             getattr(self, "_vision_graphs", None) is not None
             and pixels
-            and pixels[0].is_cuda
+            and (pixels[0].is_cuda or pixels[0].device.type == "npu")
             and data["tgt_sizes"].device.type == "cpu"
             and downsample_mode in (None, "16x")
         ):

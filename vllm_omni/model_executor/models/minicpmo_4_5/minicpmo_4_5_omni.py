@@ -2764,6 +2764,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         model_config = getattr(self.vllm_config, "model_config", None)
         if self.thinker is None or getattr(model_config, "session_mode", "turn") != "duplex":
             return
-        if self._module_device(self.thinker).type != "cuda":
+        device_type = self._module_device(self.thinker).type
+        if device_type not in {"cuda", "npu"}:
             return
+        if device_type == "npu":
+            from vllm_omni.platforms.npu import is_a5
+
+            if not is_a5():
+                return
         self._duplex_data_plane_helper().build_audio_cuda_graph()

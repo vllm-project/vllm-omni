@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """NumPy-compatible device sampling for the Ascend Talker graph."""
 
+import math
+
 import numpy as np
 import torch
 
@@ -204,5 +206,32 @@ def make_device_sampler(eos, temp, k, p, penalty, device, cap=128):
         resolve_codec_tie[(logits.shape[0],)](input_ordered, num_candidates, ordinal, target, index, flag, cap)
         chosen = candidate_ids.gather(1, index.clamp(0, cap - 1).long()[:, None])[:, 0]
         return chosen, overflow | flag | close | abnormal.any(dim=-1)
+
+    return sample
+
+
+def make_gumbel_device_sampler(eos: int, temp: float, penalty: float, device: torch.device):
+    """Pure-PyTorch graph-capturable full-vocab Gumbel-max sampler with sliding-window penalty."""
+    inv_temp = 1.0 / float(temp) if temp > 0.0 else 0.0
+    log_penalty = math.log(float(penalty)) if penalty != 1.0 else 0.0
+    neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
+
+    def sample(logits: torch.Tensor, history: torch.Tensor, masked: torch.Tensor, gumbel: torch.Tensor):
+        if log_penalty != 0.0:
+            safe_hist = history.clamp_min(0)
+            valid_hist = (history >= 0).to(logits.dtype)
+            counts = torch.zeros_like(logits)
+            counts.scatter_add_(1, safe_hist, valid_hist)
+            alpha = torch.exp(counts * log_penalty)
+            scores = torch.where(logits >= 0, logits / alpha, logits * alpha)
+        else:
+            scores = logits.clone()
+        if eos >= 0:
+            scores[:, eos] = torch.where(masked, neg_inf, scores[:, eos])
+        if inv_temp > 0.0:
+            scores = scores * inv_temp + gumbel
+        chosen = scores.argmax(dim=-1)
+        guard = torch.zeros(logits.shape[0], dtype=torch.bool, device=logits.device)
+        return chosen, guard
 
     return sample

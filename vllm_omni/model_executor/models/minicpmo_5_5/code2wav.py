@@ -95,9 +95,10 @@ class CausalVocoder:
         lookahead = decoder.flow.pre_lookahead_len
         block = CODES_PER_SECOND + lookahead
         tails = range(CODES_PER_SECOND) if variable_chunks else (0,)
+        reps = 1 if current_omni_platform.is_npu() else 3
         for tail in tails:
             first = max(self._first_flush_min, block - tail)
-            for _ in range(3):
+            for _ in range(reps):
                 self._start_turn(decoder, reference)
                 pending = [SILENCE_CODE] * first
                 self._render(decoder, pending, False, False)
@@ -107,15 +108,23 @@ class CausalVocoder:
                 pending.extend([SILENCE_CODE] * tail)
                 self._render(decoder, pending, True, True)
         if self._stream_block_frames < CODES_PER_SECOND:
-            for _ in range(3):
-                self._start_turn(decoder, reference)
-                pending = [SILENCE_CODE] * lookahead if self.silence_prefix else []
-                for flushed, n in (
-                    (False, self._stream_block_frames),
-                    (True, CODES_PER_SECOND - self._stream_block_frames),
-                ):
-                    pending.extend([SILENCE_CODE] * n)
-                    self._render(decoder, pending, flushed, False, unit_frames=n)
+            split_tails = tails if variable_chunks else (0,)
+            for tail in split_tails:
+                for _ in range(reps):
+                    self._start_turn(decoder, reference)
+                    pending = [SILENCE_CODE] * lookahead if self.silence_prefix else []
+                    for flushed, n in (
+                        (False, self._stream_block_frames),
+                        (True, CODES_PER_SECOND - self._stream_block_frames),
+                    ):
+                        pending.extend([SILENCE_CODE] * n)
+                        self._render(decoder, pending, flushed, False, unit_frames=n)
+                    if variable_chunks:
+                        for _ in range(2):
+                            pending.extend([SILENCE_CODE] * CODES_PER_SECOND)
+                            self._render(decoder, pending, True, False)
+                        pending.extend([SILENCE_CODE] * tail)
+                        self._render(decoder, pending, True, True)
         self.evict_prompt("", reference)
 
     def _size_solver_workspace(self) -> None:
@@ -298,7 +307,15 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             if max_graphs > 0:
                 from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
 
-                enable_causal_flow_graphs(self.backend.decoder, max_graphs)
+                hift_fp16 = read_bool_flag(options, "tts_hift_fp16", False)
+                with set_default_torch_dtype(torch.float32):
+                    enable_causal_flow_graphs(self.backend.decoder, max_graphs, hift_fp16=hift_fp16)
+                    reference = Path(self.model_path) / "assets" / "ref_audio_en.wav"
+                    if reference.is_file():
+                        self.backend._warmup(
+                            str(reference),
+                            variable_chunks=read_bool_flag(options, "tts_warmup_variable_chunks", False),
+                        )
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:
         if self._batched_turn:

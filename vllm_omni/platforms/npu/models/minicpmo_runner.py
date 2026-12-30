@@ -48,9 +48,8 @@ _RETIRED_PREFILL_DECODE_OPTIONS = {
 
 
 def _supports_talker_fused_frame(config: VllmConfig) -> bool:
-    """Return True when the Talker can capture TND attention with ``pse_shift``."""
-    # Ascend 950 FIA rejects pse_shift with the TND layout (EZ0037); keep per-frame replay there.
-    return is_minicpmo_talker(config) and not is_a5()
+    """Return True when the Talker can capture fixed-KV TND attention."""
+    return is_minicpmo_talker(config)
 
 
 def _optional_import(module_name: str):
@@ -385,11 +384,15 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             return hidden
 
         if static_replay and _supports_talker_fused_frame(self.vllm_config):
+            options = self.vllm_config.additional_config or {}
+            if is_a5() and 1 <= input_batch.num_reqs <= 64 and options.get("fused_batch_decode", True) is not False:
+                from vllm_omni.platforms.npu.models.minicpmo_talker_fused_batch import run_fused_batch_step
+
+                return run_fused_batch_step(self, batch_desc, model_inputs, input_batch, run_model)
             if input_batch.num_reqs == 1:
                 from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import run_fused_step
 
                 return run_fused_step(self, batch_desc, model_inputs, input_batch, run_model)
-            options = self.vllm_config.additional_config or {}
             if HAS_TRITON and 2 <= input_batch.num_reqs <= 8 and options.get("fused_batch_decode") is True:
                 from vllm_omni.platforms.npu.models.minicpmo_talker_fused_batch import run_fused_batch_step
 
@@ -474,6 +477,9 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         model_kwargs_extra = {
             "request_token_spans": spans,
             "model_intermediate_buffer": infos,
+            "request_sampling_params": [
+                info.get("sampling_params") if isinstance(info, dict) else None for info in infos
+            ],
         }
         # The frame loop uses hooks on the inner Talker.
         codec_model = getattr(self.model, "talker", self.model)

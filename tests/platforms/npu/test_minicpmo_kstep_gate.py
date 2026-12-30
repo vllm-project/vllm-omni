@@ -64,7 +64,7 @@ def test_full_graph_dispatches_fused_batch_when_enabled(
 ):
     monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
     if a5:
-        expected = "per-frame"
+        expected = "fused" if (static_graph and fused_batch_decode is not False) else "per-frame"
     descriptor = BatchDescriptor(num_tokens=rows * 16, num_reqs=rows)
     graph = Mock(spec=UpdatableGraph, tasks=[] if static_graph else [object()], provider_sizes={})
     spans = [(i * 16, (i + 1) * 16) for i in range(rows)]
@@ -105,8 +105,8 @@ def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
 
     replay = Mock()
     _run(runner, batch, inputs, run_model=replay)
-    assert prepare.call_count == int(not a5)
-    assert run.call_args.kwargs["frame_forward"] is (None if a5 else prepare.return_value)
+    assert prepare.call_count == 1
+    assert run.call_args.kwargs["frame_forward"] is prepare.return_value
     assert run.call_args.kwargs["run_model"] is replay
 
 
