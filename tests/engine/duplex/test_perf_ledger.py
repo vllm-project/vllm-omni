@@ -278,6 +278,45 @@ def test_span_cap_marks_the_chunk_truncated_and_the_turn_never_final() -> None:
     assert stats["turns"][0]["final"] is False
 
 
+def test_token_totals_survive_span_merging_truncation_and_turn_eviction() -> None:
+    ledger, _ = _ledger(max_turns=1, max_spans_per_chunk=2)
+    origin = ledger.opened_at_ns
+    _open(ledger, seq=1)
+    for start, count in [(0, 12), (5, 4), (25, 1), (50, 2)]:
+        ledger.record_stage_work([(0, 0, 1, origin + start, 10)], token_counts=[(0, 0, 1, count)])
+    # The first span from stage 1 also exceeds the cap.
+    ledger.record_stage_work([(1, 0, 1, origin + 80, 10)], token_counts=[(1, 0, 1, 6)])
+    stats = ledger.snapshot()
+    assert stats["dropped_spans"] == 2
+    assert stats["turns"][0]["chunks"][0]["stage_work"] == [
+        {"stage_id": 0, "spans": [[0, 15], [25, 10]], "completed_step_scheduled_tokens": 19},
+        {"stage_id": 1, "spans": [], "completed_step_scheduled_tokens": 6},
+    ]
+    ledger.cancel_epoch(0)
+    _open(ledger, seq=1, epoch=1)
+    ledger.record_stage_work([(0, 1, 1, origin + 100, 1)], token_counts=[(0, 0, 1, 99), (0, 1, 1, 3)])
+    stats = ledger.snapshot()
+    assert stats["dropped_turns"] == 1
+    assert [s["completed_step_scheduled_tokens"] for s in stats["stages"]] == [22, 6]
+    assert stats["turns"][0]["chunks"][0]["stage_work"][0]["completed_step_scheduled_tokens"] == 3
+    assert ledger.snapshot() == stats
+
+
+def test_token_counts_respect_dropped_retry_and_final_chunk_identity() -> None:
+    ledger, clock = _ledger()
+    _open(ledger, seq=1)
+    ledger.drop_chunk((0, 1))
+    retry = ledger.open_chunk(epoch=0, seq=1, turn_id=0, turn_seq=1, submitted_ns=clock.now)
+    ledger.record_stage_work([(0, *retry, clock.now, 1)], token_counts=[(0, 0, 1, 40), (0, *retry, 7)])
+    _handle(ledger, clock, retry, at=2)
+    ledger.close_turns(epoch=0, up_to_turn_id=0)
+    ledger.record_stage_work([(0, *retry, clock.now, 1)], token_counts=[(0, *retry, 9)])
+    turn = _turn(ledger)
+    assert turn["final"] and turn["late_spans"] == 1
+    assert turn["chunks"][0]["stage_work"][0]["completed_step_scheduled_tokens"] == 7
+    assert ledger.snapshot()["stages"][0]["completed_step_scheduled_tokens"] == 7
+
+
 def test_retention_evicts_the_oldest_finished_turn_first() -> None:
     ledger, clock = _ledger(max_turns=2)
     _open(ledger, seq=1, turn_id=0)

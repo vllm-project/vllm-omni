@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Per-session record of stage work and emitted audio, by turn (RFC #8325).
 
-The ledger keeps raw data only: each chunk's acceptance and handling times and
-the stage processes' step spans, and each turn's emitted audio. Clients derive
+The ledger keeps each chunk's acceptance and handling times, stage step spans,
+completed-step scheduled token counts and each turn's emitted audio. Clients derive
 busy RTF and the stall ratio from a ``session.stats`` snapshot
 (``vllm_omni.benchmarks.duplex_session_metrics``).
 
@@ -53,6 +53,7 @@ class ChunkPerfRecord:
     submitted_ns: int
     # stage_id -> [[start_ns, duration_ns], ...] sorted by start, absolute monotonic time
     stage_work: dict[int, list[list[int]]] = field(default_factory=dict)
+    completed_step_scheduled_tokens: dict[int, int] = field(default_factory=dict)
     # Latest time the API process handled a stage output of this chunk. It only
     # gates finality: None while the chunk is still queued.
     handled_ns: int | None = None
@@ -124,6 +125,8 @@ class SessionPerfLedger:
         self.max_spans_per_chunk = max(1, int(max_spans_per_chunk))
         self.dropped_turns = 0
         self.dropped_spans = 0
+        # Session totals survive turn eviction. No per-step history is retained.
+        self._completed_step_scheduled_tokens: dict[int, int] = {}
         # Insertion order is turn order; eviction takes the oldest final or cancelled turn.
         self._turns: dict[tuple[int, int], TurnPerfRecord] = {}
         # Chunk id -> turn. A chunk's id is its (epoch, seq) unless that seq was dropped before.
@@ -171,8 +174,23 @@ class SessionPerfLedger:
         if not turn.chunks and not turn.response_ids:
             del self._turns[turn.key]
 
-    def record_stage_work(self, rows: Iterable[Sequence[int]]) -> None:
-        """Add ``(stage_id, epoch, seq, start_ns, duration_ns)`` spans; unknown chunks are ignored."""
+    def record_stage_work(
+        self, rows: Iterable[Sequence[int]], *, token_counts: Iterable[tuple[int, int, int, int]] = ()
+    ) -> None:
+        """Record spans and (stage_id, epoch, seq, count) deltas from one deduplicated report.
+
+        Token counts are independent of time overlap, prefetch spans and span retention.
+        Like spans, they cannot change a final turn or resurrect a dropped chunk.
+        """
+        for stage_id, epoch, seq, count in token_counts:
+            found = self._chunk(epoch, seq)
+            if found is None or found[0].final or count <= 0:
+                continue
+            chunk = found[1]
+            # A new stage may arrive after this chunk hit the span cap.
+            chunk.stage_work.setdefault(stage_id, [])
+            for totals in (chunk.completed_step_scheduled_tokens, self._completed_step_scheduled_tokens):
+                totals[stage_id] = totals.get(stage_id, 0) + count
         for stage_id, epoch, seq, start_ns, duration_ns in rows:
             found = self._chunk(epoch, seq)
             if found is None:
@@ -253,7 +271,10 @@ class SessionPerfLedger:
             "schema_version": SCHEMA_VERSION,
             "clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "origin": "session_opened"},
             "generated_at_ns": self._clock() - origin,
-            "stages": [{"stage_id": stage_id, "name": name} for stage_id, name in self.stages],
+            "stages": [
+                {"stage_id": stage_id, "name": name, **_token_field(self._completed_step_scheduled_tokens, stage_id)}
+                for stage_id, name in self.stages
+            ],
             "turns": [_turn_document(turn, origin) for turn in self._turns.values()],
             "dropped_turns": self.dropped_turns,
             "dropped_spans": self.dropped_spans,
@@ -335,6 +356,11 @@ def _turn_document(turn: TurnPerfRecord, origin: int) -> dict[str, object]:
     }
 
 
+def _token_field(counts: Mapping[int, int], stage_id: int) -> dict[str, int]:
+    # A legacy producer supplies spans only. Absence is not a measured zero.
+    return {"completed_step_scheduled_tokens": counts[stage_id]} if stage_id in counts else {}
+
+
 def _chunk_document(chunk: ChunkPerfRecord, origin: int, *, final: bool) -> dict[str, object]:
     done_ns = chunk.done_ns() if final else None
     return {
@@ -345,7 +371,11 @@ def _chunk_document(chunk: ChunkPerfRecord, origin: int, *, final: bool) -> dict
         "complete": final,
         "truncated": chunk.truncated,
         "stage_work": [
-            {"stage_id": stage_id, "spans": [[start - origin, duration] for start, duration in spans]}
+            {
+                "stage_id": stage_id,
+                "spans": [[start - origin, duration] for start, duration in spans],
+                **_token_field(chunk.completed_step_scheduled_tokens, stage_id),
+            }
             for stage_id, spans in sorted(chunk.stage_work.items())
         ],
     }

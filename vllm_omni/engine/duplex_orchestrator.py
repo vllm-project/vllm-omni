@@ -89,6 +89,9 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     # session output, and the chunk of its latest producing step.
     pending_perf_chunks: dict[int, set[tuple[int, int]]] = field(default_factory=dict)
     stage_output_chunks: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # Raw outputs are FIFO per bound request and stage. Keep one watermark
+    # per binding rather than retaining every delivered step id.
+    last_token_report: dict[int, int] = field(default_factory=dict)
     # Decoupled control-plane sidecar (e.g. Fish ATD): survives data-plane barge-in epoch resets.
     is_control_plane: bool = False
     downstream_worker_ids: dict[int, str] = field(default_factory=dict)
@@ -373,10 +376,18 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         rows = stage_work_rows(eco.stage_work)
         if not rows:
             return
+        token_counts = []
+        report = getattr(eco, "stage_work_tokens", None)
+        if report is not None:
+            report_id, deltas = report
+            if report_id <= req_state.last_token_report.get(stage_id, 0):
+                return
+            req_state.last_token_report[stage_id] = report_id
+            token_counts = [(stage_id, epoch, seq, count) for epoch, seq, count in deltas]
         runner = self.session_manager.runners.get(req_state.session_id)
         if runner is not None:
             # Now, not with a later session output: the step may never produce one.
-            runner.on_stage_work([(stage_id, *row) for row in rows])
+            runner.on_stage_work([(stage_id, *row) for row in rows], token_counts=token_counts)
         req_state.pending_perf_chunks.setdefault(stage_id, set()).update((row[0], row[1]) for row in rows)
         # The recorder puts the producing step's chunk last.
         req_state.stage_output_chunks[stage_id] = (rows[-1][0], rows[-1][1])
@@ -1334,6 +1345,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 req_state.routed_final_finished = False
                 req_state.pending_perf_chunks.pop(stage_idx, None)
                 req_state.stage_output_chunks.pop(stage_idx, None)
+                req_state.last_token_report.pop(stage_idx, None)
                 req_state.stage_fences.pop(stage_idx, None)
         if failure is not None:
             raise failure

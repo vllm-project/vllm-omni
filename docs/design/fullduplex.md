@@ -1721,6 +1721,18 @@ for queue updates and the final validity check before delivery.
   `late_spans`. With the flag off nothing is stamped or attached, and stage
   schedulers check only newly scheduled requests. Single-host only: the API and
   stage processes must share one `CLOCK_MONOTONIC`.
+- **Duplex token workload.** For each measured request, the recorder freezes
+  `num_scheduled_tokens[request_id]` and the chunk ID together at schedule time.
+  At `update_from_output` it counts the scheduled tokens if the request has a
+  runner row and no reported KV load failure. Empty prefill rows, stale samples
+  and rejected drafts still contribute. Input preparation spans contribute no
+  tokens. The next raw output for the request carries the pending chunk deltas
+  in `OmniEngineCoreOutput.stage_work_tokens`, independently of span merging.
+  Stage outputs are ordered per request binding, so the orchestrator needs only
+  the latest report ID per stage to suppress duplicates. The ledger adds each
+  delta to its original chunk and the session's stage total before applying
+  span limits. See [session stats](../serving/realtime_duplex_api.md#session-lifecycle)
+  for retention and interpretation.
 
 Model plugins may opt into one bounded auxiliary request per Session. The
 Session-owned `SessionMemoryRuntime` gives it a separate resource identity,

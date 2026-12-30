@@ -2484,14 +2484,36 @@ host.
 ```json
 {"type": "session.stats", "session_id": "duplex-5f2a…", "request_event_id": "evt_42",
  "stats": {"schema_version": 1, "clock": {"source": "CLOCK_MONOTONIC", "unit": "ns", "origin": "session_opened"},
-  "stages": [{"stage_id": 0, "name": "thinker"}, {"stage_id": 1, "name": "talker"}, {"stage_id": 2, "name": "code2wav"}],
+  "stages": [{"stage_id": 0, "name": "thinker", "completed_step_scheduled_tokens": 132}, {"stage_id": 1, "name": "talker"}, {"stage_id": 2, "name": "code2wav"}],
   "turns": [{"epoch": 0, "turn_id": 0, "status": "done", "final": true, "late_spans": 0, "response_ids": ["resp-…"],
    "chunks": [{"seq": 1, "turn_seq": 1, "submitted_ns": 4000312000, "done_ns": 4291000000,
     "complete": true, "truncated": false,
-    "stage_work": [{"stage_id": 0, "spans": [[4001100000, 48000000]]}]}],
+    "stage_work": [{"stage_id": 0, "spans": [[4001100000, 48000000]], "completed_step_scheduled_tokens": 132}]}],
    "audio": [{"response_id": "resp-…", "emitted_ns": 4215000000, "duration_ms": 520.0}]}],
   "dropped_turns": 0, "dropped_spans": 0}}
 ```
+
+To track token workload with `duplex_session.collect_stats` enabled, read
+`stats.stages[].completed_step_scheduled_tokens` for the cumulative workload
+of one stage since the session opened. For Thinker comparisons select
+`stage_id == 0` and compare at matched counts as well as matched elapsed times.
+Each `turns[].chunks[].stage_work[]` entry reports the same field for that
+chunk alone. Both fields are optional until the first count arrives.
+
+The unit is one token scheduled for a request in a completed scheduler step
+with a returned runner row. It includes prefill without a sample, speculative
+positions later rejected and stale results under their original chunk.
+Known KV load failures and missing rows are excluded. A successful recompute
+counts again. Reserved prompt slots, generation limits, logical context length
+and accepted output tokens measure different quantities. This counter cannot
+measure exact GPU execution, graph padding or separate encoder work.
+
+Counts arrive with the next raw output for the request. A snapshot can lag
+in-flight or buffered work, and an abort can strand unsent counts. Reports for
+unknown, evicted or already final chunks are ignored. Totals already recorded
+survive cancellation, turn eviction and span truncation. Use the stage total
+directly. Summing retained chunks can miss older work, and summing successive
+snapshots double-counts it.
 
 `C→S session.event_ack`
 

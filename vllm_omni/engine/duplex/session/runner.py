@@ -469,14 +469,19 @@ class DuplexSessionRunner:
             self._admitted_acks.append(clock.admit_input(command.wire_type))
         self._mailbox.put_nowait(command)
 
-    def on_stage_work(self, rows: Sequence[tuple[int, int, int, int, int]]) -> None:
-        """Record ``(stage_id, epoch, seq, start_ns, duration_ns)`` step spans (orchestrator loop).
+    def on_stage_work(
+        self,
+        rows: Sequence[tuple[int, int, int, int, int]],
+        *,
+        token_counts: Sequence[tuple[int, int, int, int]] = (),
+    ) -> None:
+        """Record step spans and per-chunk scheduled token deltas on the orchestrator loop.
 
         Spans arrive with the raw stage output, not with a session output: a step
         whose output never reaches the session still did work for its chunk.
         """
         if self.session.perf is not None:
-            self.session.perf.record_stage_work(rows)
+            self.session.perf.record_stage_work(rows, token_counts=token_counts)
 
     def input_refused(self, command: DuplexCommand, code: str) -> None:
         """The manager refused ``command`` at admission and answered it with error ``code``.

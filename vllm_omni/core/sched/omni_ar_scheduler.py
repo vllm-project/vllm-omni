@@ -2397,7 +2397,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         )
 
         self._capture_omni_connector_output(model_runner_output)
-        OmniSchedulerMixin._attach_duplex_stage_work(self, scheduler_output, engine_core_outputs)
+        OmniSchedulerMixin._attach_duplex_stage_work(
+            self, scheduler_output, engine_core_outputs, req_indices, failed_kv_load_req_ids
+        )
 
         # Free blocks that were held for transfer (kv_ready and
         # active_kv_transfers updates already done before the per-request loop).

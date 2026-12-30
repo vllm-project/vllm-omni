@@ -1537,6 +1537,38 @@ async def test_cross_stage_partial_keeps_legacy_and_forwards_from_source() -> No
 
 
 @pytest.mark.asyncio
+async def test_session_stats_count_each_stage_token_report_once() -> None:
+    orchestrator, _, rpc_q, output_q = _build(stages=2, runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
+    buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    try:
+        assert (await _open(orchestrator, rpc_q, output_buffer=buffer)).ok
+        await _submit(orchestrator, _append_audio())
+        request_id = _stage0_request_id()
+        state = orchestrator.request_states[request_id]
+        ledger = orchestrator.session_manager.get(SESSION_ID).perf
+        assert ledger is not None
+        for stage, report_id, count in [(0, 1, 10), (1, 1, 6), (0, 2, 3), (0, 2, 3), (0, 1, 10)]:
+            output = OmniEngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[],
+                stage_work=[[0, 1, ledger.opened_at_ns, 10]],
+                stage_work_tokens=(report_id, [(0, 1, count)]),
+            )
+            orchestrator._collect_duplex_stage_work(stage, output, state)
+        await _submit(orchestrator, commands.GetSessionStats(event_id="stats"))
+        events = await _drain_events(buffer, output_q)
+        reply = next(event for event in events if event.type == "session.stats")
+        stats = reply.to_realtime()["stats"]
+        assert [s["completed_step_scheduled_tokens"] for s in stats["stages"]] == [13, 6]
+        assert stats["turns"][0]["chunks"][0]["stage_work"] == [
+            {"stage_id": 0, "spans": [[0, 10]], "completed_step_scheduled_tokens": 13},
+            {"stage_id": 1, "spans": [[0, 10]], "completed_step_scheduled_tokens": 6},
+        ]
+    finally:
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_stage_work_reaches_the_ledger_before_any_session_output() -> None:
     orchestrator, _, rpc_q, _ = _build(stages=2, runtime_config=DuplexSessionRuntimeConfig(collect_stats=True))
     try:
