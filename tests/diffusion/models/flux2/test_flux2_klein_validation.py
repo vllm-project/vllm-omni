@@ -166,3 +166,35 @@ def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline, wit
     edit_pipeline.vae.encode.assert_not_called()
     assert "128x64" in str(exc.value)
     assert "64x128" in str(exc.value)
+
+
+def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
+    pipe = edit_pipeline
+    pipe._encode_vae_image = mocker.Mock(side_effect=[torch.ones(1, 8, 4, 4), torch.full((1, 8, 4, 2), 2.0)])
+    pipe.predict_noise_maybe_with_cfg.return_value = torch.zeros(1, 16, 8)
+    mask = Image.new("L", (64, 64))
+    mask.paste(255, (0, 0, 32, 64))
+    media = {
+        "image": Image.new("RGB", (64, 64), "white"),
+        "reference_image": Image.new("RGB", (32, 64), "red"),
+        "mask_image": mask,
+    }
+    req = OmniDiffusionRequest(
+        prompt={"prompt": "paint", "multi_modal_data": media},
+        sampling_params=OmniDiffusionSamplingParams(
+            height=64, width=64, num_inference_steps=1, output_type="latent", seed=42
+        ),
+        request_id="inpaint-reference",
+    )
+    output = pipe.forward(DiffusionRequestBatch([req])).output
+
+    assert [call.kwargs["image"].shape[-1] for call in pipe._encode_vae_image.call_args_list] == [64, 32]
+    prediction = pipe.predict_noise_maybe_with_cfg.call_args.kwargs
+    assert prediction["output_slice"] == 16
+    inputs = prediction["positive_kwargs"]
+    torch.testing.assert_close(inputs["img_ids"][0, :, 0], torch.tensor([0] * 16 + [10] * 16 + [20] * 8))
+    torch.testing.assert_close(inputs["hidden_states"][:, 16:32], torch.ones(1, 16, 8))
+    torch.testing.assert_close(inputs["hidden_states"][:, 32:], torch.full((1, 8, 8), 2.0))
+    expected = torch.zeros(1, 2, 8, 8)
+    expected[..., 4:] = 1
+    torch.testing.assert_close(output, expected)
