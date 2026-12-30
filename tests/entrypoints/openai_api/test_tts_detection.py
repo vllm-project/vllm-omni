@@ -184,6 +184,7 @@ _PIPELINE_STAGES = [
     "token2wav",
     "tts",
     "encoder",
+    "voxtream2",
     "yue2",
 ]
 

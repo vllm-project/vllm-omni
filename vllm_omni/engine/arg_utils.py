@@ -60,6 +60,7 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "NemotronVoiceChatTalkerForConditionalGeneration": "nemotron_voicechat",
     "NemotronVoiceChatCode2Wav": "nemotron_voicechat",
     "VoxCPM2TalkerForConditionalGeneration": "voxcpm2",
+    "Voxtream2ForConditionalGeneration": "voxtream2",
     "AuraQwen3VLForConditionalGeneration": "qwen3_vl",
     "AuraQwen3_5ForConditionalGeneration": "qwen3_5",
 }
@@ -120,6 +121,7 @@ def _register_omni_hf_configs() -> None:
         from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import (
             Qwen3TTSConfig,
         )
+        from vllm_omni.model_executor.models.voxtream2.config import Voxtream2HFConfig
         from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
         from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
         from vllm_omni.transformers_utils.configs.glm_tts import GLMTTSConfig
@@ -164,6 +166,7 @@ def _register_omni_hf_configs() -> None:
         ("glm_tts", GLMTTSConfig),
         ("omnivoice", OmniVoiceConfig),
         ("voxcpm2", VoxCPM2Config),
+        ("voxtream2", Voxtream2HFConfig),
         ("chatterbox", ChatterboxConfig),
         ("realtime_venus_omni", RealtimeVenusOmniConfig),
         ("magenta_realtime_3", MagentaRealtime3Config),

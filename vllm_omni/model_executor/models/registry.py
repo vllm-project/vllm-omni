@@ -418,6 +418,12 @@ _OMNI_MODELS = {
         "voxcpm2_talker",
         "VoxCPM2TalkerForConditionalGeneration",
     ),
+    ## Voxtream2
+    "Voxtream2ForConditionalGeneration": (
+        "voxtream2",
+        "voxtream2",
+        "Voxtream2ForConditionalGeneration",
+    ),
     ## Voxtral TTS
     "VoxtralTTSForConditionalGeneration": (
         "voxtral_tts",
