@@ -956,12 +956,13 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                     [transfer_uid],
                 )
 
-                success = True
+                all_ok = True
                 for st in statuses:
                     st.Wait()
                     if st.Failed():
                         logger.error(f"RDMA write failed for {pull.request_id}: {st.Message()}")
-                        success = False
+                        all_ok = False
+                success = all_ok
             finally:
                 with self._local_buffers_lock:
                     self._in_flight_buffers.discard(pull.request_id)

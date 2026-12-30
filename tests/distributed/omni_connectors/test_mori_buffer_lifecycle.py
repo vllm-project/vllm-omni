@@ -217,11 +217,17 @@ def test_duplicate_put_rejected_for_in_flight_key_with_free_pool_space(monkeypat
     assert connector.allocator.free_blocks == [(0, 4096 * 2)]
 
 
-@pytest.mark.parametrize("raise_exc", [False, True])
-def test_failed_or_raised_rdma_write_restores_unread_and_retains_buffer_for_retry(monkeypatch, raise_exc):
+@pytest.mark.parametrize("failure_mode", ["failed_status", "batch_write_raises", "wait_raises"])
+def test_failed_or_raised_rdma_write_restores_unread_and_retains_buffer_for_retry(monkeypatch, failure_mode):
     def failing_batch_write(*args, **kwargs):
-        if raise_exc:
+        if failure_mode == "batch_write_raises":
             raise RuntimeError("rdma transport error")
+        if failure_mode == "wait_raises":
+
+            def raise_on_wait():
+                raise RuntimeError("rdma wait error")
+
+            return [SimpleNamespace(Wait=raise_on_wait, Failed=lambda: False, Message=lambda: "")]
         return [SimpleNamespace(Wait=lambda: None, Failed=lambda: True, Message=lambda: "rdma err")]
 
     engine = SimpleNamespace(
