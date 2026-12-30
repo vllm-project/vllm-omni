@@ -130,6 +130,22 @@ def test_extract_delegate_query_variants() -> None:
     assert extract_delegate_query("<|chunk_eos|></unit>") is None
 
 
+def test_extract_delegate_query_recovers_text_beside_an_oversized_integer() -> None:
+    assert extract_delegate_query('{"query":"check weather","id":' + "1" * 5000 + "}") == "check weather"
+
+
+def test_delegate_result_keeps_raw_arguments_starting_with_an_oversized_integer() -> None:
+    arguments = "1" * 5000 + " degrees"
+    payload = format_delegate_result_payload({"call_id": "call_1", "arguments": arguments, "output": "x"})
+    assert payload["query"] == arguments
+
+
+@pytest.mark.parametrize(("output", "content"), [(0, "0"), (False, "false"), (None, ""), ({"temp": 0}, '{"temp":0}')])
+def test_delegate_result_serializes_non_string_output(output: object, content: str) -> None:
+    payload = format_delegate_result_payload({"call_id": "call_1", "output": output})
+    assert payload["content"] == content
+
+
 def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     tok = _FakeSageTokenizer()
     payload = format_delegate_result_payload(
@@ -150,6 +166,62 @@ def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     # No injected special token ids inside the JSON body.
     assert 151748 not in ids[1:-1]
     assert 151645 not in ids[1:-1]
+
+
+@pytest.mark.parametrize(
+    ("output", "content"),
+    [
+        ('{"content":0,"unit":"C"}', '{"content":0,"unit":"C"}'),
+        ('{"content":"rows","query":"SELECT 1","task_id":"job-7"}', None),
+        ('{"content":"Timed out","status":"error"}', None),
+        ('{"event":"concert","seats":0}', None),
+        ('{"type":"reading","content":0}', None),
+        pytest.param('{"value":' + "1" * 5000 + "}", None, id="integer-beyond-the-python-digit-limit"),
+        ('{"content":0}', "0"),
+        ('{"content":false}', "false"),
+        ('{"content":null}', ""),
+        ('{"content":{"temp":0}}', '{"temp":0}'),
+        ('{"content":"Sunny"}', "Sunny"),
+        ('{"type":"delegate_result","content":0}', "0"),
+    ],
+)
+def test_tool_result_reaches_the_model_with_its_data_and_original_call(output: str, content: str | None) -> None:
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    tok = _FakeSageTokenizer()
+    plugin._tokenizers[""] = tok
+
+    updated = plugin.runtime_config_for_function_output(
+        DuplexSessionConfig(model="internlm/Sage-Interaction"),
+        {},
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": output},
+    )
+
+    (pending,) = updated[SAGE_PENDING_TOOL_RESULTS_KEY]
+    assert json.loads(tok.decode(pending["token_ids"]).removeprefix("tool\n")) == {
+        "type": "delegate_result",
+        "task_id": "call_1",
+        "status": "ok",
+        "query": "check weather",
+        "content": output if content is None else content,
+    }
+
+
+def test_delegate_envelope_keeps_the_original_call_identity() -> None:
+    envelope = {
+        "type": "delegate_result",
+        "task_id": "job-7",
+        "query": "from the backend",
+        "status": "error",
+        "content": "Timed out",
+        "event": "time_up",
+        "event_id": "evt_1",
+    }
+
+    payload = format_delegate_result_payload(
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": json.dumps(envelope)}
+    )
+
+    assert payload == {**envelope, "task_id": "call_1", "query": "check weather"}
 
 
 def test_capabilities_and_tool_validation() -> None:
@@ -354,6 +426,69 @@ def test_decide_output_and_data_plane_delegate_round_trip() -> None:
     assert retired[SAGE_SUBMITTED_TOOL_RESULT_GENERATION_KEY] == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delegate_text", "model_listen"),
+    [("", True), ('{"query":" "}', True), ('{"query":"weather in Shanghai"}', False)],
+    ids=["empty-listen", "blank-query-listen", "standalone-call"],
+)
+async def test_committed_delegate_settles_its_own_model_turn(delegate_text: str, model_listen: bool) -> None:
+    from tests.engine.duplex.test_session_runner import (
+        append_audio,
+        close_harness,
+        commands,
+        find,
+        listen_output,
+        open_harness,
+    )
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_decided
+
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    tok = _FakeSageTokenizer()
+    plugin._tokenizers["/fake/sage"] = tok
+    h = await open_harness(plugin=plugin, stage_count=3)
+    try:
+        await h.run(append_audio(samples=16001))
+        commit = find(await h.run(commands.Commit()), "input_audio_buffer.committed").to_realtime()
+        assert commit["event"]["processing_required"] is True
+        output = listen_output(h.stage0_request_id())
+        tokens = [151748, *tok.encode(delegate_text), 151718]
+        output.outputs[0].token_ids = tokens
+        # On a resumable request the completion text can still include an earlier query.
+        output.outputs[0].text = '{"query":"previous unit"}'
+        output.outputs[0].stop_reason = 151718
+        output.multimodal_output = {"special_token_ids": {"delegate_token_id": 151748, "chunk_eos_token_id": 151718}}
+        turn = h.session.turn_id + 1
+        events = await h.deliver_and_settle(
+            output,
+            stage_id=0,
+            model_turn_id=turn,
+            segment_finished=True,
+            segment_token_ids=tokens[-1:],
+            segment_output_metadata={
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(commit["item_id"].encode()), dtype=torch.uint8)
+            },
+        )
+        ack = find(events, "duplex.input.processed").to_realtime()["event"]
+        assert ack["model_listen"] is model_listen
+        if not model_listen:
+            assert ack["model_turn_id"] == turn
+            created = find(events, "response.created").to_realtime()["response"]
+            assert created["metadata"]["duplex_event"]["model_turn_id"] == turn
+            assert created["metadata"]["duplex_event"]["epoch"] == ack["epoch"]
+            done = find(events, "response.done").to_realtime()["response"]
+            assert done["id"] == created["id"]
+            assert done["output"][0]["type"] == "function_call"
+            assert json.loads(done["output"][0]["arguments"]) == {"query": "weather in Shanghai"}
+        else:
+            listen = find(events, "response.listen").to_realtime()
+            assert listen["response"]["metadata"]["model_listen"] is True
+            assert all(event.type != "response.created" for event in events)
+        assert _residual_unit_decided([commit, *(event.to_realtime() for event in events)], 0)
+    finally:
+        await close_harness(h)
+
+
 def test_stage0_prefill_wraps_audio_markers_and_prepends_tool_tokens() -> None:
     tok = _FakeSageTokenizer()
     embed = torch.nn.Embedding(151750, 8)
@@ -373,7 +508,7 @@ def test_stage0_prefill_wraps_audio_markers_and_prepends_tool_tokens() -> None:
         config=SimpleNamespace(),
     )
     runtime = MiniCPMO45Stage0DuplexRuntime(stage_model, device="cpu")
-    runtime._stage_audio_embeddings_batch = lambda reqs: [torch.ones(10, 8) for _ in reqs]
+    runtime._stage_audio_embeddings_batch = lambda reqs, *, streams=None: [torch.ones(10, 8) for _ in reqs]
 
     state = _MiniCPMO45Stage0SessionState(session_id="s1")
     runtime._prepare_session_context(
@@ -805,6 +940,34 @@ def test_session_update_syncs_speak_cap_without_clobbering_delegate_cap() -> Non
     capped = model._minicpmo45_duplex_capped_rows([0, 1], recent, token_ids)
     assert 0 in capped
     assert 1 not in capped
+
+
+@pytest.mark.parametrize(
+    ("created", "echoed"),
+    [(True, True), (True, False), (False, True), (False, False)],
+    ids=["true-echo", "true-opposite", "false-opposite", "false-echo"],
+)
+def test_session_update_accepts_an_echoed_allow_speech_interruption(created: bool, echoed: bool) -> None:
+    """Sage consumes the key at creation: an update echoing it beside a real change keeps the creation value."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
+
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    model_config = SimpleNamespace(model="/fake/sage", revision=None)
+    plugin._tokenizers[_tokenizer_key(model_config)] = _FakeSageTokenizer()
+    cfg = DuplexSessionConfig(modalities=("text",), max_tokens=20, extra_body={"allow_speech_interruption": created})
+    rt = asyncio.run(plugin.prepare_runtime_config(cfg, model_config=model_config))
+    assert rt[SAGE_ALLOW_INTERRUPTION_KEY] is created
+
+    updated = DuplexSessionConfig(
+        modalities=("text",),
+        max_tokens=5,
+        instructions=cfg.instructions,
+        extra_body={"allow_speech_interruption": echoed},
+    )
+    rt_updated = plugin.runtime_config_for_update(updated, rt)
+    assert rt_updated[SAGE_MAX_SPEAK_TOKENS_KEY] == 5
+    assert rt_updated[SAGE_ALLOW_INTERRUPTION_KEY] is created
+    assert "allow_speech_interruption" not in updated.extra_body
 
 
 def test_code2wav_resolve_prompt_only_errors_when_default_missing_at_load() -> None:

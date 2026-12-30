@@ -52,6 +52,7 @@ if HAS_TRITON:
         BN: tl.constexpr,
         BK: tl.constexpr,
         GROUP_M: tl.constexpr,
+        WARP_SPEC: tl.constexpr,
     ):
         a_desc = tl.make_tensor_descriptor(a_ptr, shape=[M, K], strides=[K, 1], block_shape=[BM, BK])
         w_desc = tl.make_tensor_descriptor(w_ptr, shape=[2 * N, K], strides=[K, 1], block_shape=[BN, BK])
@@ -60,7 +61,7 @@ if HAS_TRITON:
         num_n = tl.cdiv(N, BN)
         num_tiles = num_m * num_n
         group = GROUP_M * num_n
-        for tile in tl.range(tl.program_id(0), num_tiles, NUM_SMS, flatten=False, warp_specialize=True):
+        for tile in tl.range(tl.program_id(0), num_tiles, NUM_SMS, flatten=False, warp_specialize=WARP_SPEC):
             first_m = (tile // group) * GROUP_M
             size_m = min(num_m - first_m, GROUP_M)
             pid_m = first_m + (tile % group) % size_m
@@ -85,7 +86,12 @@ if HAS_TRITON:
 def fc1_swiglu_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
     if not HAS_TRITON or not (x.is_cuda and weight.is_cuda):
         return False
-    if torch.cuda.get_device_capability(x.device)[0] != 10:
+    # ROCm exposes tensors through the CUDA API and MI300/MI325 report capability
+    # (9, 4), so the capability test alone would route them into this Hopper-tuned
+    # kernel. Keep the path NVIDIA-only.
+    if torch.version.hip is not None:
+        return False
+    if torch.cuda.get_device_capability(x.device)[0] not in (9, 10):
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         return False
@@ -103,6 +109,7 @@ def _fc1_swiglu_impl(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = torch.empty(m, n, device=x.device, dtype=x.dtype)
     if m:
         sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        is_sm90 = torch.cuda.get_device_capability(x.device)[0] == 9
         with _tma_allocator(x.device):
             _fc1_swiglu_kernel[(sms,)](
                 x2d,
@@ -115,9 +122,10 @@ def _fc1_swiglu_impl(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
                 BM=_BLOCK_M,
                 BN=_BLOCK_N,
                 BK=_BLOCK_K,
-                GROUP_M=_GROUP_M,
-                num_warps=_NUM_WARPS,
-                num_stages=_NUM_STAGES,
+                GROUP_M=8 if is_sm90 else _GROUP_M,
+                WARP_SPEC=not is_sm90,
+                num_warps=8 if is_sm90 else _NUM_WARPS,
+                num_stages=3 if is_sm90 else _NUM_STAGES,
             )
     return out.view(*x.shape[:-1], n)
 

@@ -77,7 +77,7 @@ def qwen_duplex_server(
     deploy.write_text(
         yaml.safe_dump(
             {
-                "base_config": get_deploy_config_path("qwen3_omni_duplex_mrv2.yaml"),
+                "base_config": get_deploy_config_path("qwen3_omni_duplex.yaml"),
                 **overrides,
                 "duplex_session": {**duplex_options, **overrides.get("duplex_session", {})},
             }
@@ -667,7 +667,7 @@ def _run_tool_session(omni_server, config: SessionConfig, body) -> None:
 
 
 @pytest.mark.omni
-@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=2)
+@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2)
 class TestQwen3OmniDuplexTools:
     @pytest.mark.advanced_model
     def test_live_tool_runner_completes_a_tool_round_trip(self, qwen_duplex_server):
@@ -852,3 +852,39 @@ class TestQwen3OmniDuplexPlayback:
     def test_mixed_image_audio_history_pruning(self, qwen_duplex_server, tmp_path: Path):
         """Explicit recent history evicts old audio and its paired image/answer."""
         asyncio.run(_run_duplex_history(qwen_duplex_server, tmp_path / "events.json"))
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+def test_qwen_incremental_tool_recall():
+    """Use an isolated incremental server with recent_messages=2 and INFO logging."""
+    url = os.getenv("QWEN_DUPLEX_URL", "")
+    log = os.getenv("QWEN_DUPLEX_SERVER_LOG", "")
+    if not url or not log:
+        pytest.skip("Set QWEN_DUPLEX_URL and QWEN_DUPLEX_SERVER_LOG for an isolated incremental server")
+    path = Path(log)
+    offset = path.stat().st_size
+
+    async def recall(session: _ToolSession):
+        call = await session.ask_for_weather()
+        start = len(session.collector.events)
+        await session.client.send_function_call_output(
+            call, json.dumps({"temperature_c": 17, "city": "Paris", "audit_code": "527391"})
+        )
+        await session.client.send({"type": "response.create"})
+        answer = await session.finish_response(start, after_tool_result=call)
+        assert "17" in answer and "527391" not in answer, answer
+        for topic in ("France", "Spain", "Japan"):
+            filler = await session.ask(f"What is the capital of {topic}?")
+            assert "527391" not in filler
+        for _ in range(120):
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                if b"Qwen history committed summary" in stream.read():
+                    break
+            await asyncio.sleep(0.5)
+        else:
+            pytest.fail("No committed summary observed in this run")
+        answer = await session.ask("Read the six-digit audit_code from the first tool result. No new lookup.")
+        assert "527391" in answer and len(session.calls()) == 1 and not session.error_codes(), answer
+
+    asyncio.run(_in_tool_session(url, _tool_session_config(), recall))

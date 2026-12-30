@@ -32,8 +32,7 @@ stages:
     max_num_seqs: 1
     input_connectors:
       from_stage_0: shared_memory_connector
-    default_sampling_params:
-      seed: 42
+    # Leave the diffusion seed unset so edits do not reuse generation noise.
 
 connectors:
   shared_memory_connector:

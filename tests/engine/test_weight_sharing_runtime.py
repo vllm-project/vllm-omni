@@ -302,10 +302,12 @@ def test_shared_vllm_config_supports_upstream_replace(rank, tmp_path):
     assert resolve_worker_sharing(copied, role="provider", rank=rank) == resolved
     assert copied.additional_config == config.additional_config
 
-    # Reproduce the original failure using the actual upstream field checker.
+    # Reproduce the original failure mode: a dynamic attribute on the shared
+    # config. Upstream #67297 reworked replace() to iterate declared fields
+    # only, so undeclared attributes are now dropped silently instead of
+    # raising; the vars() equality above is the guard that keeps sharing clean.
     config.weight_sharing = bootstrap.groups[rank]
-    with pytest.raises(ValueError, match="Field 'weight_sharing' not found"):
-        replace(config, cache_config=config.cache_config)
+    assert "weight_sharing" not in vars(replace(config, cache_config=config.cache_config))
 
 
 @pytest.mark.parametrize("confirmed", [True, False])

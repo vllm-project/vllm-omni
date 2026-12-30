@@ -24,15 +24,9 @@
 #   a5_npu_2    — ascend-a5, resource_class npu-2
 #   310p_npu_1  — ascend-310p, resource_class npu-1
 #
-# B200 (b200-k8s): matches vLLM device ``b200-k8s`` from ci-infra
-# (AgentQueue.B200_K8S + b200_plugin_template). Queue routes the K8s pool;
-# podSpec uses hostNetwork + /raid|/mnt/shared (no H100-style nodeSelector).
-#
 # The ``l4_*`` presets run on the EKS ``l4-k8s`` queue (agent-stack-k8s),
 # packed onto g6.12xlarge L4 nodes (``vllm.ci/gpu-pool=l4x4``). GPU / CPU /
 # memory / shm requests scale with card count (1 GPU = 10 CPU / 40Gi / 24Gi shm).
-# Shared hardware retry covers a lost or stopped agent, not pytest or OOM
-# (exit 1 / 137).
 
 x-npu-k8s-plugins: &npu_k8s_plugins
   - kubernetes:
@@ -40,10 +34,6 @@ x-npu-k8s-plugins: &npu_k8s_plugins
         imagePullSecrets:
           - name: swr-secret
 
-# Manual Retry stays available after a green job. Automatic rules rerun once
-# when the agent is lost or stopped. Omit exit 1 (pytest failed) and 137
-# (cgroup OOM / SIGKILL of the test process). ci-infra ``K8S_RETRY`` still
-# retries exit 1. L4, H100, B200, and NPU presets all use this.
 # A step that sets its own ``retry`` replaces this block entirely, so an
 # automatic-only step retry drops ``manual.permit_on_passed``.
 x-hardware-retry: &hardware_retry
@@ -54,6 +44,8 @@ x-hardware-retry: &hardware_retry
       limit: 1
     - exit_status: 128
       limit: 1
+    - exit_status: 42
+      limit: 2
     - signal_reason: agent_stop
       limit: 1
     - signal_reason: agent_refused
@@ -342,8 +334,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   h100_2:
     agents:
@@ -390,8 +387,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   h100_3:
     agents:
@@ -438,8 +440,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   h100_4:
     agents:
@@ -486,8 +493,13 @@ mirror_hardwares:
               - name: devshm
                 emptyDir:
                   medium: Memory
+              # H100 nodes have only ~204 GiB allocatable root ephemeral-storage
+              # (~50-100 GiB free after container images), so disk-backed emptyDir
+              # gets kubelet-evicted on large models like DeepSeek-V4-Flash.
+              # Back hf-cache with tmpfs using the node's 1.66 TiB host RAM.
               - name: hf-cache
-                emptyDir: {}
+                emptyDir:
+                  medium: Memory
 
   # vLLM device: b200-k8s → agents.queue b200-k8s + Buildkite K8s agent-stack podSpec
   b200_1:
@@ -498,8 +510,15 @@ mirror_hardwares:
       - kubernetes:
           podSpec:
             runtimeClassName: nvidia
-            hostNetwork: true
-            dnsPolicy: ClusterFirstWithHostNet
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: b200-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            nodeSelector:
+              vllm.ai/ci-pool: b200-isolated
+            dnsPolicy: ClusterFirst
             imagePullSecrets:
               - name: k8s-ecr-login-renew-docker-secret
             containers:
@@ -508,10 +527,10 @@ mirror_hardwares:
                   limits:
                     nvidia.com/gpu: 1
                 securityContext:
+                  allowPrivilegeEscalation: false
                   capabilities:
-                    add:
-                      - IPC_LOCK
-                      - SYS_RESOURCE
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm
@@ -520,27 +539,30 @@ mirror_hardwares:
                   - name: shared
                     mountPath: /mnt/shared
                 env:
+                  - name: VLLM_USAGE_SOURCE
+                    value: ci-test
                   - name: NCCL_CUMEM_HOST_ENABLE
                     value: "0"
+                  - name: NCCL_IB_HCA
+                    value: '=mlx5_0'
+                  - name: UCX_NET_DEVICES
+                    value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
-                        name: hf-token-secret
+                        name: hf-readonly-token
                         key: token
+                        optional: true
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: raid
-                hostPath:
-                  path: /raid
-                  type: DirectoryOrCreate
+                emptyDir: {}
               - name: shared
-                hostPath:
-                  path: /mnt/shared
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   b200_2:
     agents:
@@ -550,8 +572,15 @@ mirror_hardwares:
       - kubernetes:
           podSpec:
             runtimeClassName: nvidia
-            hostNetwork: true
-            dnsPolicy: ClusterFirstWithHostNet
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: b200-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            nodeSelector:
+              vllm.ai/ci-pool: b200-isolated
+            dnsPolicy: ClusterFirst
             imagePullSecrets:
               - name: k8s-ecr-login-renew-docker-secret
             containers:
@@ -560,10 +589,10 @@ mirror_hardwares:
                   limits:
                     nvidia.com/gpu: 2
                 securityContext:
+                  allowPrivilegeEscalation: false
                   capabilities:
-                    add:
-                      - IPC_LOCK
-                      - SYS_RESOURCE
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm
@@ -572,27 +601,30 @@ mirror_hardwares:
                   - name: shared
                     mountPath: /mnt/shared
                 env:
+                  - name: VLLM_USAGE_SOURCE
+                    value: ci-test
                   - name: NCCL_CUMEM_HOST_ENABLE
                     value: "0"
+                  - name: NCCL_IB_HCA
+                    value: '=mlx5_0'
+                  - name: UCX_NET_DEVICES
+                    value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
-                        name: hf-token-secret
+                        name: hf-readonly-token
                         key: token
+                        optional: true
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: raid
-                hostPath:
-                  path: /raid
-                  type: DirectoryOrCreate
+                emptyDir: {}
               - name: shared
-                hostPath:
-                  path: /mnt/shared
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   b200_3:
     agents:
@@ -602,8 +634,15 @@ mirror_hardwares:
       - kubernetes:
           podSpec:
             runtimeClassName: nvidia
-            hostNetwork: true
-            dnsPolicy: ClusterFirstWithHostNet
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: b200-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            nodeSelector:
+              vllm.ai/ci-pool: b200-isolated
+            dnsPolicy: ClusterFirst
             imagePullSecrets:
               - name: k8s-ecr-login-renew-docker-secret
             containers:
@@ -612,10 +651,10 @@ mirror_hardwares:
                   limits:
                     nvidia.com/gpu: 3
                 securityContext:
+                  allowPrivilegeEscalation: false
                   capabilities:
-                    add:
-                      - IPC_LOCK
-                      - SYS_RESOURCE
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm
@@ -624,27 +663,30 @@ mirror_hardwares:
                   - name: shared
                     mountPath: /mnt/shared
                 env:
+                  - name: VLLM_USAGE_SOURCE
+                    value: ci-test
                   - name: NCCL_CUMEM_HOST_ENABLE
                     value: "0"
+                  - name: NCCL_IB_HCA
+                    value: '=mlx5_0'
+                  - name: UCX_NET_DEVICES
+                    value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
-                        name: hf-token-secret
+                        name: hf-readonly-token
                         key: token
+                        optional: true
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: raid
-                hostPath:
-                  path: /raid
-                  type: DirectoryOrCreate
+                emptyDir: {}
               - name: shared
-                hostPath:
-                  path: /mnt/shared
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   b200_4:
     agents:
@@ -654,8 +696,15 @@ mirror_hardwares:
       - kubernetes:
           podSpec:
             runtimeClassName: nvidia
-            hostNetwork: true
-            dnsPolicy: ClusterFirstWithHostNet
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: b200-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            nodeSelector:
+              vllm.ai/ci-pool: b200-isolated
+            dnsPolicy: ClusterFirst
             imagePullSecrets:
               - name: k8s-ecr-login-renew-docker-secret
             containers:
@@ -664,10 +713,10 @@ mirror_hardwares:
                   limits:
                     nvidia.com/gpu: 4
                 securityContext:
+                  allowPrivilegeEscalation: false
                   capabilities:
-                    add:
-                      - IPC_LOCK
-                      - SYS_RESOURCE
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm
@@ -676,27 +725,30 @@ mirror_hardwares:
                   - name: shared
                     mountPath: /mnt/shared
                 env:
+                  - name: VLLM_USAGE_SOURCE
+                    value: ci-test
                   - name: NCCL_CUMEM_HOST_ENABLE
                     value: "0"
+                  - name: NCCL_IB_HCA
+                    value: '=mlx5_0'
+                  - name: UCX_NET_DEVICES
+                    value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
-                        name: hf-token-secret
+                        name: hf-readonly-token
                         key: token
+                        optional: true
             volumes:
               - name: devshm
                 emptyDir:
                   medium: Memory
               - name: raid
-                hostPath:
-                  path: /raid
-                  type: DirectoryOrCreate
+                emptyDir: {}
               - name: shared
-                hostPath:
-                  path: /mnt/shared
-                  type: DirectoryOrCreate
+                emptyDir: {}
 
   a2b3_npu_1:
     agents:

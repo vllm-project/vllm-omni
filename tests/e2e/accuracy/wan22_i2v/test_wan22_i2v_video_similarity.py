@@ -39,13 +39,13 @@ from tests.e2e.accuracy.wan22_i2v.wan22_i2v_video_similarity_common import (
     NUM_FRAMES,
     NUM_INFERENCE_STEPS,
     PROMPT,
-    RABBIT_IMAGE_URL,
     SEED,
     SIMILARITY_THRESHOLDS_BY_DEVICE,
     SIZE,
     WIDTH,
 )
 from tests.helpers.mark import hardware_test
+from tests.helpers.media import get_asset_path
 from tests.helpers.runtime import OmniServerParams
 
 pytestmark = [pytest.mark.diffusion]
@@ -54,6 +54,8 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 WORKSPACE_ROOT = REPO_ROOT.parent
 RUNNER_PATH = Path(__file__).with_name("run_wan22_i2v_diffusers_cp.py")
 RESULT_ROOT = Path(__file__).parent / "result"
+# Byte-identical copy of the former S3 input, omni-assets/rabbit.png.
+RABBIT_IMAGE_PATH = get_asset_path("wan22_i2v/rabbit.png")
 VIDEO_TIMEOUT_SECONDS = 60 * 60
 SERVER_CASES = [
     pytest.param(
@@ -129,7 +131,7 @@ def _runner_env() -> dict[str, str]:
 
 
 def _resolve_image_source(configured: str | None) -> str:
-    configured = configured or RABBIT_IMAGE_URL
+    configured = configured or str(RABBIT_IMAGE_PATH)
     candidate = Path(configured)
     if candidate.exists():
         return str(candidate.resolve())

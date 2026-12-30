@@ -51,6 +51,10 @@ _MULTIMODAL_BENCHMARK_FIELDS = [
     (defs.MEDIAN_AUDIO_TTFP_MS, float, field(default=0.0)),
     (defs.STD_AUDIO_TTFP_MS, float, field(default=0.0)),
     (defs.PERCENTILES_AUDIO_TTFP_MS, _PERCENTILE_ROWS_TYPE, field(default=None)),
+    ("num_audio_icl_samples", int, field(default=0)),
+    (defs.MEAN_AUDIO_ICL_MS, float, field(default=0.0)),
+    (defs.MEDIAN_AUDIO_ICL_MS, float, field(default=0.0)),
+    (defs.PERCENTILES_AUDIO_ICL_MS, _PERCENTILE_ROWS_TYPE, field(default=None)),
     (defs.TOTAL_AUDIO_DURATION_S, float, field(default=0.0)),
     (defs.TOTAL_AUDIO_FRAMES, int, field(default=0)),
     (defs.AUDIO_THROUGHPUT, float, field(default=0.0)),
@@ -223,6 +227,7 @@ def has_metric_samples(metrics: object, metric_name: str) -> bool:
         "tpot": "num_tpot_samples",
         "itl": "num_itl_samples",
         defs.AUDIO_TTFP: "num_audio_ttfp_samples",
+        defs.AUDIO_ICL: "num_audio_icl_samples",
         defs.AUDIO_RTF: "num_audio_rtf_samples",
         defs.VIDEO_TTFC: "num_video_ttfc_samples",
         defs.VIDEO_FPS: "num_video_fps_samples",
@@ -544,6 +549,7 @@ def process_one_metric(
         "itl": "Inter-token Latency",
         "e2el": "End-to-end Latency",
         defs.AUDIO_TTFP: "Time to First Packet",
+        defs.AUDIO_ICL: "Client Audio Inter-chunk Latency",
         defs.AUDIO_RTF: "Real Time Factor",
         defs.AUDIO_DURATION: "Audio Duration",
         defs.AUDIO_UNDERRUN: "Streaming Audio Underrun",
@@ -970,6 +976,16 @@ def build_stage_metrics_from_snapshots(
     return result
 
 
+def measured_audio_ttfp(output: RequestFuncOutput) -> float | None:
+    if not output.success:
+        return None
+    value = float(getattr(output, defs.AUDIO_TTFP, 0.0) or 0.0)
+    session = getattr(output, "duplex_session_metrics", None)
+    if isinstance(session, dict):
+        return value if session.get("ttfp_ms") is not None else None
+    return value if value > 0 else None
+
+
 def calculate_metrics(
     input_requests: list[SampleRequest],
     outputs: list[RequestFuncOutput],
@@ -1012,6 +1028,8 @@ def calculate_metrics(
     e2els: list[float] = []
     audio_ttfps: list[float] = []
     goodput_audio_ttfps: list[float | None] = []
+    collect_audio_icl = defs.AUDIO_ICL in selected_percentile_metrics
+    audio_chunk_intervals_s: list[float] = []
     audio_rtfs: list[float] = []
     audio_duration: list[float] = []
     audio_frames: list[int] = []
@@ -1032,6 +1050,8 @@ def calculate_metrics(
     input_audio_duration = 0.0
     for i in range(len(outputs)):
         if outputs[i].success:
+            if collect_audio_icl:
+                audio_chunk_intervals_s.extend(getattr(outputs[i], "audio_chunk_intervals_s", None) or ())
             output_len = outputs[i].output_tokens
 
             if not output_len:
@@ -1088,14 +1108,7 @@ def calculate_metrics(
             itls += outputs[i].itl
             session_metrics = getattr(outputs[i], "duplex_session_metrics", None)
             ttft_measured = not isinstance(session_metrics, dict) or session_metrics.get("ttft_ms") is not None
-            audio_ttfp_value = float(getattr(outputs[i], defs.AUDIO_TTFP, 0.0) or 0.0)
-            # Duplex records an explicit ttfp_ms presence bit. Other backends reuse
-            # audio_ttfp == 0.0 as "first packet not observed"; that sentinel must
-            # not satisfy an audio_ttfp SLO.
-            if isinstance(session_metrics, dict):
-                audio_ttfp_measured = session_metrics.get("ttfp_ms") is not None
-            else:
-                audio_ttfp_measured = audio_ttfp_value > 0
+            audio_ttfp = measured_audio_ttfp(outputs[i])
             audio_duration_value = float(getattr(outputs[i], defs.AUDIO_DURATION, 0.0) or 0.0)
             if isinstance(session_metrics, dict):
                 audio_rtf_measured = session_metrics.get("rtf") is not None
@@ -1127,12 +1140,12 @@ def calculate_metrics(
             else:
                 if ttft_measured:
                     ttfts.append(outputs[i].ttft)
-                if audio_ttfp_measured:
-                    audio_ttfps.append(audio_ttfp_value)
+                if audio_ttfp is not None:
+                    audio_ttfps.append(audio_ttfp)
                 if audio_rtf_measured:
                     audio_rtfs.append(getattr(outputs[i], defs.AUDIO_RTF, 0.0))
             goodput_ttfts.append(outputs[i].ttft if ttft_measured else None)
-            goodput_audio_ttfps.append(audio_ttfp_value if audio_ttfp_measured else None)
+            goodput_audio_ttfps.append(audio_ttfp)
             audio_duration.append(audio_duration_value)
             audio_frames.append(getattr(outputs[i], defs.AUDIO_FRAMES, 0))
             image_count = int(getattr(outputs[i], defs.IMAGE_COUNT, 0) or 0)
@@ -1296,6 +1309,11 @@ def calculate_metrics(
     )
     missing_duplex_value = float("nan") if duplex_metrics_present else 0
     stage_duration_summaries = aggregate_stage_durations(outputs)
+    audio_icl_mean_ms, audio_icl_median_ms, audio_icl_percentiles_ms = (
+        _percentile_rows_seconds(audio_chunk_intervals_s, selected_percentiles, to_ms=True)
+        if audio_chunk_intervals_s
+        else (0.0, 0.0, [])
+    )
     metrics = MultiModalsBenchmarkMetrics(
         completed=completed,
         failed=len(failed_outputs),
@@ -1329,6 +1347,10 @@ def calculate_metrics(
             "num_tpot_samples": len(tpots),
             "num_itl_samples": len(itls),
             "num_audio_ttfp_samples": len(audio_ttfps),
+            "num_audio_icl_samples": len(audio_chunk_intervals_s),
+            defs.MEAN_AUDIO_ICL_MS: audio_icl_mean_ms,
+            defs.MEDIAN_AUDIO_ICL_MS: audio_icl_median_ms,
+            defs.PERCENTILES_AUDIO_ICL_MS: audio_icl_percentiles_ms,
             "num_audio_rtf_samples": len(audio_rtfs),
             defs.MEAN_AUDIO_TTFP_MS: np.mean(audio_ttfps or missing_duplex_value) * 1000,
             defs.STD_AUDIO_TTFP_MS: np.std(audio_ttfps or missing_duplex_value) * 1000,

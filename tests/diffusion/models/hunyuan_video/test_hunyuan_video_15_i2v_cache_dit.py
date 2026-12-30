@@ -8,6 +8,7 @@ from diffusers import HunyuanVideo15Transformer3DModel as DiffusersTransformer
 from PIL import Image
 
 from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend
+from vllm_omni.diffusion.models.hunyuan_video import pipeline_hunyuan_video_1_5 as common
 from vllm_omni.diffusion.models.hunyuan_video import pipeline_hunyuan_video_1_5_i2v as i2v
 from vllm_omni.diffusion.models.hunyuan_video.hunyuan_video_15_transformer import HunyuanVideo15Transformer3DModel
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -53,7 +54,7 @@ def i2v_pipeline(mocker):
     image_embeds = torch.randn(1, 2, 16)
     mocker.patch.object(pipeline, "_get_image_embeds", return_value=image_embeds)
     mocker.patch.object(pipeline, "_get_image_latents", return_value=torch.randn(1, 2, 1, 4, 4))
-    mocker.patch.object(i2v, "current_omni_platform").is_available.return_value = False
+    mocker.patch.object(common, "current_omni_platform").is_available.return_value = False
     return pipeline
 
 
@@ -66,7 +67,6 @@ def test_i2v_cache_dit_counts_steps_when_cfg_changes(i2v_pipeline, mocker, subte
     backend = CacheDiTBackend({"max_warmup_steps": 4})
     backend.enable(pipeline)
     try:
-        # Reuse the same cache so the last request catches CFG state leaking from the second.
         for index, (guidance_scale, expected_cfg) in enumerate(((1.0, False), (4.0, True), (1.0, False))):
             with subtests.test(request_index=index, guidance_scale=guidance_scale):
                 backend.refresh(pipeline, 4, verbose=False)

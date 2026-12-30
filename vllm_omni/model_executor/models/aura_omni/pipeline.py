@@ -39,7 +39,6 @@ AURA_OMNI_PIPELINE = PipelineConfig(
             requires_multimodal_data=True,
             engine_output_type="text",
             model_arch="Qwen3ASRForConditionalGeneration",
-            # Takes effect only when the deploy selects model_runner v2.
             supports_native_mrv2_data_plane=True,
             sampling_constraints={"detokenize": True},
         ),
@@ -117,6 +116,8 @@ AURA_OMNI_JUDGED_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=1,
             model_stage="response_judge",
+            supports_native_mrv2_data_plane=True,
+            supports_duplex_mrv2=True,
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(0,),
             owns_tokenizer=True,

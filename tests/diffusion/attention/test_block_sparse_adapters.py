@@ -27,6 +27,10 @@ def sparse_adapter(request):
         if torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3)):
             pytest.skip("Requires Hopper or datacenter Blackwell")
         pytest.importorskip("flash_attn.cute")
+    elif request.param == "CUDNN_ATTN":
+        if torch.cuda.get_device_capability() != (9, 0):
+            pytest.skip("These cuDNN BSA cases are exercised on Hopper")
+        pytest.importorskip("cudnn.torch")
     else:
         pytest.importorskip("flashinfer.sparse")
     adapter_cls = DiffusionAttentionBackendEnum[request.param].get_class().get_block_sparse_adapter()
@@ -38,6 +42,7 @@ def sparse_adapter(request):
         torch.compiler.reset()
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.parametrize(
     "sparse_adapter,kv_heads,dtype,pattern,compile_case,value_size",
     [
@@ -74,6 +79,24 @@ def sparse_adapter(request):
             (torch.bfloat16, "full", False),
             (torch.bfloat16, "per_row", True),
         )
+    ]
+    + [
+        pytest.param(
+            "CUDNN_ATTN",
+            kv_heads,
+            dtype,
+            pattern,
+            compile_case,
+            value_size,
+            marks=hardware_marks(res={"cuda": "H100"}, num_cards=1),
+        )
+        for value_size in (64, 128)
+        for kv_heads, dtype, pattern, compile_case in (
+            (1, torch.float16, "per_row", False),
+            (2, torch.bfloat16, "per_row", True),
+            (4, torch.float16, "per_row", False),
+            (4, torch.bfloat16, "full", False),
+        )
     ],
     indirect=["sparse_adapter"],
 )
@@ -85,7 +108,7 @@ def test_selected_attention_contract(sparse_adapter, kv_heads, dtype, pattern, c
     block_size = (256, 128) if blackwell else (64, 64)
     q, k, v = make_attention_inputs(
         kv_heads=kv_heads,
-        q_len=513 if blackwell else 129,
+        q_len=128 if sparse_adapter.provider == "CUDNN_ATTN" else (513 if blackwell else 129),
         kv_len=577 if blackwell else 193,
         value_size=value_size,
         dtype=dtype,

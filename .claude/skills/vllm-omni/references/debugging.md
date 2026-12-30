@@ -33,7 +33,7 @@ Environment variable contract: `docs/configuration/environment_variables.md` and
 | Request stalls mid-pipeline | Downstream stage waiting for upstream payload; connector or NIXL timeout | `VLLM_OMNI_INPUT_WAIT_TIMEOUT_S` (default 600), `VLLM_OMNI_CONNECTOR_RECV_POLL_MS`, `VLLM_OMNI_NIXL_*`; `--log-stats` transfer timings |
 | `NativeKVHandoffError` | A request lost its producer binding or transfer metadata | `vllm_omni/engine/errors.py`; check replica routing and aborts |
 | High TTFT while GPUs are idle | Orchestrator loop saturation or queue backlog | `--enable-orch-monitor`; `VLLM_OMNI_EVENT_DRIVEN_ORCH`; `docs/contributing/profiling.md` |
-| High AUDIO_TTFP | Talker/code2wav slow to first chunk; first-chunk size too large | `--print-stage`; connector `initial_codec_chunk_frames`; `VLLM_OMNI_TALKER_FIRST_AUDIO` |
+| High AUDIO_TTFP | Talker/code2wav slow to first chunk; first-chunk size too large | `--print-stage`; connector `initial_codec_chunk_frames`; `talker_first_audio`; `VLLM_OMNI_TALKER_FIRST_AUDIO` |
 | AUDIO_RTF ≥ 1 under load | Talker or code2wav saturated; batch limits too low | Per-stage `max_num_seqs`; stage replicas; profile the slow stage |
 | Good RTF but audible gaps | Bursty chunk delivery | Bench `audio_continuity_ok_rate`; codec chunk/context frames in the connector config |
 | Truncated or repeated streaming audio | Delta vs cumulative audio confusion in output handling | `vllm_omni/outputs/output_processor.py`; model output path |

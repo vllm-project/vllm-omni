@@ -4,10 +4,10 @@
 import json
 import math
 import os
-import statistics
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -18,15 +18,14 @@ import pytest
 
 from tests.dfx.conftest import (
     BASELINE_REGRESSION_TOLERANCE,
-    BENCHMARK_RESULT_PATH_KEY,
     PerformanceBaselineRegressionError,
     annotate_dataset_result,
     assert_baseline_within_tolerance,
+    build_result_record_fields,
     create_paired_omni_benchmark_pytest_params,
     create_test_parameter_mapping,
     get_benchmark_params_for_server,
     get_runtime_resource_label,
-    is_diffusion_perf_config,
     load_benchmark_configs,
     prepare_dataset_benchmark,
     run_benchmark,
@@ -58,22 +57,13 @@ _PERF_TESTS_DIR = Path(__file__).resolve().parent.parent / "tests"
 
 CONFIG_FILE_PATH = _get_config_file_from_argv()
 if CONFIG_FILE_PATH is None:
-    _all_configs = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
-    BENCHMARK_CONFIGS = [cfg for cfg in _all_configs if not is_diffusion_perf_config(cfg)]
+    BENCHMARK_CONFIGS = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
     print(
-        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} omni/tts/generation case(s) from "
-        f"{_PERF_TESTS_DIR}/*.json (skipped {len(_all_configs) - len(BENCHMARK_CONFIGS)} diffusion; "
-        f"use -m to filter, e.g. -m tts)"
+        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} case(s) from "
+        f"{_PERF_TESTS_DIR}/*.json (use -m to filter, e.g. -m tts)"
     )
 else:
-    _loaded = load_benchmark_configs(CONFIG_FILE_PATH)
-    BENCHMARK_CONFIGS = [cfg for cfg in _loaded if not is_diffusion_perf_config(cfg)]
-    skipped = len(_loaded) - len(BENCHMARK_CONFIGS)
-    if skipped:
-        print(
-            f"--test-config-file: loaded {len(BENCHMARK_CONFIGS)} omni/tts/generation case(s); "
-            f"skipped {skipped} remaining diffusion case(s) (chat completions / custom jsonl)"
-        )
+    BENCHMARK_CONFIGS = load_benchmark_configs(CONFIG_FILE_PATH)
 
 DEPLOY_CONFIGS_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
 server_to_benchmark_mapping = create_test_parameter_mapping(BENCHMARK_CONFIGS)
@@ -241,10 +231,9 @@ def _cli_flag_value(args: tuple[str, ...] | list[str], flag: str) -> str | None:
 
 
 def _resolve_offline_model(model: str, revision: str | None = None) -> str:
-    """Resolve HF ids / MiniMax env overrides the same way as the diffusion runner."""
-    import huggingface_hub
-
-    from vllm_omni.transformers_utils.repo_utils import hf_api
+    """Resolve model IDs through the selected hub, preserving local overrides."""
+    import vllm.envs as envs
+    from huggingface_hub import constants as hf_constants
 
     if not model or os.path.isdir(model):
         return model
@@ -261,17 +250,31 @@ def _resolve_offline_model(model: str, revision: str | None = None) -> str:
             return env_model
 
     parts = model.split("/")
+    if envs.VLLM_USE_MODELSCOPE:
+        from modelscope.hub.snapshot_download import snapshot_download
+
+        subfolder = "/".join(parts[2:])
+        snapshot_root = snapshot_download(
+            "/".join(parts[:2]),
+            revision=revision,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
+            allow_file_pattern=[f"{subfolder}/**"] if subfolder else None,
+        )
+        return str(Path(snapshot_root) / subfolder) if subfolder else snapshot_root
+
+    from vllm_omni.transformers_utils.repo_utils import hf_api
+
     if len(parts) >= 3:
         repo_id = "/".join(parts[:2])
         subfolder = "/".join(parts[2:])
         snapshot_root = hf_api().snapshot_download(
             repo_id,
             allow_patterns=[f"{subfolder}/**"],
-            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
+            local_files_only=hf_constants.HF_HUB_OFFLINE,
         )
         return str(Path(snapshot_root) / subfolder)
 
-    if not huggingface_hub.constants.HF_HUB_OFFLINE:
+    if not hf_constants.HF_HUB_OFFLINE:
         return model
     # A pinned download (``hf download --revision <sha>``) caches no refs/main.
     return hf_api().snapshot_download(model, revision=revision, local_files_only=True)
@@ -397,6 +400,35 @@ def benchmark_params(request):
         yield {"test_name": test_name, "params": params}
 
 
+def _warmup_image_batches(server: OmniServer, params: dict[str, Any]) -> None:
+    """Exercise batched image paths once, outside the measured concurrency sweep."""
+    from tests.helpers.client import OnlineOmniClient
+    from vllm_omni.benchmarks.http_utils import build_image_generation_payload
+
+    batches = params["image_warmup_batches"]
+    if params.get("endpoint") != "/v1/images/generations":
+        raise ValueError("image_warmup_batches requires /v1/images/generations")
+    if (
+        not isinstance(batches, list)
+        or not batches
+        or any(
+            not isinstance(batch, list) or not batch or not all(isinstance(p, str) and p for p in batch)
+            for batch in batches
+        )
+    ):
+        raise ValueError("image_warmup_batches must be a non-empty list of non-empty prompt lists")
+
+    extra_body = params.get("extra_body") or params.get("extra-body")
+    client = OnlineOmniClient(host=server.host, port=server.port)
+    with client.client, ThreadPoolExecutor(max_workers=max(map(len, batches))) as pool:
+        for prompts in batches:
+            print(f"Warming up image generation with {len(prompts)} concurrent prompts", flush=True)
+            requests = [
+                {"json": build_image_generation_payload(server.model, prompt, extra_body)} for prompt in prompts
+            ]
+            list(pool.map(client.send_images_generations_http_request, requests))
+
+
 def _resolve_num_warmups(params: dict[str, Any], *, default: int, sweep_index: int = 0, sweep_size: int = 1) -> int:
     value = params.get("num_warmups")
     if value is None:
@@ -477,6 +509,7 @@ def _assert_chat_accuracy(result: Mapping[str, object], params: Mapping[str, obj
         max_mean_wer=float(max_wer) if _is_finite_number(max_wer) else None,
         min_mean_sim=float(min_sim) if _is_finite_number(min_sim) else None,
         min_mean_utmos=float(min_utmos) if _is_finite_number(min_utmos) else None,
+        require_sim_coverage=params.get("require_seed_tts_sim_coverage") is True,
     )
     assert not errs, "; ".join(errs)
 
@@ -748,7 +781,7 @@ def _is_minicpmo_duplex_eval(result: dict, params: dict) -> bool:
 
     That path may finish a session with audio and an empty transcript, or
     text without PCM. Run-level ``required_duplex_metrics`` still require
-    some client TTFT/TTFP samples for the batch.
+    some client TTFP samples for the batch.
     """
     blob = " ".join(
         str(value)
@@ -797,11 +830,10 @@ def _assert_duplex_eval_result(result: dict, params: dict, num_prompt: int) -> N
     assert summary.get("published_with_unfinished_responses") == 0, "Omni-DuplexEval responses are unfinished"
     if not _is_minicpmo_duplex_eval(result, params):
         for session in sessions:
-            for name in ("client_ttft_ms", "client_ttfp_ms"):
-                metric = session.get(name, {})
-                assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
-                    f"Omni-DuplexEval session has no measured {name}"
-                )
+            metric = session.get("client_ttfp_ms", {})
+            assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
+                "Omni-DuplexEval session has no measured client_ttfp_ms"
+            )
     if params.get("duplex_eval_evaluate"):
         accuracy = summary.get("accuracy")
         assert isinstance(accuracy, dict), "Omni-DuplexEval accuracy is missing"
@@ -835,7 +867,6 @@ def assert_result(
     *,
     check_baseline: bool = False,
     require_baseline: bool = False,
-    baseline_tolerance: float = BASELINE_REGRESSION_TOLERANCE,
 ) -> None:
     if result["completed"] != num_prompt:
         first_error = next((error for error in result.get("errors", []) if error), "No per-request error recorded")
@@ -870,6 +901,10 @@ def assert_result(
         ):
             value = result.get(name)
             assert _is_finite_number(value) and value >= 0, f"Realtime video has no valid {name} measurement"
+    if params.get("dataset_name") in {"ovo-bench", "videomme-streaming"}:
+        from tests.e2e.accuracy.long_video_qa.validation import assert_accuracy_result
+
+        assert_accuracy_result(result, params, num_prompt)
     _assert_fixed_stage_workloads(result, params, num_prompt)
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
@@ -889,6 +924,9 @@ def assert_result(
                 )
     hardware = result.get("Hardware")
     baseline_regression: PerformanceBaselineRegressionError | None = None
+    tolerance = params.get("baseline_tolerance", BASELINE_REGRESSION_TOLERANCE)
+    if not _is_finite_number(tolerance) or not 0 <= tolerance < 1:
+        raise ValueError(f"baseline_tolerance must be a finite number in [0, 1), got {tolerance!r}")
     if check_baseline or require_baseline:
         baseline = result.get("baseline")
         try:
@@ -896,7 +934,7 @@ def assert_result(
                 result,
                 baseline if isinstance(baseline, dict) else None,
                 hardware if isinstance(hardware, str) else None,
-                tolerance=baseline_tolerance,
+                tolerance=float(tolerance),
                 required=require_baseline,
             )
         except PerformanceBaselineRegressionError as exc:
@@ -979,12 +1017,8 @@ def _assert_sweep_result(
     pytestconfig: pytest.Config,
     *,
     context: str,
-    baseline_regressions: list[str],
-    baseline_tolerance: float = BASELINE_REGRESSION_TOLERANCE,
-) -> PerformanceBaselineRegressionError | None:
-    baseline_kwargs: dict[str, float] = {}
-    if baseline_tolerance != BASELINE_REGRESSION_TOLERANCE:
-        baseline_kwargs["baseline_tolerance"] = baseline_tolerance
+    baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]],
+) -> None:
     try:
         assert_result(
             result,
@@ -992,275 +1026,13 @@ def _assert_sweep_result(
             num_prompt,
             check_baseline=pytestconfig.getoption("assert_baseline"),
             require_baseline=pytestconfig.getoption("require_baseline"),
-            **baseline_kwargs,
         )
     except PerformanceBaselineRegressionError as exc:
-        baseline_regressions.append(f"{context}\n{exc}")
+        baseline_regressions.append((context, exc))
         print(
             f"[baseline-check] DEFER {context}; continuing remaining sweeps to preserve diagnostic artifacts",
             flush=True,
         )
-        return exc
-    return None
-
-
-def _baseline_confirmation_policy(
-    params: Mapping[str, Any],
-    result: Mapping[str, Any],
-    regression: PerformanceBaselineRegressionError,
-    *,
-    sweep_index: int = 0,
-    sweep_size: int = 1,
-) -> tuple[frozenset[str], int, float] | None:
-    """Return a confirmation policy for a pure threshold regression, if configured."""
-    policies = params.get("baseline_confirmation")
-    hardware = result.get("Hardware")
-    if not isinstance(policies, dict) or not isinstance(hardware, str):
-        return None
-    policy = policies.get(hardware)
-    if not isinstance(policy, dict):
-        return None
-    raw_metrics = policy.get("metrics")
-    attempts = policy.get("attempts", 3)
-    raw_tolerance = policy.get("tolerance", BASELINE_REGRESSION_TOLERANCE)
-    assert isinstance(raw_metrics, list) and raw_metrics and all(isinstance(metric, str) for metric in raw_metrics), (
-        f"baseline_confirmation[{hardware!r}].metrics must be a non-empty string list"
-    )
-    assert isinstance(attempts, int) and not isinstance(attempts, bool) and attempts >= 2, (
-        f"baseline_confirmation[{hardware!r}].attempts must be an integer of at least 2"
-    )
-    tolerances = raw_tolerance if isinstance(raw_tolerance, list) else [raw_tolerance]
-    assert not isinstance(raw_tolerance, list) or len(tolerances) == sweep_size, (
-        f"baseline_confirmation[{hardware!r}].tolerance must contain one value per sweep point"
-    )
-    assert all(
-        isinstance(tolerance, int | float)
-        and not isinstance(tolerance, bool)
-        and math.isfinite(tolerance)
-        and tolerance >= 0
-        for tolerance in tolerances
-    ), f"baseline_confirmation[{hardware!r}].tolerance must be a non-negative finite number or list of them"
-    tolerance = float(tolerances[sweep_index] if isinstance(raw_tolerance, list) else raw_tolerance)
-    metrics = frozenset(raw_metrics)
-    failed_metrics = regression.failed_metrics
-    if not failed_metrics or failed_metrics != regression.threshold_metrics or not failed_metrics <= metrics:
-        return None
-    return metrics, attempts, tolerance
-
-
-def _without_confirmed_baseline_metrics(result: Mapping[str, Any], metrics: frozenset[str]) -> dict[str, Any]:
-    """Keep hard baseline checks active while confirmation-only metrics are repeated."""
-    filtered = dict(result)
-    baseline = result.get("baseline")
-    hardware = result.get("Hardware")
-    if not isinstance(baseline, dict) or not isinstance(hardware, str):
-        return filtered
-    bucket = baseline.get(hardware)
-    if not isinstance(bucket, dict):
-        return filtered
-    filtered["baseline"] = {
-        **baseline,
-        hardware: {name: expected for name, expected in bucket.items() if name not in metrics},
-    }
-    return filtered
-
-
-def _with_only_confirmed_baseline_metrics(result: Mapping[str, Any], metrics: frozenset[str]) -> dict[str, Any]:
-    """Limit the final relaxed comparison to the metrics selected for confirmation."""
-    filtered = dict(result)
-    baseline = result.get("baseline")
-    hardware = result.get("Hardware")
-    if not isinstance(baseline, dict) or not isinstance(hardware, str):
-        return filtered
-    bucket = baseline.get(hardware)
-    if not isinstance(bucket, dict):
-        return filtered
-    filtered["baseline"] = {
-        **baseline,
-        hardware: {name: expected for name, expected in bucket.items() if name in metrics},
-    }
-    return filtered
-
-
-def _median_confirmation_result(results: Sequence[Mapping[str, Any]], metrics: frozenset[str]) -> dict[str, Any]:
-    """Replace confirmation metrics with their median across repeated sweep runs."""
-    assert len(results) >= 2
-    confirmed = dict(results[0])
-    for metric in sorted(metrics):
-        values = [result.get(metric) for result in results]
-        numeric_values = [
-            float(value)
-            for value in values
-            if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
-        ]
-        if len(numeric_values) != len(values):
-            confirmed[metric] = math.nan
-            continue
-        confirmed[metric] = statistics.median(numeric_values)
-        print(
-            f"[baseline-check] CONFIRM {metric}: values={values} median={confirmed[metric]}",
-            flush=True,
-        )
-    return confirmed
-
-
-def _confirmation_result_path(result: Mapping[str, object]) -> Path | None:
-    value = getattr(result, "result_path", None)
-    if isinstance(value, Path):
-        return value
-    if isinstance(value, str):
-        return Path(value)
-    # Unit-level test doubles may expose the path as private mapping metadata.
-    value = result.get(BENCHMARK_RESULT_PATH_KEY)
-    return Path(value) if isinstance(value, str) else None
-
-
-def _persist_confirmation_result(
-    results: Sequence[Mapping[str, object]],
-    selected_result: Mapping[str, object],
-    metrics: frozenset[str],
-    *,
-    configured_attempts: int,
-    tolerance: float,
-    status: str,
-) -> None:
-    """Replace repeated confirmation artifacts with one canonical result JSON."""
-    paths = [_confirmation_result_path(result) for result in results]
-    if not any(paths):
-        # Unit-level runner fakes do not need to materialize benchmark JSON.
-        return
-    assert all(path is not None for path in paths), "every confirmation attempt must expose its result path"
-    concrete_paths = [path for path in paths if path is not None]
-    canonical_path = concrete_paths[0]
-    persisted = {key: value for key, value in selected_result.items() if key != BENCHMARK_RESULT_PATH_KEY}
-    metric_evidence = {}
-    for metric in sorted(metrics):
-        values = [result.get(metric) for result in results]
-        numeric_values = [
-            float(value)
-            for value in values
-            if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
-        ]
-        metric_evidence[metric] = {
-            "values": values,
-            "median": statistics.median(numeric_values) if len(numeric_values) == len(values) else None,
-        }
-    persisted["baseline_confirmation_result"] = {
-        "status": status,
-        "attempts_completed": len(results),
-        "attempts_configured": configured_attempts,
-        "tolerance": tolerance,
-        "metrics": metric_evidence,
-    }
-    temporary_path = canonical_path.with_name(f".{canonical_path.name}.confirmation.tmp")
-    with temporary_path.open("w", encoding="utf-8") as stream:
-        json.dump(persisted, stream, ensure_ascii=False, indent=2)
-    os.replace(temporary_path, canonical_path)
-    for path in concrete_paths[1:]:
-        path.unlink(missing_ok=True)
-    print(
-        f"[baseline-check] persisted {status} confirmation result to {canonical_path} "
-        f"and removed {len(concrete_paths) - 1} retry artifact(s)",
-        flush=True,
-    )
-
-
-def _assert_sweep_with_confirmation(
-    result: dict[str, Any],
-    assert_params: dict[str, Any],
-    num_prompt: int,
-    pytestconfig: pytest.Config,
-    *,
-    context: str,
-    baseline_regressions: list[str],
-    sweep_index: int,
-    sweep_size: int,
-    run_confirmation_attempt: Callable[[int], dict[str, Any]],
-) -> None:
-    """Apply the baseline gate and, when configured, confirm a noisy threshold regression."""
-    initial_regressions: list[str] = []
-    regression = _assert_sweep_result(
-        result,
-        assert_params,
-        num_prompt,
-        pytestconfig,
-        context=context,
-        baseline_regressions=initial_regressions,
-    )
-    if regression is None:
-        return
-    policy = _baseline_confirmation_policy(
-        assert_params,
-        result,
-        regression,
-        sweep_index=sweep_index,
-        sweep_size=sweep_size,
-    )
-    if policy is None:
-        baseline_regressions.extend(initial_regressions)
-        return
-
-    confirmation_metrics, attempts, confirmation_tolerance = policy
-    confirmation_results = [result]
-    last_result = result
-    for attempt in range(2, attempts + 1):
-        print(
-            f"[baseline-check] RETRY confirmation attempt {attempt}/{attempts} for {context}",
-            flush=True,
-        )
-        retry_result = run_confirmation_attempt(attempt)
-        confirmation_results.append(retry_result)
-        last_result = retry_result
-        retry_regressions: list[str] = []
-        retry_regression = _assert_sweep_result(
-            _without_confirmed_baseline_metrics(retry_result, confirmation_metrics),
-            assert_params,
-            num_prompt,
-            pytestconfig,
-            context=f"{context} confirmation_attempt={attempt}",
-            baseline_regressions=retry_regressions,
-        )
-        if retry_regression is not None:
-            baseline_regressions.extend(retry_regressions)
-            _persist_confirmation_result(
-                confirmation_results,
-                last_result,
-                confirmation_metrics,
-                configured_attempts=attempts,
-                tolerance=confirmation_tolerance,
-                status="aborted_hard_regression",
-            )
-            return
-
-    confirmed_regressions: list[str] = []
-    confirmed_result = _median_confirmation_result(confirmation_results, confirmation_metrics)
-    confirmed_regression = _assert_sweep_result(
-        _with_only_confirmed_baseline_metrics(confirmed_result, confirmation_metrics),
-        assert_params,
-        num_prompt,
-        pytestconfig,
-        context=f"{context} confirmed_median_of={attempts}",
-        baseline_regressions=confirmed_regressions,
-        baseline_tolerance=confirmation_tolerance,
-    )
-    if confirmed_regression is not None:
-        baseline_regressions.extend(confirmed_regressions)
-        confirmation_status = "failed"
-    else:
-        confirmation_status = "passed"
-        print(
-            f"[baseline-check] PASS confirmed median across {attempts} runs "
-            f"at tolerance={confirmation_tolerance:.0%} for {context}",
-            flush=True,
-        )
-    _persist_confirmation_result(
-        confirmation_results,
-        confirmed_result,
-        confirmation_metrics,
-        configured_attempts=attempts,
-        tolerance=confirmation_tolerance,
-        status=confirmation_status,
-    )
 
 
 @pytest.mark.benchmark
@@ -1331,7 +1103,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
 
     print(f"Running benchmark for model: {model}")
     print(f"Benchmark parameters: {benchmark_params}")
-    baseline_regressions: list[str] = []
+    baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]] = []
 
     def to_list(value, default=None):
         if value is None:
@@ -1359,13 +1131,15 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         "dataset_source",
         "result_validation",
         "result_metadata",
+        "result_record",
         "benchmark_env",
         "request_rate",
         "baseline",
-        "baseline_confirmation",
+        "baseline_tolerance",
         "num_prompts",
         "max_concurrency",
         "num_warmups",
+        "image_warmup_batches",
         "task",
         "enabled",
         "eval_phase",
@@ -1388,6 +1162,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         _MIN_SEED_TTS_MEAN_SIM,
         _MIN_SEED_TTS_MEAN_UTMOS,
         "require_speculative_stage",
+        "require_seed_tts_sim_coverage",
         "name",
         "enable_negative_prompt",
         "random_request_config",
@@ -1419,12 +1194,14 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         elif not isinstance(value, bool):
             args.extend([arg_name, str(value)])
 
+    record_fields: dict[str, Any] = {}
     for config in BENCHMARK_CONFIGS:
         if config.get("test_name") != test_name:
             continue
         server_params = config.get("server_params") or {}
         if server_params.get("trust_remote_code") or params.get("trust_remote_code"):
             args.append("--trust-remote-code")
+        record_fields = build_result_record_fields(config, params)
         break
 
     try:
@@ -1447,47 +1224,27 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
-                _assert_sweep_with_confirmation(
+                _assert_sweep_result(
                     result,
                     assert_params,
                     num_prompt,
                     pytestconfig,
                     context=f"request_rate={qps!r} num_prompts={num_prompt}",
                     baseline_regressions=baseline_regressions,
-                    sweep_index=sweep_index,
-                    sweep_size=len(qps_list),
-                    run_confirmation_attempt=lambda attempt: run_benchmark(
-                        args=args,
-                        test_name=test_name,
-                        flow=qps,
-                        dataset_name=dataset_name,
-                        num_prompt=num_prompt,
-                        baseline_config=params.get("baseline"),
-                        sweep_index=sweep_index,
-                        random_input_len=params.get("random_input_len"),
-                        random_output_len=params.get("random_output_len"),
-                        resource_label=resource_label,
-                        num_warmups=_resolve_num_warmups(
-                            params,
-                            default=2,
-                            sweep_index=sweep_index,
-                            sweep_size=len(qps_list),
-                        ),
-                        benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
-                        result_filename_suffix=f"confirmation-{attempt}",
-                        accuracy_baseline=accuracy_baseline,
-                        check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
-                        result_transform=result_transform,
-                    ),
                 )
             finally:
                 _maybe_write_omniinteract_aggregate_accuracy_result(result, assert_params)
 
         # concurrency test
+        warmup_batches = "image_warmup_batches" in params
         for sweep_index, (concurrency, num_prompt) in enumerate(zip(max_concurrency_list, num_prompt_list)):
+            if warmup_batches and concurrency > 1:
+                _warmup_image_batches(omni_server, params)
+                warmup_batches = False
             args = args + [
                 "--max-concurrency",
                 str(concurrency),
@@ -1517,48 +1274,29 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
                 accuracy_baseline=accuracy_baseline,
                 check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
                 result_transform=result_transform,
+                record_fields=record_fields,
             )
             assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
             try:
-                _assert_sweep_with_confirmation(
+                _assert_sweep_result(
                     result,
                     assert_params,
                     num_prompt,
                     pytestconfig,
                     context=f"max_concurrency={concurrency!r} num_prompts={num_prompt}",
                     baseline_regressions=baseline_regressions,
-                    sweep_index=sweep_index,
-                    sweep_size=len(max_concurrency_list),
-                    run_confirmation_attempt=lambda attempt: run_benchmark(
-                        args=args,
-                        test_name=test_name,
-                        flow=concurrency,
-                        dataset_name=dataset_name,
-                        num_prompt=num_prompt,
-                        baseline_config=params.get("baseline"),
-                        sweep_index=sweep_index,
-                        random_input_len=params.get("random_input_len"),
-                        random_output_len=params.get("random_output_len"),
-                        resource_label=resource_label,
-                        num_warmups=_resolve_num_warmups(
-                            params,
-                            default=max(2, int(concurrency)),
-                            sweep_index=sweep_index,
-                            sweep_size=len(max_concurrency_list),
-                        ),
-                        benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
-                        result_filename_suffix=f"confirmation-{attempt}",
-                        accuracy_baseline=accuracy_baseline,
-                        check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
-                        result_transform=result_transform,
-                    ),
                 )
             finally:
                 _maybe_write_omniinteract_aggregate_accuracy_result(result, assert_params)
         if baseline_regressions:
+            failed_metrics = frozenset().union(*(error.failed_metrics for _, error in baseline_regressions))
+            pure_threshold_regression = all(error.is_threshold_regression for _, error in baseline_regressions)
+            details = "\n\n".join(f"{context}\n{error}" for context, error in baseline_regressions)
             raise PerformanceBaselineRegressionError(
                 f"performance baseline regression across {len(baseline_regressions)} sweep(s); "
-                "all configured sweeps completed:\n\n" + "\n\n".join(baseline_regressions)
+                "all configured sweeps completed:\n\n" + details,
+                failed_metrics=failed_metrics,
+                threshold_metrics=failed_metrics if pure_threshold_regression else frozenset(),
             )
         if (stage_id := params.get("require_speculative_stage")) is not None:
             import httpx

@@ -22,6 +22,12 @@ uv pip install vllm-omni==0.34.0
 uv pip check
 ```
 
+These commands install the latest published release pair. A source checkout of
+`main` targets the vLLM 0.35.0 release instead, which is installed from
+a commit-scoped CUDA 13.2 (`cu132`) wheel index with a separately selected
+PyTorch backend; follow the
+[CUDA build-from-source instructions](installation/gpu.md#build-wheel-from-source).
+
 For Docker, source builds, other platforms, or upgrades from older releases,
 see the [installation guide](installation/README.md).
 

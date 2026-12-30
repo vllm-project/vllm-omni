@@ -113,7 +113,9 @@ def test_build_ray_diffusion_config_preserves_explicit_stage_env(monkeypatch, ty
         runtime_cfg=runtime_cfg, stage_id=1, cfg_kv_collect_func=None, default_sampling_params=None
     )
     config = types.SimpleNamespace(
-        distributed_executor_backend="ray", parallel_config=types.SimpleNamespace(world_size=2)
+        execution_device=None,
+        distributed_executor_backend="ray",
+        parallel_config=types.SimpleNamespace(world_size=2),
     )
     monkeypatch.setattr(init_mod, "build_engine_args_dict", lambda *args: {})
     monkeypatch.setattr(init_mod, "OmniDiffusionConfig", lambda **kwargs: config)
@@ -129,6 +131,156 @@ def test_build_ray_diffusion_config_preserves_explicit_stage_env(monkeypatch, ty
     assert result.ray_worker_env == {"CUSTOM_PLUGIN_SETTING": "stage", "OMP_NUM_THREADS": "2"}
     assert result.num_gpus == 2
     assert env["OMP_NUM_THREADS"] == 2
+
+
+@pytest.mark.parametrize(
+    ("stage_role", "model_stage"),
+    [
+        ("encode", None),
+        (None, "encode"),
+    ],
+)
+def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch, stage_role, model_stage):
+    from vllm_omni.engine import stage_init_utils as init_mod
+
+    metadata = types.SimpleNamespace(
+        runtime_cfg=OmniStageRuntimeConfig(devices="cpu"),
+        stage_id=0,
+        cfg_kv_collect_func=None,
+        default_sampling_params=None,
+    )
+    config = types.SimpleNamespace(
+        execution_device=None,
+        stage_role=stage_role,
+        model_stage=model_stage,
+        distributed_executor_backend="mp",
+        parallel_config=types.SimpleNamespace(world_size=1),
+    )
+    monkeypatch.setattr(init_mod, "build_engine_args_dict", lambda *args: {})
+    monkeypatch.setattr(init_mod, "OmniDiffusionConfig", lambda **kwargs: config)
+
+    result = init_mod.build_diffusion_config("model", {}, metadata)
+
+    assert result.execution_device == "cpu"
+    assert result.num_gpus == 1
+
+
+@pytest.mark.parametrize(
+    ("stage_role", "model_stage", "world_size", "backend", "extra_attrs", "error"),
+    [
+        ("denoise", None, 1, "mp", {}, "supported only for diffusion encode stages"),
+        (None, "dit", 1, "mp", {}, "supported only for diffusion encode stages"),
+        ("encode", None, 2, "mp", {}, "requires world_size=1"),
+        ("encode", None, 1, "ray", {}, "only supports distributed_executor_backend='mp'"),
+        ("encode", None, 1, "uni", {}, "only supports distributed_executor_backend='mp'"),
+        (
+            "encode",
+            None,
+            1,
+            "vllm_omni.diffusion.executor.uniproc_executor.UniProcDiffusionExecutor",
+            {},
+            "only supports distributed_executor_backend='mp'",
+        ),
+        (
+            "encode",
+            None,
+            1,
+            "vllm_omni.diffusion.executor.ray_executor.RayDiffusionExecutor",
+            {},
+            "only supports distributed_executor_backend='mp'",
+        ),
+        ("encode", None, 1, "mp", {"enable_sleep_mode": True}, "does not support enable_sleep_mode=True"),
+        (
+            "encode",
+            None,
+            1,
+            "mp",
+            {"diffusion_kv_mode": "paged_scheduler"},
+            "does not support paged diffusion KV cache",
+        ),
+    ],
+)
+def test_build_diffusion_config_rejects_unsupported_cpu_stage(
+    monkeypatch, stage_role, model_stage, world_size, backend, extra_attrs, error
+):
+    from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+    from vllm_omni.engine import stage_init_utils as init_mod
+
+    resolved_extras = {
+        key: DiffusionKVCacheMode(value) if key == "diffusion_kv_mode" else value for key, value in extra_attrs.items()
+    }
+    metadata = types.SimpleNamespace(
+        runtime_cfg=OmniStageRuntimeConfig(devices="cpu"),
+        stage_id=0,
+        cfg_kv_collect_func=None,
+        default_sampling_params=None,
+    )
+    config = types.SimpleNamespace(
+        execution_device=None,
+        stage_role=stage_role,
+        model_stage=model_stage,
+        distributed_executor_backend=backend,
+        parallel_config=types.SimpleNamespace(world_size=world_size),
+        **resolved_extras,
+    )
+    monkeypatch.setattr(init_mod, "build_engine_args_dict", lambda *args: {})
+    monkeypatch.setattr(init_mod, "OmniDiffusionConfig", lambda **kwargs: config)
+
+    with pytest.raises(ValueError, match=error):
+        init_mod.build_diffusion_config("model", {}, metadata)
+
+
+def test_build_diffusion_config_preserves_accelerator_execution(monkeypatch):
+    from vllm_omni.engine import stage_init_utils as init_mod
+
+    metadata = types.SimpleNamespace(
+        runtime_cfg=OmniStageRuntimeConfig(devices="0"),
+        stage_id=0,
+        cfg_kv_collect_func=None,
+        default_sampling_params=None,
+    )
+    config = types.SimpleNamespace(
+        execution_device=None,
+        stage_role="encode",
+        distributed_executor_backend="mp",
+        parallel_config=types.SimpleNamespace(world_size=1),
+    )
+    monkeypatch.setattr(init_mod, "build_engine_args_dict", lambda *args: {})
+    monkeypatch.setattr(init_mod, "OmniDiffusionConfig", lambda **kwargs: config)
+    monkeypatch.setattr(
+        init_mod,
+        "current_omni_platform",
+        types.SimpleNamespace(device_control_env_var=None, get_device_count=lambda: 1),
+    )
+
+    result = init_mod.build_diffusion_config("model", {}, metadata)
+
+    assert result.execution_device is None
+    assert result.num_gpus == 1
+
+
+@pytest.mark.parametrize("devices", ["cpu", "CPU", " cpu "])
+def test_stage_utils_normalizes_cpu_devices(monkeypatch, devices):
+    from vllm_omni.entrypoints import stage_utils
+
+    set_env = MagicMock()
+    monkeypatch.setattr(
+        stage_utils,
+        "current_omni_platform",
+        types.SimpleNamespace(device_control_env_var="CUDA_VISIBLE_DEVICES", set_device_control_env_var=set_env),
+    )
+
+    assert stage_utils.resolve_stage_physical_devices(0, devices) is None
+    assert stage_utils.set_stage_devices(0, devices) is None
+    set_env.assert_not_called()
+
+
+@pytest.mark.parametrize("devices", ["cpu", "CPU", " cpu ", "cpu,cpu"])
+def test_split_devices_for_replicas_rejects_multiple_cpu_replicas(devices):
+    from vllm_omni.engine.stage_init_utils import split_devices_for_replicas
+
+    with pytest.raises(ValueError, match="CPU execution does not support multiple local replicas"):
+        split_devices_for_replicas(devices, num_replicas=2, devices_per_replica=1, stage_id=0)
 
 
 @pytest.mark.parametrize(
@@ -1042,6 +1194,38 @@ def test_launch_diffusion_stage_replica_preserves_step_execution_max_num_seqs(mo
     assert od_config.max_num_seqs == 8
 
 
+def test_colocated_llm_rejects_intra_replica_dp_before_any_stage_starts(mocker):
+    runtime = _make_stage_runtime()
+    plans = [
+        _make_llm_plan(0, stage_id=0, vllm_config=_FakeVllmConfig(), num_replicas=2),
+        _make_llm_plan(1, stage_id=1, vllm_config=_FakeVllmConfig(_FakeParallelConfig(data_parallel_size=2))),
+    ]
+    mocker.patch.object(runtime, "_prepare_stage_plans", return_value=plans)
+    mocker.patch.object(runtime, "_initialize_stage_replicas", side_effect=AssertionError("started stages"))
+
+    with pytest.raises(ValueError, match=r"LLM stage 1.*data_parallel_size=2.*num_replicas"):
+        runtime.initialize()
+
+
+def test_colocated_llm_skips_dp_check_for_inactive_stage(mocker):
+    runtime = _make_stage_runtime()
+    active = _make_llm_plan(0, stage_id=0, vllm_config=_FakeVllmConfig(), num_replicas=2)
+    inactive = LogicalStageInitPlan(
+        stage_idx=1,
+        stage_id=1,
+        replicas=[],
+        metadata=_make_llm_metadata(1),
+        stage_vllm_config=_FakeVllmConfig(_FakeParallelConfig(data_parallel_size=2)),
+    )
+    mocker.patch.object(runtime, "_prepare_stage_plans", return_value=[active, inactive])
+    initialize = mocker.patch.object(runtime, "_initialize_stage_replicas", return_value={})
+    mocker.patch.object(runtime, "_finalize_initialized_stages")
+
+    runtime.initialize()
+
+    initialize.assert_called_once_with([active, inactive], runtime._stage_init_timeout)
+
+
 def test_stage_runtime_initializes_stage_pools(monkeypatch):
     import vllm_omni.engine.stage_runtime as runtime_mod
 
@@ -1176,9 +1360,8 @@ def test_stage_runtime_passes_log_stats_to_llm_replica_launch(monkeypatch):
     assert captured["client_log_stats"] is True
 
 
-def test_stage_runtime_attaches_external_llm_client_without_launching_engine(monkeypatch):
-    import vllm_omni.engine.stage_runtime as runtime_mod
-
+@pytest.mark.parametrize("data_parallel_size", [1, 2])
+def test_stage_runtime_attaches_external_llm_client_without_launching_engine(mocker, data_parallel_size):
     client_addresses = {
         "input_address": "ipc://stage0-input-1",
         "output_address": "ipc://stage0-output-1",
@@ -1196,24 +1379,21 @@ def test_stage_runtime_attaches_external_llm_client_without_launching_engine(mon
         async_chunk=False,
         client_config=client_config,
     )
-    parallel_config = _FakeParallelConfig()
+    parallel_config = _FakeParallelConfig(data_parallel_size=data_parallel_size)
     vllm_config = _FakeVllmConfig(parallel_config=parallel_config)
-    plan = _make_llm_plan(0, stage_id=0, vllm_config=vllm_config).replicas[0]
-    captured: dict[str, object] = {}
-    stage_client = object()
+    plan = _make_llm_plan(0, stage_id=0, vllm_config=vllm_config)
+    mocker.patch.object(runtime, "_prepare_stage_plans", return_value=[plan])
+    finalize = mocker.patch.object(runtime, "_finalize_initialized_stages")
+    make_client = mocker.patch.object(stage_runtime.StageEngineCoreClientBase, "make_async_mp_client")
+    launch = mocker.patch.object(stage_runtime, "launch_stage_replica")
 
-    def _capture_client(**kwargs):
-        captured.update(kwargs)
-        return stage_client
+    runtime.initialize()
 
-    monkeypatch.setattr(runtime_mod.StageEngineCoreClientBase, "make_async_mp_client", _capture_client)
-    monkeypatch.setattr(
-        runtime_mod,
-        "launch_stage_replica",
-        lambda **_kwargs: pytest.fail("external client must not launch a stage engine"),
-    )
-
-    assert runtime._initialize_local_llm_replica(plan, stage_init_timeout=1) is stage_client
+    launch.assert_not_called()
+    make_client.assert_called_once()
+    finalize.assert_called_once_with([plan], {0: [make_client.return_value]})
+    captured = make_client.call_args.kwargs
+    assert captured["vllm_config"].parallel_config.data_parallel_size == data_parallel_size
     assert captured["client_addresses"] == client_addresses
     assert captured["client_count"] == 2
     assert captured["client_index"] == 1
@@ -1237,6 +1417,8 @@ def test_stage_runtime_launches_shared_engines_with_per_client_addresses(monkeyp
         )
         plan.replicas[0].engine_args_dict = {}
         stage_plans.append(plan)
+    if len(stage_ids) > 1:
+        stage_plans[0].replicas[0].stage_connector_spec["first_frame_codec_stage_id"] = 1
     stage_plans[0].replicas[0].metadata.runtime_cfg = {"env": {"VLLM_OMNI_TEST_STAGE_RUNTIME_ENV": "enabled"}}
 
     monkeypatch.setattr(runtime, "_prepare_stage_plans", lambda: stage_plans)
@@ -1273,6 +1455,7 @@ def test_stage_runtime_launches_shared_engines_with_per_client_addresses(monkeyp
         for client_index, config in enumerate(launch.client_configs):
             assert config["client_count"] == client_count
             assert config["client_index"] == client_index
+            assert config["first_frame_codec_stages"] == ({"0": 1} if len(stage_ids) > 1 else {})
             for stage_id in stage_ids:
                 assert config["stage_addresses"][stage_id][0] == {
                     "input_address": f"ipc://stage{stage_id}-input-{client_index}",
@@ -1320,6 +1503,7 @@ def test_stage_launch_uses_configured_mps_pipe_and_rejects_conflicts(monkeypatch
     monkeypatch.setattr(runtime_mod, "acquire_device_locks", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(runtime_mod, "physical_gpu_uuid", lambda _: "GPU-example")
     monkeypatch.setattr(runtime_mod.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(runtime_mod.current_omni_platform, "is_ppu", lambda: False)
     monkeypatch.setattr(cuda_mps.shutil, "which", lambda _: "/bin/mps-control")
     controls = []
 
@@ -1550,7 +1734,8 @@ def test_stage_runtime_rejects_invalid_output_type_during_initialization(mocker,
     assert runtime.stage_pools == []
 
 
-def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch):
+@pytest.mark.parametrize("launched_codecs, expected", [(None, 2), ({}, None), ({"0": 1}, 1)])
+def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch, launched_codecs, expected):
     import vllm_omni.engine.stage_runtime as runtime_mod
 
     runtime = StageRuntime(
@@ -1560,9 +1745,11 @@ def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch):
         stage_init_timeout=1,
         async_chunk=False,
         log_stats=True,
+        client_config={"first_frame_codec_stages": launched_codecs} if launched_codecs is not None else None,
     )
     cfg = types.SimpleNamespace(model_config=types.SimpleNamespace(max_model_len=64))
     stage_plan = _make_llm_plan(0, stage_id=0, vllm_config=cfg)
+    stage_plan.replicas[0].stage_connector_spec["first_frame_codec_stage_id"] = 2
     stage_client = types.SimpleNamespace(
         stage_type="llm",
         is_comprehension=False,
@@ -1587,6 +1774,7 @@ def test_stage_runtime_passes_log_stats_to_output_processor(monkeypatch):
 
     pools = runtime._assemble_stage_pools([stage_plan], {0: [stage_client]})
 
+    assert pools[0].first_frame_codec_stage_id == expected
     assert pools[0].output_processor is output_processor
     assert captured == {
         "plan": stage_plan,

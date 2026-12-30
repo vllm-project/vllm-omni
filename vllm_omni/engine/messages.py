@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 import msgspec
@@ -267,3 +267,16 @@ class CollectiveRPCResultMessage(EngineQueueMessage, kw_only=True):
     @property
     def rpc_correlation_key(self) -> tuple[str, str]:
         return ("collective", self.rpc_id)
+
+
+def raise_for_collective_rpc_failure(
+    results: Sequence[object], format_error: Callable[[dict[str, object]], str]
+) -> None:
+    """Raise for the first stage or nested worker failure using the caller's error format."""
+    for result in results:
+        if isinstance(result, (list, tuple)):
+            raise_for_collective_rpc_failure(result, format_error)
+        elif isinstance(result, dict) and (
+            result.get("error") or result.get("todo") or result.get("supported") is False
+        ):
+            raise RuntimeError(format_error(result))
