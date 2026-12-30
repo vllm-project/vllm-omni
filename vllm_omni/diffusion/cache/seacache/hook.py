@@ -298,7 +298,7 @@ class SeaCacheRootHook(ModelHook):
             # Validate before collective agreement, never after a shared skip.
             if state.history and any(
                 residual.shape != ctx.hidden_states.shape
-                or residual.device != ctx.hidden_states.device
+                or residual.device != self._history_device(ctx.hidden_states)
                 or residual.dtype != ctx.hidden_states.dtype
                 for _, residual in state.history
             ):
@@ -330,7 +330,10 @@ class SeaCacheRootHook(ModelHook):
             return result
 
         residual = extrapolate_residual(
-            state.history,
+            [
+                (history_step, stored.to(ctx.hidden_states.device, non_blocking=True))
+                for history_step, stored in state.history
+            ],
             step,
             self.config.residual_order,
         )
@@ -338,6 +341,9 @@ class SeaCacheRootHook(ModelHook):
         self.skip_count += 1
 
         return ctx.postprocess(ctx.hidden_states + residual)
+
+    def _history_device(self, hidden: torch.Tensor) -> torch.device:
+        return torch.device("cpu") if self.config.offload_history else hidden.device
 
     @staticmethod
     def _run_full_stack(ctx: CacheContext) -> torch.Tensor:
@@ -362,7 +368,7 @@ class SeaCacheRootHook(ModelHook):
             and output.device == execution_input.device
             and output.dtype == execution_input.dtype
         ):
-            state.history.append((step, (output - execution_input).detach().clone()))
+            state.history.append((step, self._store_residual(execution_input, output)))
             state.history = state.history[-(self.config.residual_order + 1) :]
             state.consecutive_cached = 0
             return
@@ -370,6 +376,14 @@ class SeaCacheRootHook(ModelHook):
         state.history.clear()
         state.accumulated_distance = 0.0
         self._warn_once("SeaCache execution boundary returned an incompatible tensor; clearing cache history.")
+
+    def _store_residual(self, execution_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        """Return ``output - execution_input``, held in pinned host memory when offloaded."""
+        if not self.config.offload_history:
+            return (output - execution_input).detach().clone()
+        residual = torch.empty(output.shape, dtype=output.dtype, device="cpu", pin_memory=output.is_cuda)
+        residual.copy_(output - execution_input, non_blocking=True)
+        return residual
 
     def reset_state(self, module: torch.nn.Module) -> torch.nn.Module:
         self.state_manager.reset()
