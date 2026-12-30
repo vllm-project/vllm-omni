@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # ruff: noqa: N803
 
-"""Single-pass row kernels for the released MAGI-2.
+"""Row kernels for the released MAGI-2.
 
 The eager model computes its FP32 islands (norms, RoPE, gates, SwiGLU7) as a
-chain of full-size FP32 temporaries around BF16 activations. Each kernel here
+chain of full-size FP32 temporaries around BF16 activations. Each single-pass kernel
 reads the BF16 input once, does the same arithmetic in FP32 registers and
 writes the BF16 result:
 
@@ -15,6 +15,9 @@ writes the BF16 result:
 * :func:`scale_rows`: ``src[index] * scale`` (the sink correction and the
   output gate). One product per element: bit-identical to the eager model.
 * :func:`swiglu7_rows`: clamped SwiGLU of ``[gate | linear]`` features.
+
+The post adapter keeps the eager FP32 reduction and reuses its squares
+buffer for the normalized FP32 projection input.
 
 Except where noted, a result differs from the eager model in the order of an
 FP32 sum or in a fused multiply-add; never in the precision of an operand.
@@ -169,6 +172,27 @@ def _widen_kernel(src, dst, size, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(src + offsets, mask=offsets < size, other=0.0)
     tl.store(dst + offsets, value.to(tl.float32), mask=offsets < size)
+
+
+@triton.jit
+def _post_norm_kernel(x, scale, out, width, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    idx = row * width + col
+    value = tl.load(x + idx, mask=col < width, other=0.0).to(tl.float32)
+    factor = value if scale is None else tl.load(scale + row)
+    tl.store(out + idx, value * factor, mask=col < width)
+
+
+def post_adapter_rms_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
+    """Normalize contiguous BF16 rows with one FP32 workspace and the eager reduction order."""
+    rows, width = x.shape
+    out = torch.empty_like(x, dtype=torch.float32)
+    grid = (rows, triton.cdiv(width, _BLOCK))
+    _post_norm_kernel[grid](x, None, out, width, _BLOCK, num_warps=4)
+    scale = torch.rsqrt(out.mean(-1, keepdim=True) + eps)
+    _post_norm_kernel[grid](x, scale, out, width, _BLOCK, num_warps=4)
+    return out
 
 
 def widen_rows(x: torch.Tensor) -> torch.Tensor:
@@ -334,4 +358,12 @@ def swiglu7_rows(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-__all__ = ["norm_permute_rope", "rms_norm_rows", "row_kernels_supported", "scale_rows", "swiglu7_rows", "widen_rows"]
+__all__ = [
+    "norm_permute_rope",
+    "post_adapter_rms_norm",
+    "rms_norm_rows",
+    "row_kernels_supported",
+    "scale_rows",
+    "swiglu7_rows",
+    "widen_rows",
+]

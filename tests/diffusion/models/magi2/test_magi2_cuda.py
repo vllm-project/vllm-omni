@@ -15,7 +15,9 @@ from vllm_omni.diffusion.models.magi2.configuration import Magi2MoEConfig
 from vllm_omni.diffusion.models.magi2.layers.cuda import mhc_kernels, row_kernels
 from vllm_omni.diffusion.models.magi2.layers.cuda import moe_kernels as kernels
 from vllm_omni.diffusion.models.magi2.modeling import (
+    ForwardContext,
     Magi2MultiHeadMoE,
+    Magi2PostAdapter,
     Magi2Transformer,
     _freq_bands,
     apply_rope,
@@ -333,6 +335,31 @@ def test_kernels_decline_layouts_they_do_not_run():
 
 
 @hardware_test(res=_CUDA, num_cards=1)
+@pytest.mark.parametrize("width", [24576, 2051])
+def test_post_adapter_norm_matches_eager_bits(width):
+    x = _bf16(97, width, seed=7)
+    x[0].zero_()
+    actual = row_kernels.post_adapter_rms_norm(x, 1e-6)
+    expected = rms_norm(x, None, [], 1e-6, torch.float32)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+def test_post_adapter_matches_eager_with_references_and_partial_tile(monkeypatch):
+    config = _tiny_config()
+    adapter = Magi2PostAdapter(config).cuda()
+    _, _, _, modality, _, valid = _inputs(video_rows=16384)
+    ctx = ForwardContext(modality.cuda(), valid, [len(modality)])
+    x = _bf16(len(modality), config.virtual_width)
+    with torch.inference_mode():
+        monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+        actual = adapter(x, ctx)
+        monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+        expected = adapter(x, ctx)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@hardware_test(res=_CUDA, num_cards=1)
 def test_widen_rows_matches_float_for_partial_blocks_and_strided_views():
     data = _bf16(2311, 2, 63, seed=3)
     for x in (data, data[:15], data[::2], data[:, 0], data.float()):
@@ -380,7 +407,7 @@ def test_fused_kernels_keep_the_model_output_and_deterministic_mode_keeps_the_re
 
             monkeypatch.setattr(module, name, run)
 
-        for name in ("rms_norm_rows", "norm_permute_rope", "scale_rows", "swiglu7_rows"):
+        for name in ("rms_norm_rows", "post_adapter_rms_norm", "norm_permute_rope", "scale_rows", "swiglu7_rows"):
             track(row_kernels, name)
         for name in ("mhc_mean_square", "mhc_sinkhorn", "mhc_pre_mix", "mhc_post_mix"):
             track(mhc_kernels, name)
@@ -397,6 +424,7 @@ def test_fused_kernels_keep_the_model_output_and_deterministic_mode_keeps_the_re
 
     assert set(used) == {
         "rms_norm_rows",
+        "post_adapter_rms_norm",
         "norm_permute_rope",
         "scale_rows",
         "swiglu7_rows",

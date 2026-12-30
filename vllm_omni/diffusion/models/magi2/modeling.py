@@ -1450,6 +1450,20 @@ class Magi2PreAdapter(nn.Module):
         return out
 
 
+def _post_adapter_norm(x: torch.Tensor) -> torch.Tensor:
+    if (
+        _optimized_kernels_enabled(x)
+        and HAS_TRITON
+        and not torch.is_grad_enabled()
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+    ):
+        from .layers.cuda.row_kernels import post_adapter_rms_norm
+
+        return post_adapter_rms_norm(x, 1e-6)
+    return rms_norm(x, None, [], 1e-6, torch.float32)
+
+
 class Magi2PostAdapter(nn.Module):
     """RMS-normalized video and audio rows through their final linears; other rows output zeros."""
 
@@ -1480,7 +1494,7 @@ class Magi2PostAdapter(nn.Module):
                 chunk = _POST_ADAPTER_ROW_CHUNK
             for start in range(0, rows.shape[0], chunk):
                 stop = min(rows.shape[0], start + chunk)
-                y = F.linear(rms_norm(rows[start:stop], None, [], 1e-6, torch.float32), weight)
+                y = F.linear(_post_adapter_norm(rows[start:stop]), weight)
                 out[target[start:stop], : linear.out_features] = y
         return out
 
