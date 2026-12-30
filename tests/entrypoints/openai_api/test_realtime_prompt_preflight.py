@@ -1656,7 +1656,7 @@ async def test_late_retry_cannot_answer_a_new_call_with_the_same_parser_id(monke
             delta.tool_calls[0].function.name = "get_weather"
             return delta
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     session = connection.session
 
@@ -1683,7 +1683,7 @@ async def test_late_retry_cannot_answer_a_new_call_with_the_same_parser_id(monke
 @pytest.mark.parametrize("prior", ["deleted_call", "deleted_pair", "deleted_result", "inline"])
 @pytest.mark.parametrize("retry_first", [True, False])
 async def test_late_retry_of_import_cannot_answer_a_new_call(monkeypatch, prior, retry_first) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
     weather = types.RealtimeConversationItemFunctionCall(
@@ -1750,7 +1750,7 @@ def test_rejected_import_does_not_reserve_call_id() -> None:
 
 @pytest.mark.asyncio
 async def test_rejected_inline_input_does_not_reserve_call_id() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     output = types.RealtimeConversationItemFunctionCallOutput(
         type="function_call_output", call_id="clock", output="12:00"
@@ -1763,7 +1763,7 @@ async def test_rejected_inline_input_does_not_reserve_call_id() -> None:
 
 
 def test_call_id_reservation_limit_switches_to_fresh_ids(monkeypatch) -> None:
-    monkeypatch.setattr("vllm_omni.entrypoints.openai.realtime.session.MAX_HISTORY_BYTES", 1)
+    monkeypatch.setattr("vllm_omni.entrypoints.openai.realtime.turn.session.MAX_HISTORY_BYTES", 1)
     session = AudioFullDuplexSessionState()
     assert session.new_function_call_id("weather") == "weather"
     assert session.new_function_call_id("weather") != "weather"
@@ -1773,7 +1773,7 @@ def test_call_id_reservation_limit_switches_to_fresh_ids(monkeypatch) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior", ["paired", "orphan", "truncated_pending"])
 async def test_generated_call_avoids_ids_in_imported_history(monkeypatch, prior) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
     stale = types.RealtimeConversationItemFunctionCallOutput(
@@ -1816,7 +1816,7 @@ async def test_calls_sharing_a_parser_id_in_one_response_get_distinct_ids(monkey
             delta.tool_calls.append(SimpleNamespace(index=1, id="call_1", function=delta.tool_calls[0].function))
             return delta
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(RepeatingParser()))
     await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
@@ -1831,7 +1831,7 @@ async def test_calls_sharing_a_parser_id_in_one_response_get_distinct_ids(monkey
 
 @pytest.mark.asyncio
 async def test_unmatched_outputs_stay_in_history_until_their_call_is_visible() -> None:
-    connection = _make_run_connection(_FakeWebSocket())
+    connection = _make_run_connection(ScriptedWebSocket())
     session = connection.session
     session.insert_item(_message_item("user"))
     for result in ("first", "duplicate"):
@@ -1910,7 +1910,7 @@ async def test_prompt_truncation_does_not_render_a_result_without_its_call(earli
 
 @pytest.mark.asyncio
 async def test_result_only_input_without_a_matching_call_returns_a_client_error() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     connection.session.insert_item(
         types.RealtimeConversationItemFunctionCallOutput(type="function_call_output", call_id="clock", output="12:00")
@@ -2814,7 +2814,7 @@ class _GatedAcloseGen:
 
 @pytest.mark.asyncio
 async def test_early_tool_result_waits_for_closing_call(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
