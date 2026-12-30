@@ -103,29 +103,8 @@ def test_resolve_serialized_preview(tmp_path, method):
         pipeline._resolve_magi2_quant_config(od, tmp_path)
 
 
-@pytest.mark.parametrize("serialized", [False, True])
-@pytest.mark.parametrize("auto", [False, True])
-@pytest.mark.parametrize(("routed", "shared"), [("mxfp4", "mxfp8"), ("MXFP4", "MXFP8")])
-def test_preview_mxfp4_checkpoint_activation(tmp_path, serialized, auto, routed, shared):
-    disk = {
-        "quant_method": routed,
-        "act_quant": "fp4",
-        "mxfp4_scale_alg": 2,
-        "is_checkpoint_mxfp4_serialized": serialized,
-        "shared_experts": {"quant_method": shared, "is_checkpoint_mxfp8_serialized": serialized},
-    }
-    path = _write_config(tmp_path, disk)
-    od = SimpleNamespace(quantization_config=None if auto else _mixed())
-    config = pipeline._resolve_magi2_quant_config(od, tmp_path)
-    assert config.resolve("transformer").is_checkpoint_mxfp4_serialized is serialized
-    assert config.resolve("transformer.shared_experts").is_checkpoint_mxfp8_serialized is serialized
-    path.write_text(json.dumps({"quantization_config": {**disk, "act_quant": "fp8"}}))
-    with pytest.raises(ValueError, match="act_quant"):
-        pipeline._resolve_magi2_quant_config(od, tmp_path)
-
-
 def test_reject_w4a8_checkpoint(tmp_path):
-    _write_config(tmp_path, {"quant_method": "w4a8_mxfp4", "act_quant": "fp8", "is_checkpoint_mxfp4_serialized": True})
+    _write_config(tmp_path, {"quant_method": "w4a8_mxfp4", "is_checkpoint_mxfp4_serialized": True})
     with pytest.raises(ValueError, match="Unknown quantization method"):
         pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=None), tmp_path)
 
@@ -581,17 +560,26 @@ def test_sd_errors_propagate(backend, mx):
     op.assert_called_once()
 
 
-@pytest.mark.parametrize("serialized", [False, True])
-def test_preview_mixed_checkpoint_policy(tmp_path, serialized):
-    if serialized:
+@pytest.mark.parametrize(
+    "serialized,routed,shared",
+    [
+        (False, None, None),
+        (False, "mxfp4", "mxfp8"),
+        (False, "MXFP4", "MXFP8"),
+        (True, "mxfp4", "mxfp8"),
+        (True, "MXFP4", "MXFP8"),
+    ],
+)
+def test_preview_mixed_checkpoint_policy(tmp_path, serialized, routed, shared):
+    if routed is not None:
         disk = {
-            "quant_method": "mxfp4",
-            "is_checkpoint_mxfp4_serialized": True,
+            "quant_method": routed,
+            "is_checkpoint_mxfp4_serialized": serialized,
             "mxfp4_scale_alg": 2,
-            "shared_experts": {"quant_method": "mxfp8", "is_checkpoint_mxfp8_serialized": True},
+            "shared_experts": {"quant_method": shared, "is_checkpoint_mxfp8_serialized": serialized},
         }
         _write_config(tmp_path, disk)
-    for cfg in [_mixed(), None] if serialized else [_mixed()]:
+    for cfg in [_mixed(), None] if routed is not None else [_mixed()]:
         config = pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=cfg), tmp_path)
         transformer = _tiny(config)
         layer = transformer.layers[1].mlp

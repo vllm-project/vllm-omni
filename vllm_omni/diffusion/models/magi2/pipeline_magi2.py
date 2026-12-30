@@ -461,9 +461,6 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
 
     path = Path(checkpoint_root) / "preview" / "config.json"
     disk_config = json.loads(path.read_text()).get("quantization_config") if path.is_file() else None
-    if isinstance(disk_config, dict) and str(disk_config.get("quant_method")).lower() == "mxfp4":
-        if disk_config.pop("act_quant", "fp4") != "fp4":
-            raise ValueError("Preview MXFP4 requires act_quant='fp4'")
     if isinstance(disk_config, dict) and "shared_experts" in disk_config:
         shared_disk = disk_config.pop("shared_experts")
         if not isinstance(shared_disk, dict) or str(shared_disk.get("quant_method")).lower() != "mxfp8":
