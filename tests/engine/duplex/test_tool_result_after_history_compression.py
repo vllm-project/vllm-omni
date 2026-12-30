@@ -8,6 +8,7 @@ all numbers so it cannot leak the expected answer.
 """
 
 import json
+import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -164,11 +165,12 @@ async def test_qwen_multiple_calls_share_one_answer_and_clip_with_it():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["full_history", "recent", "incremental"])
 @pytest.mark.parametrize("deleted", ["camera-7", "Paris?"])
-async def test_qwen_tool_source_excludes_frames_after_submission(deleted):
+async def test_qwen_tool_source_excludes_frames_after_submission(policy, deleted):
     h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
     try:
-        h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=32)
+        h.runner.plugin._history_runtime = runtime(policy, max_model_len=8192, recent_messages=32)
         await h.run(user_message("Paris?"))
         await h.run(CreateResponse())
         submitted = h.port.submissions[-1]
@@ -193,6 +195,7 @@ async def test_qwen_tool_source_excludes_frames_after_submission(deleted):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["full_history", "recent", "incremental"])
 @pytest.mark.parametrize(
     "calls_by_turn, answered, batches, expected",
     [
@@ -206,10 +209,10 @@ async def test_qwen_tool_source_excludes_frames_after_submission(deleted):
         pytest.param(((0,), (1,), (2,)), True, ((2,), (1, 0)), (2, 0, 1), id="reverse-delivery"),
     ],
 )
-async def test_qwen_tool_order_through_playback_and_compression(calls_by_turn, answered, batches, expected):
+async def test_qwen_tool_order_through_playback_and_compression(policy, calls_by_turn, answered, batches, expected):
     h = await open_qwen(auto_response=False, extra_body={"function_call_interrupt_policy": "keep"})
     try:
-        owner = h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
+        owner = h.runner.plugin._history_runtime = runtime(policy, max_model_len=8192, recent_messages=1)
         for turn, calls in enumerate(calls_by_turn):
             question = f"Lookup {turn}."
             await h.run(user_message(question))
@@ -219,10 +222,10 @@ async def test_qwen_tool_order_through_playback_and_compression(calls_by_turn, a
                 await h.run(CreateResponse())
                 await finish_answer(h, question, f"Checking {turn}.")
 
-        def tool_ids(prompt):
-            return [m["tool_call_id"] for m in json.loads(prompt) if m["role"] == "tool"]
+        def shown_results(prompt):
+            return re.findall(r"stock-result-\d", prompt)
 
-        ids = [f"stock-{i}" for i in expected]
+        results = [f"stock-result-{i}" for i in expected]
         received = 0
         for batch in batches:
             for i in batch:
@@ -230,15 +233,14 @@ async def test_qwen_tool_order_through_playback_and_compression(calls_by_turn, a
             await h.run(CreateResponse())
             active = await finish_answer(h, f"stock-result-{batch[0]}", "Stock checked.")
             received += len(batch)
-            assert tool_ids(active) == ids[:received]
+            assert shown_results(active) == results[:received]
         await h.run(user_message("Compare again."))
         await h.run(CreateResponse())
-        assert tool_ids(h.port.submissions[-1].prompt["prompt"]) == ids
-        state = owner.create_state()
-        sync_history(state, h.session.history, session=h.session)
-        summary = (await owner.prepare(state)).prompt["prompt"]
-        offsets = [summary.index(f"stock-result-{i}") for i in expected]
-        assert offsets == sorted(offsets)
+        assert shown_results(h.port.submissions[-1].prompt["prompt"]) == results
+        if policy == "incremental":
+            state = owner.create_state()
+            sync_history(state, h.session.history, session=h.session)
+            assert shown_results((await owner.prepare(state)).prompt["prompt"]) == results
     finally:
         await h.manager.shutdown()
 

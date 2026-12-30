@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
+from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -46,10 +47,13 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     RECENT_PROMPT_IMAGES,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
+    finished_tool_messages,
+    finished_tools_start,
     format_qwen_history,
     ordered_tool_turns,
     place_tool_turns,
     splice_tool_turns,
+    tool_steps,
     tool_turns,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
@@ -392,7 +396,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        return self._history_runtime.uses_budgeted_renderer or self._history_runtime.camera_timestamps
+        return True
 
     def bind_history_context(
         self, *, state: QwenDuplexSessionState, snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger
@@ -875,11 +879,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             updated.pop("qwen_tool_response_id", None)
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
-            if self._history_runtime.uses_budgeted_renderer:
-                ordered = ordered_tool_turns([*owned, *tagged_waiting])
-                exchanges = tuple(turn["exchange"] for turn in ordered if not turn.get("notice"))
-                if exchanges:
-                    return DuplexResponseCommit(updated, exchanges)
+            ordered = ordered_tool_turns([*owned, *tagged_waiting])
+            exchanges = tuple(turn["exchange"] for turn in ordered if not turn.get("notice"))
+            if exchanges:
+                return DuplexResponseCommit(updated, exchanges)
         elif not committed and owned:
             restored = []
             for turn in owned:
@@ -1184,14 +1187,19 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         has_audio = bool(payload.get("audio"))
         retained = state.audio_history
         selected = self._history_runtime.select_original(state.history_policy_state, history)
+        tools_start = finished_tools_start(state.history_policy_state)
         messages = []
         included_audio = set()
         for index, end in selected:
             turn = history[index:end]
             resolved = []
             turn_audio = set()
+            steps = tool_steps(state.history_policy_state, max(index, tools_start), end)
             for offset, message in enumerate(turn):
                 src = index + offset
+                for _, group in groupby(steps.get(src, ()), key=lambda step: step[0]):
+                    paired = finished_tool_messages(exchange for _, exchange in group)
+                    resolved.extend({**step, "_src": end - 1} for step in paired)
                 source_content = message.get("content")
                 binding = None
                 if (
@@ -1368,7 +1376,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         history = list(history)
         earliest = min((m["_src"] for m in history if isinstance(m.get("_src"), int)), default=None)
         inflight = [turn for turn in placed if earliest is None or cast(int, turn["history_len"]) > earliest]
-        history = splice_tool_turns(history, inflight)
+        committed = max((m["_src"] + 1 for m in history if m.get("role") == "tool" and "_src" in m), default=0)
+        history = splice_tool_turns(history, inflight, earliest=committed)
         if has_audio and runtime_config.get("initial_user_text"):
             history = [*history, {"role": "user", "content": runtime_config["initial_user_text"]}]
         audios = []

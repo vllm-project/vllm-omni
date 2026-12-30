@@ -31,8 +31,13 @@ items do not modify an already prepared request.
 When `history_policy` is omitted, the duplex adapter uses `full_history`. Every
 request includes the effective original Session history and retained input audio
 and images. It does not discard old turns or substitute transcripts for their
-media. Playback acknowledgement, interruption handling and explicit deletion
-still determine which source records are effective.
+media. The newest finished tool calls and their results stay with the answer
+that used them, up to 8,192 characters of JSON text. A result stays whole until
+an answer has used it. After that, a result longer than 64 characters is cut
+and marked, so put what later questions need first, for example an order number.
+A tool that only looks something up can also be called again.
+Playback acknowledgement, interruption handling and explicit deletion still
+determine which source records are effective.
 
 !!! note "Qwen default history policy changed"
     The default changes from `recent` to `full_history`. Existing deployments
@@ -53,7 +58,7 @@ Set `stages[0].limit_mm_per_prompt` in a deployment overlay to impose smaller
 counts. Session image admission remains capped at 200 images / 32 MiB of encoded
 URLs by default, separately from per-request counts and context tokens.
 
-To restore the previous clipping behavior, select `recent` in a deployment overlay:
+To clip old messages instead, select `recent` in a deployment overlay:
 
 ```yaml
 duplex_session:
@@ -65,7 +70,8 @@ duplex_session:
 history group, at most four audio payloads including current input, and an 8 MiB
 encoded-audio cache budget that keeps at least its newest payload. Its renderer
 also limits prompts to eight images. Evicted audio can cause its whole group to
-leave model input when no text view is available. These transformations affect
+leave model input when no text view is available. Finished tool calls are kept
+as in `full_history` and don't count as messages. These transformations affect
 only the model-input view and do not delete client-addressable source items.
 
 Select `incremental` to compress older turns and fit recent turns into the
