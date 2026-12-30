@@ -713,6 +713,114 @@ def _build_single_diffusion_config(
     )
 
 
+def test_hunyuan_image3_pd_structured_config_projects_vllm_kv_transfer() -> None:
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_pd")
+    omni_config = VllmOmniConfig.from_pipeline_config(pipeline)
+
+    prefill = omni_config.stage_by_id(0)
+    decode = omni_config.stage_by_id(1)
+    assert prefill.scheduler_config.enable_chunked_prefill is True
+    assert decode.scheduler_config.enable_chunked_prefill is True
+    assert prefill.cache_config.enable_prefix_caching is False
+    assert decode.cache_config.enable_prefix_caching is False
+    for stage, role, port in [
+        (prefill, "kv_producer", 25201),
+        (decode, "kv_consumer", 25202),
+    ]:
+        kv_config = stage.connector_config.kv_transfer_config
+        omni_kv_config = stage.connector_config.omni_kv_config
+        if kv_config is not None:
+            # vLLM-native Mooncake KV flavor. A GPU deployment may ship this
+            # flavor or the omni flavor below; both stay accepted.
+            assert kv_config.kv_connector == "MooncakeConnector"
+            assert kv_config.kv_role == role
+            assert kv_config.kv_connector_extra_config == {"mooncake_bootstrap_port": port}
+            continue
+        # vLLM-Omni connector flavor: the shipped NPU deploys (pd_greedy_mc.yaml)
+        # wire P→D through MooncakeStoreConnector and D→DiT through SharedMemory.
+        assert omni_kv_config is not None, (
+            f"stage {stage.stage_id} must ship a KV transfer plan (kv_transfer_config or omni_kv_config)"
+        )
+        assert omni_kv_config["need_send_cache"] is True
+        assert omni_kv_config["connector_config"]["type"] == "MooncakeStoreConnector"
+        if stage is prefill:
+            assert omni_kv_config["omni_to_stage"] == 1
+        else:
+            assert omni_kv_config["need_recv_cache"] is True
+            assert omni_kv_config["send_connector_config"]["type"] == "SharedMemoryConnector"
+
+    # D→DiT hop: the omni flavor uses a SharedMemory connector; the native
+    # flavor carries no omni plan and is covered by the kv_transfer_config
+    # assertions above.
+    if decode.connector_config.omni_kv_config is not None:
+        assert decode.connector_config.output_connectors == {"to_stage_2": "shared_memory_connector"}
+        dit = omni_config.stage_by_id(2)
+        assert dit.connector_config.input_connectors == {"from_stage_1": "shared_memory_connector"}
+        assert dit.connector_config.omni_kv_config["connector_config"]["type"] == "SharedMemoryConnector"
+
+    prefill_args = build_engine_args_dict_from_omni_stage_config(prefill, "dummy-model")
+    decode_args = build_engine_args_dict_from_omni_stage_config(decode, "dummy-model")
+    if "kv_transfer_config" in prefill_args:
+        assert prefill_args["kv_transfer_config"].kv_role == "kv_producer"
+        assert decode_args["kv_transfer_config"].kv_role == "kv_consumer"
+
+
+def test_hunyuan_image3_pd_structured_tp_validation_uses_parallel_config() -> None:
+    from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
+
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_pd")
+    omni_config = VllmOmniConfig.from_pipeline_config(pipeline)
+    stages = list(omni_config.stage_configs)
+    assert not hasattr(stages[0], "engine_args")
+    assert PDDisaggregationMixin.detect_pd_separation_from_stage_configs(stages) == (0, 1)
+
+    validator = PDDisaggregationMixin.__new__(PDDisaggregationMixin)
+    validator.stage_configs = stages
+    validator._pd_separation_pair = (0, 1)
+    validator._validate_pd_separation_config()
+
+    stages[1].parallel_config.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="tensor_parallel_size"):
+        validator._validate_pd_separation_config()
+
+
+@pytest.mark.parametrize(
+    "deploy_name",
+    ["pd_greedy_mc.yaml", "pd_random_mc.yaml", "pd_perf_c32.yaml"],
+)
+def test_hunyuan_image3_pd_structured_config_passes_pd_validation(deploy_name: str) -> None:
+    from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
+
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_pd")
+    omni_config = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        deploy_config_path=get_deploy_config_path(deploy_name),
+    )
+    stages = list(omni_config.stage_configs)
+    assert PDDisaggregationMixin.detect_pd_separation_from_stage_configs(stages) == (0, 1)
+
+    validator = PDDisaggregationMixin.__new__(PDDisaggregationMixin)
+    validator.stage_configs = stages
+    validator._pd_separation_pair = (0, 1)
+    validator._validate_pd_separation_config()
+
+
+@pytest.mark.parametrize(
+    "deploy_name",
+    ["pd_greedy_mc.yaml", "pd_random_mc.yaml", "pd_perf_c32.yaml"],
+)
+def test_hunyuan_image3_pd_structured_bootstrap_addr(deploy_name: str) -> None:
+    from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
+
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_pd")
+    omni_config = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        deploy_config_path=get_deploy_config_path(deploy_name),
+    )
+    prefill = omni_config.stage_by_id(0)
+    assert PDDisaggregationMixin.get_mooncake_bootstrap_addr(prefill) == "http://127.0.0.1:8998"
+
+
 @pytest.mark.parametrize("model_type", sorted(OMNI_PIPELINES))
 def test_vllm_omni_config_from_pipeline_config_matches_merge_pipeline_deploy(model_type: str):
     pipeline = _resolve_pipeline_or_skip(model_type)

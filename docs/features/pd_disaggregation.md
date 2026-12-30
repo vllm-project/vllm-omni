@@ -1,10 +1,80 @@
 # Prefill-Decode (PD) Disaggregation (experimental)
 
 !!! warning "Experimental design reference"
-    PD disaggregation is only partially integrated on the current `main` branch.
-    The runtime contains PD detection and routing scaffolding, but there is no
-    supported deploy overlay or end-to-end validated launch recipe yet. Treat this
-    page as a description of the current design, not as production guidance.
+    The Qwen3-Omni path described below remains experimental. HunyuanImage-3.0
+    has a single-host 1P1D deployment described in the next section. Its AR
+    continuation, single-request PD/non-PD image and KV consistency, and
+    fixed-resolution performance have been exercised on Ascend NPU;
+    concurrent-batch image-hash equality is not claimed.
+
+## HunyuanImage-3.0
+
+Use `vllm_omni/deploy/pd_greedy_mc.yaml` for the PD deployment (AR prefill P,
+stage 0; AR decode D, stage 1; DiT, stage 2), and
+`vllm_omni/deploy/pd_random_mc.yaml` for the fixed-seed random-mode variant
+(temperature=1.0, seed=43). The NPU layout uses four devices per stage:
+4-7, 8-11, and 12-15. P and D transfer the prompt KV over MooncakeStoreConnector
+(single-host master at 127.0.0.1:50051); D and DiT use SharedMemoryConnector on
+the same host. The non-PD counterpart is `vllm_omni/deploy/nonpd_greedy.yaml`
+(plus `nonpd_random.yaml`, and the performance variants
+`pd_perf_c32.yaml` / `nonpd_perf_c32.yaml`).
+
+This deployment uses the Omni connector plane only. Native vLLM KV connectors
+are not supported: their engine-to-engine handshake does not fit the Omni
+stage orchestrator, and this change adds no NPU adapter for them.
+
+On current main, Mooncake keys are soft-pinned until expiration and the
+connector does not delete them after receive. The supplied examples use a 1 GiB
+segment, which is sufficient for the short validation runs but can fill after
+roughly 40 long-lived PD requests. For load tests or long-running deployments,
+raise `segment`/`localbuf` and clear or expire the store between runs.
+
+The decode configuration enables `extra_args.pd_resume_from_prefill`. P samples
+the first output token with the logical generation parameters, then stops at a
+scheduler execution boundary. D receives the original prompt KV and imports
+that token as output history. The imported token counts toward `max_tokens`,
+penalties and stop conditions, and is emitted exactly once. D admits its first
+decode step only after a worker-side receive confirms that P's prompt KV is in
+D's physical block table, as a separate receive-only admission step. If y1
+already terminates generation, D does not forward y1's KV; it forwards exactly
+P's prompt KV to DiT, matching the non-PD behavior of omitting the final sampled
+token's KV. The normal terminal path completes after the receive-only admission
+step and emits only y1; if a forward fallback is taken, its successor sample is
+discarded and only P's prompt KV is exported.
+
+Receive-only admission is bounded by the decode worker's free request slots. If
+all slots are occupied by ordinary decode, D keeps decoding those requests and
+defers pending continuations until a slot frees, rather than overfilling the
+worker's request-state pool.
+
+Set logical AR sampling defaults, including `seed`, only on D. P derives a copy
+of D's effective parameters after request overrides. For random sampling,
+`temperature > 0` requires a fixed seed. vLLM MRv2 sampling uses a pure
+`(seed, position)` Philox stream, so P and D share the configured seed and D
+continues at the correct sampling position without per-rank generator-state
+handoff. The shipped PD configs pin D's default seed (42 for greedy/perf, 43
+for random), and the non-PD example configs also pin default seeds. An explicit
+request seed (including 0) overrides the configured default.
+
+P and D require `async_scheduling: false`. Continuation supports one completion (`n=1`), matching TP layouts
+and device types, PP/CP size 1, and non-resumable input. Speculative decoding,
+logprobs and structured-output grammar continuation are not supported. Prefix
+caching is disabled and chunked prefill enabled in both supplied deployments.
+The D receive runs in a background future. The continuation's first scheduled
+step is still receive-only so its runner state and block table exist before any
+forward; after the worker reports the receive as started, later steps poll the
+future while ordinary decode continues. The worker writes the received payload
+on the model execution thread and forwards a continuation only after its KV is
+ready. Pending rows remain out of the forward, and timeout/failure ends the
+request instead of leaving it pending. Background receives use a bounded
+executor (`omni_kv_config.pd_receive_max_workers`, default 4) so one stalled
+request does not queue all later continuations; the configured connector must
+support concurrent `get` calls. A preempted pending continuation clears its
+block-table/admission state but keeps an already-started receive, then starts a
+fresh receive-only admission when it is scheduled again; the retained payload
+is consumed once or dropped when the request finishes.
+
+## Qwen3-Omni design reference
 
 Prefill-decode disaggregation splits the Qwen3-Omni Thinker into two logical
 stages: a prefill worker that processes the prompt and produces KV cache, and a

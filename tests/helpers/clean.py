@@ -254,8 +254,10 @@ def cleanup_test_environment(*, shutdown_ray: bool = False, wait_for_device_memo
 
     print("Pre-test device status:")
     gc.collect()
-    if not current_omni_platform.is_cpu():
-        current_omni_platform.empty_cache()
+    # CPU/Unspecified OmniPlatforms have no empty_cache; skip, don't crash.
+    empty_cache = getattr(current_omni_platform, "empty_cache", None)
+    if not current_omni_platform.is_cpu() and callable(empty_cache):
+        empty_cache()
         try:
             import torch
 
