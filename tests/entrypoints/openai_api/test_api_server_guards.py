@@ -69,6 +69,7 @@ from vllm.entrypoints.serve.exception_handling.register import init_exception_ha
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
+from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingTranscription
 from vllm.exceptions import RetryableRequestError
 from vllm.model_executor import model_loader
@@ -562,11 +563,13 @@ _CAN_BE_NONE = {
     "rl_rollout_serving",
     "openai_serving_chat",
     "openai_serving_chat_batch",
+    "request_logger",
 }
 _DIFFUSION_APP_STATE_KEYS = {
     "engine_client",
     "log_stats",
     "args",
+    "request_logger",
     "sleeping_stages",
     "supported_tasks",
     "stage_configs",
@@ -605,6 +608,7 @@ _MULTISTAGE_APP_STATE_KEYS = {
     "engine_client",
     "log_stats",
     "args",
+    "request_logger",
     "sleeping_stages",
     "supported_tasks",
     "stage_configs",
@@ -2051,6 +2055,17 @@ async def test_pure_diffusion_app_state_key_snapshot(diffusion_handler) -> None:
     )
     assert state.diffusion_engine is engine
     assert isinstance(state.anthropic_serving_messages, api_server._UnsupportedAnthropicMessages)
+
+
+@pytest.mark.asyncio
+async def test_init_app_state_keeps_request_logger_when_enabled(diffusion_handler) -> None:
+    engine = _FakeEngineClient(stage_configs=[SimpleNamespace(stage_type="diffusion", engine_args={})])
+    state = State()
+
+    await api_server.omni_init_app_state(engine, state, _minimal_args(enable_log_requests=True, max_log_len=7))
+
+    assert isinstance(state.request_logger, RequestLogger)
+    assert state.request_logger.max_log_len == 7
 
 
 def test_pure_diffusion_anthropic_routes_reject_with_501(caplog) -> None:

@@ -11,7 +11,9 @@ import base64
 import copy
 import io
 import json
+import logging
 from argparse import Namespace
+from contextlib import contextmanager
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +26,7 @@ from PIL import Image
 from pytest_mock import MockerFixture
 from vllm import SamplingParams
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -220,10 +223,12 @@ def mock_async_diffusion(mocker: MockerFixture):
             self.check_health = mocker.AsyncMock()
             self.captured_sampling_params_list = None
             self.captured_prompt = None
+            self.captured_request_id = None
             self.generate_calls = 0
 
         async def generate(self, **kwargs):
             self.generate_calls += 1
+            self.captured_request_id = kwargs["request_id"]
             n = kwargs["sampling_params_list"][0].num_outputs_per_prompt
             self.captured_sampling_params_list = kwargs["sampling_params_list"]
             self.captured_prompt = kwargs["prompt"]
@@ -306,10 +311,12 @@ def async_omni_test_client():
             self.default_sampling_params_list = default_sampling_params_list
             self.captured_sampling_params_list = None
             self.captured_prompt = None
+            self.captured_request_id = None
             self._images = [Image.new("RGB", (64, 64), color="green")]
             self.od_config = SimpleNamespace(supports_multimodal_inputs=True)
 
         async def generate(self, prompt, request_id, sampling_params=None, sampling_params_list=None, **kwargs):
+            self.captured_request_id = request_id
             if sampling_params_list is not None:
                 self.captured_sampling_params_list = sampling_params_list
             else:
@@ -732,6 +739,59 @@ def test_generate_single_image(test_client):
     img = Image.open(io.BytesIO(img_bytes))
     assert img.size == (64, 64)  # Our mock returns 64x64 images
     assert test_client.app.state.engine_client.captured_prompt["modalities"] == ["image"]
+
+
+@contextmanager
+def _capture_api_server_log(caplog):
+    """Capture records from the api_server module logger only."""
+    logger = logging.getLogger("vllm_omni.entrypoints.openai.api_server")
+    prev_level, prev_propagate = logger.level, logger.propagate
+    logger.addHandler(caplog.handler)
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(prev_level)
+        logger.propagate = prev_propagate
+
+
+@pytest.mark.parametrize(
+    ("client_fixture", "body", "expected_params"),
+    [
+        (
+            "test_client",
+            {"prompt": "a red cat", "n": 2, "size": "512x512"},
+            "model=Qwen/Qwen-Image, n=2, size='512x512'",
+        ),
+        ("async_omni_test_client", {"prompt": "a red cat"}, "n=None, size=None"),
+    ],
+    ids=["single_stage", "multi_stage"],
+)
+def test_generate_images_logs_request_with_request_logger(request, caplog, client_fixture, body, expected_params):
+    client = request.getfixturevalue(client_fixture)
+    client.app.state.request_logger = RequestLogger(max_log_len=5)
+
+    with _capture_api_server_log(caplog):
+        response = client.post("/v1/images/generations", json=body)
+
+    assert response.status_code == 200
+    request_id = client.app.state.engine_client.captured_request_id
+    messages = [record.getMessage() for record in caplog.records]
+    received = [m for m in messages if m.startswith("Received image generation request")]
+    assert len(received) == 1
+    assert received[0].startswith(f"Received image generation request {request_id}: ")
+    assert received[0].endswith(expected_params)
+    assert f"Image generation request {request_id} prompt: 'a red'" in messages
+
+
+def test_generate_images_skips_request_log_without_request_logger(test_client, caplog):
+    with _capture_api_server_log(caplog):
+        response = test_client.post("/v1/images/generations", json={"prompt": "a red cat"})
+
+    assert response.status_code == 200
+    assert not any("image generation request" in record.getMessage() for record in caplog.records)
 
 
 @pytest.mark.parametrize("deploy_overlay", [False, True])
