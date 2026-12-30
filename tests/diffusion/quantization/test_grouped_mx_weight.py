@@ -80,15 +80,13 @@ def test_grouped_w4a4_keeps_existing_linear_dispatch(platform):
 
 def test_matching_mxfp4_checkpoint_preserves_online_policy():
     config = build_quant_config("mxfp4", ignored_layers=["skip"], w4a8_fallback_layers=["proj"])
-    assert resolve_quant_config_from_disk(config, {"quant_method": "mxfp4", "act_quant": "fp4"}) is config
+    assert resolve_quant_config_from_disk(config, {"quant_method": "mxfp4"}) is config
 
 
-@pytest.mark.parametrize("serialized", [False, True])
-def test_active_mxfp4_rejects_conflicting_checkpoint_activation(serialized):
-    config = build_quant_config("mxfp4")
-    disk = {"quant_method": "mxfp4", "act_quant": "fp8", "is_checkpoint_mxfp4_serialized": serialized}
-    with pytest.raises(ValueError, match="act_quant"):
-        resolve_quant_config_from_disk(config, disk)
+@pytest.mark.parametrize("activation", ["fp4", "fp8"])
+def test_mxfp4_has_no_activation_override(activation):
+    with pytest.raises(TypeError, match="act_quant"):
+        build_quant_config("mxfp4", act_quant=activation)
 
 
 def test_grouped_mxfp8_keeps_existing_expert_dispatch(platform):
@@ -110,6 +108,7 @@ def test_grouped_serialized_config(platform, method, alg, auto):
     assert resolved.get_quant_method(layer, "skip") is None
     resolved.get_quant_method(layer, "group")
     assert layer.spec == GroupedMXWeightSpec(method, offline=True, scale_alg=alg)
+    assert layer.spec.act_quant == ("fp4" if method == "mxfp4" else "fp8")
 
 
 @pytest.mark.parametrize("scale_alg", [0, 2])
@@ -138,10 +137,6 @@ def test_grouped_mxfp4_passes_scale_policy_to_kernel(platform, monkeypatch, scal
 def test_grouped_rejects_mixed_precision():
     with pytest.raises(ValueError, match="Unknown quantization method"):
         build_quant_config("w4a8_mxfp4")
-    with pytest.raises(ValueError, match="act_quant"):
-        build_quant_config("mxfp4", act_quant="fp8")
-    with pytest.raises(ValueError, match="act_quant"):
-        mxfp4_config.DiffusionMXFP4Config.from_config({"act_quant": "fp8"})
     with pytest.raises(ValueError, match="quant_method"):
         resolve_quant_config_from_disk(build_quant_config("mxfp4"), {"quant_method": "mxfp8"})
 
