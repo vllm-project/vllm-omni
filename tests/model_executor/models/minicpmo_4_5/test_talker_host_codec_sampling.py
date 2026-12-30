@@ -143,3 +143,54 @@ def test_native_codec_sampler_resumes_after_condition_eos(new_turn):
     assert emit and not finished
     assert old["generator"] is draw_stream
     assert old["history"] == ([0] if new_turn else [0, 0])
+
+
+def test_npu_batch_preserves_request_rng_across_reordering_and_singleton() -> None:
+    batch = _make_talker()
+    batch._codec_min_tokens = 0
+    batch._codec_max_tokens = 3
+    reference = _make_talker()
+    states = {
+        "a": {"codec_temperature": 0.65, "codec_seed": 17},
+        "b": {"codec_temperature": 0.65, "codec_seed": 41},
+        "greedy": {"codec_temperature": 0.0, "codec_seed": 2},
+    }
+    logits = torch.linspace(-1, 1, _CODEC_VOCAB)
+    logits[_EOS_ID] = -torch.inf
+    for step, ids in enumerate((("a", "b", "greedy"), ("b", "greedy", "a"), ("a",))):
+        meta = [(index, rid, dict(states[rid], step=step)) for index, rid in enumerate(ids)]
+        if len(ids) > 1:
+            result = batch._sample_audio_codes_npu_batch(logits.repeat(len(ids), 1), [{} for _ in ids], meta)
+            assert result is not None
+        for index, rid, state in meta:
+            kwargs = dict(request_id=rid, step=step, state=state, logits=logits.clone())
+            expected = _sample(reference, **kwargs)
+            actual = result[index][:3] if len(ids) > 1 else _sample(batch, **kwargs)
+            assert actual == expected
+            assert batch._request_host_codec_states[rid]["generator"].getstate() == (
+                reference._request_host_codec_states[rid]["generator"].getstate()
+            )
+
+
+def test_npu_batch_respects_per_request_stop_and_ignore_eos() -> None:
+    talker = _make_talker()
+    talker._codec_min_tokens = 0
+    talker._codec_max_tokens = 3
+    meta = [
+        (0, "eos", {}),
+        (1, "ignore", {"codec_ignore_eos": True}),
+        (2, "stop", {"codec_stop_token_ids": [5]}),
+        (3, "limit", {"max_tokens": 1}),
+    ]
+    logits = torch.zeros(4, _CODEC_VOCAB)
+    logits[:2, _EOS_ID] = 10
+    logits[2:, 5] = 10
+    result = talker._sample_audio_codes_npu_batch(logits, [{} for _ in meta], meta)
+    assert result is not None
+    assert [result[i][:3] for i in range(4)] == [
+        (_EOS_ID, True, False),
+        (_EOS_ID, False, True),
+        (5, True, False),
+        (5, True, False),
+    ]
+    assert [talker._request_host_codec_states[rid]["history"] for _, rid, _ in meta] == [[], [_EOS_ID], [], []]

@@ -59,7 +59,7 @@ class LiveStep(LiveRequest):
     metadata: dict
 
 
-def prepare_request(talker, info, row, *, runner=None, allow_gumbel: bool = False):
+def prepare_request(talker, info, row, *, runner=None, allow_full_vocab: bool = False):
     if not isinstance(info, dict) or info.get("_omni_is_prefill"):
         return None
     if info.get("native_duplex"):
@@ -78,7 +78,7 @@ def prepare_request(talker, info, row, *, runner=None, allow_gumbel: bool = Fals
         return None
     eos = talker._codec_eos_id
     params = sampler.get("params")
-    if allow_gumbel:
+    if allow_full_vocab:
         params_ok = (
             isinstance(params, tuple)
             and len(params) == 11
@@ -340,8 +340,9 @@ def summarize(packed):
 
 def commit_request(talker, live, packed, codes, finished, draws):
     state, sampler = live.state, live.sampler
-    for _ in range(draws):
-        sampler["generator"].random()
+    if sampler["params"][3] > 0.0:
+        for _ in range(draws):
+            sampler["generator"].random()
     sampler["step"] += draws
     sampler["finished"] = finished
     sampler["history"].extend(codes)

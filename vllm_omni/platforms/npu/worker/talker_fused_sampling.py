@@ -11,6 +11,8 @@ import torch
 # ruff: noqa: N803
 from vllm.triton_utils import tl, triton
 
+from vllm_omni.model_executor.models.common.nucleus_ras_sampling import sample_with_uniform
+
 
 @triton.jit
 def resolve_codec_tie(scores, counts, ordinals, targets, output, depth_exceeded, WIDTH: tl.constexpr):
@@ -210,13 +212,13 @@ def make_device_sampler(eos, temp, k, p, penalty, device, cap=128):
     return sample
 
 
-def make_gumbel_device_sampler(eos: int, temp: float, penalty: float, device: torch.device):
-    """Pure-PyTorch graph-capturable full-vocab Gumbel-max sampler with sliding-window penalty."""
+def make_full_vocab_device_sampler(eos: int, temp: float, penalty: float, device: torch.device):
+    """Pure-PyTorch graph-capturable full-vocab sampler with sliding-window penalty."""
     inv_temp = 1.0 / float(temp) if temp > 0.0 else 0.0
     log_penalty = math.log(float(penalty)) if penalty != 1.0 else 0.0
     neg_inf = torch.tensor(float("-inf"), dtype=torch.float32, device=device)
 
-    def sample(logits: torch.Tensor, history: torch.Tensor, masked: torch.Tensor, gumbel: torch.Tensor):
+    def sample(logits: torch.Tensor, history: torch.Tensor, masked: torch.Tensor, uniform: torch.Tensor):
         if log_penalty != 0.0:
             safe_hist = history.clamp_min(0)
             valid_hist = (history >= 0).to(logits.dtype)
@@ -228,9 +230,7 @@ def make_gumbel_device_sampler(eos: int, temp: float, penalty: float, device: to
             scores = logits.clone()
         if eos >= 0:
             scores[:, eos] = torch.where(masked, neg_inf, scores[:, eos])
-        if inv_temp > 0.0:
-            scores = scores * inv_temp + gumbel
-        chosen = scores.argmax(dim=-1)
+        chosen = sample_with_uniform(scores * inv_temp, uniform) if inv_temp > 0.0 else scores.argmax(dim=-1)
         guard = torch.zeros(logits.shape[0], dtype=torch.bool, device=logits.device)
         return chosen, guard
 

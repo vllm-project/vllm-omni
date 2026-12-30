@@ -21,7 +21,7 @@ from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import (
 )
 from vllm_omni.platforms.npu.worker.talker_fused_sampling import (
     make_device_sampler,
-    make_gumbel_device_sampler,
+    make_full_vocab_device_sampler,
 )
 from vllm_omni.utils.device_copy import index_to_device
 
@@ -45,8 +45,7 @@ class BatchedTalkerGraph(CompactGraph):
         *,
         capacity: int = CAPACITY,
         use_wide_projections: bool = True,
-        gumbel_mode: bool = False,
-        gumbel_buffer: torch.Tensor | None = None,
+        full_vocab: bool = False,
     ):
         super().__init__(
             runner,
@@ -72,11 +71,8 @@ class BatchedTalkerGraph(CompactGraph):
         self.hidden_frames = embeds.new_empty((WIDTH, rows, embeds.shape[-1]))
         self.eos = talker._codec_eos_id
         temperature, top_k, top_p, _, penalty = params[3:8]
-        self.temperature = float(temperature)
-        self.gumbel_mode = bool(gumbel_mode)
-        self.gumbel = gumbel_buffer[:, :rows, :] if gumbel_buffer is not None else None
-        if self.gumbel_mode:
-            self.sample = make_gumbel_device_sampler(self.eos, temperature, penalty, embeds.device)
+        if full_vocab:
+            self.sample = make_full_vocab_device_sampler(self.eos, temperature, penalty, embeds.device)
         else:
             self.sample = make_device_sampler(self.eos, temperature, top_k, top_p, penalty, embeds.device)
         self.qualified = False
@@ -104,19 +100,11 @@ class BatchedTalkerGraph(CompactGraph):
             window = (*window, *((0, 0, 1) for _ in range(pad)))
         pairs = [
             (self.history, history),
+            (self.uniforms, tuple(zip(*uniforms, strict=True))),
             (self.window, tuple(zip(*window, strict=True))),
         ]
-        if not self.gumbel_mode:
-            pairs.append((self.uniforms, tuple(zip(*uniforms, strict=True))))
         for target, values in pairs:
             target.copy_(torch.tensor(values, dtype=target.dtype, pin_memory=True), non_blocking=True)
-        if self.gumbel_mode and self.gumbel is not None and self.temperature > 0.0:
-            gen = getattr(self.model, "_npu_batch_codec_generator", None)
-            if gen is None:
-                gen = torch.Generator(device=self.embed.device)
-                gen.manual_seed(int(self.model._codec_seed))
-                self.model._npu_batch_codec_generator = gen
-            self.gumbel.exponential_(1.0, generator=gen).clamp_min_(1e-12).log_().neg_()
 
     def snapshot_kv(self, active_rows: int | None = None):
         n = self.rows if active_rows is None else active_rows
@@ -139,8 +127,7 @@ class BatchedTalkerGraph(CompactGraph):
             hidden = super().forward()
             logits = self.model.head_code[0](hidden).float()
             step = step_start + frame
-            noise = self.gumbel[frame] if self.gumbel_mode else self.uniforms[frame]
-            token, guard = self.sample(logits, history, step < min_tokens, noise)
+            token, guard = self.sample(logits, history, step < min_tokens, self.uniforms[frame])
             stop = ~active | (token == self.eos) | (step + 1 >= max_tokens)
             emit = ~stop
             self.packed[frame].copy_(torch.stack((token, emit.long(), stop.long(), (guard & active).long()), dim=-1))
@@ -246,7 +233,7 @@ def _log_graph_memory(graphs):
         logger.warning_once("[talker-fused-batch] NPU allocator peak memory statistics unavailable")
 
 
-def _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model):
+def _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model):
     """Run all 16 Talker K-step frames in one bucketed NPUGraph on Ascend 950."""
 
     def baseline():
@@ -312,7 +299,7 @@ def _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model
     talker = getattr(runner.model, "talker", runner.model)
     requests = []
     for row, info in enumerate(infos):
-        live = prepare_request(talker, info, row, allow_gumbel=True)
+        live = prepare_request(talker, info, row, allow_full_vocab=True)
         if live is None:
             return baseline()
         duplex = info.get("duplex")
@@ -342,10 +329,6 @@ def _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model
             runner._talker_fused_batch_warmup = torch.npu.Stream()
             runner._talker_fused_batch_capture_stream = torch.npu.Stream()
             runner._talker_fused_batch_pool = torch.npu.graph_pool_handle()
-            vocab_size = int(talker.head_code[0].out_features)
-            runner._talker_fused_gumbel = torch.empty(
-                (WIDTH, _A5_FUSED_ROW_BUCKETS[-1], vocab_size), dtype=torch.float32, device=embeds.device
-            )
         if graph is None:
             graph = BatchedTalkerGraph(
                 runner,
@@ -358,8 +341,7 @@ def _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model
                 ref_params,
                 capacity=capacity,
                 use_wide_projections=False,
-                gumbel_mode=True,
-                gumbel_buffer=runner._talker_fused_gumbel,
+                full_vocab=True,
             )
             graphs[key] = graph
         need_verify = not getattr(runner, "_talker_fused_a5_verified", False)
@@ -389,7 +371,7 @@ def _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model
             graph.qualified = True
             runner._talker_fused_a5_verified = True
             logger.info(
-                "[talker-fused-batch] A5 Gumbel fused graph verified rows=%d bucket=%d cap=%d",
+                "[talker-fused-batch] A5 fused graph verified rows=%d bucket=%d cap=%d",
                 rows,
                 graph_rows,
                 capacity,
@@ -407,7 +389,7 @@ def _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model
     result = commit_batch(talker, requests, graph.hidden_frames, graph.packed, packed, samples)
     runner._kstep_ran_last = True
     logger.info_once(
-        "[talker-fused-batch] active A5 Gumbel replay rows=%d bucket=%d cap=%d frames=%d",
+        "[talker-fused-batch] active A5 replay rows=%d bucket=%d cap=%d frames=%d",
         rows,
         graph_rows,
         capacity,
@@ -418,7 +400,7 @@ def _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model
 
 def run_fused_batch_step(runner, batch_desc, model_inputs, batch, run_model):
     if is_a5():
-        return _run_a5_gumbel_fused_step(runner, batch_desc, model_inputs, batch, run_model)
+        return _run_a5_fused_step(runner, batch_desc, model_inputs, batch, run_model)
 
     def baseline():
         return runner._run_kstep_frames(model_inputs, batch, run_model=run_model)

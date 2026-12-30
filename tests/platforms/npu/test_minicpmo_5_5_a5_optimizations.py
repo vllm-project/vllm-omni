@@ -14,8 +14,8 @@ import torch.nn.functional as F
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_gumbel_device_sampler_matches_reference_penalty_and_eos():
-    from vllm_omni.platforms.npu.worker.talker_fused_sampling import make_gumbel_device_sampler
+def test_full_vocab_device_sampler_matches_reference_penalty_and_eos():
+    from vllm_omni.platforms.npu.worker.talker_fused_sampling import make_full_vocab_device_sampler
 
     torch.manual_seed(0)
     eos = 7
@@ -32,11 +32,10 @@ def test_gumbel_device_sampler_matches_reference_penalty_and_eos():
         dtype=torch.long,
     )
     masked = torch.tensor([True, False, True, False], dtype=torch.bool)
-    u = torch.rand_like(logits).clamp(1e-6, 1.0 - 1e-6)
-    gumbel = -torch.log(-torch.log(u))
+    uniforms = torch.tensor([0.0, 0.37, 0.79, 1.0])
 
-    sampler = make_gumbel_device_sampler(eos=eos, temp=temp, penalty=penalty, device=torch.device("cpu"))
-    chosen, guard = sampler(logits, history, masked, gumbel)
+    sampler = make_full_vocab_device_sampler(eos=eos, temp=temp, penalty=penalty, device=torch.device("cpu"))
+    chosen, guard = sampler(logits, history, masked, uniforms)
     assert not guard.any()
 
     ref_scores = logits.clone()
@@ -47,10 +46,11 @@ def test_gumbel_device_sampler_matches_reference_penalty_and_eos():
                 ref_scores[row, tok] = val / penalty if val >= 0 else val * penalty
         if masked[row]:
             ref_scores[row, eos] = float("-inf")
-    ref_chosen = (ref_scores / temp + gumbel).argmax(dim=-1)
+    cdf = (ref_scores.double() / temp).softmax(-1).cumsum(-1)
+    ref_chosen = torch.searchsorted(cdf, uniforms[:, None], right=True).squeeze(1).clamp_max(logits.size(1) - 1)
     assert torch.equal(chosen, ref_chosen)
 
-    greedy = make_gumbel_device_sampler(eos=eos, temp=0.0, penalty=penalty, device=torch.device("cpu"))
+    greedy = make_full_vocab_device_sampler(eos=eos, temp=0.0, penalty=penalty, device=torch.device("cpu"))
     logits_eos_top = torch.zeros(2, 16)
     logits_eos_top[:, eos] = 10.0
     logits_eos_top[:, 3] = 5.0
@@ -58,7 +58,7 @@ def test_gumbel_device_sampler_matches_reference_penalty_and_eos():
         logits_eos_top,
         torch.full((2, 4), -1, dtype=torch.long),
         torch.tensor([True, False]),
-        gumbel[:2, :16],
+        uniforms[:2],
     )
     assert chosen_g.tolist() == [3, eos]
 
@@ -350,20 +350,20 @@ def test_blocks_forward_chunk_causal_npu_matches_eager_dit():
     torch.testing.assert_close(got_att_init, ref_att_init, atol=1e-5, rtol=1e-5)
 
 
-def test_prepare_request_allow_gumbel_gate():
+def test_prepare_request_allow_full_vocab_gate():
     from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import prepare_request
 
     eos = 1
-    gumbel_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    full_vocab_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
     talker = SimpleNamespace(
         _request_audio_states={"r1": {"step": 2}},
-        _request_host_codec_states={"r1": {"step": 2, "history": [10, 20], "params": gumbel_params}},
+        _request_host_codec_states={"r1": {"step": 2, "history": [10, 20], "params": full_vocab_params}},
         _deferred_cleanup_ids=set(),
         _codec_eos_id=eos,
     )
     info = {"req_id": "r1"}
-    assert prepare_request(talker, info, 0, allow_gumbel=False) is None
-    live = prepare_request(talker, info, 0, allow_gumbel=True)
+    assert prepare_request(talker, info, 0, allow_full_vocab=False) is None
+    live = prepare_request(talker, info, 0, allow_full_vocab=True)
     assert live is not None
     assert live.request_id == "r1"
 

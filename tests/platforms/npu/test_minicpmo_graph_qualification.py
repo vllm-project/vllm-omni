@@ -418,7 +418,8 @@ def test_fused_batch_reports_only_qualified_graphs(monkeypatch):
     logger.warning_once.assert_called_once()
 
 
-def test_fused_batch_commits_per_request_eos_and_rng():
+@pytest.mark.parametrize("temp", [0.0, 0.65])
+def test_fused_batch_commits_per_request_eos_and_rng(temp):
     width = talker_fused_decode.WIDTH
     eos = 255
     requests = []
@@ -426,7 +427,8 @@ def test_fused_batch_commits_per_request_eos_and_rng():
     for row, stop_frame in enumerate((0, 3, width)):
         step = 50 + row
         state = {"step": step, "codes": torch.tensor([row]), "last_code": row, "codec_full_ids": []}
-        sampler = {"step": step, "history": [row], "generator": random.Random(row)}
+        params = ((eos,), eos, (), temp, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+        sampler = {"step": step, "history": [row], "generator": random.Random(row), "params": params}
         requests.append(talker_fused_decode.LiveRequest({}, str(row), state, sampler))
         packed.append(
             [
@@ -463,7 +465,7 @@ def test_fused_batch_commits_per_request_eos_and_rng():
         live = requests[row]
         codes = [frame[0] for frame in packed[row][:emitted]]
         rng = random.Random(row)
-        for _ in range(draws):
+        for _ in range(draws if temp > 0 else 0):
             rng.random()
         assert live.sampler["generator"].getstate() == rng.getstate()
         assert live.state["step"] == live.sampler["step"] == 50 + row + draws

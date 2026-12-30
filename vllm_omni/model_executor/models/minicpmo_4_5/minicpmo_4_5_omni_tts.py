@@ -38,6 +38,7 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_omni.engine.duplex.intermediate import get_tts_handoff
+from vllm_omni.model_executor.models.common.nucleus_ras_sampling import sample_with_uniform
 from vllm_omni.model_executor.models.minicpmo_4_5 import (
     MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK,
     MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS,
@@ -3838,13 +3839,49 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         device_states[request_id] = result.state
         return result
 
+    def _host_codec_params(self, state: dict[str, Any]):
+        eos = int(self._codec_eos_id)
+        stop_ids = _codec_stop_ids(state)
+        return (
+            tuple(dict.fromkeys((eos, *stop_ids))),
+            eos,
+            stop_ids,
+            _codec_float_param(state, "codec_temperature", self._codec_temperature),
+            _codec_int_param(state, "codec_top_k", self._codec_top_k),
+            _codec_float_param(state, "codec_top_p", self._codec_top_p),
+            _codec_float_param(state, "codec_min_p", 0.0),
+            _codec_float_param(state, "codec_repetition_penalty", self._codec_repetition_penalty),
+            _codec_float_param(state, "codec_frequency_penalty", 0.0),
+            _codec_float_param(state, "codec_presence_penalty", 0.0),
+            _codec_bool_param(state, "codec_ignore_eos", False),
+        )
+
+    def _advance_host_codec_sample(
+        self, hstate: dict[str, Any], sampled_id: int, max_tokens: int
+    ) -> tuple[int, bool, bool]:
+        _, eos, stop_ids, _, _, _, _, _, frequency, presence, ignore_eos = hstate["params"]
+        if hstate["finished"]:
+            return sampled_id, True, False
+        hstate["step"] += 1
+        finished = (not ignore_eos and sampled_id == eos) or sampled_id in stop_ids or hstate["step"] >= max_tokens
+        hstate["finished"] = finished
+        if not finished:
+            history = hstate["history"]
+            history.append(sampled_id)
+            if len(history) > HISTORY_WINDOW:
+                del history[:-HISTORY_WINDOW]
+            if frequency or presence:
+                bins = hstate["bins"]
+                bins[sampled_id] = bins.get(sampled_id, 0) + 1
+        return sampled_id, finished, not finished
+
     def _sample_audio_codes_npu_batch(
         self,
         logits: torch.Tensor,
         infos: list[Any],
         projection_meta: list[tuple[int, str, dict[str, Any]]],
     ) -> dict[int, tuple[int, bool, bool, torch.Tensor]] | None:
-        """Batched on-device NPU Gumbel-max codec sampling for K-step batches.
+        """Batched on-device NPU codec sampling for K-step batches.
 
         Replaces the per-row D2H logits transfer and Python/NumPy loop when every
         projected row uses full-vocab categorical or greedy sampling (no top-k/top-p
@@ -3858,7 +3895,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             states_map = {}
             self._request_host_codec_states = states_map
 
-        row_entries: list[tuple[int, dict[str, Any], tuple[int, ...], int, tuple[int, ...], bool, int]] = []
+        row_entries: list[tuple[int, dict[str, Any], int]] = []
         temps: list[float] = []
         pen_rows: list[list[tuple[int, float]]] = []
         eos_mask_entries: list[tuple[int, tuple[int, ...]]] = []
@@ -3882,45 +3919,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             existing = states_map.get(request_id)
             params = existing.get("params") if isinstance(existing, dict) else None
             if params is None:
-                eos_token_id = int(self._codec_eos_id)
-                min_tokens_stop_ids = _codec_stop_ids(state)
-                stop_ids = tuple(dict.fromkeys((eos_token_id, *min_tokens_stop_ids)))
-                temperature = _codec_float_param(state, "codec_temperature", self._codec_temperature)
-                top_k = _codec_int_param(state, "codec_top_k", self._codec_top_k)
-                top_p = _codec_float_param(state, "codec_top_p", self._codec_top_p)
-                min_p = _codec_float_param(state, "codec_min_p", 0.0)
-                repetition_penalty = _codec_float_param(
-                    state, "codec_repetition_penalty", self._codec_repetition_penalty
-                )
-                frequency_penalty = _codec_float_param(state, "codec_frequency_penalty", 0.0)
-                presence_penalty = _codec_float_param(state, "codec_presence_penalty", 0.0)
-                ignore_eos = _codec_bool_param(state, "codec_ignore_eos", False)
-                params = (
-                    stop_ids,
-                    eos_token_id,
-                    min_tokens_stop_ids,
-                    temperature,
-                    top_k,
-                    top_p,
-                    min_p,
-                    repetition_penalty,
-                    frequency_penalty,
-                    presence_penalty,
-                    ignore_eos,
-                )
-            (
-                stop_ids,
-                eos_token_id,
-                min_tokens_stop_ids,
-                temperature,
-                top_k,
-                top_p,
-                min_p,
-                repetition_penalty,
-                frequency_penalty,
-                presence_penalty,
-                ignore_eos,
-            ) = params
+                params = self._host_codec_params(state)
+            _, _, _, _, top_k, top_p, min_p, _, frequency_penalty, presence_penalty, _ = params
             if (
                 (0 < top_k < vocab_size)
                 or (0.0 < float(top_p) < 1.0)
@@ -3968,19 +3968,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 states_map[request_id] = hstate
             elif hstate.get("params") is None:
                 hstate["params"] = params
-            (
-                stop_ids,
-                eos_token_id,
-                min_tokens_stop_ids,
-                temperature,
-                _top_k,
-                _top_p,
-                _min_p,
-                repetition_penalty,
-                _frequency_penalty,
-                _presence_penalty,
-                ignore_eos,
-            ) = params
+            stop_ids, _, _, temperature, _, _, _, repetition_penalty, _, _, _ = params
             if eos_window_masked or step < int(min_tokens):
                 eos_mask_entries.append((p_idx, stop_ids))
 
@@ -3997,14 +3985,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             temps.append(float(temperature))
             if temperature > 0.0:
                 has_stochastic = True
-            row_entries.append((index, hstate, stop_ids, eos_token_id, min_tokens_stop_ids, ignore_eos, max_tokens))
+            row_entries.append((index, hstate, max_tokens))
 
         if not getattr(self, "_npu_batch_codec_sample_logged", False):
             self._npu_batch_codec_sample_logged = True
-            logger.info("[npu-batch-sample] batched NPU Gumbel-max codec sampling armed")
+            logger.info("[npu-batch-sample] batched NPU codec sampling armed")
 
         device = logits.device
-        num_rows = len(row_entries)
         if eos_mask_entries:
             mask_r: list[int] = []
             mask_c: list[int] = []
@@ -4050,48 +4037,27 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             logits.scatter_(1, pen_ids, penalized)
 
         if has_stochastic:
-            gen = getattr(self, "_npu_batch_codec_generator", None)
-            if gen is None:
-                gen = torch.Generator(device=device)
-                gen.manual_seed(int(getattr(self, "_codec_seed", 42)))
-                self._npu_batch_codec_generator = gen
-            if all(t == temps[0] and t > 0.0 for t in temps):
+            if all(t == temps[0] for t in temps):
                 logits.mul_(1.0 / temps[0])
-                exp_noise = torch.empty_like(logits).exponential_(1.0, generator=gen)
-                logits.sub_(torch.log(exp_noise.clamp_min_(1e-12)))
             else:
                 safe_temps = torch.tensor(
                     [t if t > 0.0 else 1.0 for t in temps], dtype=logits.dtype, device=device
                 ).unsqueeze(1)
-                stoch_mask = torch.tensor(
-                    [1.0 if t > 0.0 else 0.0 for t in temps], dtype=logits.dtype, device=device
-                ).unsqueeze(1)
                 logits.div_(safe_temps)
-                exp_noise = torch.empty_like(logits).exponential_(1.0, generator=gen)
-                logits.sub_(torch.log(exp_noise.clamp_min_(1e-12)) * stoch_mask)
-
-        sampled_dev = logits.argmax(dim=-1)
+            uniforms = torch.tensor(
+                [row[1]["generator"].random() if t > 0.0 else -1.0 for row, t in zip(row_entries, temps, strict=True)],
+                dtype=torch.float32,
+                device=device,
+            )
+            sampled_dev = sample_with_uniform(logits, uniforms)
+        else:
+            sampled_dev = logits.argmax(dim=-1)
         sampled_ids = sampled_dev.cpu().tolist()
 
         results: dict[int, tuple[int, bool, bool, torch.Tensor]] = {}
-        for p_idx in range(num_rows):
-            index, hstate, _stop_ids, eos_token_id, min_tokens_stop_ids, ignore_eos, max_tokens = row_entries[p_idx]
-            sampled_id = int(sampled_ids[p_idx])
-            is_eos = (not ignore_eos) and sampled_id == eos_token_id
-            is_stop = any(sampled_id == int(token_id) for token_id in min_tokens_stop_ids)
-            active = not hstate["finished"]
-            next_step = hstate["step"] + 1 if active else hstate["step"]
-            reached_limit = active and next_step >= int(max_tokens)
-            finished = hstate["finished"] or is_eos or is_stop or reached_limit
-            emit = active and not is_eos and not is_stop and not reached_limit
-            hstate["step"] = next_step
-            hstate["finished"] = finished
-            if emit:
-                hist = hstate["history"]
-                hist.append(sampled_id)
-                if len(hist) > HISTORY_WINDOW:
-                    del hist[: len(hist) - HISTORY_WINDOW]
-            results[index] = (sampled_id, finished, emit, sampled_dev.narrow(0, p_idx, 1).reshape(()))
+        for p_idx, (index, hstate, max_tokens) in enumerate(row_entries):
+            result = self._advance_host_codec_sample(hstate, int(sampled_ids[p_idx]), max_tokens)
+            results[index] = (*result, sampled_dev.narrow(0, p_idx, 1).reshape(()))
         return results
 
     def _sample_audio_code_host(
@@ -4165,46 +4131,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # created, so re-reading request_state every frame is pure overhead.
         params = hstate.get("params")
         if params is None:
-            eos_token_id = int(self._codec_eos_id)
-            min_tokens_stop_ids = _codec_stop_ids(request_state)
-            stop_ids = tuple(dict.fromkeys((eos_token_id, *min_tokens_stop_ids)))
-            temperature = _codec_float_param(request_state, "codec_temperature", self._codec_temperature)
-            top_k = _codec_int_param(request_state, "codec_top_k", self._codec_top_k)
-            top_p = _codec_float_param(request_state, "codec_top_p", self._codec_top_p)
-            min_p = _codec_float_param(request_state, "codec_min_p", 0.0)
-            repetition_penalty = _codec_float_param(
-                request_state, "codec_repetition_penalty", self._codec_repetition_penalty
-            )
-            frequency_penalty = _codec_float_param(request_state, "codec_frequency_penalty", 0.0)
-            presence_penalty = _codec_float_param(request_state, "codec_presence_penalty", 0.0)
-            ignore_eos = _codec_bool_param(request_state, "codec_ignore_eos", False)
-            params = (
-                stop_ids,
-                eos_token_id,
-                min_tokens_stop_ids,
-                temperature,
-                top_k,
-                top_p,
-                min_p,
-                repetition_penalty,
-                frequency_penalty,
-                presence_penalty,
-                ignore_eos,
-            )
+            params = self._host_codec_params(request_state)
             hstate["params"] = params
-        (
-            stop_ids,
-            eos_token_id,
-            min_tokens_stop_ids,
-            temperature,
-            top_k,
-            top_p,
-            min_p,
-            repetition_penalty,
-            frequency_penalty,
-            presence_penalty,
-            ignore_eos,
-        ) = params
+        stop_ids, _, _, temperature, top_k, top_p, min_p, repetition_penalty, frequency_penalty, presence_penalty, _ = (
+            params
+        )
         # The frame loop advances state["step"] (and passes it here) in
         # lockstep with the device state's own counter, so trust the caller.
         hstate["step"] = int(step)
@@ -4282,24 +4213,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if j >= probs.size:
                 j = probs.size - 1
             sampled_id = int(cand[j])
-        # eos/stop/limit transition mirroring _classify_stop +
-        # _advance_classified (single source of the emit decision).
-        is_eos = (not ignore_eos) and sampled_id == eos_token_id
-        is_stop = any(sampled_id == int(token_id) for token_id in min_tokens_stop_ids)
-        active = not hstate["finished"]
-        next_step = hstate["step"] + 1 if active else hstate["step"]
-        reached_limit = active and next_step >= int(max_tokens)
-        finished = hstate["finished"] or is_eos or is_stop or reached_limit
-        emit = active and not is_eos and not is_stop and not reached_limit
-        hstate["step"] = next_step
-        hstate["finished"] = finished
-        if emit:
-            hist.append(sampled_id)
-            if len(hist) > HISTORY_WINDOW:
-                del hist[: len(hist) - HISTORY_WINDOW]
-            if frequency_penalty or presence_penalty:
-                bins[sampled_id] = bins.get(sampled_id, 0) + 1
-        return sampled_id, finished, emit
+        return self._advance_host_codec_sample(hstate, sampled_id, max_tokens)
 
     def _reset_host_codec_segment(self, request_id: str, condition_seq: int, *, new_turn: bool) -> None:
         host_states = getattr(self, "_request_host_codec_states", None)

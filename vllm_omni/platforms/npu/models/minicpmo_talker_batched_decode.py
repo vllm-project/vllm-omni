@@ -75,7 +75,7 @@ class CompactGraph:
         self.rows = rows
         self.capacity = capacity
         self.desc = BatchDescriptor(num_tokens=rows)
-        self.graph = None
+        self.graph: torch.npu.NPUGraph | None = None
         self.wide_projections: list[tuple[torch.nn.Module, torch.Tensor]] = []
         if use_wide_projections and rows > 4:
             if runner.vllm_config.parallel_config.tensor_parallel_size != 1:
