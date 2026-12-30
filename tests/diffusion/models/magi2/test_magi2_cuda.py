@@ -360,6 +360,42 @@ def test_post_adapter_matches_eager_with_references_and_partial_tile(monkeypatch
 
 
 @hardware_test(res=_CUDA, num_cards=1)
+@pytest.mark.parametrize("grad_enabled", [False, True], ids=["strided", "grad_enabled"])
+def test_post_adapter_falls_back_to_eager_for_strided_or_grad_inputs(monkeypatch, mocker, grad_enabled):
+    config = _tiny_config()
+    adapter = Magi2PostAdapter(config).cuda()
+    _, _, _, modality, _, valid = _inputs()
+    ctx = ForwardContext(modality.cuda(), valid, [len(modality)])
+    rows = _bf16(len(modality), 2 * config.virtual_width, seed=9)
+    x = rows[:, ::2]
+    contiguous = x.contiguous()
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+    kernel = mocker.spy(row_kernels, "post_adapter_rms_norm")
+    with torch.no_grad():
+        adapter(contiguous, ctx)
+    assert kernel.call_count == 2
+    kernel.reset_mock()
+
+    if grad_enabled:
+        x = contiguous.requires_grad_()
+    with torch.set_grad_enabled(grad_enabled):
+        actual = adapter(x, ctx)
+        kernel.assert_not_called()
+        with monkeypatch.context() as eager:
+            eager.setattr(modeling_module, "_optimized_kernels_enabled", lambda _: False)
+            expected = adapter(x, ctx)
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+        if grad_enabled:
+            inputs = (x, adapter.final_linear_video.weight, adapter.final_linear_audio.weight)
+            grads = torch.autograd.grad(actual.square().sum(), inputs)
+            reference = torch.autograd.grad(expected.square().sum(), inputs)
+            for grad, ref in zip(grads, reference, strict=True):
+                assert torch.isfinite(grad).all() and torch.count_nonzero(grad) > 0
+                assert torch.equal(grad, ref)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
 def test_widen_rows_matches_float_for_partial_blocks_and_strided_views():
     data = _bf16(2311, 2, 63, seed=3)
     for x in (data, data[:15], data[::2], data[:, 0], data.float()):
