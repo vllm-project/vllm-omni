@@ -1,37 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 import asyncio
-import importlib
 import io
 import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from examples.online_serving.cascaded_voice import client
+
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-@pytest.fixture
-def client(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/online_serving/cascaded_voice"))
-    names = ("audio_input", "draft", "client")
-    for name in names:
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    try:
-        yield importlib.import_module("client")
-    finally:
-        for name in names:
-            sys.modules.pop(name, None)
 
 
 @pytest.mark.parametrize(
     "after_ms, terminal, error, message",
     [(0, False, ValueError, "before"), (0, True, RuntimeError, "length"), (200, True, RuntimeError, "length")],
 )
-async def test_incomplete_chat_never_releases_text(client, after_ms, terminal, error, message):
+async def test_incomplete_chat_never_releases_text(after_ms, terminal, error, message):
     stream = 'data: {"choices":[{"delta":{"content":"Set the timer for"}}]}\n\n'
     if terminal:
         stream += 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'
@@ -72,7 +58,7 @@ class Chunks(httpx.AsyncByteStream):
         ([], False),
     ],
 )
-async def test_pcm_arrival(client, chunks, valid):
+async def test_pcm_arrival(chunks, valid):
     timings: dict[str, float] = {}
     dest = io.BytesIO()
     args = SimpleNamespace(tts_model="speech", voice="test", language=None, tts_url="http://example.test/speech")
@@ -93,7 +79,7 @@ async def test_pcm_arrival(client, chunks, valid):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-async def test_run_sends_only_the_corrected_reply(client, monkeypatch, tmp_path, fail):
+async def test_run_sends_only_the_corrected_reply(monkeypatch, tmp_path, fail):
     output = tmp_path / "answer.pcm"
     args = client.parse_args(
         "request.wav --asr-url ws://test/asr --asr-model asr --chat-url http://test/chat --chat-model chat "
@@ -146,7 +132,7 @@ async def test_run_sends_only_the_corrected_reply(client, monkeypatch, tmp_path,
     assert calls == [("chat", "Five minutes."), ("chat", "Fifteen minutes."), ("tts", "Fifteen minutes.")]
 
 
-def test_detector_starts_with_its_own_recurrent_state(client, monkeypatch):
+def test_detector_starts_with_its_own_recurrent_state(monkeypatch):
     import numpy as np
 
     from vllm_omni.engine.duplex.vad import SileroVADBackendProvider

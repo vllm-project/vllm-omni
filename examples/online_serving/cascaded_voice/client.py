@@ -11,8 +11,13 @@ from pathlib import Path
 
 import httpx
 import numpy as np
-from audio_input import transcribe
-from draft import Drafts
+
+if __package__:
+    from .audio_input import transcribe
+    from .draft import Drafts
+else:
+    from audio_input import transcribe
+    from draft import Drafts
 
 
 def new_detector(args):
