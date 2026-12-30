@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from itertools import accumulate
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _GMM_GROUPS_PER_CALL = 1024
+# Cap total exchanged rows per fused_mhmoe call; larger chunks (including the
+# default 250_000) overflow the MindIE-SD D512 kernel (aclnnLocalMoeFfnBf16D512).
+_MHMOE_MAX_CHUNK_ROWS = 16_384
+
+
+def _mhmoe_chunk_count(sizes: Sequence[int], chunk_rows: int) -> int:
+    world = len(sizes)
+    peak = max(sizes, default=0)
+    if not peak:
+        return 1
+    effective = min(chunk_rows, _MHMOE_MAX_CHUNK_ROWS) if chunk_rows > 0 else _MHMOE_MAX_CHUNK_ROWS
+    limit = max(1, effective // world)
+    return (peak + limit - 1) // limit
 
 
 def _group_tokens(
@@ -331,9 +345,7 @@ def fused_mhmoe(layer: Magi2MoELayer, x: torch.Tensor, ctx: ForwardContext) -> t
 
     # SD owns both exchanges. Every rank must enter the same number of
     # collectives, even when its local slice is empty. Bound the exchanged sum.
-    chunk_rows = moe.chunk_rows
-    limit = max(1, chunk_rows // world) if chunk_rows else max(sizes)
-    chunks = (max(sizes) + limit - 1) // limit
+    chunks = _mhmoe_chunk_count(sizes, moe.chunk_rows)
     output = torch.empty_like(x) if chunks > 1 else None
     start = 0
     for index, rows in enumerate(x.tensor_split(chunks)):
