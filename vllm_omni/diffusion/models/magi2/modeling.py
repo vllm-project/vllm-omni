@@ -41,7 +41,7 @@ import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from functools import cache, cached_property, partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 import torch.distributed as dist
@@ -247,6 +247,12 @@ class Magi2RMSNorm(nn.Module):
         return rms_norm(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
 
 
+class _GroupedLinearMethod(Protocol):
+    def apply(
+        self, layer: Magi2GroupedLinear, x: torch.Tensor, sizes: ModalityDispatcher | list[int] | None
+    ) -> torch.Tensor: ...
+
+
 class Magi2GroupedLinear(Magi2GroupedLinear):
     """A bias-free linear with one weight per modality (``[E * out, in]``) over modality-sorted rows."""
 
@@ -271,6 +277,7 @@ class Magi2GroupedLinear(Magi2GroupedLinear):
             tp_group=tp_group or Magi2ParallelGroup(None, 1, 0),
         )
         self.num_modality = num_modality
+        self.quant_method: _GroupedLinearMethod | None = None
 
     def shard_checkpoint_weight(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
         expected = (self.num_experts * self.out_features, self.in_features)
@@ -283,6 +290,8 @@ class Magi2GroupedLinear(Magi2GroupedLinear):
     def forward(
         self, tensor: torch.Tensor, modality_dispatcher: ModalityDispatcher | list[int] | None = None
     ) -> torch.Tensor:
+        if self.quant_method is not None:
+            return self.quant_method.apply(self, tensor, modality_dispatcher)
         return grouped_projection(
             tensor, self.weight, self.num_modality, modality_dispatcher, self.parallel_mode, self.tp_group
         )

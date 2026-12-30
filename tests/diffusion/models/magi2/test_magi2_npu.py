@@ -41,25 +41,35 @@ def test_base_npu_kernel_selection(monkeypatch):
     assert not model._use_npu_kernels(x)
 
 
+@pytest.mark.parametrize("num_modality", [1, 3])
 @torch.no_grad()
-def test_grouped_mx_projection_with_empty_modality():
+def test_grouped_mx_projection_with_empty_modality(num_modality):
     from vllm_omni.platforms.npu import is_a5
 
     if not is_a5():
         pytest.skip("MXFP8 grouped projections require Ascend A5")
-    from vllm_omni.diffusion.models.magi2.layers.npu.linear_quant import Magi2MXProjection
+    from vllm_omni.diffusion.models.magi2.layers.npu.linear_quant import finalize_mx_projections
 
     # The third group must keep its own weight even when the preceding group has no rows.
     modalities = torch.tensor([0] * 32 + [2] * 17, device="npu")
     sizes = model.ForwardContext(modalities, len(modalities), [len(modalities)]).sizes
-    source = model.Magi2GroupedLinear(256, 512, num_modality=3)
-    source.weight.normal_(0, 0.02)
-    packed = Magi2MXProjection(source).npu()
-    x = torch.randn(len(modalities), 256, dtype=torch.bfloat16, device="npu")
-    expected = source.npu()(x, sizes)
-    output = packed(x, sizes)
-    assert output.dtype == expected.dtype == torch.bfloat16
-    assert (output.float() - expected).norm() / expected.float().norm() < 0.06
+    attention = SimpleNamespace(
+        linear_qkv=model.Magi2GroupedLinear(256, 512, num_modality),
+        linear_proj=model.Magi2GroupedLinear(512, 256, num_modality),
+    )
+    references = []
+    for layer in (attention.linear_qkv, attention.linear_proj):
+        layer.weight.normal_(0, 0.02)
+        x = torch.randn(len(modalities), layer.in_features, dtype=torch.bfloat16, device="npu")
+        references.append((layer, x, layer.npu()(x, sizes)))
+        layer.cpu()
+
+    finalize_mx_projections(SimpleNamespace(layers=[SimpleNamespace(attention=attention)]))
+    for layer, x, expected in references:
+        assert layer.quant_method is not None
+        output = layer.npu()(x, sizes)
+        assert output.dtype == expected.dtype == torch.bfloat16
+        assert (output.float() - expected).norm() / expected.float().norm() < 0.06
 
 
 @pytest.mark.parametrize("window", [0, 31])
