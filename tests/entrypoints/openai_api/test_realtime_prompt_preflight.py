@@ -8,6 +8,7 @@ import base64
 import contextlib
 import io
 import json
+import threading
 import wave
 from types import SimpleNamespace
 from typing import Any
@@ -1973,6 +1974,217 @@ def test_truncate_transcript_falls_back_without_tokens_or_duration() -> None:
 
     assert connection._truncate_transcript("missing_duration", 500) == ""
     assert connection._truncate_transcript("missing_tokens", 500) == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "during_created",
+        "created_error",
+        "before_start",
+        "before_submit",
+        "revoked",
+        "finish_during_abort",
+        "after_submit",
+        "skip_cache",
+        "submit_error",
+    ],
+)
+async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    websocket = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
+    invalidated: list[str] = []
+    reached = asyncio.Event()
+    finish = asyncio.Event()
+    signal: asyncio.Future[None] | None = None
+
+    async def build_prompt(*, skip_mm_cache: bool = False, **_kwargs: Any) -> dict[str, Any]:
+        if skip_mm_cache:
+            return {"prompt_token_ids": [1]}
+        return {
+            "type": "multimodal",
+            "skip_mm_cache": scenario == "skip_cache",
+            "prompt_token_ids": [1],
+            "mm_hashes": {"audio": ["old", "new_audio"], "image": ["new_image"]},
+            "mm_kwargs": {"audio": [None, object()], "image": [object()]},
+        }
+
+    async def abort(_request_id: str) -> None:
+        if scenario == "finish_during_abort":
+            finish.set()
+            await asyncio.sleep(0)
+        if scenario == "revoked" and signal is not None and not signal.done():
+            signal.set_result(None)
+
+    async def generate(*, submitted: asyncio.Future[None] | None = None, **_kwargs: Any):
+        nonlocal signal
+        signal = submitted
+        if scenario == "after_submit" and submitted is not None:
+            submitted.set_result(None)
+        reached.set()
+        if scenario == "submit_error":
+            raise RuntimeError("submission failed")
+        await finish.wait()
+        if scenario != "finish_during_abort":
+            yield
+
+    monkeypatch.setattr(renderer, "queue_mm_cache_invalidations", invalidated.extend, raising=False)
+    connection._build_full_prompt = build_prompt
+    connection.engine.abort = abort
+    connection.engine.generate = generate
+    connection.engine.default_sampling_params_list = []
+
+    create = types.ResponseCreateEvent(type="response.create", event_id="evt_create")
+    if scenario in {"during_created", "created_error"}:
+        error = RuntimeError("send failed") if scenario == "created_error" else asyncio.CancelledError()
+
+        async def fail_send(event: Any) -> None:
+            assert event.type == "response.created"
+            raise error
+
+        monkeypatch.setattr(connection, "_send_event", fail_send)
+        with pytest.raises(type(error)) as caught:
+            await connection._handle_response_create(create)
+        assert caught.value is error
+        assert connection.session.active_response is None
+        assert connection._response_task is None
+    elif scenario == "submit_error":
+        await connection._handle_response_create(create)
+        assert connection._response_task is not None
+        await asyncio.wait_for(connection._response_task, timeout=5)
+        done = [e["response"]["status"] for e in _websocket_events(websocket) if e["type"] == "response.done"]
+        assert done == ["failed"]
+    else:
+        await connection._handle_response_create(create)
+        if scenario != "before_start":
+            await asyncio.wait_for(reached.wait(), timeout=5)
+        cancel = types.ResponseCancelEvent(type="response.cancel", event_id="evt_cancel")
+        await connection._handle_response_cancel(cancel)
+
+    assert reached.is_set() == (scenario not in {"during_created", "created_error", "before_start"})
+    if scenario == "skip_cache":
+        assert signal is None
+    expected = [] if scenario in {"after_submit", "skip_cache"} else ["new_audio", "new_image"]
+    if scenario == "finish_during_abort":
+        assert connection._response_task is not None and connection._response_task.done()
+    assert sorted(invalidated) == expected
+    await asyncio.sleep(0)
+    assert sorted(invalidated) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["revoked", "accepted", "cache_hit", "error"])
+async def test_transcription_unsent_audio(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    connection, renderer = _make_connection(websocket=_FakeWebSocket(), hf_config=SimpleNamespace())
+    invalidated: list[str] = []
+    reached = asyncio.Event()
+    signal: asyncio.Future[None] | None = None
+
+    async def build_prompt(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "type": "multimodal",
+            "prompt_token_ids": [1],
+            "mm_hashes": {"audio": ["audio_hash"]},
+            "mm_kwargs": {"audio": [None if scenario == "cache_hit" else object()]},
+        }
+
+    async def generate(*, submitted: asyncio.Future[None] | None = None, **_kwargs: Any):
+        nonlocal signal
+        signal = submitted
+        if scenario == "accepted" and submitted is not None:
+            submitted.set_result(None)
+        reached.set()
+        if scenario == "error":
+            raise RuntimeError("submission failed")
+        await asyncio.Event().wait()
+        yield
+
+    async def abort(_request_id: str) -> None:
+        # Simulate late admission if disconnect failed to revoke the submit.
+        if signal is not None and not signal.done():
+            signal.set_result(None)
+
+    monkeypatch.setattr(renderer, "queue_mm_cache_invalidations", invalidated.extend, raising=False)
+    connection._build_full_prompt = build_prompt
+    connection.engine.generate = generate
+    connection.engine.abort = abort
+    connection.engine.default_sampling_params_list = []
+    item = _audio_item("item", b"\x00\x00")
+    task = asyncio.create_task(connection._run_transcription(item, None, None))
+    connection._transcription_task = task
+    await asyncio.wait_for(reached.wait(), timeout=5)
+    if scenario == "error":
+        await asyncio.wait_for(task, timeout=5)
+    await connection._cancel_active_transcription()
+    assert (signal is None) == (scenario == "cache_hit")
+    if scenario == "revoked":
+        assert signal is not None and signal.cancelled()
+    assert invalidated == (["audio_hash"] if scenario in {"revoked", "error"} else [])
+    assert connection._active_transcription_request_id is None
+    assert getattr(connection, "_transcription_submitted", None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["transcription", "response"])
+async def test_cancel_during_prompt_render_resends_audio(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    websocket = _ScriptedWebSocket([json.dumps({"type": "response.create"})])
+    connection, renderer = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
+    invalidations: list[list[str]] = []
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    cleaned = asyncio.Event()
+    cached = {"old"}
+    payload = object()
+
+    def render() -> dict[str, Any]:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        audio = None if "audio" in cached else payload
+        cached.add("audio")
+        return {
+            "type": "multimodal",
+            "prompt_token_ids": [1],
+            "mm_hashes": {"audio": ["old", "audio"]},
+            "mm_kwargs": {"audio": [None, audio]},
+        }
+
+    async def build_prompt(*, skip_mm_cache: bool = False, **_kwargs: Any) -> dict[str, Any]:
+        if skip_mm_cache:
+            return {"prompt_token_ids": [1]}
+        return await asyncio.to_thread(render)
+
+    def invalidate(hashes: list[str]) -> None:
+        invalidations.append(hashes)
+        cached.difference_update(hashes)
+        cleaned.set()
+
+    monkeypatch.setattr(renderer, "queue_mm_cache_invalidations", invalidate, raising=False)
+    connection._build_full_prompt = build_prompt
+    item = _audio_item("item", b"\x00\x00")
+    if path == "transcription":
+        connection._transcription_task = asyncio.create_task(connection._run_transcription(item, None, None))
+    else:
+        connection.session.insert_item(item)
+        host = asyncio.create_task(connection.handle_connection())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if path == "transcription":
+            await asyncio.wait_for(connection._cancel_active_transcription(), timeout=2)
+        else:
+            host.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(host, timeout=2)
+            assert connection.session.active_response is None
+            assert "response.created" not in [event["type"] for event in _websocket_events(websocket)]
+    finally:
+        release.set()
+    await asyncio.wait_for(cleaned.wait(), timeout=5)
+    assert invalidations == [["audio"]]
+    assert not connection._abandoned_renders
+    assert cached == {"old"}
+    assert (await build_prompt())["mm_kwargs"]["audio"] == [None, payload]
 
 
 @pytest.mark.asyncio
