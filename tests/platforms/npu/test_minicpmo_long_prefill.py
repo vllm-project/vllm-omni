@@ -20,15 +20,19 @@ from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.mark.parametrize("sizes", [[1, 2, 4, *range(8, 100, 8), 101], [*range(8, 1025, 8)]])
+@pytest.mark.parametrize(
+    "sizes", [[1, 2, 4, *range(8, 257, 8)], [1, 2, 4, *range(8, 100, 8), 101], [*range(8, 1025, 8)]]
+)
 def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
     compilation = SimpleNamespace(
         cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
         prefill_cudagraph_capture_token_sizes=sizes,
         cudagraph_capture_sizes=sizes,
     )
-    minicpmo_runner._align_prefill_graphs(SimpleNamespace(compilation_config=compilation))
+    parallel = SimpleNamespace(data_parallel_size=1, prefill_context_parallel_size=1)
+    minicpmo_runner._align_prefill_graphs(SimpleNamespace(compilation_config=compilation, parallel_config=parallel))
     buckets = compilation.prefill_cudagraph_capture_token_sizes
+    assert len(buckets) <= len(sizes)
     assert buckets == compilation.cudagraph_capture_sizes
     assert buckets[-1] == compilation.max_prefill_cudagraph_capture_tokens == min(sizes[-1], 256)
     for length in range(1, buckets[-1] + 1):
@@ -37,8 +41,24 @@ def test_prefill_buckets_keep_alignment_and_capture_limit(sizes):
         assert padded - length < 16
 
 
-@pytest.mark.parametrize("shared", [[16, 48], [8, 16, 32, 48]])
-def test_sparse_prefill_dispatch_preserves_alignment(monkeypatch, shared):
+@pytest.mark.parametrize(("dp", "pcp"), [(2, 1), (1, 2)])
+def test_coordinated_padding_bypasses_aligned_prefill(dp, pcp):
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=minicpmo_runner.CUDAGraphMode.FULL,
+            prefill_cudagraph_capture_token_sizes=[16, 31, 32],
+            cudagraph_capture_sizes=[16, 31, 32],
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=dp, prefill_context_parallel_size=pcp),
+    )
+    assert minicpmo_runner._align_prefill_graphs(config) == frozenset(range(1, 33))
+
+
+@pytest.mark.parametrize(
+    ("sizes", "decode_sizes"),
+    [([16, 48], None), ([16, 48], [8, 16, 32, 48]), ([16, 32, 48], None), ([1, 2, 4, *range(8, 257, 8)], None)],
+)
+def test_prefill_dispatch_preserves_capture_budget_and_alignment(monkeypatch, sizes, decode_sizes):
     import torch
     from vllm.v1.worker.gpu import cudagraph_utils as cg
 
@@ -47,7 +67,9 @@ def test_sparse_prefill_dispatch_preserves_alignment(monkeypatch, shared):
     monkeypatch.setattr(cg, "is_breakable_cudagraph_enabled", lambda _: False)
     runner = object.__new__(MiniCPMONPUARModelRunner)
     runner.model_config = SimpleNamespace(model_stage="llm", max_model_len=40960)
-    runner.parallel_config = SimpleNamespace(data_parallel_size=1, data_parallel_rank=0, tensor_parallel_size=1)
+    runner.parallel_config = SimpleNamespace(
+        data_parallel_size=1, data_parallel_rank=0, tensor_parallel_size=1, prefill_context_parallel_size=1
+    )
     runner.decode_query_len = 16
     runner._visual_a16_prefill = False
     mode = minicpmo_runner.CUDAGraphMode.FULL
@@ -57,15 +79,23 @@ def test_sparse_prefill_dispatch_preserves_alignment(monkeypatch, shared):
         scheduler_config=SimpleNamespace(max_num_seqs=16),
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
-            prefill_cudagraph_capture_token_sizes=[16, 48],
-            cudagraph_capture_sizes=shared,
+            prefill_cudagraph_capture_token_sizes=sizes,
+            cudagraph_capture_sizes=decode_sizes or sizes,
             decode_cudagraph_capture_request_sizes=[1, 3],
         ),
     )
     runner._eager_prefill_sizes = minicpmo_runner._align_prefill_graphs(config)
+    dense = sizes[-1] == 256
+    if not dense:
+        assert config.compilation_config.prefill_cudagraph_capture_token_sizes == sizes
     manager = runner.cudagraph_manager = cg.CudaGraphManager(config, torch.device("cpu"), mode, {16: 16})
     manager._graphs_captured = True
-    assert manager.dispatch(1, 17, None, 0).num_tokens == 48
+    assert len(manager._capture_descs[mode]) == len(sizes)
+    if dense:
+        assert manager.dispatch(1, 8, None, 0).num_tokens == 15
+        assert not runner._eager_prefill_sizes
+        return
+    assert manager.dispatch(1, 17, None, 0).num_tokens == sizes[1]
     for n in (16, 17, 32, 47, 48):
         batch = SimpleNamespace(has_prefill=True, req_ids=["text"], num_tokens=n)
         desc, _ = runner._dispatch_batch_descriptor(
@@ -76,7 +106,7 @@ def test_sparse_prefill_dispatch_preserves_alignment(monkeypatch, shared):
             use_eager=runner._requires_eager_prefill(batch),
             max_query_len=None,
         )
-        assert desc.cg_mode == (mode if n in (16, 48) else minicpmo_runner.CUDAGraphMode.NONE)
+        assert desc.cg_mode == (mode if n in sizes else minicpmo_runner.CUDAGraphMode.NONE)
         assert desc.num_tokens == n
 
 

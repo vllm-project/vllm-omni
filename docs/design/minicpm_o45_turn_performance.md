@@ -51,7 +51,10 @@ shape can change BF16 projections and leave different KV values in
 the prefix cache. This profile limits prefill graphs to 256 scheduled
 tokens per batch, without reducing the 40960-token context. With a
 sparse or separate prefill grid, a batch that would cross an alignment
-boundary falls back instead of adding more capture sizes. Longer
+boundary falls back instead of adding more capture sizes. Dense shared
+grids keep the 8-token bucket only if truncation frees a capture slot.
+With data or prefill context parallelism above one, prefill bypasses
+replay because cross-rank padding can change the local shape. Longer
 prefills use the regular forward path. A long prompt sharing a batch with
 decode uses eager execution even for a short final chunk. All-visual
 prefills with `minicpmo_visual_a16_prefill` also bypass graph replay.
