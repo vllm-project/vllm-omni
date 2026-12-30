@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 import inspect
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -22,7 +23,11 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.schedule import block_sparse_step_enabled
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
-from vllm_omni.diffusion.data import MindIEParallelConfig, resolve_mindie_sparse_backend
+from vllm_omni.diffusion.data import (
+    AttentionSpec,
+    MindIEParallelConfig,
+    resolve_mindie_sparse_backend,
+)
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_METRICS
 
@@ -87,6 +92,7 @@ def _try_extract_layer_index(prefix: str) -> int | None:
         return None
 
 
+@functools.cache
 def _supports_video_spans(sparse_attention: Any) -> bool:
     try:
         return "video_spans" in inspect.signature(sparse_attention).parameters
@@ -113,6 +119,8 @@ class RainFusionConfig:
     bsa_backend: str | None = None
     parallel: MindIEParallelConfig | None = None
     skip_layers: frozenset[int] = frozenset()
+    inner_precise: int | None = None
+    grouped: bool = False
 
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
@@ -140,6 +148,25 @@ class RainFusionConfig:
             skip_layers=frozenset(bk.get("skip_layers") or ()),
         )
 
+    @classmethod
+    def from_gqa_spec(cls, spec: AttentionSpec) -> RainFusionConfig:
+        """Resolve the grouped BSND route once, without changing legacy backend defaults."""
+        options = spec.block_sparse
+        if options is None or options.precision not in ("bf16", "mix"):
+            raise ValueError("RainFusion GQA requires block_sparse.precision=bf16 or mix")
+        if options.parallel is not None or options.skip_layer_indices:
+            raise ValueError("RainFusion GQA does not support block_sparse.parallel or skip_layers")
+        if options.sparsity is None or not 0 <= options.sparsity < 1:
+            raise ValueError("RainFusion GQA requires block_sparse.sparsity in [0, 1)")
+        kwargs = spec.backend_kwargs() or {}
+        if options.bsa_backend is not None:
+            raise ValueError("Leave block_sparse.bsa_backend unset for GQA. MindIE-SD selects the implementation.")
+        mixed = options.precision == "mix"
+        kwargs.setdefault("sparse_type", "rf_v3" if mixed else "rf_v2")
+        if mixed and kwargs["sparse_type"] != "rf_v3":
+            raise ValueError("RainFusion GQA with mix requires rf_v3")
+        return replace(cls.from_backend_kwargs(kwargs), inner_precise=6 if mixed else 0, grouped=True)
+
     @property
     def enabled(self) -> bool:
         return self.sparsity > 0.0 or self.image_sparsity > 0.0
@@ -147,13 +174,204 @@ class RainFusionConfig:
 
 @dataclass(frozen=True)
 class RainFusionPlan:
-    """Per-forward geometry handed to the rf_v2 kernel."""
+    """Geometry of a single RainFusion call."""
 
     used_len: int
     prefix_len: int | None = None
     latent_shape: list[int] | None = None
     video_spans: list[dict[str, object]] | None = None
     image_spans: list[dict[str, object]] | None = None
+
+
+@functools.cache
+def _check_gqa_api(sparse_attention: Callable, return_lse: bool, images: bool) -> None:
+    required = {"num_key_value_heads", "sparse_type", "video_spans", "precision", "inner_precise"}
+    if return_lse:
+        required.add("return_lse")
+    if images:
+        required.update(("image_spans", "image_sparsity"))
+    try:
+        missing = required - inspect.signature(sparse_attention).parameters.keys()
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Cannot verify MindIE-SD RainFusion GQA support") from exc
+    if missing:
+        raise RuntimeError(f"Upgrade MindIE-SD sparse_attention to support {sorted(missing)}")
+
+
+def require_gqa_api(config: RainFusionConfig) -> None:
+    """Check the opt-in API before allocating tensors for a numerical probe."""
+    try:
+        from mindiesd import sparse_attention
+    except ImportError as exc:
+        raise RuntimeError("Install MindIE-SD with RainFusion GQA and LSE support") from exc
+    _check_gqa_api(sparse_attention, True, config.image_sparsity > 0)
+
+
+def _validate_gqa_inputs(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, config: RainFusionConfig) -> None:
+    if config.bsa_backend is not None:
+        raise ValueError("Grouped attention delegates backend selection to MindIE-SD")
+    if type(config.inner_precise) is not int or not (
+        (config.sparse_type in ("rf_v2", "rf_v3") and config.precision == "bf16" and config.inner_precise == 0)
+        or (config.sparse_type == "rf_v3" and config.precision == "mix" and config.inner_precise == 6)
+    ):
+        raise ValueError("RainFusion GQA requires RF-v2 BF16 or RF-v3 BF16/mix")
+    if (
+        q.ndim != 4
+        or k.ndim != 4
+        or k.shape != v.shape
+        or q.shape[:2] != k.shape[:2]
+        or q.shape[0] != 1
+        or q.shape[-1] != 128
+        or k.shape[-1] != 128
+        or not q.numel()
+        or not k.numel()
+        or q.shape[2] % k.shape[2]
+        or q.dtype != torch.bfloat16
+        or q.dtype != k.dtype
+        or q.dtype != v.dtype
+        or q.device != k.device
+        or q.device != v.device
+    ):
+        raise ValueError("GQA requires one nonempty BF16 BSND self-attention sequence, D=128 and Hq divisible by Hkv")
+
+
+def _resolve_precision(
+    config: RainFusionConfig,
+    kv_cache_dtype: str | None,
+    q: torch.Tensor,
+) -> tuple[str, int]:
+    """Preserve the SDK selector and input casts used by the generic backend."""
+    requested = config.precision if kv_cache_dtype is None else kv_cache_dtype
+    inner_precise = 4 if requested in ("mix", "fp8", "mxfp4", "mxfp8") else _INNER_PRECISE
+    if requested == "float" and config.precision == "fp16":
+        requested = "fp16"
+    reason = None
+    if requested in ("float", "bf16"):
+        precision = "bf16"
+    else:
+        precision = requested
+        if not _mindiesd_supports_precision():
+            reason = "MindIE-SD sparse_attention must explicitly support precision"
+        elif requested in ("fp8", "mxfp4") and q.shape[0] != 1:
+            reason = "quantized Wan BSA requires batch size 1"
+        elif requested in ("fp8", "mxfp4") and (q.shape[-1] < 64 or q.shape[-1] & (q.shape[-1] - 1)):
+            reason = "BSA Hadamard rotations require a power-of-two head dimension of at least 64"
+    if reason is not None:
+        raise ValueError(
+            f"RainFusion precision {requested!r} is unavailable: {reason}. "
+            "Set diffusion_kv_cache_dtype or block_sparse.precision to a method supported by the installed "
+            "MindIE-SD, or disable attention quantization. Automatic precision fallback is not performed."
+        )
+
+    return precision, inner_precise
+
+
+def rainfusion_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    config: RainFusionConfig,
+    plan: RainFusionPlan,
+    scale: float | None = None,
+    kv_cache_dtype: str | None = None,
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Execute one BSND plan using local, post-communication heads.
+
+    The generic backend passes padding through. Grouped attention takes valid
+    rows only. Scheduling and fallback belong to the caller. An explicit
+    zero-sparsity GQA call uses all blocks in original token order. Only an
+    LSE request returns a second tensor, the FP32 log normalizer of this call.
+    """
+    extended = return_lse or config.grouped
+    shape = q.shape
+    if not extended and (len(shape) != 4 or shape != k.shape or shape != v.shape or plan.used_len > shape[1]):
+        raise ValueError("RainFusion video geometry must fit identical full-sequence BSND Q/K/V tensors.")
+    try:
+        from mindiesd import sparse_attention
+    except ImportError as exc:
+        raise ImportError(_MISSING_MINDIESD) from exc
+
+    q_pad = None
+    if extended:
+        _validate_gqa_inputs(q, k, v, config)
+        _check_gqa_api(sparse_attention, return_lse, bool(plan.image_spans))
+        if kv_cache_dtype is not None or config.parallel is not None:
+            raise ValueError("RainFusion GQA does not support cache overrides or parallel plans")
+        if plan.used_len != shape[1] or plan.prefix_len is not None or plan.latent_shape is not None:
+            raise ValueError("RainFusion GQA requires unpadded rows without a legacy layout")
+        if plan.image_spans and not config.image_sparsity:
+            raise ValueError("Image spans require positive block_sparse.image_sparsity")
+        if bool(config.sparsity or plan.image_spans) != bool(plan.video_spans):
+            raise ValueError("Provide video spans only for sparse RainFusion GQA requests")
+        precision, inner_precise = config.precision, config.inner_precise
+    else:
+        if plan.video_spans is not None and not _supports_video_spans(sparse_attention):
+            raise ValueError(_INCOMPATIBLE_MINDIESD)
+        precision, inner_precise = _resolve_precision(config, kv_cache_dtype, q)
+        logger.info_once("RainFusion uses MindIE-SD sparse attention, precision=%s.", precision)
+        used = plan.used_len
+        padding = shape[1] - used
+        q, tail = torch.split(q, [used, padding], dim=1)
+        if padding:
+            q_pad = tail
+        k, v = k[:, :used], v[:, :used]
+
+    original_dtype = q.dtype
+    cast_bf16 = precision == "bf16" and (config.parallel is not None or kv_cache_dtype == "bf16")
+    if precision == "fp16" or cast_bf16:
+        dtype = torch.float16 if precision == "fp16" else torch.bfloat16
+        q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+    kwargs: dict[str, object] = {
+        "sparse_type": "rf_v3" if precision in ("mix", "fp8", "mxfp4", "mxfp8") else config.sparse_type,
+        "head_num": shape[-2],
+        "input_layout": _INPUT_LAYOUT,
+        "inner_precise": inner_precise,
+        "sparsity": config.sparsity,
+        "precision": "bf16" if precision == "fp16" else precision,
+    }
+    if extended:
+        kwargs["num_key_value_heads"] = k.shape[2]
+        if return_lse:
+            kwargs["return_lse"] = True
+    else:
+        kwargs["block_size"] = _BLOCK_SIZE
+        if kwargs["sparse_type"] == "rf_v3" and config.bsa_backend is not None:
+            kwargs["bsa_backend"] = config.bsa_backend
+    if scale is not None or not extended:
+        kwargs["scale"] = scale
+    if plan.image_spans:
+        kwargs.update(image_spans=plan.image_spans, image_sparsity=config.image_sparsity)
+    if extended or plan.video_spans is not None:
+        kwargs.update(video_spans=plan.video_spans)
+    else:
+        assert plan.prefix_len is not None and plan.latent_shape is not None
+        kwargs.update(txt_len=plan.prefix_len, latent_shape_q=plan.latent_shape, latent_shape_k=plan.latent_shape)
+
+    result = sparse_attention(q, k, v, **kwargs)
+    if not extended:
+        out = result.to(original_dtype) if precision in ("bf16", "fp16") else result
+        if q_pad is not None:
+            return torch.cat([out, q_pad], dim=1)
+        return out
+
+    if return_lse:
+        if not isinstance(result, tuple) or len(result) != 2:
+            raise RuntimeError("MindIE-SD must return (out, lse) with return_lse=True")
+        out, lse = result
+        if (
+            not isinstance(lse, torch.Tensor)
+            or lse.shape != (q.shape[0], q.shape[2], q.shape[1])
+            or lse.dtype != torch.float32
+            or lse.device != q.device
+        ):
+            raise RuntimeError("MindIE-SD must return FP32 LSE [1, Hq, T] on the query device")
+    else:
+        out = result
+    if not isinstance(out, torch.Tensor) or out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
+        raise RuntimeError("MindIE-SD must return the original BSND shape, dtype and device")
+    return (out, lse) if return_lse else out
 
 
 class RainFusionAttentionBackend(AttentionBackend):
@@ -355,8 +573,6 @@ class RainFusionAttentionImpl(AttentionImpl):
         plan = self._resolve_plan(attn_metadata)
         if plan is None:
             return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
-        if query.ndim != 4 or key.shape != query.shape or value.shape != query.shape or plan.used_len > query.shape[1]:
-            raise ValueError("RainFusion video geometry must fit identical full-sequence BSND Q/K/V tensors.")
         return self._forward_sparse_npu(query, key, value, plan, attn_metadata)
 
     def _can_use_hybrid(self, query: torch.Tensor, metadata: AttentionMetadata | None) -> bool:
@@ -655,90 +871,16 @@ class RainFusionAttentionImpl(AttentionImpl):
         plan: RainFusionPlan,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        """Use the legacy unquantized SDK selector with the requested floating QKV dtype."""
-        try:
-            from mindiesd import sparse_attention
-        except ImportError:
-            raise ImportError(_MISSING_MINDIESD)
-        if plan.video_spans is not None and not _supports_video_spans(sparse_attention):
-            raise ValueError(_INCOMPATIBLE_MINDIESD)
         extra = attn_metadata.extra if attn_metadata else {}
-        requested = extra.get("kv_cache_dtype", self.rainfusion.precision)
-        if requested == "float" and self.rainfusion.precision == "fp16":
-            requested = "fp16"
-        reason = None
-        if requested in ("float", "bf16"):
-            precision = "bf16"
-        else:
-            precision = requested
-            if not _mindiesd_supports_precision():
-                reason = "MindIE-SD sparse_attention must explicitly support precision"
-            elif requested in ("fp8", "mxfp4") and query.shape[0] != 1:
-                reason = "quantized Wan BSA requires batch size 1"
-            elif requested in ("fp8", "mxfp4") and (query.shape[-1] < 64 or query.shape[-1] & (query.shape[-1] - 1)):
-                reason = "BSA Hadamard rotations require a power-of-two head dimension of at least 64"
-        if reason is not None:
-            raise ValueError(
-                f"RainFusion precision {requested!r} is unavailable: {reason}. "
-                "Set diffusion_kv_cache_dtype or block_sparse.precision to a method supported by the installed "
-                "MindIE-SD, or disable attention quantization. Automatic precision fallback is not performed."
-            )
-
-        logger.info_once("RainFusion uses MindIE-SD sparse attention, precision=%s.", precision)
-        used = plan.used_len
-        # Split query once: the valid prefix drives the kernel, the padding
-        # tail is reused verbatim as the output padding below. All views,
-        # zero-copy. split_with_sizes always yields both parts, including an
-        # empty tail when the sequence needs no padding.
-        q, q_pad = torch.split(query, [used, query.shape[1] - used], dim=1)
-        k, v = key[:, :used], value[:, :used]
-        cast_bf16 = precision == "bf16" and (
-            self.rainfusion.parallel is not None or extra.get("kv_cache_dtype") == "bf16"
+        out = rainfusion_attention(
+            query,
+            key,
+            value,
+            plan=plan,
+            config=self.rainfusion,
+            scale=self.softmax_scale,
+            kv_cache_dtype=extra.get("kv_cache_dtype"),
         )
-        if precision == "fp16" or cast_bf16:
-            dtype = torch.float16 if precision == "fp16" else torch.bfloat16
-            q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
-        # Ulysses has already gathered the full sequence onto this rank and split
-        # the heads, so read the head count off the tensor rather than num_heads.
-        common_kwargs: dict[str, object] = {
-            # rf_v2 ignores precision on non-A5 devices. Route all quantized
-            # layouts through rf_v3 and let MindIE validate their block geometry.
-            "sparse_type": "rf_v3" if precision in ("mix", "fp8", "mxfp4", "mxfp8") else self.rainfusion.sparse_type,
-            "scale": self.softmax_scale,
-            "head_num": query.shape[-2],
-            "input_layout": _INPUT_LAYOUT,
-            "inner_precise": 4 if precision in ("mix", "fp8", "mxfp4", "mxfp8") else _INNER_PRECISE,
-            "block_size": _BLOCK_SIZE,
-            "sparsity": self.rainfusion.sparsity,
-            "precision": "bf16" if precision == "fp16" else precision,
-        }
-        if common_kwargs["sparse_type"] == "rf_v3" and self.rainfusion.bsa_backend is not None:
-            common_kwargs["bsa_backend"] = self.rainfusion.bsa_backend
-        if plan.image_spans:
-            common_kwargs.update(image_spans=plan.image_spans, image_sparsity=self.rainfusion.image_sparsity)
-        if plan.video_spans is not None:
-            out = sparse_attention(
-                q,
-                k,
-                v,
-                video_spans=plan.video_spans,
-                **common_kwargs,
-            )
-        else:
-            assert plan.prefix_len is not None and plan.latent_shape is not None
-            common_kwargs.update(
-                txt_len=plan.prefix_len,
-                latent_shape_q=plan.latent_shape,
-                latent_shape_k=plan.latent_shape,
-            )
-            out = sparse_attention(q, k, v, **common_kwargs)
-        if precision in ("bf16", "fp16"):
-            out = out.to(query.dtype)
-        if used == query.shape[1]:
-            return out
-        # Only the first ``used`` rows are read back downstream, so the padding
-        # payload is free. Reuse the query tail split off above instead of
-        # zeroing a fresh buffer: a single cat write, no extra allocation, and
-        # always finite values (uninitialized memory could hold NaN bit
-        # patterns).
-        return torch.cat([out, q_pad], dim=1)
+        if isinstance(out, tuple):
+            raise RuntimeError("Expected a single RainFusion output tensor")
+        return out

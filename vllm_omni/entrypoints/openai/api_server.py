@@ -676,6 +676,8 @@ async def omni_run_server_worker(
             from vllm_omni.protocol.numpy_msgpack import MAX_PAYLOAD_BYTES
 
             uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
+        if isinstance(engine_client, DuplexOmni):
+            uvicorn_kwargs.setdefault("ws_per_message_deflate", False)
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
@@ -3649,6 +3651,7 @@ async def create_video(
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
     },
 )
+@with_cancellation
 async def create_video_sync(
     raw_request: Request,
     ctx: tuple[

@@ -56,6 +56,9 @@ class OffloadPlan:
             device when ``dlo_resident_layers`` is nonzero. Keeping this
             model-declared avoids applying a consumer-GPU tuning knob to
             auxiliary or dual DiTs unintentionally.
+        streamed_dit_indices: Optional strictly increasing zero-based indices
+            of the streamed blocks within a DiT stack in forward order. The
+            complementary blocks replace the usual resident prefix.
         encoder_component_types: Maps encoder paths to public selector types
             (currently text_encoder). This declaration is used before the
             compatibility name heuristic.
@@ -70,6 +73,9 @@ class OffloadPlan:
             device backing between denoise scopes. Defaults to stage-local.
         pack_rank_local_bf16: Use lossless packing for eligible pinned DiT BF16
             weight shards in the rank-local distributed transport.
+        mmap_cache_bytes: Per-worker budget for additional pinned copies of
+            streamed rank-local DiT blocks backed by immutable checkpoints.
+            Zero keeps only the two shared staging slots.
         immutable_component_paths: Whole modules whose parameters and buffers
             stay constant across forwards. Model-level offload may restore
             their CPU storage without copying device changes back.
@@ -98,6 +104,8 @@ class OffloadPlan:
     one_shot_component_paths: frozenset[str] = field(default_factory=frozenset)
     component_backing: dict[str, BackingKind] = field(default_factory=dict)
     immutable_component_paths: frozenset[str] = field(default_factory=frozenset)
+    mmap_cache_bytes: int = 0
+    streamed_dit_indices: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 def get_offload_plan(pipeline: nn.Module) -> OffloadPlan | None:

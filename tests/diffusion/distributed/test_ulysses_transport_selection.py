@@ -57,7 +57,7 @@ def probe(monkeypatch):
         monkeypatch.setattr(ulysses_transport, "_symmetric_memory_available", lambda: True)
         monkeypatch.setattr(ulysses_transport, "_GROUPS", {})
         monkeypatch.setattr(ulysses_transport, "_LOGGED", set())
-        messages = []
+        messages: list[str] = []
         monkeypatch.setattr(ulysses_transport.logger, "info", messages.append)
         options = dict(cuda_graphs=False, strict_pure=True) | select
         requested = options.pop("requested", "auto")
@@ -118,10 +118,15 @@ def test_outside_nvidia_cuda_auto_is_nccl_without_a_probe(monkeypatch):
 
 
 def test_probe_is_cached_per_group_and_members(monkeypatch):
-    probes = []
+    probes: list[object] = []
     monkeypatch.setattr(ulysses_transport, "_GROUPS", {})
     monkeypatch.setattr(ulysses_transport, "dist", _FakeDist(2))
-    monkeypatch.setattr(ulysses_transport, "_probe", lambda group, world_size: probes.append(group) or (None, ""))
+
+    def record_probe(group, world_size):
+        probes.append(group)
+        return None, ""
+
+    monkeypatch.setattr(ulysses_transport, "_probe", record_probe)
     for group in (GROUP, GROUP, SimpleNamespace(group_name="sp0", ranks=[2, 3])):
         ulysses_transport._group_probe(group, 2)
     assert len(probes) == 2
@@ -178,3 +183,19 @@ def test_models_without_copy_engine_support(backend, pinned):
     else:
         ulysses_transport.require_default_ulysses_transport(parallel, "Model")
         assert parallel.ulysses_a2a_backend == pinned
+
+
+@pytest.mark.parametrize("fault", [OSError, RuntimeError])
+def test_symmetric_memory_import_error_is_optional(monkeypatch, fault):
+    import builtins
+
+    original = builtins.__import__
+
+    def unavailable(name, *args, **kwargs):
+        if name == "torch.distributed._symmetric_memory":
+            raise fault("no symmetric memory")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", unavailable)
+        assert not ulysses_transport._symmetric_memory_available()

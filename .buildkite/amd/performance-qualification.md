@@ -1,9 +1,9 @@
 # AMD nightly performance qualification
 
-Five existing jobs now require a matching runtime hardware baseline and enforce
-the existing 10% regression tolerance. Their grades remain **NonBlocking**.
-These are provisional references for qualification, not evidence that the jobs
-are ready to become blocking.
+This report records the original five-job MI300 calibration. The two
+Qwen3-Omni random workload jobs have since been retired. Their measurements
+remain here for historical comparison. The 10% regression tolerance and
+**NonBlocking** grades below describe the calibration period.
 
 ## Calibration provenance
 
@@ -67,14 +67,14 @@ Find `result_test_*.json` under the named jobs' `benchmark-results` artifacts.
 
 ## Buildkite validation and promotion criteria
 
-Maintainers should run these five exact jobs at the proposed head with the
-normal AMD image/bootstrap, retaining all existing artifacts. Require:
+For jobs that remain in the nightly pipeline, use the normal AMD image and
+bootstrap at the proposed head and retain all artifacts. Check the following.
 
 1. Runtime inventory, source commit, image/dependency versions, allocation and
    physical device identity recorded for each run. Do not substitute a pytest
    SKU marker for that identity.
-2. Expected pytest counts (4, 6, 8, 3, 1 respectively) with zero skips and all
-   expected result JSONs (8, 6, 14, 3, 5). Preserve the existing cleanup guards.
+2. The configured pytest and result counts for each active job, with zero
+   skips and all cleanup guards enabled.
 3. `[baseline-check] START hardware=MI300` and metric pass/fail lines; a missing
    hardware baseline must fail. Missing/invalid metrics also remain failures.
 4. Repeated measurements at a fixed source revision and image on an isolated
@@ -86,13 +86,12 @@ normal AMD image/bootstrap, retaining all existing artifacts. Require:
 
 Only propose blocking promotion after a fresh stable window (recommended:
 seven consecutive scheduled runs with enforcement enabled), complete artifacts
-and review of every failure. None of the five jobs currently meets that bar
-based on the historical replay alone.
+and review of every failure. The historical replay alone cannot establish readiness.
 
-## Scheduling
+## Historical scheduling
 
-`Qwen3-Omni Async-Chunk Perf` starts after `Qwen3-Omni No-Async-Chunk Perf`
-finishes instead of with it. Its first attempt missed the TTFT reference on
+`Qwen3-Omni Async-Chunk Perf` ran after `Qwen3-Omni No-Async-Chunk Perf`
+finished. Its first attempt missed the TTFT reference on
 every scheduled nightly from 12-05 to 12-11, starting alongside the no-async job
 and the rest of the 09:17 UTC wave; every retry outside that window passed. On
 [build 18648](https://buildkite.com/vllm/vllm-omni-amd-ci/builds/18648) the same
