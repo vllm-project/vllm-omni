@@ -1308,7 +1308,7 @@ class Magi2HyperConnection(nn.Module):
         else:
             streams = s.flatten(1)
             if (
-                _use_npu_kernels(s)
+                use_npu
                 and self.proj.tp_group.world_size == 1
                 and self.proj.weight.dtype == torch.float32
                 and s.shape[0] > _NPU_MHC_CHUNK_ROWS

@@ -305,12 +305,12 @@ def test_mhc_multimodal_chunked_projection_parity_and_bounded_memory(monkeypatch
     monkeypatch.setattr(mhc_kernels, "mhc_pre_mix", lambda *a: (hits.append("mhc_pre_mix"), orig_mix(*a))[1])
     monkeypatch.delenv("MAGI2_MHC_FUSION")
 
-    torch.accelerator.synchronize()
-    base_mem = torch.accelerator.memory_allocated()
-    torch.accelerator.reset_peak_memory_stats()
+    torch.npu.synchronize()
+    base_mem = torch.npu.memory_allocated()
+    torch.npu.reset_peak_memory_stats()
     actual = layer.pre(s, ctx)
-    torch.accelerator.synchronize()
-    peak_delta = torch.accelerator.max_memory_allocated() - base_mem
+    torch.npu.synchronize()
+    peak_delta = torch.npu.max_memory_allocated() - base_mem
 
     assert hits == ["mhc_pre_mix"]
     assert peak_delta < (256 << 20)
@@ -321,7 +321,7 @@ def test_mhc_multimodal_chunked_projection_parity_and_bounded_memory(monkeypatch
 
 
 @torch.inference_mode()
-def test_mhc_multimodal_chunk_only_with_fusion_disabled(monkeypatch):
+def test_mhc_multimodal_skips_chunk_when_npu_mhc_disabled_or_sharded(monkeypatch):
     from vllm_omni.diffusion.models.magi2 import modeling as model
     from vllm_omni.diffusion.models.magi2.layers.npu import mhc_kernels
 
@@ -341,33 +341,30 @@ def test_mhc_multimodal_chunk_only_with_fusion_disabled(monkeypatch):
     monkeypatch.setattr(model, "_project_mhc_chunked", lambda *a, **kw: (hits.append("chunk"), orig_chunk(*a, **kw))[1])
     monkeypatch.setattr(mhc_kernels, "mhc_pre_mix", lambda *a, **kw: (hits.append("mix"), orig_mix(*a, **kw))[1])
 
-    torch.accelerator.synchronize()
-    base_mem = torch.accelerator.memory_allocated()
-    torch.accelerator.reset_peak_memory_stats()
-    _ = orig_chunk(s.flatten(1), layer.proj, ctx.sizes)
-    torch.accelerator.synchronize()
-    proj_peak = torch.accelerator.max_memory_allocated() - base_mem
+    # Direct helper still bounds projection workspace and matches unchunked projection.
+    torch.npu.synchronize()
+    base_mem = torch.npu.memory_allocated()
+    torch.npu.reset_peak_memory_stats()
+    chunked_h = orig_chunk(s.flatten(1), layer.proj, ctx.sizes) + layer.bias
+    torch.npu.synchronize()
+    proj_peak = torch.npu.max_memory_allocated() - base_mem
     assert proj_peak < (256 << 20)
+    ref_x = model.rms_norm(s.flatten(1), None, [], 1e-6, torch.float32)
+    ref_h = layer.proj(ref_x, ctx.sizes) + layer.bias
+    del ref_x
+    assert (chunked_h - ref_h).norm() / ref_h.norm().clamp_min(1e-8) < 1e-5
 
-    torch.accelerator.synchronize()
-    base_mem = torch.accelerator.memory_allocated()
-    torch.accelerator.reset_peak_memory_stats()
-    chunked = layer.pre(s, ctx)
-    torch.accelerator.synchronize()
-    chunk_peak = torch.accelerator.max_memory_allocated() - base_mem
-    assert hits == ["chunk"]
-
-    hits.clear()
-    monkeypatch.setattr(layer.proj, "tp_group", MagicMock(world_size=2))
-    torch.accelerator.synchronize()
-    base_mem = torch.accelerator.memory_allocated()
-    torch.accelerator.reset_peak_memory_stats()
+    # When NPU mHC fusion is disabled (MAGI2_MHC_FUSION=0 or non-A5 device), pre() skips chunking and pre_mix.
     unchunked = layer.pre(s, ctx)
-    torch.accelerator.synchronize()
-    unchunked_peak = torch.accelerator.max_memory_allocated() - base_mem
     assert hits == []
-    assert chunk_peak < unchunked_peak
-    for value, target in zip(chunked, unchunked, strict=True):
+
+    # When NPU mHC fusion is enabled, sharded proj still falls back to self.proj(...) while keeping pre_mix.
+    monkeypatch.delenv("MAGI2_MHC_FUSION")
+    assert model._use_npu_mhc_kernels(s)
+    monkeypatch.setattr(layer.proj, "tp_group", MagicMock(world_size=2))
+    sharded = layer.pre(s, ctx)
+    assert hits == ["mix"]
+    for value, target in zip(sharded, unchunked, strict=True):
         assert value.dtype == target.dtype == torch.bfloat16 and value.shape == target.shape
         assert torch.isfinite(value).all()
         assert (value.float() - target.float()).norm() / target.float().norm().clamp_min(1e-8) < 1e-3
