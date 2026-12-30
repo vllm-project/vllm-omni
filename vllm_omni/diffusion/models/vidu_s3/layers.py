@@ -17,6 +17,8 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import ComponentQuantizationConfig, resolve_component_quant_config
 
 from .kernels.fused import swiglu
@@ -60,9 +62,9 @@ def precompute_adaln(
     return precompute_device
 
 
-def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attention:
+def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> nn.Module:
     """Construct the shared diffusion Attention layer."""
-    return Attention(
+    attention = Attention(
         num_heads,
         head_dim,
         causal=False,
@@ -72,6 +74,13 @@ def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attenti
         role_category="self",
         skip_sequence_parallel=True,
     )
+    if current_omni_platform.is_npu():
+        config = get_current_diffusion_config_or_none()
+        if config is not None:
+            from vllm_omni.platforms.npu.models.vidu_s3 import maybe_wrap_laser_attention
+
+            return maybe_wrap_laser_attention(attention, config)
+    return attention
 
 
 def enable_fp8_linear(model: nn.Module) -> None:

@@ -139,6 +139,26 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
+## Optional LaserAttention for single-device Avatar Mini on Ascend A2
+
+Both switches default to `false`. Start with the refiner alone. Enabling
+the backbone can introduce larger visual differences for a smaller latency
+gain. Compare generated video with the same inputs and seed before deploying.
+
+```yaml
+model_config:
+  model_variant: avatar-mini
+  enable_refiner_laser_attention: true
+  enable_backbone_laser_attention: false
+```
+
+Set either or both flags to `true` to use stock MindIE-SD LaserAttention
+on eligible BF16 calls. It converts V to FP16 internally. The refiner
+requires at least 4,000 tokens. The backbone targets 3,096 video queries
+with 10,959, 14,055, 17,151, 20,247 or 23,360 KV tokens. Other calls keep
+the normal backend. Use the default attention configuration and leave
+`MINDIE_SD_FA_TYPE` unset. Keep conditioning on CPU or the same 910B.
+
 ## Avatar Mini VAE on Ascend A2
 
 For Vidu S3 Avatar Mini, set `model_config.enable_vae_fast_path` to
