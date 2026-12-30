@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Any
 
+_OUTER_SPEAKERS: dict[int, tuple[Any, set[str]]] = {}
+
 
 def get_supported_speakers_from_hf_config(hf_config: Any) -> set[str]:
     """Extract supported speaker names from a model hf_config."""
@@ -21,6 +23,26 @@ def get_supported_speakers_from_hf_config(hf_config: Any) -> set[str]:
         if speakers_dict and isinstance(speakers_dict, dict):
             return {speaker.lower() for speaker in speakers_dict}
     return set()
+
+
+def get_supported_speakers(model_config: Any) -> set[str]:
+    """Supported speakers for a served model config.
+
+    vLLM unwraps omni checkpoints (Qwen2.5-Omni, Qwen3-Omni) to the bare
+    thinker config, which has no ``talker_config``. Read the checkpoint's
+    outer config in that case so speaker validation still applies.
+    """
+    speakers = get_supported_speakers_from_hf_config(model_config.hf_config)
+    if speakers or getattr(model_config.hf_config, "talker_config", None) is not None:
+        return speakers
+    # Keep the config referenced so its id is not reused by another config.
+    cached = _OUTER_SPEAKERS.get(id(model_config))
+    if cached is None or cached[0] is not model_config:
+        from vllm_omni.config.model import load_outer_hf_config
+
+        cached = (model_config, get_supported_speakers_from_hf_config(load_outer_hf_config(model_config)))
+        _OUTER_SPEAKERS[id(model_config)] = cached
+    return cached[1]
 
 
 def validate_requested_speaker(speaker: str | None, supported_speakers: set[str]) -> str | None:

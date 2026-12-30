@@ -34,6 +34,38 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def test_reference_acoustic_window_keeps_rows_and_full_speaker_embeddings():
+    from types import SimpleNamespace
+
+    backend = token2wav_module.BatchedToken2Wav.__new__(token2wav_module.BatchedToken2Wav)
+    torch.nn.Module.__init__(backend)
+    backend.flow = SimpleNamespace(up_rate=2)
+    backend._acoustic_reference_frames = 3
+    backend._prompt_features = {}
+    tokens = torch.arange(16, dtype=torch.int32).reshape(2, 8)
+    mels = torch.full((2, 16, 3), -14.0)
+    mels[0, 8:14] = 0
+    mels[1, 2:8] = 0
+    speakers = torch.tensor([[1.0, 2.0], [-1.0, 3.0]])
+    keys = [("one", "a"), ("two", "b")]
+    backend._store_batched_references(keys, tokens, speakers, mels, 2)
+    for row, start in enumerate((4, 1)):
+        feature = backend._prompt_features[keys[row]]
+        torch.testing.assert_close(feature.speech_tokens, tokens[row : row + 1, start : start + 3])
+        torch.testing.assert_close(feature.mels, mels[row : row + 1, start * 2 : (start + 3) * 2])
+        torch.testing.assert_close(feature.speaker_embedding, speakers[row : row + 1])
+        single = backend._store_reference(
+            keys[row], tokens[row : row + 1], speakers[row : row + 1], mels[row : row + 1]
+        )
+        torch.testing.assert_close(single.speech_tokens, feature.speech_tokens)
+    for keep_tokens, keep_mels in ((tokens[:, :2], mels[:, :4]), (tokens, mels[:, :-1])):
+        actual_tokens, actual_mels = backend._reference_acoustic_window(keep_tokens, keep_mels)
+        assert actual_tokens is keep_tokens and actual_mels is keep_mels
+    backend._acoustic_reference_frames = 0
+    kept_tokens, kept_mels = backend._reference_acoustic_window(tokens, mels)
+    assert kept_tokens is tokens and kept_mels is mels
+
+
 class _FakeToken2Wav:
     def __init__(self, path, **kwargs):
         self.device = (
@@ -77,6 +109,8 @@ class _FakeBackend:
     def __init__(self, token2wav, **kwargs):
         self.token2wav = token2wav
         self.kwargs = kwargs
+        self.speech_window = torch.zeros(4)
+        self.flow = torch.nn.Identity().eval()
         self._whole_euler_graph_wrapper = None
 
 

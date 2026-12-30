@@ -463,7 +463,7 @@ class TestModelSpPlans:
     May require GPU for model imports.
     """
 
-    pytestmark = hardware_marks(res={"cuda": "L4"})
+    pytestmark = hardware_marks(res={"cuda": "L4", "rocm": "MI325"})
 
     def test_zimage_transformer_sp_plan(self):
         """Test ZImageTransformer2DModel _sp_plan structure.

@@ -1736,3 +1736,95 @@ def test_streaming_attention_preserves_minimax_forward_contract() -> None:
             assert param.default is not Parameter.empty, (
                 f"{name}: streaming-only parameter must have a default so base callers stay valid"
             )
+
+
+def test_staged_condition_attention_matches_the_full_document():
+    """Media rows see the same keys whether the condition rows run in the document
+    or their K/V were written into the staging beforehand."""
+    from vllm_omni.diffusion.models.taomate_h3.attention import (
+        StreamContext,
+        StreamMode,
+        TaoMateH3StreamingAttention,
+    )
+    from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
+    from vllm_omni.experimental.ar_diffusion.kv_cache.config import ARDiffusionKVConfig
+    from vllm_omni.experimental.ar_diffusion.kv_cache.manager import ARDiffusionKVCache
+    from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
+
+    heads, dim, conditions, media = 2, 4, 5, 6
+    cache = ARDiffusionKVCache(
+        ARDiffusionKVConfig(enable=True, chunk_size=16, window_chunks=2),
+        num_layers=1,
+        num_kv_heads=heads,
+        head_size=dim,
+        dtype=torch.float32,
+        block_size=16,
+        max_model_len=128,
+        available_bytes=1 << 20,
+        kv_branches=(ARDiffusionKVBranchSpec("main", 0),),
+        session_capacity=1,
+        device=torch.device("cpu"),
+        segmented=ARDiffusionSegmentedKVSpec(
+            block_size=16,
+            max_retained_tokens=32,
+            max_retained_segments=2,
+            max_pending_tokens=16,
+            max_pending_segments=2,
+            initial_staging_tokens=64,
+        ),
+    )
+    segmented = ARDiffusionKVState(cache, "s", {"main": cache.begin_request("s")}, num_layers=1).segmented("main")
+    segmented.prepare_layer_views(media, conditions)
+    attention = object.__new__(TaoMateH3StreamingAttention)
+    nn.Module.__init__(attention)
+    attention.layer_name, attention.layer_index = "blocks.0.attn", 0
+    attention.softmax_scale, attention._flash_attn_func = 0.5, None
+    attention.platform_attention = None
+    generator = torch.Generator().manual_seed(0)
+    q, k, v = (torch.randn(conditions + media + 1, heads, dim, generator=generator) for _ in range(3))
+
+    full = attention._streaming_attention(
+        q,
+        k,
+        v,
+        StreamContext(
+            cache=segmented,
+            mode=StreamMode.NOISY,
+            condition_rows=torch.arange(conditions),
+            media_rows=torch.arange(conditions, conditions + media),
+            seq_len=conditions + media + 1,
+            condition_span=(0, conditions),
+            media_span=(conditions, media),
+        ),
+    )
+    stored = tuple(view.clone() for view in segmented.condition_views(0))
+    for view in segmented.condition_views(0):
+        view.zero_()
+    restored = []
+
+    def restore(layer):
+        # The rows arrive only now, as from an asynchronous restore.
+        for view, saved in zip(segmented.condition_views(layer), stored):
+            view.copy_(saved)
+        restored.append(layer)
+
+    media_only = slice(conditions, conditions + media + 1)
+    staged = attention._streaming_attention(
+        q[media_only],
+        k[media_only],
+        v[media_only],
+        StreamContext(
+            cache=segmented,
+            mode=StreamMode.NOISY,
+            condition_rows=torch.arange(0),
+            media_rows=torch.arange(media),
+            seq_len=media + 1,
+            condition_span=(0, 0),
+            media_span=(0, media),
+            condition_staged=True,
+            before_condition_read=restore,
+        ),
+    )
+    assert restored == [0]
+    torch.testing.assert_close(staged[:media], full[conditions : conditions + media], rtol=0, atol=0)
+    assert torch.equal(staged[media:], torch.zeros_like(staged[media:]))

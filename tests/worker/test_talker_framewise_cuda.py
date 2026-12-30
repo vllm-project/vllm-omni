@@ -17,6 +17,10 @@ from vllm_omni.worker.talker_cuda_graph import (
 pytestmark = pytest.mark.core_model
 
 
+# Production replays frame by frame only on CUDA (``torch.version.hip is None``):
+# the batched noise reproduces CUDA's exponential_ stream. ROCm captures the
+# fused k-step with per-request generators (test_talker_cuda_graph.py).
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("separate_metadata", [False, True])
 @pytest.mark.parametrize(
@@ -133,7 +137,7 @@ def test_framewise_matches_full_graph_with_kv_eos_and_request_migration(frames, 
             assert all(g is None for g in model._cuda_kstep_generators)
 
             def snapshot():
-                return state.snapshot(), transaction.snapshot(), narrow.inputs_embeds.clone()
+                return state.snapshot(), transaction.snapshot(first_frame_only=bool(mode)), narrow.inputs_embeds.clone()
 
             def restore(saved):
                 state.restore(saved[0])

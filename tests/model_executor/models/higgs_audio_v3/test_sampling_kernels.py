@@ -14,6 +14,7 @@ from tests.helpers.mark import hardware_test
 pytestmark = [pytest.mark.core_model, pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU, reason="requires NVIDIA CUDA or XPU")]
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(DEVICE_TYPE != "cuda", reason="requires CUDA Graph replay")
 def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
@@ -27,8 +28,8 @@ def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
     )
     from vllm_omni.model_executor.models.higgs_audio_v3.spec_decode import HiggsAudioSpeculator
 
-    cache: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
-    monkeypatch.setattr(topk_topp_triton, "_TRITON_BUFFER_CACHE", cache)
+    cache: dict[tuple[torch.device, int], dict[str, torch.Tensor]] = {}
+    monkeypatch.setattr(topk_topp_triton, "_BUFFERS", cache)
     device = torch.device("cuda", torch.accelerator.current_device_index())
     books, vocab, max_reqs = 8, 1026, 4
     model = HiggsAudioV3TalkerForConditionalGeneration.__new__(HiggsAudioV3TalkerForConditionalGeneration)
@@ -61,16 +62,20 @@ def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
 
     small = inputs(1)
     expected = tuple(out.clone() for out in spec._replay_bonus(model, *small))
-    key = device, torch.float32, vocab
-    captured = weakref.ref(cache[key])
+    key = device, vocab
+    # Weakrefs only: a strong ref here would keep a replaced workspace alive and hide the regression.
+    captured = {name: weakref.ref(buffer) for name, buffer in cache[key].items()}
+    assert "state" in captured
     logits, _, _, metadata, noise, _ = inputs(max_reqs)
     model._sample_audio_codes(logits.flatten(0, 1), metadata, books, noise=noise.flatten(0, 1))
-    # Do not replay against a freed workspace if this regression returns.
-    assert captured() is not None and captured() is cache[key]
+    # The larger eager batch must not grow (and so replace) the graph's workspace tensors.
+    for name, buffer in captured.items():
+        assert buffer() is not None and buffer() is cache[key][name]
     for actual, reference in zip(spec._replay_bonus(model, *small), expected, strict=True):
         assert torch.equal(actual, reference)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("numel", [8 * 1026, 1000, 300000])
 def test_batched_generator_noise_matches_per_request_exponential(numel):
@@ -104,6 +109,7 @@ def test_batched_generator_noise_matches_per_request_exponential(numel):
             assert got.get_offset() == want.get_offset()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 def test_fused_decode_embeddings_match_feedback_and_zero_padding():
     from vllm_omni.model_executor.models.higgs_audio_v3.step_kernels import decode_embeddings
@@ -127,6 +133,7 @@ def test_fused_decode_embeddings_match_feedback_and_zero_padding():
     assert torch.all(out[7] == 3)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @pytest.mark.parametrize("prompt_mode", [False, True])
 def test_step_tail_guard_matches_eager_restore_reset_and_validation(prompt_mode):
@@ -155,6 +162,7 @@ def test_step_tail_guard_matches_eager_restore_reset_and_validation(prompt_mode)
     assert int(error.item()) == (0 if prompt_mode else 1)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(DEVICE_TYPE != "cuda", reason="requires CUDA")
 def test_audio_history_keeps_only_committed_rows_in_request_slots():

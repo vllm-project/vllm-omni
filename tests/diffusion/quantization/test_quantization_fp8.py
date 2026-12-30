@@ -42,7 +42,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.full_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.diffusion]
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -271,6 +271,7 @@ def _generate_bagel_image(
 
 
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
+@pytest.mark.slow
 def test_single_stage_zimage_fp8():
     """Z-Image-Turbo with FP8 generates valid images."""
     images, _ = _generate_single_stage_image(
@@ -282,6 +283,7 @@ def test_single_stage_zimage_fp8():
 
 
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
+@pytest.mark.slow
 def test_single_stage_zimage_fp8_uses_less_memory():
     """FP8 should use less peak memory than BF16 for Z-Image-Turbo."""
     _, mem_bf16 = _generate_single_stage_image(
@@ -300,12 +302,13 @@ def test_single_stage_zimage_fp8_uses_less_memory():
     assert mem_fp8 < mem_bf16, f"FP8 ({mem_fp8:.2f} GiB) should use less memory than BF16 ({mem_bf16:.2f} GiB)"
 
 
-@hardware_test(res={"cuda": ["L4", "B200"], "xpu": "B60"})
+@hardware_test(res={"cuda": ["L4", "B200"], "xpu": "B60", "rocm": "MI325"})
+@pytest.mark.full_model
 @pytest.mark.advanced_model
 def test_single_stage_qwen_image_fp8():
     """Qwen-Image (random weights) with FP8 generates valid images."""
     model = "riverclouds/qwen_image_random"
-    if current_omni_platform.is_npu() or current_omni_platform.is_rocm():
+    if current_omni_platform.is_npu():
         pytest.skip("qwen_image_random not available on this platform")
 
     images, _ = _generate_single_stage_image(
@@ -317,6 +320,7 @@ def test_single_stage_qwen_image_fp8():
 
 
 @hardware_test(res={"cuda": ["H100", "B200"]})
+@pytest.mark.local_model
 @pytest.mark.skip(reason="This model is not authorized on Hugging Face Hub yet")
 def test_single_stage_flux_fp8():
     """FLUX.1-dev with FP8 generates valid images."""
@@ -332,6 +336,7 @@ def test_single_stage_flux_fp8():
 
 
 @hardware_test(res={"cuda": ["H100", "B200"]})
+@pytest.mark.local_model
 @pytest.mark.skip(reason="This model is not authorized on Hugging Face Hub yet")
 def test_single_stage_flux_fp8_uses_less_memory():
     """FP8 should use less peak memory than BF16 for FLUX.1-dev."""
@@ -358,6 +363,7 @@ def test_single_stage_flux_fp8_uses_less_memory():
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
+@pytest.mark.local_model
 def test_single_stage_ltx2_fp8_uses_less_memory():
     """FP8 should use less peak memory than BF16 for LTX-2."""
     _, mem_bf16 = _generate_single_stage_video(
@@ -380,6 +386,7 @@ def test_single_stage_ltx2_fp8_uses_less_memory():
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
+@pytest.mark.slow
 def test_bagel_fp8_generates_image():
     """BAGEL with diffusion-stage FP8 generates a valid image.
 
@@ -393,6 +400,7 @@ def test_bagel_fp8_generates_image():
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
+@pytest.mark.slow
 def test_bagel_bf16_generates_image():
     """BAGEL without quantization generates a valid image (baseline)."""
     image, _ = _generate_bagel_image(diffusion_quantization_config=None)
@@ -403,6 +411,7 @@ def test_bagel_bf16_generates_image():
 
 
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
+@pytest.mark.full_model
 def test_quantization_key_maps_to_quantization_config(tmp_path):
     """The old 'quantization' kwarg should map to 'quantization_config'
     in OmniDiffusionConfig.from_kwargs for backwards compatibility."""
@@ -416,6 +425,7 @@ def test_quantization_key_maps_to_quantization_config(tmp_path):
 
 
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
+@pytest.mark.full_model
 def test_quantization_and_quantization_config_conflict(tmp_path):
     """Two explicit quantization sources are rejected instead of silently merged."""
     from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -430,6 +440,7 @@ def test_quantization_and_quantization_config_conflict(tmp_path):
 
 
 @hardware_test(res={"cuda": ["L4", "B200"], "rocm": "MI325"})
+@pytest.mark.full_model
 def test_single_stage_quantization_config_key():
     """Single-stage model using quantization_config (dict) key generates images."""
     images, _ = _generate_single_stage_image(

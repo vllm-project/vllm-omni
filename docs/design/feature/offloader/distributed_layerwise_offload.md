@@ -178,6 +178,13 @@ offload shard size to one and streams complete blocks using H2D copies only.
 The host backing may be either a loader-approved checkpoint mapping or
 ordinary runtime tensors.
 
+For ordinary-loader DiT weights, a pipeline can request lossless BF16 packing
+on pinned rank-local CUDA DLO. Each packed shard replaces its raw CPU shard and
+shares one device staging buffer with the other packs on the copy stream.
+Decoding writes into the normal device slot before the ready event is
+recorded. Disable restores the original bits and tensor layout on the host.
+Incompressible BF16 shards and other dtypes keep their regular storage path.
+
 For direct mmap, each process retains immutable safetensors views and uses two
 bounded pinned host staging slots. Processes on the same node that map the same
 files share physical checkpoint pages through the OS page cache. This removes

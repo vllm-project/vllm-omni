@@ -69,7 +69,7 @@ from vllm_omni.tracing import SessionTrace, capture_trace_headers
 from vllm_omni.utils.audio import audio_chunk_sample_rate
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 from vllm_omni.utils.speakers import (
-    get_supported_speakers_from_hf_config,
+    get_supported_speakers,
     set_prompt_speaker,
     validate_requested_speaker,
 )
@@ -513,7 +513,7 @@ class OpenAIFullDuplexConnection:
     def _load_supported_speakers(self) -> set[str]:
         """Read the checkpoint's speaker list, falling back to no validation."""
         try:
-            return get_supported_speakers_from_hf_config(self.engine.model_config.hf_config)
+            return get_supported_speakers(self.engine.model_config)
         except Exception:
             logger.warning("Could not read the checkpoint's speaker list", exc_info=True)
             return set()
