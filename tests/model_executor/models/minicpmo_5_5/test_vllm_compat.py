@@ -260,11 +260,34 @@ def test_canvas_probe_uses_cpu_under_meta_default_device() -> None:
 
     def compute_fn(*args: Any) -> Any:
         seen_device_types.extend(arg.device.type for arg in args[:5])
-        args[1][0].item()
+        seen_device_types.append(torch.get_default_device().type)
+        seen_device_types.append(torch.empty(0).device.type)
         return minicpmv4_7._compute_canvas_packed(*args)
+
+    def buggy_canvas(pos2d: Any, cu_seqlens: Any, *rest: Any) -> Any:
+        cu_seqlens[0].item()
+        out = pos2d.unsqueeze(0).expand(3, -1, -1).clone()
+        out[:, 0, 3] = out[:, 0, 4]
+        return out
+
+    class DummyProcessor:
+        pass
+
+    class DummyV47:
+        def get_mrope_input_positions(self, input_tokens: list[int], mm_features: list[Any]) -> tuple[Any, int]:
+            return torch.zeros((3, len(input_tokens)), dtype=torch.long), 0
+
+    dummy_mod = ModuleType("dummy_v47")
+    dummy_mod.MiniCPMV4_7MultiModalProcessor = DummyProcessor  # type: ignore[attr-defined]
+    dummy_mod.MiniCPMV4_7ForConditionalGeneration = DummyV47  # type: ignore[attr-defined]
+    dummy_mod._sequential_positions = minicpmv4_7._sequential_positions  # type: ignore[attr-defined]
+    dummy_mod._assign_canvas_span = minicpmv4_7._assign_canvas_span  # type: ignore[attr-defined]
+    dummy_mod._compute_canvas_packed = buggy_canvas  # type: ignore[attr-defined]
 
     with torch.device("meta"):
         assert compat._canvas_packed_swallows_trailing_newline(compute_fn) is False
+        compat._patch_minicpmv4_7_module(dummy_mod)
         assert torch.get_default_device() == torch.device("meta")
 
-    assert seen_device_types == ["cpu"] * 5
+    assert seen_device_types == ["cpu"] * 7
+    assert getattr(dummy_mod._compute_canvas_packed, "_omni_minicpmo5_5_patched", False) is True
