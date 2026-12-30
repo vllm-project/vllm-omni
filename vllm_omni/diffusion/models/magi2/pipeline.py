@@ -620,7 +620,7 @@ class Magi2VideoPipeline(
             from .layers.npu.mh_moe import enable_mhmoe_if_available
 
             enable_mhmoe_if_available(self.transformer)
-            if self.transformer.config.moe.npu_mx:
+            if self.transformer.config.moe.npu_precision_mode:
                 # The mmap path bypasses the model loader and cannot create MX weights and scales.
                 backing = {**self._offload_plan.component_backing, "transformer": BackingKind.PINNED}
                 self._offload_plan = replace(self._offload_plan, component_backing=backing)
@@ -764,12 +764,12 @@ class Magi2VideoPipeline(
 
             self._flashinfer_packed = True
             prepare_flashinfer_moe(self.transformer, self._moe_precision, device=torch.device(self.device_str))
-        elif self.transformer.config.moe.npu_mx:
-            from .layers.npu.linear_quant import finalize_mx_projections
-            from .layers.npu.mh_moe_quant import finalize_mhmoe_weights
+        elif self.transformer.config.moe.npu_precision_mode:
+            from .layers.npu import linear_quant as npu_linear_quant
+            from .layers.npu import mh_moe_quant as npu_moe_quant
 
-            finalize_mhmoe_weights(self.transformer)
-            finalize_mx_projections(self.transformer)
+            npu_moe_quant.finalize_mhmoe_weights(self.transformer)
+            npu_linear_quant.finalize_mx_projections(self.transformer)
             self._npu_mx_packed = True
         logger.info(
             "MAGI-2 rank %d loaded %d transformer tensors in %.1f s",

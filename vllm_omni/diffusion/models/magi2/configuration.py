@@ -38,12 +38,12 @@ class Magi2MoEConfig:
     chunk_rows: int = 250_000
     offline_fp8_block128: bool = False
     # Shared and modality experts and both attention projections use MXFP8 in either NPU MX mode.
-    npu_mx: str | None = None
+    npu_precision_mode: str | None = None
 
     def __post_init__(self) -> None:
-        if self.npu_mx is not None:
-            if self.npu_mx not in ("mxfp8", "mxfp4_mxfp8"):
-                raise ValueError(f"Unknown MAGI-2 NPU MX mode {self.npu_mx!r}")
+        if self.npu_precision_mode is not None:
+            if self.npu_precision_mode not in ("mxfp8", "mxfp4_mxfp8"):
+                raise ValueError(f"Unknown MAGI-2 NPU MX mode {self.npu_precision_mode!r}")
             if self.online_fp8 or self.online_mxfp8 or self.offline_fp8_block128 or self.stage_experts_on_cpu:
                 raise ValueError("MAGI-2 NPU MX cannot be combined with another expert weight layout")
         if type(self.chunk_rows) is not int or self.chunk_rows < 0:

@@ -48,7 +48,7 @@ def _config(mode=None):
     config = _tiny_config()
     moe = replace(
         config.moe,
-        npu_mx=mode,
+        npu_precision_mode=mode,
         split_merge_intermediate_size=256,
         expert_intermediate_size=64,
         shared_expert_intermediate_size=64,
@@ -122,7 +122,7 @@ def test_mx_rejects_nonfinite_weights(mx_modules, bad):
     weight = torch.ones(1, 64, 64, dtype=torch.bfloat16)
     weight[0, 1, 2] = bad
     with pytest.raises(ValueError, match="must be finite"):
-        quant._pack(torch.nn.Module(), "gate", weight)
+        quant._pack_experts(torch.nn.Module(), "gate", weight)
 
 
 def test_mx_requires_all_ranks_before_conversion(mx_modules, monkeypatch):

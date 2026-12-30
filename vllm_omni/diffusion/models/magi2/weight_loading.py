@@ -50,7 +50,7 @@ def _flashinfer_quantization(config: object | None) -> str | None:
     raise ValueError("MAGI-2 online quantization requires only moe=fp8_per_channel, mxfp8 or nvfp4_per_token")
 
 
-def _mixed_npu_experts(config: ComponentQuantizationConfig) -> str:
+def _resolve_npu_mixed_mx(config: ComponentQuantizationConfig) -> str:
     """Only routed weights use MXFP4. Shared and modality experts and both projections stay MXFP8."""
     from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
@@ -89,7 +89,7 @@ def _online_experts(config: object | None) -> str | None:
 
     if isinstance(config, ComponentQuantizationConfig):
         if "transformer.shared_experts" in config.component_configs and current_omni_platform.is_npu():
-            return _mixed_npu_experts(config)
+            return _resolve_npu_mixed_mx(config)
         if config.default_config is not None or any(
             name.startswith("transformer.") or (value is not None and name != "transformer")
             for name, value in config.component_configs.items()
@@ -162,8 +162,8 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
     placement = execution_offload_facts(od_config)
     online, offline = _quantization_mode(od_config.quantization_config)
     quantized = online or offline
-    npu_mx = online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu()
-    if npu_mx:
+    use_npu_mx = online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu()
+    if use_npu_mx:
         if tp != 1 or parallel.ulysses_degree != sp or hsdp:
             raise ValueError("MAGI-2 NPU MX requires TP1, Ulysses equal to SP and no HSDP")
         if not (placement.distributed_layerwise and placement.pin_memory and placement.dit_only):
@@ -200,7 +200,7 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
             raise ValueError("Use --hsdp-weight-load-strategy pre_sharded for MAGI-2 SP1 to avoid full host replicas")
     if not placement.enabled:
         return
-    if quantized == "mxfp8" and not npu_mx and flashinfer_precision(od_config) is None:
+    if quantized == "mxfp8" and not use_npu_mx and flashinfer_precision(od_config) is None:
         raise ValueError("MAGI-2 online mxfp8 does not support offload yet")
     if not placement.layerwise:
         raise ValueError("MAGI-2 offload supports layerwise DiT blocks only; auxiliaries are staged separately")
@@ -361,7 +361,7 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
     if offline is None and flashinfer_precision(od_config) is not None:
         config = replace(config, moe=replace(config.moe, stage_experts_on_cpu=True))
     elif online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu():
-        config = replace(config, moe=replace(config.moe, npu_mx=online))
+        config = replace(config, moe=replace(config.moe, npu_precision_mode=online))
         logger.info("MAGI-2 NPU %s: MXFP8 shared, modality and attention projections", online)
     elif online == "mxfp8":
         config = replace(config, moe=replace(config.moe, online_mxfp8=True))

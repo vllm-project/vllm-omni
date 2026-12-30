@@ -244,7 +244,7 @@ def enable_mhmoe_if_available(transformer: Magi2Transformer) -> None:
         return
     # MAGI-2 shares one MoE configuration and head group across all routed layers.
     moe = layers[0].moe_mlp
-    mode = moe.npu_mx or "bf16"
+    mode = moe.npu_precision_mode or "bf16"
     # SD constructs its own contiguous HP group in global rank order. With TP=1
     # this must match the entire SP group that owns the local expert banks.
     group = moe.ep_group
@@ -262,12 +262,12 @@ def enable_mhmoe_if_available(transformer: Magi2Transformer) -> None:
         and moe.local_heads <= 13
         and moe.num_experts <= 256
         and moe.supports_npu_experts()
-        and (_mhmoe_available(mode) if moe.npu_mx else _mhmoe_available())
+        and (_mhmoe_available(mode) if moe.npu_precision_mode else _mhmoe_available())
     )
     # All ranks probe the same modes in order and stop on the same collective.
     # An eligible BF16 group still needs just one agreement.
     enabled = any(agree_enabled(group, eligible and mode == choice) for choice in _D512_OPS)
-    if moe.npu_mx:
+    if moe.npu_precision_mode:
         if not enabled:
             raise RuntimeError(f"MAGI-2 {mode} requires the matching D512 MHMoE kernel on all HP ranks")
         from .mh_moe_quant import attach_mhmoe_loaders
@@ -303,10 +303,10 @@ def fused_mhmoe(layer: Magi2MoELayer, x: torch.Tensor, ctx: ForwardContext) -> t
     # DLO can reuse a storage slot for another layer. Prepare the current views
     # once per forward and share the bundle only across this layer's chunks.
     first, last = moe.checkpoint_rows("W_gate_up")
-    if moe.npu_mx:
-        from .mh_moe_quant import mx_operands
+    if moe.npu_precision_mode:
+        from .mh_moe_quant import get_mx_operands
 
-        operands = mx_operands(layer)
+        operands = get_mx_operands(layer)
     else:
         gate, up = (w.transpose(1, 2).contiguous() for w in moe.W_gate_up.chunk(2, dim=1))
         modalities = layer.modality_gate_up_proj.num_modality

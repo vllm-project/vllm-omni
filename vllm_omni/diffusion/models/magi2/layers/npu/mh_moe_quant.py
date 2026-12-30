@@ -58,7 +58,7 @@ def _quantize_mx(tile: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, 
 
 
 @torch.no_grad()
-def _pack(layer: Magi2MoELayer, name: str, *sources: torch.Tensor, fp4: bool = False) -> None:
+def _pack_experts(layer: Magi2MoELayer, name: str, *sources: torch.Tensor, fp4: bool = False) -> None:
     """Write each source into its final expert range without a BF16 stack."""
     _, outputs, width = sources[0].shape
     if width % _MX_GROUP_SIZE or any(
@@ -83,15 +83,15 @@ def _pack(layer: Magi2MoELayer, name: str, *sources: torch.Tensor, fp4: bool = F
 def attach_mhmoe_loaders(layer: Magi2MoELayer) -> None:
     """Keep both BF16 meta parameters visible to the ordinary rank-local checkpoint loader."""
     moe = layer.moe_mlp
-    fp4 = moe.npu_mx == "mxfp4_mxfp8"
+    fp4 = moe.npu_precision_mode == "mxfp4_mxfp8"
 
     def load_gate_up(target: torch.Tensor, source: torch.Tensor) -> None:
         gate, up = source.chunk(2, dim=1)
-        _pack(layer, "gate", gate, fp4=fp4)
-        _pack(layer, "up", up, fp4=fp4)
+        _pack_experts(layer, "gate", gate, fp4=fp4)
+        _pack_experts(layer, "up", up, fp4=fp4)
 
     def load_down(target: torch.Tensor, source: torch.Tensor) -> None:
-        _pack(layer, "down", source, fp4=fp4)
+        _pack_experts(layer, "down", source, fp4=fp4)
 
     moe.W_gate_up.weight_loader = load_gate_up
     moe.W_down.weight_loader = load_down
@@ -104,7 +104,7 @@ def finalize_mhmoe_weights(transformer: Magi2Transformer) -> None:
 
     for block in transformer.layers:
         layer = block.mlp
-        if not isinstance(layer, Magi2MoELayer) or layer.moe_mlp.npu_mx is None:
+        if not isinstance(layer, Magi2MoELayer) or layer.moe_mlp.npu_precision_mode is None:
             continue
         moe = layer.moe_mlp
         if not layer.use_mhmoe or not all(hasattr(layer, name) for name in ("gate", "up", "down")):
@@ -116,13 +116,13 @@ def finalize_mhmoe_weights(transformer: Magi2Transformer) -> None:
             ("fc1", layer.shared_gate_up_proj, layer.modality_gate_up_proj),
             ("fc2", layer.shared_down_proj, layer.modality_down_proj),
         ):
-            _pack(layer, role, shared.weight.unsqueeze(0), modality.weight.unflatten(0, (modalities, -1)))
+            _pack_experts(layer, role, shared.weight.unsqueeze(0), modality.weight.unflatten(0, (modalities, -1)))
         del moe.W_gate_up, moe.W_down
         del layer.shared_gate_up_proj, layer.shared_down_proj
         del layer.modality_gate_up_proj, layer.modality_down_proj
 
 
-def mx_operands(layer: Magi2MoELayer) -> dict[str, tuple[torch.Tensor, ...]]:
+def get_mx_operands(layer: Magi2MoELayer) -> dict[str, tuple[torch.Tensor, ...]]:
     """Read current DLO views. The global expert precedes the modality experts in both stacks."""
     fc = (layer.fc1, layer.fc2, layer.fc1_scale, layer.fc2_scale)
     return dict(

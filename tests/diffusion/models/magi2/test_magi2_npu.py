@@ -48,14 +48,14 @@ def test_mx_expert_weight_bytes(fp4):
 
     if not is_a5():
         pytest.skip("MX expert weights require Ascend A5")
-    from vllm_omni.diffusion.models.magi2.layers.npu.mh_moe_quant import _pack
+    from vllm_omni.diffusion.models.magi2.layers.npu.mh_moe_quant import _pack_experts
 
     # Non-contiguous Gate slice across two batches. Three groups exercise E8M0 pair padding.
     gate = torch.zeros(9, 4, 96, dtype=torch.bfloat16)[:, :2]
     gate[..., :8] = torch.tensor([0.0, -0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 7.25])
     gate[..., 64] = torch.finfo(torch.float32).tiny
     layer = torch.nn.Module()
-    _pack(layer, "gate", gate, fp4=fp4)
+    _pack_experts(layer, "gate", gate, fp4=fp4)
 
     # D512 encodes ties to even, the first FP4 value in the low nibble, and minimum scale code 1.
     expected = torch.zeros(48 if fp4 else 96, dtype=torch.uint8)

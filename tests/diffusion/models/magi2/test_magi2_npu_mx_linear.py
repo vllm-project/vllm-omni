@@ -21,7 +21,7 @@ def test_mx_projections_reuse_counts_and_current_dlo_buffers(monkeypatch, num_mo
     sizes = ForwardContext(torch.tensor([0, 0, 2]), 3, [3]).sizes
     assert sizes == [2, 0, 1]
     assert sizes.group_size.dtype == torch.int32
-    assert sizes.counts.dtype == torch.int64
+    assert sizes.npu_group_counts.dtype == torch.int64
 
     def quantize(x, *, dst_type):
         assert dst_type == torch.float8_e4m3fn
@@ -31,7 +31,7 @@ def test_mx_projections_reuse_counts_and_current_dlo_buffers(monkeypatch, num_mo
         return (x @ weight) * scale.flatten()[0]
 
     def grouped(x, weight, *, scale, group_list, per_token_scale, **kwargs):
-        assert group_list is sizes.counts
+        assert group_list is sizes.npu_group_counts
         assert (kwargs["group_type"], kwargs["group_list_type"], kwargs["split_item"]) == (0, 1, 2)
         assert len(per_token_scale[0]) == len(x[0])
         groups = zip(x[0].split(sizes), weight[0], scale[0], strict=True)
@@ -72,7 +72,7 @@ def test_mx_projections_reuse_counts_and_current_dlo_buffers(monkeypatch, num_mo
         assert attention.linear_g is gate and gate.weight is gate_weight and gate.quant_method is None
         assert npu.npu_dynamic_mx_quant.call_count == 2 * num_modality
         for layer, (rows, expected) in zip(originals, references, strict=True):
-            assert isinstance(layer.quant_method, linear_quant.NPUGroupedMXFP8Method)
+            assert isinstance(layer.quant_method, linear_quant.GroupedMXFP8Method)
             assert set(dict(layer.named_buffers())) == {"weight", "weight_scale"}
             assert not layer.state_dict()
             assert not layer.weight.is_inference() and not layer.weight_scale.is_inference()

@@ -19,9 +19,9 @@ _MIXED = {"transformer": {"method": "mxfp4"}, "transformer.shared_experts": {"me
 
 def test_mx_layout_must_be_supported_and_unambiguous():
     with pytest.raises(ValueError, match="Unknown MAGI-2 NPU MX"):
-        Magi2MoEConfig(npu_mx="mxfp4")
+        Magi2MoEConfig(npu_precision_mode="mxfp4")
     with pytest.raises(ValueError, match="another expert weight layout"):
-        Magi2MoEConfig(npu_mx="mxfp8", online_mxfp8=True)
+        Magi2MoEConfig(npu_precision_mode="mxfp8", online_mxfp8=True)
 
 
 def _platform(monkeypatch, name):
@@ -62,7 +62,7 @@ def test_npu_online_mx_uses_rank_local_loader(monkeypatch, spec, mode, resident)
     weight_loading.validate_base_weights(config)
     assert weight_loading.flashinfer_precision(config) is None
     moe = _moe_config(monkeypatch, config)
-    assert moe.npu_mx == mode
+    assert moe.npu_precision_mode == mode
     assert not (moe.online_fp8 or moe.online_mxfp8 or moe.stage_experts_on_cpu)
 
 
@@ -107,7 +107,7 @@ def test_xpu_mxfp8_still_uses_the_xpu_expert_path(monkeypatch):
     config = _config(_MXFP8, enable_distributed_layerwise_offload=False)
     weight_loading.validate_base_weights(config)
     moe = _moe_config(monkeypatch, config)
-    assert moe.online_mxfp8 and moe.npu_mx is None
+    assert moe.online_mxfp8 and moe.npu_precision_mode is None
     with pytest.raises(ValueError, match="does not support offload"):
         weight_loading.validate_base_weights(_config(_MXFP8))
 
@@ -120,7 +120,7 @@ def test_cuda_mxfp8_still_requires_the_flashinfer_spec(monkeypatch):
     weight_loading.validate_base_weights(config)
     assert weight_loading.flashinfer_precision(config) == "mxfp8"
     moe = _moe_config(monkeypatch, config)
-    assert moe.stage_experts_on_cpu and not moe.online_mxfp8 and moe.npu_mx is None
+    assert moe.stage_experts_on_cpu and not moe.online_mxfp8 and moe.npu_precision_mode is None
 
 
 @pytest.mark.parametrize("platform", ["cuda", "xpu", "musa"])
@@ -136,4 +136,4 @@ def test_diffusion_fp8_still_quantizes_only_routed_weights(monkeypatch, platform
     config = _config({"transformer": {"method": "fp8"}})
     weight_loading.validate_base_weights(config)
     moe = _moe_config(monkeypatch, config)
-    assert moe.online_fp8 and not moe.online_mxfp8 and moe.npu_mx is None
+    assert moe.online_fp8 and not moe.online_mxfp8 and moe.npu_precision_mode is None

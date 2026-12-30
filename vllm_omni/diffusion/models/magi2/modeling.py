@@ -164,7 +164,7 @@ class _ModalitySizes(list[int]):
     def __init__(self, counts: torch.Tensor) -> None:
         super().__init__(counts.tolist())
         # NPU grouped matmul consumes bincount's original int64 counts. MUSA needs int32.
-        self.counts = counts
+        self.npu_group_counts = counts
         self.group_size = counts.to(torch.int32)
 
 
@@ -903,14 +903,14 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router.weight = nn.Parameter(torch.empty(self.router_rows, self.d_head, dtype=torch.float32))
         self.router.register_buffer("expert_bias", torch.zeros(self.router_rows, dtype=torch.float32))
         self.online_fp8 = config.online_fp8
-        self.npu_mx = config.npu_mx
+        self.npu_precision_mode = config.npu_precision_mode
         dtype = (
             torch.float8_e4m3fn
             if (self.online_fp8 or config.online_mxfp8 or config.offline_fp8_block128)
             else torch.bfloat16
         )
         device = "cpu" if config.stage_experts_on_cpu else None
-        if self.npu_mx:
+        if self.npu_precision_mode:
             # Keep checkpoint names and shapes for strict loading without materializing BF16 banks.
             device = "meta"
         self.W_gate_up = nn.Parameter(
@@ -1209,7 +1209,7 @@ class Magi2MoELayer(nn.Module):
             from .layers.npu.mh_moe import fused_mhmoe
 
             return fused_mhmoe(self, x, ctx)
-        if self.moe_mlp.npu_mx:
+        if self.moe_mlp.npu_precision_mode:
             raise RuntimeError("MAGI-2 packed MX experts require the fused NPU MHMoE path")
         routed = self.merge_linear(self.moe_mlp(self.split_linear(x), ctx.split_sizes))
         shared = self.shared_down_proj(swiglu7_cast(self.shared_gate_up_proj(x)))

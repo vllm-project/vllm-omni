@@ -23,7 +23,7 @@ _GROUP_LIST_COUNTS = 1
 _SINGLE_OUTPUT = 2
 
 
-class NPUGroupedMXFP8Method:
+class GroupedMXFP8Method:
     """Pack projections once and use the layer's current DLO buffers on every call."""
 
     def __init__(self) -> None:
@@ -60,7 +60,7 @@ class NPUGroupedMXFP8Method:
             return x.new_empty((0, layer.out_features))
         if layer.num_modality == 1:
             return self.linear_method.apply(layer, x)
-        if not hasattr(sizes, "counts"):
+        if not hasattr(sizes, "npu_group_counts"):
             raise ValueError("MAGI-2 MXFP8 grouped projections require device-resident modality counts")
 
         import torch_npu
@@ -72,7 +72,7 @@ class NPUGroupedMXFP8Method:
             [layer.weight],
             scale=[layer.weight_scale],
             per_token_scale=[xs],
-            group_list=sizes.counts,
+            group_list=sizes.npu_group_counts,
             group_type=_GROUP_BY_ROWS,
             group_list_type=_GROUP_LIST_COUNTS,
             split_item=_SINGLE_OUTPUT,
@@ -87,6 +87,6 @@ def finalize_mx_projections(transformer: Magi2Transformer) -> None:
     for block in transformer.layers:
         attention = block.attention
         for layer in (attention.linear_qkv, attention.linear_proj):
-            method = NPUGroupedMXFP8Method()
+            method = GroupedMXFP8Method()
             method.process_weights_after_loading(layer)
             layer.quant_method = method
