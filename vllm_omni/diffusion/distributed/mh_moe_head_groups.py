@@ -692,7 +692,7 @@ def prepare_cross_card_context(od_config: Any, num_moe_heads: int, experts_per_h
     """Call before model construction: validate and set the deployment state.
 
     Does nothing when mh_moe_num_head_groups is 0 (native path). When set,
-    validates the topology (TP=1, DP=1, no HSDP, SP>1), resolves the layout
+    validates the platform and topology (NPU, TP=1, DP=1, no HSDP, SP>1), resolves the layout
     for the deployer-chosen group count, creates the gather and exchange
     process groups, and sets the module-level state that MoE constructors
     read to pick cross-card parameter shapes.
@@ -721,11 +721,8 @@ def prepare_cross_card_context(od_config: Any, num_moe_heads: int, experts_per_h
         raise ValueError("cross-card experts require sequence_parallel_size > 1")
     if cfg_size > 1:
         raise ValueError("cross-card experts require cfg_parallel_size=1: one sequence-parallel group per grid")
-    if current_omni_platform.is_cuda() or current_omni_platform.is_musa():
-        raise ValueError(
-            "cross-card experts are supported on NPU only: the CUDA and MUSA MoE layers pack expert weights "
-            "at startup, which does not fit per-card expert shards"
-        )
+    if not current_omni_platform.is_npu():
+        raise ValueError("cross-card experts are supported on NPU only")
 
     layout = resolve_layout(num_moe_heads, experts_per_head, sp_size, num_groups)
 

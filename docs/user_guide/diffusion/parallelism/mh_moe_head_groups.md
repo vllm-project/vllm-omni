@@ -27,7 +27,7 @@ The gathered weights are identical to the unsharded expert weights, so the outpu
 !!! note "Requirements"
     Cross-card MoE experts require tensor parallel size 1, data parallel size 1, CFG parallel size 1 and sequence parallel size greater than 1. They cannot be combined with HSDP. The head grid spans exactly one sequence-parallel group.
 
-    Cross-card MoE experts are currently supported on NPU only. On CUDA and MUSA they are rejected at startup: the MoE layers of those platforms pack the expert weights into a fused layout once after loading, which does not fit the per-card expert shards that the weight gather rebuilds every layer.
+    Cross-card MoE experts are currently supported on NPU only; any other platform is rejected at startup. On CUDA and MUSA the reason is that the MoE layers pack the expert weights into a fused layout once after loading, which does not fit the per-card expert shards that the weight gather rebuilds every layer.
 
 ---
 

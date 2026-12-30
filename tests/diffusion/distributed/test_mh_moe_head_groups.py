@@ -168,8 +168,9 @@ def test_prepare_disabled_when_zero() -> None:
     assert mhg.get_head_group_layout() is None
 
 
-def test_prepare_falls_back_when_p_equals_one() -> None:
+def test_prepare_falls_back_when_p_equals_one(monkeypatch: pytest.MonkeyPatch) -> None:
     """G=W gives cards_per_group=1 → silent native fallback, no exception."""
+    monkeypatch.setattr(mhg.current_omni_platform, "is_npu", lambda: True)
     mhg._head_group_layout = None
     mhg._moe_ep_group = None
     mhg._head_group_processes = None
@@ -204,21 +205,22 @@ def test_prepare_rejects_cfg_greater_than_one() -> None:
         mhg.prepare_cross_card_context(_mock_od_config(4, cfg_size=2), 12, 256)
 
 
-@pytest.mark.parametrize("platform_flag", ["is_cuda", "is_musa"])
-def test_prepare_rejects_cuda_and_musa_before_creating_groups(
+@pytest.mark.parametrize("platform_flag", ["is_cuda", "is_musa", "is_rocm"])
+def test_prepare_rejects_non_npu_platforms_before_creating_groups(
     monkeypatch: pytest.MonkeyPatch, platform_flag: str
 ) -> None:
     def unexpected(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("process groups must not be created on an unsupported platform")
 
-    monkeypatch.setattr(mhg.current_omni_platform, "is_cuda", lambda: platform_flag == "is_cuda")
-    monkeypatch.setattr(mhg.current_omni_platform, "is_musa", lambda: platform_flag == "is_musa")
+    monkeypatch.setattr(mhg.current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(mhg.current_omni_platform, platform_flag, lambda: True)
     monkeypatch.setattr(mhg, "create_head_group_processes", unexpected)
     with pytest.raises(ValueError, match="supported on NPU only"):
         mhg.prepare_cross_card_context(_mock_od_config(4), 12, 256)
 
 
 def test_prepare_rejects_uninitialized_sp_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mhg.current_omni_platform, "is_npu", lambda: True)
     from vllm_omni.diffusion.distributed import parallel_state
 
     def uninitialized() -> Any:
@@ -230,6 +232,7 @@ def test_prepare_rejects_uninitialized_sp_group(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_prepare_rejects_sp_group_size_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mhg.current_omni_platform, "is_npu", lambda: True)
     monkeypatch.setattr(mhg, "_sequence_parallel_group_ranks", lambda: [0, 1, 2, 3])
     with pytest.raises(ValueError, match=r"sequence_parallel_size=8 ranks, got 4: \[0, 1, 2, 3\]"):
         mhg.prepare_cross_card_context(_mock_od_config(4), 12, 256)
