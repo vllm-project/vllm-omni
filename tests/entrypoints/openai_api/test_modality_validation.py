@@ -120,13 +120,30 @@ async def test_preprocess_chat_inline_short_text(mocker, inline, content, use_sy
     ],
 )
 async def test_inline_tts_template_options(mocker, ref_key, options, inline):
-    renderer = await _preprocess_chat(mocker, ["text", "audio"], None, inline=True, ref_key=ref_key, options=options)
+    renderer = await _preprocess_chat(mocker, ["text", "audio"], None, inline=None, ref_key=ref_key, options=options)
     assert renderer.render_chat.call_count == int(inline)
     assert renderer.render_chat_async.await_count == int(not inline)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "inline"), [("duplex", None), ("turn", False)])
+async def test_tts_render_fallback(mocker, mode, inline):
+    renderer = await _preprocess_chat(
+        mocker, ["text", "audio"], None, inline=inline, ref_key="ref", options={"use_tts_template": True}, mode=mode
+    )
+    renderer.render_chat_async.assert_awaited_once()
+
+
 async def _preprocess_chat(
-    mocker, request_modalities, client_template_modalities, *, inline=False, content="hello", ref_key=None, options=None
+    mocker,
+    request_modalities,
+    client_template_modalities,
+    *,
+    inline=False,
+    content="hello",
+    ref_key=None,
+    options=None,
+    mode="turn",
 ):
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
@@ -150,7 +167,9 @@ async def _preprocess_chat(
         default_mm_processor_kwargs=kwargs.get("mm_processor_kwargs"),
     )
     renderer.render_chat.return_value = ([[]], [{}])
-    serving.model_config.stage_connector_config = {"extra": {"inline_short_text": inline}}
+    serving.model_config.session_mode = mode
+    mocker.patch("vllm_omni.entrypoints.openai.serving_chat.current_omni_platform.is_cuda", return_value=True)
+    serving.model_config.stage_connector_config = {"extra": {} if inline is None else {"inline_short_text": inline}}
 
     chat_params = ChatParams(chat_template_kwargs={"vllm_omni_output_modalities": client_template_modalities})
     request = mocker.Mock(spec=ChatCompletionRequest)

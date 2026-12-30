@@ -352,6 +352,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _turn_render_slots(self) -> asyncio.Semaphore:
         return asyncio.Semaphore(2)
 
+    def _cuda_turn(self) -> bool:
+        return getattr(self.model_config, "session_mode", None) == "turn" and current_omni_platform.is_cuda()
+
     def _chat_reference_audio_key(self) -> str | None:
         for stage in getattr(self.engine_client, "stage_configs", []) or []:
             model_arch, _ = self._stage_model_metadata(stage)
@@ -452,7 +455,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             allowed_media_domains=getattr(model_config, "allowed_media_domains", None),
         )
         decoded = None
-        if current_omni_platform.is_cuda():
+        if self._cuda_turn():
             from .turn_pcm import decode_pcm_reference
 
             decoded = decode_pcm_reference(media_connector, reference_audio_source)
@@ -1267,24 +1270,25 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
 
         connector = getattr(self.model_config, "stage_connector_config", None) or {}
+        inline = (connector.get("extra") or {}).get("inline_short_text")
+        options = getattr(request, "chat_template_kwargs", None)
         if entry_stage_id:
             (conversation,), (engine_prompt,) = await self._render_chat_deferred(
                 renderer, [messages], chat_params, tok_params, **render_kwargs
             )
         elif (
-            (
-                (connector.get("extra") or {}).get("inline_short_text") is True
-                or (current_omni_platform.is_cuda() and self._chat_reference_audio_key())
-            )
-            and not tool_dicts
+            not tool_dicts
             and not documents
             and not deferred_multi_modal_data
             and not getattr(request, "chat_template", None)
             and _is_short_text_chat(messages)
             and (
-                not (options := getattr(request, "chat_template_kwargs", None))
+                (not options and inline is True)
                 or (
-                    self._chat_reference_audio_key()
+                    options
+                    and inline is not False
+                    and self._cuda_turn()
+                    and self._chat_reference_audio_key()
                     and options.get("use_tts_template") is True
                     and options.keys() <= {"use_tts_template", "enable_thinking"}
                     and isinstance(options.get("enable_thinking", False), bool)
