@@ -252,6 +252,14 @@ the pair of formats. `mxfp4` uses FP4 weights and FP4 activations.
 `mxfp8` uses FP8 weights and FP8 activations. Both support floating
 and serialized checkpoints. The layer checks which policies it supports.
 
+When `resolve_quant_config_from_disk()` auto-detects a serialized
+`mxfp4` checkpoint or rebuilds an online config for it, the constructor
+rejects `act_quant="fp8"` before grouped dispatch. The resolver can also
+reuse a matching active config, for example with a floating checkpoint.
+In that case the grouped hook still receives W4A4 because `spec.act_quant`
+comes from the method. Model loaders that read activation metadata must
+reject conflicting values before calling the resolver.
+
 The layer owns sharding and passes a local
 `[N, K]` or `[groups, N, K]` matrix to `spec.prepare`. Each K shard must
 contain complete pairs of 32-element MX blocks. `spec.storage_shapes`
