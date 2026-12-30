@@ -96,10 +96,15 @@ def test_image_resize_matches_pillow():
     assert torch.equal(actual.cpu(), expected)
 
 
-def test_projection_layout_is_idempotent():
+def test_projection_layout_is_idempotent(monkeypatch):
     import torch_npu
 
-    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_image_dit_weights
+    from vllm_omni.platforms.npu.models import minimax_h3_image_kernels as kernels
+
+    def candidate(x, up, down):
+        return None
+
+    monkeypatch.setattr(kernels, "_mindiesd_ffn", lambda: candidate)
 
     block = torch.nn.Module()
     block.attn = torch.nn.Module()
@@ -109,10 +114,49 @@ def test_projection_layout_is_idempotent():
     block.mlp.fc2 = torch.nn.Linear(512, 128, bias=False)
     blocks = torch.nn.ModuleList([block]).to("npu", torch.bfloat16)
     expected = [weight.detach().cpu() for weight in blocks.parameters()]
-    prepare_image_dit_weights(blocks)
+    kernels.prepare_image_dit_weights(blocks)
+    assert block.mlp.fused_ffn is candidate
     pointers = [weight.data_ptr() for weight in blocks.parameters()]
-    prepare_image_dit_weights(blocks)
+    kernels.prepare_image_dit_weights(blocks)
+    assert block.mlp.fused_ffn is candidate
     for weight, original, pointer in zip(blocks.parameters(), expected, pointers):
         assert torch_npu.get_npu_format(weight) == 29
         assert weight.data_ptr() == pointer
         assert torch.equal(weight.detach().cpu(), original)
+
+
+def test_image_ffn_rejects_missing_capability(monkeypatch):
+    import sys
+
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _mindiesd_ffn
+
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.eagle_ffn_linear", None)
+    assert _mindiesd_ffn.__wrapped__() is None
+
+
+def test_image_ffn_uses_only_supported_inputs(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import _mindiesd_ffn
+
+    layer = ModuleType("mindiesd.layers.eagle_ffn_linear")
+    up = torch.zeros(8, 4)
+    down = torch.zeros(4, 4)
+    x = torch.zeros(2, 3, 4)
+
+    def supports(value, w1, w2):
+        return value.shape == (6, 4) and w1 is up and w2 is down
+
+    def fused(value, w1, w2, *, activation, fused):
+        assert supports(value, w1, w2) and activation == "swiglu" and fused
+        return value + 1
+
+    monkeypatch.setattr(layer, "_supports_910b3_swiglu", supports, raising=False)
+    monkeypatch.setattr(layer, "eagle_ffn_linear", fused, raising=False)
+    monkeypatch.setitem(sys.modules, layer.__name__, layer)
+    run = _mindiesd_ffn.__wrapped__()
+    assert run is not None
+    assert run(x[0], up, down) is None
+    assert run(x.transpose(0, 1), up, down) is None
+    assert torch.equal(run(x, up, down), x + 1)
