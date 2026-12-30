@@ -311,12 +311,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.kv_transfer_manager = payload_transfer_manager if od_config.kv_transfer_config is None else None
         self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
         connector_config = payload_transfer_manager.config.connector_config or {}
-        if connector_config.get("type") == "SharedMemoryConnector" and self.is_data_transfer_rank():
+        connector_type = connector_config.get("type")
+        if connector_type in {"SharedMemoryConnector", "RustShmConnector"} and self.is_data_transfer_rank():
             connector = payload_transfer_manager.connector
             if connector is None or connector.health()["status"] != "healthy":
                 payload_transfer_manager.close()
                 stage_id = connector_config.get("stage_id", payload_transfer_manager.config.stage_id)
-                raise RuntimeError(f"Failed to initialize SharedMemoryConnector for diffusion stage {stage_id}")
+                raise RuntimeError(f"Failed to initialize {connector_type} for diffusion stage {stage_id}")
         self._kv_connector = None
         # Device-to-host stream owned by the native KV connector, created with
         # it in ``set_kv_cache_config``.

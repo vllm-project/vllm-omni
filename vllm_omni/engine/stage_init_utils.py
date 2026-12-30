@@ -2143,7 +2143,9 @@ def stage_pipeline_hook(stage_config: Any, name: str) -> str | None:
 
 def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, Any]:
     from vllm_omni.distributed.omni_connectors import get_stage_connector_config
+    from vllm_omni.distributed.omni_connectors.utils.initialization import validate_rust_shm_stage_edges
 
+    validate_rust_shm_stage_edges(getattr(omni_transfer_config, "connectors", None) or {}, stage_id)
     stage_connectors_cfg = get_stage_connector_config(omni_transfer_config, stage_id)
     for cfg in stage_connectors_cfg.values():
         connector_spec = dict(cfg.get("spec", {}))
@@ -2158,7 +2160,10 @@ def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, 
                     extra["outgoing"] = {**(outgoing.extra or {}), "from_stage": int(source), "to_stage": int(target)}
                     connector_spec["extra"] = extra
                     break
-        if connector_spec.get("name") not in TRANSFER_ENGINE_CONNECTOR_NAMES:
+        if (
+            connector_spec.get("name") not in TRANSFER_ENGINE_CONNECTOR_NAMES
+            and connector_spec.get("name") != "RustShmConnector"
+        ):
             extra = dict(connector_spec.get("extra", {}))
             extra.pop("from_stage", None)
             extra.pop("to_stage", None)
@@ -2174,7 +2179,7 @@ def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, 
         if from_stage == target_stage:
             extra = dict(spec.extra or {})
             extra.setdefault("role", "sender")
-            if spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES:
+            if spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES or spec.name == "RustShmConnector":
                 extra["from_stage"] = int(from_stage)
                 extra["to_stage"] = int(to_stage)
             return {"name": spec.name, "extra": extra}
