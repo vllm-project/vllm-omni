@@ -98,6 +98,10 @@ def _has_ascend_triton() -> bool:
     return isinstance(backends, dict) and ("ascend" in backends or "npu" in backends)
 
 
+def supports_refiner_video_qk(device: torch.device) -> bool:
+    return _is_910b(device) and _has_ascend_triton()
+
+
 def try_rms_norm_affine(
     x: Tensor,
     scale: Tensor,

@@ -145,22 +145,21 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
-## Optional Avatar Mini refiner video Q/K fusion on Ascend A2
+## Automatic dense refiner video Q/K fusion on Ascend A2
 
-For a single 910B with Triton Ascend, set the following fields in the
-diffusion configuration and keep the parallel world size at one.
+The Vidu S3 dense refiner automatically fuses video Q/K RMSNorm and
+three-axis RoPE on Ascend 910B with Triton-Ascend. Dispatch is independent
+of the model variant and world size. After sequence-to-head redistribution,
+each rank checks its local inputs before launching the kernel.
 
-```yaml
-model_config:
-  model_variant: avatar-mini
-  fuse_refiner_video_qk: true
-```
+The kernel accepts contiguous BF16 QKV shaped `[tokens, local_heads, 1, 3, 128]`,
+BF16 norm weights of length 128 and FP32 cosine and sine tables shaped
+`[tokens, 64]` with rotary widths `(32, 48, 48)`. It computes in FP32 and
+stores BF16 Q/K. V and audio processing are unchanged.
 
-This option defaults to false. It combines video Q/K RMSNorm and three-axis
-RoPE in FP32 before storing BF16 outputs. V and audio processing are unchanged.
-Other NPU models and unsupported layouts use the original operations.
-Reduction order can affect rounding. Compare generated video with the option
-disabled before adopting it for a workload.
+Other devices and unsupported layouts keep the original path. Reduction
+order can affect rounding. To compare outputs or disable only this fusion,
+set `model_config.fuse_refiner_video_qk: false`.
 
 ## Avatar Mini VAE on Ascend A2
 

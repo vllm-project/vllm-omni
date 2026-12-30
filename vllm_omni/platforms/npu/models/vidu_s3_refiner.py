@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Single-device Ascend 910B video Q/K preprocessing for the Avatar Mini refiner."""
+"""Ascend 910B video Q/K preprocessing for the Vidu S3 dense refiner."""
 
 import torch
 from torch import Tensor
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import tl, triton
 
-from vllm_omni.platforms.npu.models.vidu_s3 import _is_910b
+from vllm_omni.platforms.npu.models.vidu_s3 import supports_refiner_video_qk
 
 
 @triton.jit
@@ -154,8 +154,7 @@ def try_refiner_video_qk(qkv: Tensor, q_weight: Tensor, k_weight: Tensor, phases
     cosine, sine, widths = phases
     tokens, heads = qkv.shape[:2]
     if (
-        not HAS_TRITON
-        or qkv.shape[2:] != (1, 3, 128)
+        qkv.shape[2:] != (1, 3, 128)
         or not tokens
         or not heads
         or qkv.dtype != torch.bfloat16
@@ -173,7 +172,7 @@ def try_refiner_video_qk(qkv: Tensor, q_weight: Tensor, k_weight: Tensor, phases
             t.shape != (tokens, 64) or t.dtype != torch.float32 or not t.is_contiguous() or t.device != qkv.device
             for t in (cosine, sine)
         )
-        or not _is_910b(qkv.device)
+        or not supports_refiner_video_qk(qkv.device)
     ):
         return None
 

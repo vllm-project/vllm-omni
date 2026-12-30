@@ -161,6 +161,40 @@ def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
         ViduS3Pipeline(od_config=od_config)
 
 
+@pytest.mark.parametrize(
+    "device_type,option,expected",
+    [
+        ("npu", {}, True),
+        ("npu", {"fuse_refiner_video_qk": True}, True),
+        ("npu", {"fuse_refiner_video_qk": False}, False),
+        ("cuda", {}, False),
+        ("cpu", {}, False),
+    ],
+)
+def test_refiner_video_qk_defaults(monkeypatch, device_type, option, expected):
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    device = SimpleNamespace(type=device_type)
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(vidu_s3, "supports_refiner_video_qk", probe)
+    assert pipeline_vidu_s3._use_refiner_video_qk(option, device) is expected
+    if expected:
+        probe.assert_called_once_with(device)
+    else:
+        probe.assert_not_called()
+
+
+@pytest.mark.parametrize("a2,ascend_triton", [(False, True), (True, False)])
+def test_refiner_video_qk_unsupported_backend(monkeypatch, a2, ascend_triton):
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    device = SimpleNamespace(type="npu")
+    monkeypatch.setattr(vidu_s3, "_is_910b", lambda device: a2)
+    monkeypatch.setattr(vidu_s3, "_has_ascend_triton", lambda: ascend_triton)
+    for cfg in ({}, {"fuse_refiner_video_qk": True}):
+        assert not pipeline_vidu_s3._use_refiner_video_qk(cfg, device)
+
+
 def test_refiner_video_qk_dispatch_and_fallback(monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3 import dense_refiner
     from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
@@ -196,7 +230,7 @@ def test_refiner_video_qk_dispatch_and_fallback(monkeypatch):
     assert actual[2].data_ptr() == baseline[2].data_ptr()
 
 
-@pytest.mark.parametrize("value", ["yes", True])
+@pytest.mark.parametrize("value", ["yes", None, 1])
 def test_refiner_video_qk_option_rejects_invalid_config(tmp_path, value):
     cfg = _config_for(tmp_path, "editing-mini", DiffusionParallelConfig())
     cfg.model_config["fuse_refiner_video_qk"] = value
