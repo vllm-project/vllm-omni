@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import astuple, dataclass
-from typing import Any
+from functools import wraps
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 import torch
 from PIL import Image
@@ -57,7 +58,28 @@ class DuplexSlotTokenIds:
         return cls(*ids)
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _on_encoder(
+    fn: Callable[Concatenate[MiniCPMO55Stage0DuplexRuntime, _P], _T],
+) -> Callable[Concatenate[MiniCPMO55Stage0DuplexRuntime, _P], _T]:
+    """Run the tower on its device, leaving session caches there and returning only embeddings."""
+
+    @wraps(fn)
+    def dispatch(self: MiniCPMO55Stage0DuplexRuntime, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        if self.encoder_device is None:
+            return fn(self, *args, **kwargs)
+        with torch.cuda.stream(torch.cuda.current_stream(self.encoder_device)):
+            return self.transfer_embeddings(fn(self, *args, **kwargs))
+
+    return dispatch
+
+
 class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
+    encoder_device: torch.device | None = None
+    decoder_device: torch.device | None = None
     _backend_text_opens_turn = False
     _reuse_running_vision = True
     _scaled_jpeg = False
@@ -93,12 +115,35 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
 
             self._silent_prefix = SilentPrefix()
 
+    def configure_split(self, decoder: torch.device, world_size: int) -> None:
+        if decoder.type != "cuda" or decoder.index != 0 or world_size != 1 or torch.accelerator.device_count() != 2:
+            raise ValueError(
+                "MiniCPM-o 5.5 split encoding requires a TP=1 Thinker on cuda:0 and exactly two visible GPUs"
+            )
+        self.decoder_device = decoder
+        self.encoder_device = torch.device(decoder.type, 1)
+        self.device = str(self.encoder_device)
+
+    def _model_device(self) -> torch.device | str:
+        return self.decoder_device or super()._model_device()
+
+    def transfer_embeddings(self, result: _T) -> _T:
+        from torch.utils._pytree import tree_map_only
+
+        def copy(t: torch.Tensor) -> torch.Tensor:
+            if t.device != self.encoder_device:
+                raise RuntimeError(f"Unexpected encoder output device {t.device}")
+            return t.to(self.decoder_device, non_blocking=True)
+
+        return tree_map_only(torch.Tensor, copy, result)
+
     def clear_weight_caches(self) -> None:
         self._marker_embeddings.clear()
         self._last_ref = None
         if self._silent_prefix is not None:
             self._silent_prefix.units.clear()
 
+    @_on_encoder
     def _stage_audio_embeddings_batch(self, requests, *, streams=None):
         encode = super()._stage_audio_embeddings_batch
         prefix = self._silent_prefix
@@ -164,6 +209,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             state.context_embeds.append(embed(torch.tensor(ids, device=self._model_device(), dtype=torch.long)))
             state.context_token_ids.extend(ids)
 
+    @_on_encoder
     def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
         if not (
             self._cache_ref_audio
@@ -218,6 +264,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             normalized = self._camera_lut[pixels.int()]
         return {"tgt_sizes": frame["tgt_sizes"], "pixel_values": [[normalized]]}
 
+    @_on_encoder
     def _encode_processed_vision_batch(self, processed):
         if self._pinned_camera_bytes:
             processed = [self._upload_camera_frame(frame) for frame in processed]

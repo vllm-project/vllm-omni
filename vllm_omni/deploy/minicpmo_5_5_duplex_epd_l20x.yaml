@@ -1,0 +1,9 @@
+base_config: minicpmo_5_5_duplex_epd.yaml
+
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.5311443
+  - stage_id: 1
+    gpu_memory_utilization: 0.0847571
+  - stage_id: 2
+    gpu_memory_utilization: 0.2260189

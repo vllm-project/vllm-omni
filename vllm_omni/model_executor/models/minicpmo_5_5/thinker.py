@@ -210,7 +210,10 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self.make_empty_intermediate_tensors = self.thinker.make_empty_intermediate_tensors
         self._prefill_graphs = None
         self._sampling_graphs = None
+        split_encoders = vllm_config.additional_config.get("minicpmo_duplex_split_encoders", False)
         if mc.session_mode == "turn":
+            if split_encoders:
+                raise ValueError("MiniCPM-o 5.5 split encoding requires duplex mode")
             self.has_preprocess = False
             self.prefer_model_sampler = False
             self.preprocess_keeps_mm_inputs = False
@@ -238,6 +241,8 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         self.preprocess_batch_mrv2 = self._preprocess_batch_mrv2
         self.prepare_positions_mrv2 = apply_canvas_positions
         self._minicpmo45_duplex_data_plane_helper = helper
+        if split_encoders:
+            helper.configure_split(next(self.thinker.parameters()).device, vllm_config.parallel_config.world_size)
         self._minicpmo45_tokenizer_cache = helper.tokenizer
         if not mc.enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_sampling_graphs", False):
             self._sampling_graphs = UnitGraphs("text sampling", 4)
@@ -253,7 +258,16 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return self.thinker.language_model.lm_head
 
     def get_multimodal_embeddings(self, **kwargs):
-        return self.thinker.embed_multimodal(**kwargs)
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        if getattr(helper, "encoder_device", None) is None:
+            return self.thinker.embed_multimodal(**kwargs)
+        from torch.utils._pytree import tree_map_only
+
+        with torch.cuda.stream(torch.cuda.current_stream(helper.encoder_device)):
+            kwargs = tree_map_only(
+                torch.Tensor, lambda x: x.to(helper.encoder_device, non_blocking=True) if x.is_cuda else x, kwargs
+            )
+            return helper.transfer_embeddings(self.thinker.embed_multimodal(**kwargs))
 
     def get_input_embeddings(self, input_ids, multimodal_embeddings=None):
         return self.thinker.embed_input_ids(input_ids, multimodal_embeddings)
@@ -288,7 +302,24 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = self.thinker.load_weights(weights)
-        self._capture_duplex_audio_graphs()
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        if getattr(helper, "encoder_device", None) is not None:
+            towers = ("vpm", "vit_merger", "merger", "apm", "audio_projection_layer", "audio_avg_pooler")
+            for name in towers:
+                getattr(self.thinker, name).to(helper.encoder_device)
+            for name, param in self.thinker.named_parameters():
+                expected = helper.decoder_device if name.startswith("language_model.") else helper.encoder_device
+                if param.device != expected:
+                    raise RuntimeError(f"Unexpected parameter placement {name}: {param.device} != {expected}")
+            for dev in (helper.decoder_device, helper.encoder_device):
+                size = sum(p.numel() * p.element_size() for p in self.thinker.parameters() if p.device == dev)
+                logger.info("MiniCPM-o 5.5 Stage 0 weights on %s: %.3f GiB", dev, size / 2**30)
+            with torch.cuda.stream(torch.cuda.current_stream(helper.encoder_device)):
+                self._capture_duplex_audio_graphs()
+                if getattr(self.thinker, "_duplex_audio_cuda_graph_encoder", None) is None:
+                    raise RuntimeError("MiniCPM-o 5.5 split encoding requires streaming audio CUDA graphs")
+        else:
+            self._capture_duplex_audio_graphs()
         return {f"thinker.{name}" for name in loaded}
 
     def process_weights_after_loading(self) -> None:

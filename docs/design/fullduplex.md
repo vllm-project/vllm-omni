@@ -2883,6 +2883,17 @@ for the eager TP2 Thinker with up to eight text-only sessions or
 The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
 Thinker-only pipeline independently of the default profile.
+
+The [experimental E/PD layout](../serving/realtime_duplex_api.md#minicpm-o-55)
+keeps one Stage 0 process and one language-model rank. With
+`minicpmo_duplex_split_encoders`, the vision and streaming audio towers,
+their projections and the streaming audio cache live on GPU 1 alongside speech
+synthesis. Stage 0 runs encoder work on that device's stream and copies
+projected embeddings to GPU 0 for prefill. The language model, its KV cache,
+and decode stay on GPU 0. The streaming audio graph captures on the encoder's
+warmup stream because a process-wide capture stream can belong to GPU 0.
+The same placement applies to dummy multimodal inputs during memory profiling.
+
 Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
 `<|video_pad|>` markers. The legacy image and video markers and the
 checkpoint's unparenthesized audio marker reuse the same prompt ranges.

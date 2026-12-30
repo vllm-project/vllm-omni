@@ -595,6 +595,28 @@ both eight-session layouts. Custom YAMLs with `pipeline: minicpmo_5_5` keep
 their single Thinker stage. Use `pipeline: minicpmo_5_5_thinker_only`
 for new text-only configurations.
 
+For an experimental two-GPU **encoder and prefill/decode split (E/PD)**,
+use the following command from the repository root. Expose exactly two CUDA
+devices in the desired order and leave `--parallel-stage-init` off. Stage 0
+inherits both visible devices with `devices: null` and keeps TP at one.
+Parallel stage admission requires explicit device assignments.
+
+```bash
+export VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=duplex
+CUDA_VISIBLE_DEVICES=0,1 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
+    --deploy-config vllm_omni/deploy/minicpmo_5_5_duplex_epd.yaml
+```
+
+This layout moves vision and audio encoding to the Talker and vocoder GPU
+to leave more room for the language model's KV cache on GPU 0. The Thinker
+loads the weights on GPU 0 before moving the encoders, so initial loading
+must still fit. Budget GPU 1 for encoder graphs and per-session audio state
+as well as speech synthesis. The profile targets an 80 GB budget with a
+32,768-token context and up to two prefill admissions per step. Its 64-session
+cap does not guarantee real-time service at that concurrency.
+On an L20X pair, `minicpmo_5_5_duplex_epd_l20x.yaml` scales the stage memory
+fractions to a similar budget. It does not reserve the remaining memory.
+
 In the [client example](#open-a-session), pass the served model name to
 `DuplexClient` and request `("text", "audio")` for speech or `("text",)`
 for text. Send 16 kHz audio in

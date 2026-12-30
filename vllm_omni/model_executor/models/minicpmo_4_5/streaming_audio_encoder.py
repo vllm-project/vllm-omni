@@ -493,16 +493,20 @@ class StreamingAudioGraphEncoder:
         # Overlapping Whisper and SigLIP replays must not alias graph intermediates.
         pool = None if self.isolated_pool else current_platform.get_global_graph_pool()
         current_stream = torch.cuda.current_stream(self.device)
+        warmup_stream = torch.cuda.Stream(device=self.device)
         for key in itertools.product(self.batch_sizes, self.cache_buckets):
             views = self._views(*key)
-            warmup_stream = torch.cuda.Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
             with torch.cuda.stream(warmup_stream), torch.inference_mode():
                 for _ in range(3):
                     self._forward(*views, key[1])
             current_stream.wait_stream(warmup_stream)
             graph = torch.cuda.CUDAGraph()
-            with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph, pool=pool):
+            with (
+                pause_gc_during_capture(),
+                torch.inference_mode(),
+                torch.cuda.graph(graph, pool=pool, stream=warmup_stream),
+            ):
                 self._graphs[key] = (graph, self._forward(*views, key[1]))
             if self.isolated_pool and pool is None:
                 pool = graph.pool()

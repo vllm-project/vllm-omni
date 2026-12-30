@@ -482,7 +482,7 @@ def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
     monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "CUDAGraph", mocker.Mock())
-    monkeypatch.setattr(torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+    capture = mocker.patch.object(torch.cuda, "graph", return_value=contextlib.nullcontext())
 
     gc_states: list[bool] = []
 
@@ -500,5 +500,7 @@ def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
     finally:
         (gc.enable if was_enabled else gc.disable)()
 
+    torch.cuda.Stream.assert_called_once_with(device=graph.device)
+    assert capture.call_args.kwargs["stream"] is torch.cuda.Stream.return_value
     assert gc_states == [True, True, True, False]
     assert gc_after
