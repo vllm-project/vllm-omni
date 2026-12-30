@@ -236,8 +236,8 @@ class TestCustomPipelineStartupValidation:
 
     def test_engine_validates_custom_pipeline_before_executor(self, mocker: MockerFixture) -> None:
         class _InvalidPipeline:
-            def __init__(self, required):
-                self.required = required
+            def __init__(self, *od_config):
+                self.od_config = od_config
 
         od_config = SimpleNamespace(
             custom_pipeline_args={"pipeline_class": _InvalidPipeline},
@@ -249,6 +249,35 @@ class TestCustomPipelineStartupValidation:
             DiffusionEngine(od_config)
 
         init_executor.assert_not_called()
+
+    def test_registry_uses_shared_custom_pipeline_resolver(self, mocker: MockerFixture) -> None:
+        import vllm_omni.diffusion.registry as registry_module
+
+        class _Pipeline:
+            pass
+
+        custom_args = {"pipeline_class": "tests.example.Pipeline"}
+        resolve_custom = mocker.patch.object(
+            pipeline_utils_module,
+            "resolve_custom_pipeline_cls",
+            return_value=_Pipeline,
+        )
+
+        od_config = mocker.Mock(spec=OmniDiffusionConfig, custom_pipeline_args=custom_args)
+        result = registry_module.resolve_diffusion_pipeline_cls(od_config)
+
+        assert result is _Pipeline
+        resolve_custom.assert_called_once_with(custom_args)
+
+    def test_request_cancellation_uses_resolved_pipeline(
+        self, monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture
+    ) -> None:
+        class _Pipeline:
+            supports_request_cancellation = True
+
+        monkeypatch.setattr(diffusion_engine_module, "resolve_pipeline_cls", lambda _config: _Pipeline)
+
+        assert diffusion_engine_module.supports_request_cancellation(mocker.Mock(spec=OmniDiffusionConfig)) is True
 
 
 class TestRequestBatchCapability:

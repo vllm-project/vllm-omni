@@ -1093,6 +1093,12 @@ class _ConfigAwareModel(nn.Module):
         self.od_config = od_config
 
 
+class _CheckpointLoaderAwareModel(_ConfigAwareModel):
+    def __init__(self, *, od_config, checkpoint_loader):
+        super().__init__(od_config=od_config)
+        self.checkpoint_loader = checkpoint_loader
+
+
 def test_initialize_model_sets_current_diffusion_config_during_model_construction(monkeypatch):
     import vllm_omni.diffusion.registry as registry_mod
 
@@ -1145,7 +1151,7 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
     loader.load_weights = lambda model: None  # type: ignore[assignment]
     loader._process_weights_after_loading = lambda model, target_device: None  # type: ignore[assignment]
 
-    monkeypatch.setattr(pipeline_utils_mod, "resolve_obj_by_qualname", lambda _name: _ConfigAwareModel)
+    monkeypatch.setattr(pipeline_utils_mod, "resolve_obj_by_qualname", lambda _name: _CheckpointLoaderAwareModel)
     monkeypatch.setattr(loader_mod.torch, "device", lambda _name: _DeviceContext("cpu"))
 
     model = loader.load_model(
@@ -1156,6 +1162,7 @@ def test_load_model_custom_pipeline_sets_current_diffusion_config(monkeypatch):
 
     assert model.captured_config is od_config
     assert model.seen_config_during_init is od_config
+    assert model.checkpoint_loader is loader
     assert get_current_diffusion_config_or_none() is None
 
 

@@ -92,37 +92,44 @@ def resolve_custom_pipeline_cls(custom_pipeline_args: Mapping[str, object] | Non
 
 
 def _constructor_missing_fields(pipeline_cls: type) -> tuple[str, ...]:
-    """Find constructor fields that prevent ``pipeline_cls(od_config=...)``."""
+    """Find fields that prevent the loader's keyword constructor call."""
     try:
         signature = inspect.signature(pipeline_cls)
     except (TypeError, ValueError):
-        # Some extension types do not expose a signature. Preserve their existing
-        # behavior and let the loader report a runtime constructor error if needed.
-        return ()
+        return ("constructor.signature",)
 
     parameters = signature.parameters
-    accepts_kwargs = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
-    missing: list[str] = []
-    od_config = parameters.get("od_config")
-    if od_config is None and not accepts_kwargs:
-        missing.append("constructor.od_config")
-    elif od_config is not None and od_config.kind is inspect.Parameter.POSITIONAL_ONLY:
-        missing.append("constructor.od_config")
-
-    for name, parameter in parameters.items():
-        if name == "od_config":
-            continue
-        if (
-            parameter.kind
+    kwargs = {"od_config": object()}
+    if "checkpoint_loader" in parameters:
+        kwargs["checkpoint_loader"] = object()
+    try:
+        signature.bind(**kwargs)
+    except TypeError:
+        missing = [
+            name
+            for name, parameter in parameters.items()
+            if name not in kwargs
+            and parameter.default is inspect.Parameter.empty
+            and parameter.kind
             in (
                 inspect.Parameter.POSITIONAL_ONLY,
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 inspect.Parameter.KEYWORD_ONLY,
             )
-            and parameter.default is inspect.Parameter.empty
-        ):
-            missing.append(f"constructor.{name}")
-    return tuple(missing)
+        ]
+        for name in kwargs:
+            parameter = parameters.get(name)
+            if parameter is not None and parameter.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.VAR_POSITIONAL,
+            ):
+                missing.append(name)
+            elif parameter is None and not any(
+                item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+            ):
+                missing.append(name)
+        return tuple(f"constructor.{name}" for name in dict.fromkeys(missing or ["arguments"]))
+    return ()
 
 
 def _resolve_worker_extension_cls(extension_ref: str | type) -> type:

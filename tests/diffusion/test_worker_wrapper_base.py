@@ -75,8 +75,15 @@ class MockCustomPipeline:
 class MissingOdConfigPipeline:
     """Pipeline whose constructor cannot accept the loader's keyword."""
 
-    def __init__(self, required):
-        self.required = required
+    def __init__(self):
+        pass
+
+
+class VariadicOdConfigPipeline:
+    """Pipeline that accepts positional arguments but not loader keywords."""
+
+    def __init__(self, *od_config):
+        self.od_config = od_config
 
 
 class ExtraRequiredPipeline:
@@ -85,6 +92,14 @@ class ExtraRequiredPipeline:
     def __init__(self, *, od_config, required):
         self.od_config = od_config
         self.required = required
+
+
+class CheckpointLoaderPipeline:
+    """Pipeline requiring the loader's conditional checkpoint-loader keyword."""
+
+    def __init__(self, *, od_config, checkpoint_loader):
+        self.od_config = od_config
+        self.checkpoint_loader = checkpoint_loader
 
 
 class ExtensionWithoutPipelineHook:
@@ -236,6 +251,13 @@ class TestWorkerWrapperBaseInitialization:
         with pytest.raises(CustomPipelineConfigError, match=missing_field):
             validate_custom_pipeline_config({"pipeline_class": pipeline_cls})
 
+    def test_custom_pipeline_validation_rejects_variadic_positional_od_config(self):
+        with pytest.raises(CustomPipelineConfigError, match="constructor.od_config"):
+            validate_custom_pipeline_config({"pipeline_class": VariadicOdConfigPipeline})
+
+    def test_custom_pipeline_validation_accepts_checkpoint_loader_keyword(self):
+        validate_custom_pipeline_config({"pipeline_class": CheckpointLoaderPipeline})
+
     def test_custom_pipeline_validation_reports_missing_extension_hook(self):
         with pytest.raises(CustomPipelineConfigError, match="worker_extension.re_init_pipeline"):
             validate_custom_pipeline_config(
@@ -313,6 +335,21 @@ class TestWorkerWrapperBaseInitialization:
                 od_config=mock_od_config,
                 base_worker_class=DiffusionWorker,
                 custom_pipeline_args={"pipeline_class": MissingOdConfigPipeline},
+            )
+
+        prepare_worker_class.assert_not_called()
+
+    def test_variadic_od_config_pipeline_fails_before_worker_preparation(
+        self, mocker: MockerFixture, mock_od_config
+    ) -> None:
+        prepare_worker_class = mocker.patch.object(WorkerWrapperBase, "_prepare_worker_class")
+
+        with pytest.raises(CustomPipelineConfigError, match="constructor.od_config"):
+            WorkerWrapperBase(
+                gpu_id=0,
+                od_config=mock_od_config,
+                base_worker_class=DiffusionWorker,
+                custom_pipeline_args={"pipeline_class": VariadicOdConfigPipeline},
             )
 
         prepare_worker_class.assert_not_called()

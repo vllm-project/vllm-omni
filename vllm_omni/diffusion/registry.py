@@ -9,7 +9,6 @@ import torch.nn as nn
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.registry import _LazyRegisteredModel, _ModelRegistry
-from vllm.utils.import_utils import resolve_obj_by_qualname
 
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_diffusers_adapter, uses_rank_local_dp_concurrency
@@ -586,18 +585,9 @@ def resolve_diffusion_pipeline_cls(od_config: OmniDiffusionConfig) -> type | Non
     """
     custom_pipeline_args = getattr(od_config, "custom_pipeline_args", None)
     if custom_pipeline_args and "pipeline_class" in custom_pipeline_args:
-        pipeline_cls = custom_pipeline_args["pipeline_class"]
-        if isinstance(pipeline_cls, type):
-            return pipeline_cls
-        if isinstance(pipeline_cls, str):
-            try:
-                return resolve_obj_by_qualname(pipeline_cls)
-            except (AttributeError, ImportError, ValueError) as exc:
-                raise ValueError(f"Failed to resolve custom diffusion pipeline class {pipeline_cls!r}.") from exc
-        raise TypeError(
-            "custom_pipeline_args['pipeline_class'] must be a qualified name string or a class, "
-            f"got {type(pipeline_cls).__name__}"
-        )
+        from vllm_omni.diffusion.utils.pipeline_utils import resolve_custom_pipeline_cls
+
+        return resolve_custom_pipeline_cls(custom_pipeline_args)
 
     if uses_diffusers_adapter(od_config):
         return DiffusionModelRegistry._try_load_model_cls("DiffusersAdapterPipeline")
