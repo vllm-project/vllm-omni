@@ -1489,8 +1489,9 @@ for queue updates and the final validity check before delivery.
     - The start of an append can hold the end of the one before
       (`carried_samples`). The loudness check that decides whether an append is
       speech skips that part, so silence after speech is not taken for speech.
+      An append no longer than that part, at most 2.5 ms, is judged whole.
     - Audio inside a conversation item is a complete clip and is converted on
-      its own.
+      its own. It also ends the typed stream, but not the wire stream.
 - **Re-validation after every `await`.** A tracked task captures `(epoch,
   turn_id)` when it starts and re-checks them before the stage submit and
   before committing ledgers; a task that finds the epoch advanced rolls back

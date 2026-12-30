@@ -88,6 +88,17 @@ def test_uneven_appends_do_not_stretch_the_timeline(rate: int, append_samples: i
     assert sum(sizes) == 16_000 * 60
 
 
+def test_one_millisecond_appends_are_judged_whole() -> None:
+    stream = PCM16InputStream()
+
+    def is_speech(level: int) -> bool:
+        audio = base64.b64encode(np.full(24, level, dtype="<i2").tobytes()).decode("ascii")
+        event = {"audio": audio, "sample_rate_hz": 24_000}
+        return decode_audio_append(event, defaults=RealtimeInputDefaults(), stream=stream).is_speech
+
+    assert [is_speech(level) for level in (8000, 8000, 0, 0, 0)] == [True, True, True, False, False]
+
+
 def test_an_append_shorter_than_one_output_sample_still_carries_audio() -> None:
     stream = PCM16InputStream()
 
@@ -97,17 +108,21 @@ def test_an_append_shorter_than_one_output_sample_still_carries_audio() -> None:
 @pytest.mark.parametrize("next_rate", [48_000, 16_000])
 def test_a_rate_change_starts_a_new_stream(next_rate: int) -> None:
     stream = PCM16InputStream()
-    _append(stream, _tone(24_000), 24_000)
+    for _ in range(2):
+        _append(stream, _tone(24_000), 24_000)
 
     np.testing.assert_array_equal(_append(stream, np.zeros(next_rate, dtype="<i2"), next_rate), np.zeros(16_000))
+    assert stream.carried_samples == 0
     np.testing.assert_array_equal(_append(stream, np.zeros(480, dtype="<i2"), 24_000), np.zeros(320))
 
 
 def test_an_append_that_needs_no_conversion_ends_the_stream() -> None:
     stream = PCM16InputStream()
-    _append(stream, _tone(24_000), 24_000)
+    for _ in range(2):
+        _append(stream, _tone(24_000), 24_000)
     _append(stream, np.zeros(320, dtype="<f4"), 16_000, "pcm_f32le")
 
+    assert stream.carried_samples == 0
     np.testing.assert_array_equal(_append(stream, np.zeros(480, dtype="<i2"), 24_000), np.zeros(320))
 
 
