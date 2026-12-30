@@ -171,3 +171,28 @@ def test_bad_raw_write_fails_before_allocating_or_modifying_pool(invalid):
         assert pool.manager.block_pool.get_num_free_blocks() == free_before
     finally:
         state.close()
+
+
+def test_reset_rejects_stale_stage_before_writing_reused_pages():
+    pool, first = make_state(area=3, layers=2)
+    second = ARDiffusionKVState(pool, "second", {"main": pool.begin_request("second-main")}, num_layers=2)
+    blocks = pool.manager.block_pool
+    stale = window(first)
+    stale.stage(0, 0, *kv_for(pool, 0, 1))
+    original = list(pool.block_table(first.adapter("main")))
+    reserved = blocks.get_new_blocks(blocks.get_num_free_blocks())
+    try:
+        first.reset()
+        current = window(second)
+        for layer in range(2):
+            current.stage(layer, 0, *kv_for(pool, layer, 7))
+        assert original and pool.block_table(second.adapter("main")) == original
+        with pytest.raises(RuntimeError, match="stale"):
+            stale.stage(1, 0, *kv_for(pool, 1, 99))
+        current.commit_chunk(0)
+        _, key, value = current.history(1, 1)[0]
+        torch.testing.assert_close((key, value), kv_for(pool, 1, 7), atol=0, rtol=0)
+    finally:
+        blocks.free_blocks(reserved)
+        first.close()
+        second.close()
