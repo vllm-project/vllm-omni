@@ -1,119 +1,118 @@
-# MAGI-2 NVFP4 on one Blackwell GPU
+# MAGI-2 on a single GPU
 
-Pack the routed experts once, then choose the
-[RTX 5090](MAGI-2-RTX-5090.md) or
-[RTX PRO 6000](MAGI-2-RTX-PRO-6000.md#single-gpu-nvfp4-streaming)
-configuration. Both use the same files on local storage.
-Dense weights keep their checkpoint dtypes.
-Qwen decoder layers move to the GPU as needed. Omit all `magi2_nvfp4_*`
-settings to keep the existing online FlashInfer and multi-GPU paths.
+Generate a 5.2-second video with stereo audio from text at **1280×720, 65 frames, 12.5 fps**.
+Both cards use FlashInfer NVFP4 experts packed once from the original BF16 weights.
 
-## Scope
+## Requirements
 
-Use one CUDA GPU, TP1, SP1, eager execution and a single text request.
-This mode requires BF16 and the FlashInfer multi-head latent MoE API.
-Leave deterministic routing, online weight quantization and HSDP disabled.
+| GPU | VRAM | Recommended host RAM | Storage during inference |
+| --- | ---: | ---: | --- |
+| RTX 5090 | 32 GB | 128 GiB | Fast local SSD for streaming |
+| RTX PRO 6000 Blackwell Server Edition | 96 GB | 320 GiB | All expert pairs fit in VRAM and RAM |
 
-We checked loading, live text encoding and the first two denoising steps
-of a 16-step schedule using a layout-compatible MAGI-2 development
-checkpoint in a single process. The commands below and on the linked pages target the released
-checkpoint. HTTP startup, full generation and release-weight quality still
-need validation.
+- Use Linux and a [source build](MAGI-2-CUDA.md#install-from-source) of vLLM-Omni with `magi2_nvfp4_path` support.
+  [Check FlashInfer](MAGI-2-CUDA.md#start-a-server) before packing. We used PyTorch 2.14.0+cu132, vLLM 0.36.0, FlashInfer 0.7.6.post1 and CuTe DSL 4.8.0.
+- Allow about 955 GiB for the [original checkpoint](README.md#prepare-the-checkpoint) and another 278 GiB on a local SSD for packed weights.
+  On the 5090, keep Qwen on a filesystem that supports memory mapping.
 
-## Pack once
+## Benchmarks
 
-[Prepare the released checkpoint](README.md#prepare-the-checkpoint) and
-[check FlashInfer and CuTe DSL](MAGI-2-CUDA.md#start-a-server). Run the
-packer with the same FlashInfer build used for inference. Reserve another
-278 GiB plus filesystem overhead on a local SSD.
+One run per setup on a MAGI-2 development checkpoint with full attention, fixed text features, seed 42 and no warmup.
+We measured the **first two steps of a 16-step schedule**. Bold entries are the recommended settings.
+
+| GPU | Experts | Step 1 | Step 2 | Peak reserved VRAM | Step 2 reads | Video / audio error |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| RTX 5090 | **W4A16** | 109.41 s | 78.57 s | 29.35 GiB | 188.16 GiB | 1.731% / 3.107% |
+| RTX 5090 | W4A4 | 109.75 s | 79.34 s | 30.42 GiB | 184.79 GiB | 2.889% / 4.692% |
+| RTX PRO 6000 | **W4A4** | 43.29 s | 23.77 s | 80.11 GiB | 0 GiB | 2.696% / 3.925% |
+| RTX PRO 6000 | W4A16 | 61.28 s | 27.02 s | 80.11 GiB | 0 GiB | 1.892% / 2.842% |
+
+Error measures the relative L2 difference from the BF16 latent update after two steps.
+The 5090 runs used different cards and GPU cache budgets (1.75 GiB for W4A16, 5.25 GiB for W4A4).
+Both PRO 6000 runs used the same card and cache budgets.
+
+## Recommended configuration
+
+| GPU | Experts | DiT | Expert cache (VRAM / RAM) | Estimated prompt to MP4 |
+| --- | --- | --- | ---: | ---: |
+| [RTX 5090](#rtx-5090) | W4A16 | Layerwise offload | 1.75 / 54 GiB | ~23 min |
+| [RTX PRO 6000](#rtx-pro-6000) | W4A4 | GPU resident | 27.1 / 217 GiB | ~7 min |
+
+The 5090 keeps BF16 activations for lower error and streams 223 of 288 expert pairs per step.
+SSD throughput affects latency. On the PRO 6000, all pairs fit in the caches. W4A4 took 12% less time than W4A16 on step two.
+
+With the model loaded, we estimate `text encoding + step 1 + 15 × step 2 + 25 s`.
+Separate Qwen runs took about 88 s on the 5090 and 17 s on the PRO 6000.
+We allowed 20 s for decoding on both cards based on a PRO 6000 run, plus 5 s for export.
+This excludes packing, startup and queueing. Full generation, HTTP serving and the release weights remain unverified.
+
+## Quick start
+
+### Pack once
+
+[Download the components](README.md#prepare-the-checkpoint) and use the same FlashInfer build for packing and serving.
+Run only the server command for your GPU. Leave online quantization disabled.
 
 ```bash
 python -m vllm_omni.diffusion.models.magi2.pack_nvfp4 /models/MAGI-2 /ssd/magi2-nvfp4
 ```
 
-The packer reads two heads at a time. It writes about 35 GiB to `dense/`
-and 243 GiB to `experts/`. Use the output directory as a unit. The format
-stores FlashInfer's five tensors per pair, including its FP32 activation
-bound. Repack if the FlashInfer layout changes.
+### RTX 5090
 
-The packer only needs the original BF16 transformer checkpoint. Run it
-once for both cards. No external quantized weights are required.
-By default FlashInfer also quantizes expert activations during inference
-(W4A4).
-
-## Keep BF16 expert activations
-
-To use W4A16, add `"magi2_nvfp4_w4a16":true` inside the existing
-`--custom-pipeline-args` JSON object. Both modes read the same packed
-files. The GPU expands one pair of NVFP4 expert weights to BF16 for
-all token chunks, then releases the pair. The weights remain quantized
-on disk and in the caches. W4A16 still has weight quantization error.
-
-The decoder expects FlashInfer's interleaved gate and up rows and a
-packing multiplier of 1024 for both projections. It restores the block
-scale order and applies the inverse multiplier. Only W4A4 uses the
-fifth tensor, which holds the activation bound.
-
-Allow 3 GiB of extra device memory for the pair plus scale conversion
-and allocator overhead. Reduce the expert VRAM budget before enabling
-W4A16 on a memory-constrained GPU. For example, changing the RTX 5090
-budget from 5.25 to 1.75 GiB frees four cached pairs. With 54 GiB of
-host cache this increases the steady-state SSD reads from 219 to 223
-pairs per step. This is a sizing example. The RTX 5090 recipe was
-tested with W4A4.
-
-## Runtime files
-
-At runtime the server uses `text_encoder/`, `ear_vae/`, `turbo_vae/`
-and `vae/` under the model root. The original BF16 `base/` shards are only
-needed during conversion. Omit the online quantization flag.
-
-## Request size
-
-Set the size and frame count explicitly. For the 5.2-second 720p workload,
-use these form fields with the [text request](MAGI-2-requests.md#text).
-Remove the example's `seconds` field when setting `num_frames`.
-
-```text
-size=1280x720
-fps=12.5
-num_frames=65
-num_inference_steps=16
-seed=42
+```bash
+export PYTORCH_ALLOC_CONF=expandable_segments:True,pinned_use_cuda_host_register:True,pinned_num_register_threads:8,pinned_max_round_threshold_mb:1
+vllm serve /models/MAGI-2 --omni --model-class-name Magi2VideoPipeline \
+  --host 127.0.0.1 --port 8000 --num-gpus 1 --max-num-seqs 1 \
+  --tensor-parallel-size 1 --text-encoder-tp-size 1 --ulysses-degree 1 --ulysses-a2a-backend auto \
+  --vae-patch-parallel-size 1 --dtype bfloat16 --enforce-eager \
+  --diffusion-offload-config '{"mode":"layer","components":["dit"]}' \
+  --custom-pipeline-args '{
+    "magi2_nvfp4_path":"/ssd/magi2-nvfp4","magi2_nvfp4_preload":true,
+    "magi2_nvfp4_vram_gib":1.75,"magi2_nvfp4_ram_gib":54,
+    "magi2_nvfp4_chunk_rows":8192,"magi2_nvfp4_w4a16":true
+  }' --init-timeout 2400 --stage-init-timeout 1800
 ```
 
-The 10-second, 25 fps model defaults can exceed available memory at
-720p. The expert cache limits do not bound video activations. Reducing
-the expert chunk size alone cannot fix an oversized input projection.
+### RTX PRO 6000
 
-## Size the caches
+```bash
+export PYTORCH_ALLOC_CONF=expandable_segments:True,pinned_use_cuda_host_register:True,pinned_num_register_threads:8,pinned_max_round_threshold_mb:1
+vllm serve /models/MAGI-2 --omni --model-class-name Magi2VideoPipeline \
+  --host 127.0.0.1 --port 8000 --num-gpus 1 --max-num-seqs 1 \
+  --tensor-parallel-size 1 --text-encoder-tp-size 1 --ulysses-degree 1 --ulysses-a2a-backend auto \
+  --vae-patch-parallel-size 1 --dtype bfloat16 --enforce-eager \
+  --custom-pipeline-args '{
+    "magi2_nvfp4_path":"/ssd/magi2-nvfp4","magi2_nvfp4_preload":true,
+    "magi2_nvfp4_vram_gib":27.1,"magi2_nvfp4_ram_gib":217,
+    "magi2_nvfp4_chunk_rows":16384
+  }' --init-timeout 2400 --stage-init-timeout 1800
+```
 
-The two GiB limits apply only to reusable expert weights. Both default
-to zero. Each budget rounds down to complete pairs of 864 MiB plus
-four bytes. A pass visits 288 pairs. Each pair belongs to at most one
-cache. For example, 42 GiB of VRAM holds 49 pairs and 204 GiB of RAM
-can hold the remaining 239, so the next step needs no expert reads.
+### Submit a text request
 
-To load the cached pairs during model initialization, add
-`"magi2_nvfp4_preload":true` to `--custom-pipeline-args`. The default is
-false. Preloading adds startup time and requires the caches to fit
-alongside other components during initialization and text encoding.
-With a 14 GiB VRAM budget and 230 GiB RAM budget, 16 pairs stay on the GPU and 272 in host memory. This frees GPU memory
-at the cost of extra host memory and PCIe transfers.
+In a second terminal, [check the server](MAGI-2-CUDA.md#check-the-server) and submit the full 16-step request.
 
-Allow up to 6.75 GiB of additional pinned host buffers and 1.69 GiB
-of GPU staging buffers. Leave space for Qwen, codecs, dense weights,
-activations, runtime allocations and allocator rounding. Lower
-`magi2_nvfp4_chunk_rows` (default 8192) to reduce expert workspace.
-If GPU memory is tight, reduce `magi2_nvfp4_vram_gib` first. For example,
-lowering a 5.25 GiB budget to 4.5 GiB frees one cached pair.
+```bash
+curl -sS -X POST http://localhost:8000/v1/videos \
+  --noproxy localhost --fail-with-body \
+  -F 'prompt=Wind moves the branches in a blue forest. Leaves rustle and a bird calls.' \
+  -F 'num_frames=65' -F 'size=1280x720' -F 'fps=12.5' \
+  -F 'num_inference_steps=16' -F 'seed=42' -o t2va.job.json
+```
 
-Without preloading, the first pass reads all pairs. Every pass reads
-uncached pairs from disk, so SSD bandwidth matters. The reader uses
-direct I/O on supported filesystems and buffered reads otherwise.
-The cache distributes pairs across layers. While the GPU processes a
-cached pair, the reader can fetch the next layer into the host ring.
-A transfer event protects each host slot until its copy finishes.
-A compute event protects each of the two device slots until its last
-expert kernel completes. A cancelled request drains outstanding copies
-before the next request restarts at the first layer.
+Use the `id` in `t2va.job.json` to [poll and download the MP4](MAGI-2-requests.md#poll-and-download).
+
+<details>
+<summary>Packed weights and memory use</summary>
+
+The packer writes `dense/` and `experts/`. Keep both directories together.
+Serving also needs `text_encoder/`, `ear_vae/`, `turbo_vae/` and `vae/` under the model root.
+Only packing needs `base/`. Repack if the FlashInfer layout changes.
+
+Cache budgets round down to whole pairs of 864 MiB plus four bytes.
+Allow up to 6.75 GiB of pinned host buffers and 1.69 GiB of GPU staging buffers beyond the caches.
+W4A16 expands one pair at a time and needs another 3 GiB plus conversion overhead.
+It expects interleaved gate and up rows, restores block scale order and reverses the packing multiplier of 1024.
+Only W4A4 uses the fifth tensor, the FP32 activation bound.
+
+</details>

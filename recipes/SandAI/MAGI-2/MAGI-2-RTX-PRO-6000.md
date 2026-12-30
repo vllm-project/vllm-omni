@@ -41,31 +41,5 @@ See the [test setup](MAGI-2-CUDA.md#four-second-serving-measurements) and
 
 ## Single-GPU NVFP4 streaming
 
-Use one RTX PRO 6000 Blackwell Server Edition with 96 GB of device memory for one text request.
-[Pack the experts](MAGI-2-single-GPU.md#pack-once) before starting.
-The [scope and limits](MAGI-2-single-GPU.md#scope) apply to this configuration.
-
-Keep the dense DiT on the GPU. The cache sizes below assume at least
-320 GiB of available host RAM. Reduce the host cache on smaller machines.
-
-```bash
-export PYTORCH_ALLOC_CONF=expandable_segments:True,pinned_use_cuda_host_register:True,pinned_num_register_threads:8
-vllm serve /models/MAGI-2 --omni --model-class-name Magi2VideoPipeline \
-  --host 127.0.0.1 --port 8000 --num-gpus 1 --max-num-seqs 1 \
-  --dtype bfloat16 --enforce-eager \
-  --custom-pipeline-args '{"magi2_nvfp4_path":"/ssd/magi2-nvfp4","magi2_nvfp4_vram_gib":42,"magi2_nvfp4_ram_gib":204,"magi2_nvfp4_preload":true,"magi2_nvfp4_chunk_rows":16384}' \
-  --init-timeout 2400 --stage-init-timeout 1800
-```
-
-### Verification
-
-Check [server health](MAGI-2-CUDA.md#check-the-server) and use the
-[explicit 720p request fields](MAGI-2-single-GPU.md#request-size).
-Allow time for loading all 288 expert pairs before the first request.
-
-We verified model loading, Qwen encoding and **two in-process steps**
-on Linux with Python 3.12, PyTorch 2.14.0+cu132, vLLM 0.36.0,
-FlashInfer 0.7.6.post1 and CuTe DSL 4.8.0. Use a vLLM-Omni checkout
-with `magi2_nvfp4_path` support. With preload enabled, 49 pairs stayed
-in VRAM and 239 in host memory. Both steps ran without further expert reads.
-The server command and full generation remain unverified.
+See the [single-GPU guide](MAGI-2-single-GPU.md) for requirements, benchmarks and
+the [RTX PRO 6000 launch command](MAGI-2-single-GPU.md#rtx-pro-6000).
