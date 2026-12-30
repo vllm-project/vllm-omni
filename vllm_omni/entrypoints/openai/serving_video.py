@@ -335,12 +335,13 @@ class OmniOpenAIServingVideo:
             except (TypeError, ValueError, OverflowError) as exc:
                 raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
         model_class_name = _config_value(od_config, "model_class_name") or self._fixed_video_stage_class()
-        try:
-            defaults = get_video_generation_defaults(model_class_name, request.extra_params, fixed_duration_only=True)
-        except (TypeError, ValueError):
-            defaults = None
-        if defaults is not None:
-            return request.resolve_video_params(default_fps=defaults.fps, default_num_frames=defaults.num_frames)
+        if has_fixed_video_generation_defaults(model_class_name):
+            try:
+                defaults = get_video_generation_defaults(model_class_name, request.extra_params)
+            except (TypeError, ValueError):
+                defaults = None
+            if defaults is not None:
+                return request.resolve_video_params(default_fps=defaults.fps, default_num_frames=defaults.num_frames)
         uses_model_fps = any(item.uses_model_fps_for_video_duration for item in metadata)
         return request.resolve_video_params(default_fps=None if uses_model_fps else DEFAULT_FPS)
 
