@@ -72,6 +72,7 @@ def test_custom_cache_dit_enablers_are_registered_explicitly():
         "Krea2Pipeline": cd_model_specific.enable_cache_for_krea2,
         "Kandinsky6TI2VAPipeline": cd_model_specific.enable_cache_for_kandinsky6,
         "Magi2Pipeline": cd_model_specific.enable_cache_for_magi2,
+        "Magi2VideoPipeline": cd_model_specific.enable_cache_for_magi2,
         "MammothModa2DiTPipeline": cd_model_specific.enable_cache_for_mammothmoda2,
         "SenseNovaU1Pipeline": cd_model_specific.enable_cache_for_sensenova_u1,
     }

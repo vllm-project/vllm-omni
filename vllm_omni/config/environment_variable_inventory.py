@@ -117,6 +117,7 @@ _INHERITED_VLLM = (
     "NO_COLOR",
     "PROMETHEUS_MULTIPROC_DIR",
     "VLLM_ALLOW_LONG_MAX_MODEL_LEN",
+    "VLLM_API_KEY",
     "VLLM_BATCH_INVARIANT",
     "VLLM_CACHE_ROOT",
     "VLLM_DISABLE_LOG_LOGO",
@@ -347,6 +348,7 @@ _MODEL_DEPRECATE_REMOVE = (
 _BENCHMARK_TRANSITIONAL = (
     "DAILY_OMNI_EXTRACT_MODE",
     "DAILY_OMNI_SAVE_EVAL_ITEMS",
+    "FDB_EXAMINER_API_KEY",
     "SOVBENCH_O_SAVE_EVAL_ITEMS",
     "MAX_NUM_FRAMES",
     "SEED_TTS_EVAL_DEVICE",
@@ -379,6 +381,7 @@ _INTERNAL = (
     "VLLM_OMNI_SHM_WAKEUP",
     "VLLM_OMNI_DLO_DP_WAVE_TIMEOUT",
     "VLLM_OMNI_GROUP_NORM_SPLIT_WAVES",
+    "VLLM_OMNI_PLATFORM",
     "VLLM_OMNI_REPLICA_ID",
     # Removed in vLLM v0.16.0. Omni reads it only to emit a migration warning;
     # it does not enable profiling or register /start_profile.
@@ -387,9 +390,11 @@ _INTERNAL = (
 
 _REDACTED = frozenset(
     {
+        "FDB_EXAMINER_API_KEY",
         "HF_TOKEN",
         "HUGGINGFACE_HUB_TOKEN",
         "OPENAI_API_KEY",
+        "VLLM_API_KEY",
     }
 )
 

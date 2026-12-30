@@ -197,7 +197,10 @@ def _install_vllm_stubs() -> None:
                 nn.init.zeros_(self.bias)
             self.calls = 0
 
-            def load_shard(param: torch.Tensor, loaded_weight: torch.Tensor, shard_id: str) -> None:
+            def load_shard(param: torch.Tensor, loaded_weight: torch.Tensor, shard_id: str | None = None) -> None:
+                if shard_id is None:
+                    param.data.copy_(loaded_weight)
+                    return
                 shard_index = {"q": 0, "k": 1, "v": 2}[shard_id]
                 shard_size = param.shape[0] // 3
                 param.data.narrow(0, shard_index * shard_size, shard_size).copy_(loaded_weight)
