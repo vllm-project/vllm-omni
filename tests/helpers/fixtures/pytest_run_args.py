@@ -10,11 +10,6 @@ import pytest
 
 def pytest_addoption(parser):
     parser.addoption(
-        "--reuse-omni-server",
-        action="store_true",
-        help="Share identical server parameters across modules in a dedicated online serving run.",
-    )
-    parser.addoption(
         "--run-level",
         action="store",
         default="core_model",

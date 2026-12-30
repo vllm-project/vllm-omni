@@ -62,18 +62,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     yield
     # All marker/-k/--deselect policies must run before timing-based partitioning.
     _partition_cpu_suite(config, items)
-    _check_server_reuse(config, items)
-
-
-def _check_server_reuse(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """A session server holds the shared runner lock and cannot see module-level diffusion marks."""
-    if not config.getoption("reuse_omni_server", default=False):
-        return
-    for item in items:
-        if "omni_server" not in getattr(item, "fixturenames", ()):
-            raise pytest.UsageError(f"--reuse-omni-server requires only omni_server tests, found {item.nodeid}")
-        if config.getoption("run_level") == "core_model" and item.get_closest_marker("diffusion"):
-            raise pytest.UsageError("--reuse-omni-server cannot resolve module-specific tiny diffusion models")
 
 
 def _partition_cpu_suite(config: pytest.Config, items: list[pytest.Item]) -> None:

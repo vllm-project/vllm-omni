@@ -18,7 +18,7 @@ labels and exact prompt. The reference voice is the checkpoint's
 `assets/HT_ref_audio.wav`; it is not bundled. Its digest pins the same
 96,256-sample conditioning waveform used in validation (including its tail).
 
-The core-model test uses the existing three-stage `omni_server` fixture
+The advanced-model test uses the existing three-stage `omni_server` fixture
 and default `minicpmo_4_5.yaml`. It sends 200 ms chunks at realtime pace, window
 off, temperature zero, one frame per second, followed by 8 seconds of silence
 plus one 200 ms residual holding the last frame. The residual gives the final
@@ -40,7 +40,7 @@ Pass criteria:
 Run from the repository root with the normal model cache configured:
 
 ```bash
-pytest -sv tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py \
+pytest -sv tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::test_duplex_long_video_scene_recognition \
   --run-level advanced_model -m 'advanced_model and cuda'
 ```
 

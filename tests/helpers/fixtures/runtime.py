@@ -47,15 +47,11 @@ def omni_server_function(
     yield from iter_omni_server(request, run_level, omni_fixture_lock)
 
 
-def _omni_server_scope(*, fixture_name: str, config: pytest.Config) -> str:
-    return "session" if config.getoption("--reuse-omni-server", default=False) else "module"
-
-
-@pytest.fixture(scope=_omni_server_scope)
+@pytest.fixture(scope="module")
 def omni_server(request: pytest.FixtureRequest, run_level: str) -> Generator[OmniServer, Any, None]:
     """Start vLLM-Omni through the standard or stage-CLI launcher.
 
-    The default module scope isolates suites that also launch other servers or runners.
+    The fixture stays module-scoped because multi-stage initialization is costly.
     The ``use_stage_cli`` flag on ``OmniServerParams`` routes the setup through the
     stage-CLI harness while still reusing the same fixture grouping semantics.
     """

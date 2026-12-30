@@ -1229,9 +1229,7 @@ source_file_dependencies:
     - *minicpmo_4_5_duplex
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex.py
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py
-    - tests/e2e/online_serving/test_minicpmo_4_5_window.py
     - tests/e2e/online_serving/helpers/minicpmo_window_e2e.py
-    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py
     - tests/e2e/online_serving/test_minicpmo_duplex_recognition_contract.py
     - tests/e2e/online_serving/helpers/minicpmo_duplex_recognition.py
     - examples/online_serving/minicpmo/realtime_duplex_demo.py
@@ -1269,7 +1267,6 @@ source_file_dependencies:
     - vllm_omni/worker/
     - vllm_omni/outputs/
     - tests/helpers/minicpmo_4_5.py
-    - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
     - tests/worker/
 
   tts_chatterbox_function:
