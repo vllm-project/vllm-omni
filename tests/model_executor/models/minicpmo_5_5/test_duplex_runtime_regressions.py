@@ -497,3 +497,208 @@ def test_custom_voice_handoff_does_not_retain_clips_in_process_caches() -> None:
             sip._NATIVE_REF_AUDIO_PACK_CACHE.clear()
         with sip._REF_AUDIO_UNPACK_CACHE_LOCK:
             sip._REF_AUDIO_UNPACK_CACHE.clear()
+
+
+def test_omni_model_state_run_preprocess_skips_duplicate_get_inputs_embeds() -> None:
+    """Matching mm_refresh must mark embeds_refreshed without calling get_inputs_embeds twice."""
+    from types import SimpleNamespace
+
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+
+    static_embeds = torch.zeros((4, 8), dtype=torch.float32)
+    input_ids = torch.tensor([11, 12, 0, 0], dtype=torch.long)
+    seen_infos: list[dict[str, object]] = []
+
+    def _preprocess(input_ids, input_embeds, **info):
+        seen_infos.append(dict(info))
+        return input_ids, input_embeds, {}
+
+    encoder_calls = 0
+
+    def _get_inputs_embeds(ids, mm_embeds, mask):
+        nonlocal encoder_calls
+        encoder_calls += 1
+        return static_embeds
+
+    state = OmniModelState.__new__(OmniModelState)
+    state.has_preprocess = True
+    state.preprocess_keeps_mm_inputs = True
+    state.prompt_embeds_state = None
+    state._static_inputs_embeds = static_embeds
+    state._has_mtp = False
+    state._mtp_state = None
+    state._decode_preprocess_is_identity = False
+    state._preprocess_error = None
+    state.encoder_runner = SimpleNamespace(get_inputs_embeds=_get_inputs_embeds)
+    state.model = SimpleNamespace(
+        preprocess=_preprocess,
+        mrv2_reuse_empty_mm_embeddings=True,
+        gpu_resident_buffer_keys=set(),
+    )
+    state.intermediate_buffer = SimpleNamespace(buffers=[{"req_id": "req-0"}], update=lambda *a, **k: None)
+    state._stage_batched_preprocess_inputs = lambda req_indices, device: None
+
+    # Decode step: embeds_refreshed propagates without invoking get_inputs_embeds again.
+    decode_batch = SimpleNamespace(
+        input_ids=input_ids,
+        num_tokens=1,
+        num_reqs=1,
+        idx_mapping_np=np.array([0], dtype=np.int32),
+        query_start_loc_np=np.array([0, 1], dtype=np.int32),
+        num_scheduled_tokens=np.array([1], dtype=np.int32),
+        num_computed_tokens_np=np.array([4], dtype=np.int32),
+    )
+    decode_req_states = SimpleNamespace(
+        prompt_len=np.array([4], dtype=np.int32),
+        num_computed_tokens_np=np.array([4], dtype=np.int32),
+    )
+    state._mm_inputs_embeds_refreshed_key = (decode_batch, input_ids, 1, static_embeds)
+    state.run_preprocess(
+        decode_batch,
+        {"input_ids": input_ids, "inputs_embeds": static_embeds[:1]},
+        req_states=decode_req_states,
+    )
+    assert encoder_calls == 0
+    assert len(seen_infos) == 1
+    assert seen_infos[0].get("_omni_embeds_refreshed") is True
+
+    # Prefill step: also avoids a duplicate get_inputs_embeds call.
+    seen_infos.clear()
+    prefill_batch = SimpleNamespace(
+        input_ids=input_ids,
+        num_tokens=2,
+        num_reqs=1,
+        idx_mapping_np=np.array([0], dtype=np.int32),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        num_scheduled_tokens=np.array([2], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+    )
+    prefill_req_states = SimpleNamespace(
+        prompt_len=np.array([4], dtype=np.int32),
+        num_computed_tokens_np=np.array([0], dtype=np.int32),
+    )
+    state._mm_inputs_embeds_refreshed_key = (prefill_batch, input_ids, 2, static_embeds)
+    state.run_preprocess(
+        prefill_batch,
+        {"input_ids": input_ids, "inputs_embeds": static_embeds[:2]},
+        req_states=prefill_req_states,
+    )
+    assert encoder_calls == 0
+    assert len(seen_infos) == 1
+    assert "_omni_embeds_refreshed" not in seen_infos[0]
+
+
+def test_stage0_vision_graphs_auxiliary_lifecycle_and_oom_cleanup() -> None:
+    """Vision graphs must wire through auxiliary graph hooks and clear partial buckets on failure."""
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.thinker import (
+        MiniCPMO55OmniForConditionalGeneration,
+        _DuplexVisionStaticGraphCache,
+    )
+
+    assert not hasattr(MiniCPMO55OmniForConditionalGeneration, "capture_duplex_graphs")
+    assert callable(getattr(MiniCPMO55OmniForConditionalGeneration, "capture_auxiliary_graphs", None))
+    assert callable(getattr(MiniCPMO55OmniForConditionalGeneration, "release_auxiliary_graphs", None))
+
+    reset_calls: list[str] = []
+    sync_calls: list[int] = []
+
+    class _FakeGraph:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def reset(self) -> None:
+            reset_calls.append(self.name)
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            sync_calls.append(1)
+
+    cache = _DuplexVisionStaticGraphCache()
+    cache._streams[0] = _FakeStream()  # type: ignore[assignment]
+    cache._pools[0] = object()
+    cache._graphs[("k1",)] = (_FakeGraph("g1"), None, None, None, None, None)
+    cache._sealed = True
+
+    model = MiniCPMO55OmniForConditionalGeneration.__new__(MiniCPMO55OmniForConditionalGeneration)
+    model.thinker = SimpleNamespace(
+        _duplex_vision_graph_cache=cache,
+        _duplex_vision_graph_modules=("m",),
+    )
+
+    model.release_auxiliary_graphs()
+    assert reset_calls == ["g1"]
+    assert sync_calls == [1]
+    assert cache._graphs == {}
+    assert cache._pools == {}
+    assert cache._sealed is False
+    assert model.thinker._duplex_vision_graph_modules == ()
+
+    # Partial capture before OOM must reset/clear partial buckets before sealing.
+    reset_calls.clear()
+    cache._pools[0] = object()
+
+    def _oom_precapture(*args, **kwargs):
+        cache._graphs[("partial",)] = (_FakeGraph("partial"), None, None, None, None, None)
+        raise RuntimeError("CUDA out of memory")
+
+    cache.precapture = _oom_precapture  # type: ignore[method-assign]
+    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"))
+    model.config = SimpleNamespace(
+        duplex_vision_encoder_cuda_graph=True,
+        vision_config=SimpleNamespace(patch_size=14),
+    )
+    model.quant_config = None
+    fake_weight = SimpleNamespace(device=torch.device("cuda", 0), dtype=torch.bfloat16)
+    model.thinker = SimpleNamespace(
+        _duplex_vision_graph_cache=cache,
+        _enforce_eager=False,
+        _duplex_max_sessions=4,
+        _encode_uniform_vision_tensors=lambda *a, **k: None,
+        vpm=SimpleNamespace(embeddings=SimpleNamespace(patch_embedding=SimpleNamespace(weight=fake_weight))),
+        vit_merger=None,
+        merger=None,
+    )
+
+    model._capture_duplex_vision_graphs()
+    assert reset_calls == ["partial"]
+    assert cache._graphs == {}
+    assert cache._pools == {}
+    assert cache._sealed is True
+
+
+def test_base64_utils_validate_fast_fails_without_stdlib_fallback(monkeypatch) -> None:
+    """When validate=True and pybase64 rejects ASCII input, do not re-scan with stdlib base64."""
+    import base64
+    import binascii
+    from types import SimpleNamespace
+
+    from vllm_omni.utils import base64_utils
+
+    stdlib_calls: list[tuple[str, bool]] = []
+    orig_b64decode = base64.b64decode
+
+    def _counting_stdlib(data: str, *, validate: bool = False) -> bytes:
+        stdlib_calls.append((data, validate))
+        return orig_b64decode(data, validate=validate)
+
+    def _fake_pybase64_decode(data: str, *, validate: bool = False) -> bytes:
+        assert validate is True
+        if data == "AAAA":
+            return b"\x00\x00\x00"
+        raise binascii.Error("invalid base64")
+
+    monkeypatch.setattr(base64_utils, "pybase64", SimpleNamespace(b64decode=_fake_pybase64_decode))
+    monkeypatch.setattr(base64_utils.base64, "b64decode", _counting_stdlib)
+
+    assert base64_utils.b64decode("AAAA", validate=True) == b"\x00\x00\x00"
+    assert stdlib_calls == []
+
+    with pytest.raises(binascii.Error):
+        base64_utils.b64decode("not!valid", validate=True)
+    assert stdlib_calls == []
+
+    # Non-validating decode still falls back to stdlib for whitespace/permissive inputs.
+    assert base64_utils.b64decode("AA\nAA", validate=False) == b"\x00\x00\x00"
+    assert stdlib_calls == [("AA\nAA", False)]

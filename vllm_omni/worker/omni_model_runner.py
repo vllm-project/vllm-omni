@@ -746,12 +746,6 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             # Model-owned graphs must be recorded during the real capture.
             return result
 
-        capture_duplex = getattr(self.model, "capture_duplex_graphs", None)
-        if callable(capture_duplex):
-            free_before = torch.accelerator.get_memory_info(self.device)[0] if self.device.type == "cuda" else 0
-            capture_duplex()
-            if self.device.type == "cuda":
-                result += max(0, free_before - torch.accelerator.get_memory_info(self.device)[0])
         capture_first_frame = getattr(self.model, "capture_first_frame_graphs", None)
         if callable(capture_first_frame):
             capture_first_frame()

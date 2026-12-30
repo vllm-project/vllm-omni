@@ -873,8 +873,7 @@ class OmniModelState(DefaultModelState):
                 and embeds.data_ptr() == static.data_ptr()
                 and input_ids.data_ptr() == ids.data_ptr()
             ):
-                mask = torch.zeros(count, dtype=torch.bool, device="cpu")
-                embeds_refreshed = self.encoder_runner.get_inputs_embeds(input_ids[:count], [], mask) is static
+                embeds_refreshed = True
 
         gpu_keys: set[str] = getattr(self.model, "gpu_resident_buffer_keys", set())
         decode_mtp_rows: list[tuple[int, int]] = []

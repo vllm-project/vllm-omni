@@ -166,7 +166,12 @@ class _DuplexVisionStaticGraphCache:
         with self._lock:
             for stream in self._streams.values():
                 stream.synchronize()
+            for entry in self._graphs.values():
+                reset = getattr(entry[0], "reset", None)
+                if callable(reset):
+                    reset()
             self._graphs.clear()
+            self._pools.clear()
             self._sealed = False
 
     def seal(self) -> None:
@@ -786,6 +791,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if weight.dtype == torch.bfloat16:
                 self._warmup_duplex_vision_triton_resizer(weight.device, grids, patch_size)
         except (RuntimeError, ValueError, TypeError, NotImplementedError):
+            cache.clear()
             cache.seal()
             logger.warning("MiniCPM-o 5.5 Stage 0 vision precapture skipped, using uniform eager", exc_info=True)
 
@@ -857,9 +863,18 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         if cache is not None and hasattr(cache, "clear"):
             cache.clear()
 
-    def capture_duplex_graphs(self) -> None:
-        """Capture Stage-0 duplex vision CUDA graphs after weight processing completes."""
+    def capture_auxiliary_graphs(self) -> None:
+        """Capture Stage-0 auxiliary vision graphs (budgeted before KV allocation)."""
+        super().capture_auxiliary_graphs()
         self._capture_duplex_vision_graphs()
+
+    def release_auxiliary_graphs(self) -> None:
+        """Release Stage-0 vision CUDA graphs so KV profiling reclaims their pool."""
+        cache = getattr(self.thinker, "_duplex_vision_graph_cache", None)
+        if cache is not None and hasattr(cache, "clear"):
+            cache.clear()
+        if getattr(self, "thinker", None) is not None:
+            self.thinker._duplex_vision_graph_modules = ()
 
     def post_compile_warmup(self) -> None:
         """Warm GPU fbank and Stage-0 pinned host rings after KV allocation and capture."""
