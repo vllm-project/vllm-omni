@@ -700,8 +700,15 @@ def test_base64_utils_validate_fast_fails_without_stdlib_fallback(monkeypatch) -
         base64_utils.b64decode("not!valid", validate=True)
     assert stdlib_calls == []
 
-    # Noncanonical '=' padding delegates to stdlib even under validate=True.
-    assert base64_utils.b64decode("AAAAAAAAAAAAAAAA=", validate=True) == b"\x00" * 12
+    # Noncanonical '=' padding delegates to stdlib even under validate=True
+    # (matching the host Python version's strict-mode behavior).
+    try:
+        expected_pad = orig_b64decode("AAAAAAAAAAAAAAAA=", validate=True)
+    except ValueError:
+        with pytest.raises(binascii.Error):
+            base64_utils.b64decode("AAAAAAAAAAAAAAAA=", validate=True)
+    else:
+        assert base64_utils.b64decode("AAAAAAAAAAAAAAAA=", validate=True) == expected_pad
     assert stdlib_calls == [("AAAAAAAAAAAAAAAA=", True)]
 
     # Non-validating decode still falls back to stdlib for whitespace/permissive inputs.

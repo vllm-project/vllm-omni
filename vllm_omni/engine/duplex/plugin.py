@@ -1393,6 +1393,7 @@ class DuplexModelPlugin(ABC):
             "type": "function_call_output",
             "call_id": origin.call_id,
             "output": abandoned_tool_call_notice(abandonment.reason),
+            "response_id": origin.response_id,
         }
         if origin.name is not None:
             item["name"] = origin.name

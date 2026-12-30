@@ -285,6 +285,11 @@ class OmniServeCommand(CLISubcommand):
         api_server_count = getattr(args, "api_server_count", None)
         if api_server_count is not None and api_server_count < 1 and not args.headless:
             raise ValueError("--api-server-count must be >= 1 unless --headless is set")
+        if getattr(args, "duplex_capacity_routing", False):
+            if (api_server_count or 1) < 2 or os.name != "posix":
+                raise ValueError("--duplex-capacity-routing requires multiple local API workers on Unix")
+            if getattr(args, "duplex_engine_backend_as_process", False):
+                raise ValueError("--duplex-capacity-routing requires the in-process duplex engine")
         if args.headless and api_server_count is not None and api_server_count > 0:
             raise ValueError("--api-server-count cannot be used with --headless")
         if api_server_count is not None and api_server_count > 1:
@@ -507,6 +512,11 @@ class OmniServeCommand(CLISubcommand):
             "--duplex-collect-stats",
             action="store_true",
             help="Collect duplex session statistics and per-turn stage work. Unavailable in distributed stage mode.",
+        )
+        omni_config_group.add_argument(
+            "--duplex-capacity-routing",
+            action="store_true",
+            help="Route new duplex sessions to local API workers using their recent admission capacity.",
         )
         omni_config_group.add_argument(
             "--duplex-engine-backend-as-process",
