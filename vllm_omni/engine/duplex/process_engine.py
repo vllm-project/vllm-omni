@@ -556,11 +556,16 @@ class ProcessDuplexEngineClient:
         *,
         output_buffer: DuplexOutputBuffer,
         timeout: float | None = 60,
+        wait_for_closing_slot: bool = True,
     ) -> DuplexControlResultMessage:
         """Register local output delivery before asking the worker to open a session."""
         self._buffers[session_id] = output_buffer
         try:
-            return await self._rpc("open_session_async", (session_id, config), {"timeout": timeout})
+            return await self._rpc(
+                "open_session_async",
+                (session_id, config),
+                {"timeout": timeout, "wait_for_closing_slot": wait_for_closing_slot},
+            )
         except BaseException:
             self._buffers.pop(session_id, None)
             self._invalidated.pop(session_id, None)
