@@ -25,15 +25,22 @@ vllm-omni serve OpenMOSS-Team/MOSS-TTS-Nano --omni --port 8123
 It is voice-cloned: the inline request below requires `ref_audio`, which must be an HTTP(S) URL, a
 `file://` URI under `--allowed-local-media-path`, or a base64 data URL.
 
+The examples send the JSON body over stdin rather than as a command-line argument, because a
+base64-encoded 10-30 s clip can exceed Linux's per-argument size limit.
+
 ```bash
 # data URL, so no extra flags are needed; supply your own 10-30 s reference clip
 REF=$(base64 -w0 reference.wav)
 curl -X POST http://localhost:8123/v1/audio/speech \
   -H "Content-Type: application/json" \
-  -d "{\"model\": \"OpenMOSS-Team/MOSS-TTS-Nano\",
-       \"input\": \"Hello from a small consumer GPU.\",
-       \"ref_audio\": \"data:audio/wav;base64,${REF}\",
-       \"response_format\": \"wav\"}" --output reply.wav
+  --data-binary @- --output reply.wav <<EOF
+{
+  "model": "OpenMOSS-Team/MOSS-TTS-Nano",
+  "input": "Hello from a small consumer GPU.",
+  "ref_audio": "data:audio/wav;base64,${REF}",
+  "response_format": "wav"
+}
+EOF
 ```
 
 The shipped deploy config `vllm_omni/deploy/moss_tts_nano.yaml` pins `max_num_seqs: 1`,
@@ -53,13 +60,19 @@ vllm serve Qwen/Qwen3-ASR-0.6B --served-model-name qwen3-asr --port 8100 \
 ```
 
 ```bash
+AUDIO=$(base64 -w0 clip.wav)
 curl -X POST http://localhost:8100/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model": "qwen3-asr",
-       "messages": [{"role": "user", "content": [
-         {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,'"$(base64 -w0 clip.wav)"'"}},
-         {"type": "text", "text": "Transcribe the audio."}]}],
-       "max_tokens": 256, "temperature": 0}'
+  --data-binary @- <<EOF
+{
+  "model": "qwen3-asr",
+  "messages": [{"role": "user", "content": [
+    {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,${AUDIO}"}},
+    {"type": "text", "text": "Transcribe the audio."}]}],
+  "max_tokens": 256,
+  "temperature": 0
+}
+EOF
 ```
 
 The reply may prefix a detected language and insert `<asr_text>` before the transcript. Strip the
