@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_omni.utils import minicpmo5_5_compat as compat
+from vllm_omni.model_executor.models.minicpmo_5_5 import vllm_compat as compat
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
