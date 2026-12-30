@@ -2388,18 +2388,26 @@ class MiniCPMO45Stage0DuplexRuntime:
         embedding dtype before they enter the sequence, so the vision tower's
         own dtype must not leak into the concatenated unit.
         """
-        embedder = self._token_embedder()
+        try:
+            embedder = self._token_embedder()
+        except AttributeError:
+            return None
         weight = getattr(embedder, "weight", None)
         dtype = getattr(weight, "dtype", None)
         if dtype is not None:
             return dtype
-        return getattr(next(self.thinker.parameters()), "dtype", None)
+        thinker = getattr(self, "thinker", None)
+        if thinker is None:
+            return None
+        param = next(thinker.parameters(), None)
+        return getattr(param, "dtype", None)
 
     def _token_embedder(self) -> Callable[[torch.Tensor], torch.Tensor]:
-        nested_embed = getattr(getattr(getattr(self.thinker, "llm", None), "model", None), "embed_tokens", None)
+        thinker = getattr(self, "thinker", None)
+        nested_embed = getattr(getattr(getattr(thinker, "llm", None), "model", None), "embed_tokens", None)
         if callable(nested_embed):
             return nested_embed
-        for target in (self.thinker, self.stage_model):
+        for target in (thinker, getattr(self, "stage_model", None)):
             embedder = getattr(target, "get_input_embeddings", None)
             if callable(embedder):
                 try:

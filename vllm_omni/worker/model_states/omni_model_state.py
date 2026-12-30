@@ -808,7 +808,7 @@ class OmniModelState(DefaultModelState):
         if (
             self._has_mtp
             or self._decode_preprocess_is_identity
-            or not bool(getattr(self.model, "mrv2_preprocess_overwrites_embeds", False))
+            or getattr(self.model, "mrv2_preprocess_overwrites_embeds", False) is not True
             or input_batch.num_reqs <= 0
         ):
             return False

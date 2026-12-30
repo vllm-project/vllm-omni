@@ -1418,9 +1418,9 @@ def test_cuda_kstep_bank_migrates_rows_without_host_refresh(monkeypatch):
     refreshes = []
     gather = bank.gather
 
-    def tracked_gather(workspace, slots, refresh):
+    def tracked_gather(workspace, slots, refresh, **kwargs):
         refreshes.extend(refresh)
-        return gather(workspace, slots, refresh)
+        return gather(workspace, slots, refresh, **kwargs)
 
     monkeypatch.setattr(bank, "gather", tracked_gather)
     assert prepare(("b", "a")) is workspace

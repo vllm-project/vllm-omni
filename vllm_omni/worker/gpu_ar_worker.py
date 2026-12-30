@@ -195,7 +195,7 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         warm_up_triton_attention_prefill(self)
         register_top_k_top_p_warmup(self)
         result = super().compile_or_warm_up_model()
-        post_warmup = getattr(getattr(self.model_runner, "model", None), "post_compile_warmup", None)
+        post_warmup = getattr(getattr(getattr(self, "model_runner", None), "model", None), "post_compile_warmup", None)
         if callable(post_warmup):
             post_warmup()
         return result

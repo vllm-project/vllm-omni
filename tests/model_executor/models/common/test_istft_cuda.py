@@ -184,6 +184,7 @@ def test_mimo_istft_sync_free_and_cudagraph_on_cuda(padding: str) -> None:
     torch.testing.assert_close(captured, ref_b, atol=1e-6, rtol=1e-5)
 
 
+@pytest.mark.skipif(torch.version.hip is not None, reason="ROCm rocFFT requires eager warmup before graph capture")
 def test_mimo_cold_cudagraph_capture_does_not_poison_eager_cache_on_cuda() -> None:
     from vllm_omni.model_executor.models.mimo_audio.modeling_audio_tokenizer import ISTFT
 

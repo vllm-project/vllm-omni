@@ -487,7 +487,10 @@ def _preprocess_duplex_append(
         return _passthrough_preprocess(model, input_ids, input_embeds, {"duplex": update_result})
     req_input_ids, req_embeds = sliced
     if getattr(model, "_emits_downstream_latent", True):
-        if getattr(model, "_colocated_npu_duplex", False) or getattr(model, "_pack_duplex_prompt_ids", False):
+        if (
+            getattr(model, "_colocated_npu_duplex", False) is True
+            or getattr(model, "_pack_duplex_prompt_ids", False) is True
+        ):
             packed_prompt = _pack_virtual_padded_prompt_ids(prompt)
             if packed_prompt is not None:
                 update_result["duplex_prompt_token_ids"] = packed_prompt

@@ -168,7 +168,12 @@ class TestDeployTopology:
     def test_cuda_attention_backends_are_stage_scoped(self, filename: str, platform: str) -> None:
         deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / filename), platform=platform)
         stages = {stage.stage_id: stage for stage in deploy.stages}
-        assert stages[0].attention_backend == ("TRITON_ATTN" if platform == "cuda" else None)
+        stage0_backend = (
+            ("FLASH_ATTN" if filename == "minicpmo_4_5_duplex_c8.yaml" else "TRITON_ATTN")
+            if platform == "cuda"
+            else None
+        )
+        assert stages[0].attention_backend == stage0_backend
         cuda_flash_talker_profiles = {
             "minicpmo_4_5.yaml",
             "minicpmo_4_5_3gpu_stage1_replicas.yaml",
@@ -177,6 +182,8 @@ class TestDeployTopology:
             "minicpmo_4_5_2device_turn.yaml",
             "minicpmo_4_5_3gpu.yaml",
             "minicpmo_4_5_turn.yaml",
+            "minicpmo_4_5_duplex_c8.yaml",
+            "minicpmo_4_5_duplex_c64.yaml",
             "minicpmo_4_5_duplex_h200.yaml",
             "minicpmo_4_5_live.yaml",
         }

@@ -206,12 +206,13 @@ def test_cfm_only_fp16_preserves_encoder_precision_and_returns_half_caches():
 @pytest.mark.skipif("cuda" not in _DEVICES, reason="requires CUDA")
 @pytest.mark.parametrize("precision_flag", ["cfm_float16", "token2wav_float16"])
 @pytest.mark.parametrize("tf32_source", ["extra", "env"])
-@_stage_matmul_policy("off")
 def test_tf32_disabled_fp16_default_initializes_fused_body(tmp_path, monkeypatch, caplog, precision_flag, tf32_source):
     from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import _config, _FakeToken2Wav
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import token2wav
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
 
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     monkeypatch.delenv("MINICPMO_CODE2WAV_TF32", raising=False)
     config = _config()
     config.model_config.model = str(tmp_path)
