@@ -93,6 +93,7 @@ class OmniPlatformEnum(Enum):
     XPU = "xpu"
     MUSA = "musa"
     OOT = "oot"
+    CPU = "cpu"
     UNSPECIFIED = "unspecified"
 
 
