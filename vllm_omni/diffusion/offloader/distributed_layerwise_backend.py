@@ -289,6 +289,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         chunk_size_bytes: int = 64 * 1024 * 1024,
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
         pack_rank_local_bf16: bool = False,
+        runtime_lease_storage: bool = False,
+        release_source_pages: Callable[[torch.Tensor], None] | None = None,
     ):
         assert isinstance(next_block, nn.Module), "transformer block must be type `torch.nn.Module`"
         if type(dp_size) is not int or dp_size < 1:
@@ -329,6 +331,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # Group-first pre_forward must also wait for its previous hook's weights
         # before starting compute or prefetching into the shared buffers.
         self._chunk_reuse_events: list[Any | None] = [None, None]
+        self.runtime_lease_storage = runtime_lease_storage
+        self.release_source_pages = release_source_pages
 
         self.copy_stream = copy_stream or current_omni_platform.Stream()
         self.comm_stream = comm_stream or current_omni_platform.Stream()
@@ -436,6 +440,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 self.rank,
                 self.pin_memory,
                 self.tensor_transforms,
+                self.runtime_lease_storage,
+                self.release_source_pages,
                 unpinned_bf16=self.pack_rank_local_bf16,
             )
             if self.pack_rank_local_bf16 and torch.bfloat16 in self.cpu_shards:
@@ -617,6 +623,11 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             return tensor.pin_memory() if self.pin_memory else tensor
 
         cpu_shards = pack_local_shard(specs, manifest, allocator=_alloc)
+        if self.release_source_pages is not None:
+            # The local shard now owns this rank's bytes; drop the block's
+            # mapped lease pages so warm workers do not keep a full copy.
+            for target in chain(params.values(), bufs.values()):
+                self.release_source_pages(target)
         metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         for dtype_manifest in manifest.dtypes:
             metadata[dtype_manifest.dtype] = [
@@ -639,6 +650,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         rank: int,
         pin_memory: bool,
         tensor_transforms: dict[int, Any] | None = None,
+        runtime_lease_storage: bool = False,
+        release_source_pages: Callable[[torch.Tensor], None] | None = None,
         *,
         unpinned_bf16: bool = False,
     ) -> tuple[dict[torch.dtype, torch.Tensor], dict[torch.dtype, list[dict[str, Any]]]]:
@@ -683,6 +696,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                     dst_end = overlap_end - shard_start
                     shard[dst_start:dst_end].copy_(flat_storage[src_start:src_end])
 
+                if release_source_pages is not None:
+                    release_source_pages(spec.target)
                 current_offset += spec.storage_numel
 
             cpu_shards[dtype] = shard
@@ -1095,6 +1110,8 @@ def apply_distributed_block_hook(
     chunk_size_bytes: int = 64 * 1024 * 1024,
     tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
     pack_rank_local_bf16: bool = False,
+    runtime_lease_storage: bool = False,
+    release_source_pages: Callable[[torch.Tensor], None] | None = None,
 ) -> DistributedLayerwiseOffloadHook:
     """Register a DistributedLayerwiseOffloadHook on *module*."""
     registry = HookRegistry.get_or_create(module)
@@ -1115,6 +1132,8 @@ def apply_distributed_block_hook(
         chunk_size_bytes=chunk_size_bytes,
         tensor_inventory=tensor_inventory,
         pack_rank_local_bf16=pack_rank_local_bf16,
+        runtime_lease_storage=runtime_lease_storage,
+        release_source_pages=release_source_pages,
     )
     registry.register_hook(DistributedLayerwiseOffloadHook._HOOK_NAME, hook)
     return hook
@@ -1159,6 +1178,8 @@ class PinnedResidentLayerGroup:
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
         retain_device_storage: bool = False,
         fused_sources: dict[int, Any] | None = None,
+        runtime_lease_storage: bool = False,
+        release_source_pages: Callable[[torch.Tensor], None] | None = None,
     ) -> None:
         self.device = device
         self.copy_stream = copy_stream
@@ -1191,6 +1212,8 @@ class PinnedResidentLayerGroup:
                     rank=0,
                     pin_memory=pin_memory,
                     tensor_transforms=tensor_transforms,
+                    runtime_lease_storage=runtime_lease_storage,
+                    release_source_pages=release_source_pages,
                 )
                 cpu_sources = {}
             self._states.append(
@@ -1435,9 +1458,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._using_rank_local_mmap = False
         self._using_registered_mmap = False
         self._pack_rank_local_bf16 = False
+        self._using_runtime_lease = False
         self.host_weight_plan = host_weight_plan
         self._host_weight_lease: HostWeightLease | None = None
         self._host_registration: HostRegistration | None = None
+        self._release_runtime_source_pages: Callable[[torch.Tensor], None] | None = None
         self._mmap_transforms_by_tensor_id: dict[int, Any] = {}
         self._mmap_fused_by_tensor_id: dict[int, _FusedMmapSource] = {}
         self._poisoned_reason: str | None = None
@@ -2089,6 +2114,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     chunk_size_bytes=self.config.chunk_size_bytes,
                     tensor_inventory=self._tensor_inventory,
                     pack_rank_local_bf16=self._pack_rank_local_bf16 and component == DIT_COMPONENT,
+                    runtime_lease_storage=self._using_runtime_lease and component == DIT_COMPONENT,
+                    release_source_pages=(self._release_runtime_source_pages if component == DIT_COMPONENT else None),
                 )
             )
             if not rank_local_mmap:
@@ -2361,6 +2388,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # loader.  The transfer protocol is selected independently below.
         host_weight_plan = self.host_weight_plan
         self._using_mmap = host_weight_plan is not None
+        self._using_runtime_lease = False
         # A one-rank AllGather transport is rank-local in practice. Preserve
         # the mmap source as the host master instead of eagerly closing it.
         self._using_rank_local_mmap = self._using_mmap and self._component_transport(DIT_COMPONENT)[1] <= 1
@@ -2376,10 +2404,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 # immutable host tensors.  Treat those tensors as mmap-like
                 # sources; transport setup below selects registered direct
                 # H2D or the bounded two-slot staging fallback.
-                self._using_rank_local_mmap = True
+                self._using_rank_local_mmap = self._component_transport(DIT_COMPONENT)[1] <= 1
+                self._using_runtime_lease = not self._using_rank_local_mmap
+                if self._using_runtime_lease:
+                    self._release_runtime_source_pages = self._host_weight_lease.release_tensor_pages
                 logger.info(
-                    "DLO consuming final-layout Host Weight Runtime lease %s",
+                    "DLO consuming final-layout Host Weight Runtime lease %s via %s",
                     self._host_weight_lease.provenance.resolution_id,
+                    "bounded rank-local staging" if self._using_rank_local_mmap else "sharded AllGather",
                 )
             elif host_weight_plan.backing_kind == "checkpoint_mmap":
                 self._reject_fused_bindings_on_collective_transport(resolved.dits, DIT_COMPONENT, host_weight_plan)
@@ -2520,6 +2552,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 tensor_inventory=self._tensor_inventory,
                 retain_device_storage=resolved.retain_resident_storage,
                 fused_sources=self._mmap_fused_by_tensor_id,
+                runtime_lease_storage=self._using_runtime_lease,
+                release_source_pages=self._release_runtime_source_pages,
             )
         self._guard_dit_weights = resolved.retain_resident_storage or bool(resolved.mmap_cache_bytes)
         if self._resident_blocks or self._guard_dit_weights:
@@ -2531,7 +2565,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         if not self._all_hook_groups:
             self.enabled = bool(self._resident_blocks or self._encoder_modules or self._staged_components)
-            if self._using_mmap and not self.enabled:
+            if self._using_runtime_lease or (self._using_mmap and not self.enabled):
                 self._release_mmap_handles()
             logger.info(
                 "DLO setup phase done: offload resources finalized in %.1fs "
@@ -2650,6 +2684,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             logger.info("Released safetensors mmap file handles")
         lease = self._host_weight_lease
         self._host_weight_lease = None
+        self._release_runtime_source_pages = None
         if lease is not None and not lease.closed:
             lease.close()
             logger.info("Released Host Weight Runtime lease %s", lease.provenance.resolution_id)
@@ -2862,6 +2897,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._using_mmap = False
         self._using_rank_local_mmap = False
         self._using_registered_mmap = False
+        self._using_runtime_lease = False
         self.enabled = False
         logger.info("Distributed layer-wise offloading disabled")
         if release_error is not None:
