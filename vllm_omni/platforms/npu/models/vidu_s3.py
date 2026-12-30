@@ -7,7 +7,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 from collections.abc import Callable, Iterator
 from functools import wraps
 from pathlib import Path
@@ -21,7 +20,6 @@ from vllm.logger import init_logger
 from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.attention.layer import Attention
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
 
@@ -44,74 +42,30 @@ def _is_910b(device: torch.device) -> bool:
     return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
 
 
-def maybe_wrap_laser_attention(attention: Attention, config: OmniDiffusionConfig) -> nn.Module:
-    """Keep backend overrides and multi-device deployments on the shared path."""
+def get_refiner_laser_attention(config: OmniDiffusionConfig) -> Callable[..., Tensor] | None:
+    """Resolve stock MindIE-SD attention for single-device Avatar Mini on Ascend A2."""
     cfg = config.model_config or {}
-    if (
-        attention.role != "vidu_s3.refiner"
-        or cfg.get("enable_refiner_laser_attention") is not True
-        or cfg.get("model_variant") != "avatar-mini"
-        or config.parallel_config.world_size != 1
-        or attention.backend_explicit
-        or attention.backend_pref != "FLASH_ATTN"
-        or config.diffusion_attention_schedule is not None
-        or config.diffusion_kv_cache_dtype not in (None, "auto", "float")
-        or os.getenv("MINDIE_SD_FA_TYPE")
-    ):
-        return attention
+    if cfg.get("model_variant") != "avatar-mini" or config.parallel_config.world_size != 1:
+        return None
+
     from vllm_omni.diffusion.distributed.utils import get_local_device
     from vllm_omni.diffusion.models.vidu_s3.utils import same_device
 
     device = get_local_device()
     if not _is_910b(device):
-        return attention
+        return None
     for name in ("text_encoder_device", "dac_device"):
         target = torch.device(cfg.get(name) or device)
         if target.type != "cpu" and not same_device(target, device):
-            return attention
+            return None
 
     try:
         from mindiesd.layers.flash_attn import attention_forward
     except ImportError:
         logger.warning_once("Vidu LaserAttention requires MindIE-SD. Keeping the default attention backend.")
-        return attention
+        return None
 
-    return _ViduLaserAttention(attention, device, attention_forward)
-
-
-class _ViduLaserAttention(nn.Module):
-    """Adapt unmasked Vidu BSND calls to the stock MindIE-SD BNSD kernel."""
-
-    def __init__(self, attention: Attention, device: torch.device, kernel: Callable[..., Tensor]) -> None:
-        super().__init__()
-        self.fallback = attention
-        self.device = device
-        self.kernel = kernel
-
-    def forward(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        if (
-            q.ndim != 4
-            or q.shape != k.shape
-            or q.shape != v.shape
-            or q.shape[0] != 1
-            or q.shape[1] < 4000
-            or q.shape[2:] != (32, 128)
-            or not (q.dtype == k.dtype == v.dtype == torch.bfloat16)
-            or not (q.device == k.device == v.device == self.device)
-        ):
-            return self.fallback(q, k, v)
-
-        out = self.kernel(
-            q.transpose(1, 2).contiguous(),
-            k.transpose(1, 2).contiguous(),
-            v.transpose(1, 2).contiguous(),
-            head_first=True,
-            scale=128**-0.5,
-            opt_mode="manual",
-            op_type="ascend_laser_attention",
-            layout="BNSD",
-        )
-        return out.transpose(1, 2)
+    return attention_forward
 
 
 _RUNTIME_ENTRYPOINTS = (

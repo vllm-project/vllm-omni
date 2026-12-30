@@ -67,9 +67,9 @@ dense calls when `mindiesd` is absent, while retaining
 `mindiesd.attention_forward` when `mindiesd` is installed.
 
 Vidu S3 Avatar Mini can opt into stock MindIE-SD LaserAttention
-for the refiner on a single Ascend 910B. The model wraps only the
-default FlashAttention layer for eligible unmasked calls. Explicit backend
-selection, attention schedules and KV precision overrides take precedence.
+for the refiner on a single Ascend 910B. The opt-in routes unmasked refiner
+calls directly to MindIE-SD in BNSD layout, leaving shape selection and
+fallback to MindIE-SD. The default path uses the shared attention layer.
 See the [Ascend recipe](../../../recipes/GensPI/Vidu-S3-Ascend.md#optional-laserattention-for-single-device-avatar-mini-on-ascend-a2).
 
 Hub preflight and execution share the same version resolver. FlashAttention 2

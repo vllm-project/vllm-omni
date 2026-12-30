@@ -152,10 +152,11 @@ model_config:
   enable_refiner_laser_attention: true
 ```
 
-This option applies only to batch-one BF16 self-attention with 32 heads,
-head dimension 128 and at least 4,000 tokens. Use the default attention
-configuration and leave `MINDIE_SD_FA_TYPE` unset. Keep conditioning on
-CPU or the same 910B. Other calls keep their normal backend.
+Keep conditioning on CPU or the same 910B. When enabled, the refiner
+passes its unmasked attention calls directly to MindIE-SD in manual mode.
+MindIE-SD handles shape selection and fallback. Leave `MINDIE_SD_FA_TYPE`
+unset to avoid overriding the requested operator. Other stages keep their
+normal attention backend.
 
 ## Avatar Mini VAE on Ascend A2
 
