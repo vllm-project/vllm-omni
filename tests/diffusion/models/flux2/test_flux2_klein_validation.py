@@ -103,7 +103,8 @@ def test_check_inputs_accepts_nonempty_or_default_dimensions(height, width):
 def _load_edit_pipeline(tmp_path, mocker, index, **kwargs):
     from vllm_omni.diffusion.models.flux2_klein import pipeline_flux2_klein as module
 
-    (tmp_path / "model_index.json").write_text(json.dumps(index), encoding="utf-8")
+    if index is not None:
+        (tmp_path / "model_index.json").write_text(json.dumps(index), encoding="utf-8")
     config = mocker.Mock(
         model=str(tmp_path), revision=None, dtype=torch.float32, enable_diffusion_pipeline_profiler=False
     )
@@ -148,6 +149,13 @@ def test_klein_guidance_respects_checkpoint_and_override(tmp_path, mocker, index
     pipe = _load_edit_pipeline(tmp_path, mocker, index, **override)
     pipe._guidance_scale = 3.5
     assert pipe.do_classifier_free_guidance is expect_cfg
+
+
+def test_klein_without_model_index_defaults_to_non_distilled(tmp_path, mocker):
+    pipe = _load_edit_pipeline(tmp_path, mocker, None)
+    pipe._guidance_scale = 3.5
+    assert pipe.is_distilled is False
+    assert pipe.do_classifier_free_guidance
 
 
 @pytest.mark.parametrize(("inpaint", "width"), [(True, 64), (True, 128), (False, 64)])
