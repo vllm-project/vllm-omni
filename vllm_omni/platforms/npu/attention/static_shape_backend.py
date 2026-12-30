@@ -41,8 +41,8 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendAttentionState,
 )
-from vllm_ascend.utils import is_950
 
+from vllm_omni.platforms.npu import is_a5
 from vllm_omni.platforms.npu.attention import static_shape_decode, static_shape_prefill
 
 logger = init_logger(__name__)
@@ -61,9 +61,8 @@ class OmniStaticShapeMetadataBuilder(AscendAttentionMetadataBuilder):
             self.vllm_config.cache_config.block_size,
         )
         spec = getattr(self.vllm_config, "speculative_config", None)
-        self._omni_max_q_len = 1
-        if spec is not None and getattr(spec, "num_speculative_tokens", 0):
-            self._omni_max_q_len = 1 + int(spec.num_speculative_tokens)
+        num_spec = getattr(spec, "num_speculative_tokens", None) if spec is not None else None
+        self._omni_max_q_len = 1 + int(num_spec) if num_spec else 1
         # The runtime bucket is part of the dispatch key: it is only answerable
         # where decode steps run as one FULL graph (FULL / FULL_DECODE_ONLY /
         # FULL_AND_PIECEWISE), because those are the only modes that capture
@@ -184,7 +183,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         # ordinary ACL decode graphs for this platform so their attention
         # parameters are updated for every replay instead of selecting the
         # unsupported fixed-KV path.
-        if self._omni_capacity and is_950():
+        if self._omni_capacity and is_a5():
             logger.info_once(
                 "Ascend 950: fixed-KV TND+pse_shift attention is unavailable; "
                 "using ordinary updatable ACL decode graphs"
@@ -206,9 +205,8 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         # does not already exist cannot be allocated during capture -- it would
         # come out of the graph's private pool.
         spec = getattr(self.vllm_config, "speculative_config", None)
-        max_q_len = 1
-        if spec is not None and getattr(spec, "num_speculative_tokens", 0):
-            max_q_len = 1 + int(spec.num_speculative_tokens)
+        num_spec = getattr(spec, "num_speculative_tokens", None) if spec is not None else None
+        max_q_len = 1 + int(num_spec) if num_spec else 1
         self._omni_q_lens = tuple(range(1, max_q_len + 1))
         if self._omni_capacity:
             # At model load, not during capture: an allocation made while a graph
@@ -252,7 +250,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
             draft_attn_metadatas,
         )
 
-    def _static_shape_applies(self, attn_metadata, block_table, block_size) -> bool:
+    def _static_shape_applies(self, attn_metadata, block_table, block_size, capacity: int) -> bool:
         """Whether this layer can capture a decode step with constant host args."""
         if not self._omni_capacity:
             return False
@@ -270,8 +268,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
             return False
         if _EXTRA_CTX.is_draft_model:
             return False
-        capacity = static_shape_decode.current_capacity()
-        if capacity is None or capacity not in self._omni_buckets:
+        if capacity not in self._omni_buckets:
             return False
         if block_size * block_table.shape[1] < capacity:
             return False
@@ -317,6 +314,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         block_table: torch.Tensor,
         block_size: int,
         num_tokens: int,
+        capacity: int,
     ):
         """Capture one attention layer with no updatable task attached to it.
 
@@ -325,7 +323,6 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         sequence length arrives through ``pse_shift``, a device tensor the
         graph refreshes for itself.
         """
-        capacity = static_shape_decode.current_capacity()
         rows = len(attn_metadata.actual_seq_lengths_q)
         q_len = self._uniform_query_len(attn_metadata) or 1
         pse_all = static_shape_decode.get_pse_buffer(
@@ -424,6 +421,11 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         torch_npu.npu_fused_infer_attention_score.out(workspace=workspace, out=[output, lse], **fia_kwargs)
         return output.view(bucket, self.num_heads, self.head_size), bucket
 
+    @property
+    def supports_tnd_pse_shift(self) -> bool:
+        """Whether this layer supports paged TND FIA with a ``pse_shift`` bias."""
+        return bool(self._omni_capacity) and not self.use_bnsd_kv_cache
+
     def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
         if getattr(attn_metadata, "talker_prefill_exact", False):
             hidden, _ = self._static_shape_prefill_fia(
@@ -433,6 +435,10 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         fused = getattr(attn_metadata, "talker_fused_frame", None)
         if fused is None:
             return super().forward_impl(query, key, value, kv_cache, attn_metadata, output)
+        if not self.supports_tnd_pse_shift:
+            raise RuntimeError(
+                "talker_fused_frame requires static paged TND+pse_shift attention support on this device"
+            )
         bias, lse, capacity = fused
         rows = int(query.shape[0])
         key, value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata, kv_cache)
@@ -465,9 +471,9 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
     def full_graph_fia(self, query, key, value, attn_metadata, output, layer=None):
         if getattr(attn_metadata, "static_shape_prefill_bucket", None) is not None:
             return self._static_shape_prefill_fia(query, key, value, attn_metadata, output)
-        if self._omni_capacity:
+        if self._omni_capacity and (capacity := static_shape_decode.current_capacity()) is not None:
             fixed_key, fixed_value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata)
-            if self._static_shape_applies(attn_metadata, block_table, block_size):
+            if self._static_shape_applies(attn_metadata, block_table, block_size, capacity):
                 return self._static_shape_graph_fia(
                     query,
                     fixed_key,
@@ -477,6 +483,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
                     block_table,
                     block_size,
                     attn_metadata.actual_seq_lengths_q[-1],
+                    capacity,
                 )
         # `_get_fia_params` only reshapes cache views, so recomputing it in the
         # base implementation costs nothing beyond two `view` calls, and only on
