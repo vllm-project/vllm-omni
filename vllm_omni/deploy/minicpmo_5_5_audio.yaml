@@ -1,0 +1,119 @@
+pipeline: minicpmo_5_5_audio
+async_chunk: true
+session_mode: duplex
+duplex_session:
+  max_sessions: 8
+  max_pending_output_bytes_per_session: 8388608
+trust_remote_code: true
+enable_prefix_caching: false
+dtype: bfloat16
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      connector_get_sleep_s: 0.01
+      connector_get_max_wait_first_chunk: 3000
+      connector_get_max_wait: 300
+      codec_first_chunk_frames: 13
+      codec_chunk_frames: 25
+
+stages:
+  - stage_id: 0
+    max_num_seqs: ${duplex_session.max_sessions}
+    max_model_len: 98304
+    enable_flashinfer_autotune: false
+    max_num_batched_tokens: 8192
+    gpu_memory_utilization: 0.67
+    enforce_eager: true
+    compilation_config:
+      custom_ops:
+        - all
+    async_scheduling: false
+    mamba_ssm_cache_dtype: float32
+    tensor_parallel_size: 2
+    mm_encoder_tp_mode: data
+    attention_config:
+      flash_attn_version: 2
+    devices: "0,1"
+    limit_mm_per_prompt:
+      image: 1
+      audio: 1
+    default_sampling_params:
+      temperature: 0.7
+      top_p: 0.8
+      top_k: 100
+      max_tokens: 20
+      repetition_penalty: 1.05
+      detokenize: true
+
+  - stage_id: 1
+    hf_overrides: &talker_rope
+      rope_parameters:
+        rope_type: default
+      text_config:
+        rope_parameters:
+          mrope_section: null
+    max_num_seqs: ${duplex_session.max_sessions}
+    gpu_memory_utilization: 0.15
+    enforce_eager: true
+    max_num_batched_tokens: 8192
+    max_model_len: 4096
+    devices: "0"
+    output_connectors:
+      to_stage_2: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.8
+      top_p: 1.0
+      top_k: -1
+      repetition_penalty: 1.05
+      min_tokens: 0
+      max_tokens: 4096
+      seed: 42
+      detokenize: false
+
+  - stage_id: 2
+    additional_config:
+      tts_silence_prefix: true
+      tts_first_flush_min: 8
+      tts_cache_setup: true
+    max_num_seqs: ${duplex_session.max_sessions}
+    gpu_memory_utilization: 0.18
+    enforce_eager: true
+    enable_chunked_prefill: false
+    max_num_batched_tokens: 65536
+    max_model_len: 65536
+    devices: "1"
+    input_connectors:
+      from_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      detokenize: true
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 1
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 12
+          prompt_lookup_min: 1
+          prompt_lookup_max: 1
+        async_scheduling: false
+        default_sampling_params:
+          stop_token_ids: [1]
+        attention_backend: FLASH_ATTN
+        max_logprobs: 0
+        kv_cache_memory_bytes: 4294967296
+        enforce_eager: false
+        compilation_config:
+          mode: 0
+          cudagraph_mode: FULL_DECODE_ONLY
+        hf_overrides:
+          <<: *talker_rope
+          duplex_talker_nonterminal_graph: true
+          duplex_talker_unit_graph: false
+          duplex_talker_backbone_graph: true
