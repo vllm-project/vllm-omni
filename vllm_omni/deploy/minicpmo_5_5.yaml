@@ -213,7 +213,7 @@ modes:
       - <<: *thinker
         max_num_seqs: 64
         max_model_len: 4096
-        gpu_memory_utilization: 0.65
+        gpu_memory_utilization: 0.93
         hf_overrides:
           text_config:
             architectures: [Qwen3_5MoeForCausalLM]
@@ -244,7 +244,7 @@ modes:
               mrope_section: null
         max_num_seqs: 64
         gpu_memory_utilization: 0.15
-        devices: '0'
+        devices: '1'
         default_sampling_params:
           temperature: 0.65
           top_p: 1.0
