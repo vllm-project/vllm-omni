@@ -1119,16 +1119,36 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     lora_request=lora_request,
                 )
 
-                generator = self.engine_client.generate(
-                    prompt=engine_prompt,
-                    request_id=request_id,
-                    sampling_params_list=sampling_params_list,
-                    output_modalities=output_modalities,
-                    arrival_time=request_timestamp,
-                    lora_request=lora_request,
-                    entry_stage_id=entry_stage_id,
-                    watermarking=request.watermarking,
+                def _start_generate(
+                    prompt_arg: Any,
+                    sp_list_arg: list[Any],
+                ) -> AsyncGenerator[RequestOutput, None]:
+                    return self.engine_client.generate(
+                        prompt=prompt_arg,
+                        request_id=request_id,
+                        sampling_params_list=sp_list_arg,
+                        output_modalities=output_modalities,
+                        arrival_time=request_timestamp,
+                        lora_request=lora_request,
+                        entry_stage_id=entry_stage_id,
+                        watermarking=request.watermarking,
+                    )
+
+                from vllm_omni.model_executor.models.minicpmo_5_5.turn_verify import (
+                    maybe_create_turn_greedy_verify_generator,
                 )
+
+                generator = maybe_create_turn_greedy_verify_generator(
+                    engine_client=self.engine_client,
+                    request=request,
+                    tokenizer=tokenizer,
+                    engine_prompt=engine_prompt,
+                    sampling_params_list=sampling_params_list,
+                    entry_stage_id=entry_stage_id,
+                    generate_fn=_start_generate,
+                )
+                if generator is None:
+                    generator = _start_generate(engine_prompt, sampling_params_list)
 
                 generators.append(generator)
         except ValueError as e:

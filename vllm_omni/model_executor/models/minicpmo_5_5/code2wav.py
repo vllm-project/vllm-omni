@@ -298,7 +298,18 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
             if max_graphs > 0:
                 from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
 
-                enable_causal_flow_graphs(self.backend.decoder, max_graphs)
+                hift_fp16 = read_bool_flag(options, "tts_hift_fp16", False)
+                if hift_fp16:
+                    enable_causal_flow_graphs(self.backend.decoder, max_graphs, hift_fp16=True)
+                else:
+                    enable_causal_flow_graphs(self.backend.decoder, max_graphs)
+                reference = Path(self.model_path) / "assets" / "ref_audio_en.wav"
+                if reference.is_file():
+                    with set_default_torch_dtype(torch.float32):
+                        self.backend._warmup(
+                            str(reference),
+                            variable_chunks=options.get("tts_warmup_variable_chunks", False),
+                        )
 
     def _synthesize(self, items: list[_WorkItem], outputs: list[torch.Tensor]) -> dict[str, _RequestState | None]:
         if self._batched_turn:

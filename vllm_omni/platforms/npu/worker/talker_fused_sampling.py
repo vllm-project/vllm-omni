@@ -178,6 +178,30 @@ def make_device_sampler(eos, temp, k, p, penalty, device, cap=128):
     pos, neg = exact_penalty_tables(penalty)
     ratio = torch.from_numpy(np.concatenate((pos, neg), axis=1)).to(device).flatten()
 
+    if k <= 0 and p == 1.0:
+
+        def sample_full_vocab(logits, history, masked, uniform):
+            rows, vocab = logits.shape
+            blocks = triton.cdiv(vocab, 512)
+            scores = torch.empty_like(logits)
+            abnormal = torch.empty((rows, blocks), dtype=torch.bool, device=logits.device)
+            prepare_scores[(rows, blocks)](
+                logits, history, masked, ratio, scores, abnormal, vocab, 512, temp_reciprocal, eos
+            )
+            probs = torch.softmax(scores, dim=-1)
+            cdf = probs.cumsum(dim=-1)
+            chosen = (cdf <= uniform[:, None]).sum(dim=-1).clamp(max=vocab - 1)
+            cdf_hi = cdf.gather(1, chosen[:, None])[:, 0]
+            cdf_lo = torch.where(
+                chosen > 0,
+                cdf.gather(1, (chosen - 1).clamp(min=0)[:, None])[:, 0],
+                torch.zeros_like(cdf_hi),
+            )
+            close = ((cdf_hi - uniform).abs() <= 2e-6) | ((uniform - cdf_lo).abs() <= 2e-6)
+            return chosen, close | abnormal.any(dim=-1)
+
+        return sample_full_vocab
+
     def sample(logits, history, masked, uniform):
         rows, vocab = logits.shape
         blocks = triton.cdiv(vocab, 512)

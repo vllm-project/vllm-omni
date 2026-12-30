@@ -56,21 +56,26 @@ def test_non_talker_stage_postprocess_delegates_to_super(monkeypatch):
 
 def test_armed_stage_routes_through_make_omni_output():
     # An armed talker stage with a non-OmniOutput payload gathers the
-    # intermediate buffer and calls make_omni_output with span info.
+    # intermediate buffer and calls make_omni_output with span info and
+    # per-request sampling params.
     import types
 
+    sp = object()
     state = _state(8)
     state.model = types.SimpleNamespace(
         make_omni_output=lambda out, **kwargs: OmniOutput(
             text_hidden_states="packed",
-            multimodal_outputs={"spans": len(kwargs["request_token_spans"])},
+            multimodal_outputs={
+                "spans": len(kwargs["request_token_spans"]),
+                "sampling_params": kwargs["request_sampling_params"],
+            },
         )
     )
-    state.intermediate_buffer = types.SimpleNamespace(gather=lambda ib: ["buf"])
+    state.intermediate_buffer = types.SimpleNamespace(gather=lambda ib: [{"sampling_params": sp}])
     state._request_token_spans = lambda ib: [(0, 8)]
     payload = object()  # not an OmniOutput
     out = NPUOmniModelState.postprocess_model_output(state, payload, None, None)
-    assert out == ("packed", {"spans": 1})
+    assert out == ("packed", {"spans": 1, "sampling_params": [sp]})
 
 
 def test_omni_output_payload_unwraps_without_make_omni_output():

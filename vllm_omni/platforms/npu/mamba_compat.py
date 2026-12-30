@@ -56,3 +56,157 @@ def _install_ascend_mamba_prefill_end_compat() -> None:
     except ImportError:
         return
     _install_prefill_end_shim(AscendMambaManager)
+
+
+_FAST_STATE_IO_BLOCK_SIZE = 8192
+
+
+def apply_fast_gdn_state_index_patch() -> bool:
+    """Replace vllm-ascend's masked scalar GDN gather/scatter kernels on NPU.
+
+    Upstream ``_gather_ssm_states_kernel`` passes ``mask=mask & has_initial_state``
+    with ``other=0.0`` to ``tl.load``. On Triton-Ascend this disables contiguous
+    DMA bursts and slows GDN prefill state gather by 60x-340x on 910B2 (12-55 ms
+    per layer across 30 GDN layers). Hoisting the scalar ``has_initial_state``
+    check into a branch around the vector load/store restores full DMA bandwidth
+    (~0.15 ms per layer) with bit-identical results.
+    """
+    try:
+        import math
+
+        import torch
+        from vllm.triton_utils import HAS_TRITON, tl, triton
+        from vllm_ascend.ops.triton.mamba import state_index
+    except ImportError:
+        return False
+
+    if not HAS_TRITON:
+        return False
+    if getattr(state_index, "_omni_fast_state_io_installed", False):
+        return True
+
+    orig_gather = state_index.gather_ssm_states
+    orig_scatter = state_index.scatter_ssm_states_
+    validate_gather = state_index._validate_gather_inputs
+    validate_scatter = state_index._validate_scatter_inputs
+
+    @triton.jit
+    def _fast_gather_ssm_states_kernel(
+        state_ptr,
+        indices_ptr,
+        has_initial_state_ptr,
+        output_ptr,
+        stride_state_batch: tl.int64,
+        stride_indices,
+        stride_has_initial_state,
+        row_size: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        block_idx = tl.program_id(0)
+        batch_idx = tl.program_id(1)
+        offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < row_size
+
+        has_init = tl.load(has_initial_state_ptr + batch_idx * stride_has_initial_state)
+        if has_init != 0:
+            state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+            values = tl.load(state_ptr + state_idx * stride_state_batch + offsets, mask=mask).to(
+                output_ptr.dtype.element_ty
+            )
+            tl.store(output_ptr + batch_idx * row_size + offsets, values, mask=mask)
+        else:
+            zeros = tl.zeros((BLOCK_SIZE,), dtype=output_ptr.dtype.element_ty)
+            tl.store(output_ptr + batch_idx * row_size + offsets, zeros, mask=mask)
+
+    @triton.jit
+    def _fast_scatter_ssm_states_kernel(
+        state_ptr,
+        indices_ptr,
+        source_ptr,
+        stride_state_batch: tl.int64,
+        stride_indices,
+        stride_source_batch: tl.int64,
+        row_size: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        block_idx = tl.program_id(0)
+        batch_idx = tl.program_id(1)
+        offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < row_size
+        state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
+        values = tl.load(source_ptr + batch_idx * stride_source_batch + offsets, mask=mask)
+        tl.store(state_ptr + state_idx * stride_state_batch + offsets, values, mask=mask)
+
+    def _block_size_for(row_size: int) -> int:
+        return min(_FAST_STATE_IO_BLOCK_SIZE, max(1024, triton.next_power_of_2(max(row_size, 1))))
+
+    def fast_gather_ssm_states(
+        state: torch.Tensor,
+        indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        *,
+        output_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        if state.device.type != "npu":
+            return orig_gather(state, indices, has_initial_state, output_dtype=output_dtype)
+        validate_gather(state, indices, has_initial_state)
+        output = torch.empty(
+            (indices.numel(), *state.shape[1:]),
+            dtype=state.dtype if output_dtype is None else output_dtype,
+            device=state.device,
+        )
+        if indices.numel() == 0:
+            return output
+        row_size = math.prod(state.shape[1:])
+        block_size = _block_size_for(row_size)
+        grid = (triton.cdiv(row_size, block_size), indices.numel())
+        _fast_gather_ssm_states_kernel[grid](
+            state,
+            indices,
+            has_initial_state,
+            output,
+            state.stride(0),
+            indices.stride(0),
+            has_initial_state.stride(0),
+            row_size=row_size,
+            BLOCK_SIZE=block_size,
+            num_warps=8,
+        )
+        return output
+
+    def fast_scatter_ssm_states_(
+        state: torch.Tensor,
+        indices: torch.Tensor,
+        source: torch.Tensor,
+    ) -> None:
+        if state.device.type != "npu":
+            return orig_scatter(state, indices, source)
+        validate_scatter(state, indices, source)
+        if indices.numel() == 0:
+            return
+        row_size = math.prod(state.shape[1:])
+        block_size = _block_size_for(row_size)
+        grid = (triton.cdiv(row_size, block_size), indices.numel())
+        _fast_scatter_ssm_states_kernel[grid](
+            state,
+            indices,
+            source,
+            state.stride(0),
+            indices.stride(0),
+            source.stride(0),
+            row_size=row_size,
+            BLOCK_SIZE=block_size,
+            num_warps=8,
+        )
+
+    state_index.gather_ssm_states = fast_gather_ssm_states
+    state_index.scatter_ssm_states_ = fast_scatter_ssm_states_
+    state_index._omni_fast_state_io_installed = True
+    try:
+        import vllm_ascend.attention.gdn as gdn_mod
+
+        gdn_mod.gather_ssm_states = fast_gather_ssm_states
+        gdn_mod.scatter_ssm_states_ = fast_scatter_ssm_states_
+    except ImportError:
+        pass
+    return True

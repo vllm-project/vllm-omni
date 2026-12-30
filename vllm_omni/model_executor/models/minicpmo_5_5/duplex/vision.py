@@ -153,4 +153,7 @@ def encode_uniform_frames(model, pixels, sizes, graphs):
         hidden = model._run_vpm_layers(layers[split:], torch.stack(merged), None, None)
         return tuple(model.merger(model.vpm.post_layernorm(hidden), sizes // 2))
 
-    return list(graphs.run((h, w), encode, torch.stack(pixels), sizes.to(pixels[0].device, non_blocking=True)))
+    batch = torch.stack(pixels)
+    if batch.device.type == "npu" and target_dtype is not None and batch.dtype != target_dtype:
+        batch = batch.to(dtype=target_dtype)
+    return list(graphs.run((h, w), encode, batch, sizes.to(batch.device, non_blocking=True)))

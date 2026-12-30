@@ -36,6 +36,8 @@ class LocalPDRotator:
 
     def __init__(self, *, decode_next: bool = True, max_prefill_admissions: int | None = None) -> None:
         self.decode_next = decode_next
+        self._decode_budget = 1
+        self._consecutive_decodes = 0
         self.max_prefill_admissions = max_prefill_admissions
 
     @classmethod
@@ -67,7 +69,14 @@ class LocalPDRotator:
         limit = vllm_config.additional_config.get(_ADMISSION_CONFIG_KEY)
         if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError(f"{_ADMISSION_CONFIG_KEY} must be a positive integer")
-        return cls(max_prefill_admissions=limit)
+        rotator = cls(max_prefill_admissions=limit)
+        device = getattr(vllm_config, "device_config", None)
+        if (
+            getattr(model, "model_arch", None) == "MiniCPMO55OmniForConditionalGeneration"
+            and getattr(device, "device_type", None) == "npu"
+        ):
+            rotator._decode_budget = 12
+        return rotator
 
     def _first_prefill_chunk_size(self, scheduler: OmniARScheduler, request: Request) -> int | None:
         """Match the upstream waiting budget when the running decodes are held.
@@ -280,7 +289,8 @@ class LocalPDRotator:
         try:
             yield
             if next_decode is not None:
-                self.decode_next = next_decode
+                self._consecutive_decodes = 0 if next_decode else self._consecutive_decodes + 1
+                self.decode_next = next_decode or self._consecutive_decodes < self._decode_budget
         finally:
             for request, eligible_step in held_steps:
                 if request.next_decode_eligible_step == _HELD_DECODE_STEP:

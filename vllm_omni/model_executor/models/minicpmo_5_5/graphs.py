@@ -40,8 +40,15 @@ class UnitGraphs:
         self._stream = None
         self._pool = None
         self._capture_disabled = False
+        self._npu_runner = None
 
     def run(self, key: Hashable, fn: Callable[..., Tensors], *args: torch.Tensor) -> Tensors:
+        if args and all(x.device.type == "npu" for x in args):
+            if self._npu_runner is None:
+                from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+                self._npu_runner = NPUExactGraphRunner(max_graphs=self.limit, component_name=self.name)
+            return self._npu_runner.run(self.name, args, (key,), fn)
         if not args or any(not x.is_cuda for x in args) or torch.cuda.is_current_stream_capturing():
             return fn(*args)
         signature = (key, tuple((x.shape, x.dtype, x.device) for x in args))

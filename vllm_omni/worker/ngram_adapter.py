@@ -22,7 +22,14 @@ def is_thinker_ngram(config: VllmConfig) -> bool:
         spec is not None
         and spec.method in ("ngram", "ngram_gpu")
         and getattr(model, "model_stage", None) == "llm"
-        and model.architecture == "MiniCPMO45OmniForConditionalGeneration"
+        and (
+            model.architecture == "MiniCPMO45OmniForConditionalGeneration"
+            or (
+                model.architecture == "MiniCPMO55OmniForConditionalGeneration"
+                and getattr(model, "session_mode", "turn") == "turn"
+                and config.device_config.device_type == "npu"
+            )
+        )
     )
 
 

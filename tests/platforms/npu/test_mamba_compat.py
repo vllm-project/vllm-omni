@@ -68,8 +68,9 @@ def test_only_npu_platform_installs_mamba_compat(monkeypatch):
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
 
     calls = []
-    monkeypatch.setattr(mamba_compat, "_install_ascend_mamba_prefill_end_compat", lambda: calls.append("npu"))
+    monkeypatch.setattr(mamba_compat, "_install_ascend_mamba_prefill_end_compat", lambda: calls.append("prefill"))
+    monkeypatch.setattr(mamba_compat, "apply_fast_gdn_state_index_patch", lambda: calls.append("gdn") or True)
     OmniPlatform.prepare_stage_engine()
     assert calls == []
     NPUOmniPlatform.prepare_stage_engine()
-    assert calls == ["npu"]
+    assert calls == ["prefill", "gdn"]

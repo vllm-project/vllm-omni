@@ -441,7 +441,8 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
 
                 return run_fused_step(self, batch_desc, model_inputs, input_batch, run_model)
             options = self.vllm_config.additional_config or {}
-            if HAS_TRITON and 2 <= input_batch.num_reqs <= 8 and options.get("fused_batch_decode") is True:
+            fused_max_rows = 16 if options.get("fused_batch_buckets") else 8
+            if HAS_TRITON and 2 <= input_batch.num_reqs <= fused_max_rows and options.get("fused_batch_decode") is True:
                 from vllm_omni.platforms.npu.models.minicpmo_talker_fused_batch import run_fused_batch_step
 
                 return run_fused_batch_step(self, batch_desc, model_inputs, input_batch, run_model)
@@ -525,6 +526,9 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         model_kwargs_extra = {
             "request_token_spans": spans,
             "model_intermediate_buffer": infos,
+            "request_sampling_params": [
+                info.get("sampling_params") if isinstance(info, dict) else None for info in infos
+            ],
         }
         # The frame loop uses hooks on the inner Talker.
         codec_model = getattr(self.model, "talker", self.model)

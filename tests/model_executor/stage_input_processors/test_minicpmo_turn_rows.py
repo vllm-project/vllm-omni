@@ -138,3 +138,40 @@ def test_rejected_row_with_the_final_id_and_position_is_not_reused(mocker, monke
     ids, rows = _handoff(mocker, monkeypatch, steps, [11, 12, 13])
     assert ids == [11, 12, 13]
     assert rows == [_value(1, 11, 2), _value(1, 12, 3), _value(2, 13, 4)]
+
+
+def test_verified_turn_prompt_extracts_unclosed_tts_bos_span(monkeypatch):
+    """One-pass verified prompts embed the draft after an unclosed <|tts_bos|>."""
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
+    bos, eos = 248100, 248101
+    # Closed earlier turn (positions 1..3) followed by open verified turn (positions 5..8).
+    prompt_ids = [10, bos, 99, eos, 20, bos, 11, 12, 13]
+    latent = torch.arange(len(prompt_ids), dtype=torch.float32).unsqueeze(1).repeat(1, 4)
+    mm = {
+        "latent_input_ids": torch.tensor(prompt_ids).reshape(-1, 1),
+        "latent_positions": torch.arange(len(prompt_ids)).reshape(-1, 1),
+    }
+    source = _output(prompt_ids=prompt_ids, output_ids=[eos], latent=latent, multimodal_output=mm)
+    info = llm2tts([source], prompt=[{}], turn_tts_bos_id=bos, turn_tts_end_ids=(eos,))[0]["model_intermediate_buffer"]
+    hidden = torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"]))
+    assert info["ids"]["tts"] == [11, 12, 13]
+    assert hidden[:, 0].tolist() == [6.0, 7.0, 8.0]
+
+
+def test_plain_turn_does_not_match_closed_earlier_tts_bos(monkeypatch):
+    """A closed <|tts_bos|>...<|tts_eos|> in an earlier turn must not hijack a plain reply."""
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
+    bos, eos = 248100, 248101
+    prompt_ids = [10, bos, 99, eos, 20]
+    output_ids = [31, 32, eos]
+    full_ids = prompt_ids + output_ids
+    latent = torch.arange(len(full_ids) - 1, dtype=torch.float32).unsqueeze(1).repeat(1, 4)
+    mm = {
+        "latent_input_ids": torch.tensor(full_ids[:-1]).reshape(-1, 1),
+        "latent_positions": torch.arange(len(full_ids) - 1).reshape(-1, 1),
+    }
+    source = _output(prompt_ids=prompt_ids, output_ids=output_ids, latent=latent, multimodal_output=mm)
+    info = llm2tts([source], prompt=[{}], turn_tts_bos_id=bos, turn_tts_end_ids=(eos,))[0]["model_intermediate_buffer"]
+    hidden = torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"]))
+    assert info["ids"]["tts"] == [31, 32]
+    assert hidden[:, 0].tolist() == [5.0, 6.0]
