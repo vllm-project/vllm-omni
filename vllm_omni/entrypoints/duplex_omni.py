@@ -30,9 +30,10 @@ import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+import msgspec
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 
@@ -55,6 +56,9 @@ from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.errors import WeightUpdateConflictError
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
+
+if TYPE_CHECKING:
+    from vllm.distributed.weight_transfer.base import WeightTransferUpdateRequest
 
 logger = init_logger(__name__)
 
@@ -587,10 +591,18 @@ class DuplexOmni(AsyncOmni):
         finally:
             fence.disarm()
 
-    async def update_weights(self, update_info: dict) -> None:
+    async def update_weights(
+        self,
+        request: WeightTransferUpdateRequest | dict | msgspec.UnsetType = msgspec.UNSET,
+        *,
+        update_info: dict | msgspec.UnsetType = msgspec.UNSET,
+    ) -> None:
         """Send one weight chunk behind the fence; a failure marks the fence dirty."""
         with self._weight_write("update_weights"):
-            await super().update_weights(update_info)
+            if isinstance(update_info, msgspec.UnsetType):
+                await super().update_weights(request)
+            else:
+                await super().update_weights(request, update_info=update_info)
 
     async def finish_weight_update(
         self, weight_version: str | None = None, update_id: str | None = None
@@ -641,6 +653,7 @@ class DuplexOmni(AsyncOmni):
         config: DuplexSessionConfig | Mapping[str, object] | None = None,
         *,
         timeout: float | None = _DEFAULT_OPEN_TIMEOUT_S,
+        wait_for_closing_slot: bool = True,
     ) -> DuplexSessionHandle:
         """Open an engine-resident session and return its handle.
 
@@ -656,7 +669,11 @@ class DuplexOmni(AsyncOmni):
         self._handles[session_id] = handle
         try:
             result = await self.engine.open_session_async(
-                session_id, session_config, output_buffer=handle._outbox, timeout=timeout
+                session_id,
+                session_config,
+                output_buffer=handle._outbox,
+                timeout=timeout,
+                wait_for_closing_slot=wait_for_closing_slot,
             )
         except BaseException:
             handle._mark_closed("open_failed")

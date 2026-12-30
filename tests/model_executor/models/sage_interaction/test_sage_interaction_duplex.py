@@ -130,6 +130,22 @@ def test_extract_delegate_query_variants() -> None:
     assert extract_delegate_query("<|chunk_eos|></unit>") is None
 
 
+def test_extract_delegate_query_recovers_text_beside_an_oversized_integer() -> None:
+    assert extract_delegate_query('{"query":"check weather","id":' + "1" * 5000 + "}") == "check weather"
+
+
+def test_delegate_result_keeps_raw_arguments_starting_with_an_oversized_integer() -> None:
+    arguments = "1" * 5000 + " degrees"
+    payload = format_delegate_result_payload({"call_id": "call_1", "arguments": arguments, "output": "x"})
+    assert payload["query"] == arguments
+
+
+@pytest.mark.parametrize(("output", "content"), [(0, "0"), (False, "false"), (None, ""), ({"temp": 0}, '{"temp":0}')])
+def test_delegate_result_serializes_non_string_output(output: object, content: str) -> None:
+    payload = format_delegate_result_payload({"call_id": "call_1", "output": output})
+    assert payload["content"] == content
+
+
 def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     tok = _FakeSageTokenizer()
     payload = format_delegate_result_payload(
@@ -150,6 +166,62 @@ def test_encode_tool_result_tokens_isolates_special_tokens() -> None:
     # No injected special token ids inside the JSON body.
     assert 151748 not in ids[1:-1]
     assert 151645 not in ids[1:-1]
+
+
+@pytest.mark.parametrize(
+    ("output", "content"),
+    [
+        ('{"content":0,"unit":"C"}', '{"content":0,"unit":"C"}'),
+        ('{"content":"rows","query":"SELECT 1","task_id":"job-7"}', None),
+        ('{"content":"Timed out","status":"error"}', None),
+        ('{"event":"concert","seats":0}', None),
+        ('{"type":"reading","content":0}', None),
+        pytest.param('{"value":' + "1" * 5000 + "}", None, id="integer-beyond-the-python-digit-limit"),
+        ('{"content":0}', "0"),
+        ('{"content":false}', "false"),
+        ('{"content":null}', ""),
+        ('{"content":{"temp":0}}', '{"temp":0}'),
+        ('{"content":"Sunny"}', "Sunny"),
+        ('{"type":"delegate_result","content":0}', "0"),
+    ],
+)
+def test_tool_result_reaches_the_model_with_its_data_and_original_call(output: str, content: str | None) -> None:
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    tok = _FakeSageTokenizer()
+    plugin._tokenizers[""] = tok
+
+    updated = plugin.runtime_config_for_function_output(
+        DuplexSessionConfig(model="internlm/Sage-Interaction"),
+        {},
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": output},
+    )
+
+    (pending,) = updated[SAGE_PENDING_TOOL_RESULTS_KEY]
+    assert json.loads(tok.decode(pending["token_ids"]).removeprefix("tool\n")) == {
+        "type": "delegate_result",
+        "task_id": "call_1",
+        "status": "ok",
+        "query": "check weather",
+        "content": output if content is None else content,
+    }
+
+
+def test_delegate_envelope_keeps_the_original_call_identity() -> None:
+    envelope = {
+        "type": "delegate_result",
+        "task_id": "job-7",
+        "query": "from the backend",
+        "status": "error",
+        "content": "Timed out",
+        "event": "time_up",
+        "event_id": "evt_1",
+    }
+
+    payload = format_delegate_result_payload(
+        {"call_id": "call_1", "arguments": '{"query":"check weather"}', "output": json.dumps(envelope)}
+    )
+
+    assert payload == {**envelope, "task_id": "call_1", "query": "check weather"}
 
 
 def test_capabilities_and_tool_validation() -> None:
