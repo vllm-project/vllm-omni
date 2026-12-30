@@ -420,6 +420,7 @@ class OmniEngineArgs(EngineArgs):
     worker_type: str | None = None
     scheduling_metadata_adapter: str | None = None
     scheduler_window_policy: str | None = None
+    supports_local_pd_rotation: bool | None = None
     # Dotted path of a per-stage pooling-output decoder applied worker-side.
     pooling_output_decoder: str | None = None
     task_type: str | None = None
@@ -773,6 +774,7 @@ class OmniEngineArgs(EngineArgs):
             worker_type=self.worker_type,
             scheduling_metadata_adapter=self.scheduling_metadata_adapter,
             scheduler_window_policy=self.scheduler_window_policy,
+            supports_local_pd_rotation=self.supports_local_pd_rotation,
             pooling_output_decoder=self.pooling_output_decoder,
             engine_output_type=self.engine_output_type,
             final_output=self.final_output,
