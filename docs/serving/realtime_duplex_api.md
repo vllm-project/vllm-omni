@@ -1740,8 +1740,14 @@ requires a model that supports it (see below).
 With `extra_body.unit_receipts=true`, the server sends
 `input_audio_buffer.unit_done` after a client audio unit completes. Its
 `decision` is `listen`, `speak` or, for a Sage-Interaction unit that called
-`delegate`, `delegate`. A repeated `delegate` that the server suppresses
-still gets its receipt, but no function call. The cumulative `audio_end_us` excludes
+`delegate`, `delegate`. When the unit publishes a call, the receipt's
+`call_id` matches the function call in `response.output_item.done`. A
+suppressed repeat still gets a `delegate` receipt without a `call_id`.
+Receipts follow input order and can lag several calls. A call made during
+server-generated silence has no receipt. Match by ID and leave unmatched
+calls unattributed.
+
+The cumulative `audio_end_us` excludes
 server-generated silence and padding added when flushing a partial unit.
 Continue sending audio at the usual pace. The session keeps its existing
 commit, silence continuation and cancellation behavior. A receipt covers

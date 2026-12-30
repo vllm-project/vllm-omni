@@ -360,12 +360,13 @@ class InputUnitDone(RealtimeEvent):
     """Completion of a client audio or standalone vision unit on the default realtime clock."""
 
     wire_type = "input_audio_buffer.unit_done"
-    optional_wire_fields = frozenset({"modality", "request_event_id"})
+    optional_wire_fields = frozenset({"modality", "request_event_id", "call_id"})
 
     audio_end_us: int
     decision: str
     modality: str | None = None
     request_event_id: str | None = None
+    call_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

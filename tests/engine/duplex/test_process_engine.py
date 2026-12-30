@@ -92,7 +92,8 @@ class FakeEngine:
                 InputUnitDone(
                     session_id=session_id,
                     audio_end_us=0,
-                    decision="listen",
+                    decision="delegate",
+                    call_id="call-1",
                     modality="vision",
                     request_event_id=command.event_id,
                 )
@@ -369,10 +370,11 @@ def test_spawned_client_delivers_unit_receipt_event():
             assert isinstance(receipt, InputUnitDone)
             assert (receipt.audio_end_us, receipt.decision, receipt.modality, receipt.request_event_id) == (
                 0,
-                "listen",
+                "delegate",
                 "vision",
                 "receipted-frame",
             )
+            assert receipt.call_id == "call-1"
             await client.check_health_async()
         finally:
             await client.aclose()

@@ -1506,7 +1506,11 @@ for queue updates and the final validity check before delivery.
   its stable response ID. A response reserved during a resident interruption
   acquires its model turn when Stage0 confirms the interruption. A standalone tool
   call carries the same epoch and model turn ID on its response. Sage classifies
-  a delegate with an empty query as a listen. A turn that ends
+  a delegate with an empty query as a listen. For Sage delegate units, tool
+  admission records the published call ID on that output's queued progress.
+  Default-clock receipts carry the ID through the input-ordered drain.
+  Suppressed repeats keep their timing receipt without an ID. A call on
+  server-generated silence has no receipt. A turn that ends
   without output, including at the continuation limit, emits a terminal listen
   with the same epoch and turn ID. A later padding
   unit's listen can arrive while that response is still in the Talker.
