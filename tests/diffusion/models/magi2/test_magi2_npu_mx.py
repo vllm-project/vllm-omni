@@ -41,17 +41,18 @@ def _config(monkeypatch, platform, spec, **options):
 
 
 @pytest.mark.parametrize(
-    "platform, spec, expected",
+    "platform, spec, expected, resident",
     [
-        ("npu", _MXFP8, Magi2MoEConfig(npu_precision_mode="mxfp8")),
-        ("npu", _MIXED, Magi2MoEConfig(npu_precision_mode="mxfp4_mxfp8")),
-        ("xpu", _MXFP8, Magi2MoEConfig(online_mxfp8=True)),
-        ("cuda", {"moe": "mxfp8"}, Magi2MoEConfig(stage_experts_on_cpu=True)),
-        *[(p, _FP8, Magi2MoEConfig(online_fp8=True)) for p in ("cuda", "npu", "xpu", "musa")],
+        *[("npu", _MXFP8, Magi2MoEConfig(npu_precision_mode="mxfp8"), k) for k in (0, 8)],
+        *[("npu", _MIXED, Magi2MoEConfig(npu_precision_mode="mxfp4_mxfp8"), k) for k in (0, 8)],
+        ("xpu", _MXFP8, Magi2MoEConfig(online_mxfp8=True), 0),
+        ("cuda", {"moe": "mxfp8"}, Magi2MoEConfig(stage_experts_on_cpu=True), 0),
+        *[(p, _FP8, Magi2MoEConfig(online_fp8=True), 0) for p in ("cuda", "npu", "xpu", "musa")],
     ],
 )
-def test_online_expert_layout(monkeypatch, platform, spec, expected):
-    config = _config(monkeypatch, platform, spec, enable_distributed_layerwise_offload=not expected.online_mxfp8)
+def test_online_expert_layout(monkeypatch, platform, spec, expected, resident):
+    config = _config(monkeypatch, platform, spec, dlo_resident_layers=resident)
+    config.enable_distributed_layerwise_offload = not expected.online_mxfp8
     weight_loading.validate_base_weights(config)
     supports_cpu = weight_loading.Magi2WeightsMixin.supports_cpu_load_with_online_quantization
     assert supports_cpu(config.quantization_config, torch.device("cpu"))

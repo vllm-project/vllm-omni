@@ -54,7 +54,6 @@ def _mx_device():
 def test_mx_expert_weight_bytes(_mx_device, fp4):
     from vllm_omni.diffusion.models.magi2.layers.npu.mh_moe_quant import _pack_experts
 
-    # Non-contiguous Gate slice across two batches. Three groups exercise E8M0 pair padding.
     gate = torch.zeros(9, 4, 96, dtype=torch.bfloat16)[:, :2]
     gate[..., :8] = torch.tensor([0.0, -0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 7.25])
     gate[..., 64] = torch.finfo(torch.float32).tiny
@@ -105,6 +104,9 @@ def test_grouped_mx_projection_with_empty_modality(_mx_device, num_modality):
         assert layer(x[:0], sizes).shape == (0, layer.out_features)
         assert output.dtype == expected.dtype == torch.bfloat16
         assert (output.float() - expected).norm() / expected.float().norm() < 0.06
+        doubled_scale = layer.weight_scale.view(torch.uint8) + 1
+        layer.weight_scale = doubled_scale.view(layer.weight_scale.dtype)
+        assert torch.equal(layer(x, sizes), output * 2)
         layer.weight = torch.zeros_like(layer.weight)
         assert not torch.count_nonzero(layer(x, sizes))
 
