@@ -879,6 +879,13 @@ CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
 the stock `turn` profile. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
 for the graph and synthesis settings.
 
+On four Ascend A2 NPUs (910B3, 64 GiB), serve turn mode with
+[`minicpmo_5_5_a2.yaml`](gh-file:vllm_omni/deploy/minicpmo_5_5_a2.yaml) and
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn`. The file only changes the `turn`
+profile, so other session modes would get an unintended layout. See the
+[910B3 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B3.md) for the
+command and measurements.
+
 ### Multiple Frontends
 
 For a local multi-replica deployment, `--api-server-count K` distributes duplex

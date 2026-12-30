@@ -2925,6 +2925,16 @@ On Ascend, `turn` and `thinker` select an eager TP2 Thinker from the
 same file. The Thinker-only profile uses an 8,192-token context and
 does not require the speech decoder. The Ascend A3 cancellation test
 limits admission and scheduling to two sessions.
+The optional [A2 deployment profile](gh-file:vllm_omni/deploy/minicpmo_5_5_a2.yaml)
+overlays the Ascend `turn` stages only, for four 64 GiB 910B3 NPUs: the
+TP2 Thinker and the Talker take `FULL_DECODE_ONLY` decode graphs, the
+Talker moves off the Thinker's cards, and two vocoder replicas run with
+NPU CFM graphs. It is the one overlay that targets a non-default
+profile, so `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn` must be set. Any
+other mode resolves first and then takes these NPU stage overrides on
+its own stages, which is not a layout anyone intended. The
+[910B3 recipe](../../recipes/OpenBMB/MiniCPM-o-5_5-910B3.md) holds its
+command and measurements.
 
 The separate `minicpmo_5_5_audio.yaml` runs TP2 speech with an eight-session
 limit shared by all three stages. On CUDA, only the Talker enables
