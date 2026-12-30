@@ -315,7 +315,9 @@ def _partition_diffusion_model_lora_keys(
     return legacy, rest
 
 
-def _apply_diffusers_lora_alpha_scaling(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+def _apply_diffusers_lora_alpha_scaling(
+    state_dict: dict[str, torch.Tensor], *, skip_unmatched: bool = False
+) -> dict[str, torch.Tensor]:
     """Fold Diffusers-format LoRA alpha values into their B matrices."""
     scaled_state_dict = dict(state_dict)
     for alpha_key in (key for key in state_dict if key.endswith(".alpha")):
@@ -323,10 +325,14 @@ def _apply_diffusers_lora_alpha_scaling(state_dict: dict[str, torch.Tensor]) -> 
         lora_a_key = f"{base_key}.lora_A.weight"
         lora_b_key = f"{base_key}.lora_B.weight"
         if lora_a_key not in state_dict or lora_b_key not in state_dict:
+            if skip_unmatched:
+                continue
             raise ValueError(f"LoRA alpha key {alpha_key!r} does not have matching lora_A and lora_B weights.")
 
         rank = state_dict[lora_a_key].shape[0]
         alpha = state_dict[alpha_key]
+        if alpha.numel() != 1:
+            raise ValueError(f"LoRA alpha key {alpha_key!r} must contain a single value.")
 
         scaled_state_dict[lora_b_key] = state_dict[lora_b_key] * (alpha.item() / rank)
         scaled_state_dict.pop(alpha_key)
@@ -635,8 +641,17 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 f".safetensors files, one per transformer."
             )
 
-        module_to_lora_sd = dict()
+        prepared_adapters = []
         for lora_path, target_module_name in zip(lora_paths, target_modules):
+            module = get_transformer_from_pipeline(self, transformer_name=target_module_name)
+            if module is None:
+                logger.warning(
+                    f"Skip LoRA {lora_path}: target module '{target_module_name}' "
+                    f"is not loaded in pipeline {self.__class__.__name__} "
+                    f"(e.g. disabled by boundary_ratio)."
+                )
+                continue
+
             state_dict = _load_lora_state_dict(lora_path)
             is_non_diffusers_format = any(k.startswith("diffusion_model.") for k in state_dict)
             if is_non_diffusers_format:
@@ -645,6 +660,8 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                     raise ValueError(f"Converter for Lora weights not found for {self.__class__.__name__}")
 
                 state_dict = converter(state_dict)
+            elif any(k.endswith(".alpha") for k in state_dict):
+                state_dict = _apply_diffusers_lora_alpha_scaling(state_dict, skip_unmatched=True)
 
             state_dict = _remap_state_dict_keys(
                 state_dict,
@@ -661,15 +678,10 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 ],
             )
 
-            module = get_transformer_from_pipeline(self, transformer_name=target_module_name)
-            if module is None:
-                logger.warning(
-                    f"Skip LoRA {lora_path}: target module '{target_module_name}' "
-                    f"is not loaded in pipeline {self.__class__.__name__} "
-                    f"(e.g. disabled by boundary_ratio)."
-                )
-                continue
+            prepared_adapters.append((target_module_name, module, state_dict))
 
+        module_to_lora_sd = {}
+        for target_module_name, module, state_dict in prepared_adapters:
             self.load_lora_into_module(state_dict, module, prefix=self.transformer_name, lora_bias_suffix="bias")
             module_to_lora_sd[target_module_name] = state_dict
 
