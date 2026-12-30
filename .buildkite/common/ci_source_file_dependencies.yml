@@ -383,6 +383,7 @@ x-duplex: &duplex
   - vllm_omni/clients/
   - vllm_omni/entrypoints/openai/api_server.py
   - vllm_omni/entrypoints/openai/duplex_capability.py
+  - vllm_omni/entrypoints/openai/realtime/
 
 x-minicpmo-4-5-duplex: &minicpmo_4_5_duplex
   - *minicpmo_4_5
