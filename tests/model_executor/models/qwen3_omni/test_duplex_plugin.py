@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import base64
+import json
 import logging
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1922,6 +1923,47 @@ async def test_deleting_an_item_never_moves_a_tool_exchange_to_another_question(
             expected.remove("18C")
         assert order == expected
         assert not any(event.type == "error" for event in h.events)
+    finally:
+        await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_policy", [None, "recent"])
+async def test_reused_item_id_does_not_inherit_two_late_tool_results(history_policy):
+    h = await open_qwen(
+        modalities=["text"],
+        extra_body={"function_call_interrupt_policy": "keep"},
+        history_policy=history_policy,
+    )
+
+    async def ask(text):
+        content = [{"type": "input_text", "text": text}]
+        item = {"id": "question", "type": "message", "role": "user", "content": content}
+        await h.run(CreateItem(item=normalize_conversation_item(item)))
+
+    try:
+        await ask("Paris and Tokyo?")
+        await h.run(CreateResponse())
+        request_id = h.port.submissions[-1].context.request_id
+        for city in ("Paris", "Tokyo"):
+            call = json.dumps({"name": "get_weather", "arguments": {"city": city}})
+            output = tts_output(request_id, samples=0, text=f"<tool_call>{call}</tool_call>", finished=city == "Tokyo")
+            await h.deliver_and_settle(output, stage_id=0)
+        await h.deliver_and_settle(tts_output(request_id, samples=0, text="", finished=True), stage_id=2)
+        calls = [event.call_id for event in h.events if event.type == "response.function_call_arguments.done"]
+        assert len(set(calls)) == 2
+        await h.run(DeleteItem(item_id="question"))
+        await ask("Oslo?")
+        for call_id, result in zip(calls, ("18C", "24C"), strict=True):
+            item = {"type": "function_call_output", "call_id": call_id, "output": result}
+            await h.run(CreateItem(item=normalize_conversation_item(item)))
+            assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
+        await h.run(CreateResponse())
+        assert not any(event.type == "error" for event in h.events)
+        assert len(h.port.submissions) == 2
+        assert ast.literal_eval(h.port.submissions[-1].prompt["prompt"]) == [
+            {"role": "user", "content": [{"type": "text", "text": "Oslo?"}]}
+        ]
     finally:
         await h.manager.shutdown()
 
