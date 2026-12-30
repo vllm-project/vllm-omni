@@ -21,7 +21,7 @@ from tests.helpers.hardware import _safe_filename_token, hardware_json_value
 from tests.helpers.hardware import get_runtime_resource_label as get_runtime_resource_label
 from tests.helpers.mark import get_hardware_mark_list, hardware_marks
 from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import modify_stage_config
+from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 
 BASELINE_REGRESSION_TOLERANCE = 0.10
 
@@ -509,7 +509,11 @@ def _create_unique_server_params(
         model = server_params["model"]
         stage_config_name = server_params.get("stage_config_name")
         if stage_config_name:
-            stage_config_path = str(stage_configs_dir / stage_config_name)
+            stage_config_path = (
+                get_deploy_config_path(stage_config_name)
+                if stage_config_name.startswith("ci/")
+                else str(stage_configs_dir / stage_config_name)
+            )
             delete = server_params.get("delete", None)
             update = server_params.get("update", None)
             stage_config_path = modify_stage(stage_config_path, update, delete)

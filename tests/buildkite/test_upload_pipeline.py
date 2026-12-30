@@ -775,6 +775,17 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert "pytest-stderr" in result.stderr
 
 
+def _selected_minicpmo_5_5_jobs(pipeline: Path, source: str) -> set[str]:
+    prefix = "Omni · MiniCPM-o 5.5 "
+    doc = yaml.safe_load(pipeline.read_text())
+    filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
+    return {
+        step["label"].removeprefix(prefix)
+        for step in _leaf_steps(filtered["steps"])
+        if step.get("label", "").startswith(prefix)
+    }
+
+
 @pytest.mark.parametrize(
     ("lane", "turn_jobs", "duplex_job"),
     [
@@ -784,83 +795,85 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
 )
 def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
     pipeline = Path(f".buildkite/cuda/test-{lane}.yml")
-    doc = yaml.safe_load(pipeline.read_text())
-    prefix = "Omni · MiniCPM-o 5.5 "
-
-    def selected(source):
-        filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
-        return {
-            step["label"].removeprefix(prefix)
-            for step in _leaf_steps(filtered["steps"])
-            if step.get("label", "").startswith(prefix)
-        }
-
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
+        "tests/helpers/stage_config.py",
         "docker/Dockerfile.ci",
+        "docker/stage_minicpmo_5_5.sh",
     ):
-        assert selected(source) == turn_jobs | {duplex_job}
-    assert selected("tests/e2e/minicpmo_5_5_turn.yaml") == turn_jobs
-    assert selected("tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
-    assert not selected("vllm_omni/deploy/minicpmo_4_5.yaml")
-
-
-@pytest.mark.parametrize("lane", ["ready", "merge", "nightly"])
-def test_minicpmo_5_5_dependencies_are_job_local(lane):
-    pipeline = yaml.safe_load(Path(f".buildkite/cuda/test-{lane}.yml").read_text())
-    steps = _leaf_steps(pipeline["steps"])
-    jobs = {step["label"] for step in steps if "MiniCPM-o 5.5 " in step.get("label", "")}
-    assert jobs
-    assert {step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"} == jobs
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == (
+        turn_jobs - {"Perf Test"}
+    )
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
 
 
 def test_minicpmo_5_5_npu_job_selection():
     pipeline = Path(".buildkite/npu/test-npu-ready.yml")
-    doc = yaml.safe_load(pipeline.read_text())
-    prefix = "Omni · MiniCPM-o 5.5 "
     turn_jobs = {"Test", "Online Test (A5)", "Perf Test"}
     duplex_job = "Duplex Test"
-
-    def selected(source):
-        filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
-        return {
-            step["label"].removeprefix(prefix)
-            for step in _leaf_steps(filtered["steps"])
-            if step.get("label", "").startswith(prefix)
-        }
-
     for source in (
         "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
         "vllm_omni/platforms/npu/models/minicpmo_5_5_model_state.py",
         "vllm_omni/platforms/npu/models/minicpmo_worker.py",
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
+        "tests/helpers/stage_config.py",
         "docker/Dockerfile.npu.ci",
+        "docker/stage_minicpmo_5_5.sh",
     ):
-        assert selected(source) == turn_jobs | {duplex_job}
-    assert selected("tests/e2e/minicpmo_5_5_turn.yaml") == turn_jobs
-    assert selected("tests/e2e/minicpmo_5_5_duplex_thinker_npu.yaml") == {duplex_job}
-    assert selected("tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
-    assert selected("tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py") == {duplex_job}
-    assert not selected("docker/Dockerfile.ci")
-    assert not selected("vllm_omni/deploy/minicpmo_4_5.yaml")
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == {
+        "Test",
+        "Online Test (A5)",
+    }
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/dfx/perf/tests/test_minicpmo_5_5_ready.json") == {"Perf Test"}
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
+    assert _selected_minicpmo_5_5_jobs(
+        pipeline, "tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py"
+    ) == {duplex_job}
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "docker/Dockerfile.ci")
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "recipes/OpenBMB/MiniCPM-o-5_5-950DT.yaml")
 
 
-@pytest.mark.parametrize("lane", ["ready", "nightly"])
-def test_minicpmo_5_5_npu_dependencies_are_job_local(lane):
-    pipeline = yaml.safe_load(Path(f".buildkite/npu/test-npu-{lane}.yml").read_text())
+@pytest.mark.parametrize(
+    ("platform", "pipeline_path"),
+    [
+        ("cuda", ".buildkite/cuda/test-ready.yml"),
+        ("cuda", ".buildkite/cuda/test-merge.yml"),
+        ("cuda", ".buildkite/cuda/test-nightly.yml"),
+        ("npu", ".buildkite/npu/test-npu-ready.yml"),
+        ("npu", ".buildkite/npu/test-npu-nightly.yml"),
+    ],
+)
+def test_minicpmo_5_5_dependencies_are_job_local(platform, pipeline_path):
+    pipeline = yaml.safe_load(Path(pipeline_path).read_text())
     steps = _leaf_steps(pipeline["steps"])
     jobs = {step["label"] for step in steps if "MiniCPM-o 5.5" in step.get("label", "")}
     assert jobs
-    assert {step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"} == jobs
-    if lane == "ready":
-        for key in ("ready-platforms-test", "ready-diffusion-online-moe-a5"):
-            step = next(s for s in steps if s.get("key") == key)
-            assert "PYTHONPATH" not in step.get("env", {})
-            cmds = _step_commands(step)
+    if platform == "cuda":
+        assert {step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"} == jobs
+        return
+
+    # NPU jobs must prepend /opt/minicpmo-5-5 in commands rather than replacing
+    # container or set_env.sh PYTHONPATH entries through step-level env.
+    preserve_expr = 'PYTHONPATH="/opt/minicpmo-5-5$${PYTHONPATH:+:$$PYTHONPATH}"'
+    assert all("PYTHONPATH" not in step.get("env", {}) for step in steps)
+    scoped_platform_keys = {"ready-platforms-test", "ready-diffusion-online-moe-a5"}
+    using_55 = {step["label"] for step in steps if any("/opt/minicpmo-5-5" in cmd for cmd in _step_commands(step))}
+    expected_using = jobs | {step["label"] for step in steps if step.get("key") in scoped_platform_keys}
+    assert using_55 == expected_using
+    for step in steps:
+        cmds = _step_commands(step)
+        label = step.get("label", "")
+        if label in jobs:
+            assert any(preserve_expr in cmd for cmd in cmds), label
+        elif step.get("key") in scoped_platform_keys:
             minicpm55_cmds = [c for c in cmds if "test_minicpmo_5_5_" in c]
             assert len(minicpm55_cmds) == 1
-            assert "/opt/minicpmo-5-5" in minicpm55_cmds[0]
+            assert preserve_expr in minicpm55_cmds[0]
             assert all("/opt/minicpmo-5-5" not in c for c in cmds if c not in minicpm55_cmds)
 
 

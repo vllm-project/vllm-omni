@@ -1342,11 +1342,23 @@ def test_minicpmo_5_5_duplex_eval_session_capacity(monkeypatch):
 
 
 def test_minicpmo_5_5_ready_perf_covers_cuda_and_npu():
+    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
+    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR
+    from vllm_omni.config.stage_config import load_deploy_config
+
     config = json.loads(Path(__file__).with_name("test_minicpmo_5_5_ready.json").read_text())[0]
     assert config["server_params"]["model"] == "openbmb/MiniCPM-o-5_5"
+    assert config["server_params"]["stage_config_name"] == "ci/minicpmo_5_5_turn.yaml"
     assert config["mark"][0]["hardware_marks"] == {"res": {"cuda": "H100", "npu": "A3"}, "num_cards": 2}
     assert "core_model" in config["mark"] and "omni" in config["mark"]
     assert config["benchmark_params"][0]["dataset_name"] == "seed-tts"
+    (paired,) = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
+    deploy_path = paired.values[0][2]
+    assert deploy_path and Path(deploy_path).is_file()
+    deploy = load_deploy_config(deploy_path)
+    assert deploy.pipeline == "minicpmo_5_5_turn"
+    assert deploy.session_mode == "turn"
+    assert [stage.max_num_seqs for stage in deploy.stages] == [16, 16, 16]
 
 
 def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, pytestconfig, minicpmo_duplex_config):

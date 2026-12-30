@@ -70,18 +70,8 @@ ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 # Stage the pinned upstream MiniCPM-o 5.5 model backport in a job-local import
 # path so non-5.5 NPU jobs retain the unmodified vLLM 0.36.0 and s3tokenizer
 # installs. Keep CUDA-only minicpmo-utils out of the NPU image.
-RUN mkdir -p /opt/minicpmo-5-5 && cd /opt/minicpmo-5-5 && \
-    curl -fsSL --retry 3 \
-        https://github.com/vllm-project/vllm/commit/d3e0270018e5f77054b3de951855007238176cd9.diff \
-        -o model.diff && \
-    echo "ed3a937bbba99e42fc6986a6b85e544be125be0d88d8aa256d9f4a41f6beb41f  model.diff" | sha256sum -c - && \
-    vllm_dir=$(TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'from importlib.util import find_spec; print(find_spec("vllm").submodule_search_locations[0])') && \
-    if [ ! -f "$vllm_dir/model_executor/models/minicpmo5_5.py" ]; then \
-        cp -as "$vllm_dir" vllm && \
-        cp --remove-destination "$vllm_dir"/model_executor/models/minicpm*.py vllm/model_executor/models/ && \
-        git apply --include='vllm/model_executor/models/minicpm*.py' model.diff; \
-    fi && \
-    rm -f model.diff
+COPY docker/stage_minicpmo_5_5.sh docker/
+RUN bash docker/stage_minicpmo_5_5.sh /opt/minicpmo-5-5
 
 FROM deps
 ARG APP_DIR=/vllm-workspace/vllm-omni

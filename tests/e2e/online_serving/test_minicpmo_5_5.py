@@ -2,18 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Online MiniCPM-o 5.5 turn inference on two H100s or two Ascend NPUs."""
 
-from pathlib import Path
-
 import pytest
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
+from tests.helpers.stage_config import get_deploy_config_path
 
 pytestmark = pytest.mark.omni
 
 _SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
-    stage_config_path=str(Path(__file__).resolve().parents[1] / "minicpmo_5_5_turn.yaml"),
+    stage_config_path=get_deploy_config_path("ci/minicpmo_5_5_turn.yaml"),
     server_args=["--trust-remote-code"],
     stage_init_timeout=1800,
     init_timeout=1800,

@@ -9,8 +9,8 @@
     ],
     "server_params": {
       "model": "openbmb/MiniCPM-o-5_5",
+      "stage_config_name": "ci/minicpmo_5_5_turn.yaml",
       "extra_cli_args": [
-        "--deploy-config", "tests/e2e/minicpmo_5_5_turn.yaml",
         "--trust-remote-code",
         "--stage-init-timeout", "1800",
         "--init-timeout", "1800"

@@ -3,7 +3,6 @@
 """Offline MiniCPM-o 5.5 turn inference on two H100s or two Ascend NPUs."""
 
 import os
-from pathlib import Path
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -11,12 +10,13 @@ import pytest
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_image
+from tests.helpers.stage_config import get_deploy_config_path
 
 pytestmark = pytest.mark.omni
 
 _RUNNER = (
     "openbmb/MiniCPM-o-5_5",
-    str(Path(__file__).resolve().parents[1] / "minicpmo_5_5_turn.yaml"),
+    get_deploy_config_path("ci/minicpmo_5_5_turn.yaml"),
     {"trust_remote_code": True, "stage_init_timeout": 1800},
 )
 

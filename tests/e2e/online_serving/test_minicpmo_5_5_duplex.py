@@ -39,7 +39,7 @@ _SERVER = OmniServerParams(
 # decoder, so NPU duplex exercises the Thinker-only realtime pipeline.
 _NPU_THINKER_SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
-    stage_config_path=str(Path(__file__).resolve().parents[1] / "minicpmo_5_5_duplex_thinker_npu.yaml"),
+    stage_config_path=get_deploy_config_path("ci/minicpmo_5_5_duplex_thinker_npu.yaml"),
     server_args=["--trust-remote-code"],
     stage_init_timeout=1800,
     init_timeout=1800,

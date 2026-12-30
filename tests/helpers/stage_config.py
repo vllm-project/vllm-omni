@@ -277,6 +277,10 @@ _DEPLOY_DIR = _REPO_ROOT / "vllm_omni" / "deploy"
 _CI_GENERATED_DIR = _REPO_ROOT / "tests" / ".ci_generated"
 
 
+def _npu_eager_compilation_config() -> dict[str, Any]:
+    return {"mode": 0, "cudagraph_mode": "NONE", "custom_ops": ["all"]}
+
+
 # CI overlays as Python dicts (LSP-friendly). Materialized on demand to
 # tests/.ci_generated/<model>.yaml via get_deploy_config_path("ci/<name>.yaml").
 _CI_OVERLAYS: dict[str, dict[str, Any]] = {
@@ -764,6 +768,185 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
                     "max_tokens": 128,
                     "seed": 42,
                     "repetition_penalty": 1.1,
+                },
+            },
+        ],
+    },
+    # Standalone TP2 eager turn CI deploy (decoupled from minicpmo_5_5_audio.yaml
+    # so CUDA duplex Talker graphs, speculative decoding, and duplex session
+    # caps cannot leak into turn E2E or Seed-TTS C16 perf runs).
+    "minicpmo_5_5_turn": {
+        "pipeline": "minicpmo_5_5_turn",
+        "session_mode": "turn",
+        "async_chunk": True,
+        "trust_remote_code": True,
+        "enable_prefix_caching": False,
+        "dtype": "bfloat16",
+        "connectors": {
+            "connector_of_shared_memory": {
+                "name": "SharedMemoryConnector",
+                "extra": {
+                    "connector_get_sleep_s": 0.01,
+                    "connector_get_max_wait_first_chunk": 3000,
+                    "connector_get_max_wait": 300,
+                    "codec_first_chunk_frames": 50,
+                    "codec_chunk_frames": 50,
+                    "codec_left_context_frames": 3,
+                    "token2wav_n_timesteps": 10,
+                    "token2wav_cfg_rate": 0.25,
+                },
+            },
+        },
+        "stages": [
+            {
+                "stage_id": 0,
+                "devices": "0,1",
+                "tensor_parallel_size": 2,
+                "max_num_seqs": 16,
+                "max_model_len": 4096,
+                "max_num_batched_tokens": 8192,
+                "gpu_memory_utilization": 0.67,
+                "enforce_eager": True,
+                "compilation_config": {"custom_ops": ["all"]},
+                "async_scheduling": False,
+                "enable_flashinfer_autotune": False,
+                "mamba_ssm_cache_dtype": "float32",
+                "mm_encoder_tp_mode": "data",
+                "attention_config": {"flash_attn_version": 2},
+                "limit_mm_per_prompt": {"image": 1, "audio": 1},
+                "hf_overrides": {
+                    "text_config": {
+                        "architectures": ["Qwen3_5MoeForCausalLM"],
+                    },
+                },
+                "default_sampling_params": {
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                    "max_tokens": 512,
+                    "repetition_penalty": 1.0,
+                    "detokenize": True,
+                },
+            },
+            {
+                "stage_id": 1,
+                "devices": "0",
+                "max_num_seqs": 16,
+                "max_model_len": 4096,
+                "max_num_batched_tokens": 8192,
+                "gpu_memory_utilization": 0.15,
+                "enforce_eager": True,
+                "output_connectors": {"to_stage_2": "connector_of_shared_memory"},
+                "hf_overrides": {
+                    "rope_parameters": {"rope_type": "default"},
+                    "text_config": {"rope_parameters": {"mrope_section": None}},
+                },
+                "default_sampling_params": {
+                    "temperature": 0.65,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                    "repetition_penalty": 1.05,
+                    "min_tokens": 0,
+                    "max_tokens": 4096,
+                    "seed": 42,
+                    "detokenize": False,
+                },
+            },
+            {
+                "stage_id": 2,
+                "devices": "1",
+                "max_num_seqs": 16,
+                "gpu_memory_utilization": 0.18,
+                "enforce_eager": True,
+                "enable_chunked_prefill": False,
+                "max_num_batched_tokens": 65536,
+                "max_model_len": 65536,
+                "input_connectors": {"from_stage_1": "connector_of_shared_memory"},
+                "default_sampling_params": {
+                    "temperature": 0.0,
+                    "top_p": 1.0,
+                    "top_k": -1,
+                    "max_tokens": 65536,
+                    "detokenize": True,
+                },
+            },
+        ],
+        "platforms": {
+            # KV cache caps follow the 64 GiB 910B2 recipe so Thinker + Talker
+            # / Code2Wav stay within device memory on two Ascend cards.
+            "npu": {
+                "stages": [
+                    {
+                        "stage_id": 0,
+                        "max_num_batched_tokens": 2048,
+                        "gpu_memory_utilization": 0.72,
+                        "kv_cache_memory_bytes": 1610612736,
+                        "attention_config": {},
+                        "compilation_config": _npu_eager_compilation_config(),
+                        "skip_mm_profiling": True,
+                        "renderer_num_workers": 1,
+                    },
+                    {
+                        "stage_id": 1,
+                        "async_scheduling": False,
+                        "max_num_batched_tokens": 2048,
+                        "max_logprobs": 0,
+                        "kv_cache_memory_bytes": 536870912,
+                        "compilation_config": _npu_eager_compilation_config(),
+                    },
+                    {
+                        "stage_id": 2,
+                        "async_scheduling": False,
+                        "compilation_config": _npu_eager_compilation_config(),
+                    },
+                ],
+            },
+        },
+    },
+    # Single-stage TP2 eager Thinker-only duplex deploy for Ascend NPU CI.
+    "minicpmo_5_5_duplex_thinker_npu": {
+        "pipeline": "minicpmo_5_5_thinker_only",
+        "session_mode": "duplex",
+        "async_chunk": False,
+        "trust_remote_code": True,
+        "enable_prefix_caching": False,
+        "dtype": "bfloat16",
+        "duplex_session": {
+            "max_sessions": 2,
+            "collect_stats": True,
+            "max_pending_output_bytes_per_session": 8388608,
+        },
+        "stages": [
+            {
+                "stage_id": 0,
+                "devices": "0,1",
+                "tensor_parallel_size": 2,
+                "max_num_seqs": "${duplex_session.max_sessions}",
+                "max_model_len": 8192,
+                "max_num_batched_tokens": 2048,
+                "gpu_memory_utilization": 0.72,
+                "kv_cache_memory_bytes": 1610612736,
+                "enforce_eager": True,
+                "async_scheduling": False,
+                "mamba_ssm_cache_dtype": "float32",
+                "mm_encoder_tp_mode": "data",
+                "attention_config": {},
+                "compilation_config": _npu_eager_compilation_config(),
+                "limit_mm_per_prompt": {"image": 1, "audio": 1, "video": 0},
+                "skip_mm_profiling": True,
+                "renderer_num_workers": 1,
+                "default_sampling_params": {
+                    "temperature": 0.7,
+                    "top_p": 0.8,
+                    "top_k": 100,
+                    "max_tokens": 20,
+                    "repetition_penalty": 1.05,
+                    "detokenize": True,
+                },
+                "hf_overrides": {
+                    "duplex_audio_encoder_cuda_graph_batch_sizes": [],
+                    "duplex_overlap_encoders": False,
+                    "duplex_audio_encoder_pinned_h2d": False,
                 },
             },
         ],
