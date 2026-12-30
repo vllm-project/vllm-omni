@@ -143,6 +143,7 @@ def ar2diffusion(
     text_prompt = original_prompt.get("prompt", "")
     use_system_prompt = original_prompt.get("use_system_prompt")
     custom_system_prompt = original_prompt.get("system_prompt")
+    bot_task = original_prompt.get("bot_task")
 
     # Prefer the AR's predicted output aspect (`<img_size_*><img_ratio_*>`
     # tail emitted by `HunyuanImage3ForCausalMM.sample` under the
@@ -182,7 +183,6 @@ def ar2diffusion(
         width,
         f"AR ratio_idx={ratio_idx}" if ar_predicted else "from prompt (no AR ratio token)",
     )
-
     diffusion_input: dict[str, Any] = {
         "prompt": text_prompt,
         "height": height,
@@ -207,6 +207,11 @@ def ar2diffusion(
         diffusion_input["use_system_prompt"] = use_system_prompt
     if custom_system_prompt is not None:
         diffusion_input["system_prompt"] = custom_system_prompt
+    # `dynamic` resolves its system prompt through bot_task.  The AR prompt
+    # tokens were built with this task, so the DiT layout must resolve the
+    # same trigger/system-prompt pair or its KV prefix cannot match.
+    if bot_task is not None:
+        diffusion_input["bot_task"] = bot_task
 
     # Forward multimodal data (original image for IT2I conditioning).
     # The diffusion pre_process_func reads multi_modal_data["image"], which
