@@ -15,6 +15,7 @@ required_reviewers:
   - "@Sy0307"
   - "@yenuo26"
   - "@NickCao"
+  - "@wuli666"
 primary_code_paths:
   - vllm_omni/engine/omni_engine_base.py
   - vllm_omni/engine/async_omni_engine.py

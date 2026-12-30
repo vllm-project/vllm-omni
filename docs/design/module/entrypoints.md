@@ -7,6 +7,7 @@ owners:
   - "@alex-jw-brooks"
   - "@linyueqian"
   - "@NickCao"
+  - "@wuli666"
 document_stewards:
   - "@hsliuustc0106"
   - "@Gaohan123"

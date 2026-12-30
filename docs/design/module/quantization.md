@@ -6,6 +6,7 @@ owners:
   - "@david6666666"
   - "@Isotr0py"
   - "@lishunyang12"
+  - "@wuli666"
 primary_code_paths:
   - vllm_omni/quantization/**
   - vllm_omni/diffusion/quantization/**
