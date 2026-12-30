@@ -182,6 +182,7 @@ def test_native_cache_can_switch_between_batched_and_single_units(monkeypatch) -
 
 def _ascend_audio_runtime(mocker, soc, *, colocated=True, requested=None):
     mocker.patch("vllm_omni.platforms.npu.ascend_warmup_patch._probe_soc_name", return_value=soc)
+    mocker.patch("vllm_omni.platforms.npu.is_a5", return_value=soc == "Ascend950DT")
     runtime = stage0_vision_runtime()
     runtime._colocated_npu_duplex = colocated and supports_colocated_npu_duplex_preparation()
     runtime._whisper_paged_kv = False
@@ -224,6 +225,9 @@ def test_native_audio_cache_without_stage_model(mocker):
         ("", True, None, "single"),
         ("Ascend910B2", True, None, "single"),
         ("Ascend910B2", True, True, "generic"),
+        ("Ascend950DT", True, None, "generic"),
+        ("Ascend950DT", True, False, "single"),
+        ("Ascend950DT", False, True, "generic"),
     ],
 )
 def test_stage0_ascend_audio_batching(mocker, soc, colocated, requested, route):
@@ -419,7 +423,7 @@ def test_isolated_graph_rejects_reentry_and_fences_work_on_error(mocker):
     encoder.config = SimpleNamespace(d_model=32, encoder_attention_heads=2)
     encoder.embed_positions.weight = torch.empty(40, 32)
     event = mocker.patch("torch.Event").return_value
-    stream = mocker.patch("torch.accelerator.current_stream").return_value
+    stream = mocker.patch("torch.cuda.current_stream").return_value
     graph = StreamingAudioGraphEncoder(
         encoder, nn.Identity(), nn.Identity(), unit_frames=24, pool_step=1, isolated_pool=True
     )
