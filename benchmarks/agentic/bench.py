@@ -178,7 +178,6 @@ def run_one(
         "subtype": step.subtype,
         "ok": True,
         "latency_s": latency,
-        "checks_passed": score.passed,
         "passed": score.passed,
         "score": score.to_dict(),
         "digest": image_digest(image),
@@ -299,8 +298,10 @@ def dimension_preview(runs: list[Trajectory]) -> dict[str, str]:
             verdict[key] = f"no: every step left is {next(iter(per_image), '')!r}, so there is nothing to compare"
         elif len(per_image) > MAX_VALUES:
             verdict[key] = f"no: {len(per_image)} values, too many to read"
-        elif images_ok:
+        elif images_ok and len(per_task) < len(groups):
             verdict[key] = "images only: it varies within a task, so delivery cannot be split by it"
+        elif images_ok:
+            verdict[key] = f"images only: {len(per_task)} trajectories are too few to split delivery by it"
         else:
             verdict[key] = f"no: {len(per_image)} values over {len(metas)} steps identifies them rather than grouping"
     return dict(sorted(verdict.items()))
@@ -500,7 +501,7 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
         for r in ok:
             checks.update(k for k, v in r["score"]["checks"].items() if v)
         passed = sum(r["passed"] for r in rs)
-        checks_ok = [r for r in ok if r.get("checks_passed")]
+        checks_ok = [r for r in ok if r.get("passed")]
         by_sub[sub] = {
             "steps": len(rs),
             "request_errors": len(rs) - len(ok),
@@ -565,7 +566,11 @@ def main(argv: list[str] | None = None) -> int:
     n = args.num_steps
     ds_trajectories: list[Trajectory] = []
     for spec in args.dataset:
-        ds = dataset.load(spec, n=n, seed=args.seed)
+        try:
+            ds = dataset.load(spec, n=n, seed=args.seed)
+        except ValueError as e:
+            print(f"[agentic] {e}", file=sys.stderr)
+            return 2
         print(f"[agentic] {ds.describe()}", file=sys.stderr)
         ds_trajectories.extend(ds.trajectories)
     steps = [s for t in ds_trajectories for s in t.steps]

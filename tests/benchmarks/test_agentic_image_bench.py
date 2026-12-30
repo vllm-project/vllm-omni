@@ -635,7 +635,6 @@ def test_the_report_shows_failure_rates_under_what_failed():
             "passed": i == 0,
             "latency_s": 1.0,
             "digest": f"d{i}",
-            "checks_passed": i == 0,
             "score": {"checks": {"ink_amount": True, "enough_regions": i == 0}},
             "meta": {},
         }
@@ -868,7 +867,6 @@ def test_preservation_is_reported_but_never_decides_a_pass():
             "subtype": "photo_edit",
             "ok": True,
             "passed": True,
-            "checks_passed": True,
             "latency_s": 1.0,
             "digest": f"d{i}",
             "score": {"keep_similarity": keep, "checks": {"edit_applied": True, "aspect_ratio": True}},
@@ -893,7 +891,6 @@ def test_the_report_separates_queueing_from_throughput_and_flags_partial_runs():
             "subtype": "coloring_page",
             "ok": True,
             "passed": True,
-            "checks_passed": True,
             "latency_s": 8.0,
             "digest": f"d{i}",
             "score": {"checks": {"aspect_ratio": True}},
@@ -1039,7 +1036,7 @@ def test_a_run_where_every_task_is_partial_still_prints_a_report():
     Args = _args(dataset_size=1)
 
     rows = [{"id": "a", "subtype": "coloring_page", "ok": True, "passed": True, "latency_s": 1.0, "digest": "d",
-             "checks_passed": True, "score": {"checks": {"aspect_ratio": True}},
+             "score": {"checks": {"aspect_ratio": True}},
              "meta": {"task": "t", "step": 1, "task_steps": 2}}]  # fmt: skip
     report = format_report(summarize(rows, 1.0, Args), Path("/tmp/x"))
     assert "none fully scorable (1 partly scorable" in report
@@ -1066,7 +1063,7 @@ def test_user_file_mistakes_are_counted_skips_not_model_failures(tmp_path):
     ds = dataset.from_jsonl(p)
     assert [s.id for s in ds.steps] == ["a"]
     assert ds.skipped == {
-        "source_from_step names no step of its task": 1,
+        "source_from_step names no earlier step of its task": 1,
         "keep_box is not [left, top, right, bottom] within 0-1": 1,
     }
 
@@ -1079,3 +1076,39 @@ def test_ids_repeating_across_dataset_files_stop_the_run(tmp_path, capsys):
     a, b = write_jsonl(tmp_path / "a", rows), write_jsonl(tmp_path / "b", rows)
     assert main(["--base-url", "x", "--model", "m", "--dataset", str(a), str(b), "--check-dataset"]) == 2
     assert "repeat across --dataset entries" in capsys.readouterr().err
+
+
+def test_step_references_must_name_an_earlier_step_that_survived_load(tmp_path):
+    """A chain broken by a skipped step, a forward reference and a self reference are all skips."""
+    Image.new("RGB", (8, 8)).save(tmp_path / "in.png")
+    base = {"category": "photo_edit", "prompt": "x"}
+    p = write_jsonl(
+        tmp_path,
+        [
+            {**base, "id": "a1", "task": "a", "step": 1, "source_image": "gone.png"},
+            {**base, "id": "a2", "task": "a", "step": 2, "source_from_step": 1},
+            {**base, "id": "a3", "task": "a", "step": 3, "source_from_step": 2},
+            {**base, "id": "b1", "task": "b", "step": 1, "source_image": "in.png"},
+            {**base, "id": "b2", "task": "b", "step": 2, "source_from_step": 3},
+            {**base, "id": "b3", "task": "b", "step": 3, "source_from_step": 3},
+        ],
+    )
+    ds = dataset.from_jsonl(p)
+    assert [s.id for s in ds.steps] == ["b1"]
+    assert ds.skipped == {"source_image not found": 1, "source_from_step names no earlier step of its task": 4}
+
+
+def test_ids_that_are_not_safe_file_names_are_skipped(tmp_path):
+    rows = [{"id": i, "category": "coloring_page", "prompt": "x"} for i in ("ok-1", "../x", "a" * 300, " sp")]
+    ds = dataset.from_jsonl(write_jsonl(tmp_path, rows))
+    assert [s.id for s in ds.steps] == ["ok-1"] and ds.skipped == {"id is not a safe file name": 3}
+
+
+def test_a_missing_dataset_file_exits_with_a_message(capsys):
+    assert main(["--base-url", "x", "--model", "m", "--dataset", "nope.jsonl", "--check-dataset"]) == 2
+    assert "no built-in dataset 'nope.jsonl'" in capsys.readouterr().err
+
+
+def test_label_preview_says_when_there_are_too_few_tasks():
+    runs = dataset.load("photo_edit", n=6).trajectories
+    assert dimension_preview(runs)["product"].startswith("images only: 2 trajectories are too few")

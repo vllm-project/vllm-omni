@@ -28,6 +28,7 @@ RESERVED = {
     "source_from_step",
     "keep_mask",
 }
+ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 PATHS = {"source_image", "keep_mask"}
 
 
@@ -162,10 +163,8 @@ def _resolve(dataset_file: Path, value: str) -> Path:
     return p if p.is_absolute() else dataset_file.parent / p
 
 
-def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
+def from_jsonl(path: Path) -> Dataset:
     """Read a team's exported requests. Unusable lines are counted, never guessed at."""
-    if known is None:
-        known = set(SCORERS)
     skipped: dict[str, int] = {}
     steps: list[Step] = []
     seen: set[str] = set()
@@ -190,7 +189,7 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                 skip("no prompt")
                 continue
             category = rec.get("category")
-            if not isinstance(category, str) or category not in known:
+            if not isinstance(category, str) or category not in SCORERS:
                 skip(f"no scorer for category {category!r}")
                 continue
             box = rec.get("keep_box")
@@ -213,6 +212,9 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                 skip(f"{category} without source_image or source_from_step")
                 continue
             rid = str(rec.get("id") or f"line-{lineno}")
+            if not (len(rid) <= 128 and rid[0].isalnum() and set(rid) <= ID_CHARS):
+                skip("id is not a safe file name")
+                continue
             if rid in seen:
                 skip("duplicate id")
                 continue
@@ -246,12 +248,19 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                     meta=meta,
                 )
             )
-    numbered = {(s.meta.get("task"), s.meta.get("step")) for s in steps if s.meta.get("task")}
-    kept = []
-    for s in steps:
-        ref = s.meta.get("source_from_step")
-        if ref is not None and (s.meta.get("task"), ref) not in numbered:
-            skip("source_from_step names no step of its task")
-        else:
-            kept.append(s)
-    return Dataset(trajectories=group(kept), source=str(path), skipped=skipped)
+    while True:
+        numbered = {(s.meta.get("task"), s.meta.get("step")) for s in steps if s.meta.get("task")}
+        bad = [s for s in steps if _dangling(s, numbered)]
+        if not bad:
+            break
+        for s in bad:
+            skip("source_from_step names no earlier step of its task")
+        steps = [s for s in steps if s not in bad]
+    return Dataset(trajectories=group(steps), source=str(path), skipped=skipped)
+
+
+def _dangling(step: Step, numbered: set) -> bool:
+    ref = step.meta.get("source_from_step")
+    if ref is None:
+        return False
+    return ref >= step.meta.get("step", 0) or (step.meta.get("task"), ref) not in numbered

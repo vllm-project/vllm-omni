@@ -143,7 +143,7 @@ Read it top down:
 | Line | Meaning |
 | --- | --- |
 | `AGENT TASKS … delivered` | tasks where every image passed, with 95% interval |
-| `only partly scorable` | tasks containing a category with no scorer; excluded |
+| `only partly scorable` | tasks with fewer scorable steps than their `task_steps` (a step skipped at load); excluded |
 | `images … accepted` | per-image rate; always ≥ delivery rate |
 | `what failed` | per check: share of images rejected, and number of tasks it caused to fail. Checks that rejected nothing are omitted |
 | `preserved` | edits only: how closely the `keep_box` / `keep_mask` region matches the source (1 = identical). Measured, not gated; low when a model moves or re-renders the subject |
@@ -206,7 +206,7 @@ One JSON object per line. Only `prompt` and `category` are required.
 | `task` | lines sharing a `task` form one deliverable |
 | `step` / `task_steps` | position in the task / total steps |
 | `source_image` | path of the image this step edits |
-| `source_from_step` | this step edits the output of step N of the same task |
+| `source_from_step` | this step edits the output of an earlier step N of the same task |
 | `keep_box` | `[left, top, right, bottom]` in 0–1: region the edit must preserve |
 | `keep_mask` | path to a mask (white = keep), narrowing `keep_box` to the subject's own pixels |
 
