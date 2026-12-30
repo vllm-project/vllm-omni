@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for rank-aware KV transfer (TP > 1) and heterogeneous TP support.
 
 Covers:
@@ -1053,3 +1053,65 @@ class TestAutoDetectTP:
             mgr = OmniKVTransferManager(config)
         assert mgr._tp_topo.source_tp_size == 2
         assert mgr._tp_topo.target_tp_size == 4
+
+
+class TestDirectionalTopologies:
+    def test_middle_stage_keeps_send_and_recv_edges_separate(self):
+        config = OmniKVCacheConfig(
+            connector_config={"type": "mock"},
+            from_stage="1",
+            to_stage="2",
+            stage_id="1",
+            engine_input_source=[0],
+            need_recv_cache=True,
+            need_send_cache=True,
+            from_tp=2,
+            to_tp=4,
+            send_from_tp=2,
+            send_to_tp=4,
+            recv_from_tp=2,
+            recv_to_tp=2,
+        )
+        with patch("vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank", return_value=1):
+            mgr = OmniKVTransferManager(config)
+
+        assert (mgr.tp_topology.source_tp_size, mgr.tp_topology.target_tp_size) == (2, 4)
+        assert (mgr.send_topology.source_tp_size, mgr.send_topology.target_tp_size) == (2, 4)
+        assert (mgr.recv_topology.source_tp_size, mgr.recv_topology.target_tp_size) == (2, 2)
+        assert mgr.send_topology.local_rank == 1
+        assert mgr.recv_topology.local_rank == 1
+
+    def test_directional_fields_fall_back_to_legacy_config(self):
+        config = OmniKVCacheConfig(
+            connector_config={"type": "mock"},
+            from_stage="0",
+            to_stage="1",
+            stage_id="1",
+            need_recv_cache=True,
+            from_tp=4,
+            to_tp=2,
+        )
+        with patch("vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank", return_value=0):
+            mgr = OmniKVTransferManager(config)
+
+        assert (mgr.send_topology.source_tp_size, mgr.send_topology.target_tp_size) == (4, 2)
+        assert (mgr.recv_topology.source_tp_size, mgr.recv_topology.target_tp_size) == (4, 2)
+        assert mgr.tp_topology is mgr.send_topology
+
+    def test_create_parses_directional_rank_mapping(self):
+        cfg = {
+            "connector_config": {"type": "mock"},
+            "rank_mapping": {
+                "from_tp": 2,
+                "to_tp": 4,
+                "send_from_tp": 2,
+                "send_to_tp": 4,
+                "recv_from_tp": 2,
+                "recv_to_tp": 2,
+            },
+        }
+        with patch("vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank", return_value=1):
+            mgr = OmniKVTransferManager._create(cfg)
+
+        assert (mgr.send_topology.source_tp_size, mgr.send_topology.target_tp_size) == (2, 4)
+        assert (mgr.recv_topology.source_tp_size, mgr.recv_topology.target_tp_size) == (2, 2)
