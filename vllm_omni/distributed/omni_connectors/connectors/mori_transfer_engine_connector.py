@@ -132,6 +132,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         self._local_buffers: dict[str, Any] = {}
         self._unread_chunks: dict[str, set[str]] = {}
         self._in_flight_buffers: set[str] = set()
+        self._deferred_cleanup_buffers: set[str] = set()
         self._local_buffers_lock = threading.Lock()
         self._req_local = threading.local()
         self._worker_local = threading.local()
@@ -485,9 +486,8 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                     is_fast_path,
                     _time_mod.monotonic(),
                 )
-                prefix = self._chunk_prefix(put_key)
-                if prefix is not None:
-                    self._unread_chunks.setdefault(prefix, set()).add(put_key)
+                self._deferred_cleanup_buffers.discard(put_key)
+                self._remember_unread_locked(put_key)
 
             metadata = {
                 "source_host": self.host,
@@ -665,6 +665,11 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             return None
         return f"{prefix}_"
 
+    def _remember_unread_locked(self, key: str) -> None:
+        prefix = self._chunk_prefix(key)
+        if prefix is not None:
+            self._unread_chunks.setdefault(prefix, set()).add(key)
+
     def _forget_unread_locked(self, key: str) -> None:
         prefix = self._chunk_prefix(key)
         if prefix is not None and (keys := self._unread_chunks.get(prefix)):
@@ -683,6 +688,9 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             keys = self._unread_chunks.pop(key_prefix, ())
             for key in keys:
                 self._release_buffer_locked(key)
+            for key in self._in_flight_buffers:
+                if self._chunk_prefix(key) == key_prefix:
+                    self._deferred_cleanup_buffers.add(key)
             return len(keys)
 
     def cleanup(
@@ -696,9 +704,13 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         if from_stage is not None and to_stage is not None:
             request_id = self._make_key(request_id, from_stage, to_stage)
         with self._local_buffers_lock:
-            if request_id in self._local_buffers and request_id not in self._in_flight_buffers:
-                self._forget_unread_locked(request_id)
-                self._release_buffer_locked(request_id)
+            if request_id not in self._local_buffers:
+                return
+            if request_id in self._in_flight_buffers:
+                self._deferred_cleanup_buffers.add(request_id)
+                return
+            self._forget_unread_locked(request_id)
+            self._release_buffer_locked(request_id)
 
     # -------------------------------------------------------------- health()
     def health(self) -> dict[str, Any]:
@@ -735,6 +747,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                 self._release_buffer_locked(key)
             self._unread_chunks.clear()
             self._in_flight_buffers.clear()
+            self._deferred_cleanup_buffers.clear()
 
         cache: dict[str, zmq.Socket] | None = getattr(self._req_local, "cache", None)
         if cache:
@@ -954,8 +967,13 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             finally:
                 with self._local_buffers_lock:
                     self._in_flight_buffers.discard(pull.request_id)
-                    if success and pull.request_id in self._local_buffers:
-                        self._release_buffer_locked(pull.request_id)
+                    deferred = pull.request_id in self._deferred_cleanup_buffers
+                    self._deferred_cleanup_buffers.discard(pull.request_id)
+                    if pull.request_id in self._local_buffers:
+                        if success or deferred:
+                            self._release_buffer_locked(pull.request_id)
+                        else:
+                            self._remember_unread_locked(pull.request_id)
 
             if success:
                 response_queue.put((identity, TRANS_DONE))
@@ -979,7 +997,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         try:
             q: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
             with self._local_buffers_lock:
-                item = self._local_buffers.get(q.request_id)
+                item = None if q.request_id in self._deferred_cleanup_buffers else self._local_buffers.get(q.request_id)
             if not item:
                 response_queue.put((identity, INFO_NOT_FOUND))
             else:

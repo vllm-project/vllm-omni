@@ -194,6 +194,7 @@ def test_in_flight_write_blocks_cleanup_ttl_duplicate_pull_and_put(
             assert mori_sender.engine.batch_write_mock.call_count == 1
 
             mori_sender.cleanup("a_0_0", "0", "1")
+            assert "a_0_0@0_1" in mori_sender._deferred_cleanup_buffers
             future_now = mori._time_mod.monotonic() + mori._BUFFER_TTL_SECONDS + 1.0
             monkeypatch.setattr(mori._time_mod, "monotonic", lambda: future_now)
             mori_sender._cleanup_stale_buffers()
@@ -209,8 +210,10 @@ def test_in_flight_write_blocks_cleanup_ttl_duplicate_pull_and_put(
 
     assert responses.get_nowait()[1] == (mori.TRANS_DONE if outcome == "ok" else mori.TRANS_ERROR)
     assert not mori_sender._in_flight_buffers
+    assert not mori_sender._deferred_cleanup_buffers
+    assert "a_0_0@0_1" not in mori_sender._local_buffers
     assert mori_sender.cleanup_prefix("a_0_") == 0
-    assert mori_sender.allocator.free_blocks == ([(0, 4096)] if outcome == "ok" else [])
+    assert mori_sender.allocator.free_blocks == [(0, 4096)]
     assert "b_0_0@0_1" in mori_sender._local_buffers
 
 
@@ -224,6 +227,104 @@ def test_mismatched_length_pull_does_not_block_cleanup_prefix(mori_sender):
     assert not mori_sender._in_flight_buffers
     assert mori_sender.cleanup_prefix("a_0_") == 1
     assert mori_sender.allocator.free_blocks == [(0, 4096)]
+
+
+@pytest.mark.parametrize("outcome", ["failed", "error"])
+def test_failed_pull_restores_unread_for_cleanup_prefix(mori_sender, monkeypatch: pytest.MonkeyPatch, outcome: str):
+    free_calls: list[tuple[int, int]] = []
+    orig_free = mori_sender.allocator.free
+
+    def _spy_free(offset: int, size: int) -> None:
+        free_calls.append((offset, size))
+        orig_free(offset, size)
+
+    monkeypatch.setattr(mori_sender.allocator, "free", _spy_free)
+    mori_sender.engine.batch_write_mock.side_effect = [
+        RuntimeError("write failed") if outcome == "error" else [_FakeTransferStatus(failed=True)]
+    ]
+
+    assert mori_sender.put("0", "1", "a_0_0", torch.ones(1))[0]
+    pull_payload = _pull_payload("a_0_0")
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+
+    mori_sender._handle_pull_request(responses, "", b"id", pull_payload)
+    assert responses.get_nowait()[1] == mori.TRANS_ERROR
+    assert not mori_sender._in_flight_buffers
+    assert not mori_sender._deferred_cleanup_buffers
+    assert free_calls == []
+    assert "a_0_0@0_1" in mori_sender._local_buffers
+
+    assert mori_sender.cleanup_prefix("a_0_") == 1
+    assert free_calls == [(0, 4)]
+    assert not mori_sender._local_buffers
+    assert not mori_sender._unread_chunks
+    assert mori_sender.allocator.free_blocks == [(0, 4096)]
+
+    mori_sender._handle_pull_request(responses, "", b"late", pull_payload)
+    assert responses.get_nowait()[1] == mori.TRANS_ERROR
+    assert mori_sender.engine.batch_write_mock.call_count == 1
+
+
+@pytest.mark.parametrize("mori_sender", [2], indirect=True)
+@pytest.mark.parametrize("outcome", ["ok", "failed", "error"])
+def test_cleanup_prefix_during_in_flight_pull_defers_retirement(
+    mori_sender, monkeypatch: pytest.MonkeyPatch, outcome: str
+):
+    started, finish = threading.Event(), threading.Event()
+    free_calls: list[tuple[int, int]] = []
+    orig_free = mori_sender.allocator.free
+
+    def _spy_free(offset: int, size: int) -> None:
+        free_calls.append((offset, size))
+        orig_free(offset, size)
+
+    def _write(*args, **kwargs):
+        started.set()
+        assert finish.wait(timeout=5)
+        if outcome == "error":
+            raise RuntimeError("write failed")
+        return [_FakeTransferStatus(failed=(outcome == "failed"), message="rdma error")]
+
+    monkeypatch.setattr(mori_sender.allocator, "free", _spy_free)
+    mori_sender.engine.batch_write_mock.side_effect = _write
+    assert mori_sender.put("0", "1", "a_0_0", torch.ones(1))[0]
+    assert mori_sender.put("0", "1", "a_0_1", torch.ones(1))[0]
+
+    pull_payload = _pull_payload("a_0_0")
+    responses: Queue[tuple[bytes, bytes]] = Queue()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pull = executor.submit(mori_sender._handle_pull_request, responses, "", b"id", pull_payload)
+        try:
+            assert started.wait(timeout=5)
+
+            assert mori_sender.cleanup_prefix("a_0_") == 1
+            assert free_calls == [(4096, 4)]
+            assert "a_0_0@0_1" in mori_sender._local_buffers
+            assert "a_0_0@0_1" in mori_sender._deferred_cleanup_buffers
+            assert mori_sender.cleanup_prefix("a_0_") == 0
+            assert free_calls == [(4096, 4)]
+
+            full_key = mori.MoriTransferEngineConnector._make_key("a_0_0", "0", "1")
+            query_payload = mori.QUERY_INFO + msgspec.msgpack.encode(mori.QueryRequest(full_key))
+            q_resp: Queue[tuple[bytes, bytes]] = Queue()
+            mori_sender._handle_pull_request(q_resp, "", b"q", query_payload)
+            assert q_resp.get_nowait()[1] == mori.INFO_NOT_FOUND
+        finally:
+            finish.set()
+        pull.result(timeout=5)
+
+    assert responses.get_nowait()[1] == (mori.TRANS_DONE if outcome == "ok" else mori.TRANS_ERROR)
+    assert free_calls == [(4096, 4), (0, 4)]
+    assert not mori_sender._local_buffers
+    assert not mori_sender._unread_chunks
+    assert not mori_sender._in_flight_buffers
+    assert not mori_sender._deferred_cleanup_buffers
+    assert mori_sender.allocator.free_blocks == [(0, 8192)]
+    assert mori_sender.cleanup_prefix("a_0_") == 0
+
+    mori_sender._handle_pull_request(responses, "", b"late", pull_payload)
+    assert responses.get_nowait()[1] == mori.TRANS_ERROR
+    assert mori_sender.engine.batch_write_mock.call_count == 1
 
 
 @pytest.mark.parametrize("outcome", ["failed", "error"])
@@ -246,13 +347,17 @@ def test_retry_after_failed_pull_releases_once(mori_sender, monkeypatch: pytest.
     mori_sender._handle_pull_request(responses, "", b"id", pull_payload)
     assert responses.get_nowait()[1] == mori.TRANS_ERROR
     assert not mori_sender._in_flight_buffers
-    assert mori_sender.cleanup_prefix("a_0_") == 0
+    assert not mori_sender._deferred_cleanup_buffers
+    assert "a_0_0@0_1" in mori_sender._unread_chunks.get("a_0_", set())
     assert free_calls == []
 
     mori_sender._handle_pull_request(responses, "", b"retry", pull_payload)
     assert responses.get_nowait()[1] == mori.TRANS_DONE
     assert not mori_sender._local_buffers
+    assert not mori_sender._unread_chunks
     assert not mori_sender._in_flight_buffers
+    assert not mori_sender._deferred_cleanup_buffers
+    assert mori_sender.cleanup_prefix("a_0_") == 0
     assert free_calls == [(0, 4)]
 
 

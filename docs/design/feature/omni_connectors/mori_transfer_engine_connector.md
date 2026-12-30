@@ -80,12 +80,16 @@ that external request ID and source stage before the 300 s TTL sweep.
 
 The first valid pull request claims the chunk under the buffer lock and marks
 it in flight. A metadata query (`QUERY_INFO`) alone does not claim it. Once in
-flight, duplicate pulls, replacement `put()` calls, explicit `cleanup()`, and
-periodic TTL sweeps leave the source buffer untouched until `batch_write()`
-finishes. Successful writes retire and release sender-owned memory before
-replying `TRANS_DONE`; failed writes keep the buffer for retry. For a borrowed
-`ManagedBuffer`, retiring the publication leaves the caller responsible for
-releasing the memory.
+flight, duplicate pulls, replacement `put()` calls, explicit `cleanup()`,
+`cleanup_prefix()`, and periodic TTL sweeps leave the source buffer untouched
+until `batch_write()` finishes. Successful writes retire and release
+sender-owned memory before replying `TRANS_DONE`. Failed writes restore unread
+tracking so live requests remain retryable while subsequent `cleanup_prefix()`
+calls can still reclaim them; if `cleanup()` or `cleanup_prefix()` arrives
+while a write is already in flight, retirement is deferred and the buffer is
+released as soon as `batch_write()` finishes even if the write fails. For a
+borrowed `ManagedBuffer`, retiring the publication leaves the caller
+responsible for releasing the memory.
 
 For more details, refer to the
 [Mori repository](https://github.com/ROCm/mori).
