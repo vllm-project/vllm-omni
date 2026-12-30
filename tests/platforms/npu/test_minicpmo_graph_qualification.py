@@ -669,8 +669,8 @@ def test_prefill_failed_repack_does_not_publish_partial_weights(monkeypatch):
     torch.testing.assert_close(first._minicpmo_w8a8_gate_up, before)
 
 
-@pytest.mark.parametrize("setup_failure", [True, False])
-def test_disabled_fused_decode_releases_cached_graphs(monkeypatch, setup_failure):
+@pytest.mark.parametrize("failure", ["setup", "replay", "guard"])
+def test_native_fused_decode_fallback(monkeypatch, failure):
     runner = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=512),
         vllm_config=SimpleNamespace(cache_config=SimpleNamespace(block_size=128)),
@@ -678,15 +678,20 @@ def test_disabled_fused_decode_releases_cached_graphs(monkeypatch, setup_failure
         _talker_fused_graphs={256: object()},
         _run_kstep_frames=Mock(return_value="reference"),
     )
-    live = SimpleNamespace(info={"native_duplex": True}, metadata={"layer": object()})
+    live = SimpleNamespace(info={"native_duplex": True}, metadata={"layer": object()}, request_id="req")
     monkeypatch.setattr(talker_fused_decode, "prepare_step", lambda *args: live)
-    graph = Mock(layer_names=("layer",), native_failed=False, native_checks=0, native_attempts=0)
-    graph.run.side_effect = RuntimeError("capture failed")
-    factory = Mock(return_value=graph, side_effect=ValueError("setup failed") if setup_failure else None)
+    graph = Mock(layer_names=("layer",), native_failed=False, native_checks=2)
+    if failure == "guard":
+        graph.run.return_value = (None, None)
+        monkeypatch.setattr(talker_fused_decode, "summarize", lambda _: (None, None, True, 0))
+    else:
+        graph.run.side_effect = RuntimeError("capture failed")
+    factory = Mock(return_value=graph, side_effect=ValueError("setup failed") if failure == "setup" else None)
     monkeypatch.setattr(talker_fused_decode, "TalkerFusedGraph", factory)
     batch = SimpleNamespace(seq_lens_np=np.array([64]))
     assert talker_fused_decode.run_fused_step(runner, None, {}, batch, None) == "reference"
-    assert runner._talker_fused_disabled
-    assert not runner._talker_fused_graphs
-    if not setup_failure:
+    if failure != "guard":
+        assert runner._talker_fused_disabled
+        assert not runner._talker_fused_graphs
+    if failure != "setup":
         graph.restore_kv.assert_called_once_with(graph.snapshot_kv.return_value)

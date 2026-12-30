@@ -2411,14 +2411,17 @@ PCM. Whisper encodes one or two ready units without waiting for another session.
 After a weight reload, the worker uses ordinary vision and per-session audio
 instead of replaying graphs that captured projections from the previous weights.
 Restart the worker to restore those optimizations.
-The bundled NPU Thinker stage sets `enable_whisper_paged_kv: true` directly
-on the stage. Custom stages that omit the field default to `false`. Ten slots reserve 1,440 MiB
+The bundled NPU profile enables Whisper paging on Stage 0. To opt out, set
+`enable_whisper_paged_kv: false` directly on Stage 0 under `platforms.npu.stages`
+and restart the worker. This keeps native audio batching and skips both the
+Whisper pool and graph capture. Custom stages that omit the field default to
+`false`. Preparation alone does not enable paging.
+
+With paging enabled, ten slots reserve 1,440 MiB
 for BF16 Whisper history before automatic KV sizing. Steady 50-position
 units replay SDPA graphs with separate Q, K and V projections. The admission
 limit remains 16. When slots run out, compatible requests use native pairs.
-Only the active pair copies unexpired history. Unpaired requests run individually. Set the option to `false` to use the
-legacy batched encoder without the pool or Whisper graph capture. Dedicated
-preparation alone does not enable paging.
+Only the active pair copies unexpired history. Unpaired requests run individually.
 
 For common camera sizes the NPU performs bicubic resize and BF16 patch packing.
 The first output per geometry is checked against the CPU path. The 24 by 43

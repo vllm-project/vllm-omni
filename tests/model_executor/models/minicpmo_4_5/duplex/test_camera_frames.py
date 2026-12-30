@@ -59,6 +59,28 @@ def test_cube_frame_preserves_checkpoint_precision(mocker):
     wrapper.process.assert_not_called()
 
 
+def test_cube_warmup_failure_disables_all_geometries(mocker):
+    import sys
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import duplex_cube_frame_preprocess as cube
+
+    processor = cube.CubeFramePreprocessor(None)
+    kernel = mocker.Mock()
+    kernel.warmup_cube_bicubic.side_effect = RuntimeError("warmup failed")
+    mocker.patch.dict(sys.modules, {"vllm_omni.platforms.npu.models.minicpmo_cube_bicubic": kernel})
+    processor.warmup("cpu")
+    assert processor._device_index is None
+    kernel.warmup_cube_bicubic.assert_not_called()
+
+    mocker.patch.object(cube.torch, "device", return_value=mocker.Mock(type="npu", index=None))
+    mocker.patch.object(cube.torch.accelerator, "current_device_index", return_value=3)
+    processor.warmup("npu")
+    kernel.warmup_cube_bicubic.assert_called_once_with("npu")
+    assert processor._device_index == 3
+    for size in cube.GEOMETRIES:
+        assert processor.stage(Image.new("RGB", size), 1) is None
+
+
 def test_cube_staging_selects_worker_device(monkeypatch):
     from unittest.mock import MagicMock
 
