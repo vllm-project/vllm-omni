@@ -40,7 +40,8 @@ class _VideoComponent(nn.Module):
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_file_backed_video_decoder_binds_only_decoder_weights(tmp_path, monkeypatch, missing):
+@pytest.mark.parametrize("encode_only", [False, True], ids=["decoder", "encoder"])
+def test_file_backed_video_vae_binds_only_requested_weights(tmp_path, monkeypatch, missing, encode_only):
     from vllm_omni.diffusion.models.minimax_h3 import vae
 
     monkeypatch.setattr(sys.modules[__name__], "_SOURCE_CLASSES", {"VideoModel": _VideoModel}, raising=False)
@@ -72,8 +73,9 @@ def test_file_backed_video_decoder_binds_only_decoder_weights(tmp_path, monkeypa
         "decoder.weight": torch.arange(4, dtype=torch.float32).view(2, 2),
         "decoder.mask_token": torch.ones(2),
     }
+    required = "quant_conv.weight" if encode_only else "post_quant_conv.weight"
     if missing:
-        del weights["post_quant_conv.weight"]
+        del weights[required]
     save_file(weights, tmp_path / "model.safetensors")
     mapped = {}
 
@@ -88,18 +90,28 @@ def test_file_backed_video_decoder_binds_only_decoder_weights(tmp_path, monkeypa
             yield SimpleNamespace(keys=checkpoint.keys, get_tensor=get_tensor)
 
     monkeypatch.setattr(vae, "safe_open", track_mappings)
-    kwargs = dict(device=torch.device("cpu"), decode_only=True, file_backed=True, pin_memory=False)
+    kwargs = dict(
+        device=torch.device("cpu"),
+        encode_only=encode_only,
+        decode_only=not encode_only,
+        file_backed=True,
+        pin_memory=False,
+    )
     with pytest.raises(ValueError, match="trust-remote-code"):
         vae.MiniMaxH3VideoVAE(str(tmp_path), **kwargs)
     if missing:
-        with pytest.raises(RuntimeError, match="post_quant_conv.weight"):
+        with pytest.raises(RuntimeError, match=required):
             vae.MiniMaxH3VideoVAE(str(tmp_path), trust_remote_code=True, **kwargs)
         return
 
     video = vae.MiniMaxH3VideoVAE(str(tmp_path), trust_remote_code=True, **kwargs)
-    assert not hasattr(video.model, "encoder") and not hasattr(video.model, "quant_conv")
-    assert set(mapped) == {"decoder.weight", "post_quant_conv.weight", "decoder.mask_token"}
+    if encode_only:
+        assert not hasattr(video.model, "decoder") and not hasattr(video.model, "post_quant_conv")
+        assert set(mapped) == {"encoder.weight", "quant_conv.weight"}
+    else:
+        assert not hasattr(video.model, "encoder") and not hasattr(video.model, "quant_conv")
+        assert set(mapped) == {"decoder.weight", "post_quant_conv.weight", "decoder.mask_token"}
+        torch.testing.assert_close(video.model.decoder.inv_freq, torch.tensor([0.0, 1.0]))
     for name, tensor in video.model.state_dict().items():
         assert tensor.data_ptr() == mapped[name].data_ptr()
         torch.testing.assert_close(tensor, weights[name])
-    torch.testing.assert_close(video.model.decoder.inv_freq, torch.tensor([0.0, 1.0]))

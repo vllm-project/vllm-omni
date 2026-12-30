@@ -2399,6 +2399,7 @@ class MiniMaxH3Pipeline(
                         encode_only=True,
                         decode_only=False,
                         decoder_source=None,
+                        file_backed=True,
                         pin_memory=False,
                     )
                 if self._media_requires_audio_encoder(media):

@@ -300,11 +300,15 @@ def _load_video_vae_encoder(
     return component_cls(model)
 
 
-def _load_file_backed_video_decoder(component_path: str, config: dict[str, Any]) -> nn.Module:
+def _load_file_backed_video_vae(component_path: str, config: dict[str, Any], *, encode_only: bool) -> nn.Module:
     component_cls, model = _build_video_vae_model(component_path, config, meta_parameters=True)
     weights_path = Path(component_path) / str(config["source_path"]) / str(config["source_safetensors_path"])
-    _remove_modules(model, ("encoder", "quant_conv"))
-    _load_selected_state_dict(model, weights_path, ("decoder.", "post_quant_conv."), assign=True)
+    if encode_only:
+        _remove_modules(model, ("decoder", "post_quant_conv"))
+        _load_selected_state_dict(model, weights_path, ("encoder.", "quant_conv."), assign=True)
+    else:
+        _remove_modules(model, ("encoder", "quant_conv"))
+        _load_selected_state_dict(model, weights_path, ("decoder.", "post_quant_conv."), assign=True)
     model.eval()
     return component_cls(model)
 
@@ -556,18 +560,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             raise ValueError("offline video_vae weights cannot be combined with online video_vae MXFP8")
         self.config_dict = _load_component_config(component_path)
         _check_trust_remote_code(component_path, self.config_dict, trust_remote_code)
-        if self.encode_only:
+        native_decode_only = (
+            self.decode_only and decoder_path is None and lightvae_decoder_path is None and decoder_quant is None
+        )
+        if file_backed and (self.encode_only or native_decode_only):
+            self.remote = _load_file_backed_video_vae(component_path, self.config_dict, encode_only=self.encode_only)
+        elif self.encode_only:
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
         elif offline_checkpoint is not None:
             self.remote = _load_offline_video_vae(component_path, self.config_dict, offline_checkpoint)
-        elif (
-            file_backed
-            and self.decode_only
-            and decoder_path is None
-            and lightvae_decoder_path is None
-            and decoder_quant is None
-        ):
-            self.remote = _load_file_backed_video_decoder(component_path, self.config_dict)
         else:
             with _vae_build_dtype(build_fp32):
                 self.remote = _load_remote_component(

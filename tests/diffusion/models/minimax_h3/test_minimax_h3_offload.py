@@ -117,6 +117,7 @@ def test_file_backed_encode_only_vae_stages_codecs_on_demand(media, encode_video
             encode_only=True,
             decode_only=False,
             decoder_source=None,
+            file_backed=True,
             pin_memory=False,
         )
     else:
