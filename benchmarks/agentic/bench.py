@@ -43,8 +43,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--num-steps",
         type=int,
-        default=100,
-        help="Image steps to run per --dataset entry (default 100). Whole tasks are taken, so it may overshoot.",
+        default=None,
+        help="Image steps to run per --dataset entry: default 100 for a built-in sample, all lines for a file. "
+        "Whole tasks are taken, so it may overshoot.",
     )
     p.add_argument(
         "--budget",
@@ -98,8 +99,8 @@ def _split_param(item: str, parser: argparse.ArgumentParser) -> tuple[str, str]:
     try:
         parsed = json.loads(value)
     except ValueError:
-        parsed = value
-    return key.strip(), parsed
+        return key.strip(), value
+    return key.strip(), parsed if json.dumps(parsed) == value else value
 
 
 def run_trajectory(
@@ -298,10 +299,13 @@ def dimension_preview(runs: list[Trajectory]) -> dict[str, str]:
             verdict[key] = f"no: every step left is {next(iter(per_image), '')!r}, so there is nothing to compare"
         elif len(per_image) > MAX_VALUES:
             verdict[key] = f"no: {len(per_image)} values, too many to read"
-        elif images_ok and len(per_task) < len(groups):
+        elif images_ok and any(len({m.get(key) for m in g} - {None}) > 1 for g in groups.values()):
             verdict[key] = "images only: it varies within a task, so delivery cannot be split by it"
         elif images_ok:
-            verdict[key] = f"images only: {len(per_task)} trajectories are too few to split delivery by it"
+            verdict[key] = (
+                f"images only: {len(per_task)} of {len(groups)} trajectories carry it throughout, "
+                "too few to split delivery by it"
+            )
         else:
             verdict[key] = f"no: {len(per_image)} values over {len(metas)} steps identifies them rather than grouping"
     return dict(sorted(verdict.items()))
@@ -608,10 +612,9 @@ def main(argv: list[str] | None = None) -> int:
     args.deadline = deadline
 
     runs = ds_trajectories
-    steps = sum(len(c) for c in runs)
     budget_note = f", stopping after {args.budget}" if deadline else ""
     print(
-        f"[agentic] {len(runs)} trajectories, {steps} steps{budget_note} "
+        f"[agentic] {len(runs)} trajectories, {len(steps)} steps{budget_note} "
         f"(a trajectory is delivered only if every step passes)",
         file=sys.stderr,
     )

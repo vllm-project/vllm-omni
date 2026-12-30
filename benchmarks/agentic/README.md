@@ -144,7 +144,7 @@ Read it top down:
 | --- | --- |
 | `AGENT TASKS … delivered` | tasks where every image passed, with 95% interval |
 | `only partly scorable` | tasks with fewer scorable steps than their `task_steps` (a step skipped at load); excluded |
-| `images … accepted` | per-image rate; always ≥ delivery rate |
+| `images … accepted` | per-image rate across all tasks |
 | `what failed` | per check: share of images rejected, and number of tasks it caused to fail. Checks that rejected nothing are omitted |
 | `preserved` | edits only: how closely the `keep_box` / `keep_mask` region matches the source (1 = identical). Measured, not gated; low when a model moves or re-renders the subject |
 | `latency` | per request as the client sees it, including queueing |
@@ -232,7 +232,7 @@ skipped and counted, and the rest still runs.
 | `--dataset` | both built-in samples | one or more `.jsonl` files or built-in names, space-separated |
 | `--check-dataset` | — | load, report, exit; sends no requests |
 | `--budget` | none | `90s`, `20m`, `1h`; no new task starts after it, running ones finish and are counted |
-| `--num-steps` | 100 | images to run per `--dataset` entry; whole tasks are taken, so may overshoot |
+| `--num-steps` | 100 / all | images to run per `--dataset` entry: 100 for a built-in sample, every line for a file; whole tasks are taken, so may overshoot |
 | `--concurrency` | 4 | tasks in flight |
 | `--num-inference-steps` | 20 | denoising steps |
 | `--gen-param K=V` | — | extra generation field; repeatable |

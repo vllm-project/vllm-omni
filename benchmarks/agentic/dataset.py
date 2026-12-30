@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from benchmarks.agentic.scorers import SCORERS
-from benchmarks.agentic.steps import SUBTYPES, Step, Trajectory  # noqa: F401
+from benchmarks.agentic.steps import SUBTYPES, Step, Trajectory
 
 DEFAULT_SIZE = (1024, 1024)
 MEGAPIXELS = 1.05
@@ -48,6 +48,7 @@ class Dataset:
     trajectories: list[Trajectory]
     source: str
     skipped: dict[str, int] = field(default_factory=dict)
+    total_steps: int | None = None
 
     @property
     def steps(self) -> list[Step]:
@@ -59,6 +60,8 @@ class Dataset:
             f"{len(self.trajectories)} trajectories, {len(self.steps)} steps "
             f"from {self.source}, categories: {', '.join(categories) or 'none'}"
         )
+        if self.total_steps and self.total_steps > len(self.steps):
+            out += f" (sampled from {self.total_steps}; pass a larger --num-steps for more)"
         if self.skipped:
             out += "; skipped " + ", ".join(f"{n} {why}" for why, n in sorted(self.skipped.items()))
         return out
@@ -96,21 +99,21 @@ def sample(trajectories: list[Trajectory], n: int, seed: int = 0) -> list[Trajec
                     break
             if not took:
                 break
-    picked = list(picked)
     random.Random(seed).shuffle(picked)
     return picked
 
 
-def load(spec: str, n: int = 100, seed: int = 0) -> Dataset:
-    """A built-in sample by name, or a team's own requests by path."""
+def load(spec: str, n: int | None = None, seed: int = 0) -> Dataset:
+    """A built-in sample by name (``n`` steps, default 100), or a team's own requests by path (all, or ``n``)."""
     if spec in SUBTYPES:
-        built_in = group(SUBTYPES[spec](n=n, seed=seed))
+        built_in = group(SUBTYPES[spec](n=n or 100, seed=seed))
         return Dataset(trajectories=built_in, source=f"built-in sample '{spec}'")
     path = Path(spec)
     if not path.exists():
         raise ValueError(f"no built-in dataset '{spec}' and no file at that path. Built-ins: {sorted(SUBTYPES)}")
     ds = from_jsonl(path)
-    ds.trajectories = sample(ds.trajectories, n, seed=seed)
+    ds.total_steps = len(ds.steps)
+    ds.trajectories = sample(ds.trajectories, n or ds.total_steps, seed=seed)
     return ds
 
 
@@ -215,10 +218,10 @@ def from_jsonl(path: Path) -> Dataset:
             if not (len(rid) <= 128 and rid[0].isalnum() and set(rid) <= ID_CHARS):
                 skip("id is not a safe file name")
                 continue
-            if rid in seen:
+            if rid.lower() in seen:
                 skip("duplicate id")
                 continue
-            seen.add(rid)
+            seen.add(rid.lower())
             try:
                 numbers = {k: int(rec[k]) for k in ("step", "task_steps", "source_from_step") if rec.get(k)}
             except (TypeError, ValueError):
@@ -248,6 +251,10 @@ def from_jsonl(path: Path) -> Dataset:
                     meta=meta,
                 )
             )
+    tasks = {s.meta["task"] for s in steps if s.meta.get("task")}
+    for s in [s for s in steps if not s.meta.get("task") and s.id in tasks]:
+        skip("id equals a task name")
+        steps.remove(s)
     while True:
         numbered = {(s.meta.get("task"), s.meta.get("step")) for s in steps if s.meta.get("task")}
         bad = [s for s in steps if _dangling(s, numbered)]

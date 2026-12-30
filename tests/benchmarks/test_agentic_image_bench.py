@@ -1111,4 +1111,38 @@ def test_a_missing_dataset_file_exits_with_a_message(capsys):
 
 def test_label_preview_says_when_there_are_too_few_tasks():
     runs = dataset.load("photo_edit", n=6).trajectories
-    assert dimension_preview(runs)["product"].startswith("images only: 2 trajectories are too few")
+    assert dimension_preview(runs)["product"].startswith("images only: 2 of 2 trajectories carry it throughout")
+
+
+def test_a_teams_file_runs_whole_unless_num_steps_asks_for_less(tmp_path):
+    """--num-steps defaulted to 100 and silently cut a team's file, while coverage still read 100%."""
+    p = write_jsonl(tmp_path, [{"id": f"r{i}", "category": "coloring_page", "prompt": "x"} for i in range(150)])
+    assert len(dataset.load(str(p)).steps) == 150
+    cut = dataset.load(str(p), n=40)
+    assert len(cut.steps) == 40 and "sampled from 150" in cut.describe()
+
+
+def test_ids_differing_only_in_case_or_equal_to_a_task_are_skipped(tmp_path):
+    """Item and item are one file on macOS and Windows; a standalone id T used to join task T."""
+    rows = [
+        {"id": "Item", "category": "coloring_page", "prompt": "x"},
+        {"id": "item", "category": "coloring_page", "prompt": "x"},
+        {"id": "t1", "category": "coloring_page", "prompt": "x", "task": "T", "step": 1},
+        {"id": "T", "category": "coloring_page", "prompt": "x"},
+    ]
+    ds = dataset.from_jsonl(write_jsonl(tmp_path, rows))
+    assert sorted(s.id for s in ds.steps) == ["Item", "t1"]
+    assert ds.skipped == {"duplicate id": 1, "id equals a task name": 1}
+
+
+def test_label_preview_does_not_call_a_mostly_missing_label_varying():
+    steps = [Step(id=f"s{i}", subtype="coloring_page", prompt="x", width=8, height=8, target_aspect=1.0,
+                  meta={"task": f"t{i}", "region": {0: "eu", 1: "us"}.get(i)}) for i in range(10)]  # fmt: skip
+    assert dimension_preview(dataset.group(steps))["region"].startswith("images only: 2 of 10 trajectories")
+
+
+def test_gen_param_text_that_json_would_rewrite_is_sent_as_written():
+    from benchmarks.agentic.bench import parse_args
+
+    args = parse_args(["--base-url", "x", "--model", "m", "--gen-param", "a=1e3", "--gen-param", "b=4.0"])
+    assert args.gen_param == {"a": "1e3", "b": 4.0}
