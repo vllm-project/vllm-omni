@@ -549,9 +549,10 @@ Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5
 Set `MODEL_PATH` to a checkpoint with
 `text_model_type="qwen3_5_moe_text"`. With no overrides, `minicpmo_5_5.yaml`
 starts three-stage realtime speech with CUDA graphs and pipelined
-synthesis. This `duplex` profile targets two BF16-capable GPUs with at
-least 80 GB each. For TP2 sharding across both GPUs, use one
-of the TP2 profiles below.
+synthesis. For this `duplex` profile, use two BF16-capable GPUs with
+more than 80 GB on GPU 0. On two 80 GB H100s, use one of the
+[TP2 launch commands](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md#command)
+to shard the Thinker across both GPUs.
 
 ```bash
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
@@ -565,7 +566,7 @@ The Talker and causal vocoder share GPU 1 with fractions of 0.25 and 0.58.
 All three stages share a 16-session limit (`max_sessions: 16`,
 `max_num_seqs: 16`), which does not guarantee 16 full contexts, and skipping
 multimodal profiling omits the startup estimate for multimodal activations.
-If GPU 0 has more than 80 GB of memory, you can use the
+On larger GPUs, you can use the
 [H200 deployment profile](gh-file:vllm_omni/deploy/minicpmo_5_5_h200.yaml).
 From the repository root, pass
 `--deploy-config vllm_omni/deploy/minicpmo_5_5_h200.yaml` (with
