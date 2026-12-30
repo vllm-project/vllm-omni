@@ -459,16 +459,19 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
             if shared_config is None:
                 raise ValueError("Preview shared_experts must use MXFP8 when specified")
 
+    def resolve_policy(active: QuantizationConfig | None, metadata: dict | None) -> QuantizationConfig | None:
+        if active is not None and isinstance(metadata, dict) and "act_quant" in metadata:
+            raise TypeError("Preview derives activation precision from quant_method. Remove the act_quant override.")
+        return resolve_quant_config_from_disk(active, metadata)
+
     path = Path(checkpoint_root) / "preview" / "config.json"
     disk_config = json.loads(path.read_text()).get("quantization_config") if path.is_file() else None
-    if component_config is not None and isinstance(disk_config, dict) and "act_quant" in disk_config:
-        raise TypeError("Preview derives activation precision from quant_method. Remove the act_quant override.")
     if isinstance(disk_config, dict) and "shared_experts" in disk_config:
         shared_disk = disk_config.pop("shared_experts")
         if not isinstance(shared_disk, dict) or str(shared_disk.get("quant_method")).lower() != "mxfp8":
             raise ValueError("Serialized Preview shared_experts must specify MXFP8")
-        shared_config = resolve_quant_config_from_disk(shared_config, shared_disk)
-    resolved = resolve_quant_config_from_disk(component_config, disk_config)
+        shared_config = resolve_policy(shared_config, shared_disk)
+    resolved = resolve_policy(component_config, disk_config)
     if resolved is not None:
         if isinstance(raw, ComponentQuantizationConfig) and component_config is None:
             raise ValueError("Quantization is disabled for transformer but its checkpoint declares quantization")

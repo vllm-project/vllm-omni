@@ -118,18 +118,23 @@ def test_preview_mxfp4_auto_detection_matches_shared_resolver(tmp_path, activati
         pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=None), tmp_path)
 
 
+@pytest.mark.parametrize("policy", ["auto", "online", "offline"])
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("activation", ["fp4", "fp8"])
-def test_preview_active_online_policy_rejects_activation_override(tmp_path, activation):
+def test_preview_mixed_policy_rejects_activation_override(tmp_path, policy, shared, activation):
+    offline = policy == "offline"
+    active = None if policy == "auto" else _mixed(offline)
     disk = {
         "quant_method": "mxfp4",
-        "is_checkpoint_mxfp4_serialized": False,
+        "is_checkpoint_mxfp4_serialized": offline,
         "mxfp4_scale_alg": 2,
-        "act_quant": activation,
-        "shared_experts": {"quant_method": "mxfp8", "is_checkpoint_mxfp8_serialized": False},
+        "shared_experts": {"quant_method": "mxfp8", "is_checkpoint_mxfp8_serialized": offline},
     }
+    target = disk["shared_experts"] if shared else disk
+    target["act_quant"] = activation
     _write_config(tmp_path, disk)
     with pytest.raises(TypeError, match="act_quant"):
-        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=_mixed()), tmp_path)
+        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=active), tmp_path)
 
 
 def test_reject_w4a8_checkpoint(tmp_path):

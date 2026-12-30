@@ -67,8 +67,8 @@ The first selects W4A4 with the 7.25 clip for routed experts and ordinary
 grouped projections. The second selects W8A8 for the four global and
 modality-specific shared projections per MoE layer. Attention is optional
 and uses a separate MXFP8 switch.
-Omit `act_quant` from MXFP4 metadata. The method fixes the activation
-format even when an online policy is supplied explicitly.
+Omit `act_quant` from both transformer and shared expert metadata.
+Each method fixes its activation format even with an explicit policy.
 
 ```bash
 MX='{"transformer":{"method":"mxfp4","mxfp4_scale_alg":2},"transformer.shared_experts":{"method":"mxfp8"},"default":null}'
