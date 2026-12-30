@@ -89,6 +89,15 @@ def parse_bool_flag(value: Any, key: str) -> bool:
     raise ValueError(f"{key} must be a boolean (true/false/1/0), got {value!r}")
 
 
+def resolve_prefill_graph_startup(options: Mapping[str, Any], model_stage: str) -> bool:
+    key = "minicpmo_prefill_graph_startup"
+    if key not in options:
+        return True
+    if model_stage != "llm":
+        raise ValueError(f"{key} belongs on NPU stage 0 (Thinker), got {model_stage!r}")
+    return parse_bool_flag(options[key], key)
+
+
 def read_bool_flag(extra: Mapping[str, Any], key: str, default: bool) -> bool:
     """Read ``extra[key]`` strictly, keeping ``default`` when the key is unset.
 

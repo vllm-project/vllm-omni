@@ -23,6 +23,46 @@ logger = init_logger(__name__)
 _MUSA_FA3_MIN_TOKENS = 32
 
 
+def attention_with_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    softcap: float = -1.0,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Run MUSA FA3 for one packed sequence and return ``(out, lse)``.
+
+    The shipped sink-aware provider corrects the learned sinks inside its own
+    call.  The formal transformer keeps sink correction in
+    :func:`_scale_sink`, so it needs the same FA3 execution without that final
+    correction.  ``None`` means the caller must use its Torch reference path.
+    """
+
+    if q.shape[0] < _MUSA_FA3_MIN_TOKENS or k.shape[0] == 0:
+        return None
+    unsupported = flash_attn_3_varlen_unsupported(softcap > 0, True)
+    if unsupported is not None:
+        logger.warning_once(
+            "MAGI-2 FlashAttention-3 is unavailable on MUSA; using Torch reference attention: %s",
+            unsupported,
+        )
+        return None
+    q_bounds = torch.arange(0, q.shape[0] + 1, q.shape[0], device=q.device, dtype=torch.int32)
+    k_bounds = torch.arange(0, k.shape[0] + 1, k.shape[0], device=k.device, dtype=torch.int32)
+    return flash_attn_3_varlen(
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        cu_seqlens_q=q_bounds,
+        cu_seqlens_k=k_bounds,
+        max_seqlen_q=q.shape[0],
+        max_seqlen_k=k.shape[0],
+        softmax_scale=q.shape[-1] ** -0.5,
+        softcap=softcap,
+        return_softmax_lse=True,
+    )
+
+
 def varlen_attention_with_sink(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -81,4 +121,4 @@ def varlen_attention_with_sink(
     )
 
 
-__all__ = ["varlen_attention_with_sink"]
+__all__ = ["attention_with_lse", "varlen_attention_with_sink"]

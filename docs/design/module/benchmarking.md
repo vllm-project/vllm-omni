@@ -140,6 +140,17 @@ existing behavior.
 Request failures are logged with their cause, and the DFX assertion includes
 the completed count and the first recorded request error.
 
+For `/v1/images/generations`, a DFX benchmark can set `image_warmup_batches`
+to a list of prompt lists. Before the first concurrency above one, the runner
+sends each group concurrently and validates all its images before starting the
+next group. Warmup and measured requests use the same image parameters from
+`extra_body` or `extra-body`, including image size, step count and the number
+of outputs per prompt. A failed warmup stops the sweep. These requests are separate from
+the per-point `num_warmups` and the measured requests. The Qwen-Image-2.1
+single-GPU step sweep uses mixed-length and equal-length groups to exercise
+both padded and unpadded paths. Three requests per group leave two available
+to batch even if the scheduler admits the first request alone.
+
 For opted-in multi-stage serving diagnostics, DFX result JSON preserves one
 compact stage snapshot per measured request. The snapshot keeps generation,
 engine phase, scheduler, transfer, pipeline, and event-driven dispatch timing;
@@ -152,6 +163,11 @@ tolerance as `--assert-baseline`, but fails when the measured hardware has no
 matching baseline. Existing `--assert-baseline` callers retain their warning and
 skip behavior for missing calibration. Baselines are selected by runtime device
 labels; a pytest selection marker does not establish physical hardware identity.
+
+A DFX sweep with `require_audio_coverage: true` checks every measured request
+at each concurrency. Each request must produce positive, finite audio duration,
+time to first packet and real-time factor, even when the hardware has no
+calibrated performance baseline.
 
 In Buildkite, a DFX pytest run exits with status 42 when all reported failures
 are performance metrics exceeding baseline thresholds. Hardware steps using
@@ -256,3 +272,13 @@ retain their legacy benchmark entry and deploy configs; the entry delegates to
 the shared serving benchmark.
 CPU tests/rendering establish implementation contracts; matching-source native
 runs are still needed to establish actual accuracy, performance and capacity.
+
+The shared DFX LingBot CUDA stability case additionally checks stop, orderly
+WebSocket close and abrupt transport loss after each rollout. Recovery requires
+complete ordered follow-up requests with distinct request IDs. Each probe
+records device-wide memory before interruption and after recovery. Growth above
+256 MiB is flagged for investigation. The runner retains raw results and
+per-probe verdicts for the latest 20 successful and latest 20 failed batches per
+run. The existing resource monitor retains the sustained-run timeline. These
+instrumented probes do not contribute
+performance samples or establish GPU qualification through CPU testing.

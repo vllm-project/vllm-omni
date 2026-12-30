@@ -57,6 +57,7 @@ EXCLUDED_MODELS = [
     "MiniMaxH3Pipeline",
     "MiniMaxH3ModularPipeline",
     "RegenerateH3Pipeline",
+    "PH3ImageModularPipeline",
     # Needs the full MiniMax-H3-Image checkpoint (126 GiB); covered by
     # tests/diffusion/models/minimax_h3/test_minimax_h3_image*.py.
     "MiniMaxH3ImagePipeline",
@@ -113,6 +114,8 @@ EXCLUDED_MODELS = [
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.
     "Magi2Pipeline",
+    # The released checkpoint needs multiple GPUs. See tests/diffusion/models/magi2/.
+    "Magi2VideoPipeline",
     # Native checkpoint (no Diffusers layout) loaded from three Hub repos; covered by
     # tests/diffusion/models/kyutai_aura and the reference parity run in the recipe.
     "KyutaiAuraPipeline",

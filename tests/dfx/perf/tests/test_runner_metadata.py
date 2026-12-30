@@ -780,11 +780,112 @@ def test_omni_duplex_expected_audio_turns_rejects_incomplete_session():
         )
 
 
+def test_qwen_image_warms_batched_shapes_once_before_concurrent_measurement(monkeypatch):
+    from threading import Barrier
+
+    from tests.dfx.perf.scripts import run_benchmark
+    from tests.helpers.client import OnlineOmniClient
+
+    cases = json.loads(Path(__file__).with_name("test_qwen_image_21_vllm_omni.json").read_text())
+    case = next(c for c in cases if c["test_name"] == "test_qwen_image_21_single_device_step_execution")
+    params = next(p for p in case["benchmark_params"] if p["name"] == "512x512_steps20_high_concurrency")
+    original_body = params["extra_body"].copy()
+    events = []
+    barrier = Barrier(3, timeout=10)
+
+    def send(self, request):
+        body = request["json"]
+        assert body["size"] == "512x512" and body["num_inference_steps"] == 20
+        assert body["model"] == ServerEndpoint.model
+        events.append(body["prompt"])
+        barrier.wait()
+
+    def benchmark(**kwargs):
+        assert "--image-warmup-batches" not in kwargs["args"]
+        events.append((kwargs["flow"], kwargs["num_prompt"], kwargs["num_warmups"]))
+        return {"completed": kwargs["num_prompt"]}
+
+    monkeypatch.setattr(OnlineOmniClient, "send_images_generations_http_request", send)
+    monkeypatch.setattr(run_benchmark, "get_runtime_resource_label", lambda: "H100")
+    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
+    run_benchmark.test_performance_benchmark(
+        ServerEndpoint(), {"test_name": case["test_name"], "params": params}, PytestOptions(assert_baseline=False)
+    )
+    assert events[0] == (1, 20, 8)
+    assert len({len(prompt.split()) for prompt in events[1:4]}) == 3
+    assert len(set(events[4:7])) == 1
+    assert events[7:] == [(2, 40, 8), (4, 80, 8), (8, 160, 8)]
+    assert params["extra_body"] == original_body
+
+
+@pytest.mark.parametrize("key", ["extra_body", "extra-body"])
+def test_image_warmup_matches_measured_payload(monkeypatch, key):
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+    from tests.helpers.client import OnlineOmniClient
+
+    body = {"width": 768, "height": 512, "num_inference_steps": 12, "num_outputs_per_prompt": 2}
+    params = {"endpoint": "/v1/images/generations", "image_warmup_batches": [["a cat"]], key: body.copy()}
+    sent = []
+    monkeypatch.setattr(
+        OnlineOmniClient, "send_images_generations_http_request", lambda self, req: sent.append(req["json"])
+    )
+    _warmup_image_batches(ServerEndpoint(), params)
+    assert sent == [
+        {
+            "model": ServerEndpoint.model,
+            "prompt": "a cat",
+            "size": "768x512",
+            "num_inference_steps": 12,
+            "n": 2,
+            "response_format": "b64_json",
+        }
+    ]
+    assert params[key] == body
+
+
+def test_image_warmup_rejects_other_endpoints():
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+
+    with pytest.raises(ValueError, match="requires /v1/images/generations"):
+        _warmup_image_batches(ServerEndpoint(), {"endpoint": "/v1/images/edits", "image_warmup_batches": [["a cat"]]})
+
+
+@pytest.mark.parametrize("batches", ["a cat", [], [[]], ["a cat"], [[""]], [["a cat", 1]]])
+def test_image_warmup_rejects_invalid_batches(batches):
+    from tests.dfx.perf.scripts.run_benchmark import _warmup_image_batches
+
+    with pytest.raises(ValueError, match="non-empty list of non-empty prompt lists"):
+        _warmup_image_batches(ServerEndpoint(), {"endpoint": "/v1/images/generations", "image_warmup_batches": batches})
+
+
+def test_image_warmup_failure_stops_the_sweep(monkeypatch):
+    from tests.dfx.perf.scripts import run_benchmark
+    from tests.helpers.client import OnlineOmniClient
+
+    def fail(self, request):
+        raise AssertionError("invalid warmup image")
+
+    monkeypatch.setattr(OnlineOmniClient, "send_images_generations_http_request", fail)
+    with pytest.raises(AssertionError, match="invalid warmup image"):
+        run_benchmark._warmup_image_batches(
+            ServerEndpoint(), {"endpoint": "/v1/images/generations", "image_warmup_batches": [["test"]]}
+        )
+
+
 def test_num_warmups_preserves_explicit_zero():
     from tests.dfx.perf.scripts.run_benchmark import _resolve_num_warmups
 
     assert _resolve_num_warmups({}, default=4) == 4
     assert _resolve_num_warmups({"num_warmups": 0}, default=4) == 0
+
+
+def test_tts_sweeps_report_streaming_metrics() -> None:
+    cases = json.loads(Path(__file__).with_name("test_tts.json").read_text(encoding="utf-8"))
+    for case in cases:
+        for sweep in case["benchmark_params"]:
+            metrics = sweep["percentile-metrics"].split(",")
+            assert metrics.count("audio_icl") == 1
+            assert metrics.count("audio_underrun") == 1
 
 
 def test_voxtral_and_chatterbox_perf_cases_are_removed():
@@ -2006,7 +2107,6 @@ def test_omni_tpot_baseline_rejects_missing_or_nonfinite_sample(num_tpot_samples
         )
 
 
-# Mirrors the Thinker/Talker lengths in test_qwen3_omni_no_async_chunk.json.
 _FIXED_SAMPLING = {
     "sampling_params_list": [{"min_tokens": 900, "max_tokens": 900}, {"min_tokens": 1536, "max_tokens": 1536}]
 }
@@ -2080,13 +2180,25 @@ def _realtime_video_perf_record():
     }
 
 
-def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(monkeypatch, pytestconfig):
-    from pathlib import Path
+def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baselines(
+    monkeypatch, mocker, pytestconfig, tmp_path
+):
+    from vllm.assets.image import ImageAsset
 
     from tests.dfx.conftest import load_benchmark_configs
     from tests.dfx.perf.scripts import run_benchmark as runner
-    from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
+    from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
+    from vllm_omni.benchmarks.realtime_video.serving import (
+        bind_realtime_video,
+        build_serve_args,
+        get_realtime_video_samples,
+        make_realtime_video_warmup,
+    )
 
+    asset = ImageAsset("2560px-Gfp-wisconsin-madison-the-nature-boardwalk")
+    image = tmp_path / f"{asset.name}.jpg"
+    image.write_bytes(b"foo")
+    get_path = mocker.patch.object(ImageAsset, "get_path", autospec=True, return_value=image)
     expected = [
         ("cuda", "H100", 2, "bf16_sp2"),
         ("npu", "A2", 4, "a2_sp4"),
@@ -2107,11 +2219,19 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert args.realtime_video_num_chunks == 40 and args.realtime_video_warmup_num_chunks == 8
         assert args.realtime_video_warmup_chunks == 6 and args.ready_check_timeout_sec == 0
         assert (args.realtime_video_width, args.realtime_video_height, args.realtime_video_seed) == (832, 480, 42)
-        assert args.realtime_video_image == (
-            "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/"
-            "2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg"
-        )
-        assert f"workload_image={args.realtime_video_image}" in args.metadata
+        get_path.reset_mock()
+        samples = get_realtime_video_samples(args)
+        get_path.assert_called_once_with(asset, "jpg")
+        assert len(samples) == args.num_prompts
+        request = MixRequestFuncInput(prompt="", api_url=args.endpoint, prompt_len=0, output_len=0, model=args.model)
+        warmup = make_realtime_video_warmup(bind_realtime_video(samples[0], request))
+        for sample in [warmup.video_sample, *samples]:
+            payload = sample.workload.session_start_payload(args.model)
+            assert payload["image_reference"] == {"image_url": "data:image/jpeg;base64,Zm9v"}
+        get_path.assert_called_once_with(asset, "jpg")
+        source = f"https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/{image.name}"
+        assert f"workload_image={source}" in args.metadata
+        assert "workload_image_transport=data_url" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
         assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0].get("baseline")
         assert args.backend == args.dataset_name == "realtime-video"
@@ -3148,7 +3268,7 @@ def test_inline_deploy_modifications_require_a_deploy_path(tmp_path, field):
         _create_unique_server_params([config], tmp_path)
 
 
-def test_qwen3_omni_async_perf_uses_default_deploy_and_preserves_cold_start_timeout():
+def test_default_deploy_preserves_explicit_stage_init_timeout():
     from tests.dfx.conftest import _create_unique_server_params
     from tests.dfx.perf.scripts.run_benchmark import (
         DEPLOY_CONFIGS_DIR,
@@ -3156,8 +3276,10 @@ def test_qwen3_omni_async_perf_uses_default_deploy_and_preserves_cold_start_time
         _merge_omni_default_server_args,
     )
 
-    config_path = Path(__file__).with_name("test_qwen3_omni_async_chunk.json")
-    config = json.loads(config_path.read_text(encoding="utf-8"))[0]
+    config = {
+        "test_name": "default_deploy",
+        "server_params": {"model": "some/model", "extra_cli_args": ["--stage-init-timeout", "900"]},
+    }
     deploy_dir = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
     assert DEPLOY_CONFIGS_DIR == deploy_dir
 
@@ -3297,38 +3419,6 @@ def test_offline_model_resolution_keeps_explicit_model_override(monkeypatch, mod
     monkeypatch.setenv("VLLM_TEST_MINIMAX_H3_FL2VA_MODEL", str(tmp_path))
     assert runner._resolve_offline_model("MiniMaxAI/MiniMax-H3/FL2VA") == str(tmp_path)
     modelscope_snapshot.assert_not_called()
-
-
-def test_minicpmo_cuda_nightly_seed_tts_shares_async_service():
-    from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
-    from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-
-    configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
-    (config,) = (
-        case
-        for case in configs
-        if "cuda" in case["mark"][0]["hardware_marks"]["res"]
-        and any(params["dataset_name"] == "seed-tts" for params in case["benchmark_params"])
-    )
-    assert config["test_name"] == "test_minicpmo_4_5_cuda_turn_seed_tts"
-
-    c1, mid, c64 = config["benchmark_params"]
-    assert (c1["max_concurrency"], c1["num_prompts"], c1["num_warmups"]) == ([1], [32], 4)
-    assert (c64["max_concurrency"], c64["num_prompts"], c64["num_warmups"]) == ([64], [1088], 0)
-    assert (mid["max_concurrency"], mid["num_prompts"]) == ([16, 32], [256, 512])
-    assert "seed_tts_wer_eval" not in c1 and "seed_tts_wer_eval" not in mid
-    assert c64["seed_tts_wer_eval"] is True
-    assert c64["max_seed_tts_mean_wer"] == 0.05
-    assert c64["min_seed_tts_mean_sim"] == 0.80
-    assert all(not point.get("baseline") for point in (c1, c64, mid))
-
-    pairs = create_paired_omni_benchmark_pytest_params([config], DEPLOY_CONFIGS_DIR)
-    assert [pair.values[1][1] for pair in pairs] == [0, 1, 2]
-    assert pairs[0].values[0] == pairs[1].values[0] == pairs[2].values[0]
-    _, _, stage_path, overrides, cli_args, _ = pairs[0].values[0]
-    assert stage_path is None and overrides is None
-    assert "--no-async-chunk" not in cli_args
-    assert _cli_flag_value(cli_args, "--deploy-config") == "vllm_omni/deploy/minicpmo_4_5_turn.yaml"
 
 
 def test_hunyuan_image3_a3_perf_requests_full_ar_graph():

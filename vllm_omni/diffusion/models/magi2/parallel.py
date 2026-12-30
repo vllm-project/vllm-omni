@@ -29,6 +29,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+from vllm_omni.diffusion.distributed.mh_moe_head_groups import MoEParallelGroup
+
 
 @dataclass(frozen=True)
 class Magi2ParallelGroup:
@@ -293,7 +295,7 @@ def scatter_heads_gather_seqlen(
 
 def ep_dispatch(
     tensor: torch.Tensor,
-    group: Magi2ParallelGroup | None = None,
+    group: Magi2ParallelGroup | MoEParallelGroup | None = None,
     sequence_split_sizes: list[int] | None = None,
 ) -> torch.Tensor:
     """Dispatch ``[S,H,D]`` so each rank evaluates a contiguous head shard."""
@@ -333,7 +335,7 @@ def ep_dispatch(
 
 def ep_undispatch(
     tensor: torch.Tensor,
-    group: Magi2ParallelGroup | None = None,
+    group: Magi2ParallelGroup | MoEParallelGroup | None = None,
     sequence_split_sizes: list[int] | None = None,
 ) -> torch.Tensor:
     """Undo :func:`ep_dispatch` and restore the complete MoE head axis."""

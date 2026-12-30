@@ -42,7 +42,7 @@ from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 # What ``OmniEngineArgs`` writes for a Chatterbox repo that ships no config.json.
 CONFIG_JSON = {"model_type": "chatterbox", "architectures": ["ChatterboxForConditionalGeneration"]}
 # Each checkpoint's own deploy file.
-DEPLOY = {"turbo": "chatterbox_turbo.yaml", "original": "chatterbox.yaml"}
+DEPLOY = {"original": "chatterbox.yaml"}
 # Played tokens stage 1 decodes a chunk with, as the deploy files set ``codec_left_context_frames``.
 LEFT_CONTEXT = 50
 # Stage 1's seed in the deploy files, which seeds its flow noise.

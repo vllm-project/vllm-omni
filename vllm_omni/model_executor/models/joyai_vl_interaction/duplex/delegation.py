@@ -39,6 +39,7 @@ DELEGATION_RESULT_LIMIT = 2000
 MAX_DELEGATION_RESULTS = 8
 #: Character budget of the rendered result block.
 DELEGATION_RESULT_WINDOW_CHARS = 4000
+MIN_SHOWN_ANSWER_CHARS = 100
 #: An oversized delegation is refused rather than published as a huge call.
 MAX_DELEGATION_ARGUMENT_BYTES = 64 * 1024
 #: Results already marked expired are pruned once the list grows past this.
@@ -411,20 +412,29 @@ def render_result_blocks(
     *,
     window_chars: int = DELEGATION_RESULT_WINDOW_CHARS,
 ) -> tuple[str, list[str]]:
-    """Render results as one prompt block, newest kept whole.
+    """Render results as one prompt block, newest first into the window.
 
-    Returns the block text and the call ids it actually contains. Results that
-    do not fit the window are not in the text, so a caller must not book them as
-    displayed: they stay available for a later prompt.
+    Returns the block text and the call ids whose answers it contains. A result
+    that does not fit the remaining space is cut at its end. If the cut would
+    show less than ``MIN_SHOWN_ANSWER_CHARS`` of its answer, or less than a tenth
+    of it, the result is skipped and older ones are tried. A caller must not book
+    a skipped result as displayed: it stays available for a later prompt. A
+    question too long for its answer to fit even an empty window is shortened.
     """
     blocks: list[str] = []
     rendered: list[str] = []
     remaining = max(0, window_chars)
     for result in reversed(results):
-        block = f"Question: {result.question}\nAnswer: {result.output}"
+        header = f"Question: {result.question}\nAnswer: "
+        excess = len(header) + len(result.output) - window_chars
+        if excess > 0:
+            kept = max(0, len(result.question) - excess - len(" ..."))
+            header = f"Question: {result.question[:kept].rstrip()} ...\nAnswer: "
+        block = header + result.output
         if len(block) > remaining:
-            if remaining <= 0:
-                break
+            shown = len(block[len(header) : remaining].strip())
+            if shown < max(MIN_SHOWN_ANSWER_CHARS, len(result.output) // 10):
+                continue
             block = block[:remaining].rstrip() + " ..."
         blocks.append(block)
         rendered.append(result.call_id)

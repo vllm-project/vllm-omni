@@ -23,7 +23,7 @@ from typing import Any
 import torch
 
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
-from vllm_omni.worker_v2.omni_sampler import OmniSamplingOutput
+from vllm_omni.worker.omni_sampler import OmniSamplingOutput
 
 __all__ = [
     "LISTENING_RESPONSE_INDEX",
