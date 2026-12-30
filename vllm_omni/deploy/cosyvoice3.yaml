@@ -39,6 +39,10 @@ connectors:
 
 stages:
   - stage_id: 0
+    # Stage 0 batches short references by default on CUDA. To restore frontend
+    # extraction (COSYVOICE3_TRT or ORT), uncomment the override below.
+    # hf_overrides:
+    #   cosyvoice3_stage0_reference: false
     max_num_batched_tokens: 32768
     max_num_seqs: 8
     gpu_memory_utilization: 0.4
@@ -56,7 +60,8 @@ stages:
       # output_token_ids for RAS (stop-token logit logsumexp).
       repetition_penalty: 1.0001
     disable_hybrid_kv_cache_manager: true
-    mm_processor_cache_gb: 0
+    # Use content-based audio IDs for encoder reuse even with prefix caching off.
+    mm_processor_cache_gb: 0.125
     skip_mm_profiling: true
 
   - stage_id: 1

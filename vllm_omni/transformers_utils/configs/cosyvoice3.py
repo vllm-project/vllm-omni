@@ -7,7 +7,15 @@ from transformers.configuration_utils import PretrainedConfig
 class CosyVoice3Config(PretrainedConfig):
     model_type = "cosyvoice3"
 
-    def __init__(self, cosyvoice3_compile_dit: bool = False, cosyvoice3_trt_bf16_attention: bool = False, **kwargs):
+    def __init__(
+        self,
+        cosyvoice3_compile_dit: bool = False,
+        cosyvoice3_trt_bf16_attention: bool = False,
+        cosyvoice3_stage0_reference: bool = True,
+        **kwargs,
+    ):
+        if not isinstance(cosyvoice3_stage0_reference, bool):
+            raise ValueError("cosyvoice3_stage0_reference must be a boolean")
         if not isinstance(cosyvoice3_compile_dit, bool):
             raise ValueError("cosyvoice3_compile_dit must be a boolean")
         if not isinstance(cosyvoice3_trt_bf16_attention, bool):
@@ -19,6 +27,7 @@ class CosyVoice3Config(PretrainedConfig):
         kwargs.setdefault("eos_token_id", 6562)
         super().__init__(**kwargs)
         self.cosyvoice3_compile_dit = cosyvoice3_compile_dit
+        self.cosyvoice3_stage0_reference = cosyvoice3_stage0_reference
         self.sample_rate = 24000
         self.llm_input_size = 896
         self.llm_output_size = 896

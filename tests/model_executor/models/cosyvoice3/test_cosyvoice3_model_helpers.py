@@ -760,7 +760,13 @@ def test_mixed_ras_applies_processors_before_greedy_and_random_selection():
 
 @pytest.mark.parametrize(
     "order",
-    [("decode", "short", "decode", "long"), ("short", "decode", "long", "decode"), ("long", "short", "decode")],
+    [
+        ("short",),
+        ("short", "long"),
+        ("decode", "short", "decode", "long"),
+        ("short", "decode", "long", "decode"),
+        ("long", "short", "decode"),
+    ],
 )
 def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     model = _make_talker_model()
@@ -788,12 +794,17 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     boundaries = [0]
     for ids, *_ in rows:
         boundaries.append(boundaries[-1] + ids.numel())
+    lookups = []
+    text.register_forward_pre_hook(lambda _, args: lookups.append(args[0]))
     actual = model.embed_input_ids(
         torch.cat([r[0] for r in rows]),
         multimodal_embeddings=[r[2] for r in rows if r[2] is not None],
         is_multimodal=torch.cat([r[1] for r in rows]),
         query_start_loc=boundaries,
     )
+    assert len(lookups) == 1
+    expected_ids = torch.cat([ids[~mask] for ids, mask, audio, _ in rows if audio is not None])
+    torch.testing.assert_close(lookups[0], expected_ids)
     torch.testing.assert_close(actual, torch.cat([r[3] for r in rows]), rtol=0, atol=0)
     conditioning = [torch.full((1, 192), i + 1.0) for i in range(sum(name != "decode" for name in order))]
     aligned = model._align_prompt_conditioning(conditioning)

@@ -1949,6 +1949,38 @@ class TestTTSMethods:
     """Unit tests for TTS validation and parameter building."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [False, True, None])
+    async def test_segmented_cache_salt_respects_prefix_caching(self, speech_server, mocker, enabled):
+        from vllm_omni.entrypoints.openai.tts_adapters.indextts2 import IndexTTS25Adapter
+
+        server = speech_server
+        server._tts_stage = SimpleNamespace(cache_config=SimpleNamespace(enable_prefix_caching=enabled))
+        server.engine_client.default_sampling_params_list = []
+        adapter = IndexTTS25Adapter(SpeechServingContext(server=server))
+        mocker.patch.object(server, "_get_tts_adapter", return_value=adapter)
+        mocker.patch.object(adapter, "validate", return_value=None)
+        prepared = PreparedRequest(
+            prompt={"prompt_token_ids": [0]},
+            additional_prompts=[{"cache_salt": "segment"}],
+            model_type="indextts2_5",
+        )
+        mocker.patch.object(adapter, "build", return_value=prepared)
+        derive = mocker.patch(
+            "vllm_omni.entrypoints.openai.serving_speech.conditioning_cache_salt", return_value="main"
+        )
+
+        await server._prepare_speech_generation(OpenAICreateSpeechRequest(input="full text", cache_salt="tenant"))
+
+        if enabled is False:
+            derive.assert_not_called()
+            assert "cache_salt" not in prepared.prompt
+            assert prepared.additional_prompts[0]["cache_salt"] == "segment"
+        else:
+            derive.assert_called_once()
+            assert prepared.prompt["cache_salt"] == "tenant:main"
+            assert prepared.additional_prompts[0]["cache_salt"] == "tenant:segment"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("failure", [None, "empty", "nan", "rate"])
     async def test_segmented_request_encodes_all_audio_once(self, speech_server, mocker, failure):
         from vllm_omni.entrypoints.openai.tts_adapters.indextts2 import IndexTTS25Adapter
@@ -7306,6 +7338,9 @@ class TestTTSAsyncOffloading:
 
         class FakeAdapter:
             sequential_full_payload = False
+
+            def stage_setting(self, section, name):
+                return None
 
             def normalize(self, request):
                 return

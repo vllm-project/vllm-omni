@@ -2501,10 +2501,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             tts_params = prepared.tts_params
             model_type = prepared.model_type
             output_policy = prepared.output_policy
-            _ensure_cache_salt(adapter, request, prompt, tts_params)
             additional_prompts = prepared.additional_prompts
-            for segment_prompt in additional_prompts:
-                _ensure_cache_salt(adapter, request, segment_prompt, segment_prompt.get("additional_information"))
+            if self._tts_stage is None or adapter.stage_setting("cache_config", "enable_prefix_caching") is not False:
+                _ensure_cache_salt(adapter, request, prompt, tts_params)
+                for segment_prompt in additional_prompts:
+                    _ensure_cache_salt(adapter, request, segment_prompt, segment_prompt.get("additional_information"))
             segment_silence_ms = prepared.segment_silence_ms
         else:
             # Qwen omni models (Qwen3-Omni, Qwen2.5-Omni) use a "talker"
