@@ -512,7 +512,10 @@ class MiniCPMO45Code2Wav(nn.Module):
             "padded_flow_history": padded_history,
             "padded_flow_continuations": (
                 os.getenv("VLLM_OMNI_REPLICA_ID", "0") == "0"
-                or not read_bool_flag(extra, "secondary_vocoder_tight_memory", False)
+                or (
+                    self._allow_secondary_padded_flow
+                    and not read_bool_flag(extra, "secondary_vocoder_tight_memory", False)
+                )
             )
             and read_bool_flag(extra, "code2wav_encoder_padded_flow_continuations", False),
             "enabled": read_bool_flag(extra, "enable_code2wav_encoder_graph", False),
@@ -1957,6 +1960,7 @@ class MiniCPMO45Code2Wav(nn.Module):
 
     _token2wav_asset_dir = "token2wav"
     _original_hift = False
+    _allow_secondary_padded_flow = False
 
     def _build_backend(self) -> None:
         """Load the Token2wav assets that back this stage."""

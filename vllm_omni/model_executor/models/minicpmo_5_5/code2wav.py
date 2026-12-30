@@ -259,6 +259,7 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
     default_prompt_names = ("ref_audio_en.wav", "ref_audio_zh.wav")
     _token2wav_asset_dir = "token2wav_causal_vocoder"
     _original_hift = True
+    _allow_secondary_padded_flow = True
     _batched_turn = False
 
     def _prepare_reference(self, audio, sample_rate: int) -> tuple[torch.Tensor, int]:

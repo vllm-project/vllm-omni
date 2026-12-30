@@ -239,6 +239,22 @@ def test_shared_prompt_setup_is_private_and_evicted():
     assert backend._setup is None
 
 
+@pytest.mark.parametrize(
+    ("enabled", "tight_memory", "expected"), [(True, False, True), (True, True, False), (False, False, False)]
+)
+def test_batched_turn_secondary_padded_flow(monkeypatch, enabled, tight_memory, expected):
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
+
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "1")
+    extra = {
+        "code2wav_encoder_padded_flow_continuations": enabled,
+        "secondary_vocoder_tight_memory": tight_memory,
+    }
+    config = SimpleNamespace(model="/fake/model", session_mode="turn", stage_connector_config={"extra": extra})
+    model = MiniCPMO55Code2Wav(vllm_config=SimpleNamespace(model_config=config))
+    assert model._chunk_encoder_graph_config["padded_flow_continuations"] is expected
+
+
 def test_batched_turn_stage_uses_original_hift(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
     from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
