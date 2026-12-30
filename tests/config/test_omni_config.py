@@ -890,7 +890,7 @@ def test_frontend_log_stats_flag_is_not_an_unowned_stage_argument(disabled):
     assert "disable_log_stats" not in engine_args
 
 
-@pytest.mark.parametrize("model_type", ["glm_image", "bagel"])
+@pytest.mark.parametrize("model_type", ["hunyuan_image3_dit", "glm_image", "bagel"])
 def test_image_pipelines_accept_enable_log_requests(model_type):
     config = _from_pipeline_key(model_type, cli_overrides={"enable_log_requests": True})
     assert config.stage_configs

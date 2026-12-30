@@ -598,7 +598,6 @@ _DIFFUSION_MUST_BE_NONE = {
     "openai_serving_duplex",
     "openai_streaming_video",
     "openai_streaming_speech",
-    # _minimal_args leaves --enable-log-requests off.
     "request_logger",
 }
 _DIFFUSION_CAN_BE_NONE = _CAN_BE_NONE.copy()
@@ -634,7 +633,6 @@ _MULTISTAGE_APP_STATE_KEYS = {
 # The OpenPI robot server is None unless the policy declares policy_server_config.
 _MULTISTAGE_MUST_BE_NONE = {
     "openai_serving_duplex",
-    # _minimal_args leaves --enable-log-requests off.
     "request_logger",
 }
 _MULTISTAGE_CAN_BE_NONE = _CAN_BE_NONE.copy()
