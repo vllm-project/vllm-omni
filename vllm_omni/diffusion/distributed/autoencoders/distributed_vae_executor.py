@@ -202,6 +202,10 @@ class DistributedVaeExecutor:
             )
         # Packing copies each decoded tile into independent storage.
         del local_results
+        if getattr(self, "release_cache_before_gather", False) and z.is_cuda:
+            # Decode activations are free by now; release their allocator cache
+            # so NCCL gather has headroom on tight-memory resident pipelines.
+            torch.accelerator.empty_cache()
 
         # 6. gather tiles & meta
         meta_gather = self.gather_tensors(local_meta_tensor)

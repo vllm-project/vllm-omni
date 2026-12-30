@@ -135,6 +135,16 @@ brand promos, music videos, co-op intros, and hand-drawn/live-action fusion.
 Same-named directories here link to the canonical `.agents/skills/` copies, so
 Claude Code and Codex use the same instructions and templates.
 
+## MAGI-2 Prompt Skill
+
+[`magi2-prompt-writing`](magi2-prompt-writing/SKILL.md) rewrites a free-form
+prompt into the structured caption the released MAGI-2 model was trained on,
+using SandAI's official prompt-enhancement templates, and checks the result
+against the official schema. The pipeline does not rewrite prompts, so use it
+before generating with `sand-ai/MAGI-2`. The directory links to the canonical
+`.agents/skills/` copy; its [provenance record](../../.agents/skills/MAGI2-SOURCES.md)
+lists the upstream files and their license status.
+
 ## Maintenance Guidelines
 
 - Keep skill names short and task-oriented.
