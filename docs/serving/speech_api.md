@@ -264,7 +264,8 @@ below.
 Generation can stop at its token budget (`max_new_tokens` or the model's
 context window) before the model ends the speech, so the audio may stop
 mid-sentence. Models that report this set `x-audio-truncated` on non-streaming
-responses and `truncated` on the SSE `speech.audio.done` event:
+responses and `truncated` on the SSE `speech.audio.done` event and the WebSocket
+`audio.done` event:
 
 - `true`: generation stopped at its budget. To get the rest, raise
   `max_new_tokens` or split the text.
@@ -273,7 +274,7 @@ responses and `truncated` on the SSE `speech.audio.done` event:
   why generation stopped. This does not mean the audio is complete.
 
 Models that report it today: Qwen3-TTS, Breeze-TTS-2, Fish Audio Drama 3,
-CosyVoice3, Voxtral TTS and YuE2 (YuE2 on non-streaming responses only, from
+CosyVoice3, Voxtral TTS and YuE2 (YuE2 only for audio sent in one piece, from
 its own metadata). Qwen3-TTS returns the generated audio when any task
 (Base, CustomVoice or VoiceDesign) reaches its length limit, including a
 server-derived budget. It does not retry or raise an error solely because
@@ -286,9 +287,8 @@ tokens. For example, an 892-token prompt in a 4096-token context leaves only
 3204 tokens for speech. Raising `max_new_tokens` alone cannot extend the
 context; adjust the Talker stage's `max_model_len` or split the text when needed.
 
-Raw audio streams (`stream_format="audio"`) send their headers before
-generation ends, and the batch endpoint and WebSocket streaming do not carry the
-flag; use a non-streaming request or the SSE stream to detect truncation.
+Raw audio streams (`stream_format="audio"`) send their headers before generation
+ends. Neither raw audio streams nor the batch endpoint carry this flag.
 
 Ming3's default single-stage pipeline reports reaching its model decode limit
 through the existing error response instead of returning the partial audio as a
@@ -559,7 +559,7 @@ Server -> Client:
 | --------- | ------------- |
 | `{"type": "audio.start", "utterance_index": 0, "sentence_index": 0, "sentence_text": "...", "format": "pcm", "sample_rate": 24000, "channels": 1}` | Audio generation is starting for one request. In commitment mode, `sentence_text` is the raw committed segment and `sentence_index` is its zero-based ordinal; the legacy field names do not assert that it is a sentence. For streamed `pcm` or `wav`, it is sent with the first audio chunk and carries that audio's `sample_rate` and `channels` (omitted when no audio was produced). |
 | Binary frame | A chunk of the current request's continuous byte stream; feed frames to that request's parser (`audio.start` … `audio.done`). With `stream_audio=true`, the stream contains PCM samples; for `wav`, each request starts with its own 44-byte placeholder WAV header. |
-| `{"type": "audio.done", "utterance_index": 0, "sentence_index": 0, "total_bytes": 96000, "error": false}` | The corresponding request is complete. `total_bytes` counts all binary bytes sent for that request, including the WAV header when applicable. `error=true` means it failed. |
+| `{"type": "audio.done", "utterance_index": 0, "sentence_index": 0, "total_bytes": 96000, "error": false}` | The corresponding request is complete. `total_bytes` counts all binary bytes sent for that request, including the WAV header when applicable. `error=true` means it failed. A completed request also carries `truncated` when the model reports [truncated audio](#truncated-audio); it is omitted on failure or when unknown. |
 | `{"type": "session.done", "utterance_index": 0, "total_sentences": N}` | Terminal marker after `input.done`/EOF and all started requests have settled. It is not a success indicator. `total_sentences` is the number of requests that emitted `audio.start`, despite the compatibility name. |
 | `{"type": "session.pong"}` | Response to `session.ping` message |
 | `{"type": "error", "message": "..."}` | A protocol, limit, validation, or generation error. Some protocol errors are recoverable; a segment failure terminates the current utterance. |
@@ -670,7 +670,7 @@ In incremental mode, generation ending before text EOF is submitted is also
 reported as a failure. The error message includes the model's finish reason
 when available; `audio.done.error=true` and the same EOF/reuse rules apply.
 After text EOF is submitted, reaching a Qwen3-TTS length limit returns the
-generated audio normally, as in complete mode.
+generated audio normally, as in complete mode, with `audio.done.truncated=true`.
 
 ### Flushing vs. Closing
 
