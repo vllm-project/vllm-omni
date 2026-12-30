@@ -417,6 +417,24 @@ def test_full_page_pool(pair, mode):
     assert gap.free_blocks() == gap.total_blocks
 
 
+def test_trimmed_request_yields_to_session_that_can_release_pages(pair):
+    """The first trim frees four pages but needs six. The second session can run without allocating a page."""
+    base, gap = pair(blocks=10)
+    for engine in (base, gap):
+        first = engine.say("b", [100] * 42)
+        second = engine.say("a", [100] * 82)
+        engine.append("b", [100] * 75)
+        engine.append("a", [100] * 3)
+        engine.append("a", [100] * 26)
+        engine.run()
+        for rid, session in ((first, "b"), (second, "a")):
+            assert engine.parked(rid)
+            engine.check_in_sync(rid, session)
+    for rid in (first, second):
+        assert gap.segments(rid) == base.segments(rid)
+        assert gap.attended(rid) == base.attended(rid)
+
+
 def test_queued_session_with_a_due_trim_makes_room_for_the_one_before_it(pair):
     for engine in pair():
         first = engine.say("a", [100] * 3)

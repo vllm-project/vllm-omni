@@ -2933,6 +2933,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if parked:
             request._omni_window_rebuild = True
             self._resume_parked_session(request)
+        elif request in self.kv_holding_waiting:
+            self.kv_holding_waiting.remove_requests((request,))
+            self._enqueue_waiting_request(request)
 
     def _trim_requests_for_pages(self) -> None:
         """When a queued request lacks KV pages, apply every trim that was put off for a queued one.
