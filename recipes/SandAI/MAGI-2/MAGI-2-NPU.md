@@ -31,7 +31,7 @@ no `magi2_dlo_cache_gib` value. Send one request at a time.
 
 | Component | Validated environment |
 | --- | --- |
-| Container image | `quay.io/ascend/vllm-ascend:nightly-main` (`30d82b1703cc`, `quay.io/ascend/vllm-ascend@sha256:8975dbede54d1c578d5a3c5ec4eebf4d5ced0cddbfa11fd100faf75f93727c2a`) |
+| Container image | `quay.io/ascend/vllm-ascend:nightly-main` (`30d82b1703cc`, `quay.io/ascend/vllm-ascend@sha256:8975dbede54d1c578d5a3c5ec4eebf4d5ced0cddbfa11fd100faf75f93727c2a`) (historical nightly build, superseded 2026-12-28; digest retained for provenance, no longer pullable by digest from quay.io) |
 | vLLM | `0.36.0+empty` |
 | CANN | `9.3.0.P036` |
 | vLLM-Omni | `0.36.0+a32a4967.npu` from `upstream/main` commit `a32a4967` |
