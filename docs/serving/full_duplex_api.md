@@ -118,6 +118,14 @@ turn-based HTTP route (speech, batch, embeddings, video, ...) answers "not
 available". Set `session_mode: turn` to select the ordinary online serving
 stack instead. The model's supported tasks and endpoint restrictions still apply.
 
+`DuplexOmni` servers disable WebSocket `permessage-deflate` by default
+(`ws_per_message_deflate=False`) to reduce CPU work on the frontend event
+loop. This can increase bandwidth use because compression can shrink base64
+audio and repeated JSON fields even when the underlying media compresses
+poorly. If bandwidth is limited, programmatic callers can enable compression
+by passing `ws_per_message_deflate=True` to `omni_run_server_worker` unless
+`--disable-websocket-compression` is set.
+
 `/v1/chat/completions` is the ordinary chat service running on the duplex
 engine: a request is a turn-based generation on the same stages, served
 alongside the live websocket sessions, with the request options the chat
@@ -193,27 +201,26 @@ All encoder modes use the standard `minicpmo_4_5.yaml`.
 
 ### Run MiniCPM-o E and PD on one GPU
 
-The default MiniCPM-o 4.5 native duplex deployment starts a managed
-audio/vision encoder (E) alongside the Thinker (PD). It also enables early
-CPU frame preparation and local P/D rotation. These defaults apply when all
-three stages run locally on one CUDA GPU without parallel sharding and the
-Thinker has one replica. Code2Wav replicas can share that GPU.
+By default, `minicpmo_4_5.yaml` keeps both audio and vision towers inside the
+Thinker, with managed encoder separation (`duplex_encoder_config`), early CPU
+frame preparation (`minicpmo_duplex_early_cpu_preprocessing`) and local P/D
+rotation (`minicpmo_duplex_split_prefill_decode`) all disabled by default.
+
+To opt in to a managed audio/vision encoder (E) alongside the Thinker (PD) on
+one CUDA GPU (and optionally enable early CPU frame preparation and local P/D
+rotation), set Stage 0 `additional_config` via `--stage-overrides` or a
+deployment overlay:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":1,"max_num_batched_tokens":16384,"gpu_memory_utilization":0.15},"minicpmo_duplex_early_cpu_preprocessing":true,"minicpmo_duplex_split_prefill_decode":true}}}'
 ```
 
-The duplex plugin applies these defaults after resolving Stage 0 overrides.
-The managed encoder uses `max_num_seqs=1`, `max_num_batched_tokens=16384`
-and `gpu_memory_utilization=0.15`. One encoder request can batch multiple
-sessions. Explicit `duplex_encoder_endpoints` selects external encoders.
-Set `duplex_encoder_config` to `null` to keep both towers inside the Thinker.
-Each setting can be changed independently. To disable all three, append
-
-```bash
---stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":null,"minicpmo_duplex_early_cpu_preprocessing":false,"minicpmo_duplex_split_prefill_decode":false}}}'
-```
+Each setting can be enabled independently. Explicit `duplex_encoder_endpoints`
+selects external encoders instead of a managed one. Leave
+`duplex_encoder_config` unset (or set it to `null`) to keep both towers inside
+the Thinker.
 
 An explicit `"duplex_encoder_config": {}` selects the underlying E engine
 defaults shown below. A partial object also uses these values for omitted keys.
@@ -369,8 +376,7 @@ stages:
       minicpmo_duplex_early_cpu_preprocessing: true
 ```
 
-This boolean defaults to `true` in the [single-GPU CUDA deployment](#run-minicpm-o-e-and-pd-on-one-gpu)
-and `false` elsewhere. It also works with the encoders inside the Thinker.
+This boolean defaults to `false`. It also works with the encoders inside the Thinker.
 It changes CPU preparation timing and preserves encoder placement, model
 precision and the API protocol. Turn mode is unchanged.
 Early preparation requires the in-process executor (`uni`, or a subclass of
@@ -380,9 +386,7 @@ budgets below four cores logs a warning once and leaves the hook unbound,
 keeping scheduled preparation.
 Unfinished, failed or mismatched work falls back to scheduled preparation.
 An independent encoder also requests CPU frame prefetch when workers are
-available. Setting this boolean to `false` alone leaves that path active.
-For scheduled-only CPU preparation on CUDA, also use integrated encoding
-(`duplex_encoder_config: null` with no external endpoints).
+available, even when this boolean is `false`.
 Measure first-audio latency, throughput, busyRTF and output quality for the
 target workload before enabling it in production.
 
@@ -400,8 +404,7 @@ stages:
 
 The second option rotates prefill and decode batches inside the existing
 Thinker/PD worker without additional P or D services or KV transfer. It
-defaults to `true` in the [single-GPU CUDA deployment](#run-minicpm-o-e-and-pd-on-one-gpu)
-and `false` elsewhere. CPU preprocessing and encoder placement are independent
+defaults to `false`. CPU preprocessing and encoder placement are independent
 of rotation.
 
 Rotation applies only while the Thinker has exclusively native duplex work.

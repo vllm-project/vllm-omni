@@ -98,6 +98,7 @@ class VaeFastPath(Protocol):
 
 # Built-ins are imported on first use so that importing this module pulls in no model code.
 _BUILTIN_FAST_PATHS: tuple[str, ...] = (
+    "vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath.entry:NPU_WAN_FAST_PATH",
     "vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath.entry:WAN_FAMILY_FAST_PATH",
 )
 _FAST_PATHS: list[VaeFastPath] = []
