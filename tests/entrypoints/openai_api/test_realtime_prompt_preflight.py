@@ -1802,6 +1802,7 @@ def test_generated_calls_stay_visible_without_reviving_a_hidden_prefix(prefix_id
     session = AudioFullDuplexSessionState()
     session.insert_item(_message_item("later"))
     session.insert_item(_message_item(prefix_id), previous_item_id="root")
+    session.commit_model_context_items(session.items[1:])
     session.remove_item("later")
     assert session.model_context_cursor_at_end
 
