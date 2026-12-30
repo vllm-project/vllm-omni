@@ -2211,6 +2211,9 @@ class DuplexSessionRunner:
                         "bad_audio", "input_audio_buffer.append pcm16 audio could not be decoded", event
                     )
                     return
+                event["carried_samples"] = self._input_stream.carried_samples
+            else:
+                self._input_stream.reset()
             event["audio"] = audio
             event["format"] = fmt
             event["sample_rate_hz"] = sample_rate_hz

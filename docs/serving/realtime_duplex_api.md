@@ -2261,8 +2261,11 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 `g711_alaw`).
 
 PCM16 and G.711 appends at another rate are resampled to 16 kHz as one
-continuous stream, so the append size does not change the result. A commit or
-clear starts a new stream.
+continuous stream, so the append size does not change the result. The only
+exception is an append shorter than one 16 kHz sample, which still counts as
+one. The audio reaches the model at most 1.25 ms late. A commit, clear or
+`input.cancel`, or a change of rate, starts a new stream and drops that last
+part.
 
 #### Client to server
 

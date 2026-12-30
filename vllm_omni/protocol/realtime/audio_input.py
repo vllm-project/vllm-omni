@@ -187,7 +187,9 @@ def decode_audio_append(
     audio part, say --- so its hints apply unless the part overrides them.
 
     ``stream`` carries resampling state from one append to the next. Leave it
-    out for audio that is complete in itself, such as an item's audio part.
+    out for audio that is complete in itself, such as an item's audio part. The
+    speech verdict is about this append alone: it skips what the stream carried
+    over from the one before.
 
     Raises :class:`RealtimeProtocolError` for an unsupported format, undecodable
     audio or invalid camera frames.
@@ -258,9 +260,10 @@ def decode_audio_append(
     if hints_source is not None:
         copy_realtime_input_hints(hints_source, hints)
     copy_realtime_input_hints(event, hints)
+    carried_bytes = 0 if stream is None else 4 * stream.carried_samples
     looks_like_speech = input_looks_like_speech(
         {**(hints_source or {}), **event},
-        audio=audio_bytes,
+        audio=audio_bytes[carried_bytes:] or audio_bytes,
         fmt=fmt,
         overlap_silence_rms=defaults.overlap_silence_rms,
     )

@@ -136,14 +136,19 @@ class PCM16InputStream:
     much silence as the filter looks ahead. Each append then yields its full
     duration at once, at most 1.25 ms late, instead of holding its end back
     until the next append.
+
+    ``carried_samples`` is how many samples at the start of the last result can
+    still hold the append before it. A check of one append's own audio skips them.
     """
 
     def __init__(self) -> None:
         self._resampler: StreamingAudioResampler | _LinearResampler | None = None
+        self.carried_samples = 0
 
     def reset(self) -> None:
         """Start over: the next append does not continue the previous one."""
         self._resampler = None
+        self.carried_samples = 0
 
     def process(self, raw: bytes, *, source_rate_hz: int, target_rate_hz: int) -> bytes:
         """Return one append at ``target_rate_hz``.
@@ -156,8 +161,11 @@ class PCM16InputStream:
             return raw
         resampler = self._resampler
         if resampler is None or (resampler.source_rate, resampler.target_rate) != (source_rate_hz, target_rate_hz):
+            self.reset()
             resampler = self._resampler = _streaming_resampler(source_rate_hz, target_rate_hz)
             resampler.process(np.zeros(resampler.lookahead_samples, dtype=np.float32), final=False)
+        else:
+            self.carried_samples = math.ceil(2 * resampler.lookahead_samples * target_rate_hz / source_rate_hz)
         return _process_pcm16(raw, resampler, final=False) or raw[:2]
 
 
@@ -304,12 +312,15 @@ def convert_input_audio_to_pcm_f32(
     cannot decode), with ``fmt`` and the rate as :func:`convert_input_audio_with_rate`
     reports them. A caller that needs the samples skips a base64 round trip.
     ``stream`` resamples the audio as the continuation of its earlier appends;
-    without it the audio is one complete clip.
+    without it the audio is one complete clip. A format this does not convert
+    ends the stream.
     """
     if not isinstance(audio, str) or not isinstance(fmt, str):
         return None, fmt, sample_rate_hz
     normalized = fmt.lower()
     if normalized not in CONVERTIBLE_INPUT_FORMATS:
+        if stream is not None:
+            stream.reset()
         return None, fmt, sample_rate_hz
     if isinstance(sample_rate_hz, int | float):
         sample_rate_hz = validate_input_sample_rate_hz(sample_rate_hz)

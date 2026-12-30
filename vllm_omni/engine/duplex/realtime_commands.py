@@ -155,15 +155,16 @@ def translate_realtime_command(
 ) -> DuplexCommand:
     """Map one OpenAI Realtime client event onto a :class:`DuplexCommand`.
 
-    ``input_stream`` resamples the appends of one input buffer. A command that
-    seals or drops that buffer resets it, so its audio cannot reach the next one.
+    ``input_stream`` resamples the appends of one input buffer. A commit, clear
+    or ``input.cancel`` ends that buffer and resets it, so its audio cannot reach
+    the next one. A barge-in may keep the buffer, so it leaves the stream alone.
 
     Raises :class:`DuplexCommandError` for malformed or unsupported payloads.
     ``session.resume`` and ``session.event_ack`` are transport concerns and are
     rejected with ``code="unknown_event"``.
     """
     command = _translate(payload, defaults or RealtimeInputDefaults(), input_stream)
-    if input_stream is not None and isinstance(command, Commit | ClearInput | CancelInput | BargeIn):
+    if input_stream is not None and isinstance(command, Commit | ClearInput | CancelInput):
         input_stream.reset()
     return command
 

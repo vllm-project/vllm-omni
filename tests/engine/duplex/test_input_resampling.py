@@ -10,7 +10,7 @@ import numpy as np
 import pybase64 as base64
 import pytest
 
-from tests.engine.duplex.test_session_runner import close_harness, listen_output, open_harness
+from tests.engine.duplex.test_session_runner import close_harness, listen_output, open_harness, tts_output
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
@@ -42,7 +42,7 @@ def _continues(command: commands.DuplexCommand) -> bool:
         ({"type": "input.commit"}, False),
         ({"type": "input_audio_buffer.clear"}, False),
         ({"type": "input.cancel"}, False),
-        ({"type": "barge_in"}, False),
+        ({"type": "barge_in"}, True),
         ({"type": "turn.signal", "event": "input.cancel"}, False),
         ({"type": "response.cancel"}, True),
         ({"type": "session.heartbeat"}, True),
@@ -59,7 +59,9 @@ def _continues(command: commands.DuplexCommand) -> bool:
         ),
     ],
 )
-def test_only_commands_that_end_the_input_buffer_start_a_new_stream(event: dict[str, object], continues: bool) -> None:
+def test_only_commands_that_always_end_the_input_buffer_start_a_new_stream(
+    event: dict[str, object], continues: bool
+) -> None:
     stream = PCM16InputStream()
     translate_realtime_command(_wire_append(LOUD), input_stream=stream)
     translate_realtime_command(event, input_stream=stream)
@@ -106,6 +108,38 @@ def test_a_session_update_changes_the_stream_only_once_it_is_accepted(accepted: 
     assert _continues(append(bytes(2 * rate))) is not accepted
 
 
+def _typed_append(pcm16: bytes) -> commands.AppendAudio:
+    return commands.AppendAudio(audio=pcm16, format="pcm16", sample_rate_hz=RATE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("append_ms", [20, 1000])
+@pytest.mark.parametrize("typed", [False, True], ids=["wire", "typed"])
+async def test_a_silent_append_does_not_interrupt_the_reply(typed: bool, append_ms: int) -> None:
+    """The silent append starts with the end of the loud one, which must not count as new speech."""
+    envelope = RealtimeEnvelope()
+    size = 2 * RATE * append_ms // 1000
+
+    def append(pcm16: bytes) -> commands.DuplexCommand:
+        return _typed_append(pcm16) if typed else envelope.translate(_wire_append(pcm16))
+
+    h = await open_harness()
+    try:
+        h.session.config.overlap_policy = "barge_in_on_speech"
+        await h.run(append(LOUD))
+        await h.deliver_and_settle(tts_output(h.stage0_request_id(), text="hi", samples=2400), stage_id=1)
+        reply = h.session.active_response_id
+        assert reply is not None
+
+        await h.run(append(SILENT[:size]))
+        assert h.session.active_response_id == reply
+
+        await h.run(append(LOUD[:size]))
+        assert h.session.active_response_id != reply
+    finally:
+        await close_harness(h)
+
+
 @pytest.mark.asyncio
 async def test_uneven_appends_keep_units_and_timestamps_on_the_clients_clock() -> None:
     """Two seconds of 48 kHz audio in 1024-sample appends, then a commit."""
@@ -130,19 +164,22 @@ async def test_uneven_appends_keep_units_and_timestamps_on_the_clients_clock() -
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("command", "continues"),
-    [(None, True), (commands.ClearInput(), False), (commands.CancelInput(), False), (commands.Commit(), False)],
+    [
+        (None, True),
+        (commands.ClearInput(), False),
+        (commands.CancelInput(), False),
+        (commands.Commit(), False),
+        (commands.AppendAudio(audio=bytes(4 * 16_000), format="pcm_f32le", sample_rate_hz=16_000), False),
+    ],
 )
 async def test_typed_pcm16_appends_reach_the_model_as_one_stream(command, continues: bool) -> None:
-    def append(pcm16: bytes) -> commands.AppendAudio:
-        return commands.AppendAudio(audio=pcm16, format="pcm16", sample_rate_hz=RATE, is_speech=True)
-
     h = await open_harness()
     try:
-        await h.run(append(LOUD))
+        await h.run(_typed_append(LOUD))
         assert len(h.port.submissions) == 1, "a whole second must run without waiting for the next append"
         if command is not None:
             await h.run(command)
-        await h.run(append(SILENT))
+        await h.run(_typed_append(SILENT))
 
         payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
         samples = np.frombuffer(base64.b64decode(payload["audio"]), dtype="<f4")

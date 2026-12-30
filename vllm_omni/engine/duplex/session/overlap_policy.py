@@ -499,6 +499,9 @@ def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, objec
             samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
         if samples.size == 0:
             return False
+        carried = event.get("carried_samples")
+        if isinstance(carried, int) and carried < samples.size:
+            samples = samples[carried:]
         rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32)))))
         return rms >= session.config.overlap_silence_rms
     return True

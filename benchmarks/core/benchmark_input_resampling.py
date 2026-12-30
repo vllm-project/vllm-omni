@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Measure the CPU time of decoding one Realtime audio append.
+"""Time the decoding of Realtime audio appends and check that their size does not change the audio.
 
-``clip`` resamples every append on its own. ``stream`` keeps the resampling
-state between appends, as a duplex session does.
+Each row sends a 440 Hz tone through a new ``RealtimeEnvelope``, as one WebSocket
+connection does, in appends of one size. It reports the median time to decode an
+append, the largest difference from the tone sent in a single append (in 16-bit
+steps) and how much longer the result is.
+
+Run it with vLLM-Omni installed. To compare two revisions, run this same file
+with each checkout on ``PYTHONPATH``.
 """
 
 from __future__ import annotations
@@ -17,40 +22,55 @@ import time
 import numpy as np
 import pybase64 as base64
 
-from vllm_omni.protocol.duplex import PCM16InputStream, RealtimeInputDefaults, decode_audio_append
+import vllm_omni
+from vllm_omni.engine.duplex.commands import AppendAudio
+from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rates", type=int, nargs="+", default=[8_000, 24_000, 44_100, 48_000])
-    parser.add_argument("--append-ms", type=int, default=20)
-    parser.add_argument("--warmups", type=int, default=50)
-    parser.add_argument("--samples", type=int, default=2000)
+    parser.add_argument("--seconds", type=int, default=2, help="length of the test tone")
+    parser.add_argument("--rounds", type=int, default=20, help="times the tone is sent")
     return parser.parse_args()
 
 
-def median_us(event: dict[str, object], stream: PCM16InputStream | None, *, warmups: int, samples: int) -> float:
-    defaults = RealtimeInputDefaults()
-    elapsed_ns = []
-    for _ in range(warmups + samples):
+def send(tone: np.ndarray, rate: int, append_samples: int) -> tuple[np.ndarray, list[int]]:
+    """Return the decoded tone in 16-bit steps and the nanoseconds each append took."""
+    envelope = RealtimeEnvelope()
+    decoded: list[np.ndarray] = []
+    elapsed_ns: list[int] = []
+    for start in range(0, tone.size, append_samples):
+        audio = base64.b64encode(tone[start : start + append_samples].tobytes()).decode("ascii")
+        event = {"type": "input_audio_buffer.append", "audio": audio, "sample_rate_hz": rate}
         started = time.perf_counter_ns()
-        decode_audio_append(event, defaults=defaults, stream=stream)
+        command = envelope.translate(event)
         elapsed_ns.append(time.perf_counter_ns() - started)
-    return statistics.median(elapsed_ns[warmups:]) / 1000
+        assert isinstance(command, AppendAudio)
+        decoded.append(np.frombuffer(command.audio, dtype="<f4"))
+    return np.concatenate(decoded) * 32768, elapsed_ns
 
 
 def main() -> None:
     args = parse_args()
+    print(f"vllm_omni={os.path.dirname(vllm_omni.__file__)}")
     print(f"python={platform.python_version()} numpy={np.__version__}")
     print(f"platform={platform.platform()} cpus={os.cpu_count()}")
-    print(f"append_ms={args.append_ms} warmups={args.warmups} samples={args.samples}")
-    print("rate_hz,clip_us,stream_us,clip_over_stream")
+    print(f"seconds={args.seconds} rounds={args.rounds}")
+    print("rate_hz,append_samples,median_us,max_error,extra_ms")
     for rate in args.rates:
-        noise = np.random.default_rng(0).integers(-9000, 9000, rate * args.append_ms // 1000, dtype="<i2")
-        event = {"audio": base64.b64encode(noise.tobytes()).decode("ascii"), "sample_rate_hz": rate}
-        clip_us = median_us(event, None, warmups=args.warmups, samples=args.samples)
-        stream_us = median_us(event, PCM16InputStream(), warmups=args.warmups, samples=args.samples)
-        print(f"{rate},{clip_us:.1f},{stream_us:.1f},{clip_us / stream_us:.1f}")
+        tone = (9000 * np.sin(2 * np.pi * 440 * np.arange(rate * args.seconds) / rate)).astype("<i2")
+        whole, _ = send(tone, rate, tone.size)
+        for append_samples in (rate // 50, 1024):
+            elapsed_ns: list[int] = []
+            for _ in range(args.rounds):
+                joined, appends_ns = send(tone, rate, append_samples)
+                elapsed_ns += appends_ns
+            median_us = statistics.median(elapsed_ns) / 1000
+            shared = min(joined.size, whole.size)
+            max_error = np.abs(joined[:shared] - whole[:shared]).max()
+            extra_ms = (joined.size - whole.size) / 16
+            print(f"{rate},{append_samples},{median_us:.1f},{max_error:.0f},{extra_ms:.2f}")
 
 
 if __name__ == "__main__":
