@@ -14,6 +14,7 @@ from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.session.playback_ledger import apply_playback_ack
+from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -80,8 +81,8 @@ async def test_cancel_settles_only_the_answer_actually_stored(command_type, ack_
         session.replace_config(replace(session.config, playback_commit_policy="ack_only"))
         response = session.begin_response()
         h.runner.emit(h.runner.model.response_created_payload(response, epoch=session.epoch))
-        pair = {"response_id": response, "call_id": "call-a", "messages": []}
-        unrelated = {"response_id": "other-response", "call_id": "call-b", "messages": []}
+        pair = dict(_tool_turn(0, "call-a", "lookup", "{}", "ok"), response_id=response)
+        unrelated = dict(_tool_turn(0, "call-b", "lookup", "{}", "ok"), response_id="other-response")
         session.replace_runtime_config(
             {
                 **session.runtime_config,
@@ -324,7 +325,9 @@ async def test_finalized_ack_does_not_report_a_commit_or_resettle_tools(monkeypa
         session.replace_runtime_config(
             {
                 **session.runtime_config,
-                "qwen_tool_turns_inflight": [{"response_id": response, "call_id": "old-tool", "messages": []}],
+                "qwen_tool_turns_inflight": [
+                    dict(_tool_turn(0, "old-tool", "lookup", "{}", "ok"), response_id=response)
+                ],
                 "qwen_tool_response_id": response,
             }
         )
@@ -347,7 +350,7 @@ async def test_finalized_ack_does_not_report_a_commit_or_resettle_tools(monkeypa
         session.replace_runtime_config(
             {
                 **session.runtime_config,
-                "qwen_tool_turns_inflight": [{"response_id": newer, "call_id": "new-tool", "messages": []}],
+                "qwen_tool_turns_inflight": [dict(_tool_turn(0, "new-tool", "lookup", "{}", "ok"), response_id=newer)],
                 "qwen_tool_response_id": newer,
             }
         )

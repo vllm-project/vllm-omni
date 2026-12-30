@@ -53,6 +53,13 @@ def frame_prompt(prompt: dict[str, Any] | str, sampling_params_list: Any) -> dic
     return framed
 
 
+def _with_source_image(companion: dict[str, Any], prompt: dict[str, Any], mm_data: Any) -> None:
+    companion["multi_modal_data"] = mm_data
+    seed = (prompt.get("mm_processor_kwargs") or {}).get("vae_generator_seed")
+    if seed is not None:
+        companion["mm_processor_kwargs"] = {"vae_generator_seed": seed}
+
+
 @dataclass
 class ExpandedPrompt:
     """A single expanded prompt produced by the prompt expansion function."""
@@ -133,7 +140,7 @@ def expand_cfg_prompts(
         }
         mm_data = prompt.get("multi_modal_data")
         if mm_data:
-            cfg_text_dict["multi_modal_data"] = mm_data
+            _with_source_image(cfg_text_dict, prompt, mm_data)
 
         original_text = prompt.get("prompt", "")
         cfg_img_text = _frame_prompt_text(original_text).replace(IMG2IMG_PLACEHOLDER, "")
@@ -226,7 +233,7 @@ def expand_cfg_prompts_think(
         }
         mm_data = prompt.get("multi_modal_data")
         if mm_data:
-            cfg_text_dict["multi_modal_data"] = mm_data
+            _with_source_image(cfg_text_dict, prompt, mm_data)
 
         cfg_img_text = _frame_prompt_text(original_text).replace(IMG2IMG_PLACEHOLDER, "")
         cfg_img_dict: dict[str, Any] = {
@@ -234,7 +241,7 @@ def expand_cfg_prompts_think(
             "modalities": ["img2img"],
         }
         if mm_data:
-            cfg_img_dict["multi_modal_data"] = mm_data
+            _with_source_image(cfg_img_dict, prompt, mm_data)
 
         return [
             ExpandedPrompt(

@@ -87,8 +87,12 @@ stage 2 CUDA budget takes precedence over the top-level 0.10. This profile
 keeps the first-frame decoder and disables incremental codec state.
 Preserve a control with `code_predictor_fused_sampling=false` and
 `codec_cudnn_benchmark=false` when C64 P99 is the primary requirement.
-cuDNN search restores process settings on exit and has startup cost. Kernel
-arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
+cuDNN search restores process settings on exit and has startup cost. Code2Wav
+skips it under `VLLM_BATCH_INVARIANT=1`: autotuning picks algorithms by
+measured time, so separate processes could decode the same codes into
+different audio, and with vLLM's per-operator TF32 settings `cudnn.flags()`
+fails on PyTorch 2.14. Kernel arithmetic is not bitwise-equivalent; the
+first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex.yaml` runs these MRv2
 stages for duplex. It keeps Code2Wav on GPU 1 with the Talker for first-frame
 delivery and uses a 0.10 decoder budget. It opts out of the added prefill
