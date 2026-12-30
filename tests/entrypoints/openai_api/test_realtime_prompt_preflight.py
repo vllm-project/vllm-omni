@@ -8,6 +8,7 @@ import base64
 import contextlib
 import io
 import json
+import threading
 import wave
 from types import SimpleNamespace
 from typing import Any
@@ -2122,6 +2123,49 @@ async def test_transcription_unsent_audio(scenario: str, monkeypatch: pytest.Mon
     assert invalidated == (["audio_hash"] if scenario in {"revoked", "error"} else [])
     assert connection._active_transcription_request_id is None
     assert getattr(connection, "_transcription_submitted", None) is None
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_transcription_render_resends_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection, renderer = _make_connection(websocket=_FakeWebSocket(), hf_config=SimpleNamespace())
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    cleaned = asyncio.Event()
+    cached = {"old"}
+    payload = object()
+
+    def render() -> dict[str, Any]:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        audio = None if "audio" in cached else payload
+        cached.add("audio")
+        return {
+            "type": "multimodal",
+            "prompt_token_ids": [1],
+            "mm_hashes": {"audio": ["old", "audio"]},
+            "mm_kwargs": {"audio": [None, audio]},
+        }
+
+    async def build_prompt(**_kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(render)
+
+    def invalidate(hashes: list[str]) -> None:
+        cached.difference_update(hashes)
+        cleaned.set()
+
+    monkeypatch.setattr(renderer, "queue_mm_cache_invalidations", invalidate, raising=False)
+    connection._build_full_prompt = build_prompt
+    item = _audio_item("item", b"\x00\x00")
+    connection._transcription_task = asyncio.create_task(connection._run_transcription(item, None, None))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(connection._cancel_active_transcription(), timeout=2)
+    finally:
+        release.set()
+    await asyncio.wait_for(cleaned.wait(), timeout=5)
+    assert cached == {"old"}
+    assert (await build_prompt())["mm_kwargs"]["audio"] == [None, payload]
 
 
 @pytest.mark.asyncio

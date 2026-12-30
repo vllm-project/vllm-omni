@@ -56,7 +56,7 @@ from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
     TurnDetector,
 )
-from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.entrypoints.async_omni import AsyncOmni, SubmissionSignal
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
 from vllm_omni.entrypoints.openai.realtime.session import (
     ActiveResponse,
@@ -270,6 +270,7 @@ class OpenAIFullDuplexConnection:
         self._transcription_task: asyncio.Task | None = None
         self._active_transcription_request_id: str | None = None
         self._transcription_submitted: asyncio.Future[None] | None = None
+        self._abandoned_renders: set[asyncio.Task[EngineInput]] = set()
         self._response_cancel_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._session_trace: SessionTrace | None = None
@@ -922,15 +923,27 @@ class OpenAIFullDuplexConnection:
 
     def _track_mm_submission(self, engine_input: EngineInput) -> tuple[asyncio.Future[None] | None, Callable[[], None]]:
         hashes = _new_mm_hashes(engine_input)
-        submitted: asyncio.Future[None] | None = asyncio.get_running_loop().create_future() if hashes else None
+        submitted = SubmissionSignal() if hashes else None
 
         def invalidate_unsent() -> None:
             nonlocal hashes
-            if hashes and submitted is not None and (not submitted.done() or submitted.cancelled()):
+            if (
+                hashes
+                and submitted is not None
+                and (not submitted.done() or submitted.cancelled() or submitted.revoked)
+            ):
                 self.chat_handler.renderer.queue_mm_cache_invalidations(hashes)
                 hashes = []
 
         return submitted, invalidate_unsent
+
+    def _discard_transcription_render(self, task: asyncio.Task[EngineInput]) -> None:
+        self._abandoned_renders.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            return
+        hashes = _new_mm_hashes(task.result())
+        if hashes:
+            self.chat_handler.renderer.queue_mm_cache_invalidations(hashes)
 
     async def _run_transcription(
         self,
@@ -984,11 +997,17 @@ class OpenAIFullDuplexConnection:
         # item is already announced and turns run asynchronously, so any
         # preparation failure must be a per-item terminal event — otherwise
         # the client cannot tell which committed item failed.
+        render = asyncio.create_task(self._build_full_prompt(instructions=instructions, items=[item]))
         try:
-            engine_input = await self._build_full_prompt(
-                instructions=instructions,
-                items=[item],
-            )
+            engine_input = await asyncio.shield(render)
+        except asyncio.CancelledError:
+            # Cancelling the worker cannot stop the renderer's executor thread.
+            if render.done():
+                self._discard_transcription_render(render)
+            else:
+                self._abandoned_renders.add(render)
+                render.add_done_callback(self._discard_transcription_render)
+            raise
         except Exception as exc:
             logger.warning("[realtime] transcription prompt preparation failed for %s: %s", item_id, exc)
             await self._send_event(
