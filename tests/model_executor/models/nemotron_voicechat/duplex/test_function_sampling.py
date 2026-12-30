@@ -338,8 +338,8 @@ def _mrv2_sampler(model, monkeypatch):
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
     from vllm_omni.model_executor.models.nemotron_voicechat import nemotron_voicechat_thinker
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
     # Only the Triton counts kernel is replaced: request-row sampling goes
     # through the real native GPUModelRunner.sample and registered sampler.
@@ -500,7 +500,7 @@ def test_mrv2_offline_requests_use_the_stock_sampler_after_duplex_cleanup(monkey
 
 
 def test_mrv2_turn_mode_keeps_native_sampler_registration():
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     model = sampler_shell()
     model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="turn"))

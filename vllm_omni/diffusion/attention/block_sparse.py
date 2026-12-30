@@ -31,6 +31,7 @@ from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.data import BlockSparseAttentionSpec
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+from vllm_omni.platforms import current_omni_platform
 
 # Compiled graphs receive a CPU scalar owner handle as a runtime tensor input,
 # never a per-layer Python constant or a snapshot of readiness.
@@ -156,9 +157,16 @@ class BlockSparseAttention(AttentionImpl[AttentionMetadata]):
             raise ValueError("Block-sparse attention requires positive Q heads divisible by KV heads")
         if not math.isfinite(scale) or scale <= 0:
             raise ValueError("Block-sparse attention requires a finite positive scale")
-        if not torch.cuda.is_available():
-            raise ValueError("The initial Block-sparse attention router requires CUDA")
-        self.device = torch.device("cuda", torch.accelerator.current_device_index())
+        if current_omni_platform.is_xpu():
+            device_type = "xpu"
+        elif current_omni_platform.is_cuda():
+            device_type = "cuda"
+        else:
+            raise ValueError(
+                "The Block-sparse attention router requires CUDA or XPU; "
+                f"current platform is {current_omni_platform.device_name}"
+            )
+        self.device = torch.device(device_type, torch.accelerator.current_device_index())
         self.num_heads, self.num_kv_heads, self.scale = num_heads, num_kv_heads, scale
         self.head_size = head_size
         cfg = get_current_diffusion_config_or_none()
@@ -262,7 +270,7 @@ class BlockSparseAttention(AttentionImpl[AttentionMetadata]):
         if query.dtype != key.dtype or key.dtype != value.dtype:
             raise ValueError("Block-sparse attention requires matching Q/K/V dtypes")
         if any(t.device != self.device for t in (query, key, value)):
-            raise ValueError("Block-sparse attention inputs must use the prepared CUDA device")
+            raise ValueError("Block-sparse attention inputs must use the prepared device")
         original_q_length = query.shape[1]
         prefix = 0
         if metadata is not None:
@@ -319,7 +327,7 @@ class BlockSparseAttention(AttentionImpl[AttentionMetadata]):
     def resolve_execution_path(self, context, query, key, value, metadata):
         reason = None
         if (
-            context.platform != "cuda"
+            context.platform not in ("cuda", "xpu")
             or context.parallel_strategy is not ParallelStrategy.NONE
             or context.outer_boundaries
             or context.paged_kv
@@ -330,8 +338,8 @@ class BlockSparseAttention(AttentionImpl[AttentionMetadata]):
             or context.causal is True
         ):
             reason = (
-                "Block-sparse attention requires noncausal, mask-free CUDA attention with at most typed suffix padding "
-                "without parallel wrappers"
+                "Block-sparse attention requires noncausal, mask-free CUDA or XPU attention with at most typed suffix "
+                "padding without parallel wrappers"
             )
         else:
             try:
@@ -426,4 +434,7 @@ class BlockSparseAttention(AttentionImpl[AttentionMetadata]):
         return self.adapter.execute(query, key, value, selection, self.scale, self.block_size)
 
     def forward_cuda(self, query, key, value, attn_metadata=None):
+        return self.forward(query, key, value, attn_metadata)
+
+    def forward_xpu(self, query, key, value, attn_metadata=None):
         return self.forward(query, key, value, attn_metadata)

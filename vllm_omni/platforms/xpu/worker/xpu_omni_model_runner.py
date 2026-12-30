@@ -8,8 +8,8 @@ in vLLM 0.34, so these are the only runners the XPU workers build.
 """
 
 from vllm_omni.platforms.xpu.utils import torch_cuda_wrapper
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 
 
 class XPUOmniARModelRunner(OmniARModelRunner):

@@ -155,7 +155,7 @@ def test_ref2va_sparse_execution_guard(monkeypatch):
         sparse_calls.append(video_spans)
         return q
 
-    mindiesd.sparse_attention = sparse_attention
+    monkeypatch.setattr(mindiesd, "sparse_attention", sparse_attention, raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", mindiesd)
     layout = VideoTokenLayout(
         used_len=12000,
@@ -390,9 +390,8 @@ def test_precision_non_bf16_requires_mindiesd_support():
     with mock.patch.dict(sys.modules, {"mindiesd": _fake_mindiesd_module()}):
         with mock.patch.object(rainfusion_attn, "_mindiesd_supports_precision", return_value=False):
             with pytest.raises(ValueError, match="explicitly support precision"):
-                impl._forward_sparse_npu(
-                    None, None, None, RainFusionPlan(prefix_len=0, used_len=8, latent_shape=[2, 2, 2])
-                )
+                q = torch.zeros(1, 8, 4, 128)
+                impl._forward_sparse_npu(q, q, q, RainFusionPlan(prefix_len=0, used_len=8, latent_shape=[2, 2, 2]))
 
 
 def test_precision_non_bf16_passes_gate_when_supported():
@@ -419,7 +418,7 @@ def test_mix_with_single_video_span_reaches_mindiesd(monkeypatch):
         return query
 
     mindiesd = types.ModuleType("mindiesd")
-    mindiesd.sparse_attention = sparse_attention
+    monkeypatch.setattr(mindiesd, "sparse_attention", sparse_attention, raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", mindiesd)
     monkeypatch.setattr(rainfusion_attn, "_mindiesd_supports_precision", lambda: True)
     impl = make_impl(precision="mix")
