@@ -52,6 +52,9 @@ logger = init_logger(__name__)
 class _ChoiceProgress:
     """Emit one terminal reason per choice, after all requested modalities finish."""
 
+    audio_only_tools: bool
+    role_sent_with_tool_calls: bool = False
+    audio_truncated: bool = False
     finished: set[str] = field(default_factory=set)
     text_reason: str | None = None
     emitted: bool = False
@@ -62,9 +65,17 @@ class _ChoiceProgress:
         self.finished.add(modality)
         if modality == "text":
             self.text_reason = reason
+        elif modality == "audio" and self.audio_only_tools:
+            if reason == "abort":
+                self.finished.add("text")
+            self.audio_truncated = reason == "length"
         if self.finished != requested:
             return None
         self.emitted = True
+        if self.audio_only_tools and reason == "abort":
+            return reason
+        if self.audio_truncated:
+            return "tool_calls" if self.text_reason == "tool_calls" else "length"
         if self.text_reason == "length" or (self.text_reason == "tool_calls" and reason == "stop"):
             return self.text_reason
         return reason
@@ -73,6 +84,8 @@ class _ChoiceProgress:
         if not self.finished or self.emitted:
             return None
         self.emitted = True
+        if self.audio_truncated:
+            return "length"
         return self.text_reason if self.text_reason in ("length", "tool_calls") else "stop"
 
 
@@ -95,12 +108,15 @@ async def stream_chat_completion(
         "Streaming request must specify output modalities"
     )
     requested = set(request.modalities)
+    audio_only_tools = serving._is_audio_only_tool_request(request)
+    if audio_only_tools:
+        requested.add("text")
     first_text = True
 
     # Send response for each token for each request.n (index)
     num_choices = 1 if request.n is None else request.n
     previous_num_tokens = [0] * num_choices
-    progress = [_ChoiceProgress() for _ in range(num_choices)]
+    progress = [_ChoiceProgress(audio_only_tools=audio_only_tools) for _ in range(num_choices)]
     wav_header_sent: set[int] = set()
     num_prompt_tokens = 0
     num_cached_tokens = None
@@ -202,7 +218,7 @@ async def stream_chat_completion(
                 num_cache_creation_tokens = res.num_cache_creation_tokens
                 # Send first response for each choice with role
                 # NOTE: num_choices defaults to 1 so this usually executes once per request
-                for i in range(num_choices):
+                for i in range(0 if audio_only_tools else num_choices):
                     choice_data = ChatCompletionResponseStreamChoice(
                         index=i,
                         delta=DeltaMessage(
@@ -238,7 +254,7 @@ async def stream_chat_completion(
 
                 # Send response to echo the input portion of the
                 # last message
-                if request.echo:
+                if request.echo and not audio_only_tools:
                     last_msg_content: str | list[dict[str, str]] = ""
                     if conversation and "content" in conversation[-1] and conversation[-1].get("role") == role:
                         last_msg_content = conversation[-1]["content"] or ""
@@ -671,7 +687,7 @@ async def stream_chat_completion(
                                     ) + remaining_call
 
                         tool_calls_made = bool(
-                            auto_tools_called
+                            (auto_tools_called and not audio_only_tools)
                             or tools_streamed[i]
                             or (serving.use_harmony and harmony_tools_streamed[i])
                         )
@@ -718,6 +734,20 @@ async def stream_chat_completion(
                                     if unsent:
                                         delta_message.content = (delta_message.content or "") + unsent
                     choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
+                    if audio_only_tools:
+                        tool_calls = choice_data.delta.tool_calls
+                        if not tool_calls and choice_data.finish_reason is None:
+                            continue
+                        delta_message = DeltaMessage(tool_calls=tool_calls) if tool_calls else DeltaMessage()
+                        if tool_calls and not progress[i].role_sent_with_tool_calls:
+                            delta_message.role = role
+                            progress[i].role_sent_with_tool_calls = True
+                        choice_data = ChatCompletionResponseStreamChoice(
+                            index=i,
+                            delta=delta_message,
+                            finish_reason=choice_data.finish_reason,
+                            stop_reason=choice_data.stop_reason,
+                        )
                     chunk = OmniChatCompletionStreamResponse(
                         id=request_id,
                         object=chunk_object_type,
