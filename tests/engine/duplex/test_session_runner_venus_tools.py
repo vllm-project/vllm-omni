@@ -237,3 +237,23 @@ async def test_truncated_overlapping_results_refer_to_the_original_delegate_span
         assert second["question"] == first["question"]
         assert [(item["delegate_number"], item["answer"]) for item in (second, first)] == [(2, "29"), (1, "18")]
         assert all("call_id" not in item for item in (second, first))
+
+
+@pytest.mark.asyncio
+async def test_truncated_kept_delegate_identifies_the_original_epoch():
+    async with venus_session(
+        encode_audio=lambda *args: "AA==", extra_body={"function_call_interrupt_policy": "keep"}
+    ) as h:
+        padding = "\\" * 1300
+        old_epoch = h.session.epoch
+        paris = await delegate_turn(h, f"{padding}Paris{padding}")
+        await h.run(commands.CancelInput())
+        tokyo = await delegate_turn(h, f"{padding}Tokyo{padding}")
+        assert h.session.epoch != old_epoch
+        for call_id, text, epoch in ((tokyo, "29", h.session.epoch), (paris, "18", old_epoch)):
+            assert not error_codes(await answer(h, call_id, text))
+            record = h.session.runtime_config["venus_function_results"][-1]
+            frame = bytes(record["token_ids"]).decode()
+            body = json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))
+            assert (body["delegate_epoch"], body["delegate_number"], body["answer"]) == (epoch, 1, text)
+            await h.run(append_audio(is_speech=False))

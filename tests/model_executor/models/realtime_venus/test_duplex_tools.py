@@ -20,7 +20,7 @@ from vllm_omni.model_executor.models.realtime_venus.duplex import (
     RealtimeVenusDuplexPlugin,
     VenusDataPlane,
     _delegate_call_id,
-    _delegate_number,
+    _delegate_position,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -287,13 +287,17 @@ def test_delegate_numbers_follow_visible_spans_per_request(monkeypatch):
 
     def project(request_id, turn, text):
         output = {"data_plane_request_id": request_id, "model_turn_id": turn, "text": text}
-        return [_delegate_number(item["call_id"]) for item in plane.project_output(output) if item.get("function_call")]
+        return [
+            _delegate_position(item["call_id"])[1] for item in plane.project_output(output) if item.get("function_call")
+        ]
 
     assert project("a", 7, "<delegate>Par") == []
     assert project("a", 7, "is</delegate><delegate>Paris</delegate>") == [1]
     assert project("b", 7, "<delegate>Rome</delegate>") == [1]
     assert project("a", 8, "no tool") == []
     assert project("a", 9, "<delegate>Tokyo</delegate>") == [3]
+    assert project("a", 10, "<delegate>X</delegate><delegate>Y</delegate>") == []
+    assert project("a", 11, "<delegate>Oslo</delegate>") == [6]
     plane.close_request("a")
     assert project("a", 1, "<delegate>Berlin</delegate>") == [1]
     assert project("b", 8, "<delegate>Madrid</delegate>") == [2]

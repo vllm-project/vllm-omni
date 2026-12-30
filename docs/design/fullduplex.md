@@ -3244,10 +3244,11 @@ frame carries the original question from the session ledger and the answer,
 for example `<backend>{"question":"Tokyo temperature?","answer":"29"}</backend>`.
 Both fields count toward the existing token budget. If a frame would exceed
 the remaining space, Venus shortens the middle of the question and adds
-`delegate_number`. This is the one-based position of the original
-`<delegate>...</delegate>` span in the request, independent of result arrival
-order. A repeated span counts toward later positions even when it does not
-dispatch another tool. The client still echoes the opaque call ID.
+`delegate_number`, the one-based position of the original `<delegate>...</delegate>`
+span in the request. Repeated spans count even when they do not dispatch
+another tool. The frame also includes `delegate_epoch` so calls kept across
+interruptions retain their original context when numbering restarts.
+The client still echoes the opaque call ID.
 Venus never truncates the answer. A full queue still applies backpressure. If the answer
 and its shortest label cannot fit even in an empty queue, the client must
 retry with a shorter answer. The delimiters are encoded separately.

@@ -56,13 +56,13 @@ class DelegateParser:
         query = query.strip()
         if not query:
             self._fail("delegate request must not be empty")
+        self.completed_spans += 1
         repeated = self.completed_query is not None
         if repeated and query != self.completed_query:
             self._fail("only one delegate request is allowed per model turn")
         self.pending = self.pending[end + len(self.CLOSE) :]
         self.opened = False
         self.completed_query = query
-        self.completed_spans += 1
         # Validate any second span in the same delta before executing the first.
         self.feed("", end_of_turn=end_of_turn)
         # Native generation may repeat the same span while awaiting a backend

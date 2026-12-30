@@ -49,17 +49,17 @@ class _DelegateTurn:
     parser: DelegateParser = field(default_factory=DelegateParser)
 
 
-def _delegate_call_id(span: int) -> str:
-    """Carry the one-based span position through the ledger's opaque call ID."""
-    return f"call_{uuid4().hex}_{span}"
+def _delegate_call_id(span: int, *, epoch: int = 0) -> str:
+    """Carry the source epoch and one-based span through the ledger's opaque ID."""
+    return f"call_{uuid4().hex}_{epoch}_{span}"
 
 
-def _delegate_number(call_id: object) -> int:
-    """Recover the original position, including for a delayed cancellation."""
-    prefix, _, suffix = str(call_id).rpartition("_")
-    if not prefix.startswith("call_") or not suffix.isdecimal() or int(suffix) < 1:
+def _delegate_position(call_id: object) -> tuple[int, int]:
+    """Recover the original position even when an interrupted call was kept."""
+    parts = str(call_id).rsplit("_", 2)
+    if len(parts) != 3 or not parts[0].startswith("call_") or not all(part.isdecimal() for part in parts[1:]):
         raise DuplexRuntimeConfigError("missing delegate position", code="invalid_function_call_output")
-    return int(suffix)
+    return int(parts[1]), int(parts[2])
 
 
 def _encode_result(
@@ -82,7 +82,7 @@ def _encode_result(
     ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     if len(ids) <= budget:
         return ids
-    payload["delegate_number"] = _delegate_number(item.get("call_id"))
+    payload["delegate_epoch"], payload["delegate_number"] = _delegate_position(item.get("call_id"))
     while len(ids) > budget and edge > 1:
         edge //= 2
         payload["question"] = question[:edge] + "…" + question[-edge:]
@@ -144,7 +144,7 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                             "data_plane_request_id": request_id,
                             "function_call": True,
                             "model_turn_id": result.get("model_turn_id"),
-                            "call_id": _delegate_call_id(turn.first_span),
+                            "call_id": _delegate_call_id(turn.first_span, epoch=context.epoch if context else 0),
                             "name": "delegate",
                             "arguments": json.dumps({"question": query}, ensure_ascii=False),
                         }
