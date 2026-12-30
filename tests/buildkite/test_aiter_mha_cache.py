@@ -357,10 +357,10 @@ def test_main_artifact_accepts_exact_trusted_or_abi_compatible_commit(tmp_path: 
     )
 
 
-def test_release_line_accepts_same_line_or_main_and_rejects_other_lines(tmp_path: Path) -> None:
+@pytest.mark.parametrize("release", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_release_line_accepts_same_line_or_main_and_rejects_other_lines(tmp_path: Path, release: str) -> None:
     identity = _identity()
     trusted = "7" * 40
-    release = "release/v0.30.0"
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     _write_module(job_dir / cache.module_filename(), b"release-module")
@@ -406,7 +406,8 @@ def test_release_line_accepts_same_line_or_main_and_rejects_other_lines(tmp_path
     assert cache.provenance_matches_source(main_published, main_source, identity, consumer)
 
 
-def test_release_line_candidate_sources_query_release_line_then_main() -> None:
+@pytest.mark.parametrize("release", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_release_line_candidate_sources_query_release_line_then_main(release: str) -> None:
     trusted = "7" * 40
     requested: list[str] = []
 
@@ -416,7 +417,7 @@ def test_release_line_candidate_sources_query_release_line_then_main() -> None:
 
     cache.candidate_sources(
         _env(
-            BUILDKITE_BRANCH="release/v0.30.0",
+            BUILDKITE_BRANCH=release,
             BUILDKITE_PULL_REQUEST="false",
             BUILDKITE_COMMIT=HEAD,
             VLLM_OMNI_AITER_MHA_TRUSTED_COMMIT=trusted,
@@ -432,12 +433,13 @@ def test_release_line_candidate_sources_query_release_line_then_main() -> None:
         needle_branch = f"branch={branch.replace('/', '%2F')}"
         return next(i for i, url in enumerate(requested) if needle_branch in url and "commit=" not in url)
 
-    assert _exact_index("release/v0.30.0", trusted) < _exact_index("main", trusted)
-    assert _exact_index("main", trusted) < _recent_index("release/v0.30.0")
-    assert _recent_index("release/v0.30.0") < _recent_index("main")
+    assert _exact_index(release, trusted) < _exact_index("main", trusted)
+    assert _exact_index("main", trusted) < _recent_index(release)
+    assert _recent_index(release) < _recent_index("main")
 
 
-def test_release_line_pull_request_trusts_only_main() -> None:
+@pytest.mark.parametrize("release", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_release_line_pull_request_trusts_only_main(release: str) -> None:
     trusted = "7" * 40
     requested: list[str] = []
 
@@ -447,7 +449,7 @@ def test_release_line_pull_request_trusts_only_main() -> None:
 
     cache.candidate_sources(
         _env(
-            BUILDKITE_BRANCH="release/v0.30.0",
+            BUILDKITE_BRANCH=release,
             BUILDKITE_PULL_REQUEST="123",
             BUILDKITE_COMMIT=HEAD,
             VLLM_OMNI_AITER_MHA_TRUSTED_COMMIT=trusted,
@@ -459,8 +461,8 @@ def test_release_line_pull_request_trusts_only_main() -> None:
     assert any("branch=main" in url and "commit=" not in url for url in requested)
     # Same-PR exact-checkout may still query the release-line head branch;
     # trusted and recent fallbacks must not.
-    assert not any("branch=release%2Fv0.30.0" in url and f"commit={trusted}" in url for url in requested)
-    assert not any("branch=release%2Fv0.30.0" in url and "commit=" not in url for url in requested)
+    assert not any(f"branch={release.replace('/', '%2F')}" in url and f"commit={trusted}" in url for url in requested)
+    assert not any(f"branch={release.replace('/', '%2F')}" in url and "commit=" not in url for url in requested)
 
 
 def test_discovery_uses_server_metadata_and_excludes_the_current_build() -> None:

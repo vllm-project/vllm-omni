@@ -24,6 +24,8 @@ SPEC.loader.exec_module(SELECTOR)
     [
         ("main", (), ("merge",)),
         ("release/v0.30.0", (), ("merge",)),
+        ("release/v0.35.0rc1", (), ("merge",)),
+        ("release/v0.35.0rc1", ("ready",), ("merge",)),
         ("release/v0.30.0", ("ready",), ("merge",)),
         ("0.30.0", (), ("ready",)),
         ("v0.30.0", (), ("ready",)),
@@ -103,19 +105,20 @@ def test_scheduled_main_rejects_nightly_and_weekly_together():
         )
 
 
-def test_version_branch_pull_request_follows_labels():
+@pytest.mark.parametrize("branch", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_version_branch_pull_request_follows_labels(branch):
     assert SELECTOR.select_amd_test_suites(
-        branch="release/v0.30.0",
+        branch=branch,
         labels=("ready",),
         pull_request="123",
     ) == ("ready",)
     assert SELECTOR.select_amd_test_suites(
-        branch="release/v0.30.0",
+        branch=branch,
         labels=("merge-test",),
         pull_request="123",
     ) == ("merge",)
     assert SELECTOR.select_amd_test_suites(
-        branch="release/v0.30.0",
+        branch=branch,
         labels=(),
         pull_request="123",
     ) == ("ready",)
@@ -129,17 +132,19 @@ def test_main_pull_request_still_selects_merge():
     ) == ("merge",)
 
 
-def test_scheduled_version_branch_selects_only_nightly():
+@pytest.mark.parametrize("branch", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_scheduled_version_branch_selects_only_nightly(branch):
     assert SELECTOR.select_amd_test_suites(
-        branch="release/v0.30.0",
+        branch=branch,
         labels=("ready",),
         nightly=True,
     ) == ("nightly",)
 
 
-def test_scheduled_version_branch_selects_only_weekly():
+@pytest.mark.parametrize("branch", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_scheduled_version_branch_selects_only_weekly(branch):
     assert SELECTOR.select_amd_test_suites(
-        branch="release/v0.30.0",
+        branch=branch,
         labels=("ready",),
         weekly=True,
     ) == ("weekly",)

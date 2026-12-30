@@ -244,8 +244,9 @@ def _git_calls(tmp_path: Path) -> list[str]:
     return (tmp_path / "git-calls.txt").read_text(encoding="utf-8").splitlines()
 
 
-def test_release_line_diff_does_not_query_main_merge_base(tmp_path):
-    result = _run_bootstrap(tmp_path, pull_request=False, branch="release/v0.30.0")
+@pytest.mark.parametrize("branch", ["release/v0.30.0", "release/v0.35.0rc1"])
+def test_release_line_diff_does_not_query_main_merge_base(tmp_path, branch):
+    result = _run_bootstrap(tmp_path, pull_request=False, branch=branch)
 
     assert result.returncode == 0, result.stderr
     calls = _git_calls(tmp_path)

@@ -61,10 +61,7 @@ SOURCE_FILTER_FALLBACK_KEY = "source_filter_fallback"
 CUDA_HF_TOKEN_ENV = "VLLM_CI_HF_TOKEN"
 CUDA_HF_TOKEN_EXPORT = f'if [ -n "$${{{CUDA_HF_TOKEN_ENV}:-}}" ]; then export HF_TOKEN="$${{{CUDA_HF_TOKEN_ENV}}}"; fi'
 
-# Release lines run the same post-merge / scheduled pipelines as main.
-# Branch name is exactly release/vX.Y.Z (for example release/v0.30.0). Keep this
-# pattern identical in release_line_branch.sh.
-RELEASE_LINE_VERSION_PATTERN = r"^release/v[0-9]+\.[0-9]+\.[0-9]+$"
+RELEASE_LINE_VERSION_PATTERN = r"^release/v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?$"
 _RELEASE_LINE_VERSION_RE = re.compile(RELEASE_LINE_VERSION_PATTERN)
 
 
@@ -90,10 +87,6 @@ RELEASE_LINE_BUILDKITE_PATTERN = _buildkite_regex_literal(RELEASE_LINE_VERSION_P
 # ``*_MAIN_IF``: release-line push + env schedule.
 # ``READY_LABEL_IF``: PR Ready label; other tiers have no label gate.
 # ``*_UPLOAD_IF``: full gate for uploading that child pipeline.
-#
-# ``build.branch`` on a pull request is the source branch. A PR opened from
-# ``release/vX.Y.Z`` (for example, merging the release line back to main) must
-# not take the direct-push gates. ``main`` stays name-only.
 _RELEASE_LINE_BRANCH_IF = (
     f'(build.branch == "main" || (build.branch =~ {RELEASE_LINE_BUILDKITE_PATTERN} && build.pull_request.id == null))'
 )
@@ -112,7 +105,7 @@ BOOTSTRAP_ENABLED_IF = "true"
 
 
 def is_release_line_branch(branch: str | None = None) -> bool:
-    """Return True for ``main`` and for a branch named exactly ``release/vX.Y.Z``."""
+    """Return True for ``main``, ``release/vX.Y.Z`` and ``release/vX.Y.ZrcN``."""
     if branch is None:
         branch = os.environ.get("BUILDKITE_BRANCH", "")
     return branch == "main" or _RELEASE_LINE_VERSION_RE.fullmatch(branch) is not None
@@ -131,9 +124,9 @@ def is_pull_request(pull_request: str | None = None) -> bool:
 def is_release_line_push(branch: str | None = None, pull_request: str | None = None) -> bool:
     """Return True for a direct push that should use release-line CI.
 
-    ``main`` is matched by name. A ``release/vX.Y.Z`` source branch counts only
-    when this build is not a pull request, because ``BUILDKITE_BRANCH`` on a PR
-    is the head branch.
+    ``main`` is matched by name. A ``release/vX.Y.Z`` or ``release/vX.Y.ZrcN``
+    source branch counts only when this build is not a pull request, because
+    ``BUILDKITE_BRANCH`` on a PR is the head branch.
     """
     if branch is None:
         branch = os.environ.get("BUILDKITE_BRANCH", "")
