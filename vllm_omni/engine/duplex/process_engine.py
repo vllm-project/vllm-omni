@@ -767,6 +767,7 @@ class _DirectDuplexProcessWorker(_DuplexProcessWorker):
                     session_config=config,
                     output_buffer=buffer,
                     trace_headers=capture_trace_headers(),
+                    wait_for_closing_slot=bool(kwargs.get("wait_for_closing_slot", True)),
                 )
                 result = await self._manager.execute_control_direct(
                     open_msg, operation="open", timeout=kwargs.get("timeout", 60.0)
