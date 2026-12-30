@@ -1,13 +1,17 @@
 {
-  "status": "unselected",
-  "calibration_notes": "No accuracy floors have been selected. Calibrate direct 1024x1024 text-to-image on each device profile and 2048x2048 single-reference editing on H100 before enabling H3_IMAGE_CALIBRATE=0.",
+  "status": "selected",
+  "calibration_notes": "Round the minimum SSIM down to 0.01 and PSNR down to whole dB. MI325 shares the MI300 floors measured on MI300X. See tests/e2e/online_serving/minimax_h3_image_ci.md for the builds.",
   "t2i": {
-    "default": {"ssim": null, "psnr": null},
-    "H100": {"ssim": null, "psnr": null},
-    "A3": {"ssim": null, "psnr": null}
+    "default": {"ssim": 0.97, "psnr": 29},
+    "H100": {"ssim": 0.97, "psnr": 29},
+    "A3": {"ssim": 0.98, "psnr": 34},
+    "MI300": {"ssim": 0.98, "psnr": 31},
+    "MI325": {"ssim": 0.98, "psnr": 31}
   },
   "edit": {
-    "default": {"ssim": null, "psnr": null},
-    "H100": {"ssim": null, "psnr": null}
+    "default": {"ssim": 0.97, "psnr": 31},
+    "H100": {"ssim": 0.97, "psnr": 31},
+    "MI300": {"ssim": 0.97, "psnr": 32},
+    "MI325": {"ssim": 0.97, "psnr": 32}
   }
 }

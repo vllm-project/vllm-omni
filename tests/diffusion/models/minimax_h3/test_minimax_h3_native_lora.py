@@ -15,6 +15,7 @@ from vllm.lora.lora_weights import PackedLoRALayerWeights
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
+from vllm_omni.diffusion.models.minimax_h3.lora import parse_pika_turbo_filename, parse_turbo_filename
 from vllm_omni.diffusion.models.minimax_h3.npu import lora as lora_module
 from vllm_omni.diffusion.models.minimax_h3.npu.lora import load_minimax_h3_native_distilled_lora
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
@@ -178,13 +179,15 @@ def _v2_metadata(task: str) -> dict[str, str]:
     }
 
 
-def _native_pipeline(*, application="runtime", partition="fl2va"):
+def _native_pipeline(*, application="runtime", partition="fl2va", lora_path=None, lora_scale=1.0):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = OmniDiffusionConfig(lora_backend="peft", lora_application=application)
+    pipeline.od_config = OmniDiffusionConfig(
+        lora_backend="peft", lora_application=application, lora_path=lora_path, lora_scale=lora_scale
+    )
     pipeline.partition = partition
     pipeline.supported_tasks = frozenset({"t2va", "fl2va", "ref2va"})
     pipeline.transformer = torch.nn.Module()
@@ -193,6 +196,102 @@ def _native_pipeline(*, application="runtime", partition="fl2va"):
     pipeline._turbo_lora_specs = {}
     pipeline._native_lora_specs = {}
     return pipeline
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("adapter", "pinned_partition", "scale", "expected"),
+    [
+        ("flashgen", "fl2va", 1.0, "conflict"),
+        ("flashgen", "fl2va", 0.0, "checkpoint"),
+        ("flashgen", "ref2va", 1.0, "adapter"),
+        ("peft", "fl2va", 1.0, "checkpoint"),
+    ],
+)
+def test_startup_merge_with_pinned_schedule(tmp_path, mocker, adapter, pinned_partition, scale, expected):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    if adapter == "flashgen":
+        path = tmp_path / lora_module._NATIVE_FILENAME
+        _write_tiny_native(path)
+    else:
+        path = tmp_path
+        (path / "adapter_config.json").write_text(json.dumps({"r": 1, "lora_alpha": 1, "target_modules": ["to_q"]}))
+        target = "base_model.model.transformer_blocks.0.attn.to_q"
+        save_file(
+            {f"{target}.lora_A.weight": torch.ones(1, 2), f"{target}.lora_B.weight": torch.ones(2, 1)},
+            str(path / "adapter_model.safetensors"),
+        )
+    pipeline = _native_pipeline(application="startup-merge", lora_path=str(path), lora_scale=scale)
+    checkpoint = DMD2SigmaSchedule.from_positions([1.0, 0.5, 0.0])
+    pipeline._base_schedule_by_partition = {pinned_partition: checkpoint}
+
+    if expected == "conflict":
+        fusion = mocker.patch.object(pipeline_module, "MiniMaxH3StartupLoRA")
+        with pytest.raises(ValueError, match="already pins base_schedule"):
+            pipeline.prepare_startup_lora()
+        fusion.assert_not_called()
+        assert pipeline._fixed_startup_lora is None
+        return
+
+    pipeline.prepare_startup_lora()
+    assert pipeline._startup_lora_fusion is not None
+    schedule = pipeline._sigma_schedule_for_request(OmniDiffusionSamplingParams(), "t2va")
+    if expected == "checkpoint":
+        assert schedule is checkpoint
+    else:
+        assert schedule.base_schedule == (1.0, 0.7, 0.4, 0.15, 0.0)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("filename", "parse_spec"),
+    [
+        ("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors", parse_turbo_filename),
+        ("pika_h3_flex_turbo_8step_fl2va.safetensors", parse_pika_turbo_filename),
+    ],
+    ids=["lightx2v", "pika"],
+)
+@pytest.mark.parametrize(
+    ("pinned_partition", "pinned_steps", "scale", "reject"),
+    [
+        ("fl2va", 4, 1.0, True),
+        ("fl2va", 8, 1.0, False),
+        ("ref2va", 4, 1.0, False),
+        ("fl2va", 4, 0.0, False),
+    ],
+    ids=["conflict", "matching", "other-partition", "zero-scale"],
+)
+def test_startup_merge_turbo_with_pinned_schedule(
+    tmp_path, mocker, filename, parse_spec, pinned_partition, pinned_steps, scale, reject
+):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    path = tmp_path / filename
+    path.touch()
+    pipeline = _native_pipeline(application="startup-merge", lora_path=str(path), lora_scale=scale)
+    checkpoint = DMD2SigmaSchedule.from_positions([1.0 - step / pinned_steps for step in range(pinned_steps + 1)])
+    pipeline._base_schedule_by_partition = {pinned_partition: checkpoint}
+    adapter = object()
+    spec = parse_spec(filename)
+    assert spec is not None
+
+    def load_adapter(*, lora_request, lora_path, dtype):
+        pipeline._turbo_lora_specs[lora_request.lora_int_id] = spec
+        return adapter, None
+
+    mocker.patch.object(pipeline, "_load_diffusion_lora_adapter", side_effect=load_adapter)
+    fusion = mocker.patch.object(pipeline_module, "MiniMaxH3StartupLoRA")
+    if reject:
+        with pytest.raises(ValueError, match="adapter requires 8 steps.*pins a 4-step base_schedule"):
+            pipeline.prepare_startup_lora()
+        fusion.assert_not_called()
+        assert pipeline._fixed_startup_lora is None
+        return
+
+    pipeline.prepare_startup_lora()
+    fusion.assert_called_once_with(adapter, scale)
+    assert pipeline._startup_lora_fusion is fusion.return_value
 
 
 @pytest.mark.cpu

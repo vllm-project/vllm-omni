@@ -262,8 +262,12 @@ def test_zero_padded_cnn_cache_uniform_blocks_use_one_write():
     assert torch.count_nonzero(cache[..., 3:]) == 0
 
 
+@pytest.mark.parametrize("prompt_frames", [52, 300])
+@pytest.mark.parametrize(("device_type", "expected_tail"), [("cuda", 56), ("cpu", 100)])
 @pytest.mark.parametrize("max_graphs", [15, 32])
-def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypatch, max_graphs):
+def test_precapture_covers_final_chunk_without_displacing_steady_graphs(
+    monkeypatch, max_graphs, device_type, expected_tail, prompt_frames
+):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
 
     captured = []
@@ -280,11 +284,12 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypa
         _att_capacity=0,
         offset_bucket_frames=50,
         query_widths=(50,),
+        _tail_query_width=0,
         _graph_batches=lambda: [1, 2, 4, 8, 16],
         max_graphs=max_graphs,
         _cache={},
         _slot_graphs={},
-        device=torch.device("cpu"),
+        device=torch.device(device_type),
         dtype=torch.float32,
         _euler_dtype=torch.float32,
         _ensure_graph=entry,
@@ -292,16 +297,30 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypa
         _stats=stats,
         arena=SimpleNamespace(att_bytes=lambda: 0),
     )
+    monkeypatch.setattr(torch.version, "hip", None)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: empty(*args, **{**kwargs, "device": "cpu"}))
     monkeypatch.setattr(graph_module, "_memory_snapshot", lambda device: None)
     count = WholeEulerCFMGraphWrapper.precapture(
-        wrapper, offsets=range(300, 401), steady=400, channels=4, spk_dim=4, tail_frames=6
+        wrapper,
+        offsets=range(300, 401),
+        steady=400,
+        channels=4,
+        spk_dim=4,
+        keep=(prompt_frames, 100),
+        setup_batch_limit=4,
+        tail_frames=6,
     )
     assert captured[:15] == [(b, 50, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
-    assert count == min(max_graphs, 30)
+    assert count == min(max_graphs, 32)
     assert wrapper.query_widths == (50,)
+    for width, expected in [(50, 50), (51, expected_tail), (56, expected_tail), (57, 100), (150, 150)]:
+        assert _capture_query_width(width, wrapper.query_widths, wrapper._tail_query_width) == expected
     if max_graphs == 32:
-        assert (1, 100, 350) in captured
-        assert captured[15:] == [(b, 100, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
+        assert (1, expected_tail, 350) in captured
+        assert captured[15:30] == [(b, expected_tail, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
+        setup_width = expected_tail if prompt_frames == 52 else prompt_frames
+        assert captured[30:] == [(2, setup_width, 0), (4, setup_width, 0)]
 
 
 @pytest.mark.parametrize("width,valid", [(0, 0), (3, 2), (8, 8)])

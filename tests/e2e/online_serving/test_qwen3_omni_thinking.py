@@ -178,7 +178,7 @@ def test_analyse_audio_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_long_audio_input(omni_server, openai_client):
     """
     Input Modal: long audio
@@ -192,6 +192,10 @@ def test_analyse_long_audio_input(omni_server, openai_client):
         "model": omni_server.model,
         "messages": messages,
         "modalities": ["text"],
+        # The audio repeats "test" about 100 times. Greedy decoding (the deploy
+        # default) can transcribe it without end and never close the reasoning, as
+        # Qwen3 warns for thinking models; use the checkpoint's sampling, seeded.
+        "extra_body": {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 42},
     }
 
     openai_client.send_omni_request(request_config)

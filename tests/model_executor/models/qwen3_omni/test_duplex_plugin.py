@@ -248,7 +248,7 @@ async def test_parsed_qwen_call_registers_the_publish_anchor():
         assert not any(getattr(event, "code", None) for event in created)
         turns = h.session.runtime_config["qwen_tool_turns"]
         assert turns[0]["history_len"] == 1
-        assert turns[0]["messages"][1]["content"] == "18C"
+        assert turns[0]["exchange"].output == "18C"
     finally:
         await h.manager.shutdown()
 
@@ -1746,8 +1746,9 @@ async def test_visual_capture_records_submitted_pixels_and_request(tmp_path, mon
     try:
         await h.run(CreateItem(item=image_item()))
         await h.run(append_audio())
-        await h.run(Commit(final=True, create_response=True))
-        submission = h.port.submissions[-1]
+        h.submit(Commit(final=True, create_response=True))
+        await asyncio.wait_for(h.port.first_submission.wait(), timeout=10)
+        (submission,) = h.port.submissions
         captures = list(tmp_path.glob("*/input.json"))
         assert len(captures) == 1
         metadata = json.loads(captures[0].read_text())

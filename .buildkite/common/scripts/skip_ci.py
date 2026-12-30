@@ -298,7 +298,7 @@ def _changed_files_for_diff_range(diff_range: str | None) -> list[str] | None:
     if diff_range is None:
         return None
 
-    result = _git("diff", "--name-only", diff_range)
+    result = _git("diff", "--name-only", "--no-renames", diff_range)
     if result.returncode != 0:
         _log(f"git diff failed ({diff_range}); using safe defaults")
         return None
@@ -430,13 +430,23 @@ def _is_skip_testcase_change(file_path: str, *, diff_range: str) -> bool:
     return False
 
 
+def _is_doc_change(file_path: str) -> bool:
+    return (
+        file_path.startswith("docs/")
+        or file_path.endswith(".md")
+        or file_path in ("mkdocs.yml", "recipes/manifest.yaml")
+        or (file_path.startswith("recipes/models/") and file_path.endswith((".yaml", ".yml")))
+        or (file_path.startswith("recipes/") and file_path.endswith((".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp")))
+    )
+
+
 def _classify_changed_files_into_buckets(changed_files: list[str], *, diff_range: str | None) -> DiffBuckets:
     """Classify each changed file path into a ``DiffBuckets`` category."""
     buckets = DiffBuckets()
     for file_path in changed_files:
         if not file_path:
             continue
-        if file_path.startswith("docs/") or file_path.endswith(".md") or file_path == "mkdocs.yml":
+        if _is_doc_change(file_path):
             buckets.docs.append(file_path)
             continue
         path = Path(file_path)

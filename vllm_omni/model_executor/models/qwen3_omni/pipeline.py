@@ -58,6 +58,7 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             # acknowledges each segment before publishing to that plane.
             supports_native_mrv2_data_plane=True,
             supports_duplex_mrv2=True,
+            supports_resumable_speech=True,
             sampling_constraints={"detokenize": True},
         ),
         StagePipelineConfig(
@@ -74,6 +75,7 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             first_frame_finalize_func=f"{_CODEC}.finalize_first_frame_decoder",
             supports_native_mrv2_data_plane=True,
             supports_duplex_mrv2=True,
+            supports_resumable_speech=True,
             sampling_constraints={
                 "detokenize": False,
                 "stop_token_ids": [2150],
@@ -97,6 +99,7 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             engine_output_type="audio",
             supports_native_mrv2_data_plane=True,
             supports_duplex_mrv2=True,
+            supports_resumable_speech=True,
             sampling_constraints={"detokenize": True},
             requires_full_payload_input=True,
         ),
@@ -106,9 +109,6 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
 QWEN3_OMNI_RESUMABLE_PIPELINE = replace(
     QWEN3_OMNI_PIPELINE,
     model_type="qwen3_omni_moe_resumable",
-    # Scheduler-owned chunk publication confirms the segment boundary before
-    # forwarding Thinker's committed tokens and Talker's codec frames.
-    stages=tuple(replace(stage, supports_native_mrv2_data_plane=False) for stage in QWEN3_OMNI_PIPELINE.stages),
 )
 
 QWEN3_OMNI_THINKER_ONLY_PIPELINE = PipelineConfig(

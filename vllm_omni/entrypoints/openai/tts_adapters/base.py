@@ -346,6 +346,9 @@ class TTSModelAdapter(ABC):
     #: Target sample rates validated for this adapter's output path. An empty
     #: set means that the adapter does not expose per-request resampling.
     supported_output_sample_rates: ClassVar[frozenset[int]] = frozenset()
+    #: Whether sequential mode (``async_chunk=False``) emits the full payload
+    #: once on completion, so streaming requests must keep ``FINAL_ONLY``.
+    sequential_full_payload: ClassVar[bool] = False
 
     max_new_tokens_min = 1
 

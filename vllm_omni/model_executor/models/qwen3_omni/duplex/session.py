@@ -7,7 +7,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 from vllm_omni.engine.duplex.plugin import DuplexModelSessionState
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import QwenHistoryState
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import QwenHistoryState
 from vllm_omni.model_executor.models.qwen3_omni.duplex.input import (
     QwenPcmBuffer,
 )

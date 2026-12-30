@@ -7,10 +7,25 @@ platforms:
     stages:
       - stage_id: 0
         enable_prefix_caching: true
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 15
+          prompt_lookup_min: 1
+          prompt_lookup_max: 4
         engine_extras:
           additional_config:
-            enable_per_request_rope: false
+            per_request_rope: false
+      - stage_id: 1
+        engine_extras:
+          additional_config:
+            replica_routing_policy: alternate
       - stage_id: 2
-        engine_extras:
-          additional_config:
-            code2wav_secondary_max_inflight: 12
+        additional_config:
+          replica_routing_policy: reference
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          cfm_npu_float16: true
+          cfm_attention_copy_max_bytes: 67108864
+          flow_reference_max_codec_frames: 50
+          flow_cache_suffix_frames: 50

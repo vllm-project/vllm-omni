@@ -39,7 +39,7 @@ def main():
     """Load one variant, measure stages, and export a CPU/CUDA trace."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
-    parser.add_argument("variant", choices=("turbo", "original"))
+    parser.add_argument("variant", choices=("original",))
     parser.add_argument("output", type=Path)
     parser.add_argument(
         "--fp32-flow", action="store_true", help="Run the flow in FP32 instead of production's BF16 autocast"
@@ -58,9 +58,7 @@ def main():
         flow_dtype="float32" if args.fp32_flow else "bfloat16",
     )
     # Stage 1 as the variant's deploy file sizes it.
-    deploy = resolve_deploy_yaml(
-        DEPLOY_DIR / ("chatterbox_turbo.yaml" if args.variant == "turbo" else "chatterbox.yaml")
-    )
+    deploy = resolve_deploy_yaml(DEPLOY_DIR / "chatterbox.yaml")
     decoder = S3GenDecoder(config, deploy["stages"][1]["max_model_len"], deploy["stages"][1]["seed"]).eval()
     weights = load_file(str(args.model / config.s3gen_weights))
     decoder.load_state_dict(

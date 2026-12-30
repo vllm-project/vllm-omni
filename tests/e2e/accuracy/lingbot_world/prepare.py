@@ -140,10 +140,23 @@ def prepare_npu_allocation(settings: dict, output: Path) -> str:
     return visible
 
 
+def evaluator_requirements(root: Path = ROOT) -> Path:
+    """The evaluator package lock for this host: ROCm builds of the same pins on AMD."""
+    import torch
+
+    return root / "requirements" / ("video-quality-rocm.txt" if torch.version.hip else "video-quality.txt")
+
+
+def _evaluator_torch_index() -> str:
+    import torch
+
+    return "https://download.pytorch.org/whl/" + ("rocm6.1" if torch.version.hip else "cu124")
+
+
 def evaluator_cache_key(root: Path = ROOT) -> str:
     files = (
         root / "vllm_omni/benchmarks/realtime_video/evaluators.lock.json",
-        root / "requirements/video-quality.txt",
+        evaluator_requirements(root),
         root / "tests/e2e/accuracy/lingbot_world/opencv_provider.py",
         root / "tests/e2e/accuracy/lingbot_world/prepare.py",
     )
@@ -244,16 +257,16 @@ def _prepare_evaluators(root: Path) -> Path:
                 "--python",
                 str(venv / "bin/python"),
                 "--extra-index-url",
-                "https://download.pytorch.org/whl/cu124",
+                _evaluator_torch_index(),
                 "--index-strategy",
                 "unsafe-best-match",
-                str(ROOT / "requirements/video-quality.txt"),
+                str(evaluator_requirements()),
             ],
             check=True,
             timeout=1800,
         )
     python = (venv / "bin/python").absolute()
-    packages = verify_environment(python, ROOT / "requirements/video-quality.txt")
+    packages = verify_environment(python, evaluator_requirements())
     version = packages.get(PROVIDER)
     if not version or version != packages.get("opencv-python"):
         raise RegressionError("Evaluator OpenCV distributions must have matching pinned versions")
@@ -404,7 +417,7 @@ def main():
                 output_dir=settings["output"] / suite,
                 evaluator_root=root,
                 evaluator_python=evaluator,
-                evaluator_requirements=ROOT / "requirements/video-quality.txt",
+                evaluator_requirements=evaluator_requirements(),
             )
             if not result["passed"]:
                 failures.append(suite)
