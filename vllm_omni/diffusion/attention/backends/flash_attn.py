@@ -74,6 +74,11 @@ def _use_npu_prefix_kv_slice(metadata: AttentionMetadata | None, key: torch.Tens
     )
 
 
+def _use_mindiesd_la_preprocess() -> bool:
+    """Opt into MindIE-SD's native BSND-to-BNSD LaserAttention preprocessing."""
+    return os.environ.get("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", "0") == "1"
+
+
 @cache
 def _get_npu_compressed_causal_mask(device: torch.device) -> torch.Tensor:
     """Return the shared block mask used by NPU right-down causal attention."""
@@ -1713,6 +1718,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             opt_mode="manual",
             op_type="fused_attn_score",
             layout=layout,
+            fused_preprocess=_use_mindiesd_la_preprocess(),
         )
 
     def _npu_piecewise_attn_func(
@@ -1959,5 +1965,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
                 layout=layout,
                 scale=scale,
+                fused_preprocess=_use_mindiesd_la_preprocess(),
             )
         )
