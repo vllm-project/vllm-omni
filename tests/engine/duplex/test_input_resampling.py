@@ -23,7 +23,11 @@ from tests.engine.duplex.test_session_runner import (
     open_harness,
     tts_output,
 )
-from tests.engine.duplex.test_session_runner_nemotron_voicechat import deliver, submitted_payloads
+from tests.engine.duplex.test_session_runner_nemotron_voicechat import (
+    deliver,
+    expose_function_call,
+    submitted_payloads,
+)
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.messages import ResumeDuplexSessionMessage
@@ -134,6 +138,46 @@ async def test_a_refused_append_leaves_no_trace_in_the_next_one(append, between,
 
     assert await _heard(before, refused, *after, **session) == (control, ["input_backpressure"])
     assert _samples(control[0])[8_000:8_010].any(), "the silent append still ends the loud one that was accepted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rate", "fits"), [(8_000, 10), (16_000, 10), (24_000, 10), (48_000, 6), (96_000, 3), (192_000, 1)]
+)
+async def test_the_limit_covers_queued_audio_at_every_rate(rate: int, fits: int) -> None:
+    """A client sends 100 ms appends, 6,400 bytes each once decoded, before the session handles any."""
+    limit = 64_000
+    h = await _open(limit=limit)
+    try:
+        append = _wire(np.full(rate // 10, LOUD, dtype="<i2").tobytes(), rate=rate)
+        queued = [h.envelope.translate(append) for _ in range(fits + 1)]
+        for command in queued:
+            h.submit(command)
+
+        largest = max(sum(len(command.audio) for command in queued[:fits]), fits * 6_400)
+        assert largest <= h.session.pending_input_bytes <= limit
+
+        events = await h.run(commands.ClearInput())
+        assert [event.code for event in events if event.type == "error"] == ["input_backpressure"]
+        assert h.session.pending_input_bytes == 0
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate", [8_000, 24_000])
+@pytest.mark.parametrize("discard", [commands.ClearInput(), commands.CancelInput()], ids=["clear", "cancel"])
+async def test_audio_discarded_behind_a_tool_call_gives_back_its_charge(monkeypatch, discard, rate: int) -> None:
+    async with buffered(monkeypatch) as h:
+        h.envelope = RealtimeEnvelope()
+        append = _wire(np.full(rate * 80 // 1000, LOUD, dtype="<i2").tobytes(), rate=rate)
+        await _send(h, append)
+        await expose_function_call(h)
+        await _send(h, append)
+        assert h.session.pending_input_bytes == 5_120
+
+        await _send(h, discard)
+        assert h.session.pending_input_bytes == 0
 
 
 @pytest.mark.asyncio

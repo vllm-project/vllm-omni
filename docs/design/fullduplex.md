@@ -1501,8 +1501,9 @@ for queue updates and the final validity check before delivery.
       Audio accepted behind the refused unit was resampled as its continuation
       and stays as it is.
     - Admission charges an append the front end left unresampled at its size
-      once decoded to 16 kHz (`AppendAudio.pending_bytes`), so the session's
-      input limit holds the same audio at every rate.
+      in the queue or once decoded to 16 kHz, whichever is larger
+      (`AppendAudio.pending_bytes`), so both stay within the session's input
+      limit. Above 32 kHz the queued size is the larger one.
     - The runner also decides whether such an append is speech, because the
       loudness check needs the resampled audio. It skips the part that can
       still hold the end of the append before it (`carried_samples`), so

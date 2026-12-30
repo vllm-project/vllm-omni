@@ -118,11 +118,13 @@ class AppendAudio(DuplexCommand, _duplex_wire.AppendAudio):
     def pending_bytes(self) -> int:
         """What admission charges for the audio and the frames.
 
-        Audio that the front end left to resample counts at its size at 16 kHz.
+        Audio that the front end left to resample counts at its size here or
+        its size at 16 kHz, whichever is larger.
         """
         audio_bytes = len(self.audio)
         if self.silence_rms is not None:
-            audio_bytes = 4 * math.ceil(audio_bytes // 2 * 16_000 / (self.sample_rate_hz or 16_000))
+            decoded_bytes = 4 * math.ceil(audio_bytes // 2 * 16_000 / (self.sample_rate_hz or 16_000))
+            audio_bytes = max(audio_bytes, decoded_bytes)
         return audio_bytes + sum(len(frame) for frame in self.video_frames)
 
     def payload(self, *, encode_audio: bool = True) -> dict[str, object]:

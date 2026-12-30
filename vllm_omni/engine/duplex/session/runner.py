@@ -1466,7 +1466,6 @@ class DuplexSessionRunner:
         elif isinstance(command, AppendAudio):
             if command.new_connection:
                 self.run.input_stream.reset()
-            # The manager charged the wire size (audio + video) at admission.
             # Keep it charged across decoding/VAD and release it once: at the
             # PCM handoff, or on an earlier return, error or cancellation.
             with ExitStack() as reservation:

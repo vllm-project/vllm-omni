@@ -171,7 +171,7 @@ def test_append_audio_defaults_come_from_the_session_payload():
 
 @pytest.mark.parametrize("sample_rate_hz", [8_000, 16_000, 22_050, 24_000, 44_100, 48_000, 192_000])
 @pytest.mark.parametrize("audio_format", ["pcm16", "g711_ulaw"])
-def test_an_append_is_charged_the_size_of_its_audio_at_16_khz(audio_format: str, sample_rate_hz: int):
+def test_an_append_is_charged_the_larger_of_its_queued_and_decoded_audio(audio_format: str, sample_rate_hz: int):
     audio = base64.b64encode(bytes(1026)).decode("ascii")
     pcm, _, _ = convert_input_audio_to_pcm_f32(audio, audio_format, sample_rate_hz=sample_rate_hz)
 
@@ -185,7 +185,7 @@ def test_an_append_is_charged_the_size_of_its_audio_at_16_khz(audio_format: str,
         }
     )
 
-    assert command.pending_bytes == len(pcm) + len(_JPEG_FRAME)
+    assert command.pending_bytes == max(len(command.audio), len(pcm)) + len(_JPEG_FRAME)
 
 
 def test_append_audio_speech_classification_uses_hints_then_rms():
