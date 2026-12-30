@@ -102,7 +102,7 @@ def test_default_is_event_driven_loop(monkeypatch, value, expected) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("event_driven", [True, False])
 async def test_backlogged_admission_yields_to_output_reader(event_driven):
-    queue = asyncio.Queue()
+    queue: asyncio.Queue[SimpleNamespace | ShutdownRequestMessage] = asyncio.Queue()
     for i in range(16):
         queue.put_nowait(SimpleNamespace(type="add_request", index=i))
     queue.put_nowait(ShutdownRequestMessage())
