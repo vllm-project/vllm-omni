@@ -211,7 +211,12 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     close() { this.readyState = 3; this.onclose?.({ code: 1000 }); }
   }
   class AudioContext {
-    constructor(options) { this.sampleRate = options.sampleRate; this.audioWorklet = { addModule: async () => {} }; this.destination = {}; }
+    constructor(config) {
+      if (options.fallbackRate && config?.sampleRate === 8000) throw new Error('Unsupported sample rate');
+      this.sampleRate = config?.sampleRate ?? options.fallbackRate;
+      this.audioWorklet = { addModule: async () => {} };
+      this.destination = {};
+    }
     createMediaStreamSource() { return { connect() {} }; }
     createGain() { return { gain: {}, connect() {} }; }
     decodeAudioData(bytes) { return options.decodeAudioData(bytes); }
@@ -226,7 +231,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
         let Playback;
         const node = this;
         const worker = vm.createContext({
-          sampleRate: 24000,
+          sampleRate: _context.sampleRate,
           AudioWorkletProcessor: class {
             constructor() { this.port = { postMessage: message => queueMicrotask(() => node.port.onmessage?.({ data: message })) }; }
           },
@@ -264,6 +269,7 @@ function shell(profileName, turnMode = 'manual', options = {}) {
     globalThis.testUI = { startSession, stopSession, handleEvent, playbackDrained,
       microphoneUploadEnabled, flushCapture, setPttHeld, toggleMute, startCamera, stopCamera,
       awaitQueue: () => audioChain,
+      pendingPhoneReplies: () => [...phonePlayback.keys()],
       capture(samples = [100, 200]) { pendingCapture.push(new Int16Array(samples)); },
       pendingCaptureLength() { return pendingCapture.length; },
       setPendingFrame(frame) { cameraPendingFrame = frame; if (profile.stickyCamera) cameraLastFrame = frame; },
@@ -690,6 +696,51 @@ for (const [codec, name, silence, decoded] of [
   ['g711_alaw', 'A-law', 0xd5, 8],
   ['g711_ulaw', 'μ-law', 0xff, 0],
 ]) {
+  test(`MiniCPM preserves ${name} playback and ACK across 44.1 kHz fallback packets`, async () => {
+    const format = { type: `audio/${codec}`, rate: 8000 };
+    const audio = { input: { format }, output: { format } };
+    const app = shell('minicpm-native', 'vad', { acceptedSession: { audio }, fallbackRate: 44100, realPlayback: true });
+    app.elements.get('audioMode').value = codec;
+    await app.ui.startSession();
+    const node = app.nodes.find(n => n.name === 'fullduplex-pcm-playback');
+    const bytes = Buffer.from(Array.from({ length: 48700 }, (_, i) => i % 256));
+    async function play(id, sizes) {
+      const start = node.sent.length;
+      let offset = 0;
+      for (let i = 0; offset < bytes.length; i += 1) {
+        const chunk = bytes.subarray(offset, offset + sizes[i % sizes.length]);
+        await app.ui.handleEvent(audioChunk(id, {
+          format: codec, sample_rate_hz: 8000, delta: chunk.toString('base64'),
+        }));
+        offset += chunk.length;
+      }
+      await app.ui.handleEvent({ type: 'response.output_audio.done', response_id: id });
+      const samples = node.sent.slice(start).filter(m => m.type === 'audio').map(m => Buffer.from(m.pcm.buffer));
+      for (let i = 0; i < 2100; i += 1) renderPlayback(node.player);
+      await Promise.resolve();
+      const ack = app.sockets[0].sent.filter(m => m.type === 'playback.ack' && m.response_id === id).at(-1);
+      assert.equal(ack?.played_ms, 6087);
+      return Buffer.concat(samples);
+    }
+    const packet = id => audioChunk(id, { format: codec, sample_rate_hz: 8000, delta: 'AQID' });
+    await app.ui.handleEvent(packet('old'));
+    await app.ui.handleEvent(packet('new'));
+    await app.ui.handleEvent({}, { kind: 'interrupt', responseId: 'old' });
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), ['new']);
+    await app.ui.handleEvent(packet('old'));
+    await app.ui.handleEvent({}, { kind: 'interrupt', responseId: 'new' });
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), []);
+
+    const whole = await play('whole', [bytes.length]);
+    assert.equal(whole.length / 2, 268458);
+    assert.ok(whole.equals(await play('fixed', [487])));
+    assert.ok(whole.equals(await play('variable', [1, 37, 221, 487, 91])));
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), []);
+    await app.ui.handleEvent(packet('unfinished'));
+    await app.ui.stopSession({ terminal: false });
+    assert.deepEqual(plain(app.ui.pendingPhoneReplies()), []);
+  });
+
   test(`MiniCPM negotiates, sends and plays 8 kHz ${name}`, async () => {
     const format = { type: `audio/${codec}`, rate: 8000 };
     const audio = { input: { format }, output: { format } };

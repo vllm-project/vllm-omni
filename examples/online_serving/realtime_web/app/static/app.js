@@ -124,6 +124,7 @@
   let pttUploadedInput = false;
   const cameraCanvas = document.createElement('canvas');
   let playbackRate = OUTPUT_RATE;
+  const phonePlayback = new Map();
   let pendingCapture = [];
   let currentResponseId = null;
   let responseHasAudio = false;
@@ -577,6 +578,7 @@
 
   function suppressLocalPlayback() {
     // Hold-to-talk cuts the speaker only. The in-flight response stays on the server.
+    phonePlayback.delete(currentResponseId);
     if (currentResponseId) suppressedPlaybackId = currentResponseId;
     if (playbackNode) playbackNode.port.postMessage({ type: 'clear' });
     playbackComplete = true;
@@ -778,10 +780,27 @@
     setModel(profile.halfDuplex ? 'Thinking' : 'Speaking');
   }
 
+  function resamplePhonePlayback(input, responseId) {
+    // Match a single conversion of the entire response. The first output
+    // frame of a new packet can still refer to the previous packet's last sample.
+    const { samples, frames, last } = phonePlayback.get(responseId) || { samples: 0, frames: 0 };
+    const totalSamples = samples + input.length;
+    const totalFrames = Math.floor(totalSamples * playbackRate / telephone.rate);
+    const output = new Int16Array(totalFrames - frames);
+    for (let i = 0; i < output.length; i += 1) {
+      const source = Math.floor((frames + i) * telephone.rate / playbackRate) - samples;
+      output[i] = source < 0 ? last : input[source];
+    }
+    phonePlayback.set(responseId, { samples: totalSamples, frames: totalFrames, last: input[input.length - 1] });
+    return output;
+  }
+
   function feedPlayback(decoded, responseId) {
     if (playbackSuppressed(responseId || currentResponseId)) return;
     if (!decoded || !decoded.pcm || decoded.pcm.length === 0 || !playbackNode) return;
-    const pcm = resampleInt16(decoded.pcm, decoded.sourceRate, playbackRate);
+    const pcm = telephoneCodec && decoded.sourceRate === telephone.rate && playbackRate > telephone.rate
+      ? resamplePhonePlayback(decoded.pcm, responseId)
+      : resampleInt16(decoded.pcm, decoded.sourceRate, playbackRate);
     responseHasAudio = true;
     playbackComplete = false;
     assistantActive = true;
@@ -797,6 +816,7 @@
   }
 
   function requestPlaybackDrain(responseId) {
+    phonePlayback.delete(responseId || currentResponseId);
     if (!responseHasAudio) { playbackComplete = true; finishResponseIfReady(); return; }
     if (!playbackNode) return;
     playbackNode.port.postMessage({ type: 'drain', responseId: responseId || currentResponseId });
@@ -925,6 +945,7 @@
           userVadActive = true;
           visionFollowQueue = [];
         }
+        phonePlayback.delete(responseId || currentResponseId);
         if (responseId) interruptedResponses.add(responseId);
         // A late cancellation belongs to its own response, not the newer one
         // currently playing. Speech-start events interrupt the local playback.
@@ -1439,6 +1460,7 @@
     captureContext = null;
     captureNode = null;
     telephoneCapture = null;
+    phonePlayback.clear();
     telephoneCodec = null;
     playbackContext = null;
     playbackNode = null;
