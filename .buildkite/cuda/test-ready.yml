@@ -30,7 +30,7 @@ steps:
       - label: "Simple · Diffusion"
         timeout_in_minutes: 25
         automatic_shard: true
-        env: &simple_cpu_threads
+        env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
           OPENBLAS_NUM_THREADS: "2"
@@ -43,7 +43,11 @@ steps:
       - label: "Simple · Model Executor"
         timeout_in_minutes: 25
         automatic_shard: true
-        env: *simple_cpu_threads
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
         source_file_dependencies: [simple_common, simple_model_executor]
         commands:
           - pytest -sv tests/model_executor/ tests/model_extras/ -m 'core_model and cpu' -n 4 --dist loadgroup
