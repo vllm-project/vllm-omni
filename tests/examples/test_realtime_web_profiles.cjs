@@ -1464,23 +1464,73 @@ function assertSilent(player) {
   assert.ok(renderPlayback(player).every(sample => sample === 0), 'speaker must output silence');
 }
 
-for (const terminal of [false, true]) {
-  test(`Qwen speech interrupts actual playback after generation completed=${terminal}`, async () => {
-    const app = await playingVad();
-    if (terminal) {
-      receive(app, { type: 'response.output_audio.done', response_id: 'old' });
-      receive(app, { type: 'response.done', response: { id: 'old', status: 'completed' } });
-      await app.ui.awaitQueue();
-    }
-    receive(app, { type: 'input_audio_buffer.speech_started', item_id: 'next', audio_start_ms: 1000 });
-    await app.ui.awaitQueue();
-    assertSilent(app.player);
-    assert.equal(app.ui.microphoneUploadEnabled(), true);
-    const ack = app.sockets[0].sent.find(event => event.type === 'playback.ack');
-    assert.equal(ack.response_id, 'old');
-    assert.equal(ack.played_ms, 5, 'ack only the 128 frames actually played, not all queued audio');
-    await app.ui.stopSession({ terminal: false });
-  });
+function assertWholeBlocks(frames) {
+  assert.ok(frames > 0 && frames % 128 === 0, `${frames} frames is not a whole number of 128-frame blocks`);
+}
+
+async function replayFixture(fixture, variant) {
+  assert.equal(fixture.sample_rate_hz, 24000);
+  assert.ok(fixture.steps.length > 0, 'a fixture needs steps');
+  const app = shell(fixture.profile, fixture.turn_mode, { realPlayback: true });
+  await app.ui.startSession();
+  const { player } = app.nodes.find(node => node.name === 'fullduplex-pcm-playback');
+  let rendered = 0;
+  const settle = async () => { await flushTasks(); await app.ui.awaitQueue(); };
+  const render = () => {
+    const before = player.bufferedFrames();
+    const output = renderPlayback(player);
+    rendered += before - player.bufferedFrames();
+    return output;
+  };
+  const observed = {
+    rendered_frames: () => rendered,
+    queued_frames: () => player.bufferedFrames(),
+    acknowledged: () => app.sockets[0].sent.filter(event => event.type === 'playback.ack')
+      .map(({ response_id, played_ms }) => ({ response_id, played_ms })),
+    microphone_open: () => app.ui.microphoneUploadEnabled(),
+  };
+  const steps = {
+    receive: ({ event }) => receive(app, event),
+    receive_audio({ response_id, frames }) {
+      const pcm = new Int16Array(frames).fill(12000);
+      receive(app, audioChunk(response_id, {
+        delta: Buffer.from(pcm.buffer).toString('base64'), sample_rate_hz: fixture.sample_rate_hz,
+      }));
+    },
+    receive_variant_events: () => variant.events.forEach(event => receive(app, event)),
+    render({ frames }) {
+      assertWholeBlocks(frames);
+      const target = rendered + frames;
+      let output = [];
+      for (let quantum = 0; rendered < target && quantum < 1000; quantum++) output = render();
+      assert.equal(rendered, target);
+      assert.ok(output.some(sample => sample !== 0), 'rendered audio must reach the speaker');
+    },
+    render_silence({ frames }) {
+      assertWholeBlocks(frames);
+      for (let count = 0; count < frames; count += 128) assert.ok(render().every(sample => sample === 0));
+    },
+    expect({ do: _step, ...expected }) {
+      assert.ok(Object.keys(expected).length > 0, 'expect needs a field');
+      for (const [field, value] of Object.entries(expected)) {
+        assert.ok(Object.hasOwn(observed, field), `unknown expectation ${field}`);
+        assert.deepEqual(plain(observed[field]()), value, field);
+      }
+    },
+  };
+  for (const step of fixture.steps) {
+    assert.ok(Object.hasOwn(steps, step.do), `unknown step ${step.do}`);
+    steps[step.do](step);
+    await settle();
+  }
+  await app.ui.stopSession({ terminal: false });
+}
+
+const speechInterruptsReply = JSON.parse(
+  fs.readFileSync(path.join(__dirname, 'realtime_fixtures/speech_interrupts_reply.json'), 'utf8'));
+assert.ok(speechInterruptsReply.variants.length > 0, 'a fixture needs variants');
+for (const variant of speechInterruptsReply.variants) {
+  test(`Qwen speech interrupts actual playback: ${variant.name}`, () => replayFixture(speechInterruptsReply, variant));
 }
 
 test('Qwen cancellation preempts pending decode and does not delay the next response', async () => {
