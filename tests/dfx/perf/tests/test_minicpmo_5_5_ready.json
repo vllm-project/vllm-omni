@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_minicpmo_5_5_ready",
-    "description": "Seed-TTS turn serving on two H100s or two Ascend A3 NPUs. Match the 4.5 Ready prompt counts and concurrency. Record 5.5 metrics until hardware baselines are available.",
+    "description": "Seed-TTS turn serving on two H100s or two Ascend A3 NPUs using the shared TP2 eager ci/minicpmo_5_5_turn.yaml CI deploy (distinct from the TP1 CUDA-graph modes.turn production profile). Match the 4.5 Ready prompt counts and concurrency, and record 5.5 metrics until hardware baselines are available.",
     "mark": [
       {"hardware_marks": {"res": {"cuda": "H100", "npu": "A3"}, "num_cards": 2}},
       "core_model",

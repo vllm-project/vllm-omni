@@ -70,32 +70,8 @@ ENV VLLM_WORKER_MULTIPROC_METHOD=spawn
 # Backport the four MiniCPM-o 5.5 model files from upstream vLLM PR #76852 onto
 # pinned vLLM 0.36.0 directly (no diff file, git apply, or symlink clone). Keep
 # CUDA-only minicpmo-utils out of the NPU image so s3tokenizer stays unshadowed.
-RUN TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 - <<'PY'
-import hashlib, time, urllib.request
-from importlib.util import find_spec
-from pathlib import Path
-
-models = Path(find_spec("vllm").submodule_search_locations[0]) / "model_executor/models"
-if not (models / "minicpmo5_5.py").exists():
-    base = "https://raw.githubusercontent.com/vllm-project/vllm/d3e0270018e5f77054b3de951855007238176cd9/vllm/model_executor/models"
-    pins = {
-        "minicpmo.py": "3e02e0fb950365df7255bbd161482a1565fb6c565327d307f0771b057628566f",
-        "minicpmo5_5.py": "0b4182e52eb9edee4435e23114c20933bd139e2c3f3c5469f35c963314741d5f",
-        "minicpmv4_6.py": "6026f2a4f5c701ca86cb608c50c8dd841fad7c2e3c2fe68b9aa04291ce047f3b",
-        "minicpmv4_7.py": "7adeab5dcdf28d0dc215b0a42e3fc042f412f5e814b0009b6880ece8e8556e27",
-    }
-    for name, expected in pins.items():
-        for attempt in range(3):
-            try:
-                data = urllib.request.urlopen(f"{base}/{name}", timeout=60).read()
-                break
-            except OSError:
-                if attempt == 2:
-                    raise
-                time.sleep(2)
-        assert hashlib.sha256(data).hexdigest() == expected, name
-        (models / name).write_bytes(data)
-PY
+RUN --mount=type=bind,source=docker/backport_minicpmo_5_5.py,target=/tmp/backport_minicpmo_5_5.py \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /tmp/backport_minicpmo_5_5.py
 
 FROM deps
 ARG APP_DIR=/vllm-workspace/vllm-omni

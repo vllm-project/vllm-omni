@@ -872,15 +872,17 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             },
         ],
         "platforms": {
-            # KV cache caps follow the 64 GiB 910B2 recipe so Thinker + Talker
-            # / Code2Wav stay within device memory on two Ascend cards.
+            # Size NPU KV pools for max_num_seqs=16 (Seed-TTS C16 Ready perf) while
+            # staying within two 64 GiB 910B2/A3 cards: Thinker (TP2, ~36.5 GiB/rank
+            # weights + 4 GiB hybrid GDN/GQA KV) and Talker (~0.85 GiB weights +
+            # 2 GiB KV ~= 2,184 tokens/seq at C16) avoid Stage-0 preemption aborts.
             "npu": {
                 "stages": [
                     {
                         "stage_id": 0,
                         "max_num_batched_tokens": 2048,
                         "gpu_memory_utilization": 0.72,
-                        "kv_cache_memory_bytes": 1610612736,
+                        "kv_cache_memory_bytes": 4294967296,
                         "attention_config": {},
                         "compilation_config": _npu_eager_compilation_config(),
                         "skip_mm_profiling": True,
@@ -891,7 +893,7 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
                         "async_scheduling": False,
                         "max_num_batched_tokens": 2048,
                         "max_logprobs": 0,
-                        "kv_cache_memory_bytes": 536870912,
+                        "kv_cache_memory_bytes": 2147483648,
                         "compilation_config": _npu_eager_compilation_config(),
                     },
                     {

@@ -2818,3 +2818,25 @@ def test_cancel_probe_validates_text_and_audio_modalities(monkeypatch, modalitie
     else:
         with pytest.raises(AssertionError):
             asyncio.run(cancel_probe.probe(args, False, modalities=modalities))
+
+
+@pytest.mark.parametrize(
+    ("loader", "required_argv"),
+    [
+        (_load_demo_module, ["--input-wav", "q.wav"]),
+        (
+            _load_pair_demo_module,
+            ["--input-wav-a", "a.wav", "--input-wav-b", "b.wav", "--output-dir-a", "oa", "--output-dir-b", "ob"],
+        ),
+        (_load_multi_demo_module, ["--input-wav", "q.wav"]),
+        (_load_soft_interrupt_demo_module, ["--input-wav", "q.wav", "--output-dir", "out"]),
+    ],
+    ids=["scenarios", "demo_pair", "multi_session", "soft_interrupt"],
+)
+def test_realtime_duplex_drivers_default_model_to_minicpmo_5_5(monkeypatch, loader, required_argv):
+    module = loader()
+    monkeypatch.setattr(sys, "argv", ["driver.py", *required_argv])
+    assert module.parse_args().model == "openbmb/MiniCPM-o-5_5"
+
+    monkeypatch.setattr(sys, "argv", ["driver.py", *required_argv, "--model", "openbmb/MiniCPM-o-4_5"])
+    assert module.parse_args().model == "openbmb/MiniCPM-o-4_5"

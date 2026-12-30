@@ -6,13 +6,20 @@ import pytest
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import get_deploy_config_path
+from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 
 pytestmark = pytest.mark.omni
 
+# Keep Talker decoding deterministic so Whisper transcript-similarity assertions
+# in test_streaming_speech do not flake on random codec tails.
+_CI_DEPLOY = modify_stage_config(
+    get_deploy_config_path("ci/minicpmo_5_5_turn.yaml"),
+    updates={"stages": {1: {"default_sampling_params.temperature": 0.0}}},
+)
+
 _SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
-    stage_config_path=get_deploy_config_path("ci/minicpmo_5_5_turn.yaml"),
+    stage_config_path=_CI_DEPLOY,
     server_args=["--trust-remote-code"],
     stage_init_timeout=1800,
     init_timeout=1800,

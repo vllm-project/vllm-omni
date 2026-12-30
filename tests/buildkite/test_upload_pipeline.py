@@ -801,12 +801,22 @@ def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.ci",
+        "docker/backport_minicpmo_5_5.py",
     ):
         assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == (
         turn_jobs - {"Perf Test"}
     )
-    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
+    for source in (
+        "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py",
+        "vllm_omni/model_executor/duplex_sampling.py",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == {duplex_job}
+    for source in (
+        "vllm_omni/outputs/duplex.py",
+        "vllm_omni/core/sched/duplex_stage_work.py",
+    ):
+        assert duplex_job in _selected_minicpmo_5_5_jobs(pipeline, source)
     assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
 
 
@@ -821,6 +831,7 @@ def test_minicpmo_5_5_npu_job_selection():
         "vllm_omni/deploy/minicpmo_5_5_audio.yaml",
         "tests/helpers/stage_config.py",
         "docker/Dockerfile.npu.ci",
+        "docker/backport_minicpmo_5_5.py",
     ):
         assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == {
@@ -828,13 +839,30 @@ def test_minicpmo_5_5_npu_job_selection():
         "Online Test (A5)",
     }
     assert _selected_minicpmo_5_5_jobs(pipeline, "tests/dfx/perf/tests/test_minicpmo_5_5_ready.json") == {"Perf Test"}
-    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py") == {duplex_job}
-    assert _selected_minicpmo_5_5_jobs(
-        pipeline, "tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py"
-    ) == {duplex_job}
+    for source in (
+        "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py",
+        "tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py",
+        "vllm_omni/model_executor/duplex_sampling.py",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == {duplex_job}
+    for source in (
+        "vllm_omni/outputs/duplex.py",
+        "vllm_omni/core/sched/duplex_stage_work.py",
+    ):
+        assert duplex_job in _selected_minicpmo_5_5_jobs(pipeline, source)
     assert not _selected_minicpmo_5_5_jobs(pipeline, "docker/Dockerfile.ci")
     assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
     assert not _selected_minicpmo_5_5_jobs(pipeline, "recipes/OpenBMB/MiniCPM-o-5_5-950DT.yaml")
+
+
+@pytest.mark.parametrize("pipeline_path", [".buildkite/cuda/test-ready.yml", ".buildkite/npu/test-npu-ready.yml"])
+def test_minicpmo_5_5_ready_perf_shares_e2e_group_with_4_5(pipeline_path):
+    pipeline = yaml.safe_load(Path(pipeline_path).read_text())
+    e2e_group = next(step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: E2E Test")
+    labels = {step["label"] for step in e2e_group["steps"]}
+    assert "Omni · MiniCPM-o 4.5 Perf Test" in labels
+    assert "Omni · MiniCPM-o 5.5 Perf Test" in labels
+    assert all(step.get("group") != ":card_index_dividers: Performance Test" for step in pipeline["steps"])
 
 
 @pytest.mark.parametrize(

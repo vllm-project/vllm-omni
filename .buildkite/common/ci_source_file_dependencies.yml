@@ -1025,6 +1025,7 @@ source_file_dependencies:
     - vllm_omni/platforms/cuda/platform.py
     - docker/Dockerfile.ci
     - docker/Dockerfile.ci.dockerignore
+    - docker/backport_minicpmo_5_5.py
     - requirements/cuda.txt
     - requirements/cuda-runtime.txt
     - requirements/cuda-telemetry-overrides.txt
@@ -1040,6 +1041,7 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/attention/
     - vllm_omni/platforms/npu/native_rejection_sampler.py
     - docker/Dockerfile.npu.ci
+    - docker/backport_minicpmo_5_5.py
     - docker/check_npu_vllm.py
     - requirements/npu.txt
     - requirements/npu-test.txt
@@ -1285,29 +1287,28 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
     - tests/worker/
 
-  omni_minicpmo_5_5_function:
-    - &minicpmo_5_5_function_common
-      - *minicpmo_5_5
-      - *minicpmo_functional_runtime
-      - tests/e2e/offline_inference/test_minicpmo_5_5.py
-      - tests/e2e/online_serving/test_minicpmo_5_5.py
-    - docker/Dockerfile.ci
+  omni_minicpmo_5_5_function: &minicpmo_5_5_function_common
+    - *minicpmo_5_5
+    - *minicpmo_functional_runtime
+    - tests/e2e/offline_inference/test_minicpmo_5_5.py
+    - tests/e2e/online_serving/test_minicpmo_5_5.py
 
   omni_minicpmo_5_5_npu_function:
     - *minicpmo_5_5_function_common
     - *minicpmo_5_5_ascend
 
-  omni_minicpmo_5_5_duplex_function:
-    - &minicpmo_5_5_duplex_common
-      - *minicpmo_5_5
-      - *duplex
-      - tests/e2e/online_serving/test_minicpmo_5_5_duplex.py
-      - tests/e2e/online_serving/helpers/minicpmo_4_5_duplex.py
-      - tests/e2e/online_serving/helpers/minicpmo_realtime_duplex_scenarios.py
-      - tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py
-      - tests/e2e/online_serving/run_minicpmo_5_5_cancel.py
-      - tests/assets/minicpmo_4_5/
-    - docker/Dockerfile.ci
+  omni_minicpmo_5_5_duplex_function: &minicpmo_5_5_duplex_common
+    - *minicpmo_5_5
+    - *duplex
+    - vllm_omni/outputs/duplex.py
+    - vllm_omni/model_executor/duplex_sampling.py
+    - vllm_omni/core/sched/duplex_stage_work.py
+    - tests/e2e/online_serving/test_minicpmo_5_5_duplex.py
+    - tests/e2e/online_serving/helpers/minicpmo_4_5_duplex.py
+    - tests/e2e/online_serving/helpers/minicpmo_realtime_duplex_scenarios.py
+    - tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py
+    - tests/e2e/online_serving/run_minicpmo_5_5_cancel.py
+    - tests/assets/minicpmo_4_5/
 
   omni_minicpmo_5_5_duplex_npu_function:
     - *minicpmo_5_5_duplex_common
