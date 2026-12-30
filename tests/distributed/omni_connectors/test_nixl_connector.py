@@ -20,7 +20,7 @@ import torch
 import zmq
 
 from tests.helpers.runtime import get_open_port
-from vllm_omni.data_entry_keys import HiddenStatesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.data_entry_keys import EmbeddingsStruct, HiddenStatesStruct, MetaStruct, OmniPayloadStruct
 from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
 
 pytestmark = [pytest.mark.cpu, pytest.mark.parallel, pytest.mark.core_model]
@@ -1244,6 +1244,32 @@ def test_omni_payload_struct_uses_structured_tensor_path(producer):
     assert len(tensors) == 1
     assert torch.equal(tensors[0], payload.hidden_states.output)
     assert skeleton["meta"]["left_context_size"] == 2
+
+
+@pytest.mark.parametrize("override_keys", [None, [("embed", "decode")]])
+@pytest.mark.usefixtures("reliable_claim_queries", "ownership_copying_agent")
+def test_decode_chunk_preserves_omitted_fields(producer, consumer, override_keys):
+    decode = torch.ones(1, 8)
+    payload = OmniPayloadStruct(
+        embed=EmbeddingsStruct(decode=decode),
+        meta=MetaStruct(finished=torch.tensor(False), override_keys=override_keys),
+        additional_information={"explicit_none": None},
+    )
+
+    ok, _, metadata = producer.put("0", "1", "decode", payload)
+    assert ok
+    received = consumer.get("0", "1", "decode", metadata)
+    assert received is not None
+    chunk, _ = received
+
+    if override_keys is None:
+        assert "override_keys" not in chunk["meta"]
+    else:
+        assert chunk["meta"]["override_keys"] == override_keys
+    assert "hidden_states" not in chunk
+    assert "prefill" not in chunk["embed"]
+    torch.testing.assert_close(chunk["embed"]["decode"], decode)
+    assert chunk["additional_information"] == {"explicit_none": None}
 
 
 def test_pending_payloads_own_disjoint_tensor_regions(producer):

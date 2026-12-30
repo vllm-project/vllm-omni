@@ -29,7 +29,9 @@ transferred as-is; a nested structure has its tensor leaves extracted and shippe
 alongside a msgpack-encoded skeleton; anything else is msgpack-encoded into one
 uint8 tensor. Mapping and sequence structure is preserved. `msgspec.Struct` values,
 including `OmniPayloadStruct`, are normalised to mappings so their tensor leaves use
-the direct NIXL path rather than CPU object serialisation.
+the direct NIXL path rather than CPU object serialisation. For `OmniPayloadStruct`,
+`to_dict()` omits unset fields so a decode chunk leaves earlier prefill values
+intact. Explicit `None` values in plain dictionaries are preserved.
 
 Before registration, the connector copies each tensor into its own contiguous
 buffer. This keeps aliased leaves and concurrent payloads from sharing a memory
