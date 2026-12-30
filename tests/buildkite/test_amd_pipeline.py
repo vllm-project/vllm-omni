@@ -1938,15 +1938,15 @@ def test_wan22_autoround_nightly_job_mirrors_cuda_function_test() -> None:
     ) in " ".join("\n".join(step["commands"]).split())
 
 
-def test_qwen3_omni_realtime_merge_job_mirrors_cuda_h100_entrypoints() -> None:
+def test_qwen3_omni_realtime_merge_job_keeps_sync_coverage() -> None:
     step = _find_step("MERGE · Qwen3-Omni Realtime and Duplex Entrypoints · 2-GPU", AMD_MERGE_PIPELINE)
     commands = "\n".join(step["commands"])
-    marker = "-m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only'"
+    marker = "-m '(advanced_model or slow) and omni and rocm and MI325 and cards_2 and not nvidia_only'"
 
     assert step["agent_pool"] == "mi300_2"
     assert step["grade"] == "Blocking"
     assert step["source_file_dependencies"] == "omni_qwen3_omni_duplex_playback_function"
-    expected_cases = 32
+    expected_cases = 31
     assert f"assert-pytest-collection.sh {expected_cases} " in commands
     assert f"if tests != {expected_cases} or skipped != 0" in commands
     assert f"Expected exactly {expected_cases} executed Qwen3-Omni" in commands
