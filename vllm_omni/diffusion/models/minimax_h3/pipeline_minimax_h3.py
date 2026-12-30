@@ -346,7 +346,6 @@ def _resolve_minimax_h3_text_encoder_quant_config(
 
 
 def _can_init_dit_on_meta(od_config: OmniDiffusionConfig, offload: ResolvedOffload) -> bool:
-    """Defer native H3 DiT storage until the loader validates the checkpoint layout."""
     return (
         offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
         and offload.offloads(DIT_COMPONENT)

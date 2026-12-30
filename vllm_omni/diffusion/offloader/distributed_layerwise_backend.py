@@ -8,8 +8,6 @@ This module implements the RFC-1 "Distributed Layerwise Offload" mechanism that:
   with AllGather, or streams a complete rank-local block without a collective.
 * Can retain compatible checkpoint tensors as node-shared mmap sources instead
   of creating a persistent private host copy in every rank.
-* Uses two shared device buffers, optionally supplemented by a denoise-scoped
-  cache for rank-local mmap blocks.
 * Pipelines H2D transfers and, when enabled, AllGather communications on
   dedicated streams, overlapping them with computation.
 * Is hardware-agnostic, supporting both NVIDIA GPU (CUDA) and Ascend NPU
@@ -829,10 +827,6 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
     @torch.compiler.disable
     def prefetch_layer(self, slot: int, non_blocking: bool = True) -> None:
-        """Prepare next block's weights into the shared device buffer for *slot*.
-
-        Use the shared slot unless the step plan reserved a device block.
-        """
         if self._wait_on_consumer and self._shared_slot_owner is not None:
             self._shared_slot_owner[slot] = -1
         self.copy_stream.wait_stream(current_omni_platform.current_stream())
@@ -1476,7 +1470,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         return self._resident_layer_group is not None and self._resident_layer_group.retain_device_storage
 
     def load_resident_layers(self, dit_path: str | None = None) -> DistributedLayerwiseOffloadBackend | None:
-        """Enter the denoise stage and expose the step callback for a tiered DiT."""
+        """Load the model-declared resident blocks for the denoise stage."""
         if self._cleanup_pending:
             raise RuntimeError("Finish DLO cleanup before loading resident weights")
         if self._cache_groups:
@@ -2951,12 +2945,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
     def _allocate_shared_buffers(
         hooks: list[DistributedLayerwiseOffloadHook],
     ) -> list[dict[torch.dtype, torch.Tensor] | None]:
-        """Allocate exactly 2 shared device buffers sized to the largest block.
-
-        All hooks share these 2 buffers. At any time, slot 0 holds the current
-        streamed layer's weights and slot 1 holds the next layer's weights
-        (or vice versa). Cache hits bypass these slots.
-        """
+        """Allocate exactly 2 shared device buffers sized to the largest block."""
         max_sizes: dict[torch.dtype, int] = {}
         for hook in hooks:
             dp = hook.dp_size

@@ -300,7 +300,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         """Optional streaming reader yielding unprefixed names; bypasses default prep and DLO mmap."""
 
         cpu_fallback_factory: Callable[[], nn.Module] | None = None
-        """Rebuild a meta component on CPU when only its source fails mmap preflight."""
 
         _prepared_weights: tuple[str, list[str], bool] | None = dataclasses.field(
             default=None, init=False, repr=False, compare=False
