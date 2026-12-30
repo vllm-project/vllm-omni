@@ -19,6 +19,8 @@ from vllm_omni.model_executor.models.realtime_venus.duplex import (
     _MAX_RESULT_CHARS,
     RealtimeVenusDuplexPlugin,
     VenusDataPlane,
+    _delegate_call_id,
+    _delegate_number,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -276,6 +278,27 @@ def test_data_plane_emits_one_call_across_units_and_preserves_turn_end(monkeypat
     assert plane._delegations == {}
 
 
+def test_delegate_numbers_follow_visible_spans_per_request(monkeypatch):
+    plane = VenusDataPlane(lambda *args: "")
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane.MiniCPMO45DataPlaneSession.project_output",
+        lambda self, output, **kw: iter([output]),
+    )
+
+    def project(request_id, turn, text):
+        output = {"data_plane_request_id": request_id, "model_turn_id": turn, "text": text}
+        return [_delegate_number(item["call_id"]) for item in plane.project_output(output) if item.get("function_call")]
+
+    assert project("a", 7, "<delegate>Par") == []
+    assert project("a", 7, "is</delegate><delegate>Paris</delegate>") == [1]
+    assert project("b", 7, "<delegate>Rome</delegate>") == [1]
+    assert project("a", 8, "no tool") == []
+    assert project("a", 9, "<delegate>Tokyo</delegate>") == [3]
+    plane.close_request("a")
+    assert project("a", 1, "<delegate>Berlin</delegate>") == [1]
+    assert project("b", 8, "<delegate>Madrid</delegate>") == [2]
+
+
 @pytest.mark.parametrize(
     "text, expected",
     [
@@ -298,7 +321,7 @@ def test_overlap_does_not_truncate_the_answer_or_evict_existing_results(plugin):
     config = DuplexSessionConfig(model="venus")
     item = {
         "name": "delegate",
-        "call_id": "call_long",
+        "call_id": _delegate_call_id(2),
         "arguments": json.dumps({"question": "What is the temperature in Paris?"}),
         "overlapped": True,
     }
@@ -319,7 +342,7 @@ def test_overlapping_notice_fits_the_remaining_queue_budget(plugin):
     notice = json.dumps({"status": "abandoned", "reason": "timeout"})
     item = {
         "name": "delegate",
-        "call_id": "call_long",
+        "call_id": _delegate_call_id(2),
         "arguments": json.dumps({"question": "y" * (_MAX_QUEUED_TOKENS // 2)}),
         "output": notice,
         "overlapped": True,
@@ -331,4 +354,4 @@ def test_overlapping_notice_fits_the_remaining_queue_budget(plugin):
     frame = bytes(second["token_ids"]).decode()
     body = json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))
     assert body["answer"] == notice
-    assert body["call_id"] == item["call_id"]
+    assert body["delegate_number"] == 2

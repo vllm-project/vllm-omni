@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, TypedDict, cast
 from uuid import uuid4
 
@@ -40,6 +40,28 @@ def _records(runtime: Mapping[str, object]) -> list[_FunctionResult]:
     return cast(list[_FunctionResult], runtime.get(_RESULTS, []))
 
 
+@dataclass
+class _DelegateTurn:
+    """Number the model's completed <delegate> spans across turns of this request."""
+
+    turn_id: object
+    first_span: int
+    parser: DelegateParser = field(default_factory=DelegateParser)
+
+
+def _delegate_call_id(span: int) -> str:
+    """Carry the one-based span position through the ledger's opaque call ID."""
+    return f"call_{uuid4().hex}_{span}"
+
+
+def _delegate_number(call_id: object) -> int:
+    """Recover the original position, including for a delayed cancellation."""
+    prefix, _, suffix = str(call_id).rpartition("_")
+    if not prefix.startswith("call_") or not suffix.isdecimal() or int(suffix) < 1:
+        raise DuplexRuntimeConfigError("missing delegate position", code="invalid_function_call_output")
+    return int(suffix)
+
+
 def _encode_result(
     tokenizer: PreTrainedTokenizerBase, item: Mapping[str, object], output: str, budget: int
 ) -> list[int]:
@@ -48,7 +70,7 @@ def _encode_result(
     end = tokenizer.encode("</backend>", add_special_tokens=False)
 
     def frame(body: str) -> list[int]:
-        # Quoted protocol tags in tool data must remain ordinary text.
+        """Keep quoted protocol tags in tool data as ordinary text."""
         return [*start, *tokenizer.encode(body, add_special_tokens=False, split_special_tokens=True), *end]
 
     if not item.get("overlapped"):
@@ -57,19 +79,21 @@ def _encode_result(
     question = json.loads(str(item["arguments"]))["question"]
     payload = {"question": question, "answer": output}
     edge = len(question) // 2
-    while True:
-        ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-        if len(ids) <= budget or edge <= 1:
-            return ids
+    ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    if len(ids) <= budget:
+        return ids
+    payload["delegate_number"] = _delegate_number(item.get("call_id"))
+    while len(ids) > budget and edge > 1:
         edge //= 2
         payload["question"] = question[:edge] + "…" + question[-edge:]
-        payload["call_id"] = item["call_id"]
+        ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    return ids
 
 
 class VenusDataPlane(MiniCPMO45DataPlaneSession):
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
-        self._delegations: dict[str, tuple[object, DelegateParser]] = {}
+        self._delegations: dict[str, _DelegateTurn] = {}
         self._backend_ready: dict[str, bool] = {}
 
     def backend_ready(self, request_id: str) -> bool:
@@ -95,20 +119,21 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                     result.get("model_listen") is True or result.get("end_of_turn") is True
                 )
                 turn_id = result.get("model_turn_id", context.turn_id if context is not None else None)
-                previous = self._delegations.get(request_id)
-                if previous is None or previous[0] != turn_id:
-                    previous = (turn_id, DelegateParser())
-                    self._delegations[request_id] = previous
+                turn = self._delegations.get(request_id)
+                if turn is None or turn.turn_id != turn_id:
+                    first_span = 1 if turn is None else turn.first_span + turn.parser.completed_spans
+                    turn = _DelegateTurn(turn_id, first_span)
+                    self._delegations[request_id] = turn
                 text = result.get("text")
-                completed_before = previous[1].completed_spans
+                completed_before = turn.parser.completed_spans
                 try:
-                    query = previous[1].feed(
+                    query = turn.parser.feed(
                         text if isinstance(text, str) else "", end_of_turn=result.get("end_of_turn") is True
                     )
                 except ValueError as exc:
                     yield {"data_plane_request_id": request_id, "error_code": "invalid_delegate", "error": str(exc)}
                 else:
-                    if completed_before and previous[1].completed_spans > completed_before:
+                    if completed_before and turn.parser.completed_spans > completed_before:
                         # A model waiting for its backend may keep repeating
                         # the completed task instead of emitting turn_eos.
                         # Resume at that control boundary without executing it
@@ -119,7 +144,7 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                             "data_plane_request_id": request_id,
                             "function_call": True,
                             "model_turn_id": result.get("model_turn_id"),
-                            "call_id": f"call_{uuid4().hex}",
+                            "call_id": _delegate_call_id(turn.first_span),
                             "name": "delegate",
                             "arguments": json.dumps({"question": query}, ensure_ascii=False),
                         }

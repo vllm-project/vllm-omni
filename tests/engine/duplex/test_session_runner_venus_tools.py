@@ -216,8 +216,24 @@ async def test_oversized_overlapping_question_can_still_settle(cancel):
         body = json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))
         assert body["question"].startswith("explain ")
         assert body["question"].endswith(" in Paris")
-        assert body["call_id"] == first
+        assert body["delegate_number"] == 1
         if cancel:
             assert json.loads(body["answer"])["reason"] == "client_cancelled"
         else:
             assert body["answer"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_truncated_overlapping_results_refer_to_the_original_delegate_spans():
+    async with venus_session(encode_audio=lambda *args: "AA==") as h:
+        padding = "\\" * 1300
+        paris = await delegate_turn(h, f"explain {padding}Paris{padding} today")
+        tokyo = await delegate_turn(h, f"explain {padding}Tokyo{padding} today")
+        for call_id, answer_text in ((tokyo, "29"), (paris, "18")):
+            assert not error_codes(await answer(h, call_id, answer_text))
+            await h.run(append_audio(is_speech=False))
+        frames = [bytes(ids).decode() for ids in submitted_results(h) if ids]
+        second, first = [json.loads(frame.removeprefix("<backend>").removesuffix("</backend>")) for frame in frames]
+        assert second["question"] == first["question"]
+        assert [(item["delegate_number"], item["answer"]) for item in (second, first)] == [(2, "29"), (1, "18")]
+        assert all("call_id" not in item for item in (second, first))
