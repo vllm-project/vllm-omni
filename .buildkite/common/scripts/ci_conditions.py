@@ -107,6 +107,7 @@ MERGE_MAIN_IF = (
 )
 READY_UPLOAD_IF = f"({WEEKLY_E2E_IF}) || ({READY_LABEL_IF})"
 MERGE_UPLOAD_IF = f"({WEEKLY_E2E_IF}) || ({MERGE_MAIN_IF})"
+NPU_IMAGE_BUILD_IF = 'build.branch != "main" || build.pull_request.id != null || build.env("NIGHTLY") == "1"'
 BOOTSTRAP_DISABLED_IF = "false"
 BOOTSTRAP_ENABLED_IF = "true"
 

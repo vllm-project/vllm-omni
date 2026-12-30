@@ -810,17 +810,25 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
             assert not missing, f"{source} did not select {sorted(missing)} in {lane}"
 
 
-def test_bootstrap_if_injected_by_step_key() -> None:
+@pytest.mark.parametrize(
+    ("bootstrap", "image_condition"),
+    [
+        (CUDA_BOOTSTRAP_STEPS, None),
+        (
+            NPU_BOOTSTRAP_STEPS,
+            '(build.branch != "main" || build.pull_request.id != null || build.env("NIGHTLY") == "1")',
+        ),
+    ],
+)
+def test_bootstrap_if_injected_by_step_key(bootstrap: Path, image_condition: str | None) -> None:
     rendered = _render_bootstrap_pipeline(
         BOOTSTRAP_STEPS_TEMPLATE,
-        decision=resolve_ci_decision([]),
-        path=Path(".buildkite/npu/bootstrap-upload-steps.yml"),
+        decision=resolve_ci_decision(["vllm_omni/engine/example.py"]),
+        path=bootstrap,
     )
     doc = yaml.safe_load(rendered)
     by_key = {step["key"]: step for step in doc["steps"]}
-    assert "image-build" in by_key
-    # Unconditional image has no ``if`` (Buildkite rejects YAML bool if: true).
-    assert "if" not in by_key["image-build"]
+    assert by_key["image-build"].get("if") == image_condition
     assert isinstance(by_key["upload-ready-pipeline"]["if"], str)
     assert isinstance(by_key["upload-nightly-pipeline"]["if"], str)
 
