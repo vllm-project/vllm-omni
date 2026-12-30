@@ -44,10 +44,13 @@ def test_base_npu_kernel_selection(monkeypatch):
 @hardware_test(res={"npu": "A3"}, num_cards=1)
 @torch.no_grad()
 def test_base_a3_mhc_post_chunking(monkeypatch):
+    active_device_name = torch.npu.get_device_name(torch.npu.current_device())
+    if not active_device_name.lower().startswith(("ascend910_93", "ascend910c")):
+        pytest.skip(f"MAGI-2 mHC post chunking requires Ascend A3, got {active_device_name}")
+
     monkeypatch.setenv("MAGI2_MHC_FUSION", "0")
     monkeypatch.setattr(model, "_A3_MHC_POST_MIN_ROWS", 9, raising=False)
     monkeypatch.setattr(model, "_A3_MHC_POST_CHUNK_ROWS", 8, raising=False)
-    monkeypatch.setattr(torch.npu, "get_device_name", lambda device=None: "Ascend910_9362")
     s = torch.randn(17, 4, 6144, device="npu", dtype=torch.bfloat16)
     out = torch.randn(17, 6144, device="npu", dtype=torch.bfloat16)
     post = (2 * torch.rand(17, 4, device="npu")).bfloat16()
@@ -90,6 +93,9 @@ def test_base_a3_mhc_post_chunking(monkeypatch):
     monkeypatch.setenv("MAGI2_DETERMINISTIC", "1")
     check(17, [17])
     monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
+
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda device=None: "Ascend910_9362")
+    check(17, [8, 8, 1])
     monkeypatch.setattr(torch.npu, "get_device_name", lambda device=None: "Ascend910C")
     check(17, [8, 8, 1])
     monkeypatch.setattr(torch.npu, "get_device_name", lambda device=None: "Ascend910B3")
