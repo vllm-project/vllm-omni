@@ -21,6 +21,7 @@ from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
 
 from vllm_omni.model_executor.models.common.istft import retain_istft_tensors
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 from .modeling_audio_tokenizer import StreamingCache, StreamingConfig, TransformerVocos
 
@@ -124,6 +125,10 @@ class CUDAGraphMiMoDecoderWrapper:
 
     def invalidate_graphs(self) -> None:
         """Drop captured graphs and retained tensors so warmup can rebuild them."""
+        if self.graphs and self._device is not None:
+            torch.accelerator.synchronize(self._device)
+        for graph in self.graphs.values():
+            graph.reset()
         self.graphs.clear()
         self.static_code_inputs.clear()
         self.static_wav_outputs.clear()
@@ -218,14 +223,13 @@ class CUDAGraphMiMoDecoderWrapper:
         torch.accelerator.synchronize(device)
 
         graph = CUDAGraph()
-        with torch.no_grad():
-            with retain_istft_tensors() as captured_tensors:
-                with torch.cuda.graph(graph):
-                    static_output = self.tokenizer.decode_fixed(
-                        static_codes,
-                        size,
-                        vocoder_attn_mask=mask,
-                    )
+        with torch.no_grad(), pause_gc_during_capture(), retain_istft_tensors() as captured_tensors:
+            with torch.cuda.graph(graph):
+                static_output = self.tokenizer.decode_fixed(
+                    static_codes,
+                    size,
+                    vocoder_attn_mask=mask,
+                )
 
         self.graphs[key] = graph
         self.static_code_inputs[key] = static_codes

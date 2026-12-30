@@ -12,6 +12,7 @@ import torch
 from tests.helpers.mark import hardware_marks
 from tests.model_executor.models.common.test_istft import fold_same_reference
 from vllm_omni.model_executor.models.common.istft import retain_istft_tensors
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 pytestmark = [
     pytest.mark.core_model,
@@ -91,15 +92,19 @@ def test_ace_music_istft_sync_free_and_cudagraph_on_cuda() -> None:
 
     spec_buf = spec_a.clone()
     graph = torch.cuda.CUDAGraph()
-    with retain_istft_tensors() as _retained:
-        with torch.cuda.graph(graph):
-            captured = istft_center_true(spec_buf, n_fft, hop, n_fft, window, orig_len)
-    graph.replay()
-    assert torch.equal(captured, expected_a)
+    try:
+        with pause_gc_during_capture(), retain_istft_tensors() as _retained:
+            with torch.cuda.graph(graph):
+                captured = istft_center_true(spec_buf, n_fft, hop, n_fft, window, orig_len)
+        graph.replay()
+        assert torch.equal(captured, expected_a)
 
-    spec_buf.copy_(spec_b)
-    graph.replay()
-    assert torch.equal(captured, expected_b)
+        spec_buf.copy_(spec_b)
+        graph.replay()
+        assert torch.equal(captured, expected_b)
+    finally:
+        torch.accelerator.synchronize()
+        graph.reset()
 
 
 def test_ear_tts_spec_to_wav_sync_free_and_cudagraph_on_cuda() -> None:
@@ -127,20 +132,24 @@ def test_ear_tts_spec_to_wav_sync_free_and_cudagraph_on_cuda() -> None:
     _ = spec_to_wav(spec_a, 32, 8, 32, constrain_value_range=True)
     spec_buf = spec_a.clone()
     graph = torch.cuda.CUDAGraph()
-    with retain_istft_tensors() as _retained:
-        with torch.cuda.graph(graph):
-            captured = spec_to_wav(spec_buf, 32, 8, 32, constrain_value_range=True)
-    graph.replay()
-    torch.testing.assert_close(captured, expected_a, atol=1e-6, rtol=1e-5)
+    try:
+        with pause_gc_during_capture(), retain_istft_tensors() as _retained:
+            with torch.cuda.graph(graph):
+                captured = spec_to_wav(spec_buf, 32, 8, 32, constrain_value_range=True)
+        graph.replay()
+        torch.testing.assert_close(captured, expected_a, atol=1e-6, rtol=1e-5)
 
-    for win_len in range(36, 296, 4):
-        other_spec = torch.randn(1, win_len // 2 + 1, 16, device="cuda", dtype=torch.complex64)
-        _ = spec_to_wav(other_spec, win_len, win_len // 4, win_len, constrain_value_range=True)
-    _ = [torch.zeros(32, device="cuda", dtype=torch.float32) for _ in range(1024)]
+        for win_len in range(36, 296, 4):
+            other_spec = torch.randn(1, win_len // 2 + 1, 16, device="cuda", dtype=torch.complex64)
+            _ = spec_to_wav(other_spec, win_len, win_len // 4, win_len, constrain_value_range=True)
+        _ = [torch.zeros(32, device="cuda", dtype=torch.float32) for _ in range(1024)]
 
-    spec_buf.copy_(spec_b)
-    graph.replay()
-    torch.testing.assert_close(captured, expected_b, atol=1e-6, rtol=1e-5)
+        spec_buf.copy_(spec_b)
+        graph.replay()
+        torch.testing.assert_close(captured, expected_b, atol=1e-6, rtol=1e-5)
+    finally:
+        torch.accelerator.synchronize()
+        graph.reset()
 
 
 @pytest.mark.parametrize("padding", ["same", "center"])
@@ -168,20 +177,24 @@ def test_mimo_istft_sync_free_and_cudagraph_on_cuda(padding: str) -> None:
     _ = istft_cg.forward_fixed(spec_a)
     spec_buf = spec_a.clone()
     graph = torch.cuda.CUDAGraph()
-    with retain_istft_tensors() as _retained:
-        with torch.cuda.graph(graph):
-            captured = istft_cg.forward_fixed(spec_buf)
-    graph.replay()
-    torch.testing.assert_close(captured, ref_a, atol=1e-6, rtol=1e-5)
+    try:
+        with pause_gc_during_capture(), retain_istft_tensors() as _retained:
+            with torch.cuda.graph(graph):
+                captured = istft_cg.forward_fixed(spec_buf)
+        graph.replay()
+        torch.testing.assert_close(captured, ref_a, atol=1e-6, rtol=1e-5)
 
-    for other_frames in range(34, 100):
-        other_spec = torch.randn(1, 513, other_frames, device="cuda", dtype=torch.complex64)
-        _ = istft_cg.forward_fixed(other_spec)
-    _ = torch.empty(1024 * 1024, device="cuda", dtype=torch.float32).fill_(123.0)
+        for other_frames in range(34, 100):
+            other_spec = torch.randn(1, 513, other_frames, device="cuda", dtype=torch.complex64)
+            _ = istft_cg.forward_fixed(other_spec)
+        _ = torch.empty(1024 * 1024, device="cuda", dtype=torch.float32).fill_(123.0)
 
-    spec_buf.copy_(spec_b)
-    graph.replay()
-    torch.testing.assert_close(captured, ref_b, atol=1e-6, rtol=1e-5)
+        spec_buf.copy_(spec_b)
+        graph.replay()
+        torch.testing.assert_close(captured, ref_b, atol=1e-6, rtol=1e-5)
+    finally:
+        torch.accelerator.synchronize()
+        graph.reset()
 
 
 @pytest.mark.skipif(torch.version.hip is not None, reason="ROCm rocFFT requires eager warmup before graph capture")
@@ -198,24 +211,28 @@ def test_mimo_cold_cudagraph_capture_does_not_poison_eager_cache_on_cuda() -> No
     # Capture cold on a fresh instance without warming it first.
     spec_buf = spec_a.clone()
     graph = torch.cuda.CUDAGraph()
-    with retain_istft_tensors() as _retained:
-        with torch.cuda.graph(graph):
-            captured = istft_cold.forward_fixed(spec_buf)
+    try:
+        with pause_gc_during_capture(), retain_istft_tensors() as _retained:
+            with torch.cuda.graph(graph):
+                captured = istft_cold.forward_fixed(spec_buf)
 
-    # Eager call before the first replay must not read uninitialized graph-captured storage.
-    eager_before_replay = istft_cold.forward_fixed(spec_a)
-    assert torch.isfinite(eager_before_replay).all()
-    assert torch.equal(eager_before_replay, expected_a)
+        # Eager call before the first replay must not read uninitialized graph-captured storage.
+        eager_before_replay = istft_cold.forward_fixed(spec_a)
+        assert torch.isfinite(eager_before_replay).all()
+        assert torch.equal(eager_before_replay, expected_a)
 
-    graph.replay()
-    assert torch.equal(captured, expected_a)
+        graph.replay()
+        assert torch.equal(captured, expected_a)
 
-    spec_buf.copy_(spec_b)
-    graph.replay()
-    assert torch.equal(captured, expected_b)
+        spec_buf.copy_(spec_b)
+        graph.replay()
+        assert torch.equal(captured, expected_b)
 
-    eager_after_replay = istft_cold.forward_fixed(spec_b)
-    assert torch.equal(eager_after_replay, expected_b)
+        eager_after_replay = istft_cold.forward_fixed(spec_b)
+        assert torch.equal(eager_after_replay, expected_b)
+    finally:
+        torch.accelerator.synchronize()
+        graph.reset()
 
 
 def test_mimo_istft_bf16_bitwise_parity_on_cuda() -> None:
@@ -288,11 +305,14 @@ def test_ear_tts_failed_capture_does_not_pollute_window_cache_on_cuda() -> None:
     torch.accelerator.synchronize()
 
     graph = torch.cuda.CUDAGraph()
-    with pytest.raises((RuntimeError, torch.AcceleratorError), match="capture|abort"):
-        with torch.cuda.graph(graph):
-            _ = spec_to_wav(spec, n_fft, hop, n_fft, constrain_value_range=True)
-            raise RuntimeError("abort capture before replay")
-    torch.accelerator.synchronize()
+    try:
+        with pytest.raises((RuntimeError, torch.AcceleratorError), match="capture|abort"):
+            with pause_gc_during_capture(), torch.cuda.graph(graph):
+                _ = spec_to_wav(spec, n_fft, hop, n_fft, constrain_value_range=True)
+                raise RuntimeError("abort capture before replay")
+    finally:
+        torch.accelerator.synchronize()
+        graph.reset()
 
     # Eager retry without clearing any caches must succeed and match a clean reference.
     actual = spec_to_wav(spec, n_fft, hop, n_fft, constrain_value_range=True)
@@ -324,6 +344,7 @@ def test_mimo_cudagraph_wrapper_preserves_graphs_on_unrelated_partial_load() -> 
     expected = tokenizer.decode_fixed(codes, 16, vocoder_attn_mask=ref_mask)
     assert torch.equal(actual, expected)
     assert wrapper.is_ready
+    wrapper.invalidate_graphs()
 
 
 @torch.no_grad()
@@ -393,3 +414,4 @@ def test_mimo_cudagraph_wrapper_survives_istft_cache_eviction_on_cuda() -> None:
     # Wrapper must retain its own captured tensors so replaying codes_b matches without re-warming.
     actual_b = wrapper.decode(codes_b)
     assert torch.equal(actual_b, expected_b)
+    wrapper.invalidate_graphs()

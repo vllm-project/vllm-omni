@@ -1132,12 +1132,11 @@ class CFMGraphWrapper:
         attention mask that looks like "nothing is masked").
         """
         try:
-            with torch.inference_mode(False), torch.no_grad():
-                static_inputs = (
-                    tuple(None if tensor is None else tensor.detach().clone() for tensor in inputs)
-                    if inputs is not None
-                    else _tensors_from_key(key)
-                )
+            static_inputs = (
+                tuple(None if tensor is None else tensor.detach().clone() for tensor in inputs)
+                if inputs is not None
+                else _tensors_from_key(key)
+            )
         except KeyError:
             # An unsupported dtype is a property of this shape alone, so run it
             # eager and keep the other shapes on graphs.
@@ -1224,12 +1223,9 @@ class CFMGraphWrapper:
             self._stats["hits"] += 1
 
         static_inputs, static_output, graph = entry
-        # Skip write-only output buffers (indices 4=cnn_out, 5=att_out): the
-        # captured graph overwrites both before they are read back.
-        for idx in (0, 1, 2, 3, 6):
-            static = static_inputs[idx]
+        for static, current in zip(static_inputs, inputs, strict=True):
             if static is not None:
-                static.copy_(inputs[idx])
+                static.copy_(current)
         graph.replay()
         return (
             static_output.detach().clone(),
