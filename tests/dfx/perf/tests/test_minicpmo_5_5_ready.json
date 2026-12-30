@@ -19,7 +19,7 @@
     "benchmark_params": [
       {
         "dataset_name": "seed-tts",
-        "dataset_path": "zhaochenyang20/seed-tts-eval",
+        "dataset_path": "zhaochenyang20/seed-tts-eval@8f5e1aa2a35d42f42e940074c1983358b9491f89",
         "backend": "openai-chat-omni",
         "endpoint": "/v1/chat/completions",
         "num_prompts": [10, 80, 160],
