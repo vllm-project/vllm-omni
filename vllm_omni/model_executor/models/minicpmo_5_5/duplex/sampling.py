@@ -4,6 +4,7 @@
 
 import math
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -214,6 +215,31 @@ class UnitSampler:
             ),
         )
 
+    def binary_probabilities(self, logits: torch.Tensor, row_idxs: Sequence[int]) -> list[float]:
+        """Compute Speak softmax probabilities for ``row_idxs`` with a single host transfer."""
+        if not row_idxs:
+            return []
+        if len(row_idxs) == 1:
+            row = row_idxs[0]
+            return [torch.stack((logits[row, self.listen], logits[row, self.speak])).float().softmax(-1)[1].item()]
+        start = row_idxs[0]
+        if start >= 0 and all(row == start + idx for idx, row in enumerate(row_idxs)):
+            selected = logits[start : start + len(row_idxs)]
+            pairs = torch.stack((selected[:, self.listen], selected[:, self.speak]), dim=-1).float()
+        else:
+            rows = index_to_device(row_idxs, logits.device)
+            pairs = torch.stack((logits[rows, self.listen], logits[rows, self.speak]), dim=-1).float()
+        return pairs.softmax(-1)[:, 1].tolist()
+
+    def resolve_binary(self, probability: float, options: DuplexOptions) -> int:
+        """Map one Speak probability to Listen or Speak using the row's threshold."""
+        threshold = options.ls_speak_threshold
+        if options.sampling_dtype == "float32":
+            threshold = float(np.float32(threshold))
+        if not math.isfinite(probability):
+            raise FloatingPointError("Invalid listen/speak logits")
+        return self.speak if probability > threshold else self.listen
+
     def decision(
         self,
         logits: torch.Tensor,
@@ -224,13 +250,7 @@ class UnitSampler:
         actions = (self.listen, self.speak)
         pair = torch.stack((logits[self.listen], logits[self.speak])).float()
         if options.ls_decision_mode == "binary":
-            probability = pair.softmax(-1)[1].item()
-            threshold = options.ls_speak_threshold
-            if options.sampling_dtype == "float32":
-                threshold = float(np.float32(threshold))
-            if not math.isfinite(probability):
-                raise FloatingPointError("Invalid listen/speak logits")
-            return self.speak if probability > threshold else self.listen
+            return self.resolve_binary(pair.softmax(-1)[1].item(), options)
         _validate_logits(pair, "listen/speak")
         _penalize(pair, history, options)
         action = int(pair.argmax()) if options.top_k == 1 else _draw(pair, options, generator)

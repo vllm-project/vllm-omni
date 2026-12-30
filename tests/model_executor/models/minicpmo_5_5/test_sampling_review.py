@@ -565,3 +565,222 @@ def test_turn_checkpoint_prompt_ranges(model, mocker):
                 == expected
             )
         assert ids[-4:] == tokenizer.convert_tokens_to_ids(["<|spk_bos|>", "<|spk|>", "<|spk_eos|>", "<|tts_bos|>"])
+
+
+def test_unit_sampler_binary_probabilities_parity_and_single_transfer(monkeypatch):
+    import math
+
+    import numpy as np
+
+    tie_logit = math.log(float(np.float32(0.3)) / (1.0 - float(np.float32(0.3))))
+    logits = torch.tensor(
+        [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, tie_logit, 0.0, 0.0],
+            [0.0, tie_logit + 1e-4, 0.0, 0.0],
+            [-1.0, 3.0, 0.0, 0.0],
+            [0.0, float("nan"), 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    opts_f32 = DuplexOptions(sampling_dtype="float32", ls_speak_threshold=0.3)
+    opts_model = DuplexOptions(sampling_dtype="model", ls_speak_threshold=0.3)
+    opts_hi = DuplexOptions(sampling_dtype="float32", ls_speak_threshold=0.9)
+
+    assert SAMPLER.binary_probabilities(logits, []) == []
+
+    sync_calls = {"tolist": 0, "item": 0}
+    orig_tolist = torch.Tensor.tolist
+    orig_item = torch.Tensor.item
+
+    def count_tolist(self):
+        sync_calls["tolist"] += 1
+        return orig_tolist(self)
+
+    def count_item(self):
+        sync_calls["item"] += 1
+        return orig_item(self)
+
+    monkeypatch.setattr(torch.Tensor, "tolist", count_tolist)
+    monkeypatch.setattr(torch.Tensor, "item", count_item)
+    probs = SAMPLER.binary_probabilities(logits, [0, 1, 2, 3, 4])
+    assert sync_calls == {"tolist": 1, "item": 0}
+    sync_calls["tolist"] = sync_calls["item"] = 0
+    sparse_probs = SAMPLER.binary_probabilities(logits, [0, 2, 4])
+    assert sync_calls == {"tolist": 1, "item": 0}
+    sync_calls["tolist"] = sync_calls["item"] = 0
+    neg_probs = SAMPLER.binary_probabilities(logits, [-2, -1])
+    assert sync_calls == {"tolist": 1, "item": 0}
+    sync_calls["tolist"] = sync_calls["item"] = 0
+    wrap_probs = SAMPLER.binary_probabilities(logits, [-1, 0])
+    assert sync_calls == {"tolist": 1, "item": 0}
+    sync_calls["tolist"] = sync_calls["item"] = 0
+    single_prob = SAMPLER.binary_probabilities(logits, [2])
+    assert sync_calls == {"tolist": 0, "item": 1}
+    monkeypatch.undo()
+
+    assert sparse_probs[0] == probs[0] and sparse_probs[1] == probs[2] and math.isnan(sparse_probs[2])
+    assert neg_probs[0] == probs[3] and math.isnan(neg_probs[1])
+    assert math.isnan(wrap_probs[0]) and wrap_probs[1] == probs[0]
+    assert single_prob == [probs[2]]
+
+    for idx, opts in ((0, opts_f32), (1, opts_f32), (1, opts_model), (2, opts_f32), (3, opts_model), (3, opts_hi)):
+        assert SAMPLER.resolve_binary(probs[idx], opts) == SAMPLER.decision(logits[idx], opts, [], None)
+    assert SAMPLER.resolve_binary(probs[1], opts_f32) == SAMPLER.listen
+    assert SAMPLER.resolve_binary(probs[1], opts_model) == SAMPLER.speak
+    assert SAMPLER.resolve_binary(probs[2], opts_f32) == SAMPLER.speak
+    with pytest.raises(FloatingPointError, match="Invalid listen/speak logits"):
+        SAMPLER.resolve_binary(probs[4], opts_f32)
+
+    bf16_logits = logits[:4].to(torch.bfloat16)
+    bf16_probs = SAMPLER.binary_probabilities(bf16_logits, [0, 1, 2, 3])
+    for idx in range(4):
+        assert SAMPLER.resolve_binary(bf16_probs[idx], opts_f32) == SAMPLER.decision(
+            bf16_logits[idx], opts_f32, [], None
+        )
+
+
+def _make_session_state(*, tools: bool = False, ended: bool = True, pending: bool = False, options=None):
+    return SimpleNamespace(
+        options=options or DuplexOptions(slot_protocol=tools),
+        tools_enabled=tools,
+        current_turn_ended=ended,
+        pending_speech_context=pending,
+        generated_tokens=[],
+        pending_terminator_token=None,
+    )
+
+
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_batch_binary_decisions_mixed_sessions_and_single_host_sync(model, monkeypatch, with_tools):
+    """Batch compatible binary rows in one D2H sync while preserving mixed-session semantics and RNG order."""
+    sessions = {
+        "forced_listen": _make_session_state(tools=False, ended=False),
+        "continuing": _make_session_state(tools=with_tools, ended=False),
+        "silent_gate": _make_session_state(tools=False, ended=True),
+        "binary_speak": _make_session_state(tools=with_tools, ended=True),
+        "non_binary": _make_session_state(
+            tools=False,
+            ended=True,
+            options=DuplexOptions(slot_protocol=False, ls_decision_mode="binary_sample", top_k=1),
+        ),
+        "binary_listen": _make_session_state(
+            tools=False, ended=True, options=DuplexOptions(slot_protocol=False, ls_speak_threshold=0.8)
+        ),
+        "binary_nan": _make_session_state(tools=with_tools, ended=True),
+        "stochastic_text": _make_session_state(
+            tools=False, ended=False, options=DuplexOptions(slot_protocol=False, temperature=0.7)
+        ),
+        "closed_lookahead": _make_session_state(tools=with_tools, ended=True),
+    }
+    session_names = list(sessions)
+    payloads = [
+        {"force_listen": True},
+        {"is_speech": False},
+        {"is_speech": False},
+        {"is_speech": True},
+        {"is_speech": True},
+        {"is_speech": True},
+        {"is_speech": True},
+        {},
+        {},
+    ]
+    rows = [DuplexSamplingRow(i, f"r{i}", name, 1, payloads[i], None) for i, name in enumerate(session_names)]
+    model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(
+        sessions=sessions, image_start_token_id=20, image_end_token_id=21
+    )
+    model._minicpmo45_duplex_row_sessions = dict(enumerate(session_names))
+
+    scores = torch.zeros(9, 12, dtype=torch.bfloat16)
+    scores[0, SAMPLER.speak] = 50.0
+    scores[1, SAMPLER.listen] = 50.0
+    scores[2, SAMPLER.speak] = 50.0
+    scores[3, SAMPLER.speak] = 3.0
+    scores[4, SAMPLER.speak] = 4.0
+    scores[5, SAMPLER.speak] = 0.5
+    scores[6, SAMPLER.speak] = float("nan")
+    scores[7, 11] = 2.0
+    scores[7, 9] = 1.5
+    closed_history = [1, 2, 4, 5, 8, 6, -1] if with_tools else [2, -1]
+    output_token_ids = [[], [], [], [], [], [], [], [SAMPLER.speak], closed_history]
+
+    serial_meta = SimpleNamespace(
+        output_token_ids=output_token_ids,
+        generators={7: torch.Generator().manual_seed(1234)},
+    )
+    model.prepare_duplex_sampling(scores, serial_meta, rows)
+    expected_stochastic = model._sample_unit(scores[7], serial_meta, 7)
+    sessions["stochastic_text"].generated_tokens = []
+
+    meta = SimpleNamespace(
+        output_token_ids=output_token_ids,
+        generators={7: torch.Generator().manual_seed(1234)},
+    )
+    model.prepare_duplex_sampling(scores, meta, rows)
+
+    batched_calls: list[list[int]] = []
+    orig_binary_probs = UnitSampler.binary_probabilities
+    orig_decision = UnitSampler.decision
+
+    def spy_binary_probs(self, logits, row_idxs):
+        batched_calls.append(list(row_idxs))
+        return orig_binary_probs(self, logits, row_idxs)
+
+    def guard_decision(self, logits, options, history, generator):
+        if options.ls_decision_mode == "binary":
+            pytest.fail("Binary rows must use batched path, not per-row decision()")
+        return orig_decision(self, logits, options, history, generator)
+
+    monkeypatch.setattr(UnitSampler, "binary_probabilities", spy_binary_probs)
+    monkeypatch.setattr(UnitSampler, "decision", guard_decision)
+
+    out = model._sample_minicpmo45_native_duplex_stage0(scores, meta, duplex_rows=list(range(9)))
+    expected_closed = 6 if with_tools else 2
+    assert out.sampled_token_ids.flatten().tolist() == [
+        SAMPLER.listen,
+        SAMPLER.speak,
+        SAMPLER.listen,
+        SAMPLER.speak,
+        SAMPLER.speak,
+        SAMPLER.listen,
+        SAMPLER.listen,
+        expected_stochastic,
+        expected_closed,
+    ]
+    assert batched_calls == [[3, 5, 6]]
+    assert hasattr(sessions["binary_speak"], "decision_history")
+    assert hasattr(sessions["binary_listen"], "decision_history")
+    assert hasattr(sessions["binary_nan"], "decision_history")
+    assert not hasattr(sessions["forced_listen"], "decision_history")
+    assert not hasattr(sessions["continuing"], "decision_history")
+    assert not hasattr(sessions["silent_gate"], "decision_history")
+    assert sessions["non_binary"].decision_history == [1]
+    assert sessions["binary_speak"].current_turn_ended is False
+    assert sessions["binary_listen"].pending_terminator_token == SAMPLER.listen
+    assert sessions["binary_nan"].pending_terminator_token == (None if with_tools else SAMPLER.listen)
+
+
+def test_batch_binary_decisions_zero_sync_when_all_rows_fixed(model, monkeypatch):
+    sessions = {
+        "s0": _make_session_state(tools=False, ended=True),
+        "s1": _make_session_state(tools=False, ended=False),
+    }
+    rows = [
+        DuplexSamplingRow(0, "r0", "s0", 1, {"force_listen": True}, None),
+        DuplexSamplingRow(1, "r1", "s1", 1, {"is_speech": False}, None),
+    ]
+    model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(
+        sessions=sessions, image_start_token_id=20, image_end_token_id=21
+    )
+    model._minicpmo45_duplex_row_sessions = {0: "s0", 1: "s1"}
+    scores = torch.zeros(2, 12)
+    meta = SimpleNamespace(output_token_ids=[[], []], generators={})
+    model.prepare_duplex_sampling(scores, meta, rows)
+
+    monkeypatch.setattr(
+        UnitSampler,
+        "binary_probabilities",
+        lambda self, *args, **kwargs: pytest.fail("Fixed-decision batch must not transfer probabilities"),
+    )
+    out = model._sample_minicpmo45_native_duplex_stage0(scores, meta, duplex_rows=[0, 1])
+    assert out.sampled_token_ids.flatten().tolist() == [SAMPLER.listen, SAMPLER.speak]
