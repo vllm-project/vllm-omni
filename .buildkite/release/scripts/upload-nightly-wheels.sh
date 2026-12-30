@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 set -ex
 
@@ -12,6 +14,7 @@ S3_COMMIT_PREFIX="s3://$BUCKET/$SUBPATH/"
 # ========= collect & upload the wheel ==========
 
 # python3 -m build outputs to dist/ by default
+shopt -s nullglob
 wheel_files=(dist/*.whl)
 
 # Check that exactly one wheel is found
@@ -20,6 +23,8 @@ if [[ ${#wheel_files[@]} -ne 1 ]]; then
   exit 1
 fi
 wheel="${wheel_files[0]}"
+
+bash .buildkite/release/scripts/validate-wheel.sh "$wheel"
 
 echo "Uploading wheel: $wheel"
 

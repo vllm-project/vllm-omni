@@ -17,6 +17,8 @@ from pathlib import Path
 PACKAGE_NAME = "vllm_omni"
 RUNTIME_DATA_DIRS = (
     Path("deploy"),
+    Path("diffusion/models/magi2/layers/musa"),
+    Path("diffusion/models/vidu_s3/kernels"),
     Path("model_executor/models/covo_audio/speaker_prompt"),
     Path("model_executor/models/step_audio2/assets"),
     Path("transformers_utils/chat_templates"),
@@ -31,7 +33,9 @@ def runtime_data_files(source_root: Path) -> list[Path]:
         if not data_dir.is_dir():
             raise FileNotFoundError(f"runtime data directory not found: {data_dir}")
         files.extend(
-            path.relative_to(source_root) for path in data_dir.rglob("*") if path.is_file() and path.suffix != ".py"
+            path.relative_to(source_root)
+            for path in data_dir.rglob("*")
+            if path.is_file() and path.suffix not in {".py", ".pyc"}
         )
     return sorted(files)
 

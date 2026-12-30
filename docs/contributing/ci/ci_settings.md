@@ -204,6 +204,16 @@ Canonical layout (prefer these paths for new changes):
 
     **Bootstrap:** [`cuda/pipeline.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/cuda/pipeline.yml) (hook upload) + [`cuda/bootstrap-upload-steps.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/cuda/bootstrap-upload-steps.yml) (child steps). Document 1 runs [`upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/scripts/upload_pipeline.py), which injects `if` by step `key` from skip-ci and uploads image build plus L2–L5 child pipeline upload steps (see [Diff-aware CI — Bootstrap skip](#bootstrap-skip)).
 
+    The CUDA image builds and installs the checkout's wheel with Ubuntu's system Python 3.12 and checks its runtime files. The image links `/opt/vllm-omni/vllm_omni` to the installed package. Buildkite runs tests from a separate checkout. Each CUDA job temporarily links the checkout's `vllm_omni/` to the same package and checks both the import path and repository-relative paths. The working directory stays unchanged for shard downloads and artifact uploads. The shell restores the source directory on exit.
+
+    At startup, CUDA jobs run `uv pip check` on the assembled image so the check includes the Omni wheel installed with `--no-deps`. The checker enforces the versions in `requirements/cuda-runtime.txt` and allows only the two known LMCache telemetry conflicts.
+
+    The two H100 sparse attention jobs also check dependencies after installing their extras. Before running the GPU checks, they compare the installed Omni files and their SHA-256 hashes with the pre-install snapshot. A replacement can keep the same CI version (`0.0.0`) and import path.
+
+    Keep the wheel build separate from the CUDA dependencies. Both stages use the same Python paths. The final `COPY --link` steps let BuildKit reuse the cached CUDA layers without downloading them when only the source changes.
+
+    The [release pipeline](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/release/release-pipeline.yml) checks the installed standard and XPU wheels before uploading each to S3. The standard job also builds a wheel from `git archive HEAD` and compares the package file list with the release wheel.
+
     **Test YAML:** `cuda/test-ready.yml` (L2), `test-merge.yml` (L3), `test-nightly.yml` (L4), `test-weekly.yml` (L5). Each file starts with shared `env:` then `steps:`.
 
     | CI level | File | Typical trigger |

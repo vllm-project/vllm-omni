@@ -6,13 +6,22 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import re
+import sysconfig
 from collections.abc import Sequence
 from pathlib import Path
 
 
 def main(*, sm90_gpus: int = 0, required_callables: Sequence[str] = ()) -> None:
     root = Path(__file__).resolve().parents[3]
+    installed = Path(sysconfig.get_path("purelib")) / "vllm_omni/__init__.py"
+    spec = importlib.util.find_spec("vllm_omni")
+    if spec is None or not spec.origin or not installed.is_file() or not installed.samefile(spec.origin):
+        raise RuntimeError(f"Expected vllm_omni from the installed wheel at {installed}, found {spec}")
+    if not installed.samefile(root / "vllm_omni/__init__.py"):
+        raise RuntimeError("The CUDA test tree shadows the installed vllm_omni wheel")
+
     dockerfile = root / "docker" / "Dockerfile.ci"
     text = dockerfile.read_text()
     match = re.search(

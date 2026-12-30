@@ -195,7 +195,7 @@ def verify_source_imports() -> None:
                 sys.executable,
                 "-c",
                 "import sys; from pathlib import Path; import vllm_omni; "
-                "assert Path(vllm_omni.__file__).resolve().parent == Path(sys.argv[1]) / 'vllm_omni'; "
+                "assert Path(vllm_omni.__file__).parent.samefile(Path(sys.argv[1]) / 'vllm_omni'); "
                 "import vllm_omni.diffusion.models.lingbot_world.pipeline; "
                 "from vllm_omni.entrypoints.cli.main import main; "
                 "sys.argv = ['vllm', 'serve', '--omni', '--help']; main()",
