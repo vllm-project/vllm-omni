@@ -2693,7 +2693,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             choice.finish_reason = None
                         else:
                             stop_reason_emitted[choice.index] = True
-                            if text_finish_reason[choice.index] == "length":
+                            if text_finish_reason[choice.index] == "length" and (
+                                not audio_only_tools or choice.finish_reason in (None, "stop", "length")
+                            ):
                                 choice.finish_reason = "length"
                             elif text_finish_reason[choice.index] == "tool_calls" and (
                                 audio_truncated[choice.index] or choice.finish_reason in (None, "stop")

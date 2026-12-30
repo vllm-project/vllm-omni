@@ -643,6 +643,20 @@ async def test_audio_only_stream_sends_nothing_after_abort(mocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("audio_first", [True, False], ids=["audio-first", "text-first"])
+async def test_audio_only_stream_keeps_abort_after_text_hits_the_limit(mocker, audio_first):
+    _, summary = await _run_with_tools(
+        mocker,
+        [["Hello", " there"]],
+        stream=True,
+        audio_first=audio_first,
+        finish_reason="length",
+        audio_finish_reason="abort",
+    )
+    assert summary[0]["reasons"] == ["abort"]
+
+
+@pytest.mark.asyncio
 async def test_audio_only_stream_with_interleaved_audio(mocker):
     raw, summary = await _run_with_tools(mocker, [["Let me check. ", _WEATHER_CALL]], stream=True, interleaved=True)
     _assert_weather_call(summary[0])
