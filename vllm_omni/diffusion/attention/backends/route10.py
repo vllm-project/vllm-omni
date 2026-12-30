@@ -166,8 +166,6 @@ def agree_step(group, device, extra, rows, total, routes, *, row_major=False):
     if len(routes) != 50:
         raise ContractError("ulysses_step_layers")
     step = extra.get("dense07_step")
-    # Match the legacy vote width even if a rank cannot build the plan.
-    # The first field tags a step vote (legacy sends a boolean here).
     status = [
         -1 if step is None else -2 - step,
         extra["dense07_layer"],
@@ -177,8 +175,6 @@ def agree_step(group, device, extra, rows, total, routes, *, row_major=False):
         _WIRE_MODES.index(extra["dense07_mode"]),
         int(row_major) | (int(os.getenv("H3_ABI_STRICT") == "1") << 1),
     ]
-    # Include the deferred positions in the vote. Four 26-bit words keep
-    # this message the same width as the per-layer fallback.
     for start in range(0, len(routes), 13):
         word = 0
         for route in routes[start : start + 13]:
@@ -202,7 +198,6 @@ class StepRoutes:
 
     @staticmethod
     def _resolve(module, metadata, x, table, total, group, packed_views):
-        # Only ordinary H3 self-attention layers share the packed request geometry.
         if (
             module.vdn is not None
             or module.to_gate_compress is not None
@@ -229,16 +224,11 @@ class StepRoutes:
         if self.layers[index] is not module or (self.routes is not None and self.key != key):
             raise ContractError("ulysses_step_changed")
         if self.routes is None or self.routes[index] == "deferred":
-            # The first real projection supplies the shape and the real packed metadata.
-            # Only metadata is read from the other blocks: DLO may not have loaded weights.
-            # Share metadata-only views within this vote. A sparse-only vote
-            # never needs them. Do not pin the first projection on the plan.
+
             @cache
             def packed_views():
                 return _packed_views(x, total, extra["max_seqlen_q"])
 
-            # Cache-DiT decides after the front blocks. Plan the tail now
-            # and resolve the middle only if a middle block actually runs.
             if self.routes is None:
                 pending: Sequence[int] = range(len(self.layers))
                 if self.middle and index not in self.middle:
@@ -271,7 +261,6 @@ class StepRoutes:
         if route == "dynamic":
             agree(group, x.device, extra, why, len(x), total)
         elif route != ("dense" if why is None else why):
-            # Never silently select a different collective after the group vote.
             raise ContractError("ulysses_route_changed")
 
     def sparse(self, module):

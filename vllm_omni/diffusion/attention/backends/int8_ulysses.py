@@ -108,8 +108,6 @@ def exchange(codes, scales, vscale, spec, group, *, floating=None, row_major=Fal
     def receive(buf):
         gathered = _all_to_all(buf, group)
         if row_major:
-            # Source and token axes are adjacent. Keep the role slices strided
-            # until Laser packs them, avoiding a second full-sized QKV buffer.
             return gathered.view(w * s, parts, h, 128)[: spec.length].transpose(0, 1)
         return gathered.transpose(0, 1).reshape(buf.size(1), w * s, h, 128)[:, : spec.length]
 

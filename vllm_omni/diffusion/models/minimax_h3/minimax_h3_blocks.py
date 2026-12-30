@@ -614,7 +614,6 @@ class MiniMaxH3Attention(nn.Module):
             if result is not None:
                 return result
             if step_routes is not None and step_routes.sparse(self):
-                # The first layer voted after projection. Reuse that projection for Eagle.
                 q, k, v, _, _ = self._split_projection(raw, table)
                 q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
             else:

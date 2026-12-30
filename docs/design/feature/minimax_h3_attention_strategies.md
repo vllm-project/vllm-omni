@@ -68,6 +68,13 @@ view. The Laser packer reads the strided role views directly. Other
 encoders keep the original role-first layout. Neither layout changes the
 scale granularity, the floating-point softmax or the BF16 inverse exchange.
 
+The step vote uses the same 11 integers as a layer vote so mismatched
+plans reach the same collective. A tag distinguishes the two messages.
+Four 26-bit words encode two bits per layer, including deferred layers.
+The planner reads metadata without loading offloaded weights. It discards
+projection views after each vote. A changed agreed route raises an error
+before transport.
+
 ## Validation
 
 ```bash
