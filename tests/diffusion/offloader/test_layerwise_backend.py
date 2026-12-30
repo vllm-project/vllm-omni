@@ -115,6 +115,23 @@ class TestLayerwiseOffloadHook:
         hooks[2].pre_forward(blocks[1])
         torch.testing.assert_close(blocks[1].weight, expected_middle)
 
+    def test_submodule_access_waits_for_owner_and_preserves_residency(self, patched_offload_runtime, monkeypatch):
+        blocks = nn.ModuleList([nn.Linear(2, 2) for _ in range(3)])
+        expected = [block.weight.detach().clone() for block in blocks]
+        stream = Mock()
+        monkeypatch.setattr(layerwise_backend_module.current_omni_platform, "current_stream", lambda: stream)
+        hooks = layerwise_backend_module._install_layerwise_hook_group(
+            blocks, torch.device("cpu"), DummyStream(), pin_memory=False
+        )
+        hooks[0].prefetch_layer()
+        for i, block in enumerate(blocks):
+            stream.wait_event.reset_mock()
+            with layerwise_backend_module.layerwise_offload_block(block):
+                stream.wait_event.assert_called_once_with(hooks[i]._prefetch_done)
+                torch.testing.assert_close(block.weight, expected[i])
+                assert [bool(b.weight.numel()) for b in blocks] == [True, i == 1, i == 2]
+            assert [bool(b.weight.numel()) for b in blocks] == [True, False, False]
+
     def test_dtensor_wrapper_is_preserved_across_prefetch_and_offload(self, dist_group, patched_offload_runtime):
         current_block = TinyBlock(_make_values(1.0))
         next_block = TinyBlock(_make_values(10.0))

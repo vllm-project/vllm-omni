@@ -74,6 +74,7 @@ from vllm_omni.diffusion.offloader.config import (
     resolve_offload,
     resolve_offload_strategy,
 )
+from vllm_omni.diffusion.offloader.layerwise_backend import layerwise_offload_block
 from vllm_omni.diffusion.offloader.sequential_backend import sequential_offload_component
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -568,10 +569,11 @@ def _project_text_layer_kv(
     build from materializing every layer's K/V at once.
     """
     for block in blocks:
-        cross_attention = block.cross_attn
-        shape = (cross_attention.num_local_heads, cross_attention.head_dim)
-        key = cross_attention.norm_k(cross_attention.k(projected_text)).unflatten(2, shape)
-        value = cross_attention.v(projected_text).unflatten(2, shape)
+        with layerwise_offload_block(block):
+            cross_attention = block.cross_attn
+            shape = (cross_attention.num_local_heads, cross_attention.head_dim)
+            key = cross_attention.norm_k(cross_attention.k(projected_text)).unflatten(2, shape)
+            value = cross_attention.v(projected_text).unflatten(2, shape)
         yield key, value
 
 
