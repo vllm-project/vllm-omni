@@ -1526,6 +1526,27 @@ def test_magi2_preview_invalid_seconds_remains_async(test_client, preview_engine
     assert engine.captured_sampling_params_list is None
 
 
+@pytest.mark.parametrize(
+    "runtime,stage,final",
+    [
+        ("WanPipeline", "Magi2Pipeline", True),
+        (None, "Kandinsky6TI2VAPipeline", True),
+        (None, "Magi2Pipeline", False),
+    ],
+)
+def test_fixed_stage_defaults_are_scoped(test_client, runtime, stage, final):
+    handler = test_client.app.state.openai_serving_video
+    engine = handler._engine_client
+    engine.model_class_name = runtime
+    engine.stage_configs[0].model_arch = stage
+    engine.stage_configs[0].final_output = final
+    handler.set_stage_configs_if_missing(engine.stage_configs)
+    request = VideoGenerationRequest(prompt="A fox", seconds="3")
+    queued = handler.resolve_video_params(request)
+    assert (queued.num_frames, queued.fps) == (72, 24)
+    assert handler._resolve_video_generation_defaults(request) is None
+
+
 def test_queued_video_skips_nonfixed_defaults(test_client, mocker: MockerFixture, monkeypatch):
     from vllm_omni.model_extras import registry
 
