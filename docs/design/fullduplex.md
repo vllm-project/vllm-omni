@@ -2012,6 +2012,26 @@ aware, so a locally full frontend can return `resource_exhausted` with
 `retryable: true` even when another has room. Clients reconnect with backoff;
 an established session never moves to another frontend.
 
+With `--duplex-capacity-routing`, the API process accepting a Realtime
+WebSocket waits for the initial settings before choosing an owner. It samples
+local capacity directly and asks peers over private Unix sockets. It caches
+reports briefly and subtracts its own pending opens when ranking owners.
+The owner's session manager and replica placement decide admission. The
+ingress tries other owners after an explicit capacity refusal, including
+owners whose report was full. If a frontend is full while a session is closing,
+a routed open gets an immediate refusal so it can try another owner. The
+closing session holds its slot until stage cleanup finishes. If the open reply
+never arrives, the ingress returns a retryable timeout and stops the
+attempt. The owner closes any session it opened. Trying another owner
+could create a duplicate session.
+
+On equal capacity, the accepting worker prefers itself. It runs the local
+handler directly on the client WebSocket. Only sessions owned by another
+worker relay frames over a private Unix socket. The owner inherits the
+client's trace. The client receives the owner's close code and reason.
+A close frame without a code maps to 1000. Losing the owner connection
+without a close frame after admission maps to 1011.
+
 When enabled, warmup runs against the local engine and owned groups rather than
 connecting through the public listener. PersonaPlex keeps its opt-in behavior:
 `duplex_session.warmup_frames` must be positive. Each frontend keeps its own
@@ -3310,12 +3330,15 @@ the next response.
 When the answer commits, including on playback acknowledgement, the Session
 attaches the calls and results to that answer's source. The snapshot keeps
 the original message indices and client-visible `session.history` unchanged.
-Qwen orders pairs by their prompt positions, keeping delivery order for
-ties. It replays them as `assistant.tool_calls` and `role=tool` after their
-originating messages within the turn. A result from an earlier turn stays
-with the answer that consumed it. When results trigger separate answers,
-each new batch follows the previously committed results, even if it came
-from an earlier question. Playback and compression preserve that order.
+Qwen replays pairs as `assistant.tool_calls` and `role=tool` after their
+originating messages within the turn. At each prompt position, responses
+appear in order of their first result. Calls of one response share one
+assistant message, followed by their results in delivery order, even if
+another response delivered a result in between. A result from an
+earlier turn stays with the answer that consumed it. When results
+trigger separate answers, each new batch follows the previously
+committed results, even if it came from an earlier question. Playback
+and compression preserve that order.
 Deleting the answer or originating item removes the corresponding steps
 and invalidates affected summaries.
 
