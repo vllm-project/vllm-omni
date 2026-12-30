@@ -15,10 +15,9 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 import pytest
 
 from tests.helpers.assertions import assert_wav_sample_rate
-from tests.helpers.fixtures.runtime import omni_fixture_lock
 from tests.helpers.mark import hardware_test
-from tests.helpers.runtime import OmniServerParams, iter_omni_server
-from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from tests.helpers.runtime import OmniServerParams
+from tests.helpers.stage_config import get_deploy_config_path
 
 MODEL = os.environ.get("VOXCPM2_MODEL", "openbmb/VoxCPM2")
 DEFAULT_AUDIO_SPEECH_TIMEOUT_S = 300.0
@@ -49,18 +48,6 @@ tts_server_params = [
         id="voxcpm2",
     )
 ]
-
-
-@pytest.fixture(scope="module")
-def omni_server(request: pytest.FixtureRequest, run_level: str):
-    if run_level == "core_model":
-        params = request.param
-        config = modify_stage_config(
-            params.stage_config_path,
-            updates={"stages": {0: {"default_sampling_params.max_tokens": 64}}},
-        )
-        request.param = params._replace(stage_config_path=config)
-    yield from iter_omni_server(request, run_level, omni_fixture_lock)
 
 
 @pytest.mark.slow
