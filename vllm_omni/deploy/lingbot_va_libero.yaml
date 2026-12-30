@@ -1,0 +1,41 @@
+# LingBot-VA LIBERO-10 policy: single worker, one active session per worker.
+#
+# The first OpenPI observation of a session carries the task prompt and two
+# 128x128 uint8 RGB images:
+#   observation.images.agentview_rgb, observation.images.eye_in_hand_rgb
+# Later observations carry the key frames and previous action chunk:
+#   key_frames: list of the same two-camera observation mappings
+#   state: float32 (16, 7) chunk returned by OpenPI or native (7, 4, 4)
+# Actions are returned as execution-ordered float32 (16, 7).
+# Every chunk contains all 4 frames. As in the native LIBERO loop, the client
+# skips the first 4 rows (frame 0) of the first chunk and executes 12 steps,
+# then executes all 16 rows of later chunks. Send 12 key frames after the
+# first chunk and 16 after later full chunks.
+# Only chunk 0 is parity-verified against the native reference; later chunks
+# follow this protocol but are still under diagnosis.
+
+pipeline: lingbot_va
+async_chunk: false
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    max_num_seqs: 1
+    enforce_eager: true
+    model_class_name: LingBotVAPipeline
+    model_config:
+      # OpenPI handshake advertised to robot clients. Every required key must
+      # match LingBotVAPipeline.REQUIRED_POLICY_SERVER_CONFIG.
+      policy_server_config:
+        policy: lingbot-va
+        model_id: lingbot-va-libero10
+        needs_session_id: true
+        supports_close_session: true
+        action_horizon: 16
+        action_dim: 7
+        action_space: libero_7d_delta
+        first_chunk_skip_steps: 4
+        image_resolution: [128, 128]
+        needs_wrist_camera: true
+        n_external_cameras: 1
