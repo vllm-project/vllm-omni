@@ -132,6 +132,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
     leaking MiniCPM-specific state into the generic Realtime handler.
     """
 
+    _audio_can_open_turn = False
+
     def __init__(self, encode_audio: EncodeAudio) -> None:
         self._encode_audio = encode_audio
         self._requests: dict[str, _RequestState] = {}
@@ -540,7 +542,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     or context.active_response_turn_id == output_turn_id
                 )
                 turn_has_text = text_turn_state is not None and text_turn_state.has_text
-                if not future_model_turn and not response_turn_bound and not turn_has_text:
+                audio_starts_turn = self._audio_can_open_turn and not unit_end_of_turn
+                if not future_model_turn and not response_turn_bound and not turn_has_text and not audio_starts_turn:
                     if text_turn_state is not None:
                         if tts_segment_end or unit_end_of_turn:
                             text_turn_state.pending_audio_without_text.clear()

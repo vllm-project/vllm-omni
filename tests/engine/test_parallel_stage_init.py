@@ -475,6 +475,22 @@ def test_run_stage_admission_excludes_remote_replicas(monkeypatch):
     assert captured["resolve"](remote_diff) is ADMISSION_EXEMPT
 
 
+def test_run_stage_admission_excludes_cpu_diffusion_encode_stage_only(monkeypatch):
+    runtime = _runtime(parallel_stage_init=True)
+    runtime._init_visible_devices_baseline = None
+
+    cpu_encode = _local_diffusion_replica(0, 0, "cpu", util=None)
+    cpu_encode.metadata.model_stage = "encode"
+    cpu_dit = _local_diffusion_replica(1, 0, "cpu", util=None)
+    cpu_dit.metadata.model_stage = "dit"
+    cpu_llm = _llm_replica(2, 0, "cpu")
+    captured = _capture_admission(monkeypatch, runtime, [cpu_encode, cpu_dit, cpu_llm])
+
+    assert captured["resolve"](cpu_encode) is ADMISSION_EXEMPT
+    assert captured["resolve"](cpu_dit) is None
+    assert captured["resolve"](cpu_llm) is None
+
+
 # --------------------------------------------------------------------------- #
 # B1b: admission capacity is queried in the visible-ordinal namespace
 # --------------------------------------------------------------------------- #
