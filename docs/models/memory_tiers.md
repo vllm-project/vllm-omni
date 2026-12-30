@@ -23,9 +23,9 @@ for your device before downloading weights or starting servers.
 
 ## Coverage
 
-- 50 variants of 42 models declare a minimum device memory.
-- 35 structured recipe sources were read from `recipes/models/`.
-- 171 Markdown recipes are free-form prose and are not indexed here;
+- 63 variants of 45 models declare a minimum device memory.
+- 38 structured recipe sources were read from `recipes/models/`.
+- 196 Markdown recipes are free-form prose and are not indexed here;
   they remain the source of truth for commands and qualification evidence.
 
 Run `vllm-omni doctor` to compare your machine against this index.
@@ -34,7 +34,8 @@ Regenerate with `python tools/gen_memory_tiers.py`.
 
 ## By consumer tier
 
-Each variant appears under the first tier whose memory it fits.
+Each variant at or below 24 GiB appears under the first tier whose memory it fits;
+larger variants are listed only in the full table.
 
 ### 8 GiB
 
@@ -120,14 +121,27 @@ No variant documents a minimum in this band; 3 already fit at 8 GiB or below.
 | 48 | `fishaudio/s2-pro` | default | bf16 | not declared | - | Text → Speech | <gh-file:recipes/models/fishaudio/s2-pro.yaml> |
 | 61 | `Lightricks/LTX-2.5-Diffusers` | fp8 | fp8 | cuda | h100, h200, b200, gb200, b300, gb300, dgx_spark_gb10, rtx_pro_5000, rtx_pro_6000, brand: NVIDIA | Full one-stage T2V, Full one-stage I2V, Distilled one-stage T2V, Distilled one-stage I2V, Distilled two-stage T2V, Distilled two-stage I2V, Full two-stage T2V, Full two-stage I2V | <gh-file:recipes/models/Lightricks/LTX-2.5-Diffusers.yaml> |
 | 80 | `Lightricks/LTX-2.5-Diffusers` | default | bf16 | cuda, rocm | h100, h200, b200, gb200, b300, gb300, rtx_pro_6000, mi300x, mi325x, mi355x | Full one-stage T2V, Full one-stage I2V, Distilled one-stage T2V, Distilled one-stage I2V, Distilled two-stage T2V, Distilled two-stage I2V, Full two-stage T2V, Full two-stage I2V | <gh-file:recipes/models/Lightricks/LTX-2.5-Diffusers.yaml> |
+| 80 | `Zyphra/ZONOS3-Small` | int8-1xh100 | int8 | cuda | h100 | Text → Speech, Speech → Text | <gh-file:recipes/models/Zyphra/ZONOS3-Small.yaml> |
 | 80 | `adventists-ai/Sophon-Realtime-32B-Tag` | default | fp8 | not declared | - | Speech → Speech (full duplex) | <gh-file:recipes/models/adventists-ai/Sophon-Realtime-32B-Tag.yaml> |
+| 80 | `openbmb/MiniCPM-o-5_5` | ascend_950dt | bf16 | npu | ascend_950dt | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
 | 96 | `IndexTeam/IndexTTS-2.5` | default | bf16 | not declared | - | Text → Speech | <gh-file:recipes/models/IndexTeam/IndexTTS-2.5.yaml> |
 | 100 | `IFM/FastPAN2` | default | bf16 | not declared | - | t2v, i2v | <gh-file:recipes/models/IFM/FastPAN2.yaml> |
 | 108 | `IFM/PAN2` | default | bf16 | not declared | - | t2v, i2v | <gh-file:recipes/models/IFM/PAN2.yaml> |
 | 112 | `GensPI/Vidu-S3` | pro | w4a8 | not declared | - | avatar, editing | <gh-file:recipes/models/GensPI/Vidu-S3.yaml> |
+| 128 | `openbmb/MiniCPM-o-5_5` | ascend_910b2 | bf16 | npu | ascend_910b | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
 | 152 | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | default | bf16 | not declared | - | t2v, i2v, ti2v | <gh-file:recipes/models/Wan-AI/Wan2.2-T2V-A14B-Diffusers.yaml> |
 | 153 | `MiniMaxAI/MiniMax-H3-Image` | default | bf16 | not declared | - | Text-to-image, Image-to-image | <gh-file:recipes/models/MiniMaxAI/MiniMax-H3-Image.yaml> |
 | 154 | `nvidia/Cosmos3-Super` | default | bf16 | not declared | - | t2v, i2v | <gh-file:recipes/models/nvidia/Cosmos3-Super.yaml> |
 | 154 | `nvidia/Cosmos3-Super-Image2Video` | default | bf16 | not declared | - | i2v | <gh-file:recipes/models/nvidia/Cosmos3-Super-Image2Video.yaml> |
 | 154 | `nvidia/Cosmos3-Super-Text2Image` | default | bf16 | not declared | - | Text-to-image | <gh-file:recipes/models/nvidia/Cosmos3-Super-Text2Image.yaml> |
+| 160 | `Zyphra/ZONOS3-Small` | default | bf16 | cuda | h100 | Text → Speech, Speech → Text | <gh-file:recipes/models/Zyphra/ZONOS3-Small.yaml> |
+| 160 | `openbmb/MiniCPM-o-5_5` | default | bf16 | cuda | h100, h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
+| 160 | `openbmb/MiniCPM-o-5_5` | thinker | bf16 | cuda | h100, h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
+| 160 | `openbmb/MiniCPM-o-5_5` | turn | bf16 | cuda | h100, h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
 | 202 | `MiniMaxAI/MiniMax-H3` | default | bf16 | not declared | - | T2VA - Text, FL2VA - First Frame, FL2VA - First + Last, Ref2VA - Image, Ref2VA - Image + Audio, Ref2VA - Video / Mixed | <gh-file:recipes/models/MiniMaxAI/MiniMax-H3.yaml> |
+| 240 | `openbmb/MiniCPM-o-5_5` | duplex | bf16 | cuda | h100, h200, b200, gb200, b300, gb300 | Server readiness | <gh-file:recipes/models/openbmb/MiniCPM-o-5_5.yaml> |
+| 424 | `sand-ai/MAGI-2` | nvfp4 | nvfp4 | cuda | b200, b300, rtx_pro_6000_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |
+| 670 | `sand-ai/MAGI-2` | fp8 | fp8 | cuda | h100, h200, b200, b300, rtx_pro_6000_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |
+| 685 | `sand-ai/MAGI-2` | mxfp8 | mxfp8 | cuda | h100, h200, b200, b300, rtx_pro_6000_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |
+| 1224 | `sand-ai/MAGI-2` | default | bf16 | cuda, musa, npu, rocm, xpu | b300, h100, h200, b200, gb200, gb300, rtx_pro_5000_4x, rtx_pro_6000_2x, rtx_pro_6000_4x, rtx_pro_6000_8x, mi300x, mi325x, mi350x, mi355x, intel_d_series_8x, mtt_s5000_8x, ascend_910b, ascend_950dt, ascend_950pr_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |
+| 1280 | `sand-ai/MAGI-2` | xpu_mxfp8 | mxfp8 | xpu | intel_d_series_8x | Text, First frame, Image ref, Audio ref, Video ref, Mixed refs, Edit | <gh-file:recipes/models/sand-ai/MAGI-2.yaml> |

@@ -731,6 +731,27 @@
     "source": "recipes/models/Lightricks/LTX-2.5-Diffusers.yaml"
   },
   {
+    "model_id": "Zyphra/ZONOS3-Small",
+    "provider": "Zyphra",
+    "variant": "int8-1xh100",
+    "minimum_gib": 80,
+    "precision": "int8",
+    "tasks": [
+      "Text \u2192 Speech",
+      "Speech \u2192 Text"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100"
+    ],
+    "brand": "",
+    "tuned_for": [],
+    "source": "recipes/models/Zyphra/ZONOS3-Small.yaml"
+  },
+  {
     "model_id": "adventists-ai/Sophon-Realtime-32B-Tag",
     "provider": "Adventists AI",
     "variant": "default",
@@ -745,6 +766,29 @@
     "brand": "",
     "tuned_for": [],
     "source": "recipes/models/adventists-ai/Sophon-Realtime-32B-Tag.yaml"
+  },
+  {
+    "model_id": "openbmb/MiniCPM-o-5_5",
+    "provider": "MiniCPM (OpenBMB)",
+    "variant": "ascend_950dt",
+    "minimum_gib": 80,
+    "precision": "bf16",
+    "tasks": [
+      "Server readiness"
+    ],
+    "backends": [
+      "npu"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "ascend_950dt"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu"
+    ],
+    "source": "recipes/models/openbmb/MiniCPM-o-5_5.yaml"
   },
   {
     "model_id": "IndexTeam/IndexTTS-2.5",
@@ -812,6 +856,29 @@
     "brand": "",
     "tuned_for": [],
     "source": "recipes/models/GensPI/Vidu-S3.yaml"
+  },
+  {
+    "model_id": "openbmb/MiniCPM-o-5_5",
+    "provider": "MiniCPM (OpenBMB)",
+    "variant": "ascend_910b2",
+    "minimum_gib": 128,
+    "precision": "bf16",
+    "tasks": [
+      "Server readiness"
+    ],
+    "backends": [
+      "npu"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "ascend_910b"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu"
+    ],
+    "source": "recipes/models/openbmb/MiniCPM-o-5_5.yaml"
   },
   {
     "model_id": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
@@ -902,6 +969,111 @@
     "source": "recipes/models/nvidia/Cosmos3-Super-Text2Image.yaml"
   },
   {
+    "model_id": "Zyphra/ZONOS3-Small",
+    "provider": "Zyphra",
+    "variant": "default",
+    "minimum_gib": 160,
+    "precision": "bf16",
+    "tasks": [
+      "Text \u2192 Speech",
+      "Speech \u2192 Text"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100"
+    ],
+    "brand": "",
+    "tuned_for": [],
+    "source": "recipes/models/Zyphra/ZONOS3-Small.yaml"
+  },
+  {
+    "model_id": "openbmb/MiniCPM-o-5_5",
+    "provider": "MiniCPM (OpenBMB)",
+    "variant": "default",
+    "minimum_gib": 160,
+    "precision": "bf16",
+    "tasks": [
+      "Server readiness"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100",
+      "h200",
+      "b200",
+      "gb200",
+      "b300",
+      "gb300"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu"
+    ],
+    "source": "recipes/models/openbmb/MiniCPM-o-5_5.yaml"
+  },
+  {
+    "model_id": "openbmb/MiniCPM-o-5_5",
+    "provider": "MiniCPM (OpenBMB)",
+    "variant": "thinker",
+    "minimum_gib": 160,
+    "precision": "bf16",
+    "tasks": [
+      "Server readiness"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100",
+      "h200",
+      "b200",
+      "gb200",
+      "b300",
+      "gb300"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu"
+    ],
+    "source": "recipes/models/openbmb/MiniCPM-o-5_5.yaml"
+  },
+  {
+    "model_id": "openbmb/MiniCPM-o-5_5",
+    "provider": "MiniCPM (OpenBMB)",
+    "variant": "turn",
+    "minimum_gib": 160,
+    "precision": "bf16",
+    "tasks": [
+      "Server readiness"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100",
+      "h200",
+      "b200",
+      "gb200",
+      "b300",
+      "gb300"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu"
+    ],
+    "source": "recipes/models/openbmb/MiniCPM-o-5_5.yaml"
+  },
+  {
     "model_id": "MiniMaxAI/MiniMax-H3",
     "provider": "MiniMax",
     "variant": "default",
@@ -924,5 +1096,220 @@
       "rocm"
     ],
     "source": "recipes/models/MiniMaxAI/MiniMax-H3.yaml"
+  },
+  {
+    "model_id": "openbmb/MiniCPM-o-5_5",
+    "provider": "MiniCPM (OpenBMB)",
+    "variant": "duplex",
+    "minimum_gib": 240,
+    "precision": "bf16",
+    "tasks": [
+      "Server readiness"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100",
+      "h200",
+      "b200",
+      "gb200",
+      "b300",
+      "gb300"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu"
+    ],
+    "source": "recipes/models/openbmb/MiniCPM-o-5_5.yaml"
+  },
+  {
+    "model_id": "sand-ai/MAGI-2",
+    "provider": "SandAI",
+    "variant": "nvfp4",
+    "minimum_gib": 424,
+    "precision": "nvfp4",
+    "tasks": [
+      "Text",
+      "First frame",
+      "Image ref",
+      "Audio ref",
+      "Video ref",
+      "Mixed refs",
+      "Edit"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "b200",
+      "b300",
+      "rtx_pro_6000_8x"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu",
+      "rocm",
+      "xpu"
+    ],
+    "source": "recipes/models/sand-ai/MAGI-2.yaml"
+  },
+  {
+    "model_id": "sand-ai/MAGI-2",
+    "provider": "SandAI",
+    "variant": "fp8",
+    "minimum_gib": 670,
+    "precision": "fp8",
+    "tasks": [
+      "Text",
+      "First frame",
+      "Image ref",
+      "Audio ref",
+      "Video ref",
+      "Mixed refs",
+      "Edit"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100",
+      "h200",
+      "b200",
+      "b300",
+      "rtx_pro_6000_8x"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu",
+      "rocm",
+      "xpu"
+    ],
+    "source": "recipes/models/sand-ai/MAGI-2.yaml"
+  },
+  {
+    "model_id": "sand-ai/MAGI-2",
+    "provider": "SandAI",
+    "variant": "mxfp8",
+    "minimum_gib": 685,
+    "precision": "mxfp8",
+    "tasks": [
+      "Text",
+      "First frame",
+      "Image ref",
+      "Audio ref",
+      "Video ref",
+      "Mixed refs",
+      "Edit"
+    ],
+    "backends": [
+      "cuda"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "h100",
+      "h200",
+      "b200",
+      "b300",
+      "rtx_pro_6000_8x"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu",
+      "rocm",
+      "xpu"
+    ],
+    "source": "recipes/models/sand-ai/MAGI-2.yaml"
+  },
+  {
+    "model_id": "sand-ai/MAGI-2",
+    "provider": "SandAI",
+    "variant": "default",
+    "minimum_gib": 1224,
+    "precision": "bf16",
+    "tasks": [
+      "Text",
+      "First frame",
+      "Image ref",
+      "Audio ref",
+      "Video ref",
+      "Mixed refs",
+      "Edit"
+    ],
+    "backends": [
+      "cuda",
+      "musa",
+      "npu",
+      "rocm",
+      "xpu"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "b300",
+      "h100",
+      "h200",
+      "b200",
+      "gb200",
+      "gb300",
+      "rtx_pro_5000_4x",
+      "rtx_pro_6000_2x",
+      "rtx_pro_6000_4x",
+      "rtx_pro_6000_8x",
+      "mi300x",
+      "mi325x",
+      "mi350x",
+      "mi355x",
+      "intel_d_series_8x",
+      "mtt_s5000_8x",
+      "ascend_910b",
+      "ascend_950dt",
+      "ascend_950pr_8x"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu",
+      "rocm",
+      "xpu"
+    ],
+    "source": "recipes/models/sand-ai/MAGI-2.yaml"
+  },
+  {
+    "model_id": "sand-ai/MAGI-2",
+    "provider": "SandAI",
+    "variant": "xpu_mxfp8",
+    "minimum_gib": 1280,
+    "precision": "mxfp8",
+    "tasks": [
+      "Text",
+      "First frame",
+      "Image ref",
+      "Audio ref",
+      "Video ref",
+      "Mixed refs",
+      "Edit"
+    ],
+    "backends": [
+      "xpu"
+    ],
+    "memory_kind": "dedicated",
+    "hardware": [
+      "intel_d_series_8x"
+    ],
+    "brand": "",
+    "tuned_for": [
+      "cuda",
+      "npu",
+      "rocm",
+      "xpu"
+    ],
+    "source": "recipes/models/sand-ai/MAGI-2.yaml"
   }
 ]

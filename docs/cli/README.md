@@ -91,10 +91,12 @@ Full index: docs/models/memory_tiers.md
 ```
 
 `CUDA_VISIBLE_DEVICES` and `NVIDIA_VISIBLE_DEVICES` are honoured so hidden cards
-are not recommended. Numeric entries follow `nvidia-smi`'s index order; on a
-heterogeneous multi-GPU host, prefer GPU UUIDs or set
+are not recommended. Numeric `CUDA_VISIBLE_DEVICES` entries follow `nvidia-smi`'s
+index order; on a heterogeneous multi-GPU host, prefer GPU UUIDs or set
 `CUDA_DEVICE_ORDER=PCI_BUS_ID` so `doctor` reports the card the server actually
-uses.
+uses. Numeric `NVIDIA_VISIBLE_DEVICES` values are container host IDs;
+`nvidia-smi` inside the container already lists and renumbers the exposed cards,
+so those IDs are not applied to its rows again.
 
 Memory is only the first gate. A variant is reported as a fit only when all of
 the following hold, and anything that fails a gate is reported with its reason

@@ -282,3 +282,49 @@ def test_subcommand_registers_doctor_with_a_json_flag():
 
     assert command.name == "doctor"
     assert parser.parse_args(["doctor", "--json"]).json is True
+
+
+@pytest.mark.parametrize(
+    ("device", "slug"),
+    [
+        (_device(96 * 1024, name="NVIDIA RTX PRO 5000 Blackwell"), "rtx_pro_5000_4x"),
+        (_device(96 * 1024, name="NVIDIA RTX PRO 6000 Blackwell Server Edition"), "rtx_pro_6000_4x"),
+        (_device(192 * 1024, kind="rocm", name="AMD Instinct MI350X"), "mi350x"),
+        (_device(80 * 1024, kind="npu", name="Ascend 950DT"), "ascend_950dt"),
+        (_device(128 * 1024, kind="xpu", name="Intel(R) GPU D270"), "intel_d_series_8x"),
+        (_device(128 * 1024, kind="musa", name="MTT S5000"), "mtt_s5000_8x"),
+    ],
+)
+def test_new_recipe_hardware_slugs_match_their_devices(device, slug):
+    assert slug in doctor.device_hardware_slugs(device)
+
+
+@pytest.mark.parametrize(
+    ("device", "variant"),
+    [
+        (
+            _device(80 * 1024, kind="npu", name="Ascend 950DT"),
+            {"backends": ["npu"], "hardware": ["ascend_950dt"], "brand": "Ascend"},
+        ),
+        (
+            _device(128 * 1024, kind="xpu", name="Intel(R) GPU D270"),
+            {"backends": ["xpu"], "hardware": ["intel_d_series_8x"], "brand": "Intel"},
+        ),
+        (
+            _device(128 * 1024, kind="musa", name="MTT S5000"),
+            {"backends": ["musa"], "hardware": ["mtt_s5000_8x"], "brand": "Moore Threads"},
+        ),
+    ],
+)
+def test_new_platforms_are_compatible_when_recipe_declares_them(device, variant):
+    variant = {
+        "model_id": "acme/platform-model",
+        "variant": "default",
+        "minimum_gib": 80,
+        "precision": "bf16",
+        **variant,
+    }
+
+    statuses = _statuses(device, [variant])
+
+    assert statuses[("acme/platform-model", "default")] == doctor.COMPATIBLE

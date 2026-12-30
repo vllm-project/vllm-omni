@@ -229,3 +229,44 @@ def test_the_rendered_table_exposes_backends_and_hardware(declared):
     assert "| Min memory (GiB) | Model | Variant | Precision | Backends | Requires | Tasks | Source |" in page
     assert "| `acme/declared` | cuda_only | nvfp4 | cuda | b200, gb200, brand: NVIDIA |" in page
     assert "not declared" in page
+
+
+@pytest.fixture
+def platform_slugs(tmp_path):
+    """One variant for each non-CUDA platform, plus one declaring all of them."""
+    models = tmp_path / "recipes" / "models"
+    _write_recipe(
+        models,
+        "acme",
+        "platforms",
+        {
+            "ascend": {"precision": "bf16", "vram_minimum_gb": 80, "supported_hardware": ["ascend_950dt"]},
+            "intel": {"precision": "mxfp8", "vram_minimum_gb": 1280, "supported_hardware": ["intel_d_series_8x"]},
+            "moore_threads": {"precision": "bf16", "vram_minimum_gb": 1224, "supported_hardware": ["mtt_s5000_8x"]},
+            "all_families": {
+                "precision": "bf16",
+                "vram_minimum_gb": 1280,
+                "supported_hardware": ["h100", "mi300x", "ascend_910b", "intel_d_series_8x", "mtt_s5000_8x"],
+            },
+        },
+        extra={
+            "hardware_overrides": {
+                "npu": {"extra_env": {}},
+                "intel_d_series_8x": {"extra_env": {}},
+                "mtt_s5000_8x": {"extra_env": {}},
+            }
+        },
+    )
+    return models
+
+
+def test_platform_slug_families_and_overrides_are_mapped(platform_slugs):
+    variants, _ = cli.load_variants(platform_slugs)
+    by_variant = {variant.variant: variant for variant in variants}
+
+    assert by_variant["ascend"].backends == ("npu",)
+    assert by_variant["intel"].backends == ("xpu",)
+    assert by_variant["moore_threads"].backends == ("musa",)
+    assert by_variant["all_families"].backends == ("cuda", "musa", "npu", "rocm", "xpu")
+    # Per-card tuning records what was tuned, not what the recipe supports.
+    assert by_variant["all_families"].tuned_for == ("musa", "npu", "xpu")

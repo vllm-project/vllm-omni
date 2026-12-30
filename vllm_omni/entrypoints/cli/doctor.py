@@ -43,14 +43,30 @@ _HARDWARE_HINTS: dict[str, tuple[str, ...]] = {
     "gb300": ("gb300",),
     "rtx_pro_6000_8x": ("rtx pro 6000",),
     "rtx_pro_6000": ("rtx pro 6000",),
+    "rtx_pro_6000_4x": ("rtx pro 6000",),
+    "rtx_pro_6000_2x": ("rtx pro 6000",),
     "rtx_pro_5000": ("rtx pro 5000",),
+    "rtx_pro_5000_4x": ("rtx pro 5000",),
     "dgx_spark_gb10": ("gb10",),
     "mi300x": ("mi300x",),
     "mi325x": ("mi325x",),
+    "mi350x": ("mi350x",),
     "mi355x": ("mi355x",),
+    "ascend_910b": ("910b",),
+    "ascend_950dt": ("950dt",),
+    "ascend_950pr_8x": ("950pr",),
+    "intel_d_series_8x": ("d series", "d-series", "d270"),
+    "mtt_s5000_8x": ("mtt s5000",),
 }
 
-_DEVICE_BRAND = {"cuda": "NVIDIA", "rocm": "AMD", "mps": "Apple", "npu": "Ascend", "xpu": "Intel"}
+_DEVICE_BRAND = {
+    "cuda": "NVIDIA",
+    "rocm": "AMD",
+    "mps": "Apple",
+    "npu": "Ascend",
+    "xpu": "Intel",
+    "musa": "Moore Threads",
+}
 
 # Reason codes travel through the JSON output; the text report groups by them.
 _REASON_LABELS = {

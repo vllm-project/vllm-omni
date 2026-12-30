@@ -29,7 +29,7 @@ class Device:
     """One accelerator or CPU visible to this process."""
 
     kind: str
-    """``cuda``, ``rocm``, ``mps``, ``npu``, ``xpu``, or ``cpu``."""
+    """``cuda``, ``rocm``, ``mps``, ``npu``, ``xpu``, ``musa``, or ``cpu``."""
 
     name: str
     total_mib: int | None
@@ -84,19 +84,25 @@ def _parse_mib(value: str) -> int | None:
         return None
 
 
-def _visible_gpu_tokens() -> list[str] | None:
-    """GPUs CUDA offers this process, or ``None`` when nothing is hidden.
+def _visible_gpu_filter() -> tuple[list[str] | None, bool]:
+    """Return GPU filter tokens and whether numeric tokens index nvidia-smi rows.
 
     A serving process honours ``CUDA_VISIBLE_DEVICES`` (and the container
     runtime's ``NVIDIA_VISIBLE_DEVICES``), so a card hidden from it cannot be
     used for serving and must not be recommended. CUDA treats an empty value
     and ``-1`` as "no devices".
 
-    Numeric entries are matched against ``nvidia-smi``'s index order. On a
-    heterogeneous multi-GPU host, CUDA's default ``FASTEST_FIRST`` order can
-    differ from that PCI order; use GPU UUIDs (or set
-    ``CUDA_DEVICE_ORDER=PCI_BUS_ID``) there so the reported card matches the
-    one the server uses.
+    Numeric entries in ``CUDA_VISIBLE_DEVICES`` are matched against
+    ``nvidia-smi``'s index order. On a heterogeneous multi-GPU host, CUDA's
+    default ``FASTEST_FIRST`` order can differ from that PCI order; use GPU
+    UUIDs (or set ``CUDA_DEVICE_ORDER=PCI_BUS_ID``) there so the reported card
+    matches the one the server uses.
+
+    ``NVIDIA_VISIBLE_DEVICES`` is applied by the container runtime before this
+    process starts: ``nvidia-smi`` already lists only the exposed GPUs and
+    renumbers them from zero. Its numeric entries name host devices and must
+    not be matched against those renumbered rows; its empty values and UUIDs
+    still apply.
     """
     for variable in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
         raw = os.environ.get(variable)
@@ -104,15 +110,22 @@ def _visible_gpu_tokens() -> list[str] | None:
             continue
         raw = raw.strip()
         if raw.lower() in ("all", ""):
-            return None if raw.lower() == "all" else []
+            return (None, False) if raw.lower() == "all" else ([], False)
         if raw in ("-1",) or raw.lower() in ("none", "void"):
-            return []
-        return [token.strip() for token in raw.split(",") if token.strip()]
-    return None
+            return [], False
+        tokens = [token.strip() for token in raw.split(",") if token.strip()]
+        if variable == "NVIDIA_VISIBLE_DEVICES":
+            tokens = [token for token in tokens if not token.isdigit()]
+            if not tokens:
+                return None, False
+        return tokens, variable == "CUDA_VISIBLE_DEVICES"
+    return None, False
 
 
-def _is_visible(index: int, uuid: str, tokens: list[str]) -> bool:
-    if str(index) in tokens or (uuid and uuid in tokens):
+def _is_visible(index: int, uuid: str, tokens: list[str], match_numeric_index: bool) -> bool:
+    if match_numeric_index and str(index) in tokens:
+        return True
+    if uuid and uuid in tokens:
         return True
     # Entries may be abbreviated UUIDs, so compare the shorter prefix.
     return any(
@@ -123,7 +136,7 @@ def _is_visible(index: int, uuid: str, tokens: list[str]) -> bool:
 def _from_nvidia_smi() -> list[Device]:
     """Read NVIDIA GPUs without importing torch; also covers `nvidia-smi` on WSL2."""
     output = _run("nvidia-smi", "--query-gpu=index,uuid,name,memory.total", "--format=csv,noheader,nounits")
-    tokens = _visible_gpu_tokens()
+    tokens, match_numeric_index = _visible_gpu_filter()
     devices: list[Device] = []
     for position, line in enumerate((output or "").splitlines()):
         fields = [field.strip() for field in line.split(",")]
@@ -138,7 +151,7 @@ def _from_nvidia_smi() -> list[Device]:
         if not name:
             continue
         visible_index = int(index) if index.isdigit() else position
-        if tokens is not None and not _is_visible(visible_index, uuid, tokens):
+        if tokens is not None and not _is_visible(visible_index, uuid, tokens, match_numeric_index):
             logger.debug("skipping GPU %s (%s): not visible to this process", visible_index, name)
             continue
         devices.append(Device(kind="cuda", name=name, total_mib=_parse_mib(memory)))
@@ -156,38 +169,60 @@ def _apple_memory_mib() -> int | None:
         return None
 
 
+def _torch_devices(torch_module: object, kind: str) -> list[Device]:
+    """Read devices from an optional ``torch.<kind>`` accelerator module."""
+    module = getattr(torch_module, kind, None)
+    if module is None:
+        return []
+    try:
+        if not getattr(module, "is_available", lambda: False)():
+            return []
+        count = int(module.device_count())
+    except Exception as exc:
+        logger.debug("%s probe failed: %s", kind, exc)
+        return []
+    devices: list[Device] = []
+    for index in range(count):
+        try:
+            name = str(module.get_device_name(index))
+        except Exception as exc:
+            logger.debug("%s[%s] name probe failed: %s", kind, index, exc)
+            name = f"{kind}{index}"
+        total_mib = None
+        try:
+            _, total = module.mem_get_info(index)
+            total_mib = int(total) // (1024 * 1024)
+        except Exception as exc:
+            logger.debug("%s[%s] memory probe failed: %s", kind, index, exc)
+        devices.append(Device(kind=kind, name=name, total_mib=total_mib))
+    return devices
+
+
 def _from_torch() -> list[Device]:
-    """Fall back to torch for ROCm, XPU, NPU, and MPS, which have no common CLI."""
+    """Fall back to torch for ROCm, XPU, NPU, MUSA, and MPS, which have no common CLI."""
     try:
         import torch
     except Exception as exc:  # torch is optional for the probe
         logger.debug("torch unavailable: %s", exc)
         return []
 
+    musa = _torch_devices(torch, "musa")
+    if musa:
+        return musa
+
     if torch.cuda.is_available():
         kind = "rocm" if getattr(torch.version, "hip", None) else "cuda"
-        count = (
-            torch.accelerator.device_count()
-            if hasattr(torch, "accelerator")
-            else torch.cuda.device_count()  # noqa: TID251 - fallback for PyTorch < 2.7
-        )
+        count = torch.accelerator.device_count()
         devices = []
         for index in range(count):
             properties = torch.cuda.get_device_properties(index)
             devices.append(Device(kind=kind, name=properties.name, total_mib=properties.total_memory // (1024 * 1024)))
         return devices
 
-    for kind, probe in (
-        ("npu", lambda: hasattr(torch, "npu") and torch.npu.is_available() and torch.npu.device_count()),
-        ("xpu", lambda: hasattr(torch, "xpu") and torch.xpu.is_available() and torch.xpu.device_count()),
-    ):
-        try:
-            count = int(probe() or 0)
-        except Exception as exc:
-            logger.debug("%s probe failed: %s", kind, exc)
-            continue
-        if count:
-            return [Device(kind=kind, name=f"{kind}{index}", total_mib=None) for index in range(count)]
+    for kind in ("npu", "xpu"):
+        devices = _torch_devices(torch, kind)
+        if devices:
+            return devices
 
     try:
         if torch.backends.mps.is_available():

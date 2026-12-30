@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Render the documented minimum-memory index from structured recipes.
 
 The structured recipe sources under ``recipes/models/`` already record a
@@ -53,22 +53,29 @@ MEMORY_KIND = "dedicated"
 # hardware slugs (``variants.<name>.supported_hardware``) and per-card tuning
 # (``hardware_overrides``). Both use the same slug vocabulary, which the
 # renderer in vllm-project/recipes owns; these prefixes map a slug to the
-# backend that runs it. Nothing here is inferred: a recipe that declares
+# platform that runs it. Nothing here is inferred: a recipe that declares
 # neither field documents no backend, and callers must treat it as unknown.
-_CUDA_SLUG_PREFIXES = ("h100", "h200", "b100", "b200", "b300", "gb200", "gb300", "rtx_", "dgx_")
-_ROCM_SLUG_PREFIXES = ("mi3",)
+_BACKEND_SLUG_PREFIXES = (
+    ("rocm", ("mi3",)),
+    ("npu", ("ascend_",)),
+    ("xpu", ("intel_d_series_",)),
+    ("musa", ("mtt_",)),
+    ("cuda", ("h100", "h200", "b100", "b200", "b300", "gb200", "gb300", "rtx_", "dgx_")),
+)
+_PLATFORM_SLUGS = frozenset({"cuda", "rocm", "npu", "xpu", "musa"})
 _SLUG_ALIASES = {"amd": "rocm", "nvidia": "cuda", "blackwell": "cuda"}
 
 
 def _backend_of_slug(slug: str) -> str | None:
     """Backend a documented hardware slug runs on, or ``None`` if unknown."""
     slug = slug.strip().lower()
+    if slug in _PLATFORM_SLUGS:
+        return slug
     if slug in _SLUG_ALIASES:
         return _SLUG_ALIASES[slug]
-    if slug.startswith(_ROCM_SLUG_PREFIXES):
-        return "rocm"
-    if slug.startswith(_CUDA_SLUG_PREFIXES):
-        return "cuda"
+    for backend, prefixes in _BACKEND_SLUG_PREFIXES:
+        if slug.startswith(prefixes):
+            return backend
     return None
 
 
@@ -270,7 +277,8 @@ def render(
         "",
         "## By consumer tier",
         "",
-        "Each variant appears under the first tier whose memory it fits.",
+        "Each variant at or below 24 GiB appears under the first tier whose memory it fits;",
+        "larger variants are listed only in the full table.",
         "",
         *_render_tier_section(variants),
         "## All documented minimums",
