@@ -135,7 +135,6 @@ class _Engine:
     def _chunk(self, request_id, unit, updates):
         frames = [np.zeros((16, 16, 3), dtype=np.uint8)] * len(unit.get("video_frames", [0] * 12))
         output = self._output(request_id, images=[frames])
-        # The engine counts the chunks of one request; the session's own count replaces it.
         metadata = {"stream": {"generation_chunk_index": 99, "started_event_ids": ["live-input-1"]}}
         metadata["vidu_s3"] = {"updates": updates} if updates else {}
         output._multimodal_output = {"metadata": metadata}
@@ -303,9 +302,6 @@ def editing():
         assert _start(ws, _image(1))["input"]["unit_frames"] == 4
         yield _Session(ws, engine)
         ws.portal.call(engine.render.set)
-
-
-# ---- shared messages ----
 
 
 def test_speech_renders_while_it_arrives(avatar):
@@ -510,9 +506,6 @@ def test_start_is_refused_before_generation(live_input, fields, message):
     assert not engine.openings
 
 
-# ---- Avatar conditions ----
-
-
 def test_avatar_updates_overtake_buffered_speech_and_are_reported_on_their_chunk(avatar):
     avatar.send("append", _pcm(1))
     avatar.wait_for_chunks(1)
@@ -611,7 +604,6 @@ def test_paused_avatar_stream_flushes_low_latency_fragments_before_finish(avatar
         decoded_frames = sum(1 for _ in container.decode(video=0))
     with av.open(io.BytesIO(avatar.media_bytes), format="mp4") as container:
         decoded_samples = sum(frame.samples for frame in container.decode(audio=0))
-    # 20 ms fragment duration keeps at most 1 video frame buffered while paused.
     assert decoded_frames >= 23
     assert decoded_samples >= 44_000
 
@@ -642,7 +634,6 @@ def test_concurrent_live_session_is_rejected_with_server_busy_and_cannot_hijack_
 def test_pipelined_prompt_and_cancel_preserve_wire_order_and_stop_aborts_reopened_rollout(avatar):
     avatar.send("append", _pcm(1))
     avatar.wait_for_chunks(1)
-    # Send prompt + cancel + append back-to-back without awaiting intermediate replies.
     avatar.ws.send_json(
         {"type": "session.interaction", "interaction": {"event_id": "p-fast", "event": {"prompt": "smile"}}}
     )
@@ -656,7 +647,6 @@ def test_pipelined_prompt_and_cancel_preserve_wire_order_and_stop_aborts_reopene
     assert avatar.engine.openings[-1]["prompt"] == "smile"
     assert avatar.chunks[1]["completed_event_ids"] == ["p-fast"]
 
-    # Stopping on the second rollout must abort the active rollout ID (-1), not the initial ID.
     avatar.hold_rendering()
     avatar.send("append", _pcm(3))
     avatar.ws.send_json({"type": "session.stop"})
@@ -709,9 +699,6 @@ def test_a_failed_avatar_update_is_reported_and_not_used_after_a_cancel(avatar, 
     ]
 
 
-# ---- Editing ----
-
-
 def _append_frames(session: _Session, levels) -> None:
     for level in levels:
         assert session.send("append", _image(level))["type"] == "session.input.appended"
@@ -741,7 +728,6 @@ def test_editing_conditions_switch_on_one_frame_once_they_are_ready(editing):
     editing.wait_for_chunks(4)
 
     assert _frame_levels(editing.engine)[2:] == [[20], [21, 22, 23, 24]]
-    # The second update carries the prompt of the first one, which it replaces at the model.
     assert editing.engine.controls[-1]["prepare"] == "snow"
     assert [_level(image) for image in editing.engine.controls[-1]["reference_images"]] == [7, 8]
     reported = [event_id for chunk in editing.chunks for event_id in chunk["completed_event_ids"]]
@@ -813,7 +799,6 @@ def test_editing_accepts_two_references_in_session_start_and_pipelines_on_lifecy
         session = _Session(ws, engine)
         session.hold_rendering()
         _append_frames(session, range(10, 15))
-        # While chunk 0 is still blocked on render, lifecycle start has already pipelined unit 1 (4 frames).
         deadline = 0
         while not engine.units and deadline < 40:
             ws.portal.call(asyncio.sleep, 0.005)
@@ -835,9 +820,6 @@ def test_unusable_camera_frames_are_refused(editing):
     editing.hold_rendering()
     _append_frames(editing, [1] * (MAX_BUFFERED_FRAMES + 8))
     assert "can be buffered" in editing.send("append", _image(1))["message"]
-
-
-# ---- deployments ----
 
 
 class _ODConfig:

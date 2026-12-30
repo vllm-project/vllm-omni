@@ -20,7 +20,6 @@ from vllm_omni.model_extras import get_live_input_resolver
 LIVE_INPUT_PARAM = "live_input"
 INPUT_MESSAGE_PREFIX = "session.input."
 _MAX_REFERENCE_FRAMES = 8
-# Media that a live session takes from session.input.* only.
 _START_MEDIA_PARAMS = ("image_path", "audio_path", "audio_base64", "video_path", "reference_image_paths")
 
 
@@ -62,10 +61,11 @@ async def handle_input_message(
     max_interaction_history: int = 4096,
     chunk_gate: asyncio.Lock | None = None,
 ) -> dict[str, object]:
-    """Apply one ``session.input.*`` message and return its reply; ``ValueError`` rejects it."""
+    """Apply one ``session.input.*`` message and return its reply; ``ValueError`` rejects it.
+
+    The binary frames are read before the header is validated, so a rejected message leaves none behind.
+    """
     kind = message["type"].removeprefix(INPUT_MESSAGE_PREFIX)
-    # Read the binary frames first: a rejected header must not leave them
-    # behind as the next control messages.
     num_binary = 0
     if kind == "append":
         num_binary = 1
@@ -107,7 +107,6 @@ async def handle_input_message(
             reply = live.cancel()
     elif kind == "reference":
         required_id = _required_event_id(kind, event_id)
-        # Preparing images is slow, and the messages behind them wait for it.
         live.require_room_for_update()
         references = await asyncio.to_thread(_decode_references, live, data)
         reply = live.set_references(required_id, references)

@@ -296,7 +296,6 @@ class OmniStreamingVideoOutputHandler:
                 self._active_live_sessions += 1
                 live_session_admitted = True
 
-                # Bounded by the control loop, which stops reading while too many replies wait.
                 response_queue = asyncio.Queue()
 
                 def report_failed_update(event_id: str, message: str) -> None:
@@ -776,7 +775,6 @@ class OmniStreamingVideoOutputHandler:
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
                 if live is not None and response_queue.qsize() >= _MAX_CONTROL_RESPONSE_QUEUE_SIZE:
-                    # Every live input message has a reply, so a burst waits here for the client to take them.
                     with suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(response_queue.join(), timeout=poll_timeout)
                     continue
@@ -1396,7 +1394,6 @@ class OmniStreamingVideoOutputHandler:
                         if stop_event.is_set() or not live.is_active_rollout(rollout):
                             continue
                         result_metadata = result.multimodal_output["metadata"]
-                        # Releases the next unit before this chunk is encoded: the engine renders it meanwhile.
                         result_metadata["stream"] = {
                             **result_metadata.get("stream", {}),
                             **live.on_chunk(result_metadata),
@@ -1724,7 +1721,6 @@ class OmniStreamingVideoOutputHandler:
                     async for output in rollout_outputs:
                         yield (output, rollout)
                 if not rollout.ended.is_set():
-                    # The session was stopped, or the engine request was aborted from outside.
                     return
         finally:
             stopped.cancel()
@@ -1756,7 +1752,6 @@ class OmniStreamingVideoOutputHandler:
                 output = next_output.result()
                 if output is not None and output.error:
                     raise RuntimeError(str(output.error))
-                # A live rollout has no last chunk: only an aborted request finishes.
                 if output is None or output.finished:
                     break
                 if sender is None:

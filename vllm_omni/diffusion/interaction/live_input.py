@@ -23,7 +23,6 @@ from PIL import Image
 
 from vllm_omni.inputs.data import OmniInteractionEvent, OmniInteractionPrompt
 
-# One unit renders while the next one waits at the engine, so chunks follow without a gap.
 MAX_UNITS_IN_FLIGHT = 2
 MAX_PENDING_UPDATES = 64
 
@@ -87,8 +86,6 @@ class LiveInput(ABC):
         self._units_rendered = 0
         self._finishing = False
 
-    # ---- what a model defines ----
-
     @abstractmethod
     def start_metadata(self) -> dict[str, object]:
         """The media format, as announced in ``video.start``."""
@@ -130,8 +127,6 @@ class LiveInput(ABC):
     def fit_references(self, images: list[Image.Image]) -> list[Image.Image]:
         """Fit decoded reference images to the output. Slow, so the endpoint runs it off the event loop."""
         return images
-
-    # ---- client messages ----
 
     def open_with(self, references: tuple[bytes, ...]) -> None:
         """Use the images of ``session.start``."""
@@ -175,7 +170,6 @@ class LiveInput(ABC):
         if self._rollout is not None:
             self._rollout.ended.set()
             self._rollout = None
-        # The next rollout opens with these updates, on a new history.
         self._settle({PROMPT, REFERENCE, RESET}, self._revision)
         self._units_submitted = self._units_rendered
         self._advance()
@@ -202,8 +196,6 @@ class LiveInput(ABC):
         self._finishing = True
         self._advance()
         return {"type": "session.input.finish.queued", **self._buffered_metadata("buffered")}
-
-    # ---- engine side ----
 
     async def next_rollout(self) -> LiveRollout | None:
         """Wait until a rollout can open and return it, or ``None`` when the session has finished."""
@@ -240,8 +232,6 @@ class LiveInput(ABC):
             "completed_event_ids": list(event_ids),
             "coalesced_event_ids": coalesced,
         }
-
-    # ---- shared bookkeeping ----
 
     def _require_open_input(self) -> None:
         if self._finishing:
@@ -285,7 +275,6 @@ class LiveInput(ABC):
         self.require_room_for_update()
         self._wanted = conditions
         if self._rollout is None:
-            # Nothing runs yet: the rollout opens with the update.
             self._record_settled(kind, event_id)
         else:
             self._revision += 1

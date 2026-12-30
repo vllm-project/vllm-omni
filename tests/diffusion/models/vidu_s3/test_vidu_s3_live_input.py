@@ -200,7 +200,6 @@ def test_avatar_session_updates_resets_cancels_and_finishes(tmp_path, monkeypatc
     assert all(chunk["num_audio_samples"] == chunk["num_frames"] * 2_000 for chunk in client.chunks)
     assert len(client.chunks) == cancelled["next_chunk_index"] + 2
     assert len(engine.requests) == 2
-    # The reopened rollout keeps the updated prompt, three words long, and speaks the new speech only.
     assert calls[-3].mode == "prefill" and calls[-3].prompt.size(1) == 3
     levels = [round(float(audio[-1]) * 32768) for audio in engine.audio[-2:]]
     assert levels == [5, 0] and round(float(engine.audio[-1][0]) * 32768) == 6
@@ -221,7 +220,6 @@ def test_editing_session_updates_resets_cancels_and_finishes(tmp_path, monkeypat
         client.wait_for_chunks(2)
         client.prompt("p1", "heavy snow falls")
         client.send("reference", _png(200), _png(210), event_id="r1", images=2)
-        # The camera goes on while the update is prepared.
         while not any("r1" in chunk["completed_event_ids"] for chunk in client.chunks):
             camera(client, 1)
         switched = client.wait_for_event("r1")

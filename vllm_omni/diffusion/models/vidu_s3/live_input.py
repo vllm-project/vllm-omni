@@ -41,7 +41,6 @@ class ViduS3LiveInput(LiveInput):
     modality = UNIT_KEY
     fps = VIDEO_FPS
 
-    # Which kinds of update each outcome of the model answers.
     outcomes: ClassVar[Mapping[str, frozenset[str]]]
 
     def on_control_output(self, custom_output: Mapping[str, object]) -> bool:
@@ -172,10 +171,8 @@ class ViduS3EditingInput(ViduS3LiveInput):
         self._frame_bytes = 0
         self._frame_size: tuple[int, int] | None = None
         self._pad_tail = False
-        # Why the next unit opens a history, as the flags the model reads.
         self._head: dict[str, int] = {}
         self._preparing: int | None = None
-        # The references of the running history, and the ones being prepared.
         self._active_references: tuple[bytes, ...] = ()
         self._prepared_references: tuple[bytes, ...] = ()
 
@@ -195,7 +192,6 @@ class ViduS3EditingInput(ViduS3LiveInput):
                 "wait for output and retry"
             )
         size = (await asyncio.to_thread(decode_image, data)).size
-        # The output is one video track, so its canvas cannot change.
         if self._frame_size is not None and size != self._frame_size:
             raise ValueError(f"camera frames must keep the size of the first one, {self._frame_size}; got {size}")
         self._frame_size = size
@@ -211,7 +207,6 @@ class ViduS3EditingInput(ViduS3LiveInput):
         self._frame_bytes = 0
 
     def _end_utterance(self) -> None:
-        # Padded when the unit is cut: a reset or a switch before that changes its size.
         self._pad_tail = True
 
     def _cut_frames(self, count: int) -> list[bytes] | None:
@@ -246,7 +241,6 @@ class ViduS3EditingInput(ViduS3LiveInput):
         if update.kind == RESET:
             self._head["reset_kv"] = revision
             return
-        # The model prepares one update at a time, so this one also carries what the replaced one changed.
         self._head.pop("switch_revision", None)
         self._preparing = revision
         self._prepared_references = update.conditions.references
