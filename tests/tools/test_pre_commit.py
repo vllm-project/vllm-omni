@@ -523,6 +523,16 @@ def _run_graph_capture_check(
             "with pause_gc_during_capture():\n    def record():\n        with torch.cuda.graph(g): pass\nrecord()",
             1,
         ),
+        (
+            "vllm_omni/worker/new_graph.py",
+            "with pause_gc_during_capture():\n    def record():\n        with torch.cuda.graph(g): pass\n    record()",
+            1,
+        ),
+        (
+            "vllm_omni/worker/new_graph.py",
+            "def record():\n    with pause_gc_during_capture(), torch.cuda.graph(g): pass\nrecord()",
+            0,
+        ),
         ("vllm_omni/worker/new_graph.py", "with torch.cuda.graph(g), pause_gc_during_capture(): pass", 1),
         ("vllm_omni/worker/new_graph.py", "with pause_gc_during_capture(): pass\ng.capture_begin()", 1),
         ("vllm_omni/worker/new_graph.py", "# torch.cuda.graph(g)\ntext = 'torch.cuda.graph(g)'", 0),
