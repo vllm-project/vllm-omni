@@ -705,3 +705,72 @@ def test_fp8_routed_kernels_accept_narrow_uint8_and_int8_ids():
         out = routed_experts(x, probs, idx, w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
         ref = routed_experts(x, probs, idx.to(torch.int64), w_gu, w_dn, w_gate_up_scale=gu_s, w_down_scale=dn_s)
         torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+def _video_projection_case(video_rows: int):
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        config = modeling_module.Magi2Config(text_in_channels=8)
+        layer = modeling_module.Magi2PreAdapter(config).cuda().eval()
+    mid = video_rows // 2
+    modality = torch.tensor([1] + [0] * mid + [2, 1] + [0] * (video_rows - mid) + [2], device="cuda")
+    ctx = modeling_module.ForwardContext(modality, len(modality), [len(modality)], video_rows=video_rows)
+    return layer, (_fp32(len(modality), 64), _bf16(2, 8), ctx)
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@pytest.mark.parametrize("video_rows", [0, 255, 256, 257, 258, 512, 513, 514])
+@torch.inference_mode()
+def test_pre_adapter_chunks_only_video_and_preserves_bits(monkeypatch, video_rows):
+    layer, inputs = _video_projection_case(video_rows)
+    monkeypatch.setattr(modeling_module, "_PRE_ADAPTER_VIDEO_ROWS", 256)
+    calls = []
+    handle = layer.video_embedder.register_forward_pre_hook(lambda _, args: calls.append(len(args[0])))
+    try:
+        monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: True)
+        expected = layer(*inputs)
+        assert calls == ([video_rows] if video_rows else [])
+        calls.clear()
+        monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+        actual = layer(*inputs)
+    finally:
+        handle.remove()
+    assert sum(calls) == video_rows
+    assert len(calls) == (video_rows + 255) // 256
+    assert all(128 <= rows <= 256 for rows in calls)
+    assert actual.dtype == expected.dtype == torch.bfloat16
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@hardware_test(res=_CUDA, num_cards=1)
+@torch.inference_mode()
+def test_pre_adapter_video_projection_dispatch_and_parity(monkeypatch, mocker):
+    from vllm_omni.diffusion.models.magi2.layers.cuda import video_projection
+
+    layer, inputs = _video_projection_case(1793)
+    monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        calls = []
+        hook = layer.video_embedder.register_forward_pre_hook(lambda _, args: calls.append(len(args[0])))
+        try:
+            expected = layer(*inputs)
+        finally:
+            hook.remove()
+        assert calls == [896, 897]
+        linear = mocker.spy(layer.video_embedder, "forward")
+        actual = layer(*inputs)
+        capability = modeling_module.current_omni_platform.get_device_capability(inputs[0].get_device())
+        if capability is not None and (capability.major, capability.minor) == (8, 0):
+            linear.assert_not_called()
+        else:
+            assert linear.call_count == 2
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        torch.set_float32_matmul_precision("high")
+        x, _, ctx = inputs
+        assert not video_projection.try_project_video(x, ctx.perm[:1793], layer.video_embedder, actual[:1793])
+    finally:
+        torch.set_float32_matmul_precision(previous)

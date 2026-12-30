@@ -1468,6 +1468,21 @@ class Magi2FourierRope(nn.Module):
         return torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1)
 
 
+_PRE_ADAPTER_VIDEO_ROWS = 1792
+
+
+def _video_projection_chunk_sizes(rows: int) -> list[int]:
+    """Balance the last two chunks to avoid a one- or two-row GEMM with different FP32 rounding."""
+    if rows <= _PRE_ADAPTER_VIDEO_ROWS:
+        return [rows]
+    full, tail = divmod(rows, _PRE_ADAPTER_VIDEO_ROWS)
+    sizes = [_PRE_ADAPTER_VIDEO_ROWS] * full
+    if tail:
+        pair = _PRE_ADAPTER_VIDEO_ROWS + tail
+        sizes[-1:] = [pair // 2, pair - pair // 2]
+    return sizes
+
+
 class Magi2PreAdapter(nn.Module):
     """Embeds every row by its modality into the ``num_streams * hidden`` wide residual (fp32 projections)."""
 
@@ -1488,7 +1503,17 @@ class Magi2PreAdapter(nn.Module):
         if ctx.sizes[TEXT]:
             outputs[TEXT].copy_(self.text_embedder(text.float()))
         for kind, linear in ((AUDIO, self.audio_embedder), (VIDEO, self.video_embedder)):
-            if ctx.sizes[kind]:
+            rows = ctx.sizes[kind]
+            if kind == VIDEO and rows > _PRE_ADAPTER_VIDEO_ROWS and _optimized_kernels_enabled(x):
+                if HAS_TRITON:
+                    from .layers.cuda.video_projection import try_project_video
+
+                    if try_project_video(x, indices[kind], linear, outputs[kind]):
+                        continue
+                sizes = _video_projection_chunk_sizes(rows)
+                for index, dst in zip(indices[kind].split(sizes), outputs[kind].split(sizes), strict=True):
+                    dst.copy_(linear(x[index, : linear.in_features].float()))
+            elif rows:
                 outputs[kind].copy_(linear(x[indices[kind], : linear.in_features].float()))
         return out
 
