@@ -421,7 +421,7 @@ class LingBotSelfAttention(nn.Module):
             or qkv.weight_scale.dtype != torch.float32
             or getattr(qkv, "input_scale", None) is not None
             or type(method).__name__ != "Fp8PerTensorOnlineLinearMethod"
-            or type(kernel).__name__ != "CutlassFP8ScaledMMLinearKernel"
+            or type(kernel).__name__ != "CutlassFp8LinearKernel"
             or getattr(qkv, "requires_unquantized_input", False)
             or envs.VLLM_BATCH_INVARIANT
         ):
@@ -1530,6 +1530,33 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             timestep_projection = timestep_projection.unflatten(2, (6, self.dim))
         return timestep_embedding, timestep_projection
 
+    def _project_head(
+        self,
+        hidden_states: torch.Tensor,
+        timestep_embedding: torch.Tensor,
+        *,
+        sp_size: int,
+        tokens_per_frame: int,
+        global_tokens: int,
+    ) -> torch.Tensor:
+        """Use the full SP1 projection on Ascend, where projecting shorter shards can change FP32 results."""
+        batch_size = hidden_states.shape[0]
+        if sp_size > 1 and hidden_states.device.type == "npu":
+            hidden_states = self.sp_output_gather(hidden_states)
+            if hidden_states.shape != (batch_size, global_tokens, self.dim):
+                raise RuntimeError(
+                    "LingBot SP output hook did not gather the full token sequence before the head; "
+                    f"expected {global_tokens} tokens of width {self.dim}, got {tuple(hidden_states.shape)}."
+                )
+            return self.head(hidden_states, timestep_embedding, tokens_per_frame=None, token_offset=0)
+        hidden_states = self.head(
+            hidden_states,
+            timestep_embedding,
+            tokens_per_frame=tokens_per_frame if sp_size > 1 else None,
+            token_offset=get_sp_group().ulysses_rank * (global_tokens // sp_size) if sp_size > 1 else 0,
+        )
+        return self.sp_output_gather(hidden_states)
+
     def _unpatchify(
         self,
         hidden_states: torch.Tensor,
@@ -1788,14 +1815,13 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             )
             cache.cross_attention[index] = cross_cache
 
-        # Phase 4: project local tokens before gathering the much narrower flow values.
-        hidden_states = self.head(
+        hidden_states = self._project_head(
             hidden_states,
             timestep_embedding,
-            tokens_per_frame=tokens_per_frame if sp_size > 1 else None,
-            token_offset=get_sp_group().ulysses_rank * (global_tokens // sp_size) if sp_size > 1 else 0,
+            sp_size=sp_size,
+            tokens_per_frame=tokens_per_frame,
+            global_tokens=global_tokens,
         )
-        hidden_states = self.sp_output_gather(hidden_states)
         projected_dim = self.config.out_channels * math.prod(self.config.patch_size)
         if sp_size > 1 and hidden_states.shape != (batch_size, global_tokens, projected_dim):
             raise RuntimeError("LingBot SP output hook did not gather the full projected token sequence.")
@@ -1812,15 +1838,16 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
 
         params = dict(self.named_parameters())
         loaded: set[str] = set()
-        qkv_mapping = (("q", "q"), ("k", "k"), ("v", "v"))
+        projections = self.packed_modules_mapping["qkv"]
+        loaded_shards: dict[str, set[str]] = {}
         for checkpoint_name, loaded_weight in weights:
             name = checkpoint_name
             shard_id = None
-            for projection_name, projection_shard in qkv_mapping:
-                marker = f".self_attn.{projection_name}."
+            for projection in projections:
+                marker = f".self_attn.{projection}."
                 if marker in name:
                     name = name.replace(marker, ".self_attn.qkv.")
-                    shard_id = projection_shard
+                    shard_id = projection
                     break
             if name not in params:
                 raise KeyError(f"Unexpected LingBot model weight name: {checkpoint_name}")
@@ -1836,12 +1863,11 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 if weight_loader is default_weight_loader:
                     raise RuntimeError(f"Fused LingBot QKV parameter {name} has no stacked weight loader.")
                 weight_loader(param, loaded_weight, shard_id)
-            # DiffusersPipelineLoader compares this return value with the
-            # model parameter namespace.  Packed Q/K/V checkpoint tensors
-            # therefore need to report both their source names and the fused
-            # model parameter they populated, matching Wan's loader contract.
+                shards = loaded_shards.setdefault(name, set())
+                shards.add(shard_id)
+                if len(shards) == len(projections):
+                    loaded.add(name)
             loaded.add(checkpoint_name)
-            loaded.add(name)
         # Match the native FP32 autocast islands without repeatedly materializing
         # the large time-projection weight on every probe. Loading first retains
         # exactly the checkpoint values selected by the stage's BF16 contract.

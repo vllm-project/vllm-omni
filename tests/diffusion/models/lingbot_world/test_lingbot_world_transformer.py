@@ -662,19 +662,38 @@ def test_load_weights_uses_parameter_loaders_and_rejects_unknown_model_keys() ->
     for name, param in model.named_parameters():
         torch.testing.assert_close(param, expected_parameters[name])
 
-    first_name = next(iter(checkpoint_weights))
-    partial = _tiny_model(module, num_layers=1)
-    partial_loaded = partial.load_weights([(first_name, checkpoint_weights[first_name])])
-    expected_partial = {first_name}
-    for projection in ("q", "k", "v"):
-        marker = f".self_attn.{projection}."
-        if marker in first_name:
-            expected_partial.add(first_name.replace(marker, ".self_attn.qkv."))
-            break
-    assert partial_loaded == expected_partial
-
     with pytest.raises(KeyError, match="unexpected_model.weight"):
         model.load_weights([("unexpected_model.weight", torch.ones(1))])
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("projection", ["q", "k", "v"])
+@pytest.mark.parametrize("suffix", ["weight", "bias"])
+def test_load_weights_reports_only_complete_qkv_parameters(projection: str, suffix: str) -> None:
+    model = _tiny_model(attention_tests._load_module(), num_layers=2)
+    checkpoint, _ = _checkpoint_weights_for_model(model)
+    del checkpoint[f"blocks.0.self_attn.{projection}.{suffix}"]
+    repeated = "q" if projection != "q" else "v"
+    name = f"blocks.0.self_attn.{repeated}.{suffix}"
+    loaded = model.load_weights([*checkpoint.items(), (name, checkpoint[name])])
+
+    assert set(checkpoint) <= loaded
+    assert set(dict(model.named_parameters())) - loaded == {f"blocks.0.self_attn.qkv.{suffix}"}
+
+
+@pytest.mark.cpu
+def test_load_weights_accepts_packed_qkv_and_partial_projection_updates() -> None:
+    model = _tiny_model(attention_tests._load_module(), num_layers=1)
+    packed = model.blocks[0].self_attn.qkv.weight
+    packed_name = "blocks.0.self_attn.qkv.weight"
+    key_name = "blocks.0.self_attn.k.weight"
+    original = torch.ones_like(packed)
+    assert model.load_weights([(packed_name, original)]) == {packed_name}
+
+    q, k, v = original.chunk(3)
+    update = torch.full_like(k, 2)
+    assert model.load_weights([(key_name, update)]) == {key_name}
+    torch.testing.assert_close(packed, torch.cat((q, update, v)))
 
 
 @pytest.mark.cpu

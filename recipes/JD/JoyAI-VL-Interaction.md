@@ -180,6 +180,12 @@ The session ledger admits that result once; a duplicate, unknown or cancelled
 enter the conversation history — it becomes a `[Delegated Results]` block in later
 JoyAI prompts, so the model can answer it in a following observation.
 
+The block holds about 4000 characters, filled from the newest result. A result that
+does not fit is cut at its end. If the cut would leave fewer than 100 characters of
+its answer, or less than a tenth of it, the result is left out and stays pending for
+a later observation. Keep answers short: text past 2000 characters is dropped, and
+the rest of a cut answer is not shown in a later block.
+
 Two behaviours to plan for in a client:
 
 - A delegating observation publishes **two** terminal responses: the synthesised

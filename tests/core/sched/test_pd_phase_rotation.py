@@ -34,7 +34,7 @@ def _mock_rotation_scheduler(*, enabled: bool = True, decode_next: bool = True):
     return s
 
 
-def _rotation_scheduler(enabled=True, **model_overrides):
+def _rotation_scheduler(enabled=True, max_num_seqs=2, **model_overrides):
     model = {
         "model_arch": "MiniCPMO45OmniForConditionalGeneration",
         "model_stage": "llm",
@@ -44,6 +44,7 @@ def _rotation_scheduler(enabled=True, **model_overrides):
     return _real_scheduler(
         mode="allow",
         num_blocks=8,
+        max_num_seqs=max_num_seqs,
         model_overrides={**model, **model_overrides},
         additional_config={} if enabled is None else {"minicpmo_duplex_split_prefill_decode": enabled},
     )
@@ -103,6 +104,13 @@ def _make_book(seen: list[list[str]], *, include_waiting: bool = True):
     "enabled,model_overrides,expected_enabled,expect_warning",
     [
         pytest.param(True, {}, True, False, id="duplex-thinker"),
+        pytest.param(
+            True, {"model_arch": "MiniCPMO55OmniForConditionalGeneration"}, True, False, id="duplex-thinker-55"
+        ),
+        pytest.param(True, {"supports_local_pd_rotation": False}, False, True, id="pipeline-opt-out"),
+        pytest.param(
+            True, {"model_arch": "OtherModel", "supports_local_pd_rotation": True}, True, False, id="pipeline-opt-in"
+        ),
         pytest.param(None, {}, False, False, id="omitted"),
         pytest.param(False, {}, False, False, id="disabled"),
         pytest.param(True, {"session_mode": "turn"}, False, True, id="turn"),
@@ -378,3 +386,30 @@ def test_split_prefill_decode_accounts_for_pad_spec_decode_on_one_token_resume()
     pool.free_blocks(held)
     assert pool.get_num_free_blocks() == 2
     assert s.schedule().num_scheduled_tokens == {"resumed": 8}
+
+
+def test_prefill_admission_limit_keeps_live_streams_and_restores_capacity():
+    s = _rotation_scheduler(max_num_seqs=8, model_arch="MiniCPMO55OmniForConditionalGeneration")
+    s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = 1
+    s._pd_rotator = LocalPDRotator.from_vllm_config(s.vllm_config)
+    capacity = s.max_num_active_reqs
+    s.add_request(_duplex_request("one"))
+    s.add_request(_duplex_request("two"))
+    s.num_waiting_for_streaming_input = 2
+    with pytest.raises(RuntimeError, match="injected"):
+        with s._pd_rotator.step(s, False):
+            assert s.max_num_active_reqs == 3
+            raise RuntimeError("injected")
+    assert s.max_num_active_reqs == capacity
+    first = s.schedule()
+    assert list(first.num_scheduled_tokens) == ["one"]
+    assert s.max_num_active_reqs == capacity
+    assert [r.request_id for r in s.waiting] == ["two"]
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_prefill_admission_limit_must_be_positive(limit):
+    s = _rotation_scheduler()
+    s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = limit
+    with pytest.raises(ValueError, match="positive integer"):
+        LocalPDRotator.from_vllm_config(s.vllm_config)

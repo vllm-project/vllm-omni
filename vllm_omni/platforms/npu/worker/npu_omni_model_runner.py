@@ -335,20 +335,55 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         # FA3 registers capture sizes in its metadata builder and refreshes tiling
         # before replay. Other backends may bind update tasks by token count alone.
         # Inspect the selected backend without importing the optional FA3 package.
-        backends = {group.backend.full_cls_name() for groups in self.attn_groups for group in groups}
+        groups = [group for layer_groups in self.attn_groups for group in layer_groups]
+        backends = {group.backend.full_cls_name() for group in groups}
         if backends != {("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")}:
             return
 
-        try:
-            from vllm_ascend.worker.v2.aclgraph_utils import collect_sorted_captured_token_sizes
-        except ImportError:
-            # Newer vllm-ascend removed the host-side capture sizes. Keep its native plan.
+        manager = self.cudagraph_manager
+        if manager is None:
             return
 
-        manager = self.cudagraph_manager
-        if manager is None or not add_ngram_single_token_graphs(manager):
+        try:
+            from vllm_ascend.worker.v2 import aclgraph_utils
+        except ImportError:
             return
-        manager.capture_sizes = collect_sorted_captured_token_sizes(manager._capture_descs)
+
+        collect_sizes = None
+        if hasattr(aclgraph_utils, "collect_sorted_captured_token_sizes"):
+            collect_sizes = aclgraph_utils.collect_sorted_captured_token_sizes
+            if not callable(collect_sizes) or not isinstance(getattr(manager, "capture_sizes", None), list):
+                return
+        else:
+            # Both generations have _updatable_graph_replay. Only the per-graph
+            # task path removed the host size list and the legacy relay (#23671).
+            manager_cls = getattr(aclgraph_utils, "ModelAclGraphManager", None)
+            if (
+                not isinstance(manager_cls, type)
+                or not isinstance(manager, manager_cls)
+                or hasattr(manager, "capture_sizes")
+                or hasattr(manager, "_graph_relay")
+                or not isinstance(getattr(manager, "graphs", None), dict)
+                or not callable(getattr(manager, "_updatable_graph_replay", None))
+                or getattr(manager, "update_stream", None) is None
+            ):
+                return
+            for group in groups:
+                builders = getattr(group, "metadata_builders", None)
+                if not isinstance(builders, list) or not builders:
+                    return
+                if any(
+                    not callable(getattr(builder, "build_for_cudagraph_capture", None))
+                    or not isinstance(getattr(builder, "capture_sizes", None), set)
+                    or not isinstance(getattr(builder, "scheduler_buffers", None), dict)
+                    for builder in builders
+                ):
+                    return
+
+        if not add_ngram_single_token_graphs(manager):
+            return
+        if collect_sizes is not None:
+            manager.capture_sizes = collect_sizes(manager._capture_descs)
         logger.info("MiniCPM-o: added single-token B2/B4/B8 graphs alongside Ngram verification")
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:

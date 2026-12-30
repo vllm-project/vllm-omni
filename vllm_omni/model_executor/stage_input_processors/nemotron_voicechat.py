@@ -19,7 +19,7 @@ so the streaming producer must delta it before feeding code2wav's causal cache.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator
 from typing import Any
 
 import torch
@@ -165,29 +165,6 @@ def thinker2talker_token_only(
     return inputs
 
 
-def resolve_speaker_prefill(
-    _thinker: Any, spec: dict[str, Any], local_stages: Sequence[Any], _edge_spec: Any
-) -> dict[str, Any]:
-    """Size the first native duplex update from the resolved Talker stage."""
-    extra = spec.get("extra") or {}
-    if not extra.get("native_talker"):
-        return spec
-
-    def field(obj: Any, name: str) -> Any:
-        return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
-
-    talker = next((stage for stage in local_stages if field(stage, "stage_id") == 1), None)
-    model = field(talker, "model_config") or field(talker, "engine_args")
-    overrides = field(model, "hf_overrides") or {}
-    length = overrides.get("talker_init_len")
-    prewarm = overrides.get("async_chunk_prewarm_prompt_len")
-    if length is None or prewarm is None:
-        length = 1
-    elif int(length) <= 0 or int(prewarm) != int(length):
-        raise ValueError("Nemotron talker_init_len must be positive and match async_chunk_prewarm_prompt_len")
-    return {**spec, "extra": {**extra, "talker_init_len": length}}
-
-
 def thinker2talker_async_chunk(
     transfer_manager: Any,
     multimodal_output: Any = None,
@@ -297,15 +274,25 @@ def thinker2talker_async_chunk(
         if max_tokens is not None:
             expected_total = logical_prompt_len + int(max_tokens)
 
-    new_positions = 1
+    next_stage_prompt_len: int | None = 1
     if native_talker:
-        # A timeline of length L needs L-1 engine positions (the NeMo loop
-        # starts at t=1), so grow by new_len - previous_len against a baseline
-        # of logical_prompt_len for the first chunk. Under the duplex drip
-        # above this is exactly 1 per chunk.
-        new_positions = max(len(timeline) - max(last_len, logical_prompt_len), 1)
-        if is_duplex and last_len < 0:
-            new_positions = int(cfg.get("talker_init_len", 1))
+        if is_duplex:
+            # The duplex native talker prewarms its placeholder prompt to
+            # hf_overrides.async_chunk_prewarm_prompt_len (== talker_init_len)
+            # so the speaker-prompt prefill runs as one chunked prefill at
+            # session start. Emitting next_stage_prompt_len=1 would cause
+            # MRv2's scheduling coordinator to shrink those uncomputed
+            # placeholders to 1 before step 0, dripping the prefill one
+            # position per 80 ms frame. Leaving it unset preserves the
+            # prewarmed prompt length across coalesced chunks and multi-step
+            # chunked prefill, while legacy chunk transfer still appends one
+            # placeholder per chunk via ids.prompt=[0].
+            next_stage_prompt_len = None
+        else:
+            # A timeline of length L needs L-1 engine positions (the NeMo loop
+            # starts at t=1), so grow by new_len - previous_len against a
+            # baseline of logical_prompt_len for the first chunk.
+            next_stage_prompt_len = max(len(timeline) - max(last_len, logical_prompt_len), 1)
 
     return OmniPayloadStruct(
         ids=IdsStruct(all=timeline, prompt=[0]),
@@ -315,9 +302,10 @@ def thinker2talker_async_chunk(
             finished=torch.tensor(bool(is_finished and not is_duplex), dtype=torch.bool),
             num_processed_tokens=logical_prompt_len,
             # Vendored talker: one placeholder position per chunk (it drains
-            # all new timeline tokens model-side). Native talker: one position
-            # PER NEW TOKEN (see native_talker above).
-            next_stage_prompt_len=new_positions,
+            # all new timeline tokens model-side). Native talker: unset in
+            # duplex so MRv2 keeps the prewarmed speaker-prompt length; one
+            # position per new token otherwise.
+            next_stage_prompt_len=next_stage_prompt_len,
             codec_streaming=is_duplex,
             request_id=request_id if is_duplex else None,
             expected_total_tokens=expected_total,
