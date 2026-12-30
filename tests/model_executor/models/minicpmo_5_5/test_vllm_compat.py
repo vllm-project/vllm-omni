@@ -251,3 +251,20 @@ def test_minicpmv4_7_audio_only_mrope_and_trailing_newline_canvas() -> None:
     # Inter-frame '\n' at index 3 gets 1D text position [2, 2, 2]; trailing '\n' at index 7 is followed by text at 8.
     assert vid_pos3d[:, 0, 3].tolist() == [2, 2, 2]
     assert torch.equal(vid_pos3d[:, 0, 7] + 1, vid_pos3d[:, 0, 8])
+
+
+def test_canvas_probe_uses_cpu_under_meta_default_device() -> None:
+    import vllm.model_executor.models.minicpmv4_7 as minicpmv4_7
+
+    seen_device_types: list[str] = []
+
+    def compute_fn(*args: Any) -> Any:
+        seen_device_types.extend(arg.device.type for arg in args[:5])
+        args[1][0].item()
+        return minicpmv4_7._compute_canvas_packed(*args)
+
+    with torch.device("meta"):
+        assert compat._canvas_packed_swallows_trailing_newline(compute_fn) is False
+        assert torch.get_default_device() == torch.device("meta")
+
+    assert seen_device_types == ["cpu"] * 5
