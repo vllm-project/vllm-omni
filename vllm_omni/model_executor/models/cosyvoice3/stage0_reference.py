@@ -85,7 +85,7 @@ def _packed_mel(x, sizes, n, h, p, win, bank):
 class ReferenceEncoder:
     def __init__(self, model, campplus_path: str, *, max_num_seqs: int):
         self.s3 = model
-        self.device = torch.device("cuda", torch.accelerator.current_device_index())
+        self.device = next(self.s3.parameters()).device
         self.s3.encoder.freqs_cis = self.s3.encoder.freqs_cis.to(self.device)
         self.filter = _resample_filter().cuda()
         self.log_window = torch.hann_window(400, dtype=torch.float32).cuda()
