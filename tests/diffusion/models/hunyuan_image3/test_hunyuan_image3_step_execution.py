@@ -46,6 +46,7 @@ from vllm_omni.diffusion.models.hunyuan_image3.request_layout import HunyuanPrep
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -68,7 +69,7 @@ def _pipeline():
 def _state(request_id: str, step_index: int) -> StepRequestState:
     state = StepRequestState(
         request_id=request_id,
-        sampling=SimpleNamespace(),
+        sampling=OmniDiffusionSamplingParams(),
         prompt="prompt",
     )
     state.step_index = step_index

@@ -75,7 +75,7 @@ def pipeline() -> HeliosPipeline:
 def _make_diffusion_request_state(*, request_id: str = "req-1", fps: int | None = None) -> StepRequestState:
     state = StepRequestState(
         request_id=request_id,
-        sampling=SimpleNamespace(  # pyright: ignore[reportArgumentType]
+        sampling=OmniDiffusionSamplingParams(
             num_outputs_per_prompt=1,
             max_sequence_length=226,
             fps=fps,
@@ -307,7 +307,7 @@ class TestPromptUpdateExecution:
         """InputBatch rebuilds prompt_embeds when prompt_update_version changes."""
         state = StepRequestState(
             request_id="req-1",
-            sampling=SimpleNamespace(),  # pyright: ignore[reportArgumentType]
+            sampling=OmniDiffusionSamplingParams(),
             prompt="hello",
         )
         state.prompt_embeds = torch.zeros(1, 2, 3)
@@ -498,7 +498,7 @@ class TestPromptUpdateExecution:
         runner.od_config.step_execution = True
         runner.diffusion_kv_backend = SimpleNamespace(remove_diffusion_kv_requests=lambda *_: 0)  # pyright: ignore[reportAttributeAccessIssue]
 
-        sampling = SimpleNamespace(
+        sampling = OmniDiffusionSamplingParams(
             generator=None,
             seed=None,
             generator_device=None,

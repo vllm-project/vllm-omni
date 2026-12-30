@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -33,16 +33,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @dataclass
-class _Sampling:
-    return_trajectory_latents: bool
-    return_trajectory_decoded: bool = False
-    true_cfg_scale: float = 4.0
-    cfg_normalize: bool = False
-    image_latent: torch.Tensor | None = None
-    extra_args: dict = field(default_factory=dict)
-
-
-@dataclass
 class _ScheduleConfig:
     _denoise_schedule_extra_step: bool = False
 
@@ -57,9 +47,10 @@ class _LanguageModelOutput:
     packed_query_sequence: torch.Tensor
 
 
-def _sampling(*, trajectory: bool = False) -> _Sampling:
-    return _Sampling(
+def _sampling(*, trajectory: bool = False) -> OmniDiffusionSamplingParams:
+    return OmniDiffusionSamplingParams(
         return_trajectory_latents=trajectory,
+        true_cfg_scale=4.0,
     )
 
 
