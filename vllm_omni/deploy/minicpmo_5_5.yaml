@@ -274,7 +274,7 @@ modes:
         env:
           CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: '50'
 
-  thinker:
+  thinker: &thinker_only
     session_mode: duplex
     pipeline: minicpmo_5_5_thinker_only
     cuda_mps: false
@@ -283,7 +283,8 @@ modes:
     collect_stats: false
     connectors: null
     stages:
-      - stage_id: 0
+      - &thinker_only_stage
+        stage_id: 0
         max_num_seqs: ${duplex_session.max_sessions}
         max_model_len: 98304
         enable_flashinfer_autotune: false
@@ -303,3 +304,19 @@ modes:
           image: 1
           audio: 1
         default_sampling_params: *duplex_sampling
+
+  thinker_tp1:
+    <<: *thinker_only
+    stages:
+      - <<: *thinker_only_stage
+        devices: "0"
+        tensor_parallel_size: 1
+        max_model_len: 32768
+        enforce_eager: false
+        hf_overrides:
+          duplex_audio_encoder_cuda_graph: false
+        compilation_config:
+          mode: 0
+          custom_ops: [all]
+          cudagraph_mode: FULL_DECODE_ONLY
+          decode_cudagraph_capture_request_sizes: [1]

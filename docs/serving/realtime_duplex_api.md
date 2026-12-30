@@ -585,6 +585,22 @@ To reduce startup memory, set `tts_warmup_variable_chunks: false`.
 To disable graph capture entirely for the vocoder, set
 `tts_causal_cuda_graphs: false`. This also disables FP16 HiFT and graph warmup.
 
+For text and tool calls on a single 96 GB NVIDIA RTX PRO 6000, use the
+BF16 Thinker with a 32,768-token context. Set `MODEL_PATH` to the local
+MiniCPM-o 5.5 checkpoint and use a [compatible vLLM build](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-H100.md).
+
+```bash
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker_tp1 \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800
+```
+
+This profile captures a CUDA graph for single-request decode. Prefill and
+audio encoding stay eager. It retains eight session slots, but only a single
+active session was tested. For a custom YAML, set `cudagraph_mode` to
+`FULL_DECODE_ONLY` explicitly. Setting `enforce_eager: false` alone can
+select a graph mode that the duplex Thinker rejects.
+
 For the previous eight-session, text-only TP2 deployment, set
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker`. This runs the BF16 Thinker
 across both GPUs in eager mode. For TP2 speech, use

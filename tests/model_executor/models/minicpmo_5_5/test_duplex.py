@@ -40,7 +40,7 @@ def checkpoint_factory(monkeypatch):
     return StageConfigFactory
 
 
-@pytest.mark.parametrize("mode", ["duplex", "turn", "thinker"])
+@pytest.mark.parametrize("mode", ["duplex", "turn", "thinker", "thinker_tp1"])
 def test_default_pipeline(monkeypatch, checkpoint_factory, mode):
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
     path = get_deploy_config_path("minicpmo_5_5.yaml")
@@ -53,12 +53,28 @@ def test_default_pipeline(monkeypatch, checkpoint_factory, mode):
     assert (pipeline.duplex_plugin is not None) == (mode != "turn")
     assert deploy.cuda_mps == (mode == "turn")
     stages = merge_pipeline_deploy(pipeline, deploy)
-    if mode == "thinker":
+    if mode in ("thinker", "thinker_tp1"):
         assert deploy.session_mode == "duplex"
         assert not deploy.async_chunk and not deploy.connectors
-        assert len(stages) == 1
-        assert stages[0].yaml_engine_args["max_num_seqs"] == deploy.duplex_session.max_sessions == 8
-        assert stages[0].yaml_engine_args["tensor_parallel_size"] == 2
+        (stage,) = stages
+        args = stage.yaml_engine_args
+        assert args["max_num_seqs"] == deploy.duplex_session.max_sessions == 8
+        assert args["dtype"] == "bfloat16"
+        if mode == "thinker":
+            assert stage.yaml_runtime["devices"] == "0,1"
+            assert args["tensor_parallel_size"] == 2
+            assert args["enforce_eager"] is True
+            assert args["max_model_len"] == 98304
+        else:
+            assert stage.yaml_runtime["devices"] == "0"
+            assert args["tensor_parallel_size"] == 1
+            assert args["enforce_eager"] is False
+            assert args["max_model_len"] == 32768
+            assert args["hf_overrides"]["duplex_audio_encoder_cuda_graph"] is False
+            graphs = args["compilation_config"]
+            assert graphs["mode"] == 0
+            assert graphs["cudagraph_mode"] == "FULL_DECODE_ONLY"
+            assert graphs["decode_cudagraph_capture_request_sizes"] == [1]
         return
 
     assert deploy.session_mode == mode
