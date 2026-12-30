@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for HunyuanImage3 stage input processor."""
 
 import builtins
@@ -118,3 +118,14 @@ def test_ar2diffusion_forwards_custom_system_prompt_body():
     assert result is not None
     assert result["use_system_prompt"] == "custom"
     assert result["system_prompt"] == marker
+
+
+def test_ar2diffusion_forwards_bot_task_for_dynamic_system_prompt():
+    result = ar2diffusion(
+        [_source_output([100], text="thought")],
+        prompt=[{"prompt": "edit", "use_system_prompt": "dynamic", "bot_task": "think"}],
+    )
+
+    assert result is not None
+    assert result["use_system_prompt"] == "dynamic"
+    assert result["bot_task"] == "think"

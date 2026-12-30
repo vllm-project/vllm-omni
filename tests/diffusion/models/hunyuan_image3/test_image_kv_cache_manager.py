@@ -773,3 +773,25 @@ def test_cross_request_isolation():
     assert torch.allclose(cached_value[0, :prompt_len], v_flat[:prompt_len])
     # Stale values must not be present
     assert not torch.any(cached_key >= 999.0)
+
+
+def test_cache_prompt_kv_rejects_single_head_ar_kv():
+    """A single-head AR tensor must fail closed, never broadcast to DiT heads."""
+    mgr = _make_cache_mgr()
+    ar_len = 5
+    single_head_k = torch.full((ar_len, 1, HEAD_DIM), 7.0)
+    single_head_v = torch.full((ar_len, 1, HEAD_DIM), 7.5)
+    mgr._injected_ar_kv = [(single_head_k, single_head_v)]
+
+    q_len = 14
+    key_flat, value_flat = _make_known_kv(q_len, base=1.0)
+    key_4d = key_flat.reshape(1, q_len, NUM_KV_HEADS, HEAD_DIM)
+    value_4d = value_flat.reshape(1, q_len, NUM_KV_HEADS, HEAD_DIM)
+
+    with pytest.raises(ValueError, match="AR KV head geometry mismatch"):
+        mgr._cache_prompt_kv(
+            key_4d,
+            value_4d,
+            q_len + ar_len,
+            gen_timestep_scatter_index=_gen_timestep_index(1, 3),
+        )

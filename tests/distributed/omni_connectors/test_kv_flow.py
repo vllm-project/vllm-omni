@@ -1,5 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import json
 import struct
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,7 +15,13 @@ from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVCacheConfig,
     OmniKVTransferManager,
 )
-from vllm_omni.distributed.omni_connectors.utils.kv_utils import normalize_layer_kv
+from vllm_omni.distributed.omni_connectors.utils.kv_utils import (
+    LAYOUT_DIM2_5D,
+    LAYOUT_PAIR,
+    LAYOUT_STACKED_DIM0_HEAD_MAJOR,
+    normalize_layer_kv,
+    resolve_layer_kv_layout,
+)
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.cache]
@@ -38,6 +48,13 @@ class MockConnector:
 @pytest.fixture
 def mock_connector():
     return MockConnector()
+
+
+def test_send_stages_accept_zero_stage_id():
+    """Stage 0 is falsy; it must still form a valid send edge."""
+    cfg = OmniKVCacheConfig(from_stage=0, to_stage=1, stage_id=0)
+    manager = OmniKVTransferManager(cfg)
+    assert manager.send_stages == ("0", "1")
 
 
 @pytest.fixture
@@ -275,6 +292,40 @@ def test_manager_extraction_tuple_layout(kv_config, mock_connector, common_const
         assert data["layer_blocks"]["value_cache"][idx].shape == expected_shape
 
 
+def test_manager_extraction_dim2_4d_block_size_one(kv_config, mock_connector):
+    kv_config.strict_kv_layout = True
+    num_blocks = 6
+    num_heads = 2
+    head_dim = 4
+    block_size = 1
+    seq_len = 4
+    req_id = "req_dim2_4d_block_size_one"
+    k_cache = torch.randn(num_blocks, num_heads, head_dim)
+    v_cache = torch.randn(num_blocks, num_heads, head_dim)
+    layer_cache = torch.empty(num_blocks, num_heads, 2, head_dim)
+    layer_cache[:, :, 0] = k_cache
+    layer_cache[:, :, 1] = v_cache
+    block_ids = [1, 2, 4, 5]
+    finished_reqs = {req_id: {"block_ids": block_ids, "seq_len": seq_len}}
+
+    manager = OmniKVTransferManager(kv_config)
+    manager._connector = mock_connector
+
+    processed = manager.handle_finished_requests_kv_transfer(finished_reqs, [layer_cache], block_size, "float32")
+    assert req_id in processed
+
+    full_request_id = f"omni_stage1_to_stage2_kv_cache_{req_id}"
+    expected_key = f"stage1->stage2:{full_request_id}"
+    assert expected_key in mock_connector.store
+
+    data = _decode_stored_payload(mock_connector.store[expected_key])
+    expected_key_shape = (seq_len, num_heads, head_dim)
+    assert data["layer_blocks"]["key_cache"][0].shape == expected_key_shape
+    assert data["layer_blocks"]["value_cache"][0].shape == expected_key_shape
+    assert torch.equal(data["layer_blocks"]["key_cache"][0], k_cache[block_ids])
+    assert torch.equal(data["layer_blocks"]["value_cache"][0], v_cache[block_ids])
+
+
 def test_manager_extraction_mismatched_kv_block_counts(kv_config, mock_connector, common_constants):
     """Mismatched key/value block counts should not crash extraction."""
     block_size = common_constants["block_size"]
@@ -353,6 +404,297 @@ def test_normalize_layer_kv_unpacks_packed_layout(common_constants):
     reference = layer_kv.transpose(1, 2)
     assert torch.equal(key_blocks, reference[..., :head_dim])
     assert torch.equal(value_blocks, reference[..., head_dim:])
+
+
+@pytest.mark.parametrize("num_blocks", [2, 4])
+def test_resolve_layer_kv_layout_strict_supports_dim2_5d(common_constants, num_blocks):
+    block_size = common_constants["block_size"]
+    num_heads = common_constants["num_heads"]
+    head_dim = common_constants["head_dim"]
+    layer_kv = torch.randn(num_blocks, num_heads, 2, block_size, head_dim)
+
+    layout = resolve_layer_kv_layout(layer_kv, req_id="req-dim2", layer_idx=0, block_size=block_size)
+
+    assert layout is not None
+    key_blocks, value_blocks = layout.key_blocks, layout.value_blocks
+    assert key_blocks.shape == (num_blocks, num_heads, block_size, head_dim)
+    assert value_blocks.shape == (num_blocks, num_heads, block_size, head_dim)
+    assert torch.equal(key_blocks, layer_kv[:, :, 0])
+    assert torch.equal(value_blocks, layer_kv[:, :, 1])
+
+
+def test_resolve_layer_kv_layout_strict_rejects_ambiguous_five_d_axes(common_constants):
+    block_size = 4
+    head_dim = common_constants["head_dim"]
+    layer_kv = torch.randn(2, 2, block_size, common_constants["num_heads"], head_dim)
+
+    assert resolve_layer_kv_layout(layer_kv, req_id="req-ambiguous-5d", layer_idx=0, block_size=block_size) is None
+
+
+def test_resolve_layer_kv_layout_strict_rejects_ambiguous_dim2_and_stacked_axes(common_constants):
+    block_size = 2
+    head_dim = common_constants["head_dim"]
+    layer_kv = torch.randn(4, 2, 2, block_size, head_dim)
+
+    assert resolve_layer_kv_layout(layer_kv, req_id="req-ambiguous-dim2", layer_idx=0, block_size=block_size) is None
+
+
+def test_resolve_layer_kv_layout_hnd_stacked_dim0_uses_block_axis_two():
+    num_blocks = 3
+    num_heads = 4
+    block_size = 8
+    head_dim = 16
+    layer_kv = torch.randn(2, num_blocks, num_heads, block_size, head_dim)
+
+    layout = resolve_layer_kv_layout(
+        layer_kv,
+        req_id="req-hnd-stacked",
+        layer_idx=0,
+        block_size=block_size,
+        kv_cache_layout="LBHNC",
+    )
+
+    assert layout is not None
+    assert layout.kind == LAYOUT_STACKED_DIM0_HEAD_MAJOR
+    assert layout.block_axis == 2
+    assert torch.equal(layout.key_blocks, layer_kv[0])
+    assert torch.equal(layout.value_blocks, layer_kv[1])
+
+
+def test_resolve_layer_kv_layout_hnd_dim2_when_stacked_axis_is_impossible():
+    num_blocks = 3
+    num_heads = 4
+    block_size = 8
+    head_dim = 16
+    layer_kv = torch.randn(num_blocks, num_heads, 2, block_size, head_dim)
+
+    layout = resolve_layer_kv_layout(
+        layer_kv,
+        req_id="req-hnd-dim2",
+        layer_idx=0,
+        block_size=block_size,
+        kv_cache_layout="HND",
+    )
+
+    assert layout is not None
+    assert layout.kind == LAYOUT_DIM2_5D
+    assert layout.block_axis == 2
+    assert torch.equal(layout.key_blocks, layer_kv[:, :, 0])
+    assert torch.equal(layout.value_blocks, layer_kv[:, :, 1])
+
+
+def test_resolve_layer_kv_layout_hnd_rejects_ambiguous_head_major_axis():
+    layer_kv = torch.randn(2, 3, 2, 4, 4)
+
+    assert (
+        resolve_layer_kv_layout(
+            layer_kv,
+            req_id="req-hnd-ambiguous",
+            layer_idx=0,
+            block_size=4,
+            kv_cache_layout="HND",
+        )
+        is None
+    )
+
+
+def test_resolve_layer_kv_layout_hnd_head_count_selects_stacked_axis():
+    num_blocks = 8
+    num_heads = 2
+    block_size = 8
+    head_dim = 4
+    layer_kv = torch.randn(2, num_blocks, num_heads, block_size, head_dim)
+
+    layout = resolve_layer_kv_layout(
+        layer_kv,
+        req_id="req-hnd-h2",
+        layer_idx=0,
+        block_size=block_size,
+        kv_cache_layout="HND",
+        num_kv_heads=num_heads,
+    )
+
+    assert layout is not None
+    assert layout.kind == LAYOUT_STACKED_DIM0_HEAD_MAJOR
+    assert layout.block_axis == 2
+    assert torch.equal(layout.key_blocks, layer_kv[0])
+    assert torch.equal(layout.value_blocks, layer_kv[1])
+
+
+def test_resolve_layer_kv_layout_hnd_head_count_selects_dim2_axis():
+    num_blocks = 2
+    num_heads = 8
+    block_size = 8
+    head_dim = 4
+    layer_kv = torch.randn(num_blocks, num_heads, 2, block_size, head_dim)
+
+    layout = resolve_layer_kv_layout(
+        layer_kv,
+        req_id="req-hnd-h8",
+        layer_idx=0,
+        block_size=block_size,
+        kv_cache_layout="HND",
+        num_kv_heads=num_heads,
+    )
+
+    assert layout is not None
+    assert layout.kind == LAYOUT_DIM2_5D
+    assert layout.block_axis == 2
+    assert torch.equal(layout.key_blocks, layer_kv[:, :, 0])
+    assert torch.equal(layout.value_blocks, layer_kv[:, :, 1])
+
+
+def test_resolve_layer_kv_layout_hnd_still_rejects_head_count_ambiguity():
+    num_heads = 2
+    layer_kv = torch.randn(2, 2, num_heads, 4, 4)
+
+    assert (
+        resolve_layer_kv_layout(
+            layer_kv,
+            req_id="req-hnd-still-ambiguous",
+            layer_idx=0,
+            block_size=4,
+            kv_cache_layout="HND",
+            num_kv_heads=num_heads,
+        )
+        is None
+    )
+
+
+def test_resolve_layer_kv_layout_hnd_pair_forces_block_axis_two():
+    key_blocks = torch.randn(3, 8, 8, 16)
+    value_blocks = torch.randn(3, 8, 8, 16)
+
+    layout = resolve_layer_kv_layout(
+        (key_blocks, value_blocks),
+        req_id="req-hnd-pair",
+        layer_idx=0,
+        block_size=8,
+        kv_cache_layout="HND",
+    )
+
+    assert layout is not None
+    assert layout.kind == LAYOUT_PAIR
+    assert layout.block_axis == 2
+    assert layout.key_blocks is key_blocks
+    assert layout.value_blocks is value_blocks
+
+
+def test_resolve_layer_kv_layout_strict_supports_dim2_4d_block_size_one(common_constants):
+    num_blocks = 4
+    num_heads = common_constants["num_heads"]
+    head_dim = common_constants["head_dim"]
+    layer_kv = torch.randn(num_blocks, num_heads, 2, head_dim)
+
+    layout = resolve_layer_kv_layout(layer_kv, req_id="req-dim2-4d", layer_idx=0, block_size=1)
+
+    assert layout is not None
+    key_blocks, value_blocks = layout.key_blocks, layout.value_blocks
+    assert key_blocks.shape == (num_blocks, 1, num_heads, head_dim)
+    assert value_blocks.shape == (num_blocks, 1, num_heads, head_dim)
+    assert torch.equal(key_blocks[:, 0], layer_kv[:, :, 0])
+    assert torch.equal(value_blocks[:, 0], layer_kv[:, :, 1])
+
+
+@pytest.mark.parametrize("block_size", [2, 8])
+def test_resolve_layer_kv_layout_strict_rejects_dim2_4d(common_constants, block_size):
+    layer_kv = torch.randn(
+        4,
+        common_constants["num_heads"],
+        2,
+        common_constants["head_dim"],
+    )
+
+    assert resolve_layer_kv_layout(layer_kv, req_id="req-dim2-4d", layer_idx=0, block_size=block_size) is None
+
+
+def test_normalize_layer_kv_preserves_legacy_stacked_layouts():
+    stacked_dim0 = torch.randn(2, 4, 4, 16)
+    stacked_dim1 = torch.randn(4, 2, 4, 16)
+    stacked_3d = torch.randn(2, 4, 64)
+
+    dim0 = normalize_layer_kv(stacked_dim0, req_id="legacy-4d-dim0", layer_idx=0)
+    dim1 = normalize_layer_kv(stacked_dim1, req_id="legacy-4d-dim1", layer_idx=0)
+    three_d = normalize_layer_kv(stacked_3d, req_id="legacy-3d", layer_idx=0)
+
+    assert dim0 is not None
+    assert dim1 is not None
+    assert three_d is not None
+    assert torch.equal(dim0[0], stacked_dim0[0])
+    assert torch.equal(dim1[1], stacked_dim1[:, 1])
+    assert torch.equal(three_d[0], stacked_3d[0])
+
+
+def test_normalize_layer_kv_preserves_legacy_tuple_and_packed_layouts():
+    key_blocks = torch.randn(3, 4, 16)
+    value_blocks = torch.randn(3, 4, 16)
+    packed = torch.randn(5, 2, 2, 8)
+
+    pair = normalize_layer_kv((key_blocks, value_blocks), req_id="legacy-pair", layer_idx=0)
+    packed_layout = normalize_layer_kv(packed, req_id="legacy-packed-bs2", layer_idx=0, block_size=2)
+
+    assert pair is not None
+    assert packed_layout is not None
+    assert torch.equal(pair[0], key_blocks)
+    assert packed_layout[0].shape == (5, 2, 2, 4)
+
+
+def test_hunyuan_model_config_uses_strict_kv_layout():
+    assert OmniKVTransferManager._uses_strict_hunyuan_kv_layout(
+        SimpleNamespace(architectures=["HunyuanImage3ForCausalMM"])
+    )
+    assert not OmniKVTransferManager._uses_strict_hunyuan_kv_layout(
+        SimpleNamespace(architectures=["Qwen3OmniMoeForConditionalGeneration"])
+    )
+
+
+def test_from_vllm_config_enables_strict_layout_for_hunyuan_only():
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=None,
+        cache_config=SimpleNamespace(kv_cache_layout="HND"),
+        parallel_config=SimpleNamespace(),
+    )
+    hunyuan = SimpleNamespace(
+        omni_kv_config={},
+        architectures=["HunyuanImage3ForCausalMM"],
+        get_num_kv_heads=lambda _parallel_config: 2,
+    )
+    other = SimpleNamespace(omni_kv_config={}, architectures=["Qwen3OmniMoeForConditionalGeneration"])
+
+    hunyuan_manager = OmniKVTransferManager.from_vllm_config(vllm_config, hunyuan)
+    assert hunyuan_manager.config.strict_kv_layout is True
+    assert hunyuan_manager.config.kv_cache_layout == "HND"
+    assert hunyuan_manager.config.num_kv_heads == 2
+    assert OmniKVTransferManager.from_vllm_config(vllm_config, other).config.strict_kv_layout is False
+
+
+def test_manager_extraction_hnd_uses_cache_layout():
+    num_blocks = 4
+    num_heads = 2
+    block_size = 8
+    head_dim = 4
+    seq_len = 12
+    layer_kv = torch.randn(2, num_blocks, num_heads, block_size, head_dim)
+    manager = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            strict_kv_layout=True,
+            kv_cache_layout="HND",
+            num_kv_heads=num_heads,
+        )
+    )
+
+    data = manager._extract_kv_cache(
+        "req-hnd",
+        [1, 2],
+        seq_len,
+        [layer_kv],
+        block_size,
+        "float32",
+    )
+
+    assert data is not None
+    expected = layer_kv[0][[1, 2]].permute(0, 2, 1, 3).reshape(-1, num_heads, head_dim)[:seq_len]
+    assert torch.equal(data.layer_blocks["key_cache"][0], expected)
 
 
 def test_manager_reception(kv_config, mock_connector, common_constants):
@@ -606,3 +948,81 @@ def test_manager_extraction_no_connector(kv_config, common_constants):
     )
 
     assert req_id in processed
+
+
+class _ClosableConnector(MockConnector):
+    def __init__(self):
+        super().__init__()
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+def test_send_connector_reuses_owned_connector_without_explicit_config(kv_config):
+    manager = OmniKVTransferManager(kv_config)
+    owned = _ClosableConnector()
+    manager._connector = owned
+
+    assert manager.send_connector is owned
+    assert manager._send_connector is None
+
+
+def test_close_closes_explicit_send_connector_once(kv_config):
+    manager = OmniKVTransferManager(kv_config)
+    owned = _ClosableConnector()
+    sender = _ClosableConnector()
+    manager._connector = owned
+    manager._send_connector = sender
+
+    manager.close()
+
+    assert owned.closed == 1
+    assert sender.closed == 1
+
+
+def test_close_does_not_double_close_reused_send_connector(kv_config):
+    manager = OmniKVTransferManager(kv_config)
+    owned = _ClosableConnector()
+    manager._connector = owned
+    manager._send_connector = owned
+
+    manager.close()
+
+    assert owned.closed == 1
+
+
+def test_explicit_shm_send_connector_gets_stage_id(monkeypatch):
+    calls = []
+
+    class _Factory:
+        @staticmethod
+        def create_connector(spec):
+            calls.append(spec)
+            return SimpleNamespace(spec=spec)
+
+    monkeypatch.setattr(kv_transfer_manager_module, "OmniConnectorFactory", _Factory)
+    manager = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={"type": "MooncakeStoreConnector"},
+            send_connector_config={"type": "SharedMemoryConnector"},
+            from_stage=1,
+            to_stage=2,
+            stage_id=1,
+            need_send_cache=True,
+        )
+    )
+
+    connector = manager.send_connector
+
+    send_specs = [spec for spec in calls if spec.name == "SharedMemoryConnector"]
+    assert len(send_specs) == 1
+    assert send_specs[0].extra["role"] == "sender"
+    assert send_specs[0].extra["stage_id"] == 1
+    assert connector.spec is send_specs[0]
+
+
+@pytest.mark.parametrize("send_config", [{"type": "MooncakeStoreConnector"}, {}])
+def test_explicit_non_shm_send_connector_rejected(send_config):
+    with pytest.raises(ValueError, match="SharedMemoryConnector"):
+        OmniKVCacheConfig(send_connector_config=send_config)

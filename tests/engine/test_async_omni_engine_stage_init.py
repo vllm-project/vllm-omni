@@ -615,6 +615,7 @@ def test_async_omni_engine_initialize_stages_passes_log_stats_and_client_config_
     import vllm_omni.engine.omni_engine_base as engine_mod
 
     engine = object.__new__(AsyncOmniEngine)
+    engine._pd_pair = None
     engine.stage_configs = [
         VllmOmniARStageConfig(
             stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="text_encoder", owns_tokenizer=True)
@@ -658,6 +659,7 @@ def test_async_omni_engine_initialize_stages_retains_stage0_prompt_transform(mon
     import vllm_omni.engine.omni_engine_base as engine_mod
 
     engine = object.__new__(AsyncOmniEngine)
+    engine._pd_pair = None
     engine.stage_configs = [
         VllmOmniARStageConfig(
             stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="text_encoder", owns_tokenizer=True)
@@ -2713,6 +2715,45 @@ def test_inject_kv_stage_info_infers_receiver_tp_topology():
     assert stage1.engine_args["omni_kv_config"]["stage_id"] == 1
     assert stage1.engine_args["omni_kv_config"]["engine_input_source"] == [0]
     assert stage1.engine_args["omni_kv_config"]["rank_mapping"] == {"from_tp": 4, "to_tp": 2}
+
+
+def test_inject_kv_stage_info_splits_middle_stage_send_and_recv_topology():
+    from vllm_omni.engine.stage_init_utils import inject_kv_stage_info
+
+    stage0 = types.SimpleNamespace(
+        stage_id=0,
+        engine_args={"parallel_config": {"tensor_parallel_size": 2}},
+        engine_input_source=[],
+    )
+    stage1 = types.SimpleNamespace(
+        stage_id=1,
+        engine_args={
+            "parallel_config": {"tensor_parallel_size": 2},
+            "omni_kv_config": {
+                "need_send_cache": True,
+                "need_recv_cache": True,
+                "omni_from_stage": "1",
+                "omni_to_stage": "2",
+            },
+        },
+        engine_input_source=[0],
+    )
+    stage2 = types.SimpleNamespace(
+        stage_id=2,
+        engine_args={"parallel_config": {"tensor_parallel_size": 4}},
+        engine_input_source=[1],
+    )
+
+    inject_kv_stage_info(stage1, 1, [stage0, stage1, stage2])
+
+    assert stage1.engine_args["omni_kv_config"]["rank_mapping"] == {
+        "from_tp": 2,
+        "to_tp": 4,
+        "send_from_tp": 2,
+        "send_to_tp": 4,
+        "recv_from_tp": 2,
+        "recv_to_tp": 2,
+    }
 
 
 def test_inject_kv_stage_info_updates_typed_connector_config():

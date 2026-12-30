@@ -66,6 +66,7 @@ from .hunyuan_image3_transformer import (
     build_batch_2d_rope,
     real_batched_index_select,
     retrieve_timesteps,
+    validate_ar_kv_head_geometry,
 )
 from .request_layout import HunyuanPreparedLayout
 
@@ -303,6 +304,14 @@ def get_hunyuan_image_3_pre_process_func(od_config: OmniDiffusionConfig):
         if "additional_information" not in prompt:
             prompt["additional_information"] = {}
 
+        # The AR bridge carries the target size for both T2I and IT2I.
+        # Resolve it before layout preparation and the pipeline's size fallback,
+        # while preserving explicitly configured sampling dimensions.
+        if request.sampling_params.height is None and prompt.get("height") is not None:
+            request.sampling_params.height = int(prompt["height"])
+        if request.sampling_params.width is None and prompt.get("width") is not None:
+            request.sampling_params.width = int(prompt["width"])
+
         multi_modal_data = prompt.get("multi_modal_data") or {}
         raw_images = multi_modal_data.get("image")
         if raw_images is None:
@@ -313,13 +322,11 @@ def get_hunyuan_image_3_pre_process_func(od_config: OmniDiffusionConfig):
             cond_image_infos = [_build_cond_joint_image(image) for image in image_list]
             prompt["additional_information"]["batch_cond_image_info"] = cond_image_infos
 
-            bridge_h = prompt.get("height") if isinstance(prompt, dict) else None
-            bridge_w = prompt.get("width") if isinstance(prompt, dict) else None
             first_image_w, first_image_h = _to_pil_image(image_list[0]).size
             if request.sampling_params.width is None:
-                request.sampling_params.width = int(bridge_w or first_image_w)
+                request.sampling_params.width = int(first_image_w)
             if request.sampling_params.height is None:
-                request.sampling_params.height = int(bridge_h or first_image_h)
+                request.sampling_params.height = int(first_image_h)
 
         request.prompt = prompt
         if prepare_diffusion_kv_layout:
@@ -2075,6 +2082,14 @@ class HunyuanImage3Pipeline(
             kv = ar_kv_data[layer_idx]
             cache_mgr = layer.self_attn.image_attn
             k, v = kv["key"], kv["value"]
+            validate_ar_kv_head_geometry(
+                k,
+                v,
+                num_tokens=k.shape[0],
+                num_kv_heads=cache_mgr.num_kv_heads,
+                head_dim=cache_mgr.head_dim,
+                layer_idx=layer_idx,
+            )
             cache_mgr._injected_ar_kv = [(k[:positive_reuse_len], v[:positive_reuse_len])]
 
     def _extract_ar_kv_from_request(self, req) -> dict[str, Any]:

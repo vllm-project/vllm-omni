@@ -10,6 +10,7 @@ from vllm.v1.request import Request
 from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointOp
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.engine import AdditionalInformationPayload, PayloadSenderInfo
+from vllm_omni.engine.pd_continuation import initial_output_tokens
 
 
 @dataclass
@@ -30,6 +31,7 @@ class OmniNewRequestData(NewRequestData):
             GPUModelRunner.model_intermediate_buffer
     """
 
+    initial_output_token_ids: list[int] = field(default_factory=list)
     external_req_id: str | None = None
     additional_information: AdditionalInformationPayload | dict[str, object] | None = None
     model_intermediate_buffer: dict[str, object] | None = None
@@ -57,6 +59,7 @@ class OmniNewRequestData(NewRequestData):
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
             client_index=int(getattr(request, "client_index", 0) or 0),
+            initial_output_token_ids=initial_output_tokens(request),
         )
 
     @classmethod
@@ -95,6 +98,7 @@ class OmniNewRequestData(NewRequestData):
             return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
             client_index=int(getattr(request, "client_index", 0) or 0),
+            initial_output_token_ids=initial_output_tokens(request),
         )
 
 
@@ -160,6 +164,12 @@ class OmniSchedulerOutput(SchedulerOutput):
     """Scheduler output with omni-specific transfer metadata."""
 
     finished_requests_needing_kv_transfer: dict[str, dict] = field(default_factory=dict)
+    requests_needing_kv_recv: list[str] = field(default_factory=list)
+    pd_kv_expected_seq_lens: dict[str, int] = field(default_factory=dict)
+    # PD continuation requests that must only receive P's KV in this step.
+    # The worker acks them via ``pd_kv_ready_req_ids`` before any decode
+    # forward is admitted.
+    pd_receive_only_req_ids: set[str] = field(default_factory=set)
     pending_input_registrations: list[OmniChunkRecvHandle] = field(default_factory=list)
     data_plane_terminal_req_ids: set[str] = field(default_factory=set)
     input_terminal_req_ids: set[str] = field(default_factory=set)

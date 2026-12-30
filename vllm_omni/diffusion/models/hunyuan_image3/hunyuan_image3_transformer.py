@@ -914,6 +914,46 @@ def _require_attention_mask_support(record: ScheduleCandidate) -> str | None:
     )
 
 
+def validate_ar_kv_head_geometry(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    num_tokens: int,
+    num_kv_heads: int,
+    head_dim: int,
+    layer_idx: int | None = None,
+) -> None:
+    """Fail closed unless AR KV maps exactly onto the DiT's local KV heads.
+
+    A tensor with fewer heads is not safe to infer as MQA: it may be a
+    tensor-parallel shard. Duplicating that shard across DiT heads would
+    silently corrupt attention, so heterogeneous topologies must provide
+    explicit metadata and resharding instead.
+    """
+    where = f" at layer {layer_idx}" if layer_idx is not None else ""
+    if num_tokens <= 0 or num_kv_heads <= 0 or head_dim <= 0:
+        raise ValueError(
+            f"Invalid AR KV geometry{where}: tokens={num_tokens}, num_kv_heads={num_kv_heads}, head_dim={head_dim}"
+        )
+    if key.ndim < 2 or value.ndim < 2 or key.shape[0] != num_tokens or value.shape[0] != num_tokens:
+        raise ValueError(
+            f"AR KV token geometry mismatch{where}: key={tuple(key.shape)} "
+            f"value={tuple(value.shape)}; expected {num_tokens} tokens per cache"
+        )
+    expected_numel = num_tokens * num_kv_heads * head_dim
+    if key.numel() != expected_numel or value.numel() != expected_numel:
+        per_head = num_tokens * head_dim
+        observed_k = key.numel() // per_head if key.numel() % per_head == 0 else "unknown"
+        observed_v = value.numel() // per_head if value.numel() % per_head == 0 else "unknown"
+        raise ValueError(
+            f"AR KV head geometry mismatch{where}: key={tuple(key.shape)} "
+            f"value={tuple(value.shape)}; observed local heads={observed_k}/{observed_v}, "
+            f"DiT expects {num_kv_heads} heads x {head_dim} per head for "
+            f"{num_tokens} tokens. AR and DiT must use matching local KV-head "
+            "geometry; a TP-sharded AR tensor must not be broadcast to the DiT."
+        )
+
+
 class ImageKVCacheManager(nn.Module):
     """
     Manages specialized caching and updating of KV-Cache for image tokens in multimodal models.
@@ -999,6 +1039,13 @@ class ImageKVCacheManager(nn.Module):
             new_values = []
             for b in range(bs):
                 ar_k, ar_v = ar_kv_list[b]
+                validate_ar_kv_head_geometry(
+                    ar_k,
+                    ar_v,
+                    num_tokens=ar_kv_len,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                )
                 ar_k = ar_k.reshape(1, ar_kv_len, num_kv_heads, head_dim)
                 ar_v = ar_v.reshape(1, ar_kv_len, num_kv_heads, head_dim)
                 k = torch.cat([ar_k, key[b : b + 1]], dim=1)

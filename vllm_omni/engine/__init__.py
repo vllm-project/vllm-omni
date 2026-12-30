@@ -16,9 +16,10 @@ from vllm.v1.engine import (
 )
 from vllm.v1.outputs import LogprobsLists
 
+from vllm_omni.engine.pd_continuation import PDContinuation
+
 # Stable stop-reason prefix shared by the scheduler and duplex client errors.
 CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded"
-
 
 # Where a receiver gets a request's stage payload: the sender's connector address, or the
 # serialized payload itself for a run request.
@@ -93,6 +94,7 @@ class OmniEngineCoreRequest(EngineCoreRequest):
 
     # Optional additional information dictionary (serialized)
     additional_information: AdditionalInformationPayload | None = None
+    pd_continuation: PDContinuation | None = None
     # Runner-owned runtime payload. This is materialized directly into
     # GPUModelRunner.model_intermediate_buffer instead of using the deprecated
     # additional_information request transport.
@@ -153,6 +155,7 @@ class OmniEngineCoreRequest(EngineCoreRequest):
             model_intermediate_buffer=model_intermediate_buffer,
             payload_sender_info=payload_sender_info,
             return_hidden_states=return_hidden_states,
+            pd_continuation=getattr(request, "pd_continuation", None),
         )
 
 

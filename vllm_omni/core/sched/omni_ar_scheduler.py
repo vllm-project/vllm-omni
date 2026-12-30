@@ -22,6 +22,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import RequestQueue, create_request_queue
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
+from vllm.v1.core.sched.utils import check_stop
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.perf import PerfStats
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
@@ -57,7 +58,14 @@ from vllm_omni.distributed.omni_connectors.utils.config import get_stage_connect
 from vllm_omni.engine import CONTEXT_LENGTH_EXCEEDED, AdditionalInformationPayload, OmniEngineCoreOutput
 from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
-from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.engine.pd_continuation import (
+    is_pd_prefill_params,
+    prepend_initial_output,
+)
+from vllm_omni.engine.serialization import (
+    deserialize_additional_information,
+    request_needs_downstream_stage,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import CONTINUE_TOKEN_ID
 from vllm_omni.worker.ngram_adapter import is_thinker_ngram, use_scheduler_ngram
 
@@ -73,6 +81,15 @@ def _segment_generation_of(request: Request) -> int | None:
     if isinstance(raw, bool) or not isinstance(raw, int):
         return None
     return raw
+
+
+_NON_TRANSFERABLE_FINISH_STATUSES = frozenset(
+    {
+        RequestStatus.FINISHED_ABORTED,
+        RequestStatus.FINISHED_ERROR,
+        RequestStatus.FINISHED_IGNORED,
+    }
+)
 
 
 def _should_emit_engine_output(
@@ -189,6 +206,28 @@ class _SeededIsolationStep:
     unit_origins: list
 
 
+def _ensure_pd_transfer_state(scheduler: Any) -> None:
+    """Initialize PD-only state for partially constructed schedulers.
+
+    Production instances set these in ``__init__``; a few upstream tests build
+    a scheduler via ``__new__`` to exercise only upstream scheduling. Lazily
+    filling the defaults keeps PD state from leaking into those non-PD paths.
+    """
+    defaults: dict[str, Any] = {
+        "requests_needing_kv_transfer": {},
+        "waiting_for_transfer_free": set(),
+        "active_kv_transfers": set(),
+        "pending_stop_after_extraction": set(),
+        "transfer_triggered_requests": set(),
+        "_omits_kv_transfer_cache": {},
+        "_kv_wait_start_ts": {},
+        "_pd_completed_outputs": [],
+    }
+    for name, value in defaults.items():
+        if not hasattr(scheduler, name):
+            setattr(scheduler, name, value)
+
+
 class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     """Synchronous AutoRegressive scheduler for vLLM-Omni. This class is also
     used as a base class for the OmniARAsyncScheduler and holds most of the
@@ -232,23 +271,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if not any(getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running):
             return True
         return self._encoder_input_ready_for_admission(request)
-
-    def _update_request_with_output(
-        self, request: Request, new_token_ids: list[int], is_stale: bool = False
-    ) -> tuple[list[int], bool]:
-        status_before_update = request.status
-        has_output_placeholders = request.num_output_placeholders > 0
-        new_token_ids, stopped = super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
-        # vLLM 0.33 moved this publication into update_from_output, which
-        # Omni overrides. Keep both the plain-decode and general paths on
-        # the upstream frontier: materialized KV only, never in-flight KV.
-        if (
-            not is_stale
-            and status_before_update == RequestStatus.RUNNING
-            and (has_output_placeholders or self.num_spec_tokens > 0)
-        ):
-            self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens - request.num_in_flight_tokens)
-        return new_token_ids, stopped
 
     def reset_prefix_cache(self, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
         model_config = self.vllm_config.model_config
@@ -359,6 +381,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
+        self._pd_completed_outputs: list[tuple[int, OmniEngineCoreOutput]] = []
 
     def add_request(self, request: Request) -> None:
         if request.request_id in getattr(self, "_overflowed_streaming_requests", ()):
@@ -372,6 +395,47 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if required is not None:
                 self._record_context_overflow(request, required, self.max_model_len)
                 return
+        params = request.sampling_params
+        is_pd_resume = getattr(request, "pd_continuation", None) is not None
+        is_pd_prefill = params is not None and not is_pd_resume and is_pd_prefill_params(params)
+        if is_pd_resume and self.scheduler_config.async_scheduling:
+            raise ValueError("PD continuation decode requires synchronous scheduling")
+        # Y3: a PD continuation already has its prompt KV delivered
+        # by the worker-layer pipeline (pd_kv_y3), so the scheduler must treat
+        # the whole prompt as computed and skip re-prefill.
+        if is_pd_resume:
+            request.num_computed_tokens = request.pd_continuation.prompt_len
+            # The producer already appended y1 to output_token_ids.  If y1 is
+            # by itself terminal (max_tokens=1, EOS, stop token or stop string),
+            # D must not emit a second token.  The normal terminal path finishes
+            # after the receive-only admission step; a forward fallback discards
+            # its successor.  Either way only P's prompt KV is forwarded,
+            # matching non-PD's omission of the final sampled token's KV.
+            _status_before, _reason_before = request.status, request.stop_reason
+            _y1_stopped = check_stop(request, self.max_model_len)
+            request.status, request.stop_reason = _status_before, _reason_before
+            request._pd_terminal_y1 = bool(_y1_stopped or request.pd_continuation.stop_string is not None)
+            # Admission gate: the first scheduled step starts the background
+            # receive and admits the request state. Later steps poll the
+            # pending future while ordinary requests continue to decode.
+            request._pd_kv_pending = True
+            request._pd_kv_receive_started = False
+        if is_pd_resume or is_pd_prefill:
+            parallel = self.vllm_config.parallel_config
+            # P's one-sample budget is enforced when its output arrives, so
+            # it cannot submit another step before that output is processed.
+            # D uses the normal AsyncScheduler placeholder accounting; y1 is
+            # already confirmed history and must not create a placeholder.
+            if is_pd_prefill and self.scheduler_config.async_scheduling:
+                raise ValueError("PD first-token producer requires synchronous scheduling")
+            if (
+                self.vllm_config.speculative_config is not None
+                or parallel.pipeline_parallel_size != 1
+                or getattr(parallel, "decode_context_parallel_size", 1) != 1
+                or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+                or request.resumable
+            ):
+                raise ValueError("PD first-token continuation requires PP/CP=1, no speculation, no resumable input")
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
         if ckpt_coord is not None and request.request_id in self.requests:
             existing = self.requests[request.request_id]
@@ -494,6 +558,145 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if overflowed is not None:
             overflowed.difference_update(request_ids)
 
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        status_before_update = request.status
+        has_output_placeholders = request.num_output_placeholders > 0
+        token_ids, stopped = super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
+        continuation = getattr(request, "pd_continuation", None)
+        if (
+            continuation is not None
+            and getattr(request, "_pd_terminal_y1", False)
+            and not getattr(request, "_pd_terminal_y1_trimmed", False)
+            and token_ids
+            and not is_stale
+        ):
+            # Forward fallback for a terminal continuation: discard the sampled
+            # successor and finish on the already-terminal y1.  The output
+            # processor prepends y1 to the emitted delta.
+            for _ in range(len(token_ids)):
+                request._output_token_ids.pop()
+                request._all_token_ids.pop()
+            request.update_block_hashes()
+            request._pd_terminal_y1_trimmed = True
+            check_stop(request, self.max_model_len)
+            if continuation.stop_string is not None:
+                request.status = RequestStatus.FINISHED_STOPPED
+                request.stop_reason = continuation.stop_string
+                request._pd_terminal_y1_emit_length = True
+            return [], True
+        params = request.sampling_params
+        if (
+            params is not None
+            and getattr(request, "pd_continuation", None) is None
+            and is_pd_prefill_params(params)
+            and token_ids
+        ):
+            # This is an execution boundary, not the user's logical stop rule.
+            # Keep the actual first-token sampler masks, but satisfy Mooncake's
+            # length-finished contract so it retains the prompt blocks for D.
+            if request.num_output_tokens != 1:
+                raise RuntimeError("PD producer must execute exactly one sample")
+            request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+            request.stop_reason = None
+            return token_ids, True
+        # vLLM 0.33 moved this publication into update_from_output, which
+        # Omni overrides. Keep both the plain-decode and general paths on
+        # the upstream frontier: materialized KV only, never in-flight KV.
+        if (
+            not is_stale
+            and status_before_update == RequestStatus.RUNNING
+            and (has_output_placeholders or self.num_spec_tokens > 0)
+        ):
+            self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens - request.num_in_flight_tokens)
+        return token_ids, stopped
+
+    def _finish_pd_terminal_receives(self) -> None:
+        """Complete a terminal y1 after its prompt KV arrives, without forward.
+
+        The regular _free_request path retains blocks for downstream extraction.
+        Its result is emitted in update_from_output, after the transfer-only
+        worker execution, rather than being mistaken for an abort.
+        """
+        if not any(getattr(req, "pd_continuation", None) is not None for req in self.requests.values()):
+            return
+        _skipped_waiting = getattr(self, "skipped_waiting", None)
+        queues = (self.waiting,) if _skipped_waiting is None else (self.waiting, _skipped_waiting)
+        seen = set()
+        for queue in queues:
+            for request in list(queue):
+                req_id = request.request_id
+                continuation = getattr(request, "pd_continuation", None)
+                if (
+                    continuation is None
+                    or req_id in seen
+                    or request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                    or req_id not in self.finished_recving_kv_req_ids
+                ):
+                    continue
+                seen.add(req_id)
+                old_status, old_reason = request.status, request.stop_reason
+                stopped = check_stop(request, self.max_model_len)
+                if continuation.stop_string is not None:
+                    request.status = RequestStatus.FINISHED_STOPPED
+                    request.stop_reason = continuation.stop_string
+                    stopped = True
+                terminal_status, terminal_reason = request.status, request.stop_reason
+                request.status, request.stop_reason = old_status, old_reason
+                if not stopped:
+                    continue
+                self._update_waiting_for_remote_kv(request)
+                if request.num_computed_tokens != continuation.prompt_len:
+                    raise RuntimeError("PD terminal continuation requires all prompt KV to be received")
+                for pending in queues:
+                    pending.remove_requests([request])
+                request.status, request.stop_reason = terminal_status, terminal_reason
+                finish_reason = request.get_finished_reason()
+                prefill_stats = request.take_prefill_stats()
+                if prefill_stats is not None:
+                    prefill_stats.finalize(self.kv_cache_manager.estimate_cached_tokens(request))
+                kv_params, ec_params = self._free_request(request)
+                request.pd_output_prefix_pending = False
+                self._pd_completed_outputs.append(
+                    (
+                        request.client_index,
+                        OmniEngineCoreOutput(
+                            request_id=req_id,
+                            new_token_ids=list(continuation.token_ids),
+                            # STOP would drop the entire last token in detokenization,
+                            # including text before a stop string within y1. Flush y1
+                            # normally; the output processor then applies the text stop
+                            # and replaces LENGTH with STOP, just as in ordinary AR.
+                            finish_reason=FinishReason.LENGTH
+                            if continuation.stop_string is not None
+                            else finish_reason,
+                            stop_reason=None if continuation.stop_string is not None else terminal_reason,
+                            kv_transfer_params=kv_params,
+                            ec_transfer_params=ec_params,
+                            events=request.take_events(),
+                            prefill_stats=prefill_stats,
+                            trace_headers=request.trace_headers,
+                            is_segment_finished=True,
+                        ),
+                    )
+                )
+
+    def _update_waiting_for_remote_kv(self, request: Request):
+        continuation = getattr(request, "pd_continuation", None)
+        if continuation is not None and request.request_id in self.failed_recving_kv_req_ids:
+            raise RuntimeError("PD continuation prompt KV load failed; cannot resume with incomplete KV")
+        # The worker-side admission gate confirms prompt KV before decode and
+        # reports ready/failed requests back to the scheduler. This path must
+        # not also block on a native connector recv signal; producer-side send
+        # failures are still hard failures (failed_recving_kv_req_ids above).
+        if continuation is not None:
+            self.finished_recving_kv_req_ids.add(request.request_id)
+        result = super()._update_waiting_for_remote_kv(request)
+        if continuation is not None and request.num_computed_tokens != continuation.prompt_len:
+            raise RuntimeError("PD continuation expected complete prompt KV, without tail recomputation")
+        return result
+
     def _get_confirmed_num_computed_tokens(self, request: Request) -> int:
         """num_computed_tokens minus async placeholders (KV actually on GPU)."""
         # Output placeholders are zero when async scheduling isn't used
@@ -607,7 +810,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         return getattr(config, key, default) if config is not None else default
 
     def _omni_final_stage_flags(self, request: Request) -> tuple[bool, bool]:
-        """Return ``(is_stage_zero_final, force_kv_transfer)`` from request metadata."""
+        """Return ``(is_current_stage_final, force_kv_transfer)`` from request metadata."""
         payload = getattr(request, "additional_information", None)
         if payload is None:
             return False, False
@@ -621,7 +824,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 return cached[1], cached[2]
 
         info = deserialize_additional_information(payload)
-        is_final = info.get("omni_final_stage_id") == 0
+        current_stage_id = getattr(self.vllm_config.model_config, "stage_id", 0)
+        if not isinstance(current_stage_id, int):
+            # Mock/partial configs may not carry a real stage id; stage 0 is
+            # the conservative default used for standalone AR deployments.
+            current_stage_id = 0
+        is_final = not request_needs_downstream_stage(info.get("omni_final_stage_id"), current_stage_id)
         force_kv = bool(info.get("omni_force_kv_transfer", False))
         if cache is not None:
             cache[rid] = (payload_id, is_final, force_kv)
@@ -665,7 +873,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._dtps.update_dit_load(dit_load)
 
     def _request_omits_kv_transfer_to_next_stage(self, request: Request) -> bool:
-        """True when this stage-zero-final request does not need downstream KV."""
+        """True when this final-stage request does not need downstream KV."""
         is_final, force_kv = self._omni_final_stage_flags(request)
         return is_final and not force_kv
 
@@ -822,7 +1030,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if not self.kv_transfer_criteria:
             return False
 
-        # Text-only requests finalize at stage 0; do not prefill-stop for DiT KV.
+        # Do not prefill-stop for downstream KV when this request ends here.
         if self._request_omits_kv_transfer_to_next_stage(request):
             return False
 
@@ -1490,6 +1698,121 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             unit_origins=unit_origins,
         )
 
+    def _preempt_request(self, request: Request, timestamp: float, drop_stale_output: bool = False) -> None:
+        pending_receive = bool(
+            getattr(request, "_pd_kv_pending", False) and getattr(request, "pd_continuation", None) is not None
+        )
+        super()._preempt_request(request, timestamp, drop_stale_output=drop_stale_output)
+        if pending_receive and not request.is_finished():
+            # Preemption drops the worker row and frees the prompt blocks.  The
+            # worker cancels its receive future through ``preempted_req_ids``;
+            # reset the admission marker so re-admission starts a fresh
+            # receive-only step instead of reusing the dropped block table.
+            request._pd_kv_pending = True
+            request._pd_kv_receive_started = False
+
+    def _pd_kv_pending_requests(self) -> list[Request]:
+        """Requests waiting for the worker to confirm their prompt KV."""
+        pending: list[Request] = []
+        seen: set[str] = set()
+        for request in (*self.running, *self.waiting, *self.kv_holding_waiting):
+            req_id = request.request_id
+            if (
+                req_id in seen
+                or not getattr(request, "_pd_kv_pending", False)
+                or getattr(request, "_pd_kv_receive_started", False)
+                or getattr(request, "pd_continuation", None) is None
+            ):
+                continue
+            is_finished = getattr(request, "is_finished", None)
+            if callable(is_finished) and is_finished():
+                continue
+            seen.add(req_id)
+            pending.append(request)
+        return pending
+
+    def _begin_pd_kv_isolation(self):
+        """Give a PD continuation its first receive-admission step in isolation.
+
+        The worker filters any unready continuation out of a mixed step before
+        the forward as a backstop.  Isolation keeps the state/block-table
+        admission step separate from normal decode/prefill; after the worker
+        reports the receive as started, later pending polls overlap ordinary
+        decode and do not come through this path.
+        """
+        pending = self._pd_kv_pending_requests()
+        if not pending:
+            return None
+        target_ids = {request.request_id for request in pending}
+        target_running = [request for request in self.running if request.request_id in target_ids]
+
+        # The scheduler's running requests map one-to-one to model-runner
+        # request slots while scheduling is synchronous. Isolation temporarily
+        # hides ordinary requests from `self.running`, so make sure the step
+        # cannot admit more continuations than the worker has free slots.
+        # Otherwise the worker's RequestState pool fills up ("No free indices")
+        # while ordinary requests are merely paused, not finished.
+        max_num_running = getattr(self, "max_num_running_reqs", None)
+        if max_num_running is not None:
+            occupied_slots = len(self.running) + int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+            free_slots = max(0, max_num_running - occupied_slots)
+            if free_slots == 0 and not target_running:
+                # All slots are occupied by ordinary running requests. Let
+                # them make progress instead of building an empty receive-only
+                # step; pending continuations will be admitted once a slot
+                # frees. Block new admissions for this one ordinary step.
+                self.max_num_active_reqs = min(self.max_num_active_reqs, len(self.running))
+                return None
+            # Existing target rows stay resident; only `free_slots` new
+            # continuations may enter the worker during this isolated step.
+            self.max_num_active_reqs = min(self.max_num_active_reqs, len(target_running) + free_slots)
+
+        saved = (
+            self.running,
+            self.waiting,
+            self.kv_holding_waiting,
+            target_ids,
+        )
+        self.running = target_running
+
+        restricted_waiting = create_request_queue(self.policy)
+        for request in self.waiting:
+            if request.request_id in target_ids:
+                restricted_waiting.add_request(request)
+        self.waiting = restricted_waiting
+
+        restricted_kv_holding = create_request_queue(self.policy)
+        for request in self.kv_holding_waiting:
+            if request.request_id in target_ids:
+                restricted_kv_holding.add_request(request)
+        self.kv_holding_waiting = restricted_kv_holding
+        return saved
+
+    def _finish_pd_kv_isolation(self, saved) -> None:
+        """Merge the receive-only step's queue changes back into the saved queues."""
+        original_running, original_waiting, original_kv_holding, target_ids = saved
+        target_running = [request for request in self.running if request.request_id in target_ids]
+        leftover_waiting = list(self.waiting)
+        leftover_kv_holding = list(self.kv_holding_waiting)
+
+        # A target may have been admitted (now in running) or may still be
+        # waiting. Remove the target's stale copies from the saved queues first,
+        # then put unscheduled leftovers back at the front.
+        original_waiting.remove_requests([request for request in original_waiting if request.request_id in target_ids])
+        original_kv_holding.remove_requests(
+            [request for request in original_kv_holding if request.request_id in target_ids]
+        )
+        if leftover_waiting:
+            original_waiting.prepend_requests(leftover_waiting)
+        if leftover_kv_holding:
+            original_kv_holding.prepend_requests(leftover_kv_holding)
+
+        self.running = [
+            request for request in original_running if request.request_id not in target_ids
+        ] + target_running
+        self.waiting = original_waiting
+        self.kv_holding_waiting = original_kv_holding
+
     def _finish_seeded_isolation(self, step: _SeededIsolationStep, *, scheduled_any: bool) -> None:
         """Restore the queues and remember whether the step made progress."""
         saved = step.saved_queues
@@ -1525,6 +1848,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._isolation_drain_stalled = False
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        _ensure_pd_transfer_state(self)
+        self._finish_pd_terminal_receives()
         # Remove FINISHED_ABORTED requests before the upstream scheduler sees
         # them. Upstream vllm raises RuntimeError on this status; omni allows
         # async abort (e.g. client disconnect during TTS streaming) to leave
@@ -1574,6 +1899,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self.running = [r for r in self.running if r.request_id not in paused_ids]
         if self._preemption_reserve is not None:
             self._preemption_reserve.begin_step()
+        pd_isolation = None
         try:
             text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
             defer_generation = False
@@ -1595,6 +1921,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and not (step.solo or step.drain or step.deferred)
                 else nullcontext()
             )
+            pd_isolation = self._begin_pd_kv_isolation()
             with phase_guard:
                 scheduler_output = super().schedule(throttle_prefills)
             if self.flush_encoder_inputs is not None:
@@ -1604,6 +1931,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 scheduled_tokens = scheduler_output.get("num_scheduled_tokens")
             scheduled_any = bool(scheduled_tokens)
         finally:
+            if pd_isolation is not None:
+                self._finish_pd_kv_isolation(pd_isolation)
             if paused_ckpt_reqs:
                 self.running.extend(paused_ckpt_reqs)
             if original_token_budget is not None:
@@ -1649,7 +1978,28 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         omni_output = self._wrap_omni_scheduler_output(
             scheduler_output,
             finished_requests_needing_kv_transfer=finished_reqs,
+            requests_needing_kv_recv=[
+                rid for rid, r in self.requests.items() if getattr(r, "pd_continuation", None) is not None
+            ],
+            pd_kv_expected_seq_lens={
+                rid: r.pd_continuation.prompt_len
+                for rid, r in self.requests.items()
+                if getattr(r, "pd_continuation", None) is not None
+            },
         )
+        async_scheduling = bool(getattr(getattr(self, "scheduler_config", None), "async_scheduling", False))
+        if not async_scheduling:
+            scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None) or {}
+            if isinstance(scheduled_tokens, dict):
+                receive_only = {
+                    rid
+                    for rid, num in scheduled_tokens.items()
+                    if num > 0 and getattr(self.requests.get(rid), "_pd_kv_pending", False)
+                }
+                if receive_only and isinstance(omni_output, dict):
+                    omni_output["pd_receive_only_req_ids"] = receive_only
+                elif receive_only and hasattr(omni_output, "pd_receive_only_req_ids"):
+                    omni_output.pd_receive_only_req_ids = receive_only
         if window_ops:
             omni_output.duplex_carry_ops = window_ops
         if checkpoint_ops:
@@ -1661,6 +2011,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        _ensure_pd_transfer_state(self)
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -1700,8 +2051,82 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
 
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
+        # A failed prompt-KV receive cannot be retried in place: the request has
+        # already been charged a scheduling slot and would otherwise stay wedged
+        # at the admission gate. Fail it explicitly and emit an ERROR output.
+        pd_kv_failed = getattr(model_runner_output, "pd_kv_failed_req_ids", None) or {}
+        if pd_kv_failed:
+            for req_id, reason in pd_kv_failed.items():
+                request = self.requests.get(req_id)
+                if request is None or request.is_finished():
+                    continue
+                continuation = getattr(request, "pd_continuation", None)
+                if continuation is None:
+                    logger.warning("PD KV receive failure for non-continuation request %s: %s", req_id, reason)
+                    continue
+                failure_reason = reason or "pd_kv_receive_failed"
+                request.num_computed_tokens = continuation.prompt_len
+                request._pd_kv_pending = False
+                request._pd_kv_receive_started = False
+                request.stop_reason = failure_reason
+                request.resumable = False
+                outputs[request.client_index].append(
+                    OmniEngineCoreOutput(
+                        request_id=req_id,
+                        new_token_ids=[],
+                        finish_reason=FinishReason.ERROR,
+                        stop_reason=failure_reason,
+                    )
+                )
+                self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
+            logger.debug("PD KV receive failed reqs=%s", sorted(pd_kv_failed))
+        # Receive-side acknowledgements are processed before the normal token
+        # loop. A pending row leaves the admission gate set but marks the
+        # background receive as started; the next schedule can then overlap
+        # ordinary decode with further polling. A sampled-nothing step still
+        # restores the logical frontier so the first real decode starts at y1.
+        pd_kv_ready = getattr(model_runner_output, "pd_kv_ready_req_ids", None)
+        pd_kv_pending = getattr(model_runner_output, "pd_kv_pending_req_ids", None)
+        pd_kv_ready_ids = set(pd_kv_ready or ())
+        pd_kv_pending_ids = set(pd_kv_pending or ())
+        pd_kv_forwarded_ids = set(getattr(model_runner_output, "pd_kv_forwarded_req_ids", ()) or ())
+        if pd_kv_pending_ids:
+            logger.debug(
+                "PD receive pending ack reqs=%s forwarded=%s",
+                sorted(pd_kv_pending_ids),
+                sorted(pd_kv_forwarded_ids),
+            )
+        if pd_kv_pending:
+            for req_id in pd_kv_pending:
+                request = self.requests.get(req_id)
+                if request is None or request.is_finished():
+                    continue
+                request._pd_kv_pending = True
+                request._pd_kv_receive_started = True
+                if getattr(request, "pd_continuation", None) is not None and req_id not in pd_kv_forwarded_ids:
+                    request.num_computed_tokens = request.pd_continuation.prompt_len
+        if pd_kv_ready_ids:
+            logger.debug(
+                "PD receive-only ack reqs=%s forwarded=%s",
+                sorted(pd_kv_ready_ids),
+                sorted(pd_kv_forwarded_ids),
+            )
+        if pd_kv_ready:
+            for req_id in pd_kv_ready:
+                request = self.requests.get(req_id)
+                if request is not None:
+                    request._pd_kv_pending = False
+                    request._pd_kv_receive_started = False
+                    # The receive-only step consumed one scheduling slot but
+                    # sampled nothing. Restore the logical frontier so the next
+                    # forward starts at y1, not at y1+1.
+                    if getattr(request, "pd_continuation", None) is not None and req_id not in pd_kv_forwarded_ids:
+                        request.num_computed_tokens = request.pd_continuation.prompt_len
         # Updates dropped on arrival precede outputs of any later update.
         dropped_reply_ids = OmniARScheduler._emit_dropped_streaming_update_outputs(self, outputs)
+        for client_index, output in getattr(self, "_pd_completed_outputs", []):
+            outputs[client_index].append(output)
+        self._pd_completed_outputs = []
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
@@ -1827,6 +2252,27 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # request is aborted while the model is executing it (e.g.,
                 # in pipeline parallelism or async scheduling).
                 continue
+            if (
+                (req_id in pd_kv_ready_ids and req_id not in pd_kv_forwarded_ids)
+                or (req_id in pd_kv_pending_ids and req_id not in pd_kv_forwarded_ids)
+                or (getattr(request, "_pd_kv_pending", False) and req_id not in req_indices)
+            ):
+                # Receive-only admission or pending poll step: the worker
+                # returned an ack only and no row for this request. Its
+                # frontier was restored above; do not try to index a
+                # nonexistent sampled-token row.
+                continue
+            if req_id not in req_indices:
+                logger.error(
+                    "PD missing runner row: req=%s output_reqs=%s scheduled=%s pd_ready=%s pending=%s status=%s",
+                    req_id,
+                    model_runner_output.req_ids,
+                    list(num_scheduled_tokens),
+                    sorted(pd_kv_ready_ids),
+                    getattr(request, "_pd_kv_pending", None),
+                    getattr(request, "status", None),
+                )
+                continue
             req_index = req_indices[req_id]
             generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
             terminal_row = terminal_rows.get(req_id) if terminal_rows else None
@@ -1923,6 +2369,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     # model otherwise withholds per-step outputs: the ledger ingests
                     # per delivery and a dropped step is a lost unit.
                     if emit_every_step or mm_output or capture_output is not None or capture_expected:
+                        new_token_ids = prepend_initial_output(request, new_token_ids, stopped=False)
                         OmniSchedulerMixin._append_request_output(
                             self,
                             outputs,
@@ -2044,6 +2491,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._free_encoder_inputs(request)
 
             stopped = sampling_validation_failed
+            pd_terminal_y1_emit_length = False
             is_segment_finished = False
             output_segment_generation = _segment_generation_of(request)
             finished = False
@@ -2149,7 +2597,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if _request_finishes_on_next_stop(request):
                     request.resumable = False
                 if (
-                    self.aux_output_connector is not None
+                    getattr(self, "aux_output_connector", None) is not None
                     and (aux_output := model_runner_output.aux_output_connector_output) is not None
                 ):
                     routed_experts = self.aux_output_connector.take_output(request, aux_output)
@@ -2157,6 +2605,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
                 finish_reason = request.get_finished_reason()
+                if getattr(request, "_pd_terminal_y1_emit_length", False):
+                    # The imported y1 already terminated on a stop string. Emit it
+                    # as LENGTH so the output processor can detokenize y1 before
+                    # upgrading to STOP; STOP here would drop the whole y1 token.
+                    finish_reason = FinishReason.LENGTH
+                    pd_terminal_y1_emit_length = True
+                    request._pd_terminal_y1_emit_length = False
                 # Capture before ``_handle_stopped_request``: a queued
                 # StreamingUpdate in the same step bumps generation, and this
                 # park's eco must keep the generation that just stopped.
@@ -2264,6 +2719,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 or mm_output
                 or has_logprobs
             ):
+                # Model history already contains y1; prepend it only to the emitted delta.
+                new_token_ids = prepend_initial_output(request, new_token_ids, stopped)
                 OmniSchedulerMixin._append_request_output(
                     self,
                     outputs,
@@ -2277,7 +2734,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     multimodal_output=mm_output,
                     action_capture_payload=capture_output,
                     action_capture_expected=capture_expected,
-                    stop_reason=request.stop_reason,
+                    stop_reason=None if pd_terminal_y1_emit_length else request.stop_reason,
                     prefill_stats=prefill_stats,
                     kv_transfer_params=kv_transfer_params,
                     ec_transfer_params=ec_transfer_params,
@@ -2963,6 +3420,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # TODO(wzliu)! for offline mode, we should not end process until all data is transferred
         """Mark a request as finished and free its resources."""
         assert request.is_finished()
+        _ensure_pd_transfer_state(self)
         self._record_full_payload_discard(request)
 
         terminal_rows = getattr(self, "_minicpmo45_terminal_rows", None)
@@ -3058,7 +3516,26 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # coordinator is None, so the unconditional finally is safe.
         try:
             # 2. Omni Specific: Check if we need to transfer KV
-            if self._should_transfer_kv_for_request(request_id):
+            if getattr(request, "status", None) in _NON_TRANSFERABLE_FINISH_STATUSES:
+                # A failed request must never create a new downstream KV
+                # payload. Drop work that has not reached the runner yet. If
+                # extraction is already active, keep the blocks alive until
+                # its acknowledgement arrives; freeing them here would race
+                # the worker reading those blocks.
+                self.requests_needing_kv_transfer.pop(request_id, None)
+                self.pending_stop_after_extraction.discard(request_id)
+                if request_id in self.active_kv_transfers:
+                    self.waiting_for_transfer_free.add(request_id)
+                    delay_free_blocks = True
+                else:
+                    self.waiting_for_transfer_free.discard(request_id)
+                    self.transfer_triggered_requests.discard(request_id)
+                logger.debug(
+                    "Skipping downstream KV transfer for request %s with status %s",
+                    request_id,
+                    request.status.name,
+                )
+            elif self._should_transfer_kv_for_request(request_id):
                 already_triggered = request_id in self.transfer_triggered_requests
                 is_active = request_id in self.active_kv_transfers
 
@@ -3082,6 +3559,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     self.waiting_for_transfer_free.add(request_id)
                     self._kv_wait_start_ts[request_id] = time.monotonic()
                     confirmed_computed = self._get_confirmed_num_computed_tokens(request)
+                    if getattr(request, "_pd_terminal_y1", False):
+                        # y1 was already terminal; ignore the extra receive-only
+                        # forward token so D forwards exactly P's prompt KV.
+                        confirmed_computed = request.pd_continuation.prompt_len
                     self._mark_request_for_kv_transfer(request_id, confirmed_computed)
                     # Return KV transfer metadata so it propagates to RequestOutput
                     if request_id in self.requests_needing_kv_transfer:

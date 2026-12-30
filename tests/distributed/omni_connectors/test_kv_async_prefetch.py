@@ -9,6 +9,7 @@ miss/abort paths.  GPU H2D and D2D paths need CUDA (integration tests).
 """
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -405,3 +406,64 @@ def test_wait_prefetch_reports_a_running_prefetch_and_keeps_its_payload():
     finally:
         gate.set()
         receiver.shutdown_prefetch()
+
+
+def test_pd_receive_executor_runs_multiple_receives_concurrently():
+    manager = OmniKVTransferManager(
+        OmniKVCacheConfig(need_recv_cache=True, pd_receive_max_workers=2),
+    )
+    started: list[str] = []
+    release = threading.Event()
+
+    def slow_receive(request_id: str):
+        started.append(request_id)
+        release.wait(timeout=5.0)
+        return None, 0
+
+    manager.receive_kv_cache_for_request = slow_receive
+    try:
+        manager.start_pd_receive("req-a")
+        manager.start_pd_receive("req-b")
+
+        deadline = time.monotonic() + 2.0
+        while len(started) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert set(started) == {"req-a", "req-b"}
+    finally:
+        release.set()
+        manager.shutdown_pd_receive()
+
+
+def test_pd_receive_preemption_retains_started_future_for_readmission():
+    manager = OmniKVTransferManager(
+        OmniKVCacheConfig(need_recv_cache=True, pd_receive_max_workers=2),
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_receive(request_id: str):
+        started.set()
+        release.wait(timeout=5.0)
+        return {"layer_blocks": []}, 1
+
+    manager.receive_kv_cache_for_request = slow_receive
+    try:
+        manager.start_pd_receive("req-retain")
+        assert started.wait(timeout=2.0)
+        fut = manager._pd_receive_futures["req-retain"]
+
+        manager.cancel_pd_receive("req-retain", retain_if_started=True)
+        assert manager._pd_receive_futures["req-retain"] is fut
+
+        manager.start_pd_receive("req-retain")
+        assert manager._pd_receive_futures["req-retain"] is fut
+
+        release.set()
+        fut.result(timeout=5.0)
+        state, data, _ = manager.poll_pd_receive("req-retain")
+        assert state == "done"
+        assert data is not None
+    finally:
+        release.set()
+        manager.shutdown_pd_receive()

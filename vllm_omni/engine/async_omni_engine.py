@@ -40,7 +40,9 @@ from vllm_omni.engine.messages import (
 )
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, StageRuntimeInfo
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorBase
+from vllm_omni.engine.pd_continuation import apply_pd_sampling_intent_to_pair
 from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.entrypoints.pd_utils import PDDisaggregationMixin
 from vllm_omni.inputs.data import OmniInteractionPrompt, OmniSamplingParams, disable_watermarking
 from vllm_omni.tracing import capture_trace_headers
 
@@ -314,6 +316,20 @@ class AsyncOmniEngine(OmniEngineBase):
 
         params = effective_sampling_params_list[0]
         self._validate_stage0_sampling_params(request_id, params, entry_stage_id=entry_stage_id)
+
+        pd_pair = getattr(self, "_pd_pair", None)
+        # Apply the client temperature intent before the prefill is admitted;
+        # otherwise P samples with the YAML temperature and only rebuilt D
+        # receives the request override. Do it before PD resolution so an
+        # intent carried on P is not replaced by the D-owned contract.
+        apply_pd_sampling_intent_to_pair(effective_sampling_params_list, pd_pair)
+        effective_sampling_params_list = PDDisaggregationMixin._resolve_pd_sampling_params(
+            effective_sampling_params_list, pd_pair
+        )
+        params = effective_sampling_params_list[0]
+        if pd_pair is not None and pd_pair[0] == 0:
+            params = PDDisaggregationMixin._prepare_prefill_sampling_params(request_id, params)
+            effective_sampling_params_list[0] = params
 
         # Keep the original prompt for downstream stages (they need the raw
         # dict, e.g. for multi_modal_data).
