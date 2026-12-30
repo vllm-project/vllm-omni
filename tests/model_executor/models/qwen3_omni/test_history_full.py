@@ -109,7 +109,7 @@ def validate_engine_capacity(value: DuplexAppendPlan | DuplexStageSubmission, pr
     DuplexOrchestrator._input_capacity_validator(value.input_capacity)(len(processed["input_ids"][0]))
 
 
-def enable_engine_capacity(h: Harness) -> None:
+def enable_engine_capacity(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     """Let the recording port reject expanded inputs like the real stage port."""
     submit = h.port.submit
 
@@ -117,7 +117,7 @@ def enable_engine_capacity(h: Harness) -> None:
         validate_engine_capacity(submission, h.runner.plugin.processor)
         return await submit(submission)
 
-    h.port.submit = checked_submit
+    monkeypatch.setattr(h.port, "submit", checked_submit)
 
 
 def plan(plugin, history, *, state=None, payload=None, view=None, runtime=None, validate=True):
@@ -197,7 +197,7 @@ def test_full_history_explicit_audio_limit_rejects_without_losing_sources():
         plan(plugin, history, state=state)
     assert len(state.audio_history) == 5 and len(history) == 10
     prompt = plan(plugin, history[2:], state=state)
-    assert len(prompt["multi_modal_data"]["audio"]) == 4
+    assert [audio[0][0] for audio in prompt["multi_modal_data"]["audio"]] == [2, 3, 4, 5]
 
 
 @pytest.mark.parametrize("image_limit", [8, 12])
@@ -299,7 +299,9 @@ def test_full_history_keeps_tool_anchors_outside_the_recent_window():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keep_question", [False, True])
 @pytest.mark.parametrize("policy", ["full_history", "incremental"])
-async def test_history_capacity_error_preserves_session_and_can_retry_after_deletion(keep_question, policy):
+async def test_history_capacity_error_preserves_session_and_can_retry_after_deletion(
+    monkeypatch, keep_question, policy
+):
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, DeleteItem
     from vllm_omni.engine.duplex.config import DuplexSessionState
@@ -309,7 +311,7 @@ async def test_history_capacity_error_preserves_session_and_can_retry_after_dele
         plugin = h.runner.plugin
         plugin._history_runtime = runtime(policy)
         plugin.processor = plugin._history_runtime.processor
-        enable_engine_capacity(h)
+        enable_engine_capacity(h, monkeypatch)
         await h.run(
             CreateItem(
                 item={
@@ -497,7 +499,7 @@ def test_legacy_merged_commits_do_not_duplicate_first_audio():
 
 
 @pytest.mark.asyncio
-async def test_full_history_new_audio_after_capacity_rejection_keeps_original_pcm():
+async def test_full_history_new_audio_after_capacity_rejection_keeps_original_pcm(monkeypatch):
     from tests.engine.duplex.test_session_runner import append_audio
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import Commit, CreateItem, CreateResponse, DeleteItem
@@ -509,7 +511,7 @@ async def test_full_history_new_audio_after_capacity_rejection_keeps_original_pc
         plugin._history_runtime.bind(
             plugin.processor, Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None)
         )
-        enable_engine_capacity(h)
+        enable_engine_capacity(h, monkeypatch)
         await h.run(append_audio(value=0.1))
         await h.run(Commit(final=True, create_response=False))
         await h.run(
@@ -537,7 +539,7 @@ async def test_full_history_new_audio_after_capacity_rejection_keeps_original_pc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remaining", ["text", "audio"])
-async def test_full_history_retry_tracks_interleaved_text_and_committed_audio(remaining):
+async def test_full_history_retry_tracks_interleaved_text_and_committed_audio(monkeypatch, remaining):
     from tests.engine.duplex.test_session_runner import append_audio
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import Commit, CreateItem, CreateResponse, DeleteItem
@@ -549,7 +551,7 @@ async def test_full_history_retry_tracks_interleaved_text_and_committed_audio(re
         plugin._history_runtime.bind(
             plugin.processor, Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=None)
         )
-        enable_engine_capacity(h)
+        enable_engine_capacity(h, monkeypatch)
         await h.run(
             CreateItem(
                 item={

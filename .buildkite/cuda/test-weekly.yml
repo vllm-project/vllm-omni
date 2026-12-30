@@ -341,6 +341,16 @@ steps:
             --run-level "full_model"
         mirror_hardwares: h100_1
 
+      - label: "Omni · H100 · 2-GPU"
+        timeout_in_minutes: 90
+        commands:
+          - >-
+            pytest -sv
+            tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py
+            -m "slow and H100 and omni and cards_2"
+            --run-level "full_model"
+        mirror_hardwares: h100_2
+
       - label: "Omni · H100 · 4-GPU"
         timeout_in_minutes: 90
         commands:
