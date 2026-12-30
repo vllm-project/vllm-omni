@@ -7,6 +7,7 @@ import json
 import stat
 import zipfile
 from collections import namedtuple
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -148,6 +149,58 @@ class TestPipelineArgumentsHandling:
         assert isinstance(output, DiffusionOutput)
         assert isinstance(output.output, MockPipelineOutput)
         assert output.output.image is stub_image
+
+    @pytest.mark.parametrize("request_id, warmup", [("dummy_req_id", True), ("diffusers-backend", False)])
+    def test_hunyuan_sparsp_forward_fills_only_the_warmup_caption(self, mocker, request_id, warmup):
+        from vllm_omni.diffusion.models.diffusers_adapter.hunyuan_sparsp import HunyuanSparSPAdapter
+
+        adapter = DiffusersAdapterPipeline(od_config=_make_od_config())
+        adapter._sparsp_role = "hunyuan_video.video_joint"
+        adapter._hunyuan_sparsp = SimpleNamespace(
+            fill_warmup_caption=HunyuanSparSPAdapter.fill_warmup_caption,
+            caption_validation_scope=lambda kwargs: nullcontext(),
+        )
+        MockPipeline = type("MockPipeline", (DiffusionPipeline,), {})
+        adapter._pipeline = MockPipeline()
+        call = mocker.patch.object(MockPipeline, "__call__", return_value=SimpleNamespace(image=None))
+
+        adapter.forward(_make_batch(request_id=request_id, prompt="dummy run"))
+
+        prompt = call.call_args.kwargs["prompt"]
+        assert (prompt.split() == ["dummy"] * 256) if warmup else (prompt == "dummy run")
+
+    @pytest.mark.parametrize("owner", ["pipeline", "vae"])
+    def test_adapter_load_weights_enables_vae_slicing_and_tiling(self, mocker, owner):
+        calls: list[str] = []
+
+        class VAEOnlyPipeline:
+            vae = SimpleNamespace(
+                enable_slicing=lambda: calls.append("vae.slicing"),
+                enable_tiling=lambda: calls.append("vae.tiling"),
+            )
+
+            def __call__(self, prompt=None):
+                return None
+
+            def to(self, device):
+                return self
+
+        class LegacyPipeline(VAEOnlyPipeline):
+            def enable_vae_slicing(self):
+                calls.append("pipeline.slicing")
+
+            def enable_vae_tiling(self):
+                calls.append("pipeline.tiling")
+
+        mocker.patch(
+            "vllm_omni.diffusion.models.diffusers_adapter.pipeline_diffusers_adapter.DiffusionPipeline.from_pretrained",
+            return_value=LegacyPipeline() if owner == "pipeline" else VAEOnlyPipeline(),
+        )
+
+        adapter = DiffusersAdapterPipeline(od_config=_make_od_config(vae_use_slicing=True, vae_use_tiling=True))
+        adapter.load_weights()
+
+        assert calls == [f"{owner}.slicing", f"{owner}.tiling"]
 
     @staticmethod
     def _make_adapter(backend: str, set_attention_backend):
