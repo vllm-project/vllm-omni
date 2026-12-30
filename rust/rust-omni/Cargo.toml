@@ -1,0 +1,8 @@
+[package]
+name = "rust-omni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
