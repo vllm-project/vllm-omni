@@ -379,9 +379,6 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     request_state.discard_stale_audio(num_samples, output_turn_id)
             return
 
-        if stage_id == 1 and raw_audio is None and not is_last_tts_chunk(mm_output):
-            # The Talker repeats its text and turn_end before Code2Wav drains.
-            return
         mm_text = _llm_output_text(mm_output)
         if mm_text:
             text = mm_text
@@ -417,6 +414,10 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             if listen_turn_id is not None:
                 listen_result["model_turn_id"] = listen_turn_id
             yield listen_result
+            return
+
+        if stage_id == 1 and raw_audio is None and not tts_is_last_chunk:
+            # The Talker repeats its text and turn_end before Code2Wav drains.
             return
 
         if not self.thinker_only and stage_id == 0 and (context.projects_intermediate or "audio" in context.modalities):

@@ -618,7 +618,10 @@ class DuplexOmni(AsyncOmni):
     ) -> None:
         """Send one weight chunk behind the fence; a failure marks the fence dirty."""
         with self._weight_write("update_weights"):
-            await super().update_weights(request, update_info=update_info)
+            if update_info is msgspec.UNSET:
+                await super().update_weights(request)
+            else:
+                await super().update_weights(request, update_info=update_info)
 
     async def finish_weight_update(
         self, weight_version: str | None = None, update_id: str | None = None
