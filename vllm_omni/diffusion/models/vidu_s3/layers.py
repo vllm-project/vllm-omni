@@ -76,8 +76,8 @@ def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attenti
     )
 
 
-def select_vidu_video_attention(attention: Attention) -> Callable[[Tensor, Tensor, Tensor], Tensor]:
-    """Select the video path separately from caption, reference and audio attention."""
+def select_vidu_refiner_attention(attention: Attention) -> Callable[[Tensor, Tensor, Tensor], Tensor]:
+    """Use optional Ascend acceleration only for the Avatar Mini refiner."""
     if current_omni_platform.is_npu():
         config = get_current_diffusion_config_or_none()
         if config is not None:

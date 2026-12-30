@@ -47,13 +47,9 @@ def _is_910b(device: torch.device) -> bool:
 def maybe_wrap_laser_attention(attention: Attention, config: OmniDiffusionConfig) -> nn.Module:
     """Keep backend overrides and multi-device deployments on the shared path."""
     cfg = config.model_config or {}
-    option = {
-        "vidu_s3.refiner": "enable_refiner_laser_attention",
-        "vidu_s3.backbone": "enable_backbone_laser_attention",
-    }.get(attention.role)
     if (
-        option is None
-        or cfg.get(option) is not True
+        attention.role != "vidu_s3.refiner"
+        or cfg.get("enable_refiner_laser_attention") is not True
         or cfg.get("model_variant") != "avatar-mini"
         or config.parallel_config.world_size != 1
         or attention.backend_explicit
@@ -93,17 +89,13 @@ class _ViduLaserAttention(nn.Module):
         self.kernel = kernel
 
     def forward(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        if self.fallback.role == "vidu_s3.refiner":
-            eligible = q.shape == k.shape and q.shape[1] >= 4000
-        else:
-            eligible = 0 < q.shape[1] < k.shape[1]
         if (
-            not eligible
+            q.ndim != 4
+            or q.shape != k.shape
+            or q.shape != v.shape
             or q.shape[0] != 1
-            or k.shape[0] != 1
+            or q.shape[1] < 4000
             or q.shape[2:] != (32, 128)
-            or k.shape[2:] != (32, 128)
-            or k.shape != v.shape
             or not (q.dtype == k.dtype == v.dtype == torch.bfloat16)
             or not (q.device == k.device == v.device == self.device)
         ):

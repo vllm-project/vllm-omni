@@ -66,8 +66,8 @@ On supported Ascend NPUs, `FlashAttentionImpl.forward_fa_npu` runs native
 dense calls when `mindiesd` is absent, while retaining
 `mindiesd.attention_forward` when `mindiesd` is installed.
 
-Vidu S3 Avatar Mini can opt into stock MindIE-SD LaserAttention separately
-for refiner and backbone on a single Ascend 910B. The model wraps only the
+Vidu S3 Avatar Mini can opt into stock MindIE-SD LaserAttention
+for the refiner on a single Ascend 910B. The model wraps only the
 default FlashAttention layer for eligible unmasked calls. Explicit backend
 selection, attention schedules and KV precision overrides take precedence.
 See the [Ascend recipe](../../../recipes/GensPI/Vidu-S3-Ascend.md#optional-laserattention-for-single-device-avatar-mini-on-ascend-a2).

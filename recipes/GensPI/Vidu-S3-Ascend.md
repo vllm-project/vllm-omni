@@ -141,24 +141,21 @@ interaction require separate validation.
 
 ## Optional LaserAttention for single-device Avatar Mini on Ascend A2
 
-Both switches default to `false`. Start with the refiner alone. Enabling
-the backbone can introduce larger visual differences for a smaller latency
-gain. Compare generated video with the same inputs and seed before deploying.
+Set `enable_refiner_laser_attention` to `true` to use stock MindIE-SD
+LaserAttention in the refiner. It defaults to `false`. MindIE-SD converts
+V to FP16 internally, so compare generated video with matching inputs
+and seed before deploying.
 
 ```yaml
 model_config:
   model_variant: avatar-mini
   enable_refiner_laser_attention: true
-  enable_backbone_laser_attention: false
 ```
 
-Set either or both flags to `true` to use stock MindIE-SD LaserAttention
-on eligible BF16 calls. It converts V to FP16 internally. The refiner
-requires at least 4,000 tokens. The backbone accepts video windows with more
-KV tokens than queries, including different history lengths and resolutions.
-Caption, reference and audio calls keep
-the normal backend. Use the default attention configuration and leave
-`MINDIE_SD_FA_TYPE` unset. Keep conditioning on CPU or the same 910B.
+This option applies only to batch-one BF16 self-attention with 32 heads,
+head dimension 128 and at least 4,000 tokens. Use the default attention
+configuration and leave `MINDIE_SD_FA_TYPE` unset. Keep conditioning on
+CPU or the same 910B. Other calls keep their normal backend.
 
 ## Avatar Mini VAE on Ascend A2
 

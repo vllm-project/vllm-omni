@@ -33,16 +33,13 @@ def setup_laser(monkeypatch):
     return fallback, config, kernel
 
 
-@pytest.mark.parametrize("refiner,backbone", [(False, False), (True, False), (False, True), (True, True)])
-def test_independent_opt_in(setup_laser, refiner, backbone):
+def test_refiner_opt_in_only(setup_laser):
     fallback, config, _ = setup_laser
-    if refiner:
-        config.model_config["enable_refiner_laser_attention"] = True
-    if backbone:
-        config.model_config["enable_backbone_laser_attention"] = True
-    for stage, enabled in (("refiner", refiner), ("backbone", backbone)):
-        fallback.role = f"vidu_s3.{stage}"
-        assert (vidu_s3.maybe_wrap_laser_attention(fallback, config) is not fallback) == enabled
+    assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
+    config.model_config["enable_refiner_laser_attention"] = True
+    assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is not fallback
+    fallback.role = "vidu_s3.backbone"
+    assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
 
 
 @pytest.mark.parametrize("npu", [True, False])
@@ -52,17 +49,15 @@ def test_model_config_wiring(setup_laser, monkeypatch, npu):
     monkeypatch.setattr(layers, "current_omni_platform", SimpleNamespace(is_npu=lambda: npu))
     monkeypatch.setattr(layers, "Attention", Mock(return_value=fallback))
     with set_current_diffusion_config(config):
-        layer = layers.select_vidu_video_attention(layers.build_vidu_attention(32, 128, role="vidu_s3.refiner"))
+        layer = layers.select_vidu_refiner_attention(layers.build_vidu_attention(32, 128, role="vidu_s3.refiner"))
     assert (layer is not fallback) == npu
 
 
-def test_non_a2_keeps_both_roles(setup_laser, monkeypatch):
+def test_non_a2_keeps_default(setup_laser, monkeypatch):
     fallback, config, kernel = setup_laser
     monkeypatch.setattr(vidu_s3, "_is_910b", lambda device: False)
-    config.model_config.update(enable_refiner_laser_attention=True, enable_backbone_laser_attention=True)
-    for role in ("vidu_s3.refiner", "vidu_s3.backbone"):
-        fallback.role = role
-        assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
+    config.model_config["enable_refiner_laser_attention"] = True
+    assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
     kernel.assert_not_called()
 
 
@@ -104,27 +99,25 @@ def test_preserve_default(setup_laser, monkeypatch, case):
     assert vidu_s3.maybe_wrap_laser_attention(fallback, config) is fallback
 
 
-@pytest.mark.parametrize("kv", [4767, 7863, 10959, 14055, 17151, 20247, 23360, 16539, 8123])
-def test_stock_kernel_layout_and_fallback(setup_laser, kv):
+@pytest.mark.parametrize("tokens", [4000, 16537, 16539])
+def test_stock_kernel_layout_and_fallback(setup_laser, tokens):
     fallback, config, kernel = setup_laser
-    stage = "refiner" if kv == 16539 else "backbone"
-    fallback.role = f"vidu_s3.{stage}"
-    config.model_config[f"enable_{stage}_laser_attention"] = True
+    config.model_config["enable_refiner_laser_attention"] = True
     layer = vidu_s3.maybe_wrap_laser_attention(fallback, config)
-    tokens = kv if stage == "refiner" else (1728 if kv == 8123 else 3096)
     q = torch.empty(1, tokens, 32, 128, device="meta", dtype=torch.bfloat16)
-    k = q.new_empty(1, kv, 32, 128)
+    k = torch.empty_like(q)
     v = torch.empty_like(k)
     assert layer(q, k, v).shape == q.shape
     args, kwargs = kernel.call_args
-    for arg, length in zip(args, (tokens, kv, kv)):
-        assert arg.shape == (1, 32, length, 128)
+    assert len(args) == 3
+    for arg in args:
+        assert arg.shape == (1, 32, tokens, 128)
         assert arg.is_contiguous()
         assert arg.dtype == torch.bfloat16
     assert kwargs == dict(
         head_first=True, scale=128**-0.5, opt_mode="manual", op_type="ascend_laser_attention", layout="BNSD"
     )
-    for inputs in ((q, k[:, :-1], v), (q, k, v.half()), (q[:, :100], k[:, :100], v[:, :100])):
+    for inputs in ((q, k[:, :-1], v), (q, k, v.half()), (q[:, :3999], k[:, :3999], v[:, :3999])):
         assert layer(*inputs) is fallback.return_value
         fallback.assert_called_with(*inputs)
     kernel.assert_called_once()

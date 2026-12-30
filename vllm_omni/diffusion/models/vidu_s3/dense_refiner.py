@@ -32,7 +32,7 @@ from .layers import (
     ViduProjections,
     build_vidu_attention,
     precompute_adaln,
-    select_vidu_video_attention,
+    select_vidu_refiner_attention,
     validate_online_mxfp8,
 )
 from .utils import (
@@ -337,7 +337,7 @@ class RefinerAttention(nn.Module):
         self.local_heads = heads // cp_size
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
         attention = build_vidu_attention(self.local_heads, self.head_dim, role="vidu_s3.refiner")
-        self._attention = select_vidu_video_attention(attention)
+        self._attention = select_vidu_refiner_attention(attention)
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
