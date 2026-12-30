@@ -78,8 +78,12 @@ def _serialized_fp8_config():
 
 @pytest.fixture
 def serialized_checkpoint(monkeypatch):
-    online = build_base_transformer(_tiny_config(), _config(quantization_config=DiffusionFp8Config())).eval()
-    online.load_weights(_oracle().state_dict().items())
+    return _make_serialized_checkpoint(_tiny_config(), monkeypatch)
+
+
+def _make_serialized_checkpoint(cfg, monkeypatch):
+    online = build_base_transformer(cfg, _config(quantization_config=DiffusionFp8Config())).eval()
+    online.load_weights(_oracle(cfg).state_dict().items())
     state = online.state_dict()
     for name in online.expert_weight_names():
         state[f"{name}_scale"] = online.get_buffer(f"{name}_scale").clone()
@@ -123,6 +127,47 @@ def test_serialized_fp8_experts(tmp_path, monkeypatch, serialized_checkpoint, fr
     if world_size == 1:
         inputs = _inputs()
         assert torch.equal(model(*inputs), online(*inputs))
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("from_directory", [False, True])
+def test_serialized_fp8_partially_padded_rank(tmp_path, monkeypatch, from_directory):
+    # With 16 heads over three ranks, rank 2 owns heads 12..15 and pads two more.
+    cfg = _tiny_config()
+    cfg = replace(cfg, moe=replace(cfg.moe, num_heads=16, split_merge_intermediate_size=128))
+    online, state = _make_serialized_checkpoint(cfg, monkeypatch)
+    for i, name in enumerate(online.expert_weight_names(), 1):
+        scale = state[f"{name}_scale"]
+        scale.copy_(i + torch.arange(scale.numel()).view_as(scale) / scale.numel())
+
+    monkeypatch.setattr(modeling, "get_magi2_ulysses_group", lambda: Magi2ParallelGroup(None, 3, 2))
+    config = _serialized_fp8_config()
+    config.parallel_config = DiffusionParallelConfig(
+        data_parallel_size=1, ulysses_degree=3, ulysses_mode="advanced_uaa"
+    )
+    model = build_base_transformer(cfg, config).eval()
+
+    def load():
+        if from_directory:
+            _write_checkpoint(state, str(tmp_path))
+            dense = ((k, v) for k, v in state.items() if not _is_expert_bank(k.removesuffix("_scale")))
+            return model.load_weights(dense, expert_checkpoint_dir=str(tmp_path))
+        return model.load_weights(state.items())
+
+    assert load() == set(state)
+    actual = model.state_dict()
+    # Six experts per head: 24 real rows followed by 12 virtual rows.
+    for name in online.expert_weight_names():
+        for key in (name, f"{name}_scale"):
+            source = state[key]
+            fill = 1e-12 / 448 if key.endswith("_scale") else 0
+            expected = source.new_full((36, *source.shape[1:]), fill)
+            expected[:24].copy_(source[72:])
+            assert torch.equal(actual[key].view(torch.uint8), expected.view(torch.uint8)), key
+
+    state[f"{online.expert_weight_names()[0]}_scale"][-1, -1] = 0
+    with pytest.raises(ValueError, match="finite and positive"):
+        load()
 
 
 def test_serialized_fp8_requires_cuda(monkeypatch):
