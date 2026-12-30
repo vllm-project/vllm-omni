@@ -3998,13 +3998,39 @@ def test_avatar_selector_preserves_audio_and_handles_split_boundary(monkeypatch,
     assert (video, audio) == ("video", "audio")
 
 
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_refiner_affine_dispatch_without_variant(monkeypatch, with_audio):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
+
+    block = ref.RefinerBlock.__new__(ref.RefinerBlock)
+    torch.nn.Module.__init__(block)
+    block.x_modulation = torch.ones(2, 4, 128)
+    block.self_attention = lambda video, audio, *_: (video, audio)
+    block.x_mlp = torch.nn.Identity()
+    video = torch.ones(1, 7, 128, dtype=torch.bfloat16)
+    audio = None
+    if with_audio:
+        block.a_modulation = torch.ones(4, 128)
+        block.a_mlp = torch.nn.Identity()
+        audio = video[:, :3].clone()
+    single = Mock(wraps=ref.refiner_affine)
+    pair = Mock(wraps=ref.refiner_affine_pair)
+    monkeypatch.setattr(ref, "refiner_affine", single)
+    monkeypatch.setattr(ref, "refiner_affine_pair", pair)
+    out, audio_out = block(video, audio, 0, None, None)
+    assert out.shape == video.shape
+    assert (audio_out is not None) == with_audio
+    assert single.call_count == (4 if with_audio else 2)
+    assert pair.call_count == (2 if with_audio else 1)
+    assert all(call.kwargs["prefer_fused"] for call in single.call_args_list + pair.call_args_list)
+
+
 @pytest.mark.parametrize("scalar", [0, 1])
 def test_avatar_selector_block_output_bytes(scalar):
     from vllm_omni.diffusion.models.vidu_s3 import dense_refiner as ref
 
     block = ref.RefinerBlock.__new__(ref.RefinerBlock)
     torch.nn.Module.__init__(block)
-    block.prefer_fused_affine = True
     block.x_modulation = torch.linspace(-0.75, 1.25, 2 * 4 * 128).view(2, 4, 128)
     block.self_attention = lambda video, audio, *_: (video, audio)
     block.x_mlp = torch.nn.Identity()

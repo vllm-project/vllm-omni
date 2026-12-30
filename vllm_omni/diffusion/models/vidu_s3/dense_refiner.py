@@ -98,7 +98,6 @@ class ViduS3DenseRefiner(nn.Module):
         gemm_backend: str | None = None,
         quant_config: QuantizationConfig | None = None,
         task: str = "avatar",
-        variant: str | None = None,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
     ) -> None:
@@ -162,7 +161,6 @@ class ViduS3DenseRefiner(nn.Module):
                     heads,
                     ffn,
                     avatar=avatar,
-                    prefer_fused_affine=avatar and variant == "mini",
                     quantized=gemm_backend == "int8",
                     cp_group=cp_group,
                     tp_group=tp_group,
@@ -451,10 +449,8 @@ class RefinerBlock(nn.Module):
         quantized: bool,
         cp_group=None,
         tp_group=None,
-        prefer_fused_affine: bool = False,
     ):
         super().__init__()
-        self.prefer_fused_affine = prefer_fused_affine
         self.self_attention = RefinerAttention(
             hidden,
             heads,
@@ -493,20 +489,19 @@ class RefinerBlock(nn.Module):
         if isinstance(selector, int):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
-        prefer_fused = self.prefer_fused_affine
-        video_input = refiner_affine(video, xs, selector=selector, prefer_fused=prefer_fused)
+        video_input = refiner_affine(video, xs, selector=selector, prefer_fused=True)
         audio_input = None
         if audio is not None:
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
-            audio_input = refiner_affine(audio, audio_attn_scale, prefer_fused=prefer_fused)
+            audio_input = refiner_affine(audio, audio_attn_scale, prefer_fused=True)
         vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
-        video, video_input = refiner_affine_pair(vx, xg, video, xms, selector=selector, prefer_fused=prefer_fused)
+        video, video_input = refiner_affine_pair(vx, xg, video, xms, selector=selector, prefer_fused=True)
         video_update = self.x_mlp(video_input)
-        video = refiner_affine(video_update, xmg, video, selector=selector, prefer_fused=prefer_fused)
+        video = refiner_affine(video_update, xmg, video, selector=selector, prefer_fused=True)
         if audio is not None:
-            audio, audio_input = refiner_affine_pair(ax, ag, audio, ams, prefer_fused=prefer_fused)
+            audio, audio_input = refiner_affine_pair(ax, ag, audio, ams, prefer_fused=True)
             audio_update = self.a_mlp(audio_input)
-            audio = refiner_affine(audio_update, amg, audio, prefer_fused=prefer_fused)
+            audio = refiner_affine(audio_update, amg, audio, prefer_fused=True)
         return video, audio
 
 
