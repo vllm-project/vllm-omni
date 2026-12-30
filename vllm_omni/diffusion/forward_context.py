@@ -640,9 +640,6 @@ def set_forward_context_attention_layout(attention_layout: int | None) -> None:
 
 
 class DenoiseProgressMixin:
-    if TYPE_CHECKING:
-        scheduler: Any
-
     def record_denoise_step(
         self,
         step_idx: int | None,
@@ -657,6 +654,9 @@ class DenoiseProgressMixin:
         ``scheduler`` defaults to ``self.scheduler``; it is read only for a ``timestep`` to normalize, or
         for sigma windows without an explicit ``sigma``, which then read ``scheduler.sigmas[step_idx]``.
         """
+        if TYPE_CHECKING:
+            assert hasattr(self, "scheduler")
+
         set_forward_context_denoise_step_idx(step_idx)
         if _forward_context is None:
             return
