@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -44,6 +45,7 @@ class ActiveResponse:
     #: response.done) are still being sent. A response.cancel arriving in
     #: this window must not tear the finished item out of the conversation.
     closing: bool = False
+    submitted: asyncio.Future[None] | None = None
 
 
 def _default_config() -> types.RealtimeSessionCreateRequest:
