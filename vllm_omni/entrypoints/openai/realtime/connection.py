@@ -1257,8 +1257,19 @@ class OpenAIFullDuplexConnection:
             return
 
         if had_active_response:
-            if s.active_response is not None:
-                await self._cancel_active_response()
+            if s.active_response is not None and not await self._cancel_active_response():
+                if not self._send_lock.locked():
+                    await self._send_error(
+                        "Previous response is still finishing; retry response.create once it completes",
+                        "conversation_already_has_active_response",
+                        event_id=event.event_id,
+                    )
+                else:
+                    logger.warning(
+                        "Previous response is still finishing and holds the send lock; "
+                        "rejecting replacement response.create without blocking"
+                    )
+                return
             try:
                 preflight_items = await self._truncate_prompt_items(response)
             except VLLMValidationError as exc:
@@ -2032,31 +2043,32 @@ class OpenAIFullDuplexConnection:
             return
         await self._cancel_active_response()
 
-    async def _wait_for_closing_response(self) -> None:
+    async def _wait_for_closing_response(self) -> bool:
         if not self._response_task or self._response_task.done():
-            return
+            return True
         try:
             await asyncio.wait_for(
                 asyncio.shield(self._response_task),
                 timeout=self._CLOSING_CANCEL_WAIT_TIMEOUT_S,
             )
+            return True
         except asyncio.TimeoutError:
             logger.warning(
                 "Timed out waiting %.1fs for closing response task during cancellation",
                 self._CLOSING_CANCEL_WAIT_TIMEOUT_S,
             )
+            return False
 
-    async def _cancel_active_response(self) -> None:
+    async def _cancel_active_response(self) -> bool:
         active = self.session.active_response
         if active is None:
-            return
+            return True
         self._response_cancel_event.set()
         if getattr(active, "closing", False) and self._connected:
             # Generation already finished and closing events are being flushed;
             # cancelling the task now would jump to _finish_cancelled_response
             # and remove the item that the client has already received.
-            await self._wait_for_closing_response()
-            return
+            return await self._wait_for_closing_response()
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
         # the request, but never pushes a completion sentinel through the
         # per-request output queue -- so it does NOT by itself unblock
@@ -2070,13 +2082,14 @@ class OpenAIFullDuplexConnection:
             logger.exception("Failed to abort request %s", active.request_id)
         if self._response_task and not self._response_task.done():
             if getattr(active, "closing", False) and self._connected:
-                await self._wait_for_closing_response()
+                return await self._wait_for_closing_response()
             else:
                 self._response_task.cancel()
                 try:
                     await self._response_task
                 except asyncio.CancelledError:
                     pass
+        return True
 
     async def _cancel_active_transcription(self) -> None:
         """Abort the in-flight ASR request and stop the transcription worker.

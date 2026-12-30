@@ -2300,3 +2300,154 @@ async def test_cancel_during_closing_events_timeout_does_not_hang_or_clobber_act
     assert any(
         event["type"] == "response.done" and event["response"]["id"] == old_active.response_id for event in events
     )
+
+
+@pytest.mark.asyncio
+async def test_replacement_response_create_during_closing_timeout_preserves_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second response.create must not rebuild history before a stalled closing turn commits."""
+    monkeypatch.setattr(OpenAIFullDuplexConnection, "_CLOSING_CANCEL_WAIT_TIMEOUT_S", 0.05)
+    stalled_send = asyncio.Event()
+    release_send = asyncio.Event()
+    abort_calls: list[str] = []
+    submitted_conversations: list[list[dict[str, Any]]] = []
+
+    websocket = _FakeWebSocket()
+    orig_send_text = websocket.send_text
+
+    async def stalled_send_text(data: str) -> None:
+        payload = json.loads(data)
+        if payload.get("type") == "response.output_text.done":
+            stalled_send.set()
+            await release_send.wait()
+        await orig_send_text(data)
+
+    monkeypatch.setattr(websocket, "send_text", stalled_send_text)
+
+    async def generate(**_kwargs: Any):
+        yield SimpleNamespace(
+            final_output_type="text",
+            prompt_token_ids=None,
+            outputs=[SimpleNamespace(text="completed assistant turn", token_ids=[1, 2], finish_reason="stop")],
+        )
+
+    async def abort(request_id: str) -> None:
+        abort_calls.append(request_id)
+
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
+        default_sampling_params_list=[],
+        generate=generate,
+        abort=abort,
+    )
+    connection, renderer = _make_connection(websocket=websocket, engine=engine)
+    connection.session.insert_item(_message_item("user_1", "first user message"))
+    response = _ResolvedResponse(
+        input=None,
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    old_active = ActiveResponse(response_id="resp_stalled", request_id="req_stalled")
+    connection.session.active_response = old_active
+    old_task = asyncio.create_task(connection._run_response(old_active.response_id, response, {"prompt_token_ids": []}))
+    connection._response_task = old_task
+
+    await asyncio.wait_for(stalled_send.wait(), timeout=2.0)
+
+    # First replacement attempt times out while old_task holds _send_lock on output_text.done.
+    await asyncio.wait_for(
+        connection._handle_response_create(SimpleNamespace(event_id="evt_replace_1", response=None)),
+        timeout=1.0,
+    )
+
+    assert abort_calls == []
+    assert not old_task.done()
+    assert connection.session.active_response is old_active
+    assert connection._response_task is old_task
+
+    # Let the stalled closing response finish and commit its assistant message.
+    release_send.set()
+    await asyncio.wait_for(old_task, timeout=2.0)
+    assert connection.session.active_response is None
+    assert any(item.role == "assistant" for item in connection.session.items)
+
+    # Retrying response.create with default input now includes the committed assistant turn.
+    async def capture_run(_response_id: str, _response: Any, _engine_input: dict[str, Any]) -> None:
+        submitted_conversations.append(renderer.conversations[-1])
+        connection.session.active_response = None
+
+    connection._run_response = capture_run
+    await connection._handle_response_create(SimpleNamespace(event_id="evt_replace_2", response=None))
+    assert connection._response_task is not None
+    await asyncio.wait_for(connection._response_task, timeout=2.0)
+
+    assert len(submitted_conversations) == 1
+    assert _prompt_texts(submitted_conversations[0]) == [
+        "first user message",
+        "completed assistant turn",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replacement_response_create_during_aclose_timeout_emits_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When gen.aclose() times out without holding _send_lock, reject replacement with an error event."""
+    monkeypatch.setattr(OpenAIFullDuplexConnection, "_CLOSING_CANCEL_WAIT_TIMEOUT_S", 0.05)
+    aclose_started = asyncio.Event()
+    release_aclose = asyncio.Event()
+
+    class _StallingAcloseGen:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            aclose_started.set()
+            await release_aclose.wait()
+
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
+        default_sampling_params_list=[],
+        generate=lambda **_kwargs: _StallingAcloseGen(),
+        abort=lambda _rid: asyncio.sleep(0),
+    )
+    websocket = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=websocket, engine=engine)
+    connection.session.insert_item(_message_item("user_1", "hello"))
+    response = _ResolvedResponse(
+        input=None,
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    old_active = ActiveResponse(response_id="resp_aclose_stalled", request_id="req_aclose_stalled")
+    connection.session.active_response = old_active
+    old_task = asyncio.create_task(connection._run_response(old_active.response_id, response, {"prompt_token_ids": []}))
+    connection._response_task = old_task
+
+    await asyncio.wait_for(aclose_started.wait(), timeout=2.0)
+    await asyncio.wait_for(
+        connection._handle_response_create(SimpleNamespace(event_id="evt_replace_aclose", response=None)),
+        timeout=1.0,
+    )
+
+    assert not old_task.done()
+    assert connection.session.active_response is old_active
+    errors = [event for event in _websocket_events(websocket) if event["type"] == "error"]
+    assert len(errors) == 1
+    assert errors[0]["error"]["code"] == "conversation_already_has_active_response"
+    assert errors[0]["error"]["event_id"] == "evt_replace_aclose"
+
+    release_aclose.set()
+    await asyncio.wait_for(old_task, timeout=2.0)
