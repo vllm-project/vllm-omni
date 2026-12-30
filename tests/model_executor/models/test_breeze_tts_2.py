@@ -76,6 +76,7 @@ def _flat_codec_name(name: str) -> str:
 @pytest.fixture
 def reference_codec(mocker):
     """A Breeze reference encoder, a random flat checkpoint and the codec that produced it."""
+    mocker.patch.object(torch.accelerator, "empty_cache")
     config = Qwen3TTSTokenizerV2Config(
         encoder_config=dict(
             hidden_size=16,
