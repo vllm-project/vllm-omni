@@ -1277,6 +1277,7 @@ class OpenAIFullDuplexConnection:
                                 "The previous response is still finishing; retry the request once it completes",
                                 "server_error",
                                 event_id=event.event_id,
+                                error_type="server_error",
                             )
                         except Exception:
                             logger.debug("[realtime] could not deliver still-finishing error", exc_info=True)

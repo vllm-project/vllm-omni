@@ -2517,6 +2517,47 @@ async def test_response_cancel_during_generator_cleanup_keeps_the_finished_item(
 
 
 @pytest.mark.asyncio
+async def test_response_create_closing_timeout_reports_server_error() -> None:
+    """A client that resumes reading gets a server error for the rejected create."""
+    sending_done = asyncio.Event()
+    release_done = asyncio.Event()
+    error_sent = asyncio.Event()
+
+    class _SlowCloseWebSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            event_type = json.loads(message)["type"]
+            if event_type == "response.output_text.done":
+                sending_done.set()
+                await release_done.wait()
+            await super().send_text(message)
+            if event_type == "error":
+                error_sent.set()
+
+    websocket = _SlowCloseWebSocket()
+    connection = _make_run_connection(websocket)
+    connection.session.config.output_modalities = ["text"]
+    connection._closing_drain_timeout = 0.0
+    first_task = asyncio.create_task(
+        _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
+    )
+    connection._response_task = first_task
+    try:
+        await asyncio.wait_for(sending_done.wait(), timeout=5.0)
+        event = types.ResponseCreateEvent(type="response.create", event_id="evt_replacement", response=None)
+        await asyncio.wait_for(connection._handle_response_create(event), timeout=5.0)
+        assert not first_task.done()
+    finally:
+        release_done.set()
+        await asyncio.wait_for(first_task, timeout=5.0)
+
+    await asyncio.wait_for(error_sent.wait(), timeout=5.0)
+    (error,) = [event["error"] for event in _websocket_events(websocket) if event["type"] == "error"]
+    assert error["type"] == "server_error"
+    assert error["code"] == "server_error"
+    assert error["event_id"] == "evt_replacement"
+
+
+@pytest.mark.asyncio
 async def test_stalled_closing_send_does_not_block_disconnect() -> None:
     """A closing send stuck on a client that stopped reading must not block
     the receive loop: the dispatcher's wait for the closing task is bounded, a
