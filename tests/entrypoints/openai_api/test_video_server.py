@@ -1447,6 +1447,21 @@ def test_r1_http_rejects_video_upload_as_image(endpoint, test_client, mocker):
     assert engine.captured_prompt is None
 
 
+@pytest.fixture(params=["runtime", "stage"])
+def preview_engine(test_client, request):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    if request.param == "stage":
+        from vllm_omni.config.config_factory import StageConfigFactory
+
+        engine.model_class_name = None
+        config = StageConfigFactory.create_typed_default_diffusion("local-model", {"model_class_name": "Magi2Pipeline"})
+        engine.stage_configs = list(config.stage_configs)
+        test_client.app.state.stage_configs = engine.stage_configs
+    else:
+        engine.model_class_name = "Magi2Pipeline"
+    return engine
+
+
 @pytest.mark.parametrize(
     "fields,expected_fps",
     [
@@ -1457,9 +1472,8 @@ def test_r1_http_rejects_video_upload_as_image(endpoint, test_client, mocker):
         ({"seconds": "10", "fps": "15"}, 15),
     ],
 )
-def test_magi2_preview_job_timing(test_client, mocker: MockerFixture, fields, expected_fps):
-    engine = test_client.app.state.openai_serving_video._engine_client
-    engine.model_class_name = "Magi2Pipeline"
+def test_magi2_preview_job_timing(test_client, preview_engine, mocker: MockerFixture, fields, expected_fps):
+    engine = preview_engine
     original = engine.generate
     ready, finish = threading.Event(), threading.Event()
 
@@ -1485,7 +1499,8 @@ def test_magi2_preview_job_timing(test_client, mocker: MockerFixture, fields, ex
         finish.set()
     done = _wait_for_status(test_client, queued["id"], "completed")
     params = engine.captured_sampling_params_list[0]
-    assert (params.num_frames, params.fps) == (125, expected_fps)
+    assert (params.num_frames, params.fps, params.frame_rate) == (125, expected_fps, expected_fps)
+    assert (params.width, params.height, params.num_inference_steps) == (896, 512, 100)
     for payload in (queued, active, done):
         assert (payload["num_frames"], payload["fps"]) == (params.num_frames, params.fps)
         assert payload["seconds"] == fields.get("seconds", "4")
@@ -1495,9 +1510,8 @@ def test_magi2_preview_job_timing(test_client, mocker: MockerFixture, fields, ex
     assert done["duration_s"] == pytest.approx(duration)
 
 
-def test_magi2_preview_invalid_seconds_remains_async(test_client):
-    engine = test_client.app.state.openai_serving_video._engine_client
-    engine.model_class_name = "Magi2Pipeline"
+def test_magi2_preview_invalid_seconds_remains_async(test_client, preview_engine):
+    engine = preview_engine
     response = test_client.post("/v1/videos", data={"prompt": "A fox", "seconds": "5"})
     assert response.status_code == 200, response.text
     queued = response.json()
@@ -1669,10 +1683,11 @@ def test_magi2_rejects_invalid_or_conflicting_video_fields(test_client, endpoint
     assert engine.captured_prompt is None
 
 
-def test_magi2_stage_only_keeps_reference_size():
+@pytest.mark.parametrize("arch", ["Magi2VideoPipeline", "Magi2Pipeline"])
+def test_magi2_stage_only_keeps_reference_size(arch):
     engine = FakeAsyncOmni()
     engine.model_class_name = None
-    engine.stage_configs[0].model_arch = "Magi2VideoPipeline"
+    engine.stage_configs[0].model_arch = arch
     handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="local-model", stage_configs=engine.stage_configs)
     try:
         request = VideoGenerationRequest(prompt="A forest", extra_params={"resolution": "540p"})

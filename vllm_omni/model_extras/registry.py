@@ -506,6 +506,12 @@ def get_extra_output_params(model_class_name: str | None) -> frozenset[str]:
     return spec.get("extra_output_params", frozenset()) if spec is not None else frozenset()
 
 
+def has_fixed_video_generation_defaults(model_class_name: str | None) -> bool:
+    """Whether a pipeline declares fixed-duration video defaults."""
+    spec = _get_spec(model_class_name)
+    return spec is not None and "fixed_video_generation_defaults_builder" in spec
+
+
 def has_request_video_generation_defaults(model_class_name: str | None) -> bool:
     """Whether explicit video request fields participate in resolving the model's output grid."""
     spec = _get_spec(model_class_name)
