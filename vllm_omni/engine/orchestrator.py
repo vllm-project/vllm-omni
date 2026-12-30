@@ -2086,6 +2086,7 @@ class OrchestratorBase:
         self._remove_stage_replica_waiting(stage_id, replica_id)
         engine_idx = self._stage_replica_to_engine_idx.get((stage_id, replica_id))
         if self._stat_logger is not None and engine_idx is not None:
+            self._stat_logger.reset_replica_scheduler_gauges(engine_idx=engine_idx)
             self._stat_logger.remove_stage_post_warmup_memory(engine_idx=engine_idx)
 
     async def _handle_replica_removed(self, stage_id: int, replica_id: int) -> None:

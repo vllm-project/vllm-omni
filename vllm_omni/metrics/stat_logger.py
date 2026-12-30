@@ -318,6 +318,15 @@ class OmniPrometheusStatLogger(PrometheusStatLogger):
         self.engine_indexes.append(engine_idx)
         self.gauge_engine_sleep_state["awake"][engine_idx].set(1)
 
+    def reset_replica_scheduler_gauges(self, *, engine_idx: int) -> None:
+        """Clear outstanding requests on detach while keeping the slot for rejoin."""
+        if engine_idx not in self._stage_replica_map:
+            return
+        self.gauge_scheduler_running[engine_idx].set(0)
+        self.gauge_scheduler_waiting[engine_idx].set(0)
+        for gauges in self.gauge_waiting_by_reason.values():
+            gauges[engine_idx].set(0)
+
     def _init_stage_post_warmup_memory_families(self, registry: CollectorRegistry = REGISTRY) -> None:
         self._stage_post_warmup_memory_allocated_family, self._stage_post_warmup_memory_reserved_family = (
             _get_stage_post_warmup_memory_families(registry)

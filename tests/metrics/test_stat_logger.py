@@ -752,3 +752,39 @@ async def test_orchestrator_records_stats_from_late_replica(stats_config, initia
     )
     await orchestrator._process_llm_stage_outputs(0, 3, raw, set())
     assert len(orchestrator._stage_replica_to_engine_idx) == initial_replicas + 1
+
+    await orchestrator._handle_replica_removed(0, 3)
+    labels = {"model_name": "test-model", "stage": "0", "replica": "3"}
+    assert REGISTRY.get_sample_value("vllm:num_requests_running", labels) == 0
+
+
+def test_detached_replica_resets_only_its_scheduler_gauges(stats_config):
+    logger = OmniPrometheusStatLogger(stats_config, {0: ("1", "0")})
+    logger.register_replica(1, "1", "1")
+    stats = SchedulerStats(num_running_reqs=2, num_waiting_reqs=3, num_skipped_waiting_reqs=1)
+    iteration = IterationStats()
+    iteration.num_generation_tokens = 7
+    logger.record(stats, None, engine_idx=0)
+    logger.record(stats, iteration, engine_idx=1)
+
+    def workload(replica: str):
+        labels = {"model_name": "test-model", "stage": "1", "replica": replica}
+        return (
+            REGISTRY.get_sample_value("vllm:num_requests_running", labels),
+            REGISTRY.get_sample_value("vllm:num_requests_waiting", labels),
+            REGISTRY.get_sample_value("vllm:num_requests_waiting_by_reason", labels | {"reason": "capacity"}),
+            REGISTRY.get_sample_value("vllm:num_requests_waiting_by_reason", labels | {"reason": "deferred"}),
+        )
+
+    assert workload("1") == (2, 4, 3, 1)
+    logger.reset_replica_scheduler_gauges(engine_idx=99)
+    logger.reset_replica_scheduler_gauges(engine_idx=1)
+    logger.reset_replica_scheduler_gauges(engine_idx=1)
+    assert workload("1") == (0, 0, 0, 0)
+    assert workload("0") == (2, 4, 3, 1)
+    labels = {"model_name": "test-model", "stage": "1", "replica": "1"}
+    assert REGISTRY.get_sample_value("vllm:generation_tokens_total", labels) == 7
+
+    logger.register_replica(1, "1", "1")
+    logger.record(stats, None, engine_idx=1)
+    assert workload("1") == (2, 4, 3, 1)
