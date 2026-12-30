@@ -180,6 +180,10 @@ def _rebuild_text_rope(dit: nn.Module, template: Tensor | list[Tensor]) -> Tenso
     return compute_rope1d(module, int(template.shape[0]))
 
 
+def _uses_cfg(guidance_scale: float) -> bool:
+    return abs(guidance_scale - 1.0) > 1e-6
+
+
 def apply_cfg(cond: Tensor, uncond: Tensor, guidance_weight: float) -> Tensor:
     """Classifier-free guidance: uncond + w * (cond - uncond)."""
     return uncond + guidance_weight * (cond - uncond)
@@ -519,16 +523,16 @@ def denoise_loop(  # noqa: PLR0912, PLR0913, PLR0915
     video = bundle.video  # (sum_T, H, W, C) or (sum_T, H, W, C+extra) for instruct
     audio = bundle.audio  # (sum_A, audio_dim) or None
     is_multimodal = video is not None and audio is not None
+    use_cfg = _uses_cfg(guidance_weight)
     if isinstance(scheduler, KandinskyPiFlowScheduler):
         if not is_multimodal:
             raise ValueError("Kandinsky Pro Distil Pi-Flow requires paired video and audio latents")
         if not sample_video or not sample_audio:
             raise ValueError("Kandinsky Pro Distil Pi-Flow requires sample_video=True and sample_audio=True")
-        if abs(guidance_weight - 1.0) > 1e-6:
+        if use_cfg:
             raise ValueError("Kandinsky Pro Distil Pi-Flow requires guidance_scale=1.0")
 
     device = video.device if video is not None else audio.device
-    guidance_epsilon = 1e-6
     scheduler.set_timesteps(num_steps, device=device)
     step_timesteps = scheduler.timesteps
     if step_timesteps.shape[0] != num_steps:
@@ -619,7 +623,6 @@ def denoise_loop(  # noqa: PLR0912, PLR0913, PLR0915
         if cache is not None and cache.should_skip(step_index):
             vel_cond, vel_uncond = cache.last_cond, cache.last_uncond
         else:
-            use_cfg = abs(guidance_weight - 1.0) > guidance_epsilon
             guided = cfg_model.predict_noise_maybe_with_cfg(
                 do_true_cfg=use_cfg,
                 true_cfg_scale=guidance_weight,
@@ -653,8 +656,6 @@ def denoise_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 raise ValueError("Kandinsky Pro Distil Pi-Flow requires paired video and audio predictions")
             if not sample_video or not sample_audio:
                 raise ValueError("Kandinsky Pro Distil Pi-Flow requires sample_video=True and sample_audio=True")
-            if abs(guidance_weight - 1.0) > guidance_epsilon:
-                raise ValueError("Kandinsky Pro Distil Pi-Flow requires guidance_scale=1.0")
             vel_v, vel_a = vel_cond
             uncond_v, uncond_a = vel_uncond if vel_uncond is not vel_cond else (vel_v, vel_a)
             guided_v = apply_cfg(vel_v, uncond_v, guidance_weight)
@@ -1418,6 +1419,16 @@ class Kandinsky6TI2VAPipeline(
         with cache_scope:
             return forward(text_embeds, pooled, rope, attn_mask)
 
+    def _set_cache_dit_cfg(self, do_true_cfg: bool) -> None:
+        try:
+            from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
+        except ModuleNotFoundError as exc:
+            if exc.name == "cache_dit":
+                return
+            raise
+
+        set_separate_cfg(self.transformer, do_true_cfg)
+
     def diffuse(
         self,
         *,
@@ -1447,6 +1458,7 @@ class Kandinsky6TI2VAPipeline(
             else None,
             device=device,
         )
+        self._set_cache_dit_cfg(_uses_cfg(guidance_scale))
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             return denoise_loop(
                 bundle=bundle,
@@ -1610,7 +1622,7 @@ class Kandinsky6TI2VAPipeline(
         if isinstance(self.scheduler, KandinskyPiFlowScheduler):
             if not sample_audio:
                 raise ValueError("Kandinsky Pro Distil Pi-Flow requires sample_audio=True")
-            if abs(guidance_scale - 1.0) > 1e-6:
+            if _uses_cfg(guidance_scale):
                 raise ValueError("Kandinsky Pro Distil Pi-Flow requires guidance_scale=1.0")
         # The Diffusers TI2VA pipeline always appends a reference image as a masked tail frame.
         visual_cond_scheme = "tail_cond_first_frame" if image else "pretrain"
@@ -1702,7 +1714,8 @@ class Kandinsky6TI2VAPipeline(
         state.timesteps = scheduler.timesteps
         state.step_index = 0
         state.scheduler = scheduler
-        state.do_true_cfg = abs(guidance_scale - 1.0) > 1e-6
+        state.do_true_cfg = _uses_cfg(guidance_scale)
+        self._set_cache_dit_cfg(state.do_true_cfg)
         state.extra = {
             "bundle": bundle,
             "audio": bundle.audio,
@@ -1860,7 +1873,7 @@ class Kandinsky6TI2VAPipeline(
         if isinstance(self.scheduler, KandinskyPiFlowScheduler):
             if not sample_audio:
                 raise ValueError("Kandinsky Pro Distil Pi-Flow requires sample_audio=True")
-            if abs(guidance_scale - 1.0) > 1e-6:
+            if _uses_cfg(guidance_scale):
                 raise ValueError("Kandinsky Pro Distil Pi-Flow requires guidance_scale=1.0")
         # ``normalize`` (peak-normalize each waveform) matches the k6_video
         # production pipeline; ``clip`` keeps the raw decoded amplitude.
