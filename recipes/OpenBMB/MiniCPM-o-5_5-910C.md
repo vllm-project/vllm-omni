@@ -10,22 +10,56 @@ and two-session limit.
 
 Follow the [NPU installation guide](../../docs/getting_started/installation/npu/npu.inc.md)
 and the [Ascend speech prerequisites](../../docs/serving/realtime_duplex_api.md#ascend-duplex-recipes).
-Speech requires an external NPU port of StepAudio2 from `minicpmo-utils[tts]`
-2.0.2. The smoke tests used this port with ONNX Runtime 1.32.0 in an image
-built from `quay.nju.edu.cn/atlas-ci/vllm-ascend:v0.36.0rc0-a3` (aarch64).
+The smoke tests used `minicpmo-utils[tts]` 2.0.2 with the StepAudio2 patch
+below and ONNX Runtime 1.32.0 in an image built from
+`quay.nju.edu.cn/atlas-ci/vllm-ascend:v0.36.0rc0-a3` (aarch64).
 Prepare a trusted local OpenBMB MiniCPM-o 5.5 snapshot with its reference
 audio and vocoder assets. The tested snapshot was
 `b2edea784972888c43d42ce5c76d97ea5814d4b9`.
 
-To reproduce the smoke-test stack, check out vLLM-Omni
+To reproduce the smoke-test stack, use a separate vLLM-Omni checkout at
 `053e2b07b117e1a3dd679d972981ed09a396d3f9` and use vLLM 0.36.0 built
 from `770a0d5eab903ce8c34f7fd24334cb190dabae94` with the
 [MiniCPM-o 5.5 implementation](https://github.com/vllm-project/vllm/pull/76852)
 and a compatible vLLM-Ascend build.
 
+## Apply the StepAudio2 NPU patch
+
+The [patch](patches/minicpmo-utils-2.0.2-stepaudio2-npu.patch) replaces the
+CUDA-only device placement in StepAudio2 with NPU-aware placement and
+loads reference audio with `soundfile`.
+Prepare the NPU serving environment and its speech dependencies first,
+including `torchaudio`, `onnx`, `onnxruntime`, `hyperpyyaml` and `soundfile`.
+The smoke-test environment used ONNX Runtime from the
+`quay.nju.edu.cn/ascend/vllm-omni:v0.35.0rc1-a3` image. Install the utility
+package without resolving dependencies because its `tts` extra caps ONNX
+Runtime at 1.21.0, below the version required by vLLM-Omni.
+Run these commands in the serving Python environment from the checkout
+that contains this recipe and patch:
+
+```bash
+(
+  set -e
+  python -c 'import onnxruntime, soundfile; print("ONNX Runtime:", onnxruntime.__version__)'
+  python -m pip install --no-deps --no-build-isolation 'minicpmo-utils==2.0.2'
+  package_root=$(python -c '
+from importlib.metadata import distribution
+
+package = distribution("minicpmo-utils")
+if package.version != "2.0.2":
+    raise SystemExit(f"Expected minicpmo-utils 2.0.2, found {package.version}")
+print(package.locate_file(""))
+')
+  patch_file=recipes/OpenBMB/patches/minicpmo-utils-2.0.2-stepaudio2-npu.patch
+  patch --dry-run --batch --forward -p1 -d "$package_root" < "$patch_file"
+  patch --batch --forward -p1 -d "$package_root" < "$patch_file"
+  python -c 'from stepaudio2 import Token2wav'
+)
+```
+
 ## Serve
 
-Run from the repository root with exactly two visible devices.
+Run from the pinned vLLM-Omni checkout with exactly two visible devices.
 
 ```bash
 export MODEL_PATH=/path/to/MiniCPM-o-5_5

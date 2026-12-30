@@ -1,0 +1,99 @@
+--- a/stepaudio2/token2wav.py
++++ b/stepaudio2/token2wav.py
+@@ -8,6 +8,7 @@
+ import numpy as np
+ import onnxruntime
+ import s3tokenizer
++import soundfile
+ import torch
+ import torchaudio
+ import torchaudio.compliance.kaldi as kaldi
+@@ -94,7 +95,8 @@
+         self.n_timesteps = int(n_timesteps)
+         if self.n_timesteps <= 0:
+             raise ValueError('n_timesteps must be positive')
+-        self.device = torch.device('cuda', torch.cuda.current_device())
++        backend = 'npu' if hasattr(torch, 'npu') and torch.npu.is_available() else 'cuda'
++        self.device = torch.device(backend, getattr(torch, backend).current_device())
+         model_path = Path(model_path).resolve(strict=True)
+         self.model_path = model_path
+         required = ('speech_tokenizer_v2_25hz.onnx', 'campplus.onnx', 'flow.yaml',
+@@ -103,7 +105,7 @@
+         if missing:
+             raise FileNotFoundError(f'Missing Step-Audio2 model files under {model_path}: {missing}')
+         self.audio_tokenizer = s3tokenizer.load_model(
+-            str(model_path / 'speech_tokenizer_v2_25hz.onnx')).cuda().eval()
++            str(model_path / 'speech_tokenizer_v2_25hz.onnx')).to(self.device).eval()
+         option = onnxruntime.SessionOptions()
+         option.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+         option.intra_op_num_threads = 1
+@@ -113,7 +115,7 @@
+         if float16:
+             self.flow.half()
+         self.flow.load_state_dict(torch.load(model_path / 'flow.pt', map_location='cpu', weights_only=True), strict=True)
+-        self.flow.cuda().eval()
++        self.flow.to(self.device).eval()
+         self.hift, self.vocoder_checkpoint, self.vocoder_config = load_causal_vocoder(
+             model_path, self.device)
+         self.bounded_vocoder = BoundedVocoder(self.hift)
+@@ -143,24 +145,25 @@
+         self.prefix_wave_notch = None
+
+     def _prepare_prompt(self, prompt_wav):
+-        audio = s3tokenizer.load_audio(prompt_wav, sr=16000)  # [T]
++        samples, sample_rate = soundfile.read(prompt_wav, dtype='float32', always_2d=True)
++        waveform = torch.from_numpy(samples.T.copy())
++        audio = torchaudio.functional.resample(waveform, sample_rate, 16000)[0]
+         mels = s3tokenizer.log_mel_spectrogram(audio)
+         mels, mels_lens = s3tokenizer.padding([mels])
+-        prompt_speech_tokens, prompt_speech_tokens_lens = self.audio_tokenizer.quantize(mels.cuda(), mels_lens.cuda())
++        prompt_speech_tokens, prompt_speech_tokens_lens = self.audio_tokenizer.quantize(mels.to(self.device), mels_lens.to(self.device))
+
+         spk_feat = kaldi.fbank(audio.unsqueeze(0), num_mel_bins=80, dither=0, sample_frequency=16000)
+         spk_feat = spk_feat - spk_feat.mean(dim=0, keepdim=True)
+         spk_emb = torch.tensor(self.spk_model.run(
+             None, {self.spk_model.get_inputs()[0].name: spk_feat.unsqueeze(dim=0).cpu().numpy()}
+-        )[0], device='cuda')
+-
+-        audio, sample_rate = torchaudio.load(prompt_wav, backend='soundfile')
+-        audio = audio.mean(dim=0, keepdim=True)  # [1, T]
++        )[0], device=self.device)
++
++        audio = waveform.mean(dim=0, keepdim=True)  # [1, T]
+         if sample_rate != 24000:
+             audio = torchaudio.transforms.Resample(orig_freq=sample_rate, new_freq=24000)(audio)
+         prompt_mel = mel_spectrogram(audio).transpose(1, 2).squeeze(0)  # [T, num_mels]
+-        prompt_mels = prompt_mel.unsqueeze(0).cuda()
+-        prompt_mels_lens = torch.tensor([prompt_mels.shape[1]], dtype=torch.int32, device='cuda')
++        prompt_mels = prompt_mel.unsqueeze(0).to(self.device)
++        prompt_mels_lens = torch.tensor([prompt_mels.shape[1]], dtype=torch.int32, device=self.device)
+         prompt_mels = torch.nn.functional.pad(prompt_mels, (0, 0, 0, prompt_speech_tokens.shape[1] * self.flow.up_rate - prompt_mels.shape[1]), mode='replicate')
+         return prompt_speech_tokens, prompt_speech_tokens_lens, spk_emb, prompt_mels, prompt_mels_lens
+
+@@ -185,7 +188,7 @@
+         prompt_tokens, prompt_token_lens, spk_emb, prompt_mels, prompt_mel_lens = self.cache[prompt_wav]
+         tokens = torch.tensor([generated_speech_tokens], dtype=torch.int32, device=self.device)
+         token_lens = torch.tensor([tokens.shape[1]], dtype=torch.int32, device=self.device)
+-        with torch.amp.autocast('cuda', dtype=torch.float16, enabled=self.float16):
++        with torch.amp.autocast(self.device.type, dtype=torch.float16, enabled=self.float16):
+             mel = self.flow.inference(tokens, token_lens, prompt_tokens, prompt_token_lens,
+                                       prompt_mels, prompt_mel_lens, spk_emb, self.n_timesteps)
+         with torch.amp.autocast(self.device.type, enabled=False):
+@@ -202,7 +205,7 @@
+         if prompt_wav not in self.cache:
+             self.cache[prompt_wav] = self._prepare_prompt(prompt_wav)
+         prompt_tokens, _, spk_emb, prompt_mels, _ = self.cache[prompt_wav]
+-        with torch.amp.autocast('cuda', dtype=torch.float16, enabled=self.float16):
++        with torch.amp.autocast(self.device.type, dtype=torch.float16, enabled=self.float16):
+             self.stream_cache = self.flow.setup_cache(
+                 torch.cat([prompt_tokens, prompt_tokens[:, :3]], dim=1),
+                 prompt_mels, spk_emb, n_timesteps=self.n_timesteps)
+@@ -315,7 +318,7 @@
+             raise ValueError('Non-final chunk requires fresh tokens plus three lookahead tokens')
+         if count:
+             tokens = torch.tensor([generated_speech_tokens], dtype=torch.int32, device=self.device)
+-            with torch.amp.autocast('cuda', dtype=torch.float16, enabled=self.float16):
++            with torch.amp.autocast(self.device.type, dtype=torch.float16, enabled=self.float16):
+                 chunk_mel, self.stream_cache = self.flow.inference_chunk(
+                     token=tokens, spk=spk_emb, cache=self.stream_cache,
+                     last_chunk=last_chunk, n_timesteps=self.n_timesteps)

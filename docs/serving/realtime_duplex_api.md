@@ -773,10 +773,11 @@ FP16 Flow steps and retain FP32 HiFT. The default deployment stays unchanged.
 The tests used Python 3.12, PyTorch 2.13.0, torch-npu 2.13.0.post1+dev20261216,
 vLLM 0.36.0 with the [MiniCPM-o 5.5 implementation](https://github.com/vllm-project/vllm/pull/76852)
 and a vLLM-Ascend build with V2 hybrid model states. The speech path
-requires an external port of `minicpmo-utils[tts]` 2.0.2 that runs
-StepAudio2 reference encoding, Flow and HiFT on NPU. The stock decoder
-uses CUDA. This checkout does not supply the port. Check that the model
-snapshot includes `assets/token2wav_causal_vocoder` and `assets/ref_audio_zh.wav`.
+requires an NPU-capable StepAudio2 decoder for reference encoding, Flow and
+HiFT. For the pinned `minicpmo-utils[tts]` 2.0.2 release, apply the patch
+in the [910C recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910C.md#apply-the-stepaudio2-npu-patch).
+Check that the model snapshot includes `assets/token2wav_causal_vocoder`
+and `assets/ref_audio_zh.wav`.
 
 The recipes show the tested `vllm-omni serve` executable. If the vLLM CLI
 is installed with Omni integration, `vllm serve "$MODEL_PATH" --omni`
