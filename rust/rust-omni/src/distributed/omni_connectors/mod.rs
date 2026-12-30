@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 pub mod lease;
+pub mod rdma;
+pub mod remote_slab;
 pub mod shm;
 
 use std::fmt;

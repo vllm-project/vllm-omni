@@ -6,13 +6,20 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import datetime
 import gc
 import json
 import logging
 import multiprocessing as mp
 import os
+import platform
 import resource
+import socket
 import statistics
+import struct
+import subprocess
+import threading
 import time
 import uuid
 from typing import Any
@@ -704,6 +711,288 @@ def _run_abort_reclaim(
     return rows
 
 
+class _BenchTcpEngine:
+    """Self-contained loopback TCP TransferEngine for L3 benchmarks."""
+
+    def __init__(self) -> None:
+        self._stop, self._srv, self._port = threading.Event(), None, 0
+
+    def initialize(self, host: str, metadata_server: str, protocol: str, device_name: str) -> int:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((host, 0))
+        srv.listen(32)
+        srv.settimeout(0.2)
+        self._srv, self._port = srv, int(srv.getsockname()[1])
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+        return 0
+
+    def get_rpc_port(self) -> int:
+        return self._port
+
+    def register_memory(self, addr: int, size: int) -> int:
+        return 0
+
+    def unregister_memory(self, addr: int) -> int:
+        return 0
+
+    def _handle(self, conn: socket.socket) -> None:
+        try:
+            hdr = conn.recv(16, socket.MSG_WAITALL)
+            if len(hdr) != 16:
+                return
+            dst, length = struct.unpack("!QQ", hdr)
+            pos = 0
+            while pos < length:
+                chunk = conn.recv(min(262144, length - pos))
+                if not chunk:
+                    return
+                ctypes.memmove(dst + pos, chunk, len(chunk))
+                pos += len(chunk)
+            conn.sendall(b"\x00")
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def batch_transfer_sync_write(self, remote: str, srcs: list[int], dsts: list[int], lens: list[int]) -> int:
+        host, port_s = remote.rsplit(":", 1)
+        for src, dst, length in zip(srcs, dsts, lens, strict=True):
+            with socket.create_connection((host, int(port_s)), timeout=30.0) as sock:
+                sock.sendall(struct.pack("!QQ", dst, length))
+                for pos in range(0, length, 262144):
+                    sock.sendall(ctypes.string_at(src + pos, min(262144, length - pos)))
+                if sock.recv(1) != b"\x00":
+                    return -1
+        return 0
+
+
+def _l3_tcp_worker(reader_id: int, cfg: dict[str, Any], cmd_q: mp.Queue, ack_q: mp.Queue) -> None:
+    logging.getLogger("vllm_omni").setLevel(logging.WARNING)
+    from vllm_omni.distributed.omni_connectors.connectors import mooncake_transfer_engine_connector as mc_mod
+
+    mc_mod.TransferEngine = _BenchTcpEngine
+    conn = mc_mod.MooncakeTransferEngineConnector(cfg)
+    try:
+        ack_q.put(("ready", reader_id, conn.health()["register_count"]))
+        while (msg := cmd_q.get()) is not None:
+            _, key, meta, verify = msg
+            res = conn.get("0", "1", key, meta)
+            assert res is not None
+            buf, sz = res
+            chk = float(buf.tensor.sum(dtype=torch.int64).item()) if verify else float(buf.tensor[0].item())
+            buf.release()
+            ack_q.put(("ack", reader_id, chk, sz))
+    finally:
+        conn.close()
+
+
+def _run_l3_control_plane(sizes: list[int], fanouts: list[int], abort_pct: int) -> dict[str, Any]:
+    import _vllm_omni_native
+
+    from vllm_omni.distributed.omni_connectors.connectors import mooncake_transfer_engine_connector as mc_mod
+    from vllm_omni.distributed.omni_connectors.utils.memory_pool import BufferAllocator
+
+    def _p99(xs: list[float]) -> float:
+        return round(xs[min(len(xs) - 1, int(0.99 * len(xs)))], 3)
+
+    def _open_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _cfg(role: str, use_l3: bool, pool_sz: int, slot_b: int, **kw: Any) -> dict[str, Any]:
+        c: dict[str, Any] = {
+            "role": role,
+            "host": "127.0.0.1",
+            "protocol": "tcp",
+            "memory_pool_device": "cpu:0",
+            "memory_pool_size": pool_sz,
+            "extra": {"rust_l3_control_plane": use_l3, "rust_l3_num_slots": 4, "rust_l3_slot_bytes": slot_b, **kw},
+        }
+        if role == "sender":
+            c["zmq_port"] = _open_port()
+        return c
+
+    rows: list[dict[str, Any]] = []
+    num_slots, slot_bytes, ctrl_warmup, ctrl_iters = 16, 64 * 1024, 500, 4000
+    for fanout in fanouts:
+        mask = (1 << fanout) - 1
+        for variant in ("py_buffer_allocator", "rust_remote_slab"):
+            lock, entries, req_idx = threading.Lock(), {}, {}
+            alloc = BufferAllocator(num_slots * slot_bytes, 4096) if variant == "py_buffer_allocator" else None
+            slab = _vllm_omni_native.RustRemoteSlab(0x1000_0000, slot_bytes, num_slots) if alloc is None else None
+            op_us, ab_us, t_wall0 = [], [], 0.0
+            for step in range(-ctrl_warmup, ctrl_iters):
+                is_ab = ((step + 1) * abort_pct) // 100 > (step * abort_pct) // 100
+                key, req_id = f"k_{step}", f"r_{step}"
+                if step == 0:
+                    t_wall0 = time.perf_counter()
+                t0 = time.perf_counter()
+                if alloc is not None:
+                    offs = [(alloc.alloc(4096), 4096) for _ in range(fanout)]
+                    with lock:
+                        entries[key], req_idx[req_id] = offs, [key]
+                    ta0 = time.perf_counter()
+                    with lock:
+                        req_idx.pop(req_id, None)
+                        items = entries.pop(key)
+                    for o, sz in items:
+                        alloc.free(o, sz)
+                    ta1 = time.perf_counter()
+                else:
+                    assert slab is not None
+                    slot, gen, _, _ = slab.reserve_slot()
+                    slab.commit_slot(slot, gen, 4096, mask, 0, 1, 0, b"127.0.0.1:50051", b"", 0)
+                    with lock:
+                        entries[key], req_idx[req_id] = (slot, gen, mask), [(key, slot, gen, mask)]
+                    if is_ab:
+                        ta0 = time.perf_counter()
+                        with lock:
+                            leases = req_idx.pop(req_id, [])
+                            entries.pop(key, None)
+                        for _, s, g, m in leases:
+                            slab.cancel_slot(s, g, m)
+                        ta1 = time.perf_counter()
+                    else:
+                        for r in range(fanout):
+                            assert slab.begin_pull(slot, gen, r) is not None
+                            slab.ack_pull(slot, gen, r)
+                        with lock:
+                            entries.pop(key, None)
+                            req_idx.pop(req_id, None)
+                        ta0 = ta1 = 0.0
+                if step >= 0:
+                    op_us.append((time.perf_counter() - t0) * 1e6)
+                    if is_ab:
+                        ab_us.append((ta1 - ta0) * 1e6)
+            wall_s = time.perf_counter() - t_wall0
+            op_us.sort()
+            ab_us.sort()
+            rows.append(
+                {
+                    "mode": "l3_control_plane",
+                    "part": "control_plane",
+                    "variant": variant,
+                    "fanout": fanout,
+                    "abort_pct": abort_pct,
+                    "iters": ctrl_iters,
+                    "allocs_per_put": fanout if alloc is not None else 1,
+                    "ops_per_s": round(ctrl_iters / max(wall_s, 1e-9), 1),
+                    "op_p50_us": round(statistics.median(op_us), 3),
+                    "op_p99_us": _p99(op_us),
+                    "abort_reclaim_p50_us": round(statistics.median(ab_us), 3),
+                    "abort_reclaim_p99_us": _p99(ab_us),
+                }
+            )
+
+    orig_engine = mc_mod.TransferEngine
+    mc_mod.TransferEngine = _BenchTcpEngine
+    ctx = mp.get_context("spawn")
+    try:
+        for nb in sizes:
+            iters, warmup = (40, 6) if nb <= 1024 * 1024 else (12, 6)
+            payload = torch.full((nb,), 7, dtype=torch.uint8)
+            exp_sum = float(payload.sum(dtype=torch.int64).item())
+            e2e_slot = max(4096, ((nb + 4095) // 4096) * 4096)
+            for fanout in fanouts:
+                pool_sz = e2e_slot * max(8, fanout + 2)
+                for use_l3 in (False, True):
+                    variant = "rust_l3_mooncake_tcp" if use_l3 else "legacy_mooncake_tcp"
+                    sender = mc_mod.MooncakeTransferEngineConnector(
+                        _cfg("sender", use_l3, pool_sz, e2e_slot, expected_readers=fanout)
+                    )
+                    cmd_qs, ack_q = [ctx.Queue() for _ in range(fanout)], ctx.Queue()
+                    procs = [
+                        ctx.Process(
+                            target=_l3_tcp_worker,
+                            args=(r, _cfg("receiver", use_l3, pool_sz, e2e_slot, reader_id=r), cmd_qs[r], ack_q),
+                        )
+                        for r in range(fanout)
+                    ]
+                    for p in procs:
+                        p.start()
+                    try:
+                        for _ in range(fanout):
+                            tag, _, reg_c = ack_q.get(timeout=30)
+                            assert tag == "ready" and reg_c == 1
+
+                        def _step(idx: int, verify: bool) -> float:
+                            t0 = time.perf_counter()
+                            if use_l3:
+                                ok, _, meta = sender.put("0", "1", f"s_{idx}", payload, expected_readers=fanout)
+                                assert ok and meta is not None
+                                for r in range(fanout):
+                                    cmd_qs[r].put(("get", f"s_{idx}", meta, verify))
+                            else:
+                                for r in range(fanout):
+                                    ok, _, meta = sender.put("0", "1", f"s_{idx}_{r}", payload)
+                                    assert ok and meta is not None
+                                    cmd_qs[r].put(("get", f"s_{idx}_{r}", meta, verify))
+                            for _ in range(fanout):
+                                tag, _, chk, sz = ack_q.get(timeout=60)
+                                assert tag == "ack" and sz == nb and (not verify or chk == exp_sum)
+                            return (time.perf_counter() - t0) * 1000.0
+
+                        _step(-100, True)
+                        for w in range(warmup):
+                            _step(-w - 1, False)
+                        tw0 = time.perf_counter()
+                        lats = [_step(step, False) for step in range(iters)]
+                        wall_s = time.perf_counter() - tw0
+                        lats.sort()
+                        rows.append(
+                            {
+                                "mode": "l3_control_plane",
+                                "part": "tcp_e2e",
+                                "variant": variant,
+                                "bytes": nb,
+                                "fanout": fanout,
+                                "iters": iters,
+                                "warmup": warmup,
+                                "puts_per_iter": 1 if use_l3 else fanout,
+                                "tx_bytes_copied_per_iter": nb if use_l3 else nb * fanout,
+                                "register_count": sender.health()["register_count"],
+                                "p50_ms": round(statistics.median(lats), 4),
+                                "p99_ms": round(lats[min(len(lats) - 1, int(0.99 * len(lats)))], 4),
+                                "useful_gib_s": round((nb * fanout * iters) / (1024**3) / max(wall_s, 1e-9), 3),
+                                "checksums_verified": True,
+                            }
+                        )
+                    finally:
+                        for q in cmd_qs:
+                            q.put(None)
+                        for p in procs:
+                            p.join(timeout=10)
+                        sender.close()
+    finally:
+        mc_mod.TransferEngine = orig_engine
+    try:
+        git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        git_sha = "unknown"
+    return {
+        "metadata": {
+            "git_sha": git_sha,
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "cpu_count": os.cpu_count(),
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        },
+        "results": rows,
+    }
+
+
 def main() -> None:
     logging.getLogger("vllm_omni").setLevel(logging.WARNING)
     p = argparse.ArgumentParser(description="Benchmark Omni stage-to-stage SHM connectors.")
@@ -717,6 +1006,7 @@ def main() -> None:
             "gpu_kv",
             "descriptor_vs_keyscan",
             "abort_reclaim",
+            "l3_control_plane",
         ],
         default="raw",
     )
@@ -747,6 +1037,15 @@ def main() -> None:
     cpus = [int(c) for c in args.cpus.split(",") if c.strip()] or None
 
     _pin_cpu(cpus[0] if cpus else None)
+    if args.mode == "l3_control_plane":
+        payload_out = _run_l3_control_plane(sizes, fanouts, args.abort_pct)
+        for r in payload_out["results"]:
+            print(json.dumps(r), flush=True)
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as f:
+                json.dump(payload_out, f, indent=2)
+        return
+
     ctx = mp.get_context("spawn")
     cmd_qs = [ctx.Queue() for _ in range(max(fanouts))]
     ack_q = ctx.Queue()

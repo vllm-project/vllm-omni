@@ -429,6 +429,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         req_id = str(request_data.req_id)
         external_req_id = str(getattr(request_data, "external_req_id", None) or req_id)
         with self._native_output_lock:
+            connector = getattr(self, "_omni_connector", None)
+            if getattr(connector, "_use_rust_l3", False):
+                clear_tombstone = getattr(connector, "clear_tombstone", None)
+                if callable(clear_tombstone):
+                    clear_tombstone(external_req_id)
             segment_generation = getattr(request_data, "segment_generation", None)
             previous = self._native_requests.get(req_id)
             request_resumable = bool(getattr(request_data, "resumable", False))
@@ -646,9 +651,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Cancel deferred outputs and terminate each live request once."""
         with self._native_output_lock:
             active_req_ids = {req_id for req_id in req_ids if req_id in self._native_requests}
+            inactive_req_ids = req_ids - active_req_ids
+            self._abort_connector_requests(inactive_req_ids)
             # Receivers are registered before requests acquire model slots.
             # Cancelling during that interval must still stop recv polling.
-            for req_id in req_ids - active_req_ids:
+            for req_id in inactive_req_ids:
                 self._paused_chunk_receivers.discard(req_id)
                 self._chunk_receiver_handles.pop(req_id, None)
                 # Drop the pending payload before cleanup can flush it.
@@ -656,19 +663,27 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self.cleanup_finished_request(req_id)
             if not active_req_ids:
                 return 0
+            active_ext_ids: set[str] = set()
+            use_rust_l3 = getattr(getattr(self, "_omni_connector", None), "_use_rust_l3", False)
             for req_id in active_req_ids:
-                self._native_requests[req_id].aborted = True
+                state = self._native_requests[req_id]
+                state.aborted = True
+                active_ext_ids.add(state.external_req_id)
+                if use_rust_l3:
+                    self._unlink_unconsumed(state.external_req_id)
                 self._native_outputs_in_flight.pop(req_id, None)
                 self._native_terminal_pending.discard(req_id)
                 # Cancellation must not flush a partially accumulated utterance.
                 self._pending_full_payload_send.pop(req_id, None)
                 self._drop_full_payload_token_end(req_id)
-            return self.emit_chunks(
+            emitted = self.emit_chunks(
                 req_ids=[],
                 inter_stage_outputs=None,
                 sampled_token_ids=None,
                 terminal_req_ids=active_req_ids,
             )
+            self._abort_connector_requests(active_ext_ids, resolved_external=True, cancel_pending=False)
+            return emitted
 
     def complete_outputs(
         self,
@@ -1041,6 +1056,26 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if state is not None and state.external_req_id in self._deferred_shm_releases:
                 self._deferred_shm_releases.discard(state.external_req_id)
                 self._unlink_unconsumed(state.external_req_id)
+
+    def _abort_connector_requests(
+        self, req_ids: set[str], *, resolved_external: bool = False, cancel_pending: bool = True
+    ) -> int:
+        connector = getattr(self, "_omni_connector", None)
+        if not getattr(connector, "_use_rust_l3", False):
+            return 0
+        abort_fn = getattr(connector, "abort_request", None)
+        if not callable(abort_fn):
+            return 0
+        req_map = getattr(self, "_request_ids_mapping", {})
+        reclaimed = 0
+        for req_id in req_ids:
+            if resolved_external:
+                ext_id = req_id
+            else:
+                state = self._native_requests.get(req_id)
+                ext_id = state.external_req_id if state is not None else req_map.get(req_id, req_id)
+            reclaimed += int(abort_fn(ext_id, cancel_pending=cancel_pending) or 0)
+        return reclaimed
 
     def _unlink_unconsumed(self, external_req_id: str) -> int:
         connector = getattr(self, "_omni_connector", None)

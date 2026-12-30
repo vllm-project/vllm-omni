@@ -120,3 +120,18 @@ Linux local SHM backend (`SharedMemoryConnector` remains the default).
   claimed) L2 SHM and L1 GPU IPC slots via O(1) `cancel_slot()` before awaiting
   downstream abort RPCs, auto-cancelling late-arrival descriptors for aborted
   requests via bounded tombstones, and cleaning up completed requests.
+- **Opt-in L3 cross-node Rust control plane (`rust_l3_control_plane=True`):**
+  `MooncakeTransferEngineConnector` optionally delegates TX/RX pre-registered
+  slab ownership to pure-CPU `RustRemoteSlab` (`rust-omni` `rdma.rs` +
+  `remote_slab.rs`, zero CUDA/RDMA/Mooncake link dependencies). Each slab pool
+  registers one contiguous buffer once (`register_count == 1`), encodes a 64B
+  `TransferDescriptor(TransferKind::Rdma)` plus `RdmaExtension` with
+  `remote_addr = 0` on wire so raw sender addresses are never leaked, and
+  tracks per-slot `(generation[48] | in_flight[8] | pending[8])` atomically
+  for 1-to-N (up to 8 readers) single-slot fan-out. DMA-after-free safety
+  invariants are enforced in Rust: `cancel_slot` and `reap_expired_pending`
+  clear only `pending` bits and never disturb `in_flight` DMA, unconfirmed
+  write failures or unconfirmed `evict_reader(..., dma_stopped_confirmed=False)`
+  permanently quarantine the TX slot, and receive timeouts quarantine the RX
+  slot. `OmniRunnerDataPlane.abort_requests` invokes `abort_request()`
+  immediately to reclaim pending L3 slots and tombstone aborted request IDs.

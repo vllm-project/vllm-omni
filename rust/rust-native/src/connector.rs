@@ -15,6 +15,8 @@ use pyo3::types::{PyBytes, PyDict};
 use rust_omni::distributed::omni_connectors::lease::{
     RegisterOutcome, RequestLeaseTracker, DEFAULT_TOMBSTONE_CAPACITY,
 };
+use rust_omni::distributed::omni_connectors::rdma::decode_rdma_frame as decode_rdma_frame_rs;
+use rust_omni::distributed::omni_connectors::remote_slab::{AckOutcome, RemoteSlabPool};
 use rust_omni::distributed::omni_connectors::shm::{
     ShmPool, ShmPoolConfig, SlotPin, IPC_HANDLE_BYTES, IPC_UUID_BYTES,
 };
@@ -410,10 +412,112 @@ impl PyRustLeaseTracker {
     }
 }
 
+#[pyclass(name = "RustRemoteSlab")]
+pub struct PyRustRemoteSlab {
+    slab: RemoteSlabPool,
+}
+
+#[pymethods]
+impl PyRustRemoteSlab {
+    #[new]
+    #[pyo3(signature = (base_addr, slot_bytes, num_slots, pool_id=None))]
+    fn new(base_addr: u64, slot_bytes: u64, num_slots: u32, pool_id: Option<&[u8]>) -> PyResult<Self> {
+        let parsed = pool_id
+            .map(|b| b.try_into().map_err(|_| PyValueError::new_err("pool_id must be 16 bytes")))
+            .transpose()?;
+        Ok(Self { slab: RemoteSlabPool::new(base_addr, slot_bytes, num_slots, parsed).map_err(to_py_err)? })
+    }
+
+    #[getter] fn pool_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> { PyBytes::new(py, &self.slab.pool_id()) }
+    #[getter] fn base_addr(&self) -> u64 { self.slab.base_addr() }
+    #[getter] fn slot_bytes(&self) -> u64 { self.slab.slot_bytes() }
+    #[getter] fn num_slots(&self) -> u32 { self.slab.num_slots() }
+
+    fn reserve_slot(&self) -> PyResult<(u32, u64, u64, u64)> {
+        let s = self.slab.reserve_slot().map_err(to_py_err)?;
+        Ok((s.slot, s.generation, s.offset, s.addr))
+    }
+    fn abort_reserve(&self, slot: u32, generation: u64) -> PyResult<bool> {
+        self.slab.abort_reserve(slot, generation).map_err(to_py_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (slot, generation, payload_bytes, reader_mask, deadline_ns=0, codec=0, flags=0, endpoint=None, rkey=None, remote_addr=0))]
+    fn commit_slot<'py>(
+        &self, py: Python<'py>, slot: u32, generation: u64, payload_bytes: u64, reader_mask: u8,
+        deadline_ns: u64, codec: u16, flags: u16, endpoint: Option<&[u8]>, rkey: Option<&[u8]>, remote_addr: u64,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let frame = self.slab.commit_slot(
+            slot, generation, payload_bytes, reader_mask, deadline_ns, codec, flags,
+            endpoint.unwrap_or(&[]), rkey.unwrap_or(&[]), remote_addr,
+        ).map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &frame))
+    }
+
+    fn begin_pull(&self, slot: u32, generation: u64, reader_id: u8) -> PyResult<Option<(u64, u64, u64)>> {
+        match self.slab.begin_pull(slot, generation, reader_id) {
+            Ok(g) => Ok(Some((g.offset, g.addr, g.payload_bytes))),
+            Err(ConnectorError::InvalidDescriptor(_)) => Ok(None),
+            Err(e) => Err(to_py_err(e)),
+        }
+    }
+    fn ack_pull(&self, slot: u32, generation: u64, reader_id: u8) -> PyResult<&'static str> {
+        match self.slab.ack_pull(slot, generation, reader_id).map_err(to_py_err)? {
+            AckOutcome::Released => Ok("released"),
+            AckOutcome::Remaining => Ok("remaining"),
+            AckOutcome::StaleOrDuplicate => Ok("stale_or_duplicate"),
+        }
+    }
+    fn quarantine_slot(&self, slot: u32, generation: u64) -> PyResult<bool> {
+        self.slab.quarantine_slot(slot, generation).map_err(to_py_err)
+    }
+    #[pyo3(signature = (slot, generation, reader_mask=0xFF))]
+    fn cancel_slot(&self, slot: u32, generation: u64, reader_mask: u8) -> PyResult<bool> {
+        self.slab.cancel_slot(slot, generation, reader_mask).map_err(to_py_err)
+    }
+    fn reap_expired_pending(&self, now_ns: u64) -> usize { self.slab.reap_expired_pending(now_ns) }
+
+    #[pyo3(signature = (reader_id, dma_stopped_confirmed=false))]
+    fn evict_reader<'py>(&self, py: Python<'py>, reader_id: u8, dma_stopped_confirmed: bool) -> PyResult<Bound<'py, PyDict>> {
+        let rep = self.slab.evict_reader(reader_id, dma_stopped_confirmed).map_err(to_py_err)?;
+        let d = PyDict::new(py);
+        d.set_item("cancelled_pending", rep.cancelled_pending)?;
+        d.set_item("cleared_in_flight", rep.cleared_in_flight)?;
+        d.set_item("quarantined_slots", rep.quarantined_slots)?;
+        Ok(d)
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (st, d) = (self.slab.stats(), PyDict::new(py));
+        for (k, v) in [
+            ("free", st.free), ("reserved", st.reserved), ("pending", st.pending),
+            ("in_flight", st.in_flight), ("quarantined", st.quarantined), ("total", st.total),
+        ] { d.set_item(k, v)?; }
+        Ok(d)
+    }
+}
+
+#[pyfunction]
+fn decode_rdma_frame<'py>(py: Python<'py>, frame_bytes: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let ((desc, ext), d) = (decode_rdma_frame_rs(frame_bytes).map_err(to_py_err)?, PyDict::new(py));
+    d.set_item("kind", desc.kind as u8)?; d.set_item("flags", desc.flags)?;
+    d.set_item("pool_id", PyBytes::new(py, &desc.pool_id))?; d.set_item("generation", desc.generation)?;
+    d.set_item("slot", desc.slot)?; d.set_item("reader", desc.reader)?;
+    d.set_item("codec", desc.codec)?; d.set_item("payload_offset", desc.payload_offset)?;
+    d.set_item("payload_bytes", desc.payload_bytes)?; d.set_item("metadata_bytes", desc.metadata_bytes)?;
+    d.set_item("extension_bytes", desc.extension_bytes)?; d.set_item("ext_version", ext.version)?;
+    d.set_item("ext_flags", ext.flags)?; d.set_item("remote_addr", ext.remote_addr)?;
+    d.set_item("remote_len", ext.remote_len)?; d.set_item("endpoint", PyBytes::new(py, &ext.endpoint))?;
+    d.set_item("rkey", PyBytes::new(py, &ext.rkey))?;
+    Ok(d)
+}
+
 pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustShmPool>()?;
     m.add_class::<PyShmReadLease>()?;
     m.add_class::<ShmSliceExporter>()?;
     m.add_class::<PyRustLeaseTracker>()?;
+    m.add_class::<PyRustRemoteSlab>()?;
+    m.add_function(wrap_pyfunction!(decode_rdma_frame, m)?)?;
     Ok(())
 }
