@@ -151,7 +151,7 @@ class CudaIpcWriterSlab:
         self.slab_bytes: int = self.num_slots * self.slot_bytes
         self._closed, self._drained, self.quarantined = False, False, False
         self._slab_ptr, self._handoff = 0, 0
-        self._ready_events, self._done_events = [], {}
+        self._ready_events, self._done_events, self.last_sg_span_count = [], {}, 0
         with _cuda_dev(self._rt, self.device_index):
             torch.cuda.init()
             self.device_uuid = get_device_uuid(self.device_index)
@@ -207,6 +207,79 @@ class CudaIpcWriterSlab:
                     _ck(rt.cudaMemcpyAsync(base + offset, src_ptr, nbytes, _D2D, p_ptr), "cudaMemcpyAsync")
                     tensor.record_stream(self._producer_stream)
             _ck(rt.cudaEventRecord(self._ready_events[slot_idx], p_ptr), "cudaEventRecord(ready)")
+
+    def write_sg_slot(
+        self,
+        slot_idx: int,
+        prev_done_mask: int,
+        tensors: list[torch.Tensor],
+        offsets: list[int],
+        caller_stream: torch.cuda.Stream | None = None,
+        *,
+        wait_done_events: bool = True,
+    ) -> int:
+        if self._closed:
+            raise RuntimeError("CudaIpcWriterSlab is closed")
+        if not 0 <= slot_idx < self.num_slots:
+            raise ValueError(f"slot_idx {slot_idx} out of range 0..{self.num_slots}")
+        if len(tensors) != len(offsets):
+            raise ValueError("tensors and offsets length mismatch")
+        base = self._slab_ptr + slot_idx * self.slot_bytes
+        spans: list[tuple[int, int, int]] = []
+        unique_tensors: list[torch.Tensor] = []
+        seen_storages: set[int] = set()
+        prev_stor = prev_src = prev_dst = prev_len = -1
+        for tensor, offset in zip(tensors, offsets, strict=True):
+            if tensor.device.type != "cuda" or tensor.device.index != self.device_index:
+                raise ValueError(f"Expected tensor on cuda:{self.device_index}, got {tensor.device}")
+            if not tensor.is_contiguous():
+                raise ValueError("write_sg_slot requires contiguous CUDA tensors")
+            nbytes = tensor.numel() * tensor.element_size()
+            if offset < 0 or offset + nbytes > self.slot_bytes:
+                raise ValueError(f"Scatter-gather span [{offset}, {offset + nbytes}) exceeds slot_bytes")
+            if nbytes == 0:
+                continue
+            src_ptr = int(tensor.data_ptr())
+            dst_ptr = base + offset
+            stor_ptr = int(tensor.untyped_storage().data_ptr())
+            if stor_ptr not in seen_storages:
+                seen_storages.add(stor_ptr)
+                unique_tensors.append(tensor)
+            if spans and prev_stor == stor_ptr and prev_src + prev_len == src_ptr and prev_dst + prev_len == dst_ptr:
+                prev_len += nbytes
+                spans[-1] = (prev_src, prev_dst, prev_len)
+            else:
+                spans.append((src_ptr, dst_ptr, nbytes))
+                prev_stor, prev_src, prev_dst, prev_len = stor_ptr, src_ptr, dst_ptr, nbytes
+        rt = self._rt
+        self._drained = False
+        with _cuda_dev(rt, self.device_index):
+            c_stream = caller_stream if caller_stream is not None else torch.cuda.current_stream(self.device_index)
+            c_ptr = int(c_stream.cuda_stream)
+            p_ptr = int(self._producer_stream.cuda_stream)
+            if c_ptr != p_ptr:
+                _record_handoff_event(rt, self._handoff, c_ptr)
+                _ck(rt.cudaStreamWaitEvent(p_ptr, self._handoff, 0), "cudaStreamWaitEvent(handoff)")
+            if wait_done_events and prev_done_mask:
+                for rid in range(8):
+                    if prev_done_mask & (1 << rid):
+                        if (evs := self._done_events.get(rid)) is None:
+                            raise RuntimeError(f"Missing done_event handles for reader_id={rid}")
+                        _ck(rt.cudaStreamWaitEvent(p_ptr, evs[slot_idx], 0), "cudaStreamWaitEvent(done)")
+            copied = False
+            try:
+                for src_ptr, dst_ptr, nbytes in spans:
+                    rc = rt.cudaMemcpyAsync(dst_ptr, src_ptr, nbytes, _D2D, p_ptr)
+                    if rc == _OK:
+                        copied = True
+                    _ck(rc, "cudaMemcpyAsync")
+            finally:
+                if copied:
+                    for tensor in unique_tensors:
+                        tensor.record_stream(self._producer_stream)
+            _ck(rt.cudaEventRecord(self._ready_events[slot_idx], p_ptr), "cudaEventRecord(ready)")
+        self.last_sg_span_count = len(spans)
+        return len(spans)
 
     def drain(self, *, poisoned: bool = False) -> None:
         if self._closed:

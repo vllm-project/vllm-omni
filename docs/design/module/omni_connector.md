@@ -135,3 +135,16 @@ Linux local SHM backend (`SharedMemoryConnector` remains the default).
   permanently quarantine the TX slot, and receive timeouts quarantine the RX
   slot. `OmniRunnerDataPlane.abort_requests` invokes `abort_request()`
   immediately to reclaim pending L3 slots and tombstone aborted request IDs.
+- **KV scatter-gather transport (`_CODEC_KV_SG = 6`, default on `RustShmConnector`):**
+  `OmniKVTransferManager` checks `supports_kv_sg` before `supports_structured_kv`
+  and `supports_raw_data`, passing `KVCacheTransferData` directly without
+  `to_gpu_tensor()` packing or intermediate dict staging (`to_gpu_tensor()`
+  remains intact for raw-data connectors). `rust-omni` `kv_sg.rs` defines a
+  zero-`unsafe`, 64B-aligned binary `KvSgManifest` (`KVSG` magic, strict bounds,
+  overlap, alignment, and duplicate `(layer_idx, kind)` checks). On L1 GPU IPC,
+  `CudaIpcWriterSlab.write_sg_slot` coalesces adjacent `(src_ptr, dst_ptr, len)`
+  spans that share the same underlying storage into async D2D copies with zero
+  extra sender GPU VRAM allocation; on L2 SHM, `RustShmPool.put_kv_sg` encodes
+  the manifest and copies guarded host buffers in one GIL-released Rust call
+  while zero-copy reads retain slot pins through `_ShmSliceExporter`. Set
+  `kv_sg=False` on `RustShmConnector` to disable Codec 6.

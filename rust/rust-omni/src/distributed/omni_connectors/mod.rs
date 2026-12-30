@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+pub mod kv_sg;
 pub mod lease;
 pub mod rdma;
 pub mod remote_slab;

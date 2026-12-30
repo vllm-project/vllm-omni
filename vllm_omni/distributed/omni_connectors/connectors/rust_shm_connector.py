@@ -35,6 +35,13 @@ _CODEC_TENSOR_DICT = 2
 _CODEC_SERDE_BYTES = 3
 _CODEC_STRUCTURED = 4
 _CODEC_GPU_IPC = 5
+_CODEC_KV_SG = 6
+_KV_SG_FLAG_SHM = 0
+_KV_SG_FLAG_IPC = 1
+_KV_SG_KIND_KEY = 0
+_KV_SG_KIND_VALUE = 1
+_KV_SG_KIND_EXTRA = 2
+_KV_SG_MAX_NDIM = 8
 _IPC_READER_EMPTY = 0
 _IPC_READER_READY = 1
 _IPC_READER_PUBLISHING = 2
@@ -331,6 +338,161 @@ def _has_gpu_tensor(obj: Any) -> bool:
     return any(_has_gpu_tensor(v) for v in seq)
 
 
+def _is_kv_transfer_data(data: Any) -> bool:
+    return (
+        not isinstance(data, (dict, list, tuple, torch.Tensor, bytes, bytearray, memoryview))
+        and isinstance(getattr(data, "layer_blocks", None), dict)
+        and hasattr(data, "request_id")
+        and hasattr(data, "block_ids")
+        and hasattr(data, "metadata")
+    )
+
+
+def _kv_data_to_dict(kv_data: Any) -> dict[str, Any]:
+    lb = kv_data.layer_blocks
+    return {
+        "request_id": kv_data.request_id,
+        "block_ids": list(kv_data.block_ids),
+        "metadata": dict(kv_data.metadata) if isinstance(kv_data.metadata, dict) else kv_data.metadata,
+        "layer_blocks": {k: (list(v) if isinstance(v, list) else v) for k, v in lb.items()},
+    }
+
+
+def _extract_kv_sg(
+    kv_data: Any,
+) -> tuple[int, list[tuple[int, int, int, tuple[int, ...]]], list[torch.Tensor], bytes] | None:
+    lb = kv_data.layer_blocks
+    key_cache = lb.get("key_cache", [])
+    value_cache = lb.get("value_cache", [])
+    if not isinstance(key_cache, list) or not isinstance(value_cache, list):
+        return None
+    num_layers = max(len(key_cache), len(value_cache))
+    entries_meta: list[tuple[int, int, int, tuple[int, ...]]] = []
+    tensors: list[torch.Tensor] = []
+
+    def _add(layer_idx: int, kind: int, tensor: torch.Tensor) -> bool:
+        dtype_id = _DTYPE_TO_ID.get(tensor.dtype)
+        if dtype_id is None or tensor.ndim > _KV_SG_MAX_NDIM:
+            return False
+        entries_meta.append((layer_idx, kind, dtype_id, tuple(int(d) for d in tensor.shape)))
+        tensors.append(tensor)
+        return True
+
+    for kind, cache in ((_KV_SG_KIND_KEY, key_cache), (_KV_SG_KIND_VALUE, value_cache)):
+        for layer_idx, tensor in enumerate(cache):
+            if tensor is None:
+                continue
+            if not isinstance(tensor, torch.Tensor) or not _add(layer_idx, kind, tensor):
+                return None
+
+    extra_entries: list[tuple[str, int | None]] = []
+    extra_list_lens: dict[str, int] = {}
+    extra_plain: dict[str, Any] = {}
+    for ek, ev in lb.items():
+        if ek in ("key_cache", "value_cache"):
+            continue
+        if isinstance(ev, torch.Tensor):
+            if not _add(len(extra_entries), _KV_SG_KIND_EXTRA, ev):
+                return None
+            extra_entries.append((ek, None))
+        elif isinstance(ev, list) and any(isinstance(v, torch.Tensor) for v in ev):
+            extra_list_lens[ek] = len(ev)
+            for idx, item in enumerate(ev):
+                if item is None:
+                    continue
+                if not isinstance(item, torch.Tensor) or not _add(len(extra_entries), _KV_SG_KIND_EXTRA, item):
+                    return None
+                extra_entries.append((ek, idx))
+        else:
+            extra_plain[ek] = ev
+
+    side_obj: dict[str, Any] = {
+        "rid": kv_data.request_id,
+        "bids": list(kv_data.block_ids),
+        "meta": dict(kv_data.metadata) if isinstance(kv_data.metadata, dict) else kv_data.metadata,
+    }
+    if len(key_cache) != num_layers:
+        side_obj["kl"] = len(key_cache)
+    if len(value_cache) != num_layers:
+        side_obj["vl"] = len(value_cache)
+    if extra_entries:
+        side_obj["ex"] = extra_entries
+    if extra_list_lens:
+        side_obj["el"] = extra_list_lens
+    if extra_plain:
+        side_obj["ep"] = extra_plain
+    try:
+        side_meta = msgspec.msgpack.encode(side_obj)
+    except TypeError:
+        return None
+    return num_layers, entries_meta, tensors, side_meta
+
+
+def _reconstruct_kv_sg(num_layers: int, entries: list[Any], side_bytes: bytes, make_tensor: Any) -> dict[str, Any]:
+    side = msgspec.msgpack.decode(side_bytes)
+    if not isinstance(side, dict) or not all(k in side for k in ("rid", "bids", "meta")):
+        raise ValueError("Corrupted KV scatter-gather side metadata")
+    k_len = int(side.get("kl", num_layers))
+    v_len = int(side.get("vl", num_layers))
+    if k_len < 0 or v_len < 0:
+        raise ValueError(f"Negative KV scatter-gather layer length: kl={k_len}, vl={v_len}")
+    key_cache: list[torch.Tensor | None] = [None] * k_len
+    value_cache: list[torch.Tensor | None] = [None] * v_len
+    layer_blocks: dict[str, Any] = {"key_cache": key_cache, "value_cache": value_cache}
+    raw_el = side.get("el", {})
+    raw_ep = side.get("ep", {})
+    extra_entries = side.get("ex", [])
+    if not isinstance(raw_el, dict) or not isinstance(raw_ep, dict) or not isinstance(extra_entries, list):
+        raise ValueError("Corrupted KV scatter-gather extra metadata")
+    for ek, elen in raw_el.items():
+        if not isinstance(ek, str) or int(elen) < 0:
+            raise ValueError(f"Invalid KV scatter-gather extra list spec: {ek!r}={elen!r}")
+        layer_blocks[ek] = [None] * int(elen)
+    for ek, ev in raw_ep.items():
+        if not isinstance(ek, str):
+            raise ValueError(f"Invalid KV scatter-gather extra key: {ek!r}")
+        layer_blocks[ek] = ev
+    for layer_idx, kind, dtype_id, dims, offset, nbytes in entries:
+        dtype = _ID_TO_DTYPE.get(dtype_id)
+        if dtype is None:
+            raise ValueError(f"Unsupported KV scatter-gather dtype_id={dtype_id}")
+        tensor = make_tensor(dtype, tuple(dims), offset, nbytes)
+        if kind == _KV_SG_KIND_KEY:
+            if layer_idx >= k_len:
+                raise ValueError(f"KV scatter-gather key layer_idx={layer_idx} >= {k_len}")
+            key_cache[layer_idx] = tensor
+        elif kind == _KV_SG_KIND_VALUE:
+            if layer_idx >= v_len:
+                raise ValueError(f"KV scatter-gather value layer_idx={layer_idx} >= {v_len}")
+            value_cache[layer_idx] = tensor
+        elif kind == _KV_SG_KIND_EXTRA:
+            if layer_idx >= len(extra_entries):
+                raise ValueError(f"KV scatter-gather extra index={layer_idx} out of range")
+            spec = extra_entries[layer_idx]
+            if not isinstance(spec, (list, tuple)) or len(spec) != 2 or not isinstance(spec[0], str):
+                raise ValueError(f"Malformed KV scatter-gather extra entry spec: {spec!r}")
+            ek, list_idx = spec
+            if list_idx is None:
+                layer_blocks[ek] = tensor
+            else:
+                target_list = layer_blocks.get(ek)
+                if (
+                    not isinstance(target_list, list)
+                    or not isinstance(list_idx, int)
+                    or not 0 <= list_idx < len(target_list)
+                ):
+                    raise ValueError(f"KV scatter-gather extra list index out of range: {ek}[{list_idx}]")
+                target_list[list_idx] = tensor
+        else:
+            raise ValueError(f"Unknown KV scatter-gather entry kind={kind}")
+    return {
+        "request_id": side["rid"],
+        "block_ids": side["bids"],
+        "metadata": side["meta"],
+        "layer_blocks": layer_blocks,
+    }
+
+
 def _stage_cpu_for_l2(data: Any) -> Any:
     def _cpu(t: torch.Tensor) -> torch.Tensor:
         return t.detach().cpu().contiguous() if t.device.type != "cpu" or not t.is_contiguous() else t
@@ -453,6 +615,8 @@ class RustShmConnector(OmniConnectorBase):
         self.slot_meta_bytes = int(self.config.get("slot_meta_bytes", 16 * 1024))
         self.prefault = bool(self.config.get("prefault", True))
         self.copy_on_read = bool(self.config.get("copy_on_read", False))
+        raw_extra = self.config.get("extra") if isinstance(self.config.get("extra"), dict) else {}
+        self.kv_sg = bool(self.config.get("kv_sg", raw_extra.get("kv_sg", True)))
         self.gpu_ipc = bool(self.config.get("gpu_ipc", False))
         self.gpu_ipc_strict = bool(self.config.get("gpu_ipc_strict", False))
         self.gpu_slot_bytes = int(self.config.get("gpu_slot_bytes", self.slot_payload_bytes))
@@ -471,6 +635,8 @@ class RustShmConnector(OmniConnectorBase):
                 "bytes_transferred",
                 "gpu_ipc_puts",
                 "gpu_ipc_gets",
+                "kv_sg_puts",
+                "kv_sg_gets",
                 "l2_fallback_puts",
                 "descriptor_hits",
                 "key_scan_hits",
@@ -511,6 +677,10 @@ class RustShmConnector(OmniConnectorBase):
             if self._pool is None and self.gpu_ipc and _load_cuda_ipc_module().is_cuda_ipc_available():
                 self._attach_thread = threading.Thread(target=self._attach_loop, daemon=True)
                 self._attach_thread.start()
+
+    @property
+    def supports_kv_sg(self) -> bool:
+        return self.kv_sg and self._native is not None and hasattr(self._native, "encode_kv_sg_manifest")
 
     @property
     def supports_gpu_ipc(self) -> bool:
@@ -816,6 +986,45 @@ class RustShmConnector(OmniConnectorBase):
                 raise
             self._metrics["gpu_ipc_gets"] += 1
             return obj, payload_len
+        if codec == _CODEC_KV_SG:
+            if lease.is_ipc:
+                if self._ipc_reader is None:
+                    self._pool.poison_ipc()
+                    raise RuntimeError("Received GPU IPC KV scatter-gather slot without active CUDA IPC reader slab")
+                try:
+                    packed_gpu = self._ipc_reader.read_slot(int(lease.slot), payload_len)
+                    num_layers, sg_flags, _, entries, side_bytes = self._native.decode_kv_sg_manifest(
+                        lease.metadata_bytes(), payload_len
+                    )
+                    if sg_flags != _KV_SG_FLAG_IPC:
+                        raise ValueError(f"Expected IPC KV scatter-gather flag, got {sg_flags}")
+
+                    def _gpu_view(dt: torch.dtype, sh: tuple[int, ...], off: int, nb: int) -> torch.Tensor:
+                        if nb == 0:
+                            return torch.empty(sh, dtype=dt, device=packed_gpu.device)
+                        return packed_gpu[off : off + nb].view(dt).reshape(sh)
+
+                    obj = _reconstruct_kv_sg(num_layers, entries, side_bytes, _gpu_view)
+                    lease.complete_ipc()
+                except Exception:
+                    self._pool.poison_ipc()
+                    raise
+                self._metrics["gpu_ipc_gets"] += 1
+                self._metrics["kv_sg_gets"] += 1
+                return obj, payload_len
+            num_layers, sg_flags, _, entries, side_bytes = self._native.decode_kv_sg_manifest(
+                lease.metadata_bytes(), payload_len
+            )
+            if sg_flags != _KV_SG_FLAG_SHM:
+                raise ValueError(f"Expected SHM KV scatter-gather flag, got {sg_flags}")
+            obj = _reconstruct_kv_sg(
+                num_layers,
+                entries,
+                side_bytes,
+                lambda dt, sh, off, nb: _materialize_tensor(lease, dt, sh, off, nb, copy_on_read=copy_on_read),
+            )
+            self._metrics["kv_sg_gets"] += 1
+            return obj, payload_len
         if codec == _CODEC_RAW_BYTES:
             return lease.copy_payload_bytes(), payload_len
         if codec == _CODEC_SERDE_BYTES:
@@ -868,6 +1077,87 @@ class RustShmConnector(OmniConnectorBase):
         self._metrics["l2_fallback_puts"] += 1
         return None
 
+    def _put_kv_sg(
+        self, put_key: str, data: Any, expected_readers: int
+    ) -> tuple[bool, int, dict[str, Any] | None] | None:
+        prepared = _extract_kv_sg(data)
+        if prepared is None:
+            return None
+        num_layers, entries_meta, tensors, side_meta = prepared
+        mask = (1 << expected_readers) - 1
+        key_bytes = put_key.encode("utf-8")
+        if self._ipc_writer is not None:
+            if self._pool.is_ipc_poisoned():
+                raise RuntimeError("RustShmConnector GPU IPC epoch is poisoned")
+            if any(t.device.type != "cpu" for t in tensors):
+                w = self._ipc_writer
+                all_on_dev = all(t.device.type == "cuda" and t.device.index == w.device_index for t in tensors)
+                if all_on_dev and self._ensure_ipc_readers_ready(expected_readers):
+                    meta_bytes, pay_sz, offsets = self._native.encode_kv_sg_manifest(
+                        num_layers, entries_meta, side_meta, _KV_SG_FLAG_IPC
+                    )
+                    if pay_sz <= w.slot_bytes and 256 + len(meta_bytes) <= self.slot_meta_bytes:
+                        gpu_tensors = [t if t.is_contiguous() else t.detach().contiguous() for t in tensors]
+                        try:
+                            slot_idx, prev_mask = self._pool.reserve_ipc_slot()
+                        except MemoryError:
+                            self._check_ipc_readers_alive(expected_readers)
+                            raise
+                        try:
+                            w.write_sg_slot(slot_idx, prev_mask, gpu_tensors, offsets)
+                            desc = self._pool.commit_ipc_slot(
+                                slot_idx, key_bytes, meta_bytes, _CODEC_KV_SG, 0, mask, pay_sz
+                            )
+                        except Exception:
+                            try:
+                                self._pool.abort_ipc_slot(slot_idx)
+                            finally:
+                                self._pool.poison_ipc()
+                            raise
+                        self._metrics["puts"] += 1
+                        self._metrics["gpu_ipc_puts"] += 1
+                        self._metrics["kv_sg_puts"] += 1
+                        self._metrics["bytes_transferred"] += pay_sz
+                        return (
+                            True,
+                            pay_sz,
+                            {
+                                "descriptor": desc,
+                                "pool_name": self.shm_name,
+                                "reader_mask": mask,
+                                "size": pay_sz,
+                                "shm_name": self.shm_name,
+                            },
+                        )
+                if self.gpu_ipc_strict:
+                    raise RuntimeError("RustShmConnector gpu_ipc_strict=True refused L2 SHM fallback")
+                self._metrics["l2_fallback_puts"] += 1
+        buffers: list[memoryview] = []
+        for tensor in tensors:
+            cpu_t = (
+                tensor
+                if (tensor.device.type == "cpu" and tensor.is_contiguous())
+                else tensor.detach().cpu().contiguous()
+            )
+            mv, _, _, _ = _tensor_raw_view(cpu_t)
+            buffers.append(mv)
+        desc = self._pool.put_kv_sg(key_bytes, buffers, num_layers, entries_meta, side_meta, mask, _CODEC_KV_SG)
+        (pay_sz,) = _DIM_U64.unpack_from(desc, 48)
+        self._metrics["puts"] += 1
+        self._metrics["kv_sg_puts"] += 1
+        self._metrics["bytes_transferred"] += pay_sz
+        return (
+            True,
+            pay_sz,
+            {
+                "descriptor": desc,
+                "pool_name": self.shm_name,
+                "reader_mask": mask,
+                "size": pay_sz,
+                "shm_name": self.shm_name,
+            },
+        )
+
     def put(
         self, from_stage: str, to_stage: str, put_key: str, data: Any, *, expected_readers: int = 1
     ) -> tuple[bool, int, dict[str, Any] | None]:
@@ -883,6 +1173,11 @@ class RustShmConnector(OmniConnectorBase):
                 put_key,
             )
             return False, 0, None
+        if self.supports_kv_sg and _is_kv_transfer_data(data):
+            sg_res = self._put_kv_sg(put_key, data, expected_readers)
+            if sg_res is not None:
+                return sg_res
+            data = _kv_data_to_dict(data)
         if self._ipc_writer is not None:
             ipc_res = self._ipc_writer_put(put_key, data, expected_readers)
             if ipc_res is not None:

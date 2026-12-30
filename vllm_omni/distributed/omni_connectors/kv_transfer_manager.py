@@ -363,8 +363,6 @@ def _is_sender_entry(info: Any) -> bool:
     )
 
 
-
-
 @contextmanager
 def _device_guard(device: torch.device | None):
     """Switch active accelerator device for the duration of a deserialize+release block."""
@@ -381,6 +379,8 @@ def _device_guard(device: torch.device | None):
     finally:
         if needs_switch:
             current_omni_platform.set_device(torch.device(device.type, previous_device))
+
+
 class OmniKVTransferManager:
     """Unified management for OmniConnector and KV cache transfer.
 
@@ -903,8 +903,12 @@ class OmniKVTransferManager:
             },
         }
 
-    def _serialize_transfer_payload(self, kv_data: KVCacheTransferData) -> torch.Tensor | bytes | dict[str, Any]:
+    def _serialize_transfer_payload(
+        self, kv_data: KVCacheTransferData
+    ) -> KVCacheTransferData | torch.Tensor | bytes | dict[str, Any]:
         """Serialize KV transfer data using the connector's fastest supported path."""
+        if getattr(self.connector, "supports_kv_sg", False):
+            return kv_data
         if getattr(self.connector, "supports_structured_kv", False):
             return self._stage_structured_kv_payload(
                 kv_data, keep_device=bool(getattr(self.connector, "supports_gpu_ipc", False))
@@ -1308,7 +1312,7 @@ class OmniKVTransferManager:
         sender_slice_active = (
             topo.source_tp_size < topo.target_tp_size and len(send_keys) > 1 and not callable(self.kv_send_key_builder)
         )
-        per_key_payloads: list[tuple[str, torch.Tensor | bytes | dict[str, Any]]] = []
+        per_key_payloads: list[tuple[str, KVCacheTransferData | torch.Tensor | bytes | dict[str, Any]]] = []
 
         if sender_slice_active:
             target_ranks = get_kv_target_ranks(topo)
@@ -1360,7 +1364,7 @@ class OmniKVTransferManager:
         from_stage: str,
         to_stage: str,
         put_key: str,
-        data: "dict[str, Any] | bytes | torch.Tensor",
+        data: "KVCacheTransferData | dict[str, Any] | bytes | torch.Tensor",
         max_retries: int = 3,
     ) -> tuple[bool, int, dict[str, Any] | None]:
         """Transfer data with retry and exponential backoff.
@@ -1640,7 +1644,9 @@ class OmniKVTransferManager:
 
         get_wakeup_gen = getattr(self.connector, "get_wakeup_generation", None)
         wait_for_change = getattr(self.connector, "wait_for_change", None)
-        supports_structured_kv = bool(getattr(self.connector, "supports_structured_kv", False))
+        supports_structured_kv = bool(
+            getattr(self.connector, "supports_structured_kv", False) or getattr(self.connector, "supports_kv_sg", False)
+        )
 
         try:
             while True:

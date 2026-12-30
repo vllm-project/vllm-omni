@@ -611,6 +611,82 @@ def test_manager_extraction_no_connector(kv_config, common_constants):
     assert req_id in processed
 
 
+def test_kv_sg_priority_over_structured_and_raw_data(monkeypatch):
+    """OmniKVTransferManager must prefer supports_kv_sg before structured/raw packing."""
+    k0 = torch.randn(4, 2, 8, dtype=torch.bfloat16)
+    v0 = torch.randn(4, 2, 8, dtype=torch.bfloat16)
+    kv_data = KVCacheTransferData(
+        request_id="req_sg_prio",
+        layer_blocks={"key_cache": [k0, None], "value_cache": [v0, None]},
+        block_ids=[0],
+        metadata={"num_layers": 2, "seq_len": 4},
+    )
+
+    class _SgConnector:
+        supports_kv_sg = True
+        supports_structured_kv = True
+        supports_raw_data = True
+
+        def __init__(self) -> None:
+            self.store: dict[str, object] = {}
+
+        def put(self, from_stage, to_stage, put_key, data):
+            assert isinstance(data, KVCacheTransferData)
+            self.store[f"{from_stage}->{to_stage}:{put_key}"] = {
+                "request_id": data.request_id,
+                "block_ids": list(data.block_ids),
+                "metadata": dict(data.metadata),
+                "layer_blocks": data.layer_blocks,
+            }
+            return True, 128, None
+
+        def get(self, from_stage, to_stage, get_key, metadata=None):
+            val = self.store.get(f"{from_stage}->{to_stage}:{get_key}")
+            return (val, 128) if val is not None else None
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError("forbidden legacy KV serialization called")
+
+    monkeypatch.setattr(KVCacheTransferData, "to_gpu_tensor", _forbid)
+    monkeypatch.setattr(KVCacheTransferData, "to_bytes", _forbid)
+    monkeypatch.setattr(KVCacheTransferData, "from_bytes", staticmethod(_forbid))
+    monkeypatch.setattr(KVCacheTransferData, "from_bytes_device", staticmethod(_forbid))
+
+    cfg = OmniKVCacheConfig(
+        connector_config={"type": "mock"},
+        from_stage="0",
+        to_stage="1",
+        stage_id=0,
+        need_send_cache=True,
+        need_recv_cache=True,
+        recv_timeout=1.0,
+    )
+    mgr = OmniKVTransferManager(cfg)
+    conn = _SgConnector()
+    mgr._connector = conn
+    monkeypatch.setattr(OmniKVTransferManager, "_stage_structured_kv_payload", staticmethod(_forbid))
+
+    assert mgr._serialize_transfer_payload(kv_data) is kv_data
+    mgr._transfer_kv_cache(kv_data, "req_sg_prio")
+
+    recv_mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config={"type": "mock"},
+            from_stage="0",
+            to_stage="1",
+            stage_id=1,
+            need_recv_cache=True,
+            recv_timeout=1.0,
+        )
+    )
+    recv_mgr._connector = conn
+    got, size = recv_mgr.receive_kv_cache_for_request("req_sg_prio")
+    assert got is not None and size == 128
+    assert got["request_id"] == "req_sg_prio"
+    assert torch.equal(got["layer_blocks"]["key_cache"][0], k0)
+    assert got["layer_blocks"]["value_cache"][1] is None
+
+
 @pytest.mark.parametrize(
     ("connector_cfg", "exc_cls"),
     [

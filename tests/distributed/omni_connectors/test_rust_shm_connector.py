@@ -1026,6 +1026,291 @@ def test_diffusion_output_defers_to_cpu_only_when_gpu_ipc_enabled(monkeypatch: p
 
 
 @skip_without_native
+def test_kv_scatter_gather_l2_poison_mixed_dtypes_and_retention(monkeypatch: pytest.MonkeyPatch) -> None:
+    import vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector as rsc_mod
+
+    def _forbid(*args: object, **kwargs: object) -> None:
+        raise AssertionError("forbidden legacy KV/structured path called")
+
+    monkeypatch.setattr(KVCacheTransferData, "to_gpu_tensor", _forbid)
+    monkeypatch.setattr(KVCacheTransferData, "to_bytes", _forbid)
+    monkeypatch.setattr(KVCacheTransferData, "from_bytes", staticmethod(_forbid))
+    monkeypatch.setattr(KVCacheTransferData, "from_bytes_device", staticmethod(_forbid))
+    monkeypatch.setattr(OmniSerde, "serialize", _forbid)
+    monkeypatch.setattr(rsc_mod, "_encode_structured", _forbid)
+
+    enc, total_b, offsets = _vllm_omni_native.encode_kv_sg_manifest(
+        2, [(0, 0, 8, [4, 8]), (0, 1, 7, [4, 8])], b"meta", 0
+    )
+    assert offsets == [0, 64] and total_b == 128
+    dec = _vllm_omni_native.decode_kv_sg_manifest(enc, total_b)
+    assert dec[0] == 2 and dec[1] == 0 and dec[2] == 128 and dec[4] == b"meta"
+    bad_magic = b"XXXX" + enc[4:]
+    with pytest.raises(ValueError):
+        _vllm_omni_native.decode_kv_sg_manifest(bad_magic, total_b)
+    with pytest.raises(ValueError):
+        _vllm_omni_native.encode_kv_sg_manifest(2, [(0, 0, 8, [4]), (0, 0, 8, [4])], b"", 0)
+
+    scope = f"kvsg_{uuid.uuid4().hex[:12]}"
+    cfg = {
+        "type": "RustShmConnector",
+        "wakeup_scope": scope,
+        "num_slots": 4,
+        "slot_payload_bytes": 2 * 1024 * 1024,
+        "slot_meta_bytes": 32 * 1024,
+    }
+    recv_mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config=cfg, from_stage="0", to_stage="1", stage_id=1, need_recv_cache=True, recv_timeout=3.0
+        )
+    )
+    send_mgr = OmniKVTransferManager(
+        OmniKVCacheConfig(connector_config=cfg, from_stage="0", to_stage="1", stage_id=0, need_send_cache=True)
+    )
+    retained_slice: torch.Tensor | None = None
+    expected_slice: torch.Tensor | None = None
+    shm_name = ""
+    try:
+        assert send_mgr.connector.supports_kv_sg is True
+        shm_name = send_mgr.connector.shm_name
+        dtypes = (torch.bfloat16, torch.float16, torch.int8, torch.float32)
+        key_cache: list[torch.Tensor | None] = []
+        value_cache: list[torch.Tensor | None] = []
+        for idx in range(32):
+            if idx % 8 == 7:
+                key_cache.append(None)
+                value_cache.append(None)
+            elif idx == 5:
+                key_cache.append(torch.empty((0, 4, 8), dtype=torch.bfloat16))
+                value_cache.append(torch.empty((0, 4, 8), dtype=torch.float16))
+            else:
+                dt = dtypes[idx % len(dtypes)]
+                if dt == torch.int8:
+                    k = torch.arange(128, dtype=torch.int8).reshape(4, 4, 8)
+                    v = (torch.arange(128, dtype=torch.int8) - 10).reshape(4, 4, 8)
+                else:
+                    k = torch.linspace(-1.0, 1.0, 128, dtype=dt).reshape(4, 4, 8)
+                    v = torch.linspace(0.5, 2.5, 128, dtype=dt).reshape(4, 4, 8)
+                if idx % 5 == 1:
+                    k = k.transpose(0, 1)
+                    v = v.transpose(0, 1)
+                    assert not k.is_contiguous() and not v.is_contiguous()
+                key_cache.append(k)
+                value_cache.append(v)
+        extra_scale = torch.tensor([0.25, 0.5, 1.0], dtype=torch.float32)
+        kv_in = KVCacheTransferData(
+            request_id="kv_sg_32",
+            layer_blocks={"key_cache": key_cache, "value_cache": value_cache, "k_scale": extra_scale},
+            block_ids=[0, 2, 4],
+            metadata={"num_layers": 32, "seq_len": 4, "tag": "mixed"},
+        )
+        send_mgr._transfer_kv_cache(kv_in, "kv_sg_32")
+        kv_out, size_32 = recv_mgr.receive_kv_cache_for_request("kv_sg_32")
+        assert kv_out is not None and size_32 > 0
+        assert kv_out["request_id"] == "kv_sg_32" and kv_out["block_ids"] == [0, 2, 4]
+        assert kv_out["metadata"] == {"num_layers": 32, "seq_len": 4, "tag": "mixed"}
+        assert torch.equal(kv_out["layer_blocks"]["k_scale"], extra_scale)
+        for idx in range(32):
+            gk = kv_out["layer_blocks"]["key_cache"][idx]
+            gv = kv_out["layer_blocks"]["value_cache"][idx]
+            if key_cache[idx] is None:
+                assert gk is None and gv is None
+            else:
+                assert gk is not None and gv is not None
+                assert gk.dtype == key_cache[idx].dtype and gk.shape == key_cache[idx].shape
+                assert gv.dtype == value_cache[idx].dtype and gv.shape == value_cache[idx].shape
+                assert torch.equal(gk, key_cache[idx]) and torch.equal(gv, value_cache[idx])
+
+        retained_slice = kv_out["layer_blocks"]["key_cache"][0][1:3]
+        expected_slice = key_cache[0][1:3].clone()
+        del kv_out
+
+        kv_empty = KVCacheTransferData(
+            request_id="kv_sg_0",
+            layer_blocks={"key_cache": [], "value_cache": []},
+            block_ids=[],
+            metadata={"num_layers": 0},
+        )
+        send_mgr._transfer_kv_cache(kv_empty, "kv_sg_0")
+        kv_out_0, size_0 = recv_mgr.receive_kv_cache_for_request("kv_sg_0")
+        assert kv_out_0 is not None and size_0 == 0
+        assert kv_out_0["layer_blocks"] == {"key_cache": [], "value_cache": []}
+        del kv_out_0
+
+        w_stats = send_mgr.connector.get_stats()
+        r_stats = recv_mgr.connector.get_stats()
+        assert w_stats["kv_sg_puts"] == 2 and r_stats["kv_sg_gets"] == 2
+        assert send_mgr.connector.health()["kv_sg_puts"] == 2
+        assert recv_mgr.connector.health()["kv_sg_gets"] == 2
+
+        recv_mgr.close()
+        send_mgr.close()
+        gc.collect()
+        assert not os.path.exists(f"/dev/shm{shm_name}")
+        assert retained_slice is not None and expected_slice is not None
+        assert torch.equal(retained_slice, expected_slice)
+        del retained_slice
+        gc.collect()
+    finally:
+        recv_mgr.close()
+        send_mgr.close()
+
+    off_shm = _unique_shm("kvsg_off")
+    w_off = RustShmConnector({"role": "writer", "shm_name": off_shm, "extra": {"kv_sg": False}})
+    try:
+        assert w_off.supports_kv_sg is False
+        assert w_off.get_stats()["kv_sg_puts"] == 0
+    finally:
+        w_off.close()
+
+
+@skip_without_native
+def test_kv_sg_fallbacks_disable_toggle_and_side_meta_validation() -> None:
+    from vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector import _reconstruct_kv_sg
+
+    for bad_side in (
+        msgspec.msgpack.encode({"bids": [], "meta": {}}),
+        msgspec.msgpack.encode({"rid": "r", "bids": [], "meta": {}, "kl": -1}),
+        msgspec.msgpack.encode({"rid": "r", "bids": [], "meta": {}, "el": {"s": -2}}),
+    ):
+        with pytest.raises(ValueError):
+            _reconstruct_kv_sg(1, [], bad_side, lambda dt, sh, off, nb: torch.empty(sh, dtype=dt))
+
+    bad_idx_side = msgspec.msgpack.encode({"rid": "r", "bids": [], "meta": {}, "el": {"s": 1}, "ex": [("s", 2)]})
+    with pytest.raises(ValueError):
+        _reconstruct_kv_sg(1, [(0, 2, 9, [2], 0, 8)], bad_idx_side, lambda dt, sh, off, nb: torch.empty(sh, dtype=dt))
+
+    fb_scope = f"kvsg_fb_{uuid.uuid4().hex[:12]}"
+    fb_cfg = {
+        "type": "RustShmConnector",
+        "wakeup_scope": fb_scope,
+        "num_slots": 4,
+        "slot_payload_bytes": 64 * 1024,
+    }
+    r_fb = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config=fb_cfg, from_stage="0", to_stage="1", stage_id=1, need_recv_cache=True, recv_timeout=2.0
+        )
+    )
+    s_fb = OmniKVTransferManager(
+        OmniKVCacheConfig(connector_config=fb_cfg, from_stage="0", to_stage="1", stage_id=0, need_send_cache=True)
+    )
+    try:
+        c64 = torch.tensor([1 + 2j, 3 - 4j], dtype=torch.complex64)
+        kv_c64 = KVCacheTransferData(
+            request_id="kv_c64",
+            layer_blocks={"key_cache": [c64], "value_cache": [c64]},
+            block_ids=[0],
+            metadata={"num_layers": 1},
+        )
+        s_fb._transfer_kv_cache(kv_c64, "kv_c64")
+        got_c64, _ = r_fb.receive_kv_cache_for_request("kv_c64")
+        assert got_c64 is not None and torch.equal(got_c64["layer_blocks"]["key_cache"][0], c64)
+
+        meta_t = torch.tensor([1, 2, 3], dtype=torch.int64)
+        kv_bad_meta = KVCacheTransferData(
+            request_id="kv_bad_meta",
+            layer_blocks={"key_cache": [torch.ones(4)], "value_cache": [torch.ones(4)]},
+            block_ids=[0],
+            metadata={"meta_t": meta_t},
+        )
+        s_fb._transfer_kv_cache(kv_bad_meta, "kv_bad_meta")
+        got_meta, _ = r_fb.receive_kv_cache_for_request("kv_bad_meta")
+        assert got_meta is not None and torch.equal(got_meta["metadata"]["meta_t"], meta_t)
+        assert s_fb.connector.get_stats()["kv_sg_puts"] == 0
+    finally:
+        r_fb.close()
+        s_fb.close()
+
+    off_scope = f"kvsg_off_e2e_{uuid.uuid4().hex[:12]}"
+    off_cfg = {
+        "type": "RustShmConnector",
+        "wakeup_scope": off_scope,
+        "num_slots": 4,
+        "slot_payload_bytes": 64 * 1024,
+        "kv_sg": False,
+    }
+    r_off = OmniKVTransferManager(
+        OmniKVCacheConfig(
+            connector_config=off_cfg, from_stage="0", to_stage="1", stage_id=1, need_recv_cache=True, recv_timeout=2.0
+        )
+    )
+    s_off = OmniKVTransferManager(
+        OmniKVCacheConfig(connector_config=off_cfg, from_stage="0", to_stage="1", stage_id=0, need_send_cache=True)
+    )
+    try:
+        assert s_off.connector.supports_kv_sg is False
+        k0 = torch.arange(16, dtype=torch.bfloat16)
+        v0 = torch.arange(16, dtype=torch.bfloat16) + 1
+        kv_off = KVCacheTransferData(
+            request_id="kv_c4_only",
+            layer_blocks={"key_cache": [k0], "value_cache": [v0]},
+            block_ids=[0],
+            metadata={"num_layers": 1},
+        )
+        s_off._transfer_kv_cache(kv_off, "kv_c4_only")
+        got_off, _ = r_off.receive_kv_cache_for_request("kv_c4_only")
+        assert got_off is not None and torch.equal(got_off["layer_blocks"]["key_cache"][0], k0)
+        assert s_off.connector.get_stats()["kv_sg_puts"] == 0
+        assert r_off.connector.get_stats()["kv_sg_gets"] == 0
+    finally:
+        r_off.close()
+        s_off.close()
+
+
+@skip_without_native
+def test_kv_sg_descriptor_fast_path_and_lease_abort_reclaim() -> None:
+    shm = _unique_shm("kvsg_p4")
+    writer = RustShmConnector({"role": "writer", "shm_name": shm, "num_slots": 2, "slot_payload_bytes": 64 * 1024})
+    reader = RustShmConnector({"role": "reader", "shm_name": shm, "reader_id": 0})
+    tracker = _vllm_omni_native.RustLeaseTracker(16)
+
+    class _NoKeyScanPool:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def claim_by_key(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("key scan must not run on descriptor fast path")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    try:
+        reader._pool = _NoKeyScanPool(reader._pool)
+        k0 = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+        v0 = (torch.arange(32, dtype=torch.bfloat16) + 2).reshape(4, 8)
+        kv_ok = KVCacheTransferData(
+            request_id="kv_desc_ok",
+            layer_blocks={"key_cache": [k0, None], "value_cache": [v0, None]},
+            block_ids=[0],
+            metadata={"num_layers": 2},
+        )
+        ok, _, meta = writer.put("0", "1", "kv_desc_ok", kv_ok)
+        assert ok and meta is not None
+        got = reader.get("0", "1", "kv_desc_ok", meta)
+        assert got is not None and torch.equal(got[0]["layer_blocks"]["key_cache"][0], k0)
+        assert torch.equal(got[0]["layer_blocks"]["value_cache"][0], v0)
+        del got
+        gc.collect()
+        r_stats = reader.get_stats()
+        assert r_stats["descriptor_hits"] == 1 and r_stats["key_scan_hits"] == 0
+        assert writer.get_stats()["kv_sg_puts"] == 1 and r_stats["kv_sg_gets"] == 1
+        assert writer.stats()["free_slots"] == 2
+
+        ok_ab, _, meta_ab = writer.put("0", "1", "kv_desc_abort", kv_ok)
+        assert ok_ab and meta_ab is not None and writer.stats()["free_slots"] == 1
+        reg = tracker.register_descriptor("req_kv_abort", shm, meta_ab["descriptor"], meta_ab["reader_mask"])
+        assert reg["tracked"] is True
+        rep = tracker.abort_request("req_kv_abort")
+        assert rep["cancelled_slots"] == 1 and writer.stats()["free_slots"] == 2
+        assert reader.get("0", "1", "kv_desc_abort", meta_ab) is None
+    finally:
+        tracker.close()
+        reader.close()
+        writer.close()
+
+
+@skip_without_native
 def test_ipc_dekker_begin_attach_vs_stopping() -> None:
     shm = _unique_shm("dekker_attach")
     w = _vllm_omni_native.RustShmPool.create(shm, 2, 1024, 1024, False, True)

@@ -545,6 +545,407 @@ def test_gpu_ipc_descriptor_fast_path_and_abort_reclaim() -> None:
     assert wh["gpu_ipc_puts"] == 4 and wh["l2_fallback_puts"] == 0
     assert rs["gpu_ipc_gets"] == 3 and rs["descriptor_hits"] == 3 and rs["key_scan_hits"] == 0
 
+
+def _kv_sg_byte_sums(kc: list[Any], vc: list[Any], dev: torch.device | None = None) -> list[tuple[int, int, int]]:
+    out: list[tuple[int, int, int]] = []
+    for i, (k, v) in enumerate(zip(kc, vc, strict=True)):
+        if k is None:
+            assert v is None
+            continue
+        assert v is not None
+        if dev is not None:
+            assert k.device == dev and v.device == dev
+        ks = int(k.contiguous().view(torch.uint8).sum(dtype=torch.int64).item()) if k.numel() else 0
+        vs = int(v.contiguous().view(torch.uint8).sum(dtype=torch.int64).item()) if v.numel() else 0
+        out.append((i, ks, vs))
+    return out
+
+
+@contextmanager
+def _ban_legacy_kv_codecs() -> Any:
+    import vllm_omni.distributed.omni_connectors.connectors.rust_shm_connector as rsc_mod
+
+    origs = (
+        KVCacheTransferData.to_gpu_tensor,
+        KVCacheTransferData.to_bytes,
+        KVCacheTransferData.from_bytes,
+        KVCacheTransferData.from_bytes_device,
+        rsc_mod._encode_structured,
+        rsc_mod._encode_gpu_ipc,
+    )
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("forbidden legacy KV / Codec 4 / Codec 5 path called")
+
+    KVCacheTransferData.to_gpu_tensor = _boom
+    KVCacheTransferData.to_bytes = _boom
+    KVCacheTransferData.from_bytes = staticmethod(_boom)
+    KVCacheTransferData.from_bytes_device = staticmethod(_boom)
+    rsc_mod._encode_structured = _boom
+    rsc_mod._encode_gpu_ipc = _boom
+    try:
+        yield
+    finally:
+        KVCacheTransferData.to_gpu_tensor = origs[0]
+        KVCacheTransferData.to_bytes = origs[1]
+        KVCacheTransferData.from_bytes = staticmethod(origs[2])
+        KVCacheTransferData.from_bytes_device = staticmethod(origs[3])
+        rsc_mod._encode_structured = origs[4]
+        rsc_mod._encode_gpu_ipc = origs[5]
+
+
+def _make_gpu_kv_layers(num_layers: int, dev: torch.device, *, mixed: bool) -> KVCacheTransferData:
+    dtypes: list[torch.dtype] = [torch.bfloat16, torch.float16, torch.int8]
+    fp8 = getattr(torch, "float8_e4m3fn", None)
+    if isinstance(fp8, torch.dtype):
+        dtypes.append(fp8)
+    kc: list[torch.Tensor | None] = []
+    vc: list[torch.Tensor | None] = []
+    for i in range(num_layers):
+        if i % 8 == 7:
+            kc.append(None)
+            vc.append(None)
+        elif mixed and i == 5:
+            kc.append(torch.empty((0, 4, 64), dtype=torch.bfloat16, device=dev))
+            vc.append(torch.empty((0, 4, 64), dtype=torch.float16, device=dev))
+        else:
+            dt = dtypes[i % len(dtypes)] if mixed else torch.bfloat16
+            if dt == torch.int8:
+                k = torch.full((16, 4, 64), (i % 100) + 1, dtype=dt, device=dev)
+                v = torch.full((16, 4, 64), (i % 90) + 2, dtype=dt, device=dev)
+            elif dt == fp8:
+                k = torch.full((16, 4, 64), float((i % 7) + 1), dtype=torch.float32, device=dev).to(dt)
+                v = torch.full((16, 4, 64), float((i % 5) + 0.5), dtype=torch.float32, device=dev).to(dt)
+            else:
+                k = torch.full((16, 4, 64), float((i % 7) + 1), dtype=dt, device=dev)
+                v = torch.full((16, 4, 64), float((i % 5) + 0.5), dtype=dt, device=dev)
+            if mixed and i % 6 == 1:
+                k = k.transpose(0, 1)
+                v = v.transpose(0, 1)
+            kc.append(k)
+            vc.append(v)
+    return KVCacheTransferData(
+        request_id=f"kv_{num_layers}",
+        layer_blocks={"key_cache": kc, "value_cache": vc},
+        block_ids=[0, 1],
+        metadata={"num_layers": num_layers},
+    )
+
+
+def _kv_sg_gpu_worker(
+    is_w: bool, scope: str, reuse_scope: str, dev_idx: int, w2r: mp.Queue, r2w: mp.Queue, out: mp.Queue
+) -> None:
+    plat.set_device(dev_idx)
+    dev = torch.device("cuda", dev_idx)
+    c_main: dict[str, Any] = dict(
+        type="RustShmConnector",
+        wakeup_scope=scope,
+        gpu_ipc=True,
+        gpu_device=dev_idx,
+        gpu_ipc_handshake_timeout_s=5.0,
+    )
+    c_reuse: dict[str, Any] = dict(
+        type="RustShmConnector",
+        wakeup_scope=reuse_scope,
+        gpu_ipc=True,
+        gpu_device=dev_idx,
+        gpu_ipc_handshake_timeout_s=5.0,
+    )
+    if is_w:
+        assert _sq(r2w, "recv_ready")
+        c_main.update(num_slots=4, slot_payload_bytes=256 << 10, gpu_slot_bytes=16 << 20, gpu_ipc_strict=True)
+        c_reuse.update(num_slots=1, slot_payload_bytes=256 << 10, gpu_slot_bytes=32 << 20, gpu_ipc_strict=True)
+    kw = dict(from_stage="0", to_stage="1", stage_id=0 if is_w else 1, need_send_cache=is_w, need_recv_cache=not is_w)
+    mgr = OmniKVTransferManager(OmniKVCacheConfig(c_main, recv_timeout=15.0, **kw))
+    reuse_mgr = OmniKVTransferManager(OmniKVCacheConfig(c_reuse, recv_timeout=15.0, **kw))
+    try:
+        _ = mgr.connector
+        _ = reuse_mgr.connector
+        if not is_w:
+            r2w.put("recv_ready")
+            assert _sq(w2r, "send_ready")
+            mats = _delay(dev)
+            with _ban_legacy_kv_codecs(), _ban_cpu():
+                d_wu, _ = mgr.receive_kv_cache_for_request("kv32_wu", target_device=dev)
+                assert d_wu is not None
+                r2w.put("wu_done")
+                d_warm, _ = mgr.receive_kv_cache_for_request("kv32_warm", target_device=dev)
+                d_mix, _ = mgr.receive_kv_cache_for_request("kv32_mix", target_device=dev)
+                d_64, _ = mgr.receive_kv_cache_for_request("kv64", target_device=dev)
+                d_coal, _ = mgr.receive_kv_cache_for_request("kv_coal", target_device=dev)
+                assert d_warm and d_mix and d_64 and d_coal
+                s_warm = _kv_sg_byte_sums(
+                    d_warm["layer_blocks"]["key_cache"], d_warm["layer_blocks"]["value_cache"], dev
+                )
+                s_mix = _kv_sg_byte_sums(d_mix["layer_blocks"]["key_cache"], d_mix["layer_blocks"]["value_cache"], dev)
+                s_64 = _kv_sg_byte_sums(d_64["layer_blocks"]["key_cache"], d_64["layer_blocks"]["value_cache"], dev)
+                s_coal = _kv_sg_byte_sums(
+                    d_coal["layer_blocks"]["key_cache"], d_coal["layer_blocks"]["value_cache"], dev
+                )
+
+                r2w.put("reuse_ready")
+                assert _sq(w2r, "reuse_a_sent")
+                with plat.stream(reuse_mgr.connector._ipc_reader.consumer_stream):
+                    _delay(dev, mats, 16)
+                d_ra, _ = reuse_mgr.receive_kv_cache_for_request("reuse_a", target_device=dev)
+                assert d_ra is not None
+                r2w.put("reuse_a_claimed")
+                d_rb, _ = reuse_mgr.receive_kv_cache_for_request("reuse_b", target_device=dev)
+                assert d_rb is not None
+                ra_ok = all(
+                    bool((t == 11.0).all().item())
+                    for t in d_ra["layer_blocks"]["key_cache"] + d_ra["layer_blocks"]["value_cache"]
+                )
+                rb_ok = all(
+                    bool((t == 99.0).all().item())
+                    for t in d_rb["layer_blocks"]["key_cache"] + d_rb["layer_blocks"]["value_cache"]
+                )
+            out.put(
+                ("r", s_warm, s_mix, s_64, s_coal, ra_ok, rb_ok, mgr.connector.health(), reuse_mgr.connector.health())
+            )
+            r2w.put("done")
+            return
+
+        kv32_contig = _make_gpu_kv_layers(32, dev, mixed=False)
+        kv32_mixed = _make_gpu_kv_layers(32, dev, mixed=True)
+        kv64 = _make_gpu_kv_layers(64, dev, mixed=True)
+        backing = torch.arange(16 * 1024, dtype=torch.bfloat16, device=dev)
+        coal_views = [backing[i * 1024 : (i + 1) * 1024].reshape(16, 64) for i in range(16)]
+        kv_coal = KVCacheTransferData(
+            request_id="kv_coal",
+            layer_blocks={"key_cache": coal_views[:8], "value_cache": coal_views[8:]},
+            block_ids=[0],
+            metadata={"num_layers": 8},
+        )
+        e_warm = _kv_sg_byte_sums(kv32_contig.layer_blocks["key_cache"], kv32_contig.layer_blocks["value_cache"])
+        e_mix = _kv_sg_byte_sums(kv32_mixed.layer_blocks["key_cache"], kv32_mixed.layer_blocks["value_cache"])
+        e_64 = _kv_sg_byte_sums(kv64.layer_blocks["key_cache"], kv64.layer_blocks["value_cache"])
+        e_coal = _kv_sg_byte_sums(kv_coal.layer_blocks["key_cache"], kv_coal.layer_blocks["value_cache"])
+
+        kv_ra = KVCacheTransferData(
+            request_id="reuse_a",
+            layer_blocks={
+                "key_cache": [torch.full((1 << 18,), 11.0, dtype=torch.float32, device=dev) for _ in range(4)],
+                "value_cache": [torch.full((1 << 18,), 11.0, dtype=torch.float32, device=dev) for _ in range(4)],
+            },
+            block_ids=[0],
+            metadata={"num_layers": 4},
+        )
+        kv_rb = KVCacheTransferData(
+            request_id="reuse_b",
+            layer_blocks={
+                "key_cache": [torch.full((1 << 18,), 99.0, dtype=torch.float32, device=dev) for _ in range(4)],
+                "value_cache": [torch.full((1 << 18,), 99.0, dtype=torch.float32, device=dev) for _ in range(4)],
+            },
+            block_ids=[0],
+            metadata={"num_layers": 4},
+        )
+        w2r.put("send_ready")
+        with _ban_legacy_kv_codecs(), _ban_cpu():
+            mgr._transfer_kv_cache(kv32_contig, "kv32_wu")
+            assert _sq(r2w, "wu_done")
+            plat.synchronize()
+            torch.accelerator.reset_peak_memory_stats(dev)
+            before_alloc = int(torch.accelerator.memory_allocated(dev))
+            mgr._transfer_kv_cache(kv32_contig, "kv32_warm")
+            peak_delta = int(torch.accelerator.max_memory_allocated(dev)) - before_alloc
+
+            mgr._transfer_kv_cache(kv32_mixed, "kv32_mix")
+            mgr._transfer_kv_cache(kv64, "kv64")
+            mgr._transfer_kv_cache(kv_coal, "kv_coal")
+            coal_spans = int(mgr.connector._ipc_writer.last_sg_span_count)
+
+            assert _sq(r2w, "reuse_ready")
+            plat.synchronize()
+            reuse_mgr._transfer_kv_cache(kv_ra, "reuse_a")
+            w2r.put("reuse_a_sent")
+            assert _sq(r2w, "reuse_a_claimed")
+            reuse_mgr._transfer_kv_cache(kv_rb, "reuse_b")
+        out.put(
+            (
+                "w",
+                peak_delta,
+                coal_spans,
+                e_warm,
+                e_mix,
+                e_64,
+                e_coal,
+                mgr.connector.health(),
+                reuse_mgr.connector.health(),
+            )
+        )
+        assert _sq(r2w, "done")
+    finally:
+        reuse_mgr.close()
+        mgr.close()
+
+
+def test_gpu_ipc_kv_scatter_gather_zero_vram_coalescing_and_reuse() -> None:
+    ctx = mp.get_context("spawn")
+    scope = f"kvsg_m_{uuid.uuid4().hex[:10]}"
+    reuse_scope = f"kvsg_r_{uuid.uuid4().hex[:10]}"
+    w2r, r2w, out = ctx.Queue(), ctx.Queue(), ctx.Queue()
+    pw = ctx.Process(target=_kv_sg_gpu_worker, args=(True, scope, reuse_scope, 0, w2r, r2w, out))
+    pr = ctx.Process(target=_kv_sg_gpu_worker, args=(False, scope, reuse_scope, 1, w2r, r2w, out))
+    pw.start()
+    pr.start()
+    try:
+        res = {item[0]: item[1:] for item in [out.get(timeout=60) for _ in range(2)]}
+    finally:
+        for p in (pw, pr):
+            p.join(timeout=30)
+            assert p.exitcode == 0
+    peak_delta, coal_spans, e_warm, e_mix, e_64, e_coal, wh, rwh = res["w"]
+    s_warm, s_mix, s_64, s_coal, ra_ok, rb_ok, rh, rrh = res["r"]
+    assert peak_delta == 0
+    assert coal_spans == 1
+    assert s_warm == e_warm and s_mix == e_mix and s_64 == e_64 and s_coal == e_coal
+    assert ra_ok and rb_ok
+    assert wh["kv_sg_puts"] == 5 and rh["kv_sg_gets"] == 5
+    assert _chk_ipc(wh, rh, 5)
+    assert rwh["kv_sg_puts"] == 2 and rrh["kv_sg_gets"] == 2
+    assert _chk_ipc(rwh, rrh, 2)
+
+
+def _kv_sg_oversize_worker(role: str, shm: str, dev_idx: int, w2r: mp.Queue, r2w: mp.Queue, out: mp.Queue) -> None:
+    plat.set_device(dev_idx)
+    dev = torch.device("cuda", dev_idx)
+    if role == "writer":
+        w_fb = RustShmConnector(
+            _cfg(
+                "writer",
+                shm,
+                dev_idx,
+                num_slots=2,
+                slot_payload_bytes=256 << 10,
+                gpu_slot_bytes=4096,
+                gpu_ipc_strict=False,
+            )
+        )
+        w_st = RustShmConnector(
+            _cfg(
+                "writer",
+                shm + "_st",
+                dev_idx,
+                num_slots=2,
+                slot_payload_bytes=256 << 10,
+                gpu_slot_bytes=4096,
+                gpu_ipc_strict=True,
+            )
+        )
+        w2r.put("ready")
+        assert _sq(r2w)
+        try:
+            big_nc = torch.arange(4096, dtype=torch.float32, device=dev).reshape(64, 64).t()
+            assert not big_nc.is_contiguous()
+            kv_big = KVCacheTransferData(
+                request_id="big",
+                layer_blocks={"key_cache": [big_nc], "value_cache": [big_nc]},
+                block_ids=[0],
+                metadata={"num_layers": 1},
+            )
+            ok, _, _ = w_fb.put("0", "1", "kv_big", kv_big)
+            assert ok
+            w2r.put("sent_big")
+            assert _sq(r2w, "got_big")
+
+            plat.synchronize()
+            torch.accelerator.reset_peak_memory_stats(dev)
+            before = int(torch.accelerator.memory_allocated(dev))
+            with pytest.raises(RuntimeError, match="gpu_ipc_strict"):
+                w_st.put("0", "1", "kv_big_strict", kv_big)
+            strict_vram_delta = int(torch.accelerator.max_memory_allocated(dev)) - before
+
+            slab = w_st._ipc_writer
+            assert slab is not None
+            with pytest.raises(ValueError, match="slot_idx"):
+                slab.write_sg_slot(-1, 0, [], [])
+            with pytest.raises(ValueError, match="slot_idx"):
+                slab.write_sg_slot(slab.num_slots, 0, [], [])
+
+            t0 = torch.ones(256, dtype=torch.float32, device=dev)
+            t1 = torch.full((256,), 2.0, dtype=torch.float32, device=dev)
+            orig_rt = slab._rt
+            calls = [0]
+
+            class _PartialFailRt:
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(orig_rt, name)
+
+                def cudaMemcpyAsync(self, dst: int, src: int, nbytes: int, kind: int, stream: int) -> int:
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        return 1
+                    return orig_rt.cudaMemcpyAsync(dst, src, nbytes, kind, stream)
+
+            recorded: list[int] = []
+            orig_rs = torch.Tensor.record_stream
+
+            def _spy_rs(self_t: torch.Tensor, s: Any) -> None:
+                recorded.append(int(self_t.untyped_storage().data_ptr()))
+                orig_rs(self_t, s)
+
+            slab._rt = _PartialFailRt()
+            torch.Tensor.record_stream = _spy_rs
+            try:
+                with pytest.raises(RuntimeError, match="cudaMemcpyAsync"):
+                    slab.write_sg_slot(0, 0, [t0, t1], [0, 1024])
+            finally:
+                torch.Tensor.record_stream = orig_rs
+                slab._rt = orig_rt
+
+            out.put(
+                (
+                    "w",
+                    w_fb.health(),
+                    strict_vram_delta,
+                    set(recorded) == {int(t0.untyped_storage().data_ptr()), int(t1.untyped_storage().data_ptr())},
+                )
+            )
+            assert _sq(r2w, "done")
+        finally:
+            w_st.close()
+            w_fb.close()
+        return
+
+    assert _sq(w2r)
+    r_fb = RustShmConnector(_cfg("reader", shm, dev_idx, reader_id=0))
+    r_st = RustShmConnector(_cfg("reader", shm + "_st", dev_idx, reader_id=0))
+    r2w.put("ready")
+    try:
+        assert _sq(w2r, "sent_big")
+        got = _wait_get(r_fb, "kv_big", 10.0)
+        assert got is not None
+        exp = torch.arange(4096, dtype=torch.float32).reshape(64, 64).t()
+        k_ok = torch.equal(got[0]["layer_blocks"]["key_cache"][0], exp)
+        r2w.put("got_big")
+        out.put(("r", k_ok, r_fb.health()))
+        r2w.put("done")
+    finally:
+        r_st.close()
+        r_fb.close()
+
+
+def test_gpu_ipc_kv_sg_oversize_fallback_strict_and_partial_failure() -> None:
+    ctx, shm = mp.get_context("spawn"), _shm("kvsg_ov")
+    w2r, r2w, out = ctx.Queue(), ctx.Queue(), ctx.Queue()
+    pw = ctx.Process(target=_kv_sg_oversize_worker, args=("writer", shm, 0, w2r, r2w, out))
+    pr = ctx.Process(target=_kv_sg_oversize_worker, args=("reader", shm, 1, w2r, r2w, out))
+    pw.start()
+    pr.start()
+    try:
+        res = {item[0]: item[1:] for item in [out.get(timeout=45) for _ in range(2)]}
+    finally:
+        for p in (pw, pr):
+            p.join(timeout=30)
+            assert p.exitcode == 0
+    wh, strict_vram_delta, rs_preserved = res["w"]
+    k_ok, rh = res["r"]
+    assert k_ok and strict_vram_delta == 0 and rs_preserved
+    assert wh["l2_fallback_puts"] == 1 and wh["gpu_ipc_puts"] == 0 and wh["kv_sg_puts"] == 1
+    assert rh["gpu_ipc_gets"] == 0 and rh["kv_sg_gets"] == 1
+
+
 def _teardown_worker(
     role: str, scenario: str, shm: str, dev_idx: int, timeout_s: float, w2r: mp.Queue, r2w: mp.Queue, out: mp.Queue
 ) -> None:
@@ -794,6 +1195,7 @@ def _hygiene_worker(out: mp.Queue) -> None:
         slab._rt = spy_rt
         t = torch.ones(64, dtype=torch.float32, device=dev)
         slab.write_slot(0, 0, [t], [(int(t.data_ptr()), 0, 256)], wait_done_events=False)
+        slab.write_sg_slot(1, 0, [t], [0], wait_done_events=False)
         set_dev_on_same = len(set_dev_calls)
 
         # 4) CUDA Graph capture compatibility in _record_handoff_event

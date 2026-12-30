@@ -12,6 +12,7 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
+use rust_omni::distributed::omni_connectors::kv_sg::{KvSgManifest, KV_SG_ALIGN, KV_SG_FLAG_SHM};
 use rust_omni::distributed::omni_connectors::lease::{
     RegisterOutcome, RequestLeaseTracker, DEFAULT_TOMBSTONE_CAPACITY,
 };
@@ -201,6 +202,67 @@ impl PyRustShmPool {
                 .collect();
             pool.put_slices(key, metadata, &slices, codec, flags, reader_mask)
         }).map_err(to_py_err)?;
+        drop(guards);
+        Ok(PyBytes::new(py, &desc.encode()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (key, buffers, num_layers, entries_meta, side_meta=None, reader_mask=1, codec=6, flags=0))]
+    fn put_kv_sg<'py>(
+        &self,
+        py: Python<'py>,
+        key: &[u8],
+        buffers: Vec<Bound<'py, PyAny>>,
+        num_layers: u32,
+        entries_meta: Vec<(u32, u8, u8, Vec<u64>)>,
+        side_meta: Option<&[u8]>,
+        reader_mask: u8,
+        codec: u16,
+        flags: u16,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        static ZERO_PAD: [u8; KV_SG_ALIGN as usize] = [0u8; KV_SG_ALIGN as usize];
+        if buffers.len() != entries_meta.len() {
+            return Err(PyValueError::new_err("buffers and entries_meta length mismatch"));
+        }
+        let pool = self.active()?;
+        let manifest = KvSgManifest::build(
+            num_layers,
+            KV_SG_FLAG_SHM,
+            &entries_meta,
+            side_meta.unwrap_or(&[]).to_vec(),
+        )
+        .map_err(to_py_err)?;
+        let meta_bytes = manifest.encode().map_err(to_py_err)?;
+        let mut guards: Vec<PyBuffer<u8>> = Vec::with_capacity(buffers.len());
+        let mut raw_slices: Vec<SendRawSlice> = Vec::with_capacity(buffers.len() * 2);
+        let mut cursor = 0u64;
+        for (obj, entry) in buffers.into_iter().zip(manifest.entries.iter()) {
+            let buf = PyBuffer::<u8>::get(&obj)?;
+            if !buf.is_c_contiguous() {
+                return Err(PyValueError::new_err("input buffer must be C-contiguous"));
+            }
+            if buf.len_bytes() as u64 != entry.nbytes {
+                return Err(PyValueError::new_err("input buffer byte length mismatch"));
+            }
+            if entry.offset > cursor {
+                let pad = (entry.offset - cursor) as usize;
+                raw_slices.push(SendRawSlice(ZERO_PAD.as_ptr(), pad));
+            }
+            if entry.nbytes > 0 {
+                raw_slices.push(SendRawSlice(buf.buf_ptr() as *const u8, buf.len_bytes()));
+            }
+            cursor = entry.offset + entry.nbytes;
+            guards.push(buf);
+        }
+        let desc = py
+            .allow_threads(move || {
+                let slices: Vec<&[u8]> = raw_slices
+                    .iter()
+                    .map(|s| if s.1 == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(s.0, s.1) } })
+                    .collect();
+                pool.put_slices(key, &meta_bytes, &slices, codec, flags, reader_mask)
+            })
+            .map_err(to_py_err)?;
         drop(guards);
         Ok(PyBytes::new(py, &desc.encode()))
     }
@@ -512,6 +574,47 @@ fn decode_rdma_frame<'py>(py: Python<'py>, frame_bytes: &[u8]) -> PyResult<Bound
     Ok(d)
 }
 
+#[pyfunction]
+#[pyo3(signature = (num_layers, entries, side_meta=None, flags=0))]
+fn encode_kv_sg_manifest<'py>(
+    py: Python<'py>,
+    num_layers: u32,
+    entries: Vec<(u32, u8, u8, Vec<u64>)>,
+    side_meta: Option<&[u8]>,
+    flags: u8,
+) -> PyResult<(Bound<'py, PyBytes>, u64, Vec<u64>)> {
+    let manifest = KvSgManifest::build(num_layers, flags, &entries, side_meta.unwrap_or(&[]).to_vec())
+        .map_err(to_py_err)?;
+    let encoded = manifest.encode().map_err(to_py_err)?;
+    let offsets = manifest.entries.iter().map(|e| e.offset).collect();
+    Ok((PyBytes::new(py, &encoded), manifest.total_payload_bytes, offsets))
+}
+
+type DecodedKvSgEntry = (u32, u8, u8, Vec<u64>, u64, u64);
+type DecodedKvSgManifest<'py> = (u32, u8, u64, Vec<DecodedKvSgEntry>, Bound<'py, PyBytes>);
+
+#[pyfunction]
+#[pyo3(signature = (meta_bytes, expected_payload_bytes=None))]
+fn decode_kv_sg_manifest<'py>(
+    py: Python<'py>,
+    meta_bytes: &[u8],
+    expected_payload_bytes: Option<u64>,
+) -> PyResult<DecodedKvSgManifest<'py>> {
+    let manifest = KvSgManifest::decode(meta_bytes, expected_payload_bytes).map_err(to_py_err)?;
+    let entries = manifest
+        .entries
+        .into_iter()
+        .map(|e| (e.layer_idx, e.kind, e.dtype_id, e.dims, e.offset, e.nbytes))
+        .collect();
+    Ok((
+        manifest.num_layers,
+        manifest.flags,
+        manifest.total_payload_bytes,
+        entries,
+        PyBytes::new(py, &manifest.side_meta),
+    ))
+}
+
 pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustShmPool>()?;
     m.add_class::<PyShmReadLease>()?;
@@ -519,5 +622,7 @@ pub fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRustLeaseTracker>()?;
     m.add_class::<PyRustRemoteSlab>()?;
     m.add_function(wrap_pyfunction!(decode_rdma_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_kv_sg_manifest, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_kv_sg_manifest, m)?)?;
     Ok(())
 }
