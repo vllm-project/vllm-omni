@@ -814,6 +814,14 @@ speech quality. Compare outputs on your own prompts before deployment.
 
 #### Ascend duplex recipes
 
+On two Ascend 950DT devices, select the experimental graph profiles with
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=duplex_950dt` for realtime speech or
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn_950dt` for turn-based speech.
+Both use a TP1 Thinker on device 0. Device 1 runs the Talker and one
+Code2Wav worker for duplex or two for turn. The duplex profile admits
+up to 16 sessions. These profiles require a server restart and leave
+the regular `duplex`, `turn` and `thinker` selections unchanged.
+
 Use the [two-card 910B2 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md)
 or the [single-card 950DT recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-950DT.md)
 for audio-only duplex. Both opt into NPU Flow replay, use ten FP16 Flow

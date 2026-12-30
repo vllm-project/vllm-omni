@@ -430,10 +430,12 @@ def test_minicpmo_5_5_deploy_npu_platform_overrides(monkeypatch, mode):
     from tests.helpers.stage_config import get_deploy_config_path
     from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
-    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", f"{mode}_950dt")
     deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5.yaml"))
     assert deploy.platforms is not None and "npu" in deploy.platforms
     resolved = _apply_platform_overrides(deploy, platform="npu")
+    assert resolved.session_mode == mode
+    assert resolved.stages[0].tensor_parallel_size == 1
     assert resolved.cuda_mps is False
     assert resolved.stages[0].skip_mm_profiling is True
     talker_hf = resolved.stages[1].engine_extras["hf_overrides"]
@@ -441,6 +443,7 @@ def test_minicpmo_5_5_deploy_npu_platform_overrides(monkeypatch, mode):
     assert talker_hf["text_config"]["rope_parameters"]["mrope_section"] is None
     if mode == "turn":
         extra = resolved.connectors["connector_of_shared_memory"]["extra"]
+        assert extra["enable_hift_graph"] and extra["enable_cfm_graph"]
         assert extra["cfm_npu_float16"] is True
         assert extra["cfm_graph_capture_frames"] == [50, 100]
         assert extra["hift_graph_width_bucket"] == 50
@@ -450,6 +453,7 @@ def test_minicpmo_5_5_deploy_npu_platform_overrides(monkeypatch, mode):
         assert resolved.stages[2].num_replicas == 2
         assert resolved.stages[2].engine_extras["additional_config"]["code2wav_enable_npu_graph"] is True
     else:
+        assert resolved.duplex_session.max_sessions == 16
         assert resolved.stages[0].engine_extras["additional_config"]["minicpmo_duplex_max_prefill_admissions"] == 8
         assert resolved.stages[0].engine_extras["hf_overrides"]["duplex_audio_encoder_pinned_h2d"] is True
         assert talker_hf["duplex_talker_backbone_graph"] is False
