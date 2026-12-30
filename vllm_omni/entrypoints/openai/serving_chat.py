@@ -201,6 +201,13 @@ def _is_short_text_chat(messages: list[ChatCompletionMessageParam]) -> bool:
     return True
 
 
+def _audio_only_finish_reason(audio_reason: str | None, entry_reason: str | None) -> str | None:
+    """Report entry-stage truncation only when audio has no stronger terminal reason."""
+    if entry_reason == "length" and audio_reason in (None, "stop"):
+        return "length"
+    return audio_reason
+
+
 class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     """OpenAI-compatible chat serving for both LLM and Diffusion models.
 
@@ -2619,9 +2626,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             choice.finish_reason = None
                         else:
                             stop_reason_emitted[choice.index] = True
-                            if text_finish_reason[choice.index] == "length" or (
-                                audio_only and audio_usage.entry_finish_reason == "length"
-                            ):
+                            if audio_only:
+                                choice.finish_reason = _audio_only_finish_reason(
+                                    choice.finish_reason, audio_usage.entry_finish_reason
+                                )
+                            elif text_finish_reason[choice.index] == "length":
                                 choice.finish_reason = "length"
                             elif text_finish_reason[choice.index] == "tool_calls" and choice.finish_reason in (
                                 None,
@@ -2930,9 +2939,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 audio_data, _ = self._create_audio_choice(omni_outputs, role, request, stream=False)
                 if isinstance(audio_data, ErrorResponse):
                     return audio_data
-                if audio_only and audio_usage.entry_finish_reason == "length":
-                    for audio_choice in audio_data:
-                        audio_choice.finish_reason = "length"
+                if audio_only:
+                    for audio_choice, output in zip(audio_data, active_audio, strict=True):
+                        audio_choice.finish_reason = _audio_only_finish_reason(
+                            output.finish_reason or "stop", audio_usage.entry_finish_reason
+                        )
                 pending_audio_choices.extend(audio_data)
                 choices_data = []
             elif omni_outputs.final_output_type == "image":

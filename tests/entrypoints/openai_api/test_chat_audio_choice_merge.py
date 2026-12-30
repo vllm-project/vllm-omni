@@ -151,14 +151,14 @@ async def test_full_response_skips_only_matching_audio_index(mocker):
     assert audible.index == 1 and audible.message.audio.data
 
 
-def _audio_only_output(finish_reason: str) -> OmniRequestOutput:
-    output = make_text_omni_output(text="", token_ids=[], finish_reason="stop")
+def _audio_only_output(finish_reason: str, audio_reason: str = "stop") -> OmniRequestOutput:
+    output = make_text_omni_output(text="", token_ids=[], finish_reason=audio_reason)
     output.final_output_type = "audio"
     output.outputs[0].multimodal_output = {"audio": torch.ones(240)}
     output.metrics = {
         "stage_metrics": {
             "0": {"num_tokens_in": 30, "num_tokens_out": 16, "finish_reason": finish_reason},
-            "1": {"num_tokens_in": 0, "num_tokens_out": 353, "finish_reason": "stop"},
+            "1": {"num_tokens_in": 0, "num_tokens_out": 353, "finish_reason": audio_reason},
         }
     }
     return output
@@ -184,13 +184,24 @@ def _audio_only_n2_output() -> OmniRequestOutput:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish_reason", ["length", "stop"])
-async def test_full_audio_only_response_uses_stage0_usage_and_finish_reason(mocker, finish_reason):
+@pytest.mark.parametrize(
+    ("entry_reason", "audio_reason", "expected"),
+    [
+        ("length", "stop", "length"),
+        ("stop", "stop", "stop"),
+        ("length", "abort", "abort"),
+        ("stop", "abort", "abort"),
+        ("stop", "length", "length"),
+    ],
+)
+async def test_full_audio_only_response_uses_stage0_usage_and_finish_reason(
+    mocker, entry_reason, audio_reason, expected
+):
     serving = build_serving_chat()
     serving.enable_prompt_tokens_details = True
     del serving._create_audio_choice
     request = make_request(modalities=["audio"], stream=False)
-    output = _audio_only_output(finish_reason)
+    output = _audio_only_output(entry_reason, audio_reason)
 
     async def results():
         yield output
@@ -212,15 +223,27 @@ async def test_full_audio_only_response_uses_stage0_usage_and_finish_reason(mock
     assert response.usage.total_tokens == 46
     assert response.usage.prompt_tokens_details is not None
     assert response.usage.prompt_tokens_details.multimodal_tokens == {"image": 7}
-    assert response.choices[0].finish_reason == finish_reason
+    assert response.choices[0].finish_reason == expected
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("finish_reason", ["length", "stop"])
-async def test_stream_audio_only_response_uses_stage0_usage_and_finish_reason(mocker, finish_reason):
+@pytest.mark.parametrize(
+    ("entry_reason", "audio_reason", "expected"),
+    [
+        ("length", "stop", "length"),
+        ("stop", "stop", "stop"),
+        ("length", "abort", "abort"),
+        ("stop", "abort", "abort"),
+        ("stop", "length", "length"),
+    ],
+)
+async def test_stream_audio_only_response_uses_stage0_usage_and_finish_reason(
+    mocker, entry_reason, audio_reason, expected
+):
     serving = build_serving_chat()
+    del serving._create_audio_choice
     request = make_request(modalities=["audio"], stream=True, include_usage=True)
-    output = _audio_only_output(finish_reason)
+    output = _audio_only_output(entry_reason, audio_reason)
 
     async def results():
         yield output
@@ -243,7 +266,7 @@ async def test_stream_audio_only_response_uses_stage0_usage_and_finish_reason(mo
         for choice in chunk.get("choices", [])
         if choice.get("finish_reason")
     ]
-    assert finishes == [finish_reason]
+    assert finishes == [expected]
     usage = next(chunk["usage"] for chunk in reversed(chunks) if not chunk.get("choices"))
     assert usage["prompt_tokens"] == 30
     assert usage["completion_tokens"] == 16
