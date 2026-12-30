@@ -8,7 +8,7 @@ meta:
     turn-based speech. Try experimental audio duplex on two Ascend 910B2
     NPUs or one Ascend 950DT with an NPU port of StepAudio2.
   date_added: "2026-12-23"
-  date_updated: "2026-12-29"
+  date_updated: "2026-12-30"
   tasks: [omni]
   related_recipes:
     - openbmb/MiniCPM-o-4_5
@@ -34,19 +34,18 @@ meta:
 
 model:
   model_id: "openbmb/MiniCPM-o-5_5"
-  min_vllm_version: "0.37.0"
-  nightly_required: true
+  min_vllm_version: "0.36.0"
   install:
     pip:
       note: >-
-        Use a CUDA build of vLLM with MiniCPMO5_5 (PR #76852).
+        The current vLLM-Omni checkout provides MiniCPMO5_5 on vLLM 0.36.0.
         Run the server and clients from the vllm-omni repository root.
       command: |
-        uv pip install -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
+        uv pip install vllm==0.36.0 --torch-backend=auto
         git clone https://github.com/vllm-project/vllm-omni.git
         cd vllm-omni
         uv pip install -e .
-        python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
+        python -c "import vllm_omni; from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
     docker: false
   architecture: moe
   parameter_count: "35B"
@@ -290,9 +289,10 @@ notes:
 troubleshooting:
   - title: "ModuleNotFoundError for vllm.model_executor.models.minicpmo5_5"
     body: |
-      Stock vLLM 0.36.0 lacks `MiniCPMO5_5`. Install a nightly or source build
-      containing [vLLM PR #76852](https://github.com/vllm-project/vllm/pull/76852)
-      and repeat the import check in the serving environment.
+      On vLLM 0.36.0, import `vllm_omni` before importing `MiniCPMO5_5`.
+      The CUDA instructions use the [runtime compatibility patch](https://github.com/vllm-project/vllm-omni/pull/13375).
+      The Ascend recipes pin an older checkout and still require a vLLM build
+      containing [vLLM PR #76852](https://github.com/vllm-project/vllm/pull/76852).
   - title: "StepAudio2 import or reference WAV decoding fails"
     when:
       variants: [default, duplex]

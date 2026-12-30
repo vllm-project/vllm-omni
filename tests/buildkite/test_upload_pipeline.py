@@ -775,6 +775,133 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert "pytest-stderr" in result.stderr
 
 
+def _selected_minicpmo_5_5_jobs(pipeline: Path, source: str) -> set[str]:
+    prefix = "Omni · MiniCPM-o 5.5 "
+    doc = yaml.safe_load(pipeline.read_text())
+    filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
+    return {
+        step["label"].removeprefix(prefix)
+        for step in _leaf_steps(filtered["steps"])
+        if step.get("label", "").startswith(prefix)
+    }
+
+
+@pytest.mark.parametrize(
+    ("lane", "turn_jobs", "duplex_job"),
+    [
+        ("ready", {"Offline Test", "Online Test", "Perf Test"}, "Duplex E2E Test"),
+        ("merge", {"Test"}, "Duplex Test"),
+    ],
+)
+def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
+    pipeline = Path(f".buildkite/cuda/test-{lane}.yml")
+    for source in (
+        "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/model_executor/models/minicpmo_5_5/vllm_compat.py",
+        "vllm_omni/patch.py",
+        "vllm_omni/deploy/minicpmo_5_5.yaml",
+        "tests/helpers/stage_config.py",
+        "docker/Dockerfile.ci",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == (
+        turn_jobs - {"Perf Test"}
+    )
+    for source in (
+        "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py",
+        "vllm_omni/model_executor/duplex_sampling.py",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == {duplex_job}
+    for source in (
+        "vllm_omni/outputs/duplex.py",
+        "vllm_omni/core/sched/duplex_stage_work.py",
+    ):
+        assert duplex_job in _selected_minicpmo_5_5_jobs(pipeline, source)
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
+
+
+def test_minicpmo_5_5_npu_job_selection():
+    pipeline = Path(".buildkite/npu/test-npu-ready.yml")
+    turn_jobs = {"Test", "Perf Test"}
+    duplex_job = "Duplex Test"
+    for source in (
+        "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/model_executor/models/minicpmo_5_5/vllm_compat.py",
+        "vllm_omni/patch.py",
+        "vllm_omni/platforms/npu/models/minicpmo_5_5_model_state.py",
+        "vllm_omni/platforms/npu/models/minicpmo_worker.py",
+        "vllm_omni/deploy/minicpmo_5_5.yaml",
+        "tests/helpers/stage_config.py",
+        "docker/Dockerfile.npu.ci",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == {
+        "Test",
+    }
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/dfx/perf/tests/test_minicpmo_5_5_ready.json") == {"Perf Test"}
+    for source in (
+        "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py",
+        "tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py",
+        "vllm_omni/model_executor/duplex_sampling.py",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == {duplex_job}
+    for source in (
+        "vllm_omni/outputs/duplex.py",
+        "vllm_omni/core/sched/duplex_stage_work.py",
+    ):
+        assert duplex_job in _selected_minicpmo_5_5_jobs(pipeline, source)
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "docker/Dockerfile.ci")
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "recipes/OpenBMB/MiniCPM-o-5_5-950DT.yaml")
+
+
+@pytest.mark.parametrize("pipeline_path", [".buildkite/cuda/test-ready.yml", ".buildkite/npu/test-npu-ready.yml"])
+def test_minicpmo_5_5_ready_perf_uses_performance_group(pipeline_path):
+    pipeline = yaml.safe_load(Path(pipeline_path).read_text())
+    perf_group = next(
+        step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: Performance Test"
+    )
+    e2e_group = next(step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: E2E Test")
+    perf = next(step for step in perf_group["steps"] if step["label"] == "Omni · MiniCPM-o 5.5 Perf Test")
+    assert perf["env"]["VLLM_OMNI_MINICPMO_5_5_SESSION_MODE"] == "turn"
+    assert "Omni · MiniCPM-o 5.5 Perf Test" not in {step["label"] for step in e2e_group["steps"]}
+
+
+@pytest.mark.parametrize(
+    ("platform", "pipeline_path"),
+    [
+        ("cuda", ".buildkite/cuda/test-ready.yml"),
+        ("cuda", ".buildkite/cuda/test-merge.yml"),
+        ("cuda", ".buildkite/cuda/test-nightly.yml"),
+        ("npu", ".buildkite/npu/test-npu-ready.yml"),
+        ("npu", ".buildkite/npu/test-npu-nightly.yml"),
+    ],
+)
+def test_minicpmo_5_5_dependencies_are_job_local(platform, pipeline_path):
+    pipeline = yaml.safe_load(Path(pipeline_path).read_text())
+    steps = _leaf_steps(pipeline["steps"])
+    jobs = {step["label"] for step in steps if "MiniCPM-o 5.5" in step.get("label", "")}
+    assert jobs
+    if platform == "cuda":
+        duplex_jobs = {label for label in jobs if "Duplex" in label}
+        assert duplex_jobs
+        assert {
+            step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"
+        } == duplex_jobs
+        return
+
+    assert all("PYTHONPATH" not in step.get("env", {}) for step in steps)
+    assert all("/opt/minicpmo-5-5" not in cmd for step in steps for cmd in _step_commands(step))
+    for step in steps:
+        if step.get("label") in jobs:
+            assert step["mirror_hardwares"] == "a3_npu_2"
+            assert not step.get("skip")
+    if pipeline_path.endswith("test-npu-ready.yml"):
+        for name in ("code2wav", "model_state"):
+            path = f"tests/platforms/npu/test_minicpmo_5_5_{name}.py"
+            assert [s["key"] for s in steps if path in "\n".join(_step_commands(s))] == ["ready-platforms-test"]
+
+
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     sources = (
         "vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py",

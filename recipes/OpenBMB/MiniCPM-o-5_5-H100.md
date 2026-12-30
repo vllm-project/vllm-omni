@@ -35,18 +35,17 @@ downsampling. The tokenizer and processor must support duplex sessions.
 
 | Component | Requirement |
 | --- | --- |
-| vLLM | A build providing `MiniCPMO5_5` in `vllm.model_executor.models.minicpmo5_5` |
+| vLLM | 0.36.0 with this vLLM-Omni checkout, or a build with native `MiniCPMO5_5` support |
 | vLLM-Omni | A checkout containing both profiles above, with the CUDA runtime installed |
 | Speech only | Causal StepAudio2 from `minicpmo-utils[tts]>=2.0.2`, a working WAV decoder and `assets/token2wav_causal_vocoder` under the checkpoint |
 
-The stock vLLM 0.35.0 build lacks this model. Until a compatible release
-is available, use a build containing [vLLM PR #76852](https://github.com/vllm-project/vllm/pull/76852).
-The default CUDA image alone is insufficient. Check both installed versions
-and run this import check in the serving environment before allocating devices.
+On vLLM 0.36.0, import `vllm_omni` first to register the MiniCPM-o 5.5
+compatibility patch. Builds that already provide the model use their native
+implementation. Run this check before allocating devices.
 
 ```bash
 python -m pip show vllm vllm-omni
-python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
+python -c "import vllm_omni; from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 ```
 
 ## Hardware and qualification
