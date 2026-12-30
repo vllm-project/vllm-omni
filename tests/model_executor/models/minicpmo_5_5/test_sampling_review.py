@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU regression tests for MiniCPM-o 5.5 Stage 0."""
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
 )
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import DuplexOptions
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import SpokenHistory, UnitSampler, _penalize
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tool_sampling import SlotDecoder
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -223,6 +224,80 @@ def test_mixed_lookahead(model):
     meta.output_token_ids[1].append(8)
     assert step() == [2, 6]
     assert state.pending_terminator_token == 6
+
+
+@pytest.mark.parametrize("window", [1, 3, 5])
+def test_spoken_history_matches_unique_window(window):
+    options = DuplexOptions(repetition_window_size=window, repetition_penalty=2)
+    logits = torch.tensor([0.0, -4.0, 8.0, 2.0, -6.0])
+    history = SpokenHistory([], window, logits)
+    tokens = []
+    for token in [1, 2, 1, 3, 2, 2, 4, 3, 3, 1, 4, 4]:
+        history.append(token)
+        tokens.append(token)
+        assert history.tokens == tokens[-window:]
+        assert sorted(history.ids.tolist()) == sorted(set(tokens[-window:]))
+        actual, expected = logits.clone(), logits.clone()
+        _penalize(actual, history, options)
+        _penalize(expected, tokens, options)
+        assert torch.equal(actual, expected)
+
+
+def test_spoken_history_does_not_upload_per_token(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex import sampling
+
+    def unexpected_upload(*args, **kwargs):
+        pytest.fail("Unexpected repetition history upload")
+
+    monkeypatch.setattr(sampling, "index_to_device", unexpected_upload)
+    options = DuplexOptions(repetition_window_size=3)
+    logits = torch.ones(10)
+    history = SpokenHistory([], 3, logits)
+    for token in [1, 2, 1, 3, 4, 3, 5]:
+        history.append(token)
+        _penalize(logits, history, options)
+
+
+def test_spoken_history_restore_and_session_lifetime(model):
+    options = DuplexOptions(repetition_window_size=2)
+    logits = torch.zeros(20)
+    state = model._minicpmo45_duplex_state_for_row(0)
+    state.options = options
+    state.generated_tokens = [1, 2, 3]
+    first = SpokenHistory.for_session(state, logits)
+    assert first.ids.tolist() == [2, 3]
+    assert SpokenHistory.for_session(state, logits) is first
+    state.generated_tokens = [4, 4]
+    assert SpokenHistory.for_session(state, logits).ids.tolist() == [4]
+    other = model._minicpmo45_duplex_state_for_row(1)
+    assert SpokenHistory.for_session(other, logits).ids.numel() == 0
+    buffer = weakref.ref(state.spoken_history.buffer)
+    del state
+    model._minicpmo45_duplex_data_plane_helper.sessions.pop("plain")
+    assert buffer() is None
+    assert model._minicpmo45_duplex_state_for_row(1) is other
+
+
+@pytest.mark.parametrize("kwargs", [{"repetition_window_size": 0}, {"repetition_penalty": 1}])
+def test_disabled_spoken_penalty_skips_buffer(kwargs):
+    state = SimpleNamespace(options=DuplexOptions(**kwargs), generated_tokens=[])
+    assert SpokenHistory.for_session(state, torch.zeros(10)) is state.generated_tokens
+    assert state.spoken_history is None
+
+
+@pytest.mark.parametrize("row", [0, 1])
+def test_spoken_sampling_reuses_buffer(model, row):
+    state = model._minicpmo45_duplex_state_for_row(row)
+    state.options = DuplexOptions(temperature=0, slot_protocol=False, repetition_penalty=2)
+    scores = torch.zeros(13)
+    scores[11], scores[12] = 9, 8
+    meta = SimpleNamespace(output_token_ids=[[1], [1]], generators={})
+    assert model._sample_unit(scores, meta, row) == 11
+    buffer = state.spoken_history.buffer
+    meta.output_token_ids[row].append(11)
+    assert model._sample_unit(scores, meta, row) == 12
+    assert state.spoken_history.buffer is buffer
+    assert state.spoken_history.ids.tolist() == [11, 12]
 
 
 def test_tool_spoken_penalties(model):

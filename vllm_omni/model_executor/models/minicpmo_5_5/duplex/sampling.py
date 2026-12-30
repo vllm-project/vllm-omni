@@ -54,10 +54,72 @@ def _control_index(ids: tuple[int, ...], device: torch.device) -> torch.Tensor:
     return index_to_device(ids, device)
 
 
-def _penalize(logits: torch.Tensor, history: list[int], options: DuplexOptions) -> None:
-    if not history or not options.repetition_window_size or options.repetition_penalty == 1:
+class SpokenHistory:
+    """Session-local dense set of IDs for the worker's replayable token list."""
+
+    def __init__(self, tokens: list[int], window: int, logits: torch.Tensor):
+        self.tokens = tokens
+        self.window = window
+        self.unique = list(dict.fromkeys(tokens[-window:]))
+        self.slots = {token: i for i, token in enumerate(self.unique)}
+        self.buffer = logits.new_empty(min(window, logits.numel()), dtype=torch.long)
+        if self.unique:
+            self.ids.copy_(index_to_device(self.unique, logits.device))
+
+    @property
+    def ids(self) -> torch.Tensor:
+        return self.buffer[: len(self.unique)]
+
+    @classmethod
+    def for_session(cls, state, logits: torch.Tensor) -> "SpokenHistory | list[int]":
+        options = state.options
+        window = options.repetition_window_size
+        if not window or options.repetition_penalty == 1:
+            state.spoken_history = None
+            return state.generated_tokens
+        cache = getattr(state, "spoken_history", None)
+        if (
+            cache is None
+            or cache.tokens is not state.generated_tokens
+            or cache.window != window
+            or cache.buffer.device != logits.device
+        ):
+            state.spoken_history = cache = cls(state.generated_tokens, window, logits)
+        return cache
+
+    def append(self, token: int) -> None:
+        self.tokens.append(token)
+        expired = self.tokens[-self.window - 1] if len(self.tokens) > self.window else None
+        del self.tokens[: -self.window]
+        if expired is not None and expired not in self.tokens:
+            slot = self.slots.pop(expired)
+            if token not in self.slots:
+                self._write(slot, token)
+                return
+            last = self.unique.pop()
+            if slot < len(self.unique):
+                self._write(slot, last)
+        if token not in self.slots:
+            self.unique.append(token)
+            self._write(len(self.unique) - 1, token)
+
+    def _write(self, slot: int, token: int) -> None:
+        self.unique[slot] = token
+        self.slots[token] = slot
+        self.buffer[slot].fill_(token)
+
+
+def _penalize(logits: torch.Tensor, history: list[int] | SpokenHistory, options: DuplexOptions) -> None:
+    if not options.repetition_window_size or options.repetition_penalty == 1:
         return
-    ids = index_to_device(sorted(set(history[-options.repetition_window_size :])), logits.device)
+    if isinstance(history, SpokenHistory):
+        if not history.unique:
+            return
+        ids = history.ids
+    elif history:
+        ids = index_to_device(sorted(set(history[-options.repetition_window_size :])), logits.device)
+    else:
+        return
     values = logits.index_select(0, ids)
     factor = options.repetition_penalty
     logits.index_copy_(0, ids, torch.where(values > 0, values / factor, values * factor))
@@ -171,7 +233,7 @@ class UnitSampler:
         self,
         logits: torch.Tensor,
         options: DuplexOptions,
-        history: list[int],
+        history: list[int] | SpokenHistory,
         slot_ids: tuple[int, ...],
         generator: torch.Generator | None,
         graphs: UnitGraphs | None = None,

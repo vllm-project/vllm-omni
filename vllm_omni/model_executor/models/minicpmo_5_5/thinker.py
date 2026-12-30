@@ -37,7 +37,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
 )
 
 from .duplex.canvas import Canvas, apply_canvas_positions
-from .duplex.sampling import UnitSampler, must_end_spoken
+from .duplex.sampling import SpokenHistory, UnitSampler, must_end_spoken
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
 from .duplex.vision import DuplexVisionEmbeddings, encode_uniform_frames
@@ -440,7 +440,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
-        history = state.generated_tokens
+        history = SpokenHistory.for_session(state, logits)
         if state.tools_enabled:
             decoder = self.slot_decoder
             token = decoder.sample(logits, generated, sampler, options, generator, history)
@@ -453,5 +453,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             token = sampler.text(logits, options, history, slots, generator, self._sampling_graphs)
         if token not in sampler.controls and options.repetition_window_size:
             history.append(token)
-            del history[: -options.repetition_window_size]
+            if isinstance(history, list):
+                del history[: -options.repetition_window_size]
         return token
