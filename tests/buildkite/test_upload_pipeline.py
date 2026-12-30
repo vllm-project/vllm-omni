@@ -741,7 +741,7 @@ def test_ready_declaration_rejects_mismatched_webhook_head(monkeypatch):
 @pytest.mark.parametrize("pytest_exit", [0, 1, 124])
 def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_path, monkeypatch, pytest_exit):
     doc = yaml.safe_load(Path(".buildkite/cuda/test-merge.yml").read_text(encoding="utf-8"))
-    label = "Omni · MiniCPM-o 4.5 Duplex Concurrency & Recognition Test"
+    label = "Omni · MiniCPM-o 4.5 Duplex Test"
     step = next(step for step in _leaf_steps(doc["steps"]) if step.get("label") == label)
     # Build 19334 runs the workload under /bin/sh. Exercise that entrypoint,
     # without starting a real server or loading model weights.

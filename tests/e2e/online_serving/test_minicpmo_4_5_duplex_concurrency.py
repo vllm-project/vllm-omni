@@ -11,6 +11,7 @@ import pytest
 import websockets
 
 from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import (
+    DUPLEX_SERVER,
     MODEL,
     multi_session_args,
     realtime_url,
@@ -28,12 +29,7 @@ from vllm_omni.clients.duplex import build_realtime_url
 
 pytestmark = [pytest.mark.omni, pytest.mark.advanced_model]
 
-_SERVER = OmniServerParams(
-    model=MODEL,
-    stage_config_path=get_deploy_config_path("minicpmo_4_5.yaml"),
-    use_stage_cli=False,
-    server_args=["--trust-remote-code"],
-)
+_SERVER_PARAMS = [pytest.param(DUPLEX_SERVER, id="real-weights")]
 
 
 async def _run_interrupted_recall(
@@ -212,7 +208,7 @@ def _recalls_own_secret(transcript: str, secret: str, session_secrets: tuple[str
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
+@pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 @pytest.mark.parametrize(
     "cancel,sessions,interruptions",
     [
@@ -277,7 +273,7 @@ def test_thinker_only_recall_after_interrupted_continuation(omni_server, tmp_pat
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
+@pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 @pytest.mark.parametrize("sessions", [1, 2, 4])
 def test_duplex_overlapping_turns(omni_server, tmp_path: Path, sessions: int):
     args = multi_session_args(
@@ -314,7 +310,7 @@ def test_duplex_overlapping_turns(omni_server, tmp_path: Path, sessions: int):
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
+@pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 def test_duplex_new_session_during_long_response(omni_server):
     # Unequal prompts and a delayed second session prevent identical clients
     # from advancing in lockstep and hiding shared condition-state bugs.
@@ -346,7 +342,7 @@ def test_duplex_new_session_during_long_response(omni_server):
 
 
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER, id="real-weights")], indirect=True)
+@pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 def test_duplex_server_answers_image_chat_from_the_image(omni_server, openai_client):
     """The duplex Thinker also serves /v1/chat/completions: its image features must reach the prompt."""
     openai_client.send_omni_request(image_chat_request(omni_server.model))

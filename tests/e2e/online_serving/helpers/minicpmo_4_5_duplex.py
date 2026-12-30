@@ -42,17 +42,13 @@ SOFT_INTERRUPT_WAV = ASSET_DIR / "soft_interrupt_16k.wav"
 SOFT_INTERRUPT_SHA256 = "cadae6d0ddc510310f16f8775d6379f30a5195369ccb54ff10a8e3f9a1f4a2ea"
 REF_AUDIO_RELATIVE_PATH = Path("assets") / "HT_ref_audio.wav"
 
-SERVER_PARAMS = [
-    pytest.param(
-        OmniServerParams(
-            model=MODEL,
-            stage_config_path=DEPLOY_CONFIG,
-            use_stage_cli=False,
-            server_args=["--trust-remote-code"],
-        ),
-        id="three-stage-single-gpu",
-    )
-]
+DUPLEX_SERVER = OmniServerParams(
+    model=MODEL,
+    stage_config_path=DEPLOY_CONFIG,
+    use_stage_cli=False,
+    server_args=["--trust-remote-code"],
+)
+SERVER_PARAMS = [pytest.param(DUPLEX_SERVER, id="three-stage-single-gpu")]
 
 CORE_SERVER_PARAMS = [
     pytest.param(

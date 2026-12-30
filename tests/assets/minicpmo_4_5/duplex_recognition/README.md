@@ -44,7 +44,7 @@ pytest -sv tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py \
   --run-level advanced_model -m 'advanced_model and cuda'
 ```
 
-The CUDA Merge job `Omni · MiniCPM-o 4.5 Duplex Concurrency & Recognition Test`
+The CUDA Merge job `Omni · MiniCPM-o 4.5 Duplex Test`
 selects this test with real weights. The test is currently skipped pending
 [#10417](https://github.com/vllm-project/vllm-omni/issues/10417). When enabled,
 the job uploads the transcript, events, recognition report, input timeline and
