@@ -100,6 +100,52 @@ def test_default_is_event_driven_loop(monkeypatch, value, expected) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_driven", [True, False])
+async def test_backlogged_admission_yields_to_output_reader(event_driven):
+    queue = asyncio.Queue()
+    for i in range(16):
+        queue.put_nowait(SimpleNamespace(type="add_request", index=i))
+    queue.put_nowait(ShutdownRequestMessage())
+    admitted = []
+    progress = []
+
+    async def dispatch(msg):
+        if isinstance(msg, ShutdownRequestMessage):
+            return False
+        admitted.append(msg.index)
+        if len(admitted) == 1:
+            asyncio.get_running_loop().call_soon(lambda: progress.append(len(admitted)))
+        return True
+
+    orch = object.__new__(orchestrator_module.Orchestrator)
+    orch.request_async_queue = queue
+    orch._dispatch_message = dispatch
+    orch._event_driven_orch = event_driven
+    orch._shutdown_event = asyncio.Event()
+    orch._shared_requests = orch.weight_sharing = None
+    orch.stage_pools = []
+    await orch._request_handler()
+    await asyncio.sleep(0)
+    assert admitted == list(range(16))
+    assert progress == ([4] if event_driven else [16])
+
+
+@pytest.mark.asyncio
+async def test_backlogged_reader_preserves_output_order(orchestrator_factory):
+    stage = FakeStageClient(stage_type="llm", final_output=True)
+    processor = RecordingOutputProcessor()
+    expected = [f"burst-{i}" for i in range(16)]
+    for tag in expected:
+        stage.push_engine_core_outputs(_engine_core_outputs(tag, 1.0))
+    fixture = orchestrator_factory([stage], output_processors=[processor])
+    try:
+        await _wait_for(lambda: len(processor.process_calls) >= len(expected))
+        assert [output.request_id for args, _ in processor.process_calls for output in args[0]] == expected
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
 async def test_reader_reconcile_picks_up_swapped_client(orchestrator_factory) -> None:
     """Outputs from a replica whose client object was replaced still flow.
 
