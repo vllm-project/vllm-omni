@@ -1024,16 +1024,14 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         # pooling) from multimodal-only outputs (no detokenizer, no pooling)
         # that would trigger upstream's `assert detokenizer is not None`.
         upstream_outputs: list[EngineCoreOutput] = []
-        # Position of each delegated output in ``engine_core_outputs``, in the
-        # caller's numbering, captured before filtering: it is what indexes
-        # ``packed_logprobs``. See ``_align_packed_logprobs``.
-        upstream_original_indices: list[int] = []
         mm_only_outputs: list[EngineCoreOutput] = []
+        upstream_original_indices: list[int] = []
         pending_ids: set[str] = set()
         processed = OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
         process_upstream = super().process_outputs
 
         def flush_pending() -> None:
+            nonlocal upstream_outputs
             if mm_only_outputs:
                 outputs, aborts = self._process_mm_only_outputs(
                     mm_only_outputs,
@@ -1044,23 +1042,20 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                 processed.reqs_to_abort.extend(aborts)
                 mm_only_outputs.clear()
             if upstream_outputs:
-                subset_packed_logprobs, subset_first_output_idx = self._align_packed_logprobs(
-                    upstream_outputs,
-                    upstream_original_indices,
-                    packed_logprobs,
-                    first_output_idx,
+                carrier, offset = self._align_packed_logprobs(
+                    upstream_outputs, upstream_original_indices, packed_logprobs, first_output_idx
                 )
                 upstream = process_upstream(
                     upstream_outputs,
                     engine_core_timestamp=engine_core_timestamp,
                     iteration_stats=iteration_stats,
                     weight_version=weight_version,
-                    packed_logprobs=subset_packed_logprobs,
-                    first_output_idx=subset_first_output_idx,
+                    packed_logprobs=carrier,
+                    first_output_idx=offset,
                 )
                 processed.request_outputs.extend(upstream.request_outputs)
                 processed.reqs_to_abort.extend(upstream.reqs_to_abort)
-                upstream_outputs.clear()
+                upstream_outputs = []
                 upstream_original_indices.clear()
             pending_ids.clear()
 
