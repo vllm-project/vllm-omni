@@ -40,7 +40,7 @@ meta:
     b300: verified
     intel_d_series_8x: verified
     mtt_s5000_8x: verified
-    ascend_910b: supported
+    ascend_910b: verified
     ascend_950dt: supported
     h100: verified
     h200: verified

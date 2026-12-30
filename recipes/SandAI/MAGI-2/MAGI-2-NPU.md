@@ -124,6 +124,16 @@ and
 the same way. For Ref2V, use a local 2–30 second MP4 or MOV clip as
 `clip.mp4` with the [video reference example](MAGI-2-requests.md#video-ref).
 
+All measured requests include `-F model=auto`, `size=1280x720`, `fps=25`,
+`seed=42` and `num_inference_steps`. D05, D01 and D02 were submitted with
+`seconds=10`. Warmup is a single-step request (`num_inference_steps=1`) and
+the other cases use 16 steps. Warmup and T2V omit `extra_params`. D05 passes
+`{"resolution":"720p","aspect_ratio":"16:9"}`; D01 and D02 pass
+`{"resolution":"720p","aspect_ratio":"16:9","first_frame":0}`; Ref2V passes
+`{"first_frame":false,"reference_groups":[{"video":0}]}`. D01 and D02 upload
+the first frame with `input_reference`, and Ref2V uploads the reference clip
+with `input_references`.
+
 | Case | Request | Reference input | Output | Steps | End-to-end (s) |
 | --- | --- | --- | ---: | ---: | ---: |
 | Warmup | Text | — | 4 s | 1 | 235 |
@@ -180,10 +190,13 @@ For BF16, budget up to 128 GiB of pinned host memory for the cache alone
 
 ## Software environment
 
-Reuse the vLLM 0.35.0 container if available. The table records the
-950DT environment. The combined text TP8 and VAE8 launch for
-`Magi2BasePipeline` on 950DT still needs end-to-end validation. For A2,
-select a matching [NPU image](../../../docs/getting_started/installation/npu.md)
+Reuse the vLLM 0.35.0 container only to reproduce the early 950DT TP1
+records. The A2 baseline pairs with vLLM 0.36.0; see its
+[environment table](#ascend-910b-a2-end-to-end-baseline). The table below
+records the historical 950DT reference environment. The combined text TP8
+and VAE8 launch for `Magi2BasePipeline` on 950DT still needs end-to-end
+validation. For A2, select a matching
+[NPU image](../../../docs/getting_started/installation/npu.md)
 and host driver. The eight-card A2 deployment with `Magi2VideoPipeline` is
 covered in the
 [Ascend 910B (A2) end-to-end baseline](#ascend-910b-a2-end-to-end-baseline).
