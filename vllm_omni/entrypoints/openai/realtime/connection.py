@@ -1631,10 +1631,9 @@ class OpenAIFullDuplexConnection:
                 entry = pending_tool_calls.get(tc.index)
                 if entry is None:
                     tool_call_seen = True
-                    reused = any(call["call_id"] == tc.id for call in pending_tool_calls.values())
                     entry = {
                         "item_id": _gen_id("item"),
-                        "call_id": s.new_function_call_id(None if reused else tc.id),
+                        "call_id": s.new_function_call_id(tc.id),
                         "name": tc.function.name if tc.function else None,
                         "arguments": "",
                         "output_index": next_output_index,

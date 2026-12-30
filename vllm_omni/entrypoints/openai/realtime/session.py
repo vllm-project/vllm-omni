@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -94,6 +95,8 @@ class AudioFullDuplexSessionState:
 
     conversation_id: str = field(default_factory=lambda: _gen_id("conv"))
     items: list[types.ConversationItem] = field(default_factory=list)
+    _issued_call_ids: set[str] | None = field(default_factory=set, init=False, repr=False)
+    _issued_call_id_bytes: int = field(default=0, init=False, repr=False)
     # Valid model-context cursor states are:
     # - (None, False): include from the first retained item.
     # - (first item ID, False): include from that item onward.
@@ -219,28 +222,30 @@ class AudioFullDuplexSessionState:
             self.model_context_first_item_id = item.id
         return pos
 
-    def _unpaired_tool_item(self, call_id: str | None, start: int, stop: int) -> int | None:
-        """Find a result without an earlier call, or a call still waiting for its result."""
-        pending = None
-        for i in range(start, stop):
-            existing = self.items[i]
-            if existing.type == "function_call" and existing.call_id == call_id:
-                pending = i
-            elif existing.type == "function_call_output" and existing.call_id == call_id:
-                if pending is None:
-                    return i
-                pending = None
-        return pending
-
     def new_function_call_id(self, proposed: str | None) -> str:
-        """Keep a parser ID unless it would bind a new call to an earlier unmatched item."""
-        if not proposed:
+        """Reserve a wire ID before publication, even if the call is later deleted.
+
+        The set and string sizes give a conservative estimate per session.
+        When it exceeds the history budget, release the set and use fresh IDs
+        for the rest of the session. Evicting individual IDs would let late
+        replies match newer calls.
+        """
+        issued = self._issued_call_ids
+        if issued is None:
             return _gen_id("call")
-        start = self._model_context_start_index()
-        if self._unpaired_tool_item(proposed, 0, start) is not None:
-            return _gen_id("call")
-        if self._unpaired_tool_item(proposed, start, len(self.items)) is not None:
-            return _gen_id("call")
+        if (
+            not proposed
+            or proposed in issued
+            or any(
+                item.type in ("function_call", "function_call_output") and item.call_id == proposed
+                for item in self.items
+            )
+        ):
+            proposed = _gen_id("call")
+        issued.add(proposed)
+        self._issued_call_id_bytes += sys.getsizeof(proposed)
+        if self._issued_call_id_bytes + sys.getsizeof(issued) > MAX_HISTORY_BYTES:
+            self._issued_call_ids = None
         return proposed
 
     def insert_function_call(
@@ -250,9 +255,16 @@ class AudioFullDuplexSessionState:
         previous = self.find_item_index(previous_item_id) if previous_item_id is not None else -1
         start = self._model_context_start_index()
         pos = len(self.items) if previous is None else max(start, previous + 1)
-        unpaired = self._unpaired_tool_item(item.call_id, start, pos)
-        if unpaired is not None and self.items[unpaired].type == "function_call_output":
-            pos = unpaired
+        awaiting_result = False
+        for i in range(start, pos):
+            existing = self.items[i]
+            if existing.type == "function_call" and existing.call_id == item.call_id:
+                awaiting_result = True
+            elif existing.type == "function_call_output" and existing.call_id == item.call_id:
+                if not awaiting_result:
+                    pos = i
+                    break
+                awaiting_result = False
         predecessor = self.items[pos - 1].id if pos else None
         self._insert_item_at(item, pos)
         if pos == start:

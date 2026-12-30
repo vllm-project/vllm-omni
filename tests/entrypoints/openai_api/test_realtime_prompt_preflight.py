@@ -1794,8 +1794,57 @@ def test_generated_calls_stay_visible_without_reviving_a_hidden_prefix(prefix_id
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delete_pair", [False, True])
+@pytest.mark.parametrize("retry_first", [True, False])
+async def test_late_retry_cannot_answer_a_new_call_with_the_same_parser_id(monkeypatch, retry_first, delete_pair):
+    class WeatherParser(_ToolCallResponseParser):
+        def parse_delta(self, *args, **kwargs):
+            delta = super().parse_delta(*args, **kwargs)
+            delta.tool_calls[0].function.name = "get_weather"
+            return delta
+
+    websocket = _FakeWebSocket()
+    connection = _make_run_connection(websocket)
+    session = connection.session
+
+    async def generate(parser):
+        monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(parser))
+        await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
+        return [e for e in _websocket_events(websocket) if e["type"] == "response.function_call_arguments.done"][-1]
+
+    weather = await generate(WeatherParser())
+    answer = types.RealtimeConversationItemFunctionCallOutput(
+        type="function_call_output", id="answer", call_id=weather["call_id"], output="rain"
+    )
+    session.insert_item(answer)
+    if delete_pair:
+        session.remove_item(weather["item_id"])
+        session.remove_item("answer")
+
+    clock = await generate(_ToolCallResponseParser())
+    retry = answer.model_copy(update={"id": "retry"})
+    fresh = answer.model_copy(update={"id": "fresh", "call_id": clock["call_id"], "output": "12:00"})
+    for item in [retry, fresh] if retry_first else [fresh, retry]:
+        session.insert_item(item)
+
+    await connection._build_full_prompt(items=session.model_context_items())
+    messages = connection.chat_handler.renderer.conversations[-1]
+    expected = ["12:00"] if delete_pair else ["rain", "12:00"]
+    assert [m["content"] for m in messages if m["role"] == "tool"] == expected
+    assert clock["call_id"] != weather["call_id"]
+
+
+def test_call_id_reservation_limit_switches_to_fresh_ids(monkeypatch) -> None:
+    monkeypatch.setattr("vllm_omni.entrypoints.openai.realtime.session.MAX_HISTORY_BYTES", 1)
+    session = AudioFullDuplexSessionState()
+    assert session.new_function_call_id("weather") == "weather"
+    assert session.new_function_call_id("weather") != "weather"
+    assert session.new_function_call_id("clock") != "clock"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prior", ["paired", "orphan", "truncated_pending"])
-async def test_parser_reuses_an_id_only_after_a_completed_exchange(monkeypatch, prior) -> None:
+async def test_generated_call_avoids_ids_in_imported_history(monkeypatch, prior) -> None:
     websocket = _FakeWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
@@ -1819,14 +1868,16 @@ async def test_parser_reuses_an_id_only_after_a_completed_exchange(monkeypatch, 
     [call_id] = [
         e["call_id"] for e in _websocket_events(websocket) if e["type"] == "response.function_call_arguments.done"
     ]
-    assert (call_id == stale.call_id) is (prior == "paired")
-    if prior == "truncated_pending":
+    if prior == "paired":
+        connection.session.insert_item(stale.model_copy(update={"id": "retry"}))
+    elif prior == "truncated_pending":
         connection.session.insert_item(stale)
     connection.session.insert_item(stale.model_copy(update={"id": "new", "call_id": call_id, "output": "fresh"}))
     await connection._build_full_prompt(items=connection.session.model_context_items())
     messages = connection.chat_handler.renderer.conversations[-1]
     expected = ["stale", "fresh"] if prior == "paired" else ["fresh"]
     assert [m["content"] for m in messages if m["role"] == "tool"] == expected
+    assert call_id != stale.call_id
 
 
 @pytest.mark.asyncio

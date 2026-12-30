@@ -152,18 +152,19 @@ deltas already sent to the client cannot be retracted.
 
 When replaying history, include the `function_call` before its
 `function_call_output` and give them the same `call_id`. The prompt includes
-only the first matching result for each pending ID. A later call can reuse
-the ID after its previous result. Matching uses the selected input window,
+only the first matching result for each pending ID. Imported history can reuse
+an ID after the preceding pair is complete. Matching uses the selected input window,
 including explicit `response.input`. If a call is deleted or truncated out
 of that window, its result stays in conversation history but is omitted
 from the prompt. If nothing remains to render after omitting unmatched
 results, `response.create` returns an `invalid_request_error`.
 
-A result can arrive after the call is announced but
-before the server finishes inserting it. If a parser proposes an ID already
-in use by a pending call or unmatched result, the server assigns a fresh ID
-before announcing the call. A pending call outside the window can still
-receive a late reply, so its ID is also reserved. Echo the ID from the event.
+A result can arrive after the server announces a call but before it finishes
+inserting the call. Always echo the ID from the event. If a parser repeats an ID
+already issued in the session, the server assigns a fresh ID before publication.
+This holds after completion, deletion, or truncation. The server also avoids
+IDs from calls and results still in saved history, including imported items.
+This keeps late retries from answering a new call.
 
 Remote MCP tools are not supported. An MCP entry in `tools` or an MCP
 `tool_choice` is rejected in both `session.update` and `response.create` with
