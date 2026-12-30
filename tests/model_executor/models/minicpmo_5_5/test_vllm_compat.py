@@ -43,7 +43,6 @@ def test_install_is_idempotent_and_lazy(monkeypatch: pytest.MonkeyPatch) -> None
     assert compat.install_minicpmo5_5_vllm_patch() is True
     assert len(fake_meta_path) == 1
     assert isinstance(fake_meta_path[0], compat._MiniCPMO55VllmFinder)
-    # Must not eagerly import heavy model modules.
     assert compat._MINICPMO55_MODULE not in sys.modules
     assert compat._MINICPMO_MODULE not in sys.modules
     assert compat._MINICPMV4_6_MODULE not in sys.modules
@@ -125,11 +124,7 @@ def test_minicpmo_process_audios_forwards_chunk_input(monkeypatch: pytest.Monkey
 
 
 def test_minicpmv4_6_init_selects_moe_text_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    import vllm.model_executor.models.minicpmv4_6 as minicpmv4_6
     import vllm.model_executor.models.qwen3_5 as qwen3_5
-
-    # Ensure patch ran on minicpmv4_6.
-    compat._patch_minicpmv4_6_module(minicpmv4_6)
 
     created: list[tuple[str, str]] = []
 
@@ -146,12 +141,8 @@ def test_minicpmv4_6_init_selects_moe_text_model(monkeypatch: pytest.MonkeyPatch
             created.append(("moe", vllm_config.model_config.hf_config.model_type))
             self.make_empty_intermediate_tensors = object()
 
-    monkeypatch.setattr(minicpmv4_6, "Idefics2VisionTransformer", FakeVision)
-    monkeypatch.setattr(minicpmv4_6, "MiniCPMV4_6ViTWindowAttentionMerger", FakeMerger)
-    monkeypatch.setattr(minicpmv4_6, "MiniCPMV4_6Merger", FakeMerger)
     monkeypatch.setattr(qwen3_5, "Qwen3_5MoeForCausalLM", FakeMoELM)
 
-    # Re-apply against a fresh dummy class so FakeMoELM is bound.
     dummy_mod = ModuleType("dummy_v46")
     dummy_mod.Idefics2VisionTransformer = FakeVision  # type: ignore[attr-defined]
     dummy_mod.MiniCPMV4_6ViTWindowAttentionMerger = FakeMerger  # type: ignore[attr-defined]
