@@ -32,9 +32,6 @@ steps:
         automatic_shard: true
         env:
           OMP_NUM_THREADS: "2"
-          MKL_NUM_THREADS: "2"
-          OPENBLAS_NUM_THREADS: "2"
-          NUMEXPR_NUM_THREADS: "2"
         source_file_dependencies: [simple_common, simple_diffusion]
         commands:
           - pytest -sv tests/diffusion/ tests/model_tests/ -m 'core_model and cpu' -n 4 --dist loadgroup
@@ -45,9 +42,6 @@ steps:
         automatic_shard: true
         env:
           OMP_NUM_THREADS: "1"
-          MKL_NUM_THREADS: "1"
-          OPENBLAS_NUM_THREADS: "1"
-          NUMEXPR_NUM_THREADS: "1"
         source_file_dependencies: [simple_common, simple_model_executor]
         commands:
           - pytest -sv tests/model_executor/ tests/model_extras/ -m 'core_model and cpu' -n 4 --dist loadgroup

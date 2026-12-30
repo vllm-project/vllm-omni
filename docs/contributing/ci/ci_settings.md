@@ -753,8 +753,8 @@ shared helper edits follow the same matching rules as other changes.
 The Simple Test group partitions `core_model and cpu` by test directory.
 Diffusion and Model Executor use [automatic sharding](#automatic-shard-planning)
 within their directory jobs. Both run four pytest workers per shard. Diffusion
-sets two threads per numerical library per worker. Model Executor uses one to
-keep Chatterbox's exact audio comparisons stable.
+sets `OMP_NUM_THREADS=2`. Model Executor sets `OMP_NUM_THREADS=1` to keep
+Chatterbox's exact audio comparisons stable.
 When adding a top-level test directory, include it in one directory command and
 add its test and production paths to the corresponding source preset.
 Shared inputs in `simple_common` select all five jobs. A full `--all` upload
