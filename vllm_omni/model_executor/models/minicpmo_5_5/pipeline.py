@@ -87,6 +87,14 @@ MINICPMO_5_5_TURN_PIPELINE = replace(
     ),
 )
 
+MINICPMO_5_5_TURN_THINKER_ONLY_PIPELINE = replace(
+    MINICPMO_5_5_THINKER_ONLY_PIPELINE,
+    model_type="minicpmo_5_5_turn_thinker_only",
+    default_deploy_config_name=None,
+    duplex_plugin=None,
+    stages=(MINICPMO_5_5_TURN_PIPELINE.stages[0],),
+)
+
 
 def resolve_minicpmo_5_5_pipeline(hf_config: object | None) -> PipelineConfig | None:
     """Discover the same topology as an explicit launch of the default YAML."""
@@ -98,6 +106,7 @@ def resolve_minicpmo_5_5_pipeline(hf_config: object | None) -> PipelineConfig | 
     pipeline = {
         "minicpmo_5_5_audio": MINICPMO_5_5_AUDIO_PIPELINE,
         "minicpmo_5_5_turn": MINICPMO_5_5_TURN_PIPELINE,
+        "minicpmo_5_5_turn_thinker_only": MINICPMO_5_5_TURN_THINKER_ONLY_PIPELINE,
         "minicpmo_5_5_thinker_only": MINICPMO_5_5_THINKER_ONLY_PIPELINE,
     }[selected]
     return replace(

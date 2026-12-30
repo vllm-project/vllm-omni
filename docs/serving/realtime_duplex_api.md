@@ -876,7 +876,12 @@ On larger GPUs such as H200 or L20X, you can restore the previous placement
 by adding `--stage-overrides '{"0":{"gpu_memory_utilization":0.65},"1":{"devices":"0"}}'`
 to the command above. Keep vLLM's breakable
 CUDA graph support enabled (do not set `VLLM_USE_BREAKABLE_CUDAGRAPH=0`) for
-the stock `turn` profile. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
+all `turn` profiles (`turn`, `turn_dspark`, and `thinker_turn_dspark`). On CUDA, set `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn_dspark`
+(three-stage speech) or `thinker_turn_dspark` (Stage-0 Thinker-only chat) to
+enable `DSpark` speculative decoding on Stage 0 using
+`openbmb/MiniCPM-o-5_5-VL-only-DSpark` (override the checkpoint path with
+`VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL`). `DSpark` is supported in `turn` mode
+only. See the [deployment details](../design/fullduplex.md#minicpm-o-55-duplex)
 for the graph and synthesis settings.
 
 ### Multiple Frontends
