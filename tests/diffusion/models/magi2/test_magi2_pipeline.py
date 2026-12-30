@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
+import vllm_omni.diffusion.models.magi2.pipeline as magi2_pipeline
 import vllm_omni.diffusion.models.magi2.references as references_module
 from vllm_omni.diffusion.data import AttentionConfig, resolve_model_class_name
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
@@ -109,6 +110,7 @@ class _ParallelStub:
     text_encoder_tp_size: int = 1
     enable_expert_parallel: bool = False
     use_hsdp: bool = False
+    hsdp_data_parallel: bool = False
 
 
 @dataclass
@@ -131,6 +133,9 @@ class _TopologyStub:
     enforce_eager: bool = True
     custom_pipeline_args: dict[str, object] = field(default_factory=dict)
     additional_config: dict[str, object] = field(default_factory=dict)
+    model: str = MAGI2_MODEL_ID
+    step_execution: bool = False
+    streaming_output: bool = False
 
 
 def _pipeline(monkeypatch) -> tuple[Magi2VideoPipeline, list[dict]]:
@@ -391,6 +396,45 @@ def test_reference_sizes_reject_bad_types_and_impossible_groups(rp, ve):
     cfg.custom_pipeline_args.update(magi2_reference_parallel_size=rp, magi2_vae_encoder_parallel_size=ve)
     with pytest.raises(ValueError, match="reference"):
         _validate_base_topology(cfg)
+
+
+@pytest.mark.parametrize("budget", [0, 2])
+@pytest.mark.parametrize("rp,ve", [(1, 1), (2, 1), (1, 2)])
+@pytest.mark.parametrize("rank", [0, 1])
+def test_first_frame_cache_startup_placement(monkeypatch, caplog, tmp_path, budget, rp, ve, rank):
+    cfg = _TopologyStub(model=str(tmp_path))
+    cfg.custom_pipeline_args.update(
+        magi2_first_frame_cache_mib=budget,
+        magi2_reference_parallel_size=rp,
+        magi2_vae_encoder_parallel_size=ve,
+    )
+    monkeypatch.setattr(
+        magi2_pipeline,
+        "current_omni_platform",
+        SimpleNamespace(device_type="cuda", is_available=lambda: True),
+    )
+    monkeypatch.setattr(magi2_pipeline, "get_magi2_replica_group", lambda _: SimpleNamespace(rank=rank))
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+
+    pipe = Magi2VideoPipeline.__new__(Magi2VideoPipeline)
+    with pytest.raises(ValueError, match="Incomplete MAGI-2 checkpoint"):
+        pipe.__init__(cfg)
+
+    parallel = rp > 1 or ve > 1
+    if budget and rank == 0 and not parallel:
+        assert pipe._first_frame_cache is not None
+        assert pipe._first_frame_cache.max_bytes == budget * 1024**2
+    else:
+        assert pipe._first_frame_cache is None
+    warnings = [record for record in caplog.records if "Ignoring magi2_first_frame_cache_mib" in record.message]
+    assert len(warnings) == int(bool(budget) and rank == 0 and parallel)
+
+
+@pytest.mark.parametrize("budget", [-1, True, 1.5, "2"])
+def test_first_frame_cache_rejects_invalid_budget(budget):
+    cfg = _TopologyStub(custom_pipeline_args={"magi2_first_frame_cache_mib": budget})
+    with pytest.raises(ValueError, match="magi2_first_frame_cache_mib"):
+        Magi2VideoPipeline(cfg)
 
 
 def test_topology_rejects_ordinary_multirank_offload_and_unknown_quantization():

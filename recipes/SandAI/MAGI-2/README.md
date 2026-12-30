@@ -52,6 +52,7 @@ MAGI-2 to reserve up to 32 MiB of host memory for first-frame latents per output
 worker. The cache is off by default. It reuses the VAE result when requests
 produce the same resized first frame, even when their prompts differ. It applies
 when reference parallelism and VAE encoder parallelism both have degree one.
+The output worker logs a startup warning if a higher degree bypasses the cache.
 
 ## Generate a video
 

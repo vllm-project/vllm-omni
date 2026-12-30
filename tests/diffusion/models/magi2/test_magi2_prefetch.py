@@ -181,7 +181,6 @@ def test_first_frame_cache_reuses_pixels_across_requests(tmp_path, overlap):
     pipe._first_frame_cache = base._FirstFrameLatentCache(24)
     request(first)
     mixed = base._RequestMedia(images=[first, second], first_frame=0, spec=[{"image": 1}])
-    # Reference images still go through the visual encoder when the first frame hits.
     before = len(encoded_shapes)
     conditions = pipe._encode_conditions("one", mixed, 32, 32)
     assert len(encoded_shapes) == before + 1

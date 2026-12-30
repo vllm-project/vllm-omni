@@ -559,6 +559,21 @@ class Magi2VideoPipeline(
         if current_omni_platform.device_type == "cpu" or not current_omni_platform.is_available():
             raise RuntimeError("MAGI-2 requires an accelerator")
 
+        parallel = od_config.parallel_config
+        self._parallel_group = get_magi2_replica_group(int(parallel.data_parallel_size or 1))
+        self._is_output_rank = self._parallel_group.rank == 0
+        self._reference_degree, self._encoder_degree = _reference_degrees(od_config)
+        self._first_frame_cache = None
+        if cache_mib and self._is_output_rank:
+            if self._reference_degree == self._encoder_degree == 1:
+                self._first_frame_cache = _FirstFrameLatentCache(cache_mib * 1024**2)
+            else:
+                logger.warning(
+                    "Ignoring magi2_first_frame_cache_mib (reference parallel size %d, VAE encoder size %d)",
+                    self._reference_degree,
+                    self._encoder_degree,
+                )
+
         self.od_config = od_config
         self._offload_plan = resident_offload_plan(
             od_config,
@@ -595,15 +610,6 @@ class Magi2VideoPipeline(
 
         from .modeling import Magi2AttentionKernel, _npu_kernels_enabled
 
-        parallel = od_config.parallel_config
-        self._parallel_group = get_magi2_replica_group(int(parallel.data_parallel_size or 1))
-        self._is_output_rank = self._parallel_group.rank == 0
-        self._reference_degree, self._encoder_degree = _reference_degrees(od_config)
-        self._first_frame_cache = (
-            _FirstFrameLatentCache(cache_mib * 1024**2)
-            if cache_mib and self._is_output_rank and self._reference_degree == self._encoder_degree == 1
-            else None
-        )
         self._encoder_group = None
         if self._encoder_degree > 1:
             from vllm_omni.diffusion.distributed.parallel_state import get_vae_encoder_group
@@ -937,8 +943,6 @@ class Magi2VideoPipeline(
         frame = None
         first_key = None
         if first is not None and cache is not None:
-            # Shape and processed RGB bytes cover the entire VAE input. The
-            # pipeline instance fixes the checkpoint and encoder settings.
             frame = first()
             first_key = (frame.shape, hashlib.sha256(frame).digest())
             conditions["first_frame"] = cache.get(first_key)
