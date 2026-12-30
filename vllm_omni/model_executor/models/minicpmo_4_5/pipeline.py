@@ -17,6 +17,7 @@ import dataclasses
 
 from vllm_omni.config.live_session import LiveSessionConfig
 from vllm_omni.config.stage_config import (
+    PipelineCapabilities,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
@@ -39,7 +40,11 @@ _STAGE_DEPLOY_CONFIG_KEY_ALIASES = {
 _SCHEDULER_WINDOW_POLICY = (
     "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
 )
+MINICPMO45_ARCH = "MiniCPMO45OmniForConditionalGeneration"
 MINICPMO45_REFERENCE_AUDIO_KEY = "_minicpmo45_reference_audio"
+_MINICPMO_CAPABILITIES = PipelineCapabilities(
+    local_pd_rotation=True, chat_reference_audio_key=MINICPMO45_REFERENCE_AUDIO_KEY, completion_audio_handoff=True
+)
 _CODEC_EOS_TOKEN_ID = 6561  # tts_config.num_audio_tokens - 1
 
 
@@ -63,7 +68,8 @@ def _talker_stop_token_ids() -> list[int]:
 MINICPMO_4_5_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5",
     default_deploy_config_name="minicpmo_4_5.yaml",
-    model_arch="MiniCPMO45OmniForConditionalGeneration",
+    model_arch=MINICPMO45_ARCH,
+    capabilities=_MINICPMO_CAPABILITIES,
     deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
     stage_deploy_config_key_aliases=_STAGE_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
@@ -84,7 +90,7 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
     # 4.5 via ``hf_config_predicate``. Without the predicate, loading a 2.6
     # checkpoint would also intersect ``["MiniCPMO"]`` here and get routed
     # into the 4.5 pipeline, which would then fail at load time.
-    hf_architectures=("MiniCPMO", "MiniCPMO45OmniForConditionalGeneration"),
+    hf_architectures=("MiniCPMO", MINICPMO45_ARCH),
     hf_config_predicate=lambda c: str(getattr(c, "version", "")) == "4.5" and getattr(c, "vocab_size", None) != 151749,
     stages=(
         StagePipelineConfig(
@@ -156,7 +162,8 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
 MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
     model_type="minicpmo_4_5_thinker_only",
     default_deploy_config_name="minicpmo_4_5_duplex_thinker_only.yaml",
-    model_arch="MiniCPMO45OmniForConditionalGeneration",
+    model_arch=MINICPMO45_ARCH,
+    capabilities=_MINICPMO_CAPABILITIES,
     deploy_config_key_aliases=_DEPLOY_CONFIG_KEY_ALIASES,
     duplex_plugin="vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin.MiniCPMO45DuplexPlugin",
     stages=(

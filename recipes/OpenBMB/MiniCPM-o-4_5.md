@@ -140,6 +140,7 @@ dependencies and set the evaluation devices to match your GPU visibility.
 
 ## References
 
+- [Single-card Ascend 950DT serving](MiniCPM-o-4_5-NPU-950DT.md).
 - [Two-card Ascend features and serving](MiniCPM-o-4_5-Ascend.md).
 
 - Default deploy configs (auto-loaded by HF `model_type=minicpmo` +

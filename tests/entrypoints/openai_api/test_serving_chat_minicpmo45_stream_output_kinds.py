@@ -51,10 +51,11 @@ def test_thinker_forced_final_only_talker_stays_delta(serving_chat):
     assert out[1].output_kind is RequestOutputKind.DELTA
 
 
-def test_typed_stages_force_thinker_final_only(serving_chat):
+@pytest.mark.parametrize("arch", [MINICPMO45_ARCH, "MiniCPMO55OmniForConditionalGeneration"])
+def test_typed_stages_force_thinker_final_only(serving_chat, arch):
     serving_chat.engine_client = SimpleNamespace(
         stage_configs=[
-            _typed_stage(MINICPMO45_ARCH, "llm"),
+            _typed_stage(arch, "llm"),
             _typed_stage(MINICPMO45_ARCH, "tts"),
         ]
     )
@@ -100,6 +101,21 @@ def test_non_audio_request_is_untouched(serving_chat, modalities):
     out = serving_chat._fix_audio_stream_output_kinds(_delta_params(), modalities)
 
     assert [p.output_kind for p in out] == [RequestOutputKind.DELTA] * 2
+
+
+def test_resolved_pipeline_overrides_architecture_defaults(serving_chat):
+    from dataclasses import replace
+
+    from vllm_omni.config.stage_config import PipelineCapabilities
+    from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+
+    pipeline = replace(MINICPMO_4_5_PIPELINE, capabilities=PipelineCapabilities(chat_reference_audio_key="custom_ref"))
+    serving_chat.engine_client = SimpleNamespace(
+        engine=SimpleNamespace(pipeline_config=pipeline), stage_configs=_minicpmo45_stages()
+    )
+    assert serving_chat._chat_reference_audio_key() == "custom_ref"
+    out = serving_chat._fix_audio_stream_output_kinds(_delta_params(), ["text", "audio"])
+    assert out[0].output_kind is RequestOutputKind.DELTA
 
 
 def test_other_architectures_are_untouched(serving_chat):

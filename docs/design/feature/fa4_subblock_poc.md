@@ -201,10 +201,14 @@ layerwise offloader and its separate weight-transfer policies. With the current 
 layerwise offloader, MiniMax streams its DiT blocks and keeps the token refiner
 resident on the device.
 
-Run the validation on two Hopper GPUs with FA4 `4.0.0b33`:
+Ready retains the resident Cosmos3 static sparse case on two Hopper GPUs.
+The other two-rank FA4 cases have the `local_model` mark. The two L4 tests
+exercise FlashInfer FA2 and do not qualify the Hopper FA4 kernels.
+
+Run the complete static sparse suite on two Hopper GPUs with FA4 `4.0.0b33`.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 python -m pytest -v \
+CUDA_VISIBLE_DEVICES=0,1 python -m pytest -v -m "H100 and cards_2" \
   tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py \
   tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py
 ```
