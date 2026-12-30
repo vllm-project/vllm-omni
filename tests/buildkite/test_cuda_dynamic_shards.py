@@ -48,6 +48,7 @@ from runtime_shard import (  # noqa: E402
     _file_shard_command,
     _inject_plugin,
     apply_automatic_shard,
+    discover_test_files,
     fallback_file_bins,
     fallback_shard_count,
     pack_files,
@@ -96,6 +97,54 @@ def _leaves(steps: list) -> list[dict]:
         else:
             leaves.append(step)
     return leaves
+
+
+def _ready_commands(changed: list[str] | None) -> list[str]:
+    ready = yaml.safe_load(READY.read_text(encoding="utf-8"))
+    filtered = filter_pipeline_by_source_dependencies(ready, changed, pipeline_path=READY)
+    return [command for step in _leaves(filtered["steps"]) for command in step["commands"]]
+
+
+@pytest.mark.parametrize("changed", [[], ["unmapped/file.py"]])
+def test_ready_unmatched_diff_runs_only_the_cpu_sweep(changed: list[str]) -> None:
+    (command,) = _ready_commands(changed)
+    assert "core_model and cpu" in command
+    assert discover_test_files(command, Path.cwd()) == discover_test_files(SIMPLE_TEST_COMMAND, Path.cwd())
+
+
+def test_ready_selects_the_union_of_matching_directories() -> None:
+    cache = _ready_commands(["tests/diffusion/cache/test_example.py"])
+    assert any("tests/diffusion/cache" in command and "cuda" in command for command in cache)
+    assert any("tests/diffusion/" in command and "core_model and cpu" in command for command in cache)
+    tools = _ready_commands(["vllm_omni/config/example.py"])
+    assert any("tests/config/" in command and "core_model and cpu" in command for command in tools)
+    assert not set(cache).intersection(tools)
+    combined = _ready_commands(
+        ["tests/diffusion/cache/test_example.py", "vllm_omni/config/example.py", "unmapped/file.py"]
+    )
+    assert sorted(combined) == sorted(cache + tools)
+
+
+def test_ready_pipeline_edits_still_filter_jobs() -> None:
+    selected = _ready_commands([READY.as_posix()])
+    assert any("core_model and cpu" in command for command in selected)
+    assert set(selected) < set(_ready_commands(None))
+
+
+def test_ready_cpu_directory_jobs_cover_the_full_suite_once() -> None:
+    changed = [
+        "tests/diffusion/attention/",
+        "tests/model_executor/",
+        "tests/engine/",
+        "tests/entrypoints/",
+        "tests/buildkite/",
+    ]
+    root = Path.cwd()
+    expected = discover_test_files(SIMPLE_TEST_COMMAND, root)
+    for diff, split in ((changed, True), ([*changed, "tests/conftest.py"], False), (None, False)):
+        commands = [command for command in _ready_commands(diff) if "core_model and cpu" in command]
+        assert (len(commands) > 1) == split
+        assert sorted(file for command in commands for file in discover_test_files(command, root)) == expected
 
 
 @pytest.mark.parametrize(

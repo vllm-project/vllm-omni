@@ -655,12 +655,156 @@ source_file_dependencies:
     - vllm_omni/entrypoints/openai/serving_video_output_stream.py
     - vllm_omni/entrypoints/openai/video_stream_base.py
     - vllm_omni/diffusion/distributed/autoencoders/
-  # Hardware presets and shared test helpers. Not a job key — do not attach this
-  # to a step. Fallback-only diffs keep every job, even when a job lists a shared
-  # path. Mixed diffs use normal job dependencies when any job-key prefix matches.
   source_filter_fallback:
     - .buildkite/common/ci_mirror_hardwares.yml
     - tests/helpers/
+
+  simple_common:
+    - tests/assets/
+    - .buildkite/common/ci_mirror_hardwares.yml
+    - vllm_omni/__init__.py
+    - vllm_omni/env_override.py
+    - vllm_omni/patch.py
+    - tests/conftest.py
+    - tests/helpers/
+    - pyproject.toml
+    - .buildkite/cuda/test-ready.yml
+    - .buildkite/common/scripts/upload_pipeline.py
+    - .buildkite/common/scripts/runtime_shard.py
+    - .buildkite/common/ci_source_file_dependencies.yml
+
+  simple_diffusion:
+    - tests/diffusion/
+    - tests/model_tests/
+    - vllm_omni/diffusion/
+    - vllm_omni/experimental/ar_diffusion/
+
+  simple_model_executor:
+    - tests/model_executor/
+    - tests/model_extras/
+    - vllm_omni/model_executor/
+    - vllm_omni/model_extras/
+    - vllm_omni/lora/
+    - vllm_omni/transformers_utils/
+
+  simple_runtime:
+    - tests/engine/
+    - tests/core/
+    - tests/distributed/
+    - tests/worker/
+    - tests/attention/
+    - tests/host_weight_runtime/
+    - tests/kernels/
+    - tests/quantization/
+    - vllm_omni/engine/
+    - vllm_omni/core/
+    - vllm_omni/distributed/
+    - vllm_omni/worker/
+    - vllm_omni/attention/
+    - vllm_omni/cudagraph/
+    - vllm_omni/host_weight_runtime/
+    - vllm_omni/quantization/
+    - vllm_omni/sample/
+
+  simple_entrypoints:
+    - vllm_omni/request.py
+    - vllm_omni/data_entry_keys.py
+    - vllm_omni/errors.py
+    - tests/entrypoints/
+    - tests/e2e/
+    - tests/clients/
+    - tests/inputs/
+    - tests/protocol/
+    - tests/reasoning/
+    - vllm_omni/entrypoints/
+    - vllm_omni/clients/
+    - vllm_omni/inputs/
+    - vllm_omni/outputs/
+    - vllm_omni/protocol/
+    - vllm_omni/reasoning/
+    - vllm_omni/tokenizers/
+
+  simple_tools:
+    - vllm_omni/logger.py
+    - vllm_omni/tracing.py
+    - vllm_omni/version.py
+    - tests/test_collect_env_musa.py
+    - tests/test_weight_transfer_omni.py
+    - tests/benchmarks/
+    - tests/buildkite/
+    - tests/config/
+    - tests/dfx/
+    - tests/docs/
+    - tests/examples/
+    - tests/metrics/
+    - tests/platforms/
+    - tests/profile/
+    - tests/rl_rollout/
+    - tests/tools/
+    - tests/utils/
+    - tests/watermarking/
+    - vllm_omni/benchmarks/
+    - vllm_omni/config/
+    - vllm_omni/deploy/
+    - vllm_omni/metrics/
+    - vllm_omni/platforms/
+    - vllm_omni/plugins/
+    - vllm_omni/profiler/
+    - vllm_omni/utils/
+    - vllm_omni/watermarking/
+    - benchmarks/
+    - examples/
+    - tools/
+    - .buildkite/common/scripts/
+
+  diffusion_attention_utils_lora:
+    - tests/diffusion/attention/
+    - tests/diffusion/utils/
+    - tests/diffusion/lora/
+    - vllm_omni/diffusion/attention/
+    - vllm_omni/diffusion/utils/
+    - vllm_omni/diffusion/lora/
+
+  diffusion_cache:
+    - tests/diffusion/cache/
+    - vllm_omni/diffusion/cache/
+    - vllm_omni/diffusion/diffusion_kv/
+
+  diffusion_batching:
+    - tests/diffusion/batching/
+    - vllm_omni/diffusion/diffusion_engine.py
+    - vllm_omni/diffusion/sched/
+    - vllm_omni/diffusion/worker/
+    - vllm_omni/entrypoints/async_omni.py
+    - vllm_omni/inputs/data.py
+
+  diffusion_models_l4:
+    - tests/diffusion/models/
+    - vllm_omni/diffusion/models/
+    - vllm_omni/diffusion/model_loader/
+
+  diffusion_layers:
+    - tests/diffusion/layers/
+    - tests/diffusion/test_denoise_graph_device.py
+    - tests/diffusion/test_diffusion_engine.py
+    - tests/diffusion/test_diffusion_model_runner.py
+    - tests/diffusion/test_diffusion_step_pipeline.py
+    - tests/diffusion/test_graphed_forward_device.py
+    - vllm_omni/diffusion/layers/
+    - vllm_omni/diffusion/cuda_graph.py
+    - vllm_omni/diffusion/graph.py
+    - vllm_omni/diffusion/diffusion_engine.py
+    - vllm_omni/diffusion/worker/
+
+  cuda_diffusion_tiny_model:
+    - tests/model_tests/
+    - tests/helpers/fixtures/cuda_oom_queue.py
+    - vllm_omni/diffusion/models/
+    - vllm_omni/diffusion/model_loader/
+
+  distributed_function:
+    - tests/distributed/
+    - vllm_omni/distributed/
 
   # --- features ---
   ar_diffusion_kv:

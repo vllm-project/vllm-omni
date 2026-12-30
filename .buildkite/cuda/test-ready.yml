@@ -27,26 +27,66 @@ steps:
   - group: ":card_index_dividers: Simple Test"
     depends_on: upload-ready-pipeline
     steps:
-      # One sweep. Split when measured durations exceed timeout_in_minutes.
-      # In-shard xdist: 4 workers and --dist loadgroup. cpu tests are one
-      # xdist_group per file (tests/helpers/fixtures/pytest_collection.py).
-      # Nightly Simple · CPU Coverage uses the same flags, plus --cov.
       - label: "Simple Test"
         timeout_in_minutes: 25
+        source_file_dependencies: simple_common
         automatic_shard: true
         commands:
           - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
         mirror_hardwares: l4_1
 
-      # AMD READY R2-01 is non-blocking, so fail the change that moves its
-      # pinned collection here. Some parametrizations need a visible GPU.
-      - label: "Simple · ROCm R2-01 Collection Count"
-        cancel_on_build_failing: true
-        timeout_in_minutes: 10
-        source_file_dependencies: amd_ready_r2_01_collection
+      - label: "Simple · Diffusion"
+        timeout_in_minutes: 25
+        source_file_dependencies: simple_diffusion
         commands:
-          - "python3 .buildkite/amd/scripts/run_collection_guard.py .buildkite/amd/test-amd-ready.yml 'ROCm · Model Executor GPU Coverage (R2-01) · Shard %N/%t'"
+          - pytest -sv tests/diffusion/ tests/model_tests/ -m 'core_model and cpu' -n 4 --dist loadgroup
         mirror_hardwares: l4_1
+
+      - label: "Simple · Model Executor"
+        timeout_in_minutes: 25
+        source_file_dependencies: simple_model_executor
+        commands:
+          - pytest -sv tests/model_executor/ tests/model_extras/ -m 'core_model and cpu' -n 4 --dist loadgroup
+        mirror_hardwares: l4_1
+
+      - label: "Simple · Engine, Core, Distributed & Worker"
+        timeout_in_minutes: 25
+        source_file_dependencies: simple_runtime
+        commands:
+          - >-
+            pytest -sv tests/engine/ tests/core/ tests/distributed/ tests/worker/
+            tests/attention/ tests/host_weight_runtime/ tests/kernels/ tests/quantization/
+            -m 'core_model and cpu' -n 4 --dist loadgroup
+        mirror_hardwares: l4_1
+
+      - label: "Simple · Entrypoints & E2E"
+        timeout_in_minutes: 25
+        source_file_dependencies: simple_entrypoints
+        commands:
+          - >-
+            pytest -sv tests/entrypoints/ tests/e2e/ tests/clients/ tests/inputs/ tests/protocol/ tests/reasoning/
+            -m 'core_model and cpu' -n 4 --dist loadgroup
+        mirror_hardwares: l4_1
+
+      - label: "Simple · Config, Platforms & Tools"
+        timeout_in_minutes: 25
+        source_file_dependencies: simple_tools
+        commands:
+          - >-
+            pytest -sv tests/test_*.py tests/benchmarks/ tests/buildkite/ tests/config/ tests/dfx/
+            tests/docs/ tests/examples/ tests/helpers/ tests/metrics/ tests/platforms/ tests/profile/
+            tests/rl_rollout/ tests/tools/ tests/utils/ tests/watermarking/
+            -m 'core_model and cpu' -n 4 --dist loadgroup
+        mirror_hardwares: l4_1
+
+  - label: "Simple · ROCm R2-01 Collection Count"
+    depends_on: upload-ready-pipeline
+    cancel_on_build_failing: true
+    timeout_in_minutes: 10
+    source_file_dependencies: amd_ready_r2_01_collection
+    commands:
+      - "python3 .buildkite/amd/scripts/run_collection_guard.py .buildkite/amd/test-amd-ready.yml 'ROCm · Model Executor GPU Coverage (R2-01) · Shard %N/%t'"
+    mirror_hardwares: l4_1
 
   - group: ":card_index_dividers: Diffusion Test"
     depends_on: upload-ready-pipeline
@@ -54,6 +94,7 @@ steps:
 
       - label: "Diffusion · Attention, Utils & LoRA Test · Single-GPU"
         cancel_on_build_failing: true
+        source_file_dependencies: diffusion_attention_utils_lora
         timeout_in_minutes: 20
         commands:
           - uv pip install --system --no-deps 'fastvideo-kernel==0.3.4'
@@ -99,6 +140,7 @@ steps:
 
       - label: "Diffusion · Offloader Test"
         cancel_on_build_failing: true
+        source_file_dependencies: diffusion_offloader
         timeout_in_minutes: 15
         automatic_shard: true
         commands:
@@ -107,6 +149,7 @@ steps:
 
       - label: "Diffusion · Cache Test"
         cancel_on_build_failing: true
+        source_file_dependencies: diffusion_cache
         timeout_in_minutes: 15
         commands:
           - pytest -sv tests/diffusion/cache -m 'core_model and cuda' --run-level "core_model"
@@ -114,6 +157,7 @@ steps:
 
       - label: "Diffusion · Batching Test"
         cancel_on_build_failing: true
+        source_file_dependencies: diffusion_batching
         timeout_in_minutes: 15
         commands:
           - pytest -sv tests/diffusion/batching -m 'core_model and cuda' --run-level "core_model"
@@ -177,6 +221,7 @@ steps:
 
       - label: "Diffusion · Model Test with L4"
         cancel_on_build_failing: true
+        source_file_dependencies: diffusion_models_l4
         timeout_in_minutes: 15
         automatic_shard: true
         commands:
@@ -196,6 +241,7 @@ steps:
 
       - label: "Diffusion · AR Diffusion & Layers Test"
         cancel_on_build_failing: true
+        source_file_dependencies: [ar_diffusion_kv, diffusion_layers]
         timeout_in_minutes: 15
         commands:
           - export VLLM_OMNI_AR_FA_REQUIRED=1
@@ -208,6 +254,7 @@ steps:
 
       - label: "Tiny Model Tests · Diffusion (base)"
         cancel_on_build_failing: true
+        source_file_dependencies: cuda_diffusion_tiny_model
         timeout_in_minutes: 15
         commands:
           # Workers share one L4; requeue a test once on CUDA OOM instead of lowering -n.
@@ -220,6 +267,7 @@ steps:
     steps:
       - label: "Engine&Model Executor&Work Test · L4"
         cancel_on_build_failing: true
+        source_file_dependencies: engine_model_executor_worker_function
         timeout_in_minutes: 15
         automatic_shard: true
         commands:
@@ -240,6 +288,7 @@ steps:
     steps:
       - label: "Distributed Test · 1GPU"
         cancel_on_build_failing: true
+        source_file_dependencies: distributed_function
         timeout_in_minutes: 15
         automatic_shard: true
         commands:
@@ -248,6 +297,7 @@ steps:
 
       - label: "Distributed Test · 2GPU"
         cancel_on_build_failing: true
+        source_file_dependencies: distributed_function
         timeout_in_minutes: 15
         commands:
           - pytest -sv tests/distributed/ -m 'core_model and cuda and L4 and cards_2' --run-level 'core_model'
@@ -255,6 +305,7 @@ steps:
 
   - label: "Entrypoints Test"
     cancel_on_build_failing: true
+    source_file_dependencies: entrypoints_function
     depends_on: upload-ready-pipeline
     automatic_shard: true
     timeout_in_minutes: 15

@@ -16,12 +16,10 @@ Test pipeline mode (e.g. test-merge.yml, test-nightly.yml, test-weekly.yml):
     prefixes). Filtering applies on **PR label** uploads and on post-merge
     release-line L3 uploads (``main`` or a ``release/vX.Y.Z`` branch). Scheduled
     release-line uploads that pass ``--all`` (NIGHTLY/WEEKLY) or ``--e2e``
-    keep every selected job and still strip
-    the field. A diff limited to the pipeline YAML being uploaded or to paths
-    under ``source_filter_fallback`` keeps every job, even if a job lists a
-    shared path. For mixed diffs, narrow coverage only when a non-fallback file
-    matches a job-key prefix; unrelated files must not reduce fallback coverage.
-    List used shared helpers in job dependencies so mixed diffs retain their consumers.
+    keep full coverage of the selected tests. CUDA Ready routes the CPU
+    sweep by directory and runs only the full CPU sweep on an unmatched diff.
+    Other pipelines keep every job for edits to their own YAML or to paths
+    under source_filter_fallback unless a different path selects a job.
   - Expand uploader-only ``mirror_hardwares`` into ``agents`` (+ optional ``image``
     for NPU) + ``plugins`` + ``retry`` (see ci_mirror_hardwares.yml).
   - ``automatic_shard: true`` is uploader-only. Before planning, the uploader
@@ -796,7 +794,7 @@ def _render_test_pipeline(
         return doc
     if e2e_only:
         steps = _select_e2e_group_steps(steps)
-    changed_files = _apply_source_filter_fallback(
+    steps, changed_files = _select_source_steps(
         steps,
         changed_files,
         pipeline_path=pipeline_path,
@@ -854,16 +852,43 @@ def _source_filter_fallback_reason(
     return None
 
 
-def _apply_source_filter_fallback(
+def _select_cuda_ready_steps(steps: list[Any], changed_files: list[str] | None) -> tuple[list[Any], list[str] | None]:
+    """Use either the full Simple Test sweep or its matching directory jobs."""
+    for index, group in enumerate(steps):
+        if not isinstance(group, dict) or "steps" not in group:
+            continue
+        sweep = next(
+            (
+                job
+                for job in group["steps"]
+                if isinstance(job, dict) and job.get("source_file_dependencies") == "simple_common"
+            ),
+            None,
+        )
+        if sweep is None:
+            continue
+        full_group = {**group, "steps": [sweep]}
+        if changed_files is not None and not _any_source_dependency_match(steps, changed_files):
+            _log("no CUDA Ready source matches; run only Simple Test")
+            return [full_group], None
+        if changed_files is None or _any_source_dependency_match([sweep], changed_files):
+            steps = [*steps[:index], full_group, *steps[index + 1 :]]
+        break
+    return steps, changed_files
+
+
+def _select_source_steps(
     steps: list[Any],
     changed_files: list[str] | None,
     *,
     pipeline_path: Path | None,
     extra_fallback_prefixes: tuple[str, ...] = (),
-) -> list[str] | None:
-    """Keep all jobs for routing-only diffs unless another changed path selects a job."""
+) -> tuple[list[Any], list[str] | None]:
+    """Apply the upload's fallback before expanding hardware and planning shards."""
+    if pipeline_path is not None and pipeline_path.parts[-2:] == ("cuda", "test-ready.yml"):
+        return _select_cuda_ready_steps(steps, changed_files)
     if changed_files is None or pipeline_path is None:
-        return changed_files
+        return steps, changed_files
 
     bypass = _source_filter_fallback_reason(
         changed_files,
@@ -871,7 +896,7 @@ def _apply_source_filter_fallback(
         extra_fallback_prefixes=extra_fallback_prefixes,
     )
     if bypass is None:
-        return changed_files
+        return steps, changed_files
 
     pipeline_rel = _repo_relative_posix(pipeline_path)
     fallback_prefixes = [*_source_filter_fallback_prefixes(), *extra_fallback_prefixes]
@@ -879,10 +904,10 @@ def _apply_source_filter_fallback(
         path for path in changed_files if path != pipeline_rel and not _match_source_file([path], fallback_prefixes)
     ]
     if _any_source_dependency_match(steps, non_fallback_files):
-        return changed_files
+        return steps, changed_files
 
     _log(f"keep all jobs (no non-fallback source_file_dependencies match; bypassed by {bypass})")
-    return None
+    return steps, None
 
 
 def filter_pipeline_by_source_dependencies(
@@ -896,7 +921,7 @@ def filter_pipeline_by_source_dependencies(
     steps = doc.get("steps")
     if not isinstance(steps, list):
         return doc
-    changed_files = _apply_source_filter_fallback(
+    steps, changed_files = _select_source_steps(
         steps,
         changed_files,
         pipeline_path=pipeline_path,
@@ -922,10 +947,8 @@ def _changed_files_for_source_filter(
 
     ``--all`` / ``--e2e`` disable filtering (scheduled NIGHTLY/WEEKLY full
     uploads and weekly E2E sweeps). Post-merge release-line L3 (``main`` or
-    ``release/vX.Y.Z``) and PR-label uploads filter against the commit/PR diff. Pipeline YAML /
-    ``source_filter_fallback`` matches are applied later in
-    ``_render_test_pipeline`` when no non-fallback file matches a job-key prefix.
-    Otherwise, normal filtering uses all changed files, including shared helpers.
+    ``release/vX.Y.Z``) and PR-label uploads filter against the commit/PR diff. The
+    uploader applies pipeline-specific fallbacks after selecting the test tier.
     """
     if force_all or e2e_only:
         return None
