@@ -153,6 +153,27 @@ def test_process_outputs_realigns_packed_logprobs_after_partitioning(monkeypatch
     assert _rows(aligned, 1) == _rows(carrier, 2)
 
 
+def test_repeated_request_keeps_packed_rows_across_flushes(monkeypatch) -> None:
+    rows = []
+
+    def capture(self, engine_core_outputs, *, packed_logprobs, first_output_idx, **kwargs):
+        for idx, output in enumerate(engine_core_outputs, first_output_idx):
+            rows.append((output.request_id, _rows(packed_logprobs, idx)))
+        return OutputProcessorOutput(request_outputs=[], reqs_to_abort=[])
+
+    monkeypatch.setattr(VLLMOutputProcessor, "process_outputs", capture)
+    processor = MultimodalOutputProcessor(tokenizer=None, collect_stats=False)
+    processor.request_states["text"] = _FakeState(detokenizer=object())
+    processor.request_states["mm"] = _FakeState(detokenizer=None)
+    carrier = _packed([0, 1, 3, 4], 6)
+    processor.process_outputs(
+        [_FakeEngineOutput("text"), _FakeEngineOutput("mm"), _FakeEngineOutput("text")],
+        packed_logprobs=carrier,
+        first_output_idx=1,
+    )
+    assert rows == [("text", _rows(carrier, 1)), ("text", _rows(carrier, 3))]
+
+
 def test_align_packed_logprobs_pads_mixed_width_legacy_rows() -> None:
     carrier = _packed([0, 1, 1], 1)
     wide = LogprobsLists(
