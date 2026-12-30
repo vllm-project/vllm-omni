@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Regression tests for MiniCPM-o 4.5 chat reference audio transport."""
+"""Regression tests for MiniCPM-o chat reference audio transport."""
 
 from __future__ import annotations
 
@@ -215,6 +215,18 @@ async def test_reference_audio_accepts_request_extra_mappings(
     assert isinstance(preserved_reference, tuple)
     np.testing.assert_array_equal(preserved_reference[0], reference_waveform)
     assert preserved_reference[1] == 16000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arch", ["MiniCPMO45OmniForConditionalGeneration", "MiniCPMO55OmniForConditionalGeneration"])
+async def test_invalid_reference_audio_reports_the_shared_requirement(
+    serving_chat: OmniOpenAIServingChat, arch: str
+) -> None:
+    serving_chat.engine_client = _EngineClientStub([_stage_config(arch)])
+    prompt: TokensPrompt = {"type": "tokens", "prompt_token_ids": [1]}
+    request = _chat_request("ref.wav").model_copy(update={"ref_audio": 123})
+    with pytest.raises(ValueError, match="^MiniCPM-o chat ref_audio must be a URI string$"):
+        await serving_chat._attach_minicpmo45_reference_audio(prompt, request)
 
 
 @pytest.mark.asyncio

@@ -35,26 +35,38 @@ downsampling. The tokenizer and processor must support duplex sessions.
 
 | Component | Requirement |
 | --- | --- |
-| vLLM | A build providing `MiniCPMO5_5` in `vllm.model_executor.models.minicpmo5_5` |
+| vLLM | 0.36.0 with this vLLM-Omni checkout, or a build with native `MiniCPMO5_5` support |
 | vLLM-Omni | A checkout containing both profiles above, with the CUDA runtime installed |
 | Speech only | Causal StepAudio2 from `minicpmo-utils[tts]>=2.0.2`, a working WAV decoder and `assets/token2wav_causal_vocoder` under the checkpoint |
 
-The stock vLLM 0.35.0 build lacks this model. Until a compatible release
-is available, use a build containing [vLLM PR #76852](https://github.com/vllm-project/vllm/pull/76852).
-The default CUDA image alone is insufficient. Check both installed versions
-and run this import check in the serving environment before allocating devices.
+On vLLM 0.36.0, import `vllm_omni` first to register the MiniCPM-o 5.5
+compatibility patch. Builds that already provide the model use their native
+implementation. Run this check before allocating devices.
 
 ```bash
 python -m pip show vllm vllm-omni
-python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
+python -c "import vllm_omni; from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 ```
 
 ## Hardware and qualification
 
-Both profiles target two 80 GB NVIDIA H100 GPUs on one host. The speech
-profile sets `gpu_memory_utilization` to 0.67 for each Thinker rank,
-0.15 for the Talker and 0.18 for the vocoder. When running multiple
-instances, assign each instance a separate pair of visible GPUs.
+On two 80 GB NVIDIA H100 GPUs, use one of the TP2 launch commands below.
+Both profiles shard the Thinker across the two GPUs and enable multimodal
+profiling with a 98,304-token context. Without either selector the
+[default deployment](../../docs/serving/realtime_duplex_api.md#minicpm-o-55)
+places the full BF16 Thinker on GPU 0 and skips multimodal profiling.
+Its memory headroom on an 80 GB H100 has not been verified.
+
+The TP2 speech profile sets `gpu_memory_utilization` to 0.67 for each
+Thinker rank, 0.15 for the Talker and 0.18 for the vocoder. The Talker's
+explicit 4 GiB KV cache takes precedence over automatic cache sizing.
+The Talker uses CUDA graphs for decode while the Thinker and FP32 vocoder
+run in eager mode. When running multiple instances, assign each instance
+a separate pair of visible GPUs.
+
+The current TP2 speech profile has not been verified on two 80 GB H100s.
+The earlier run predates Talker ngram decoding, CUDA decode graphs, the
+4 GiB KV cache and the 13-frame opening block.
 
 On two 80 GB H100s, the speech profile at `133588dc5` completed five
 two-turn audio sessions with the bundled voice. In each of two batches
@@ -74,9 +86,9 @@ export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$HOME/.cache/flas
 ```
 
 ```bash
-vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
-    --stage-init-timeout 1800 --init-timeout 1800 \
-    --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=thinker \
+    vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --stage-init-timeout 1800 --init-timeout 1800
 ```
 
 For speech, verify that StepAudio2 imports and the reference WAV decodes

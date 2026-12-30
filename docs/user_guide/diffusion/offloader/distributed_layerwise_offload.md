@@ -114,7 +114,7 @@ omni = Omni(
 | `diffusion_offload_config.mode` | `module` or `layer` granularity | required |
 | `diffusion_offload_config.components` | Non-empty list containing `dit`, `text_encoder`, or both | required |
 | `layer_options.NAME.weight_transfer` | `rank-local` or `allgather` | `rank-local` |
-| `layer_options.dit.resident_layers` | Leading main-DiT blocks kept on device; requires `rank-local` and model-declared resident paths | `0` |
+| `layer_options.dit.resident_layers` | Number of resident main-DiT blocks, leading by default, requires `rank-local` and model-declared resident paths | `0` |
 | `diffusion_offload_config.pin_memory` | Pin streamed host memory for faster H2D copies | `true` |
 | `--data-parallel-size N` | DP ranks; DP is the DLO group when greater than one, otherwise SP is used | `1` |
 | `--host-weight-runtime-mode {disabled,preferred,required}` | HWR policy: no interaction, populate on a miss, or require an exact hit | `disabled` |
@@ -141,6 +141,32 @@ encoder-TP layout.
 
 `resident_layers` remains a DiT-only setting and currently requires the DiT
 transfer to be `rank-local`.
+
+## MAGI-2
+
+The [eight-B300 serving recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving)
+keeps the transformer resident on the GPUs and leaves DLO disabled.
+For the rank-local weight lifecycle and transfer constraints, see the
+[DLO design](../../../design/feature/offloader/distributed_layerwise_offload.md#immutable-whole-blocks).
+
+For deployments that use rank-local DLO, keep each worker's expert
+weights separate. The following MAGI-2 settings default to off or zero.
+
+- `magi2_dlo_retain_resident` keeps immutable DiT backing across requests.
+  Reserve space for it during the next text and VAE stages. It requires
+  a positive resident count and is incompatible with sleep.
+- `magi2_dlo_striped` spreads streamed blocks across the 40 layers.
+  Enable retention first. Counts 2 through 38 preserve at least two
+  streamed layers.
+- `magi2_dlo_cache_gib` limits extra pinned RAM **per worker** for
+  prepacked streamed blocks. It requires a rank-local TP1 checkpoint
+  mmap and pinned host memory. Budget this cache across all
+  workers in addition to checkpoint pages and ordinary host buffers.
+
+Keep the native BF16 model with its original FP32 tensors. Disable
+weight transfer, LoRA and quantization. Disable DLO before replacing
+weights. Keep enough free device memory for the largest input, and
+start from zero residency if the memory budget is unknown.
 
 ## MiniMax-H3-Image exact AdaLN staging
 
