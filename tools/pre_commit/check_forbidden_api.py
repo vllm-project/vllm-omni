@@ -4,6 +4,7 @@
 import ast
 import sys
 from collections.abc import Collection, Iterator
+from itertools import pairwise
 
 import regex as re
 from git_baseline import check_new_findings
@@ -18,7 +19,6 @@ _ATTENTION_LAYER = "vllm_omni/diffusion/attention/layer.py"
 _CONNECTOR_ROOT = "vllm_omni/distributed/omni_connectors/"
 _CONNECTOR_CALLERS = {
     _CONNECTOR_ROOT + "kv_transfer_manager.py",
-    _CONNECTOR_ROOT + "transfer_adapter/chunk_transfer_adapter.py",
 }
 _CONNECTOR_CLASSES = {
     "SharedMemoryConnector",
@@ -29,6 +29,7 @@ _CONNECTOR_CLASSES = {
     "YuanrongConnector",
 }
 _ARCHITECTURE_PATHS = {_ATTENTION_LAYER, *_SHARED_CONFIG_READERS, *_CONNECTOR_CALLERS}
+_GC_PAUSES = {"pause_gc_during_capture", "freeze_gc_for_cudagraph_capture"}
 
 # Match `torch.cuda.xxx` device/memory/seed helpers that have portable Omni
 # platform equivalents. CUDAGraph / is_available / stream capture are not in
@@ -112,38 +113,68 @@ def scan_file(path: str) -> int:
     return 0
 
 
-def _unguarded_graph_captures(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
-    """Yield captures that leave automatic GC running.
+def _walk_inline(node: ast.AST) -> Iterator[ast.AST]:
+    """Walk ``node`` without entering functions, which can run after the block that defines them."""
+    yield node
+    if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+        for child in ast.iter_child_nodes(node):
+            yield from _walk_inline(child)
 
-    They share one fingerprint, so the baseline is a count per file: existing
+
+def _unguarded_graph_captures(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
+    """Yield captures that automatic GC can run during.
+
+    A capture passes when it both begins and ends inside one GC pause: either a
+    ``with`` item, or ``x.capture_begin()`` followed directly by a ``try`` whose
+    ``finally`` starts with ``x.capture_end()``.
+
+    ``with <anything>.graph(...)`` counts too, so an alias of the graph API is
+    seen and a plain ``self.graph(x)`` call is not. NPU captures are left out,
+    because ``guarded_graph_capture`` does not support them yet.
+
+    Captures share one fingerprint, so the baseline is a count per file: existing
     calls can be edited or moved within the file, but not added to.
     """
     tree = ast.parse(source, filename=path)
-    guarded: set[ast.AST] = set()
+    contexts: set[ast.AST] = set()
+    ended: set[ast.AST] = set()
+    paused: set[ast.AST] = set()
     for node in ast.walk(tree):
-        if not isinstance(node, ast.With):
-            continue
-        for index, item in enumerate(node.items):
-            match item.context_expr:
-                case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if name == "pause_gc_during_capture":
-                    for covered in (*node.items[index + 1 :], *node.body):
-                        guarded.update(ast.walk(covered))
+        if isinstance(node, ast.With):
+            for index, item in enumerate(node.items):
+                contexts.add(item.context_expr)
+                match item.context_expr:
+                    case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if name in _GC_PAUSES:
+                        for covered in (*node.items[index + 1 :], *node.body):
+                            paused.update(_walk_inline(covered))
+        for _, block in ast.iter_fields(node):
+            for pair in pairwise(block) if isinstance(block, list) else ():
+                match pair:
+                    case (
+                        ast.Expr(ast.Call(func=ast.Attribute(value=begun, attr="capture_begin")) as begin),
+                        ast.Try(finalbody=[ast.Expr(ast.Call(func=ast.Attribute(value=done, attr="capture_end"))), *_]),
+                    ) if ast.dump(begun) == ast.dump(done):
+                        ended.add(begin)
 
     for node in ast.walk(tree):
         match node:
+            case ast.Call(func=ast.Attribute(value=ast.Attribute(attr="npu") | ast.Name(id="npu"), attr="graph")):
+                continue
             case ast.Call(func=ast.Attribute(value=ast.Attribute(attr="cuda" | "xpu"), attr="graph")):
+                pass
+            case ast.Call(func=ast.Attribute(attr="graph")) if node in contexts:
                 pass
             case ast.Call(func=ast.Attribute(attr="capture_begin")):
                 pass
             case _:
                 continue
-        if node in guarded:
+        if node in paused and node in contexts | ended:
             continue
         yield (
             node.lineno,
             "unguarded graph capture",
-            "Use current_omni_platform.guarded_graph_capture(graph, ...), or capture inside "
-            "`with pause_gc_during_capture():`, to keep automatic GC out of the capture.",
+            "Use current_omni_platform.guarded_graph_capture(graph, ...), or begin and end the capture inside "
+            "one `with pause_gc_during_capture():`, to keep automatic GC out of it.",
         )
 
 
@@ -232,8 +263,7 @@ def main():
         returncode |= scan_file(path)
     returncode |= check_shared_models(cuda_paths, _shared_model_findings)
     returncode |= check_new_findings(
-        (path for path in paths if path.startswith("vllm_omni/") and not path.startswith(tuple(ALLOWED_PREFIXES))),
-        _unguarded_graph_captures,
+        (path for path in paths if path.startswith("vllm_omni/")), _unguarded_graph_captures
     )
     return returncode | check_new_findings(
         (path for path in paths if path in _ARCHITECTURE_PATHS), _architecture_findings

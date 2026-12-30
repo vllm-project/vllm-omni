@@ -143,6 +143,7 @@ def test_capture_graph_shares_the_global_pool_thread_locally(restore_gc, monkeyp
     monkeypatch.setattr(torch.cuda, "graph", capture)
     monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: "shared pool")
     monkeypatch.setattr(OmniPlatform, "is_cuda_alike", lambda self: True)
+    gc.enable()
 
     assert OmniPlatform().capture_graph(lambda: ran.append(True)) == "graph"
 
@@ -150,6 +151,7 @@ def test_capture_graph_shares_the_global_pool_thread_locally(restore_gc, monkeyp
     assert args == ("graph",)
     assert options["pool"] == "shared pool"
     assert options["capture_error_mode"] == "thread_local"
+    assert capture.gc_enabled == [False, False]
     assert ran == [True]
 
 

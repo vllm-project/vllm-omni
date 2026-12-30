@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -14,14 +15,19 @@ from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_omni.model_executor.models.minicpmo_4_5.config import MINICPMO_NATIVE_ROPE_CONTEXT
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    MINICPMO_NATIVE_ROPE_CONTEXT,
+    resolve_prefill_graph_startup,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     MINICPMO_TALKER_FRAMES_MAX,
     talker_kstep_frames,
 )
+from vllm_omni.platforms.npu import is_a5
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -36,6 +42,12 @@ _RETIRED_PREFILL_DECODE_OPTIONS = {
     "minicpmo_talker_compact_decode",
     "minicpmo_talker_fused_decode",
 }
+
+
+def _supports_talker_fused_frame(config: VllmConfig) -> bool:
+    """Return True when the Talker can capture TND attention with ``pse_shift``."""
+    # Ascend 950 FIA rejects pse_shift with the TND layout (EZ0037); keep per-frame replay there.
+    return is_minicpmo_talker(config) and not is_a5()
 
 
 def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) -> bool:
@@ -229,7 +241,60 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         finally:
             self._omni_kstep_dummy_profile = was_profile
 
+    def capture_model(self, *, profile_only: bool = False) -> int:
+        from vllm_omni.platforms.npu.worker.prefill_graph import THINKER_PREFILL_LENGTHS
+
+        max_length = THINKER_PREFILL_LENGTHS[-1]
+        config = self.vllm_config
+        startup = resolve_prefill_graph_startup(config.additional_config or {}, self.model_config.model_stage)
+        result = super().capture_model(profile_only=profile_only)
+        if (
+            not startup
+            or profile_only
+            or self.model_config.model_stage != "llm"
+            or self.model_config.session_mode != "turn"
+            or self.model_config.enforce_eager
+            or not config.cache_config.enable_prefix_caching
+            or self.lora_config is not None
+            or config.parallel_config.world_size != 1
+            or config.parallel_config.data_parallel_size != 1
+            or config.speculative_config is None
+            or config.speculative_config.method != "ngram"
+            or config.speculative_config.num_speculative_tokens != 15
+            or self.max_num_tokens < max_length
+            or self._visual_a16_prefill
+            or self._minicpmo_rope_model() is not None
+            or getattr(self, "_exact_prefill_graphs", None) is not None
+        ):
+            return result
+
+        import torch
+
+        with torch.inference_mode():
+            torch.npu.synchronize()
+            start = time.perf_counter()
+            free = torch.npu.mem_get_info()[0]
+            self._capture_thinker_prefills = True
+            try:
+                self._dummy_run(max_length, skip_eplb=True)
+            finally:
+                self._capture_thinker_prefills = False
+            torch.npu.synchronize()
+            delta = free - torch.npu.mem_get_info()[0]
+            logger.info(
+                "Thinker prefill: %d shapes qualified in %.3f s, free memory delta %.1f MiB",
+                len(getattr(self, "_exact_prefill_passed", ())),
+                time.perf_counter() - start,
+                delta / 2**20,
+            )
+        return result + max(delta, 0)
+
     def _call_model(self, model_inputs, *, input_batch, batch_desc):
+        if getattr(self, "_capture_thinker_prefills", False) and input_batch.is_dummy:
+            from vllm_omni.platforms.npu.worker.prefill_graph import capture_thinker_prefills
+
+            self._capture_thinker_prefills = False
+            capture_thinker_prefills(self)
         if (
             self._visual_a16_prefill
             and input_batch.has_prefill
@@ -370,7 +435,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             hidden, _aux = self._split_fullgraph_output(replayed)
             return hidden
 
-        if static_replay and is_minicpmo_talker(self.vllm_config):
+        if static_replay and _supports_talker_fused_frame(self.vllm_config):
             if input_batch.num_reqs == 1:
                 from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import run_fused_step
 
@@ -414,9 +479,15 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             self._kstep_ran_last = False
             return None
         if not uniform or len(infos) != len(spans):
-            if not uniform and getattr(self, "_omni_kstep_dummy_profile", False):
-                # Memory profiling distributes its token budget across dummy
-                # requests. Uneven spans still need a full-sized forward.
+            # RC0 warms speculative and single-token rows together. Only
+            # synthetic batches can safely run a plain forward on uneven spans.
+            req_ids = getattr(input_batch, "req_ids", ())
+            warmup = (
+                bool(req_ids)
+                and len(req_ids) == len(spans) == len(infos)
+                and all(is_warmup_request(rid) for rid in req_ids)
+            )
+            if not uniform and (getattr(self, "_omni_kstep_dummy_profile", False) or warmup):
                 self._kstep_ran_last = False
                 return None
             # Plain forward would sample one frame per span and desync codec and scheduler rows.
@@ -458,7 +529,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         # The frame loop uses hooks on the inner Talker.
         codec_model = getattr(self.model, "talker", self.model)
         frame_forward = None
-        if using_full_graph and is_minicpmo_talker(self.vllm_config):
+        if using_full_graph and _supports_talker_fused_frame(self.vllm_config):
             from vllm_omni.platforms.npu.models.minicpmo_talker_batched_decode import prepare
 
             frame_forward = prepare(self, codec_model, model_inputs, input_batch, width)

@@ -51,15 +51,21 @@ class BlockStack:
     blocks: tuple[nn.Module, ...]
     attrs: tuple[str, ...] = ()
     resident_head: int = 0
+    streamed_indices: tuple[int, ...] | None = None
 
     @property
     def resident(self) -> tuple[nn.Module, ...]:
-        """Leading blocks that stay on the device instead of streaming."""
+        """Blocks that stay on the device, normally a leading prefix."""
+        if self.streamed_indices is not None:
+            streamed = set(self.streamed_indices)
+            return tuple(block for i, block in enumerate(self.blocks) if i not in streamed)
         return self.blocks[: self.resident_head]
 
     @property
     def streaming(self) -> tuple[nn.Module, ...]:
-        """Blocks a hook ring transfers on demand."""
+        """Blocks a hook ring transfers on demand, in original execution order."""
+        if self.streamed_indices is not None:
+            return tuple(self.blocks[i] for i in self.streamed_indices)
         return self.blocks[self.resident_head :]
 
 
@@ -107,6 +113,7 @@ class ResolvedOffloadPlan:
     # the strategy that honors it.
     skip_reason: str | None = None
     immutable_modules: tuple[nn.Module, ...] = ()
+    mmap_cache_bytes: int = 0
 
     @property
     def components(self) -> tuple[ResolvedComponent, ...]:
@@ -333,6 +340,28 @@ def _resolve_dit_stacks(
         and path in declaration.resident_dit_paths
     ):
         resident_head = min(config.dlo_resident_layers, len(blocks))
+
+    if declaration is not None and path in declaration.streamed_dit_indices:
+        indices = declaration.streamed_dit_indices[path]
+        if (
+            config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            or config.uses_allgather(DIT_COMPONENT)
+            or not config.pin_cpu_memory
+            or not declaration.retain_resident_storage
+            or path not in declaration.immutable_component_paths
+            or resident_head <= 0
+        ):
+            raise ValueError(f"Explicit streamed indices for {path!r} need pinned immutable rank-local DLO residency")
+        if (
+            not isinstance(indices, tuple)
+            or len(indices) < 2
+            or len(indices) + resident_head != len(blocks)
+            or any(type(i) is not int or not 0 <= i < len(blocks) for i in indices)
+            or tuple(sorted(set(indices))) != indices
+            or len({id(block) for block in blocks}) != len(blocks)
+        ):
+            raise ValueError(f"Invalid streamed block indices for {path!r}: {indices}")
+        return (BlockStack(blocks=tuple(blocks), attrs=tuple(attrs), streamed_indices=indices),)
 
     if len(blocks) - resident_head == 1:
         if explicit and distributed:
@@ -570,9 +599,35 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
             if any(id(child) in block_ids for child in root.modules()):
                 raise ValueError("A whole block cannot be independently managed")
     inventory = OffloadTensorInventory.resolve(pipeline, independent)
+    if declaration is not None and declaration.streamed_dit_indices:
+        owners = {dit.path for dit in dits if any(stack.streamed_indices is not None for stack in dit.stacks)}
+        if set(declaration.streamed_dit_indices) != owners:
+            raise ValueError("Explicit streamed block indices must target selected DiT stacks")
+    if declaration is not None and declaration.mmap_cache_bytes:
+        streamed = {dit.path for dit in dits if any(stack.streaming for stack in dit.stacks)}
+        if (
+            not streamed
+            or not streamed.issubset(declaration.immutable_component_paths)
+            or config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            or config.uses_allgather(DIT_COMPONENT)
+            or not config.pin_cpu_memory
+            or config.use_hsdp
+        ):
+            raise ValueError("DiT checkpoint cache requires pinned immutable rank-local streamed blocks")
     retain = declaration is not None and declaration.retain_resident_storage
-    if retain and (not independent or config.dlo_resident_layers <= 0):
-        raise ValueError("Retained cores need CPU staging and positive residency")
+    if retain and config.dlo_resident_layers <= 0:
+        raise ValueError("Retained cores need positive residency")
+    if retain and not independent:
+        paths = {dit.path for dit in dits if any(stack.resident for stack in dit.stacks)}
+        if (
+            not paths
+            or declaration is None
+            or not paths.issubset(declaration.immutable_component_paths)
+            or config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            or config.uses_allgather(DIT_COMPONENT)
+            or config.use_hsdp
+        ):
+            raise ValueError("Retained blocks require immutable rank-local DiT weights")
     pack_bf16 = declaration is not None and declaration.pack_rank_local_bf16
     if pack_bf16 and (
         config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
@@ -596,6 +651,7 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
         tensor_inventory=inventory,
         retain_resident_storage=retain,
         pack_rank_local_bf16=pack_bf16,
+        mmap_cache_bytes=declaration.mmap_cache_bytes if declaration is not None else 0,
         skip_reason=(
             "No DiT/transformer modules found for selected DiT layerwise offload"
             if config.strategy is OffloadStrategy.LAYER_WISE and dit_selected and not dits

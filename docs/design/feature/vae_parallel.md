@@ -10,6 +10,7 @@ We use **Qwen-Image** as the reference implementation for decode parallel, and *
 - [Overview](#overview)
 - [Step-by-Step Implementation (Decode)](#step-by-step-implementation-decode)
 - [Encode Parallel Implementation](#encode-parallel-implementation)
+- [Automatic image tile batching](#automatic-image-tile-batching)
 - [Testing](#testing)
 - [Reference Implementations](#reference-implementations)
 - [Summary](#summary)
@@ -440,6 +441,111 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 | Patchify | Applied in merge (unpatchify) | Handled by parent `_encode()` before `tiled_encode()` |
 | Temporal chunking | Frame-by-frame | Chunk-based (e.g., 1 + 4n frames) |
 
+## Automatic image tile batching
+
+Tiling alone keeps native execution and skips runner preparation. This also
+applies when tile parallelism enables tiling implicitly. With `--vae-use-tiling`,
+the following options work independently on supported image VAEs.
+
+- `--vae-tile-auto-batch` groups compatible tiles for eager execution.
+- `--vae-tile-graph` alone replays one tile at a time (K=1).
+- Set both flags to request graph replay for automatically sized batches.
+
+If the backend lacks graph support, graph-only requests keep native tiling.
+With both flags enabled, batching continues in eager mode.
+
+With auto batching, the Worker selects a batch size per compatible group within its memory budget.
+Batching can increase peak memory and latency. Measure both on your workload
+before enabling it. VAEs without batching support keep native tiling.
+
+For a VAE using `DistributedVaeMixin`, enable `supports_tile_batch_decode` or
+`supports_tile_batch_encode` only for independent, stateless image tiles with
+resident weights. The default layout is `[B, C, 1, H, W]`. Set
+`tile_input_ndim = 4` for `[B, C, H, W]`. Both keep their layout through replay.
+
+Call `execute_tiled_decode(z, native)` or `execute_tiled_encode(x, native)`
+from the tiled path. Pass the original bound method as `native` for local
+fallback. The mixin reuses `tile_split`, `tile_exec`, `tile_merge` and their
+`encode_tile_*` counterparts. Native dispatch uses the model's single-tile callback. Every prepared batch,
+including a single tile or tail, enters the runner through `exec_many`. Override `decode_tile_batch` or
+`encode_tile_batch` for extra steps such as a post-quantization convolution.
+Override `tile_batch_input` to normalize image views or return `None` to
+preserve native processing for ineligible requests.
+
+The Worker builds calibration inputs lazily. Decode derives the spatial factor
+from `ffactor_spatial` or one downsampling per transition in `block_out_channels`.
+For other compression rules, supply
+`build_tile_example(operation, h, w, *, device, dtype)` returning one tensor
+for the standard split and rank assignment. The profile supplies height and width
+in pixels. Override `tile_input_dtype` for nonstandard input types.
+
+Hunyuan prepares decode before conditioning-image encode under a shared budget.
+Its encoder restores the expanded temporal view after packing.
+Temporal sequences, posterior sampling, blending and collectives stay outside
+the graph. Models with mutable caches must qualify their own adapter.
+
+After loading weights, the Worker drains submissions and asynchronous copies.
+The default budget reserves 1 GiB for the pipeline and includes 1 GiB of peak
+headroom per operation. Preparation uses a 1024 x 1024 image unless both
+`diffusion_kv_profile_height` and `diffusion_kv_profile_width` are supplied.
+Each rank uses the same assignment as serving. Auto screens candidates using
+a singleton measurement before probing full and tail batches. If a full-batch
+probe runs out of memory, the runner releases temporary tensors, synchronizes,
+and clears unused accelerator cache before trying half the size. It then searches
+upward for the largest feasible batch. Tail costs can vary with the remainder,
+so a budget rejection alone does not rule out larger batches. Earlier groups
+keep their limits while later groups have space reserved for K=1.
+This is a conservative capacity estimate for prepared examples, not a latency
+search or a hard bound on larger requests. Capture costs are checked again
+and the larger estimate is charged before preparing another operation.
+
+The local planner groups tensors by shape, strides, dtype and device. It packs
+one batch at a time and preserves real edge shapes and original batch extents.
+All forwards use the caller stream. Only full batches create graphs, including
+groups whose full size is one. A measured tail reuses a matching full-batch
+graph or runs eagerly. The budget reserves room for the largest eager tail
+alongside resident graphs. Each graph owns one static input and output.
+The runner copies outputs before reuse. Before packing, the runner
+checks all local group counts and batch extents against the prepared profile.
+A profile miss routes the entire local request through single-tile eager execution
+without graph replay, profiling or capture.
+Weight changes invalidate prepared resources. Until preparation runs again,
+replay is disabled. Failed preparation can fall back to native tiling only after
+successful cleanup. If cleanup fails, the affected operation rejects tiled
+inference, including native fallback. Distributed ranks report this failure
+before gathering tiles. A weight update cannot start during sleep or wake-up
+and only releases the gate it acquired. Errors during inference propagate to the caller.
+
+If no runner survives preparation, successful cleanup removes the tile runtime
+so native inference skips the submission gate. During sleep, all ranks share
+local results or errors in one collective. Rank zero sums the freed bytes
+only if every rank succeeds. Wake also waits for every rank to report its
+outcome. If one rank fails, rank zero returns an error so the frontend
+keeps the pending tags for retry. During level-two sleep, the allocator
+can discard weights before it raises. If any rank enters the allocator,
+the error acknowledgement flags possible weight loss and the frontend
+blocks ordinary wake-up. If all ranks fail before that point, ordinary
+wake-up remains available. An explicit retained-weights result is sent
+only after the rank gather succeeds. If that gather fails, the
+acknowledgement omits the discard flag and the frontend treats the
+outcome as unknown. Cancelling the caller leaves the level-two
+sleep RPC running. The frontend rejects ordinary wake-up until every
+stage confirms it retained its weights. Missing replies and transport
+errors keep wake-up blocked. Each sleep or pause advances the admission
+epoch. If a newer transition starts while a wake RPC is pending, the old
+wake raises before clearing tags or waking another stage. A wake that
+has already finished its RPCs cannot reopen admission during a later pause.
+
+When a worker wakes in stages, tile preparation waits for both the weights
+and any sleeping paged KV cache. A weight commit between wakes also waits
+for the remaining pool. The worker measures free memory after restoration,
+so the tile budget excludes memory needed to remap KV pages. Level-two
+sleep requires a successful weight commit before preparation can resume.
+
+A broadcast wake can include weight tags from another stage. If the DiT
+worker has no sleeping pools, it drains outstanding work and acknowledges
+the wake without invalidating its prepared encode and decode runners.
+
 ## Testing
 
 Verify numerical consistency between:
@@ -479,10 +585,33 @@ Complete examples in the codebase:
 
 | Model | Path | Decode Parallel | Encode Parallel | Spatial-Shard Decode |
 | ------- | ------ | ----------------- | ----------------- | -------------------- |
+| **MAGI-2** | `vllm_omni/diffusion/models/magi2/{vae_parallel,turbo_vae}.py` | ✅ (owner merges temporal Turbo tiles and repeats the last frame only at 25 fps) | ✅ (Wan visual inputs) | ❌ |
 | **Z-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl.py` | ✅ | ❌ | ❌ |
 | **Wan2.2** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_wan.py` | ✅ | ✅ | ✅ |
 | **Qwen-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_qwenimage.py` | ✅ | ❌ | ✅ (Ming-Image validated) |
 | **FLUX.2-dev** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_flux2.py` | ✅ | ✅ | ❌ |
+
+### MAGI-2 reference encoding
+
+`magi2_reference_parallel_size` (RP) distributes media slots within one
+request. Each owner leads a group of `magi2_vae_encoder_parallel_size`
+(VE) adjacent ranks. Both values default to one and are independent of
+`vae_patch_parallel_size`, which controls Turbo decode. Require VE to divide
+TP × SP, RP × VE to fit within it, and one request replica.
+
+The group leader prepares the visual input. Wan encoding uses overlapping
+spatial strips for stills and overlapping causal chunks for video. Crop
+the duplicated prefix activations and merge before global attention. The
+world-wide VAE executor cannot schedule different inputs independently
+inside multiple VE subgroups, so the model uses a subgroup exchange with
+the same split, execute and merge boundaries. A local preprocessing failure
+is agreed within its group before the pixel collective. All workers agree
+on encoding errors before exchanging the resulting tensors.
+
+The prompt retains the original group order. Keep the first frame separate,
+rebuild per-modality lists in slot order, and propagate audio parent indices
+independently of which worker encoded each clip. Non-output workers release
+unused Wan and waveform decoder weights before device staging.
 
 ---
 

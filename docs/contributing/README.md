@@ -112,12 +112,17 @@ through `OmniConnectorFactory` in shared KV and chunk paths, and use
 
 The API hook also rejects new `torch.cuda.graph(...)`, `torch.xpu.graph(...)`
 and `capture_begin(...)` calls under `vllm_omni/` that leave automatic garbage
-collection running, outside the platform adapters. Capture through
-`current_omni_platform.guarded_graph_capture(graph, ...)`, which takes the same
-`pool`, `stream` and `capture_error_mode` options. Code that needs
-`capture_begin` directly can call it inside `with pause_gc_during_capture():`.
-Existing calls are counted per file against the Git baseline. The check matches
-these spellings only, so captures through an alias of the graph API are not seen.
+collection running, and any `with <alias>.graph(...)`. NPU captures are left
+out. Capture through `current_omni_platform.guarded_graph_capture(graph, ...)`,
+which takes the same `pool`, `stream` and `capture_error_mode` options. Platform
+adapters and code that needs `capture_begin` directly can capture inside
+`with pause_gc_during_capture():` or vLLM's `freeze_gc_for_cudagraph_capture()`.
+Keep the whole capture inside the pause. The hook checks each function
+separately. If a helper performs the capture, put the pause inside that
+helper, even if its caller already pauses GC. For manual capture, follow
+`graph.capture_begin(...)` directly with a `try` whose `finally` starts
+with `graph.capture_end()`.
+Existing calls are counted per file against the Git baseline.
 
 The API hook also flags direct writes to the caller's `hf_config` in the
 shared pipeline resolver and its config factory entry points. Make a local
@@ -311,7 +316,7 @@ If your coding agent discovers repository skills automatically, ask it to use th
 | Diagnose or optimize diffusion performance | [`diffusion-perf-opt`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/diffusion-perf-opt/SKILL.md) |
 | Upgrade an NPU model runner | [`vllm-omni-npu-model-runner-upgrade`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/vllm-omni-npu-upgrade/SKILL.md) |
 | Add a regression test, choose L1-L4 coverage, or wire Buildkite | [`vllm-omni-test`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/vllm-omni-test/SKILL.md) |
-| Self-check a branch before opening a pull request | [`precheck-pr`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) |
+| Self-check a branch before opening a PR or asking for review | [`precheck-pr`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) |
 | Perform a maintainer or reviewer review of an existing pull request or local branch | [`review-pr`](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/review-pr/SKILL.md) |
 
 Use the following workflow when collaborating with a coding agent:
@@ -416,6 +421,15 @@ The skill offers two modes:
 - **Full (~10 min):** thorough maintainer-grade review — dead code scan, copy-paste detection, import hygiene
 
 The precheck covers five PR types: Bug Fix, Performance, New Model, Diffusion Model, and General. Each type has a tailored checklist that validates evidence quality (repro steps, A/B benchmarks, registry entries, etc.). See the [precheck-pr skill](https://github.com/vllm-project/vllm-omni/blob/main/.claude/skills/precheck-pr/SKILL.md) for the full checklist.
+
+Before asking a maintainer to review your work, try this prompt in your checkout.
+
+```text
+Use precheck-pr to check whether my branch is ready for review.
+What should I fix or verify first? What needs a maintainer's decision?
+If this PR has prior feedback, check what the current revision addresses.
+Draft a short English self-review for me to verify. Keep it local.
+```
 
 ### Local Test
 

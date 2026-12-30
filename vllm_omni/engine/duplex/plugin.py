@@ -195,12 +195,34 @@ class PcmAppendBuffer(ABC):
         allow_emit: bool,
     ) -> PcmAppendReservation | None: ...
 
+    def discard_item_tail(self, byte_count: int) -> int:
+        """Drop unsubmitted PCM from a cancelled item without touching earlier audio or active reservations."""
+        return 0
+
+    def prepare_retry(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
+        """Reserve one complete rolled-back native frame before replaying another packet."""
+        return None
+
+    def can_commit_observation(self) -> bool:
+        """Whether a non-speech commit may consume the pending input."""
+        return True
+
+    def prepare_observation(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation:
+        """Reserve an independent camera turn. Most buffers have a single pending turn."""
+        return self.prepare_commit(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
+
     def prepare_commit_prefix(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
         """Reserve one non-terminal unit that must precede a turn commit.
 
         Models with a single terminal payload need no prefix. The runner submits
         each prefix in wire order before reserving and acknowledging the commit.
         """
+        return None
+
+    def retained_audio_prefix(
+        self, retained: dict[str, object], terminal: dict[str, object], *, has_prefixes: bool
+    ) -> dict[str, object] | None:
+        """Return a separate prefix if merging PCM would lose model-specific unit boundaries."""
         return None
 
     def retains_separate_vision_units(self) -> bool:
@@ -325,10 +347,6 @@ class DefaultDuplexModelSessionState(DuplexModelSessionState):
     silence_deadline_monotonic: float | None = None
     # Listen-only units peeled off a commit that had to wait for the active
     # response. Promotion submits these before the retained terminal payload.
-    # Parallel to the payloads: bytes still charged against the session until
-    # that prefix is submitted or the retained turn is discarded. A moved
-    # retained payload contributes 0 here; its charge stays on
-    # ``committed_audio_reserved_bytes``.
     commit_prefix_payloads: list[dict[str, object]] = field(default_factory=list)
     commit_prefix_reserved_bytes: list[int] = field(default_factory=list)
 
@@ -394,6 +412,7 @@ class DuplexDataPlaneContext:
     modalities: tuple[str, ...] = ()
     # Producer turn captured at interception, when available (Stage0).
     model_turn_id: int | None = None
+    projects_intermediate: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,6 +625,7 @@ class DuplexModelPlugin(ABC):
     #: Sample rate of that unit: the runner submits it through ``plan_append``
     #: exactly like client audio, so it must be a unit the model accepts.
     silence_continuation_sample_rate_hz: int = 16000
+    auto_response_max_continuation_units: int | None = None
     data_plane: DuplexDataPlane
     _pipeline_config: PipelineConfig | None = None
 
@@ -663,6 +683,12 @@ class DuplexModelPlugin(ABC):
         """Select the entry stage for one append before reserving its request."""
         return 0
 
+    def split_committed_audio(
+        self, payload: dict[str, object], runtime_config: Mapping[str, object]
+    ) -> tuple[Sequence[dict[str, object]], dict[str, object]]:
+        """Split buffered audio into decode prefixes and a terminal unit, in wire order."""
+        return (), payload
+
     def split_transcription_input(self, payload: object) -> tuple[object, dict[str, object] | None]:
         """Separate the next ASR-only input from a batched response input.
 
@@ -694,6 +720,28 @@ class DuplexModelPlugin(ABC):
         cancellation. This hook is used only for automatic resumable sessions.
         """
         return None
+
+    def buffers_native_tool_input(self, config: DuplexSessionConfig) -> bool:
+        """Opt into ordered audio replay around a native tool's completed reply."""
+        del config
+        return False
+
+    def native_tool_input_mode(
+        self, request_id: str | None, runtime_config: Mapping[str, object], *, pending_calls: bool
+    ) -> str:
+        """Input-clock policy: input, call JSON, wait for result, or drain reply."""
+        del request_id, runtime_config, pending_calls
+        return "input"
+
+    def native_tool_input_step_finished(self, metadata: Mapping[str, object]) -> bool:
+        """Whether this Stage-0 output acknowledges an eligible native frame."""
+        del metadata
+        return False
+
+    def native_tool_input_injection_units(self, runtime_config: Mapping[str, object]) -> int:
+        """Cumulative accepted result frames, independent of queue retirement."""
+        del runtime_config
+        return 0
 
     def fast_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
         """Whether this decoded Stage-0 frame opens a back-to-back stretch.
