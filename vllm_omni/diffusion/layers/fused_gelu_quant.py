@@ -43,6 +43,7 @@ def _xpu_fused_gelu_mxfp8_available() -> bool:
 
 
 _FUSED_GELU_MXFP8 = _xpu_fused_gelu_mxfp8_available()
+_GELU_DEVICE = "xpu"
 
 
 def fused_gelu_quant(
@@ -58,6 +59,7 @@ def fused_gelu_quant(
     """
     if (
         not _FUSED_GELU_MXFP8
+        or x.device.type != _GELU_DEVICE
         or get_input_quant_key is None
         or get_input_quant_key(next_linear) != kMxfp8Dynamic
         or x.dtype not in (torch.bfloat16, torch.float16)

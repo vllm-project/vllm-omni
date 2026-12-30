@@ -46,3 +46,29 @@ def make_real_mxfp8_linear(kind: str, weight: torch.Tensor):
         raise ValueError(kind)
     method.process_weights_after_loading(layer)
     return layer, method
+
+
+def ref_mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reference dynamic MXFP8 (per-32 e8m0 scale + e4m3fn data) in PyTorch."""
+    rows, hidden = x.shape
+    blocks = x.float().view(rows, hidden // 32, 32)
+    finfo = torch.finfo(torch.float8_e4m3fn)
+    raw_scale = (blocks.abs().amax(dim=-1) / finfo.max).clamp(min=1.0 / (448.0 * 512.0))
+    scale_f32 = torch.pow(2.0, torch.ceil(torch.log2(raw_scale)))
+    q = (blocks / scale_f32.unsqueeze(-1)).clamp(finfo.min, finfo.max).to(torch.float16)
+    return q.to(torch.float8_e4m3fn).view(rows, hidden), scale_f32.to(torch.float8_e8m0fnu)
+
+
+def ref_add_layer_norm_quant(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference ``fused_add_layer_norm_quant``: updates ``x`` in place and returns ``(q, scale, x)``."""
+    x.copy_((x + y * gate).to(x.dtype))
+    normed = torch.nn.functional.layer_norm(x.float(), (x.shape[-1],), weight.float(), bias.float(), eps).to(x.dtype)
+    q, scale = ref_mxfp8_quantize(normed)
+    return q, scale, x

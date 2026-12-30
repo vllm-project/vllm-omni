@@ -10,6 +10,8 @@ does it in one kernel (deepklox ``fused_add_layer_norm_quant``) and hands the
 linear a ``QuantizedActivation``.
 """
 
+from collections.abc import Callable
+
 import torch
 from vllm.logger import init_logger
 
@@ -32,79 +34,170 @@ _MX_GROUP = 32
 _K_ALIGN = 128  # the deepklox kernel's row-width requirement
 
 
-def _deepklox_kernel():
+@torch.library.custom_op("vllm_omni::fused_add_layer_norm_mxfp8", mutates_args=("x",))
+def _fused_add_layer_norm_mxfp8(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert _KERNEL is not None
+    hidden = x.shape[-1]
+    q, s, _ = _KERNEL(x.view(-1, hidden), y.reshape(-1, hidden), gate, weight, bias, eps)
+    return q, s
+
+
+@_fused_add_layer_norm_mxfp8.register_fake
+def _(x, y, gate, weight, bias, eps):
+    rows = x.numel() // x.shape[-1]
+    return (
+        x.new_empty((rows, x.shape[-1]), dtype=torch.float8_e4m3fn),
+        x.new_empty((rows, x.shape[-1] // _MX_GROUP), dtype=torch.float8_e8m0fnu),
+    )
+
+
+@torch.library.custom_op("vllm_omni::fused_add_layer_norm_mxfp8_2seg", mutates_args=("x",))
+def _fused_add_layer_norm_mxfp8_2seg(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    seg: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run ``_KERNEL`` per non-empty ``[0, seg)`` / ``[seg, rows)`` slice with row 0 / 1 modulation."""
+    assert _KERNEL is not None
+    hidden = x.shape[-1]
+    x2 = x.view(-1, hidden)
+    y2 = y.reshape(-1, hidden)
+    rows = x2.shape[0]
+    qs, ss = [], []
+    for i, (lo, hi) in enumerate(((0, seg), (seg, rows))):
+        if hi > lo:
+            q, s, _ = _KERNEL(x2[lo:hi], y2[lo:hi], gate[i], weight[i], bias[i], eps)
+            qs.append(q)
+            ss.append(s)
+    if len(qs) == 1:
+        return qs[0], ss[0]
+    return torch.cat(qs), torch.cat(ss)
+
+
+@_fused_add_layer_norm_mxfp8_2seg.register_fake
+def _(x, y, gate, weight, bias, seg, eps):
+    rows = x.numel() // x.shape[-1]
+    return (
+        x.new_empty((rows, x.shape[-1]), dtype=torch.float8_e4m3fn),
+        x.new_empty((rows, x.shape[-1] // _MX_GROUP), dtype=torch.float8_e8m0fnu),
+    )
+
+
+def _probe_outputs_ok(
+    x: torch.Tensor,
+    ref_x: torch.Tensor,
+    q: torch.Tensor,
+    s: torch.Tensor,
+    ref_out: torch.Tensor,
+) -> bool:
+    rows, hidden = ref_out.shape
+    if (
+        q.shape != (rows, hidden)
+        or q.dtype != torch.float8_e4m3fn
+        or not q.is_contiguous()
+        or s.shape != (rows, hidden // _MX_GROUP)
+        or s.dtype != torch.float8_e8m0fnu
+        or not s.is_contiguous()
+        or not torch.allclose(x.float(), ref_x.float(), atol=1 / 16, rtol=1 / 64)
+    ):
+        logger.warning("Disabling fused_add_layer_norm_quant: kernel output or in-place residual contract mismatch")
+        return False
+    deq = (q.float().view(rows, -1, _MX_GROUP) * s.to(torch.float32).unsqueeze(-1)).view(rows, hidden)
+    if not torch.allclose(deq, ref_out, atol=0.5, rtol=0.125):
+        logger.warning("Disabling fused_add_layer_norm_quant: quantized activation mismatch")
+        return False
+    return True
+
+
+def _probe_add_ln_kernel(
+    kernel: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    device: torch.device | str,
+) -> bool:
+    """Verify the in-place residual, row-major MXFP8 scale, and two-segment contract of ``kernel``."""
+    global _KERNEL
+    prev = _KERNEL
+    _KERNEL = kernel
+    try:
+        with torch.no_grad():
+            half = _K_ALIGN // 2
+            y_row = torch.cat(
+                (
+                    torch.full((half,), -1.0, dtype=torch.bfloat16, device=device),
+                    torch.ones(half, dtype=torch.bfloat16, device=device),
+                )
+            )
+            x1 = torch.ones((1, 2, _K_ALIGN), dtype=torch.bfloat16, device=device)
+            y1 = torch.stack((torch.zeros_like(y_row), y_row)).unsqueeze(0).contiguous()
+            g1 = torch.full((_K_ALIGN,), 2.0, dtype=torch.bfloat16, device=device)
+            w1 = torch.full((_K_ALIGN,), 4.0, dtype=torch.bfloat16, device=device)
+            b1 = torch.ones(_K_ALIGN, dtype=torch.bfloat16, device=device)
+            q1, s1 = torch.ops.vllm_omni.fused_add_layer_norm_mxfp8(x1, y1, g1, w1, b1, 1e-6)
+            ref_x1 = (1.0 + y1 * g1).to(torch.bfloat16)
+            ref_o1 = torch.nn.functional.layer_norm(ref_x1.float(), (_K_ALIGN,), w1.float(), b1.float(), 1e-6).view(
+                2, _K_ALIGN
+            )
+            if not _probe_outputs_ok(x1, ref_x1, q1, s1, ref_o1):
+                return False
+
+            x2 = torch.ones((1, 3, _K_ALIGN), dtype=torch.bfloat16, device=device)
+            y2 = y_row.expand(1, 3, _K_ALIGN).contiguous()
+            g2 = torch.tensor([[2.0], [4.0]], dtype=torch.bfloat16, device=device).expand(2, _K_ALIGN).contiguous()
+            w2 = torch.tensor([[1.0], [8.0]], dtype=torch.bfloat16, device=device).expand(2, _K_ALIGN).contiguous()
+            b2 = torch.tensor([[0.0], [4.0]], dtype=torch.bfloat16, device=device).expand(2, _K_ALIGN).contiguous()
+            q2, s2 = torch.ops.vllm_omni.fused_add_layer_norm_mxfp8_2seg(x2, y2, g2, w2, b2, 1, 1e-6)
+            row_idx = torch.tensor([0, 1, 1], device=device)
+            ref_x2 = (1.0 + y2 * g2[row_idx].unsqueeze(0)).to(torch.bfloat16)
+            norm2 = torch.nn.functional.layer_norm(ref_x2.float(), (_K_ALIGN,), None, None, 1e-6)
+            ref_o2 = (norm2 * w2[row_idx].float().unsqueeze(0) + b2[row_idx].float().unsqueeze(0)).view(3, _K_ALIGN)
+            return _probe_outputs_ok(x2, ref_x2, q2, s2, ref_o2)
+    except (RuntimeError, TypeError, ValueError, IndexError) as exc:
+        logger.warning("Disabling fused_add_layer_norm_quant after probe failure: %s", exc)
+        return False
+    finally:
+        _KERNEL = prev
+
+
+def _deepklox_kernel() -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None:
     if not current_omni_platform.is_xpu():
         return None
     try:
-        import deepklox._C as _DK  # noqa: F401
+        import deepklox._C as _DK
     except ImportError:
         return None
-    return getattr(_DK, "fused_add_layer_norm_quant", None)
+    fn = getattr(_DK, "fused_add_layer_norm_quant", None)
+    if fn is None or not torch.xpu.is_available():
+        return None
+    return fn
 
 
 _KERNEL = _deepklox_kernel()
 _FUSED_ADD_LN_MXFP8 = _KERNEL is not None
+_ADD_LN_PROBED = False
+_PROBE_DEVICE = "xpu" if current_omni_platform.is_xpu() else "cpu"
 
-if _FUSED_ADD_LN_MXFP8:
-    # The mutated argument is the caller's tensor itself, not a 2-D view of it:
-    # inductor's auto-functionalization of a mutated view fails to decompose
-    # under dynamic shapes (the regional compile of the DiT blocks).
-    @torch.library.custom_op("vllm_omni::fused_add_layer_norm_mxfp8", mutates_args=("x",), device_types="xpu")
-    def _fused_add_layer_norm_mxfp8(
-        x: torch.Tensor,
-        y: torch.Tensor,
-        gate: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor,
-        eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = x.shape[-1]
-        q, s, _ = _KERNEL(x.view(-1, hidden), y.reshape(-1, hidden), gate, weight, bias, eps)
-        return q, s
 
-    @_fused_add_layer_norm_mxfp8.register_fake
-    def _(x, y, gate, weight, bias, eps):
-        rows = x.numel() // x.shape[-1]
-        return (
-            x.new_empty((rows, x.shape[-1]), dtype=torch.float8_e4m3fn),
-            x.new_empty((rows, x.shape[-1] // _MX_GROUP), dtype=torch.float8_e8m0fnu),
-        )
-
-    # Two token segments with their own gate / weight / bias rows ([2, hidden] each): rows
-    # [0, seg) take row 0, rows [seg, end) row 1 (Wan S2V modulates its noisy tokens and its
-    # reference / motion tokens separately). One kernel call per non-empty segment on its
-    # contiguous row range of the caller's tensor, outputs concatenated in row order.
-    @torch.library.custom_op("vllm_omni::fused_add_layer_norm_mxfp8_2seg", mutates_args=("x",), device_types="xpu")
-    def _fused_add_layer_norm_mxfp8_2seg(
-        x: torch.Tensor,
-        y: torch.Tensor,
-        gate: torch.Tensor,
-        weight: torch.Tensor,
-        bias: torch.Tensor,
-        seg: int,
-        eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = x.shape[-1]
-        x2 = x.view(-1, hidden)
-        y2 = y.reshape(-1, hidden)
-        rows = x2.shape[0]
-        qs, ss = [], []
-        for i, (lo, hi) in enumerate(((0, seg), (seg, rows))):
-            if hi > lo:
-                q, s, _ = _KERNEL(x2[lo:hi], y2[lo:hi], gate[i], weight[i], bias[i], eps)
-                qs.append(q)
-                ss.append(s)
-        if len(qs) == 1:
-            return qs[0], ss[0]
-        return torch.cat(qs), torch.cat(ss)
-
-    @_fused_add_layer_norm_mxfp8_2seg.register_fake
-    def _(x, y, gate, weight, bias, seg, eps):
-        rows = x.numel() // x.shape[-1]
-        return (
-            x.new_empty((rows, x.shape[-1]), dtype=torch.float8_e4m3fn),
-            x.new_empty((rows, x.shape[-1] // _MX_GROUP), dtype=torch.float8_e8m0fnu),
-        )
+def _ensure_add_ln_mxfp8() -> bool:
+    global _FUSED_ADD_LN_MXFP8, _ADD_LN_PROBED
+    if not _FUSED_ADD_LN_MXFP8 or _KERNEL is None:
+        return False
+    if not _ADD_LN_PROBED:
+        if torch.compiler.is_compiling():
+            return False
+        _ADD_LN_PROBED = True
+        if not _probe_add_ln_kernel(_KERNEL, _PROBE_DEVICE):
+            _FUSED_ADD_LN_MXFP8 = False
+    return _FUSED_ADD_LN_MXFP8
 
 
 def _as_row_vector(t: torch.Tensor | None, hidden: int, like: torch.Tensor, fill: float) -> torch.Tensor | None:
@@ -121,7 +214,9 @@ def _as_row_vector(t: torch.Tensor | None, hidden: int, like: torch.Tensor, fill
 
 def has_fused_add_layernorm_consumer(next_linear: torch.nn.Module) -> bool:
     """Whether the fused add + LayerNorm + MXFP8 kernel is installed and ``next_linear`` takes MXFP8 input."""
-    return _FUSED_ADD_LN_MXFP8 and get_input_quant_key is not None and get_input_quant_key(next_linear) == kMxfp8Dynamic
+    return (
+        get_input_quant_key is not None and get_input_quant_key(next_linear) == kMxfp8Dynamic and _ensure_add_ln_mxfp8()
+    )
 
 
 def can_fuse_add_layernorm_quant(
@@ -136,6 +231,7 @@ def can_fuse_add_layernorm_quant(
     """
     if (
         not has_fused_add_layernorm_consumer(next_linear)
+        or x.device.type != _PROBE_DEVICE
         or x.dtype not in (torch.bfloat16, torch.float16)
         or x.dim() < 2
         or x.shape[-1] % _K_ALIGN != 0
@@ -285,6 +381,7 @@ def can_fuse_layernorm_quant(
     """Whether ``fused_layernorm_quant`` will take the kernel path."""
     if (
         not _LN_MXFP8
+        or x.device.type != "xpu"
         or get_input_quant_key is None
         or get_input_quant_key(next_linear) != kMxfp8Dynamic
         or x.dtype not in (torch.bfloat16, torch.float16)

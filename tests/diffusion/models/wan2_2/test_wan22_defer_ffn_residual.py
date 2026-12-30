@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 import vllm_omni.diffusion.models.wan2_2.wan2_2_transformer as wan
+from vllm_omni.diffusion.layers.norm import LayerNorm
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -21,7 +22,7 @@ def _model(num_blocks: int = 2) -> wan.WanTransformer3DModel:
         block = object.__new__(wan.WanTransformerBlock)
         nn.Module.__init__(block)
         block.attn1 = SimpleNamespace(to_gate_compress=None, to_qkv=nn.Linear(4, 12))
-        block.norm2 = nn.LayerNorm(4)
+        block.norm2 = LayerNorm(4)
         blocks.append(block)
     model.blocks = nn.ModuleList(blocks)
     model.start_layer, model.end_layer = 0, num_blocks
@@ -43,13 +44,12 @@ def test_original_block_path_without_fused_consumer(monkeypatch, forward_context
 
 def test_deferral_with_fused_consumer(monkeypatch, forward_context):
     monkeypatch.setattr(wan, "has_fused_add_layernorm_consumer", lambda linear: True)
-    assert _model()._defer_ffn_residual()
+    model = _model()
+    assert isinstance(model.blocks[0].norm2, nn.LayerNorm)
+    assert model._defer_ffn_residual()
 
 
-def test_no_fused_consumer_on_this_build_unless_xpu_kernel_present():
+def test_bf16_linear_is_not_a_fused_consumer():
     from vllm_omni.diffusion.layers import fused_add_norm_quant
 
-    if fused_add_norm_quant._FUSED_ADD_LN_MXFP8:
-        pytest.skip("fused add + LayerNorm + MXFP8 kernel installed")
-    # A plain BF16 linear never takes the fused path, so the original block path runs.
     assert not fused_add_norm_quant.has_fused_add_layernorm_consumer(torch.nn.Linear(128, 128))

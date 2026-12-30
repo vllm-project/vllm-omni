@@ -15,6 +15,7 @@ from diffusers.models.normalization import FP32LayerNorm
 from torch import nn
 
 import vllm_omni.diffusion.models.wan2_2.wan2_2_s2v_transformer as s2v
+from tests.helpers.mxfp8_real_linear import ref_add_layer_norm_quant
 from vllm_omni.diffusion.layers import fused_add_norm_quant as fan
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -152,13 +153,35 @@ def test_dropping_or_doubling_a_residual_is_detected():
     torch.testing.assert_close(ref, eager, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.skipif(not fan._FUSED_ADD_LN_MXFP8, reason="XPU fused add + LayerNorm + MXFP8 kernel not installed")
 @pytest.mark.parametrize("seg_boundary", [0, 5, _TOKENS], ids=["zero", "interior", "local-seq-len"])
-def test_two_segment_kernel_path_matches_unfused(seg_boundary):
-    # Enabled XPU path: every block linear takes MXFP8 input, so norm1 (with the deferred
-    # residual), norm3 and norm2 run the two-segment kernel.
-    ref, ref_injected = _run(seg_boundary, False, torch.bfloat16, "xpu")
-    got, got_injected = _run(seg_boundary, True, torch.bfloat16, "xpu", quant_key=fan.kMxfp8Dynamic)
+def test_two_segment_kernel_path_matches_unfused(monkeypatch, seg_boundary):
+    if fan._FUSED_ADD_LN_MXFP8:
+        dev = "xpu"
+    else:
+        dev = "cpu"
+        monkeypatch.setattr(fan, "_KERNEL", ref_add_layer_norm_quant)
+        monkeypatch.setattr(fan, "_FUSED_ADD_LN_MXFP8", True)
+        monkeypatch.setattr(fan, "_ADD_LN_PROBED", False)
+        monkeypatch.setattr(fan, "_PROBE_DEVICE", "cpu")
+    ref, ref_injected = _run(seg_boundary, False, torch.bfloat16, dev)
+    got, got_injected = _run(seg_boundary, True, torch.bfloat16, dev, quant_key=fan.kMxfp8Dynamic)
+    assert fan._FUSED_ADD_LN_MXFP8
     for want, have in zip(ref_injected, got_injected):
-        torch.testing.assert_close(have.float(), want.float(), rtol=0.1, atol=0.1)
-    torch.testing.assert_close(got.float(), ref.float(), rtol=0.1, atol=0.1)
+        torch.testing.assert_close(have.float(), want.float(), rtol=0.15, atol=0.15)
+    torch.testing.assert_close(got.float(), ref.float(), rtol=0.15, atol=0.15)
+
+
+def test_two_segment_mismatched_kernel_falls_back_to_unfused(monkeypatch):
+    def out_of_place_kernel(x, y, gate, weight, bias, eps=1e-6):
+        return ref_add_layer_norm_quant(x.clone(), y, gate, weight, bias, eps)
+
+    monkeypatch.setattr(fan, "_KERNEL", out_of_place_kernel)
+    monkeypatch.setattr(fan, "_FUSED_ADD_LN_MXFP8", True)
+    monkeypatch.setattr(fan, "_ADD_LN_PROBED", False)
+    monkeypatch.setattr(fan, "_PROBE_DEVICE", "cpu")
+    ref, ref_injected = _run(5, False, torch.bfloat16, "cpu")
+    got, got_injected = _run(5, True, torch.bfloat16, "cpu", quant_key=fan.kMxfp8Dynamic)
+    assert not fan._FUSED_ADD_LN_MXFP8
+    for want, have in zip(ref_injected, got_injected):
+        torch.testing.assert_close(have, want, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)

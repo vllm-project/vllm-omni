@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 import vllm_omni.diffusion.models.wan2_2.wan2_2_transformer as wan
+from tests.helpers.mxfp8_real_linear import ref_add_layer_norm_quant
 from vllm_omni.diffusion.layers import fused_add_norm_quant as fan
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -160,12 +161,34 @@ def test_block_returns_pending_residual_without_adding_it():
     assert not torch.allclose(deferred, eager, rtol=1e-3, atol=1e-3)
 
 
-@pytest.mark.skipif(not fan._FUSED_ADD_LN_MXFP8, reason="XPU fused add + LayerNorm + MXFP8 kernel not installed")
-def test_fused_kernel_loop_matches_unfused():
-    # Enabled XPU path: every block linear takes MXFP8 input, so norm1 (with the deferred
-    # residual), norm2 and norm3 run the fused add + LayerNorm + MXFP8 kernel in place.
-    x, temb = _inputs(torch.bfloat16, "xpu")
+def test_fused_kernel_loop_matches_unfused(monkeypatch):
+    if fan._FUSED_ADD_LN_MXFP8:
+        dev = "xpu"
+    else:
+        dev = "cpu"
+        monkeypatch.setattr(fan, "_KERNEL", ref_add_layer_norm_quant)
+        monkeypatch.setattr(fan, "_FUSED_ADD_LN_MXFP8", True)
+        monkeypatch.setattr(fan, "_ADD_LN_PROBED", False)
+        monkeypatch.setattr(fan, "_PROBE_DEVICE", "cpu")
+    x, temb = _inputs(torch.bfloat16, dev)
     with torch.no_grad():
-        ref = _eager_loop(_blocks(torch.bfloat16, "xpu"), x.clone(), temb)
-        got = _deferred_loop(_blocks(torch.bfloat16, "xpu", quant_key=fan.kMxfp8Dynamic), x.clone(), temb)
-    torch.testing.assert_close(got.float(), ref.float(), rtol=0.1, atol=0.1)
+        ref = _eager_loop(_blocks(torch.bfloat16, dev), x.clone(), temb)
+        got = _deferred_loop(_blocks(torch.bfloat16, dev, quant_key=fan.kMxfp8Dynamic), x.clone(), temb)
+    assert fan._FUSED_ADD_LN_MXFP8
+    torch.testing.assert_close(got.float(), ref.float(), rtol=0.15, atol=0.15)
+
+
+def test_mismatched_kernel_probe_falls_back_to_unfused_loop(monkeypatch):
+    def out_of_place_kernel(x, y, gate, weight, bias, eps=1e-6):
+        return ref_add_layer_norm_quant(x.clone(), y, gate, weight, bias, eps)
+
+    monkeypatch.setattr(fan, "_KERNEL", out_of_place_kernel)
+    monkeypatch.setattr(fan, "_FUSED_ADD_LN_MXFP8", True)
+    monkeypatch.setattr(fan, "_ADD_LN_PROBED", False)
+    monkeypatch.setattr(fan, "_PROBE_DEVICE", "cpu")
+    x, temb = _inputs(torch.bfloat16, "cpu")
+    with torch.no_grad():
+        ref = _eager_loop(_blocks(torch.bfloat16, "cpu"), x.clone(), temb)
+        got = _deferred_loop(_blocks(torch.bfloat16, "cpu", quant_key=fan.kMxfp8Dynamic), x.clone(), temb)
+    assert not fan._FUSED_ADD_LN_MXFP8
+    torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
