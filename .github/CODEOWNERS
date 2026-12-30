@@ -38,7 +38,7 @@
 /benchmarks/diffusion/ @Isotr0py @princepride @SamitHuang @wtomin @ZJY0516 @RuixiangMa @xuechendi
 /benchmarks/distributed/ @princepride
 /benchmarks/glm_image/ @princepride @JaredforReal
-/benchmarks/tts/ @linyueqian @ZeldaHuang @princepride @Sy0307 @gcanlin @wuli666
+/benchmarks/tts/ @linyueqian @ZeldaHuang @princepride @Sy0307 @gcanlin
 
 # =====================================================================
 # Module design ownership (docs/design/module/*.md)
@@ -99,7 +99,7 @@
 /vllm_omni/deploy/ @lishunyang12 @alex-jw-brooks
 
 # Quantization — docs/design/module/quantization.md
-/vllm_omni/quantization/ @david6666666 @Isotr0py @lishunyang12 @wuli666
+/vllm_omni/quantization/ @david6666666 @Isotr0py @lishunyang12
 
 # Observability — docs/design/module/observability.md
 /vllm_omni/metrics/ @lishunyang12 @vraiti
@@ -129,7 +129,7 @@
 /vllm_omni/diffusion/cache/ @Isotr0py @princepride @SamitHuang
 
 # Diffusion quantization — docs/design/module/quantization.md
-/vllm_omni/diffusion/quantization/ @david6666666 @Isotr0py @lishunyang12 @wuli666
+/vllm_omni/diffusion/quantization/ @david6666666 @Isotr0py @lishunyang12
 
 # Diffusion profiling — docs/design/module/profiling.md
 /vllm_omni/diffusion/profiler/ @gcanlin
@@ -142,7 +142,7 @@
 
 # Diffusion model integration (pipelines, registration, checkpoint loading)
 # — docs/design/module/diffusion/diffusion_model_integration.md
-/vllm_omni/diffusion/models/ @fhfuih @Bounty-hunter @wtomin @timzsu @wtz2333 @wuli666
+/vllm_omni/diffusion/models/ @fhfuih @Bounty-hunter @wtomin @timzsu @wtz2333
 /vllm_omni/diffusion/model_loader/ @fhfuih @Bounty-hunter @wtomin @RuixiangMa
 /vllm_omni/diffusion/lora/ @fhfuih @Bounty-hunter @wtomin @RuixiangMa @timzsu
 
