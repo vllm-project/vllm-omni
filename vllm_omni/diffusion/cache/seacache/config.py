@@ -18,6 +18,7 @@ class SeaCacheConfig:
     residual_order: int = 1
     max_consecutive_cached: int = 2
     power_exp: float = 3.0
+    offload_history: bool = False
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.threshold) or self.threshold < 0:
@@ -34,3 +35,5 @@ class SeaCacheConfig:
             )
         if not math.isfinite(self.power_exp) or self.power_exp <= 0:
             raise ValueError(f"power_exp must be finite and positive, got {self.power_exp}")
+        if not isinstance(self.offload_history, bool):
+            raise ValueError(f"offload_history must be a boolean, got {self.offload_history!r}")
