@@ -435,6 +435,10 @@ def test_minicpmo_5_5_deploy_npu_platform_overrides(monkeypatch, mode):
     assert deploy.platforms is not None and "npu" in deploy.platforms
     resolved = _apply_platform_overrides(deploy, platform="npu")
     assert resolved.cuda_mps is False
+    assert resolved.stages[0].skip_mm_profiling is True
+    talker_hf = resolved.stages[1].engine_extras["hf_overrides"]
+    assert talker_hf["rope_parameters"]["rope_type"] == "default"
+    assert talker_hf["text_config"]["rope_parameters"]["mrope_section"] is None
     if mode == "turn":
         extra = resolved.connectors["connector_of_shared_memory"]["extra"]
         assert extra["cfm_npu_float16"] is True
@@ -447,7 +451,12 @@ def test_minicpmo_5_5_deploy_npu_platform_overrides(monkeypatch, mode):
         assert resolved.stages[2].engine_extras["additional_config"]["code2wav_enable_npu_graph"] is True
     else:
         assert resolved.stages[0].engine_extras["additional_config"]["minicpmo_duplex_max_prefill_admissions"] == 8
-        assert resolved.stages[2].num_replicas == 3
+        assert resolved.stages[0].engine_extras["hf_overrides"]["duplex_audio_encoder_pinned_h2d"] is True
+        assert talker_hf["duplex_talker_backbone_graph"] is False
+        assert resolved.stages[0].engine_extras["kv_cache_memory_bytes"] == 5 * 1024**3
+        assert resolved.stages[2].devices == "1"
+        assert resolved.stages[2].num_replicas == 1
+        assert resolved.stages[2].engine_extras["additional_config"]["tts_flow_steps"] == 10
         assert resolved.stages[2].engine_extras["additional_config"]["code2wav_enable_npu_graph"] is True
         assert resolved.stages[2].engine_extras["additional_config"]["code2wav_max_npu_graphs"] == 192
         assert resolved.stages[2].engine_extras["additional_config"]["tts_warmup_variable_chunks"] is True
