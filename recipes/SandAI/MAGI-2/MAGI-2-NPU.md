@@ -103,7 +103,7 @@ vllm serve "$MODEL_PATH" \
   --stage-init-timeout 7200
 ```
 
-The server reached `/health` HTTP 200 after 118 seconds.
+The server reached `/health` HTTP 200 after 120 seconds.
 
 ### Baseline requests
 
@@ -156,7 +156,7 @@ of the [accuracy samples](../../../tests/e2e/accuracy/magi2/README.md).
 Four-second outputs contain 102 frames, including two encoder tail padding
 frames.
 
-Peak HBM on any single device was 41.9 GB of 64 GB (65%). AICore utilization
+Peak HBM on any single device was 41.9 GB of 64 GB (64%). AICore utilization
 reached 100%, load was balanced across the eight devices, and no OOM occurred.
 Memory and utilization were sampled with `npu-smi` every 2 seconds.
 
