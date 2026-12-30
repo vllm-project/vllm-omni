@@ -7,8 +7,13 @@ import pytest
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = pytest.mark.omni
+_SKIP_ASCEND_CACHE = pytest.mark.skipif(
+    current_omni_platform.is_npu(),
+    reason="Pending openbmb/MiniCPM-o-5_5 checkpoint cache on Ascend A3/A5 CI runners.",
+)
 
 # Keep Talker decoding deterministic so Whisper transcript-similarity assertions
 # in test_streaming_speech do not flake on random codec tails.
@@ -28,6 +33,7 @@ _SERVER = OmniServerParams(
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
+@_SKIP_ASCEND_CACHE
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
 @hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
@@ -45,6 +51,7 @@ def test_text_to_text(omni_server, openai_client) -> None:
 
 
 @pytest.mark.advanced_model
+@_SKIP_ASCEND_CACHE
 @hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
 @hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)

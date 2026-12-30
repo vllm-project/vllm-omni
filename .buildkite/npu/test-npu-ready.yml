@@ -181,6 +181,7 @@ steps:
     steps:
       - label: "Omni · MiniCPM-o 5.5 Perf Test"
         key: ready-minicpmo-5-5-perf-a3
+        skip: "Pending MiniCPM-o-5_5 checkpoint cache on Ascend A3/A5 CI runners"
         cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_5_5_npu_perf, ci_npu, omni_npu_workers]
         timeout_in_minutes: 90
@@ -269,6 +270,7 @@ steps:
 
       - label: "Omni · MiniCPM-o 5.5 Test"
         key: ready-minicpmo-5-5-a3
+        skip: "Pending MiniCPM-o-5_5 checkpoint cache on Ascend A3/A5 CI runners"
         cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_5_5_npu_function, ci_npu, omni_npu_workers]
         depends_on: image-build-a3
@@ -282,6 +284,7 @@ steps:
 
       - label: "Omni · MiniCPM-o 5.5 Online Test (A5)"
         key: ready-minicpmo-5-5-a5
+        skip: "Pending MiniCPM-o-5_5 checkpoint cache on Ascend A3/A5 CI runners"
         cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_5_5_npu_function, ci_npu, omni_npu_workers]
         depends_on: image-build-a5
@@ -299,6 +302,7 @@ steps:
 
       - label: "Omni · MiniCPM-o 5.5 Duplex Test"
         key: ready-minicpmo-5-5-duplex-a3
+        skip: "Pending MiniCPM-o-5_5 checkpoint cache on Ascend A3/A5 CI runners"
         cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_5_5_duplex_npu_function, ci_npu, omni_npu_workers]
         depends_on: image-build-a3
