@@ -32,7 +32,7 @@ class Weights(nn.Module):
     def gated(self, x, gate, up):
         return F.silu(self.linear(x, gate)) * self.linear(x, up)
 
-    def transformer(self, x, prefix, cos, sin, bias, kv, *, decoder=False):
+    def transformer(self, x, prefix, cos, sin, bias, kv, *, decoder=False, capture=None):
         """Pre-norm transformer shared by the Talker and waveform decoder."""
         b, t = x.shape[:2]
         dim, heads, eps = (64, 16, 1e-5) if decoder else (128, 8, 1e-6)
@@ -45,11 +45,16 @@ class Weights(nn.Module):
             q, k = self.norm(q, attn + "q_norm"), self.norm(k, attn + "k_norm")
         q = rotate(q.transpose(1, 2), cos, sin, dim // 2)
         k = rotate(k.transpose(1, 2), cos, sin, dim // 2)
+        if capture is not None:
+            capture.pause(q, k, v)
         k = torch.cat((kv[0], k), 2)
         v = torch.cat((kv[1], v), 2)
         if decoder:
             k, v = k[:, :, -72:], v[:, :, -72:]
-        z = self.linear(self.attention(q, k, v, bias, dim, 16 // heads), attn + "o_proj")
+        z = self.attention(q, k, v, bias, dim, 16 // heads)
+        if capture is not None:
+            capture.resume(z)
+        z = self.linear(z, attn + "o_proj")
         if decoder:
             z = z * self[prefix + ".self_attn_layer_scale.scale"]
         x = x + z
@@ -88,7 +93,7 @@ class TextEmbedding(Weights):
 
 
 class CodecBackbone(Weights):
-    def forward(self, x, bias, cos, sin, *past):
+    def forward(self, x, bias, cos, sin, *past, capture=None):
         # All three position tracks are identical for audio-only text synthesis.
         cos, sin = cos[:, :1], sin[:, :1]
         seq = x.shape[1]
@@ -97,7 +102,7 @@ class CodecBackbone(Weights):
         bias = bias + blocked.to(x.dtype) * -1e4
         cache = []
         for i in range(28):
-            x, k, v = self.transformer(x, f"model.layers.{i}", cos, sin, bias, past[2 * i : 2 * i + 2])
+            x, k, v = self.transformer(x, f"model.layers.{i}", cos, sin, bias, past[2 * i : 2 * i + 2], capture=capture)
             cache.extend((k, v))
         x = self.norm(x, "model.norm")
         return x, self.linear(x, "codec_head"), *cache
@@ -118,7 +123,7 @@ class Temporal(Weights):
         )
         return z.transpose(1, 2).reshape(q.shape[0], q.shape[2], 16 * dim)
 
-    def layer(self, h, idx, code, extra, cos, sin, mask, past):
+    def layer(self, h, idx, code, extra, cos, sin, mask, past, capture=None):
         p = f"mtp.shared.{idx}." if idx < 4 else f"mtp.residual.{idx - 4}."
         e = torch.zeros_like(h) if code is None else F.embedding(code, self[p + "embedding.weight"])
         if extra is not None:
@@ -134,10 +139,14 @@ class Temporal(Weights):
         k = self.norm(k.reshape(b, t, 8, 128), a + "k_norm").transpose(1, 2)
         v = v.reshape(b, t, 8, 128).transpose(1, 2)
         q, k = temporal_rotate(q, cos, sin), temporal_rotate(k, cos, sin)
+        if capture is not None:
+            capture.pause(q, k, v)
         if past:
             k = torch.cat((past[0], k), 2)
             v = torch.cat((past[1], v), 2)
         z = self.attention(q, k, v, mask, 128, 2)
+        if capture is not None:
+            capture.resume(z)
         h = h + self.linear(z * g.sigmoid(), a + "out")
         z = self.norm(h, p + "ffn_norm")
         h = h + self.linear(self.gated(z, p + "gate", p + "up"), p + "down")
@@ -159,6 +168,11 @@ class AcousticDecoder(Temporal):
         self.decoder = decoder
         self.feedback_codebooks = feedback_codebooks
 
+    @staticmethod
+    def visible_mask(pos, previous, valid):
+        visible = (previous <= pos) & valid
+        return torch.cat((visible, torch.ones_like(pos, dtype=torch.bool)), 1)[:, None, None]
+
     def forward(
         self,
         hidden,
@@ -174,11 +188,11 @@ class AcousticDecoder(Temporal):
         cos,
         sin,
         *past,
+        capture=None,
     ):
         h = self.linear(hidden, "mtp.hidden_projection")
         extra = self.linear(detail, "mtp.detail_projection")
-        visible = (previous <= pos) & valid
-        mask = torch.cat((visible, torch.ones_like(pos, dtype=torch.bool)), 1)[:, None, None]
+        mask = self.visible_mask(pos, previous, valid)
         cache = []
         codes = [codec0]
         main = torch.zeros_like(detail)
@@ -193,6 +207,7 @@ class AcousticDecoder(Temporal):
                 sin[:, None],
                 mask,
                 past[2 * i : 2 * i + 2],
+                capture=capture,
             )
             cache.extend((k, v))
             if i >= 4:

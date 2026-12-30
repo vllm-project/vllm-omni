@@ -81,6 +81,7 @@ def test_park_resume_flush_and_isolation():
         _embed_fragment=embed,
         _backbone=backbone,
         acoustic=acoustic,
+        _run=lambda module, *args: module(*args),
     )
     a, b = (SpeechStream(model, "english", "", "test", 43) for _ in range(2))
     a.append("Hello ", False)
@@ -94,3 +95,21 @@ def test_park_resume_flush_and_isolation():
     assert fragments == [("Hello", 0), ("Hi", 0), (" there", 1)]
     assert b.frames == 1 and not b.finished
     assert a.wave[0].data_ptr() != b.wave[0].data_ptr()
+
+
+def test_worker_prefix_lru_and_isolation():
+    from collections import OrderedDict
+
+    def worker():
+        return SimpleNamespace(_prefixes=OrderedDict(), _build_prefix=lambda *key: object())
+
+    first, second = worker(), worker()
+    prefix = SpeechDecoder._prefix(first, " A ", "english", "")
+    assert SpeechDecoder._prefix(first, "a", "english", "") is prefix
+    assert SpeechDecoder._prefix(second, "a", "english", "") is not prefix
+    assert SpeechDecoder._prefix(first, "a", "chinese", "") is not prefix
+    assert SpeechDecoder._prefix(first, "a", "english", "喜悦") is not prefix
+    for i in range(6):
+        SpeechDecoder._prefix(first, str(i), "english", "")
+    assert len(first._prefixes) == 8
+    assert SpeechDecoder._prefix(first, "a", "english", "") is not prefix

@@ -152,3 +152,32 @@ async def test_llada3_live_speech_interrupt():
         await check_session(data + read("response_required") + bytes(size * 12), interrupt=True)
     finally:
         engine.shutdown()
+
+
+@pytest.mark.skipif(not os.getenv("LLADA_LIVE_SPEECH_ROOT"), reason="requires local talker/ checkpoint")
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+def test_llada3_live_talker_graph_replay():
+    """Reuse one pair of graphs across unequal histories and a repeated turn."""
+    from pathlib import Path
+
+    import torch
+
+    from vllm_omni.model_executor.models.llada3_live.speech_decode import SpeechDecoder
+
+    model = SpeechDecoder(Path(os.environ["LLADA_LIVE_SPEECH_ROOT"]) / "talker", torch.device("cuda", 0))
+    cases = [
+        ("chinese", "", ["你好。", "今天怎么样？"]),
+        ("english", "", ["Hello ", "there."]),
+        ("chinese", "喜悦", ["你好！"]),
+    ]
+
+    def audio(case):
+        lang, style, fragments = case
+        return np.stack(list(model.synthesize_stream(fragments, language=lang, instruct=style)))
+
+    expected = [audio(case) for case in cases]
+    model._prefixes.clear()
+    model.capture_graphs = True
+    for i in (0, 1, 2, 0):
+        np.testing.assert_array_equal(audio(cases[i]), expected[i])
+        assert set(model._graphs) == {model.backbone, model.acoustic}

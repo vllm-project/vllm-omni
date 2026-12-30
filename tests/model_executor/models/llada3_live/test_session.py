@@ -433,7 +433,7 @@ async def test_plugin_queued_audio(config, monkeypatch):
         audio = prompt["model_intermediate_buffer"]["llada_audio"]
         actual = expected["model_intermediate_buffer"]["llada_audio"]
         assert actual["prompt_length"] - audio["offset_from_end"] == actual["offset"]
-        assert audio["mel"] == actual["mel"]
+        assert audio["mel"] == np.asarray(actual["mel"], dtype=np.float32).tobytes()
         reference.commit([134, 129])
 
     def emit(ids):
@@ -543,6 +543,7 @@ def test_native_talker_pending_and_interrupt():
 
     stage = LLaDA3LiveTalkerStage(
         vllm_config=SimpleNamespace(
+            additional_config={},
             model_config=SimpleNamespace(model="/test/thinker", hf_config=None),
             device_config=SimpleNamespace(device="cpu"),
         )
@@ -650,3 +651,31 @@ async def test_speech_bridge_interrupt(config, monkeypatch):
     _, unit = submit([136, 68, 138, 69, 139, 129])
     assert unit["text"] == "D" and unit["end"] and unit["epoch"] == 1
     assert pcm(1)[0]["audio_data"] == "audio"
+
+
+def test_duplex_mel_wire_roundtrip(config):
+    from vllm_omni.model_executor.models.llada3_live.session import apply_audio
+
+    session = ThinkerSession(config, Tokenizer())
+    history = []
+    for i in range(11):
+        prompt = session.queued_prompt(np.random.default_rng(i).normal(size=6400))
+        audio = prompt["model_intermediate_buffer"]["llada_audio"]
+        history.append(session.pending.mel)
+        session.accept_queued_prompt()
+        assert isinstance(audio["mel"], bytes)
+        assert audio["mel"] == torch.stack(history[-9:]).numpy().tobytes()
+
+    class Encoder:
+        num_mel_bins = history[0].shape[0]
+
+        def __call__(self, mel):
+            assert torch.equal(mel, torch.stack(history[-9:]))
+            return torch.ones(5, 2)
+
+    embeds = torch.zeros(5, 2)
+    payload = dict(audio, offset=0)
+    assert apply_audio(Encoder(), torch.nn.Identity(), embeds, payload, 0).eq(1).all()
+    for broken in (b"", audio["mel"][:-1], audio["mel"] * 2):
+        with pytest.raises(ValueError, match="mel window|Left8"):
+            apply_audio(Encoder(), torch.nn.Identity(), embeds, dict(payload, mel=broken), 0)

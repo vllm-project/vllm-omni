@@ -4,7 +4,7 @@
 # Adapted for vLLM-Omni from inclusionAI/LLaDA3.0-Live@978590d, hf/llada_live_tts.
 """Incremental 12.5 Hz synthesis owned by the generation worker."""
 
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 
 import torch
@@ -137,6 +137,18 @@ class SpeechDecoder(nn.Module):
         )
         self.to(device)
         self.eval()
+        self._prefixes = OrderedDict()
+        self.capture_graphs = False
+        self._graphs = {}
+
+    def _run(self, module, *args):
+        if not self.capture_graphs or (module is self.backbone and args[0].size(1) != 1):
+            return module(*args)
+        from .speech_graph import SpeechGraph
+
+        if module not in self._graphs:
+            self._graphs[module] = SpeechGraph(module, args, codec=module is self.backbone)
+        return self._graphs[module].replay(module, args)
 
     def _backbone(self, values, cache):
         past = cache[0].size(2)
@@ -146,10 +158,21 @@ class SpeechDecoder(nn.Module):
         angles = torch.cat((angles, angles), -1)
         mask = values.new_zeros((1, 1, length, past + length))
         mask[..., 0] = -1e4  # Leading sentinel stays masked through reindexing.
-        hidden, logits, *updated = self.backbone(values, mask, angles.cos(), angles.sin(), *cache)
+        hidden, logits, *updated = self._run(self.backbone, values, mask, angles.cos(), angles.sin(), *cache)
         return hidden, logits, updated
 
     def _prefix(self, speaker, language, instruct):
+        # Only conditioning goes into this per-worker LRU. Each decode appends
+        # by concatenation and compacts into a fresh slab, never in place.
+        key = (speaker.strip().lower(), language, instruct)
+        if key not in self._prefixes:
+            self._prefixes[key] = self._build_prefix(*key)
+            if len(self._prefixes) > 8:
+                self._prefixes.popitem(last=False)
+        self._prefixes.move_to_end(key)
+        return self._prefixes[key]
+
+    def _build_prefix(self, speaker, language, instruct):
         key = f"header_{speaker.strip().lower()}_{language}"
         if key not in self._buffers:
             raise ValueError("Unknown Talker speaker or language")
@@ -327,7 +350,8 @@ class SpeechStream:
         previous = torch.arange(size, device=hidden.device)[None]
         bias = hidden.new_zeros((1, 1, 1, 72))
         bias[..., : max(0, 71 - self.frames)] = -1e4
-        _, self.feedback, self.detail, wav, *state = self.model.acoustic(
+        _, self.feedback, self.detail, wav, *state = self.model._run(
+            self.model.acoustic,
             hidden,
             code,
             self.detail,

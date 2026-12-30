@@ -30,6 +30,7 @@ class LLaDA3LiveTalkerStage(nn.Module):
         self.config = vllm_config.model_config.hf_config
         self.path = Path(vllm_config.model_config.model).resolve().parent / "talker"
         self.device = vllm_config.device_config.device
+        self._graphs = vllm_config.additional_config.get("llada_cuda_graphs", False)
         self.owner = None
         self.stream = None
         self.pending = False
@@ -39,13 +40,25 @@ class LLaDA3LiveTalkerStage(nn.Module):
         # once and register all submodules on the worker for device lifecycle.
         with set_default_torch_dtype(torch.float32):
             self.model = SpeechDecoder(self.path, self.device)
-            # Exercise prefill, sampling and waveform kernels before accepting
-            # microphone input. Lazy CUDA initialization can otherwise outlast
-            # the first turn and its audio will be discarded as stale.
+        return set(self.state_dict())
+
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self):
+        # As in Qwen3-TTS, wait until the worker restores the normal allocator
+        # after load_weights. Warm both language prefixes before session one.
+        from vllm_omni.platforms import current_omni_platform
+
+        with set_default_torch_dtype(torch.float32):
+            self.model.capture_graphs = self._graphs and self.model.freq.is_cuda and current_omni_platform.is_cuda()
             warmup = self.model.begin("chinese")
             warmup.append("你好。", True)
             warmup.step()
-        return set(self.state_dict())
+            self.model.begin("english")
+
+    def release_auxiliary_graphs(self):
+        self.model.capture_graphs = False
+        self.model._graphs.clear()
+        self.model._prefixes.clear()
 
     def embed_input_ids(self, input_ids, **kwargs):
         return torch.zeros((input_ids.shape[0], 1), device=input_ids.device)

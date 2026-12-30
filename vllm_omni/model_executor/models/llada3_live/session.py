@@ -73,7 +73,7 @@ class ThinkerSession:
                 "llada_audio": {
                     "prefix_length": len(prefix),
                     "offset_from_end": len(chunk.ids) - chunk.offset,
-                    "mel": torch.stack([*self.audio, chunk.mel]).tolist(),
+                    "mel": torch.stack([*self.audio, chunk.mel]).numpy().tobytes(),
                 }
             },
         }
@@ -115,6 +115,14 @@ def apply_audio(encoder, projector, embeds: torch.Tensor, audio: dict, start: in
     lo, hi = max(offset, start), min(offset + STEPS, start + len(embeds))
     if lo >= hi:
         return embeds
+    if isinstance(mel, bytes):
+        # Queued duplex appends carry contiguous float32, oldest chunk first.
+        bins = encoder.num_mel_bins
+        if not isinstance(bins, int) or bins <= 0 or len(mel) % (bins * 40 * 4):
+            raise ValueError("Invalid encoded mel window")
+        if not 1 <= len(mel) // (bins * 40 * 4) <= HISTORY + 1:
+            raise ValueError("Invalid Left8 audio window")
+        mel = torch.frombuffer(bytearray(mel), dtype=torch.float32).reshape(-1, bins, 40)
     if not 1 <= len(mel) <= HISTORY + 1:
         raise ValueError("Invalid Left8 audio window")
     features = encoder(torch.as_tensor(mel, dtype=torch.float32))

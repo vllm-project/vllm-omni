@@ -33,6 +33,7 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
         self._parity = vllm_config.additional_config.get("llada_hf_kernels", False)
+        self._graphs = self._parity and vllm_config.additional_config.get("llada_cuda_graphs", False)
         self._capacity = vllm_config.model_config.max_model_len if self._parity else None
         self._kernels = None
         self._split = None
@@ -53,6 +54,25 @@ class LLaDA3LiveForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
         # Future-only convolutions belong exclusively to bidirectional draft passes.
         ar_weights = ((name, weight) for name, weight in weights if not name.endswith("_conv1d_right.weight"))
         return AutoWeightsLoader(self).load_weights(ar_weights, mapper=self.hf_to_vllm_mapper)
+
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self):
+        if not self._graphs or self.audio_encoder.graphs is not None:
+            return
+        from vllm_omni.platforms import current_omni_platform
+
+        if not current_omni_platform.is_cuda() or not self.audio_encoder.conv1.weight.is_cuda:
+            return
+        from .hf_kernels import ParityKernels
+        from .thinker_graph import AudioGraphs
+
+        self._kernels = ParityKernels(self.language_model, self._capacity)
+        self._kernels.capture()
+        self.audio_encoder.graphs = AudioGraphs(self.audio_encoder)
+
+    def release_auxiliary_graphs(self):
+        self.audio_encoder.graphs = None
+        self._kernels = None
 
     def embed_input_ids(self, input_ids, **kwargs):
         return self.language_model.embed_input_ids(input_ids)

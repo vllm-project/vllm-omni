@@ -5,8 +5,13 @@ pipeline: llada3_live_speech
 async_chunk: false
 stages:
   - stage_id: 0
+    additional_config:
+      llada_hf_kernels: true
+      llada_cuda_graphs: true
     gpu_memory_utilization: 0.58
   - stage_id: 1
+    additional_config:
+      llada_cuda_graphs: true
     devices: "0"
     gpu_memory_utilization: 0.38
     enforce_eager: true

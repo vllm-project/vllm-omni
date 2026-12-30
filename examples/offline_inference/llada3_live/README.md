@@ -94,3 +94,25 @@ Thinker history. This does not rewind audio already played.
 
 Set `LLADA_LIVE_SPEECH_ROOT` to the directory containing both checkpoints
 to run the opt-in `test_llada3_live_speech_interrupt` regression.
+
+### Single-session CUDA acceleration
+
+The speech profile enables model-owned graphs on both stages with
+`additional_config.llada_cuda_graphs`. Keep the engine in eager mode and
+TP at one. To compare eager execution, set this flag to false on both
+stages and retain `llada_hf_kernels: true` on Stage 0.
+
+Stage 0 uses the vLLM BailingMoE V3 model and scheduler cache pages.
+The parity path captures single-token decode and fixed KDA/MoE work in
+the regular audio block. Variable-width MLA stays eager. The audio encoder
+captures each of the nine exact history lengths. Duplex sends contiguous
+FP32 Mel bytes without changing the client PCM protocol.
+
+Stage 1 captures fixed decoder operations between KV appends and attention.
+A worker keeps up to eight read-only speaker, language and style prefixes.
+Generated tokens, sampling state, waveform overlap and per-turn KV belong
+to the active stream. Clear queued playback on interruption even when
+generation has already finished on the server.
+
+Set `LLADA_LIVE_SPEECH_ROOT` and run `test_llada3_live_talker_graph_replay`
+in the same test file to compare eager and graph PCM across turns.

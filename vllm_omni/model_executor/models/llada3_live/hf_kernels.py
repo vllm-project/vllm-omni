@@ -88,6 +88,31 @@ class ParityKernels:
                 self.kda.append(a)
             self.mlp.append(_Experts(layer.mlp) if i else _Dense(layer.mlp))
         self.slots = None
+        self.graphs = {}
+
+    def capture(self):
+        from .thinker_graph import ThinkerGraph
+
+        # Deferred im_end and the 17-token audio header are evaluated separately.
+        self.graphs = {n: ThinkerGraph(self, n) for n in (1, 17)}
+
+    @staticmethod
+    def context(pos, width):
+        theta = 6000000 ** (-torch.arange(0, 64, 2, device=pos.device, dtype=torch.float32) / 64)
+        angle = pos[:, None, None].float() * theta
+        mask = torch.arange(width, device=pos.device)[None, None, :] > pos[:, None, None]
+        return pos, angle.cos(), angle.sin(), mask
+
+    def block(self, x, residual, cache, context, start, stop):
+        for i in range(start, stop):
+            layer = self.layers[i]
+            x, residual = residual_norm(x, residual, layer.input_layernorm.weight)
+            x = self.attention[i](x, cache, "clean", [], context)
+            x, residual = residual_norm(x, residual, layer.post_attention_layernorm.weight)
+            x = self.mlp[i](x)
+        if stop == len(self.layers):
+            x = residual_norm(x, residual, self.norm)[0]
+        return x, residual
 
     def __call__(self, embeds, positions, split):
         ctx = get_forward_context()
@@ -125,18 +150,13 @@ class ParityKernels:
             for i, j in prefill_chunks(hi - lo):
                 x = embeds[lo + i : lo + j].contiguous()
                 pos = positions[lo + i : lo + j].long()
-                theta = 6000000 ** (-torch.arange(0, 64, 2, device=device, dtype=torch.float32) / 64)
-                angle = pos[:, None, None].float() * theta
                 width = self.decode_width if len(embeds) == 1 or (split == 1 and lo == 0) else start + lo + j
-                mask = torch.arange(width, device=device)[None, None, :] > pos[:, None, None]
-                context = (pos, angle.cos(), angle.sin(), mask)
-                residual = None
-                for layer, attention, mlp in zip(self.layers, self.attention, self.mlp, strict=True):
-                    x, residual = residual_norm(x, residual, layer.input_layernorm.weight)
-                    x = attention(x, cache, "clean", [], context)
-                    x, residual = residual_norm(x, residual, layer.post_attention_layernorm.weight)
-                    x = mlp(x)
-                chunks.append(residual_norm(x, residual, self.norm)[0])
+                context = self.context(pos, width)
+                graph = self.graphs.get(len(x))
+                if graph is not None and (len(x) != 1 or width == self.decode_width):
+                    chunks.append(graph.run(self, x, cache, context))
+                else:
+                    chunks.append(self.block(x, None, cache, context, 0, len(self.layers))[0])
         for i, (c, h, idx) in enumerate(pages):
             c.index_copy_(0, idx, cache.conv[i])
             h.index_copy_(0, idx, cache.state[i])

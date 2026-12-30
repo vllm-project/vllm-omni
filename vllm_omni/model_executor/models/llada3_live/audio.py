@@ -60,6 +60,8 @@ class AudioEncoder(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         channels = cfg.downsample_hidden_size
+        self.num_mel_bins = cfg.num_mel_bins
+        self.graphs = None
         self.padded_frames = 2 * cfg.n_window
         self.conv1 = nn.Conv2d(1, channels, 3, stride=2, padding=1)
         self.conv2 = nn.Conv2d(channels, channels, 3, stride=2, padding=1)
@@ -83,6 +85,13 @@ class AudioEncoder(nn.Module):
         return window
 
     def forward(self, mel: torch.Tensor) -> torch.Tensor:
+        if self.graphs is not None:
+            mel = mel.to(self.conv1.weight.device)
+            if self.graphs.can_replay(mel):
+                return self.graphs.run(mel)
+        return self.encode(mel)
+
+    def encode(self, mel):
         # Keep the reference CNN batch shape across window sizes.
         window = torch.cat([self._cnn(item) for item in mel.split(1)])
         for layer in self.layers:
