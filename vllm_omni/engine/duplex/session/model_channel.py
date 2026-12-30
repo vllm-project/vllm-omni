@@ -1725,6 +1725,15 @@ class ModelChannel:
             self._out.emit_error("invalid_function_call", _ARGUMENTS_MUST_BE_JSON)
             return
         blocked_by = self._ctx.tool_calls.blocked_by(name, arguments)
+        validate_overlap = getattr(self._ctx.plugin, "validate_tool_call_overlap", None)
+        if validate_overlap is not None:
+            pending = self._ctx.tool_calls.first_pending_origin()
+            if pending is not None and pending.call_id != blocked_by:
+                try:
+                    validate_overlap(session.runtime_config, pending.arguments, arguments)
+                except DuplexRuntimeConfigError as exc:
+                    self._out.emit_error(exc.code, str(exc))
+                    return
         if blocked_by is not None:
             await self._suppress_function_call(call_id, name, arguments, blocked_by)
             return

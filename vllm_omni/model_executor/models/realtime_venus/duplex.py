@@ -6,12 +6,17 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, TypedDict, cast
 from uuid import uuid4
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import DuplexAppendPlan, DuplexFence, ToolCallAbandonReason
+from vllm_omni.engine.duplex.contracts import (
+    DuplexAppendPlan,
+    DuplexFence,
+    ToolCallAbandonReason,
+    abandoned_tool_call_notice,
+)
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexRuntimeConfigError, EncodeAudio
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import MiniCPMO45DataPlaneSession
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import TOKENIZER_KEY, MiniCPMO45DuplexPlugin
@@ -40,70 +45,38 @@ def _records(runtime: Mapping[str, object]) -> list[_FunctionResult]:
     return cast(list[_FunctionResult], runtime.get(_RESULTS, []))
 
 
-@dataclass
-class _DelegateTurn:
-    """Count model-visible opening tags independently of tool admission."""
-
-    turn_id: object
-    first_span: int
-    parser: DelegateParser = field(default_factory=DelegateParser)
-    openings: int = 0
-    tail: str = ""
-
-    def feed(self, text: str, *, end_of_turn: bool) -> str | None:
-        """Include split tags, repeats and rejected calls in the next turn's position."""
-        tag = DelegateParser.OPEN
-        window = self.tail + text
-        self.openings += window.count(tag)
-        self.tail = window[1 - len(tag) :]
-        return self.parser.feed(text, end_of_turn=end_of_turn)
+def _literal(tokenizer: PreTrainedTokenizerBase, text: str) -> list[int]:
+    """Keep protocol tags in questions and answers outside the control vocabulary."""
+    return tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
 
 
-def _delegate_call_id(span: int, *, epoch: int = 0) -> str:
-    """Carry the source epoch and one-based span through the ledger's opaque ID."""
-    return f"call_{uuid4().hex}_{epoch}_{span}"
-
-
-def _delegate_position(call_id: object) -> tuple[int, int]:
-    """Recover the original position even when an interrupted call was kept."""
-    parts = str(call_id).rsplit("_", 2)
-    if len(parts) != 3 or not parts[0].startswith("call_") or not all(part.isdecimal() for part in parts[1:]):
-        raise DuplexRuntimeConfigError("missing delegate position", code="invalid_function_call_output")
-    return int(parts[1]), int(parts[2])
+def _question_prefix(tokenizer: PreTrainedTokenizerBase, question: str) -> list[int]:
+    return _literal(tokenizer, f"Question: {question}\nAnswer: ")
 
 
 def _encode_result(
     tokenizer: PreTrainedTokenizerBase, item: Mapping[str, object], output: str, budget: int
 ) -> list[int]:
-    """Preserve the answer and shorten the question only if the frame would overflow the queue."""
+    """Keep a complete source even if the original turn has left the model window."""
     start = tokenizer.encode("<backend>", add_special_tokens=False)
     end = tokenizer.encode("</backend>", add_special_tokens=False)
-
-    def frame(body: str) -> list[int]:
-        """Keep quoted protocol tags in tool data as ordinary text."""
-        return [*start, *tokenizer.encode(body, add_special_tokens=False, split_special_tokens=True), *end]
-
     if not item.get("overlapped"):
-        return frame(output)
+        return [*start, *_literal(tokenizer, output), *end]
 
     question = json.loads(str(item["arguments"]))["question"]
-    payload = {"question": question, "answer": output}
-    edge = len(question) // 2
-    ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    body = json.dumps({"question": question, "answer": output}, ensure_ascii=False, separators=(",", ":"))
+    ids = [*start, *_literal(tokenizer, body), *end]
     if len(ids) <= budget:
         return ids
-    payload["delegate_epoch"], payload["delegate_number"] = _delegate_position(item.get("call_id"))
-    while len(ids) > budget and edge > 1:
-        edge //= 2
-        payload["question"] = question[:edge] + "…" + question[-edge:]
-        ids = frame(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-    return ids
+    prefix = _question_prefix(tokenizer, question)
+    answer = _literal(tokenizer, json.dumps(output, ensure_ascii=False))
+    return [*start, *prefix, *answer, *end]
 
 
 class VenusDataPlane(MiniCPMO45DataPlaneSession):
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
-        self._delegations: dict[str, _DelegateTurn] = {}
+        self._delegations: dict[str, tuple[object, DelegateParser]] = {}
         self._backend_ready: dict[str, bool] = {}
 
     def backend_ready(self, request_id: str) -> bool:
@@ -129,21 +102,20 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                     result.get("model_listen") is True or result.get("end_of_turn") is True
                 )
                 turn_id = result.get("model_turn_id", context.turn_id if context is not None else None)
-                turn = self._delegations.get(request_id)
-                if turn is None or turn.turn_id != turn_id:
-                    first_span = 1 if turn is None else turn.first_span + turn.openings
-                    turn = _DelegateTurn(turn_id, first_span)
-                    self._delegations[request_id] = turn
+                previous = self._delegations.get(request_id)
+                if previous is None or previous[0] != turn_id:
+                    previous = (turn_id, DelegateParser())
+                    self._delegations[request_id] = previous
                 text = result.get("text")
-                completed_before = turn.parser.completed_spans
+                completed_before = previous[1].completed_spans
                 try:
-                    query = turn.feed(
+                    query = previous[1].feed(
                         text if isinstance(text, str) else "", end_of_turn=result.get("end_of_turn") is True
                     )
                 except ValueError as exc:
                     yield {"data_plane_request_id": request_id, "error_code": "invalid_delegate", "error": str(exc)}
                 else:
-                    if completed_before and turn.parser.completed_spans > completed_before:
+                    if completed_before and previous[1].completed_spans > completed_before:
                         # A model waiting for its backend may keep repeating
                         # the completed task instead of emitting turn_eos.
                         # Resume at that control boundary without executing it
@@ -154,7 +126,7 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                             "data_plane_request_id": request_id,
                             "function_call": True,
                             "model_turn_id": result.get("model_turn_id"),
-                            "call_id": _delegate_call_id(turn.first_span, epoch=context.epoch if context else 0),
+                            "call_id": f"call_{uuid4().hex}",
                             "name": "delegate",
                             "arguments": json.dumps({"question": query}, ensure_ascii=False),
                         }
@@ -220,6 +192,25 @@ class RealtimeVenusDuplexPlugin(MiniCPMO45DuplexPlugin):
     ) -> dict[str, object]:
         self.validate_client_extra_body(config.extra_body)
         return super().runtime_config_for_update(config, current)
+
+    def validate_tool_call_overlap(
+        self, current: Mapping[str, object], pending_arguments: str | None, arguments: str
+    ) -> None:
+        """Both calls must be able to settle with a complete label in an empty queue."""
+        tokenizer = self._tokenizers.get(str(current.get(TOKENIZER_KEY, "")))
+        if tokenizer is None:
+            raise DuplexRuntimeConfigError("Venus tokenizer is unavailable", code="invalid_delegate")
+        framing = sum(len(tokenizer.encode(tag, add_special_tokens=False)) for tag in ("<backend>", "</backend>"))
+        reserve = max(
+            len(_literal(tokenizer, json.dumps(abandoned_tool_call_notice(reason), ensure_ascii=False)))
+            for reason in self.abandoned_tool_call_reasons
+        )
+        budget = _MAX_QUEUED_TOKENS - framing - reserve
+        for source in (pending_arguments, arguments):
+            if source is None or len(_question_prefix(tokenizer, json.loads(source)["question"])) > budget:
+                raise DuplexRuntimeConfigError(
+                    "overlapping delegates require room for the complete question and result", code="invalid_delegate"
+                )
 
     def runtime_config_for_function_output(
         self,

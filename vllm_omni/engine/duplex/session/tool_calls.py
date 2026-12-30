@@ -281,6 +281,12 @@ class ToolCallLedger:
         """Immutable identities for final plugin disposal when the session closes."""
         return tuple(call.origin for call in self._calls.values())
 
+    def first_pending_origin(self) -> ToolCallOrigin | None:
+        """The first named call that a new tool result would overlap."""
+        if not self._pending:
+            return None
+        return self._calls[next(iter(self._pending.values()))].origin
+
     def blocked_by(self, name: str, arguments: str | None) -> str | None:
         """The pending or abandoned call this one repeats, if a block applies."""
         fingerprint = tool_call_fingerprint(name, arguments)

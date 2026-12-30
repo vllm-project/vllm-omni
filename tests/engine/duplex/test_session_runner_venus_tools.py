@@ -37,7 +37,7 @@ async def venus_session(*, encode_audio=None, **kwargs):
         await close_harness(h)
 
 
-async def delegate(h, question="12 + 30"):
+async def delegate_events(h, question):
     assert error_codes(await h.run(append_audio(samples=32000))) == []
     output = tts_output(
         h.stage0_request_id(),
@@ -48,7 +48,11 @@ async def delegate(h, question="12 + 30"):
         turn_id=h.session.turn_id,
     )
     output.multimodal_output[TEXT_WITHOUT_AUDIO_KEY] = True
-    events = await h.deliver_and_settle(output)
+    return await h.deliver_and_settle(output)
+
+
+async def delegate(h, question="12 + 30"):
+    events = await delegate_events(h, question)
     calls = [event for event in events if event.type == "response.function_call_arguments.done"]
     assert len(calls) == 1, types(events)
     return calls[0].call_id
@@ -167,7 +171,15 @@ async def delegate_turn(h, question):
     turn_id = h.session.turn_id
     call_id = await delegate(h, question)
     events = await h.deliver_and_settle(
-        tts_output(h.stage0_request_id(), text="", samples=0, tts_is_last_chunk=True, turn_end=True, turn_id=turn_id)
+        tts_output(
+            h.stage0_request_id(),
+            text="",
+            samples=0,
+            tts_is_last_chunk=True,
+            turn_end=True,
+            turn_id=turn_id,
+            epoch=h.session.epoch,
+        )
     )
     assert not error_codes(events)
     return call_id
@@ -213,47 +225,53 @@ async def test_oversized_overlapping_question_can_still_settle(cancel):
         (ids,) = [ids for ids in submitted_results(h) if ids]
         assert len(ids) <= _MAX_QUEUED_TOKENS
         frame = bytes(ids).decode()
-        body = json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))
-        assert body["question"].startswith("explain ")
-        assert body["question"].endswith(" in Paris")
-        assert body["delegate_number"] == 1
+        prefix = f"<backend>Question: {question}\nAnswer: "
+        assert frame.startswith(prefix) and frame.endswith("</backend>")
+        value = json.loads(frame.removeprefix(prefix).removesuffix("</backend>"))
         if cancel:
-            assert json.loads(body["answer"])["reason"] == "client_cancelled"
+            assert json.loads(value)["reason"] == "client_cancelled"
         else:
-            assert body["answer"] == "0"
+            assert value == "0"
 
 
 @pytest.mark.asyncio
-async def test_truncated_overlapping_results_refer_to_the_original_delegate_spans():
-    async with venus_session(encode_audio=lambda *args: "AA==") as h:
-        padding = "\\" * 1300
-        paris = await delegate_turn(h, f"explain {padding}Paris{padding} today")
-        tokyo = await delegate_turn(h, f"explain {padding}Tokyo{padding} today")
-        for call_id, answer_text in ((tokyo, "29"), (paris, "18")):
-            assert not error_codes(await answer(h, call_id, answer_text))
-            await h.run(append_audio(is_speech=False))
-        frames = [bytes(ids).decode() for ids in submitted_results(h) if ids]
-        second, first = [json.loads(frame.removeprefix("<backend>").removesuffix("</backend>")) for frame in frames]
-        assert second["question"] == first["question"]
-        assert [(item["delegate_number"], item["answer"]) for item in (second, first)] == [(2, "29"), (1, "18")]
-        assert all("call_id" not in item for item in (second, first))
-
-
-@pytest.mark.asyncio
-async def test_truncated_kept_delegate_identifies_the_original_epoch():
+@pytest.mark.parametrize(("interrupt", "city"), [(False, "Paris"), (True, "Paris"), (True, "Osaka")])
+async def test_overlapping_frames_retain_the_entire_question_without_prior_context(interrupt, city):
     async with venus_session(
         encode_audio=lambda *args: "AA==", extra_body={"function_call_interrupt_policy": "keep"}
     ) as h:
         padding = "\\" * 1300
-        old_epoch = h.session.epoch
-        paris = await delegate_turn(h, f"{padding}Paris{padding}")
-        await h.run(commands.CancelInput())
-        tokyo = await delegate_turn(h, f"{padding}Tokyo{padding}")
-        assert h.session.epoch != old_epoch
-        for call_id, text, epoch in ((tokyo, "29", h.session.epoch), (paris, "18", old_epoch)):
-            assert not error_codes(await answer(h, call_id, text))
-            record = h.session.runtime_config["venus_function_results"][-1]
-            frame = bytes(record["token_ids"]).decode()
-            body = json.loads(frame.removeprefix("<backend>").removesuffix("</backend>"))
-            assert (body["delegate_epoch"], body["delegate_number"], body["answer"]) == (epoch, 1, text)
+        original_question = f"explain {padding}{city}{padding} today"
+        tokyo_question = f"explain {padding}Tokyo{padding} today"
+        first = await delegate_turn(h, original_question)
+        original = h.stage0_request_id()
+        if interrupt:
+            await h.run(commands.CancelInput())
+        tokyo = await delegate_turn(h, tokyo_question)
+        assert (h.stage0_request_id() != original) == interrupt
+        for call_id, value in ((tokyo, "29"), (first, "18")):
+            assert not error_codes(await answer(h, call_id, value))
             await h.run(append_audio(is_speech=False))
+        assert not h.session.runtime_config["venus_function_results"]
+        frames = [bytes(ids).decode() for ids in submitted_results(h) if ids]
+        assert frames == [
+            f'<backend>Question: {tokyo_question}\nAnswer: "29"</backend>',
+            f'<backend>Question: {original_question}\nAnswer: "18"</backend>',
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("long_first", [True, False])
+async def test_unrepresentable_overlap_is_refused_before_dispatch(long_first):
+    async with venus_session(encode_audio=lambda *args: "AA==") as h:
+        long_question = "界" * (_MAX_QUEUED_TOKENS // 2)
+        questions = (long_question, "Tokyo?") if long_first else ("Paris?", long_question)
+        first = await delegate_turn(h, questions[0])
+        events = await delegate_events(h, questions[1])
+        assert error_codes(events) == ["invalid_delegate"]
+        assert "response.function_call_arguments.done" not in types(events)
+        assert len(h.runner.tool_calls) == 1
+        assert not h.runner.tool_calls.record(first).overlapped
+        assert not error_codes(await answer(h, first, "0"))
+        (record,) = h.session.runtime_config["venus_function_results"]
+        assert bytes(record["token_ids"]) == b"<backend>0</backend>"
