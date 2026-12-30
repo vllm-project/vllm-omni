@@ -33,7 +33,7 @@ class FakeHub:
 async def _wait_until(predicate, timeout=1):
     async def _poll():
         while not predicate():
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.001)
 
     await asyncio.wait_for(_poll(), timeout=timeout)
 
@@ -277,9 +277,37 @@ def _worker(mocker, address):
 
 
 @pytest.mark.asyncio
+async def test_unregister_clears_only_departed_llm_processor_state(monkeypatch, mocker):
+    from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
+
+    old, sibling, new = [_worker(mocker, f"tcp://{name}") for name in ("old", "sibling", "new")]
+    for worker in (old, sibling, new):
+        worker.stage_type = "llm"
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False)
+    pool = StagePool(0, [old, sibling], output_processor=processor)
+    for slot, external in enumerate(("lost", "live")):
+        internal = f"{external}-internal"
+        pool.bind_request_to_replica(external, slot)
+        processor.request_states[internal] = SimpleNamespace(external_req_id=external, parent_req=None, lora_name=None)
+        processor.external_req_ids[external] = [internal]
+
+    controller = _controller(monkeypatch, pool, FakeHub(), lambda *_: new)
+    await controller.handle_unregister(0, "tcp://old", cleanup_callback=pool.abort_requests)
+    await controller.handle_register(0, 0)
+    await controller.drain_tasks(timeout=2)
+
+    assert pool.clients == [new, sibling]
+    assert set(processor.request_states) == {"live-internal"}
+    assert processor.external_req_ids == {"live": ["live-internal"]}
+    for worker in (old, sibling, new):
+        worker.abort_requests_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("address", ["tcp://first", "tcp://second"])
-async def test_disappearance_cannot_transfer_history(monkeypatch, mocker, dynamic, address):
+async def test_controller_slot_reuse_cannot_transfer_history(monkeypatch, mocker, dynamic, address):
+    """Exercise controller events directly, without master registration or TCP socket rebinding."""
     from vllm_omni.engine.stage_pool import StageUnavailableError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -536,8 +564,9 @@ async def test_failed_retirement_blocks_waiting_and_later_registrations(monkeypa
         await resume.wait()
         raise RuntimeError("cleanup failed")
 
+    errors: asyncio.Queue = asyncio.Queue()
     controller.install_membership_handlers(
-        output_queue=asyncio.Queue(),
+        output_queue=errors,
         cleanup_callback=fail if callback == "cleanup" else mocker.AsyncMock(),
         replica_removed_callback=fail if callback == "removed" else None,
     )
@@ -558,6 +587,9 @@ async def test_failed_retirement_blocks_waiting_and_later_registrations(monkeypa
 
     assert pool.clients == [None, other]
     new.shutdown.assert_called_once()
+    error = errors.get_nowait()
+    assert (error.request_id, error.stage_id, error.error) == ("old-request", 0, "stage replica disappeared")
+    assert errors.empty()
     assert not controller._pending_addresses
     assert not controller._retiring
     await controller.handle_register(0, 0)

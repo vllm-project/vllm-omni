@@ -165,17 +165,19 @@ class MembershipController:
         with self.retiring_replica(stage_id, replica_id):
             affected = pool.release_replica_bindings(replica_id)
             self._detach_replica(stage_id, input_addr)
-            if self._replica_removed_callback is not None:
-                removed = self._replica_removed_callback(stage_id, replica_id)
-                if inspect.isawaitable(removed):
-                    await removed
-            if affected and effective_cleanup_callback is not None:
-                await effective_cleanup_callback(affected)
-            if effective_output_queue is not None:
-                for req_id in affected:
-                    await effective_output_queue.put(
-                        ErrorMessage(error="stage replica disappeared", request_id=req_id, stage_id=stage_id)
-                    )
+            try:
+                if self._replica_removed_callback is not None:
+                    removed = self._replica_removed_callback(stage_id, replica_id)
+                    if inspect.isawaitable(removed):
+                        await removed
+                if affected and effective_cleanup_callback is not None:
+                    await effective_cleanup_callback(affected)
+            finally:
+                if effective_output_queue is not None:
+                    for req_id in affected:
+                        await effective_output_queue.put(
+                            ErrorMessage(error="stage replica disappeared", request_id=req_id, stage_id=stage_id)
+                        )
 
     async def _unregister_observed(self, stage_id: int, addr: str, observed: StagePoolClient | None) -> None:
         pool = self._pool_for_stage_id(stage_id)

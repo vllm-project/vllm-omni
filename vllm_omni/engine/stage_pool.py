@@ -1020,6 +1020,7 @@ class StagePool:
         for request_id in released_request_ids:
             self.release_binding(request_id)
         self._retire_replica_sessions(replica_id)
+        self._discard_aborted_processor_state(released_request_ids)
         return released_request_ids
 
     def _retire_replica_sessions(self, replica_id: int) -> None:
@@ -2296,16 +2297,20 @@ class StagePool:
                 await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in engine_abort_ids])
             # An evicted engine cannot produce further output. Release its
             # retained processor state without sending another abort RPC.
-            if not is_diffusion and self._output_processor is not None:
-                commit = getattr(self._output_processor, "commit_aborted_request_state", None)
-                if callable(commit):
-                    commit(replica_request_ids, internal=False)
+            self._discard_aborted_processor_state(replica_request_ids)
 
         if self._watermarkers:
             async with self._watermark_lock:
                 self._discard_watermark_state(watermark_abort_ids)
 
         return abort_outputs
+
+    def _discard_aborted_processor_state(self, request_ids: list[str]) -> None:
+        if not request_ids or self.stage_type == "diffusion":
+            return
+        commit = getattr(self._output_processor, "commit_aborted_request_state", None)
+        if callable(commit):
+            commit(request_ids, internal=False)
 
     def schedule_release_request_resources(self, request_ids: list[str]) -> None:
         """Queue a best-effort release of *request_ids* on every live replica.
