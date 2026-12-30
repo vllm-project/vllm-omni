@@ -744,13 +744,14 @@ The separate `--extra-body '{"clock":"input"}'` mode measures the same fields
 using `input_audio_buffer.processed`. It sends whole, padded units and drives
 model progress explicitly. Keep the clock and packet size fixed across runs.
 
-The CUDA MiniCPM-o Omni-DuplexEval nightly
-(`tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json`) uses the
-[default duplex profile](../../serving/realtime_duplex_api.md#minicpm-o-55)
-from `minicpmo_5_5.yaml` on two GPUs and a VL judge on a third GPU.
-The NPU and AMD nightlies keep 4.5. Both versions collect duplex session statistics,
-measure 15 samples at concurrency 1 without judging, then replay the same
-120 `PR_correction` IDs as Qwen3-Omni at concurrency 8 with the `question` mix.
+The CUDA MiniCPM-o 5.5 Omni-DuplexEval nightly
+(`tests/dfx/perf/tests/test_minicpmo_5_5_omni_duplex_eval.json`)
+uses a 16-session copy of the [duplex profile](../../serving/realtime_duplex_api.md#minicpm-o-55).
+The Thinker runs on GPU 0, the Talker and vocoder share GPU 1, and the VL judge
+runs on GPU 2. The NPU and AMD nightlies keep MiniCPM-o 4.5.
+Both versions measure 15 samples at concurrency 1 without judging, then replay
+the same 120 `PR_correction` IDs as Qwen3-Omni with the `question` mix.
+The judged replay uses concurrency 16 for 5.5 and 8 for 4.5.
 Every selected correction ID must complete and be judged, and
 `mean_all_success` must be finite in `[0, 1]`. The shared
 soundtrack 66-ID accuracy-config floors remain available for other callers that

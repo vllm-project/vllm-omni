@@ -1,13 +1,17 @@
 # Omni-DuplexEval CI Guard
 
 The MiniCPM-o nightly runs **15 performance samples at concurrency 1**
-without judging, then replays **120 `PR_correction` samples at concurrency 8**,
-generates responses once, then evaluates those same responses. Performance
-timing ends before judging. MiniCPM requires complete generation and judging
-and a finite correction success rate. MiniCPM-o skips the per-session
-`client_ttfp_ms` gate (native duplex may finish audio
-without a non-empty transcript); run-level `required_duplex_metrics` still
-require some samples for the batch.
+without judging, then replays **120 `PR_correction` samples** at concurrency
+**16 for 5.5 on CUDA** or **8 for 4.5 on NPU and AMD**. The judge evaluates
+the same responses after performance timing ends. All sessions must complete
+and receive a score. The correction success rate must be finite.
+MiniCPM-o skips the per-session `client_ttfp_ms` check because native duplex
+may finish audio without a non-empty transcript. The batch still needs
+measurements for each metric in `required_duplex_metrics`.
+
+The 15 single-session samples span duration quantiles of the 120 clips in
+snapshot `de63329f76daa5e0c604363ef6a2c383dfba45f6`. They retain the order
+of the judged replay.
 
 The shared `omni_duplex_eval_ci_config.json` still describes the earlier **66
 soundtrack IDs** (30 RTD + 36 PR) and their calibrated floors. Callers that set
@@ -26,10 +30,17 @@ soundtrack IDs** (30 RTD + 36 PR) and their calibrated floors. Callers that set
 
 For CUDA, use the [5.5 speech prerequisites](../../../../recipes/OpenBMB/MiniCPM-o-5_5-H100.md#checkpoint-and-software)
 and ensure the worker can access `openbmb/MiniCPM-o-5_5`. Run from the repository root
-with three visible GPUs. Leave `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset so
-the server discovers the [default duplex profile](../../../../vllm_omni/deploy/minicpmo_5_5.yaml).
-The Thinker needs more than 80 GB on GPU 0. The Talker and vocoder share
-GPU 1, and the judge runs on GPU 2. The default profile enables session statistics.
+with three visible GPUs. Leave `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset
+to select the [duplex profile](../../../../vllm_omni/deploy/minicpmo_5_5.yaml).
+The Thinker runs on GPU 0, the Talker and vocoder share GPU 1, and the judge
+runs on GPU 2.
+
+Both workloads share a temporary deployment with `max_sessions` and all three
+`max_num_seqs` values set to 16. The Thinker uses `gpu_memory_utilization=0.94`,
+`max_num_batched_tokens=2048` and `max_model_len=32768`. The test sets
+`skip_mm_profiling=true` on the Thinker to leave room for the KV cache on
+80 GB GPUs. This skips the startup estimate for multimodal activations, so
+larger inputs can still exhaust GPU memory. The serving defaults are unchanged.
 
 ```bash
 export BENCHMARK_DIR=tests/dfx/perf/results
@@ -93,7 +104,7 @@ same artifact directories. The CUDA 5.5 outputs follow this layout.
 ```text
 tests/dfx/perf/results/
 ├── result_<test>_<hardware>_<dataset>_...json
-└── omni_duplex_eval_minicpmo_5_5/{c1,c8}/run-*/
+└── omni_duplex_eval_minicpmo_5_5/{c1,c16}/run-*/
     └── ... detailed audio, transcript, event and judge artifacts
 
 tests/e2e/accuracy/omni_duplex_eval/results/
