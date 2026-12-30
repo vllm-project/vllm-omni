@@ -52,9 +52,15 @@ def tool_turns(config: Mapping[str, object], key: str | None = None) -> list[dic
 
 
 def tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
-    """Show adjacent calls of one response as one assistant message, followed by their results."""
+    """Group calls at one history position by response, in first-delivery order."""
+    groups: dict[tuple[str | None, str | None], list[DuplexToolExchange]] = {}
+    for exchange in exchanges:
+        call = exchange.call
+        key = (call.response_id, None) if call.response_id else (None, call.call_id)
+        groups.setdefault(key, []).append(exchange)
+
     messages: list[dict] = []
-    for _, group in groupby(exchanges, key=lambda exchange: exchange.call.response_id or exchange.call.call_id):
+    for group in groups.values():
         calls, results = [], []
         for exchange in group:
             call = exchange.call
@@ -72,18 +78,20 @@ def ordered_tool_turns(turns: Sequence[dict]) -> list[dict]:
 
 def splice_tool_turns(messages: Sequence[dict], waiting: Sequence[dict], *, earliest: int = 0) -> list[dict]:
     """Insert a sorted batch after any tool results already committed to history."""
-    pending = deque(ordered_tool_turns(waiting))
+    pending = deque(
+        (position, tool_messages(turn["exchange"] for turn in turns))
+        for position, turns in groupby(ordered_tool_turns(waiting), key=lambda turn: turn["history_len"])
+    )
     spliced = []
     for message in messages:
         src = message.get("_src")
         src_index = src if isinstance(src, int) else 10**9
-        ready = []
-        while pending and src_index >= earliest and pending[0]["history_len"] <= src_index:
-            ready.append(pending.popleft()["exchange"])
-        spliced.extend(tool_messages(ready))
+        while pending and src_index >= earliest and pending[0][0] <= src_index:
+            spliced.extend(pending.popleft()[1])
         cleaned = {key: value for key, value in message.items() if key != "_src"}
         spliced.append(cleaned)
-    spliced.extend(tool_messages(turn["exchange"] for turn in pending))
+    for _, remaining in pending:
+        spliced.extend(remaining)
     return spliced
 
 
