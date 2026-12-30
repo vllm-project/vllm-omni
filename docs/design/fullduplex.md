@@ -1990,6 +1990,26 @@ aware, so a locally full frontend can return `resource_exhausted` with
 `retryable: true` even when another has room. Clients reconnect with backoff;
 an established session never moves to another frontend.
 
+With `--duplex-capacity-routing`, the API process accepting a Realtime
+WebSocket waits for the initial settings before choosing an owner. It samples
+local capacity directly and asks peers over private Unix sockets. It caches
+reports briefly and subtracts its own pending opens when ranking owners.
+The owner's session manager and replica placement decide admission. The
+ingress tries other owners after an explicit capacity refusal, including
+owners whose report was full. If a frontend is full while a session is closing,
+a routed open gets an immediate refusal so it can try another owner. The
+closing session holds its slot until stage cleanup finishes. If the open reply
+never arrives, the ingress returns a retryable timeout and stops the
+attempt. The owner closes any session it opened. Trying another owner
+could create a duplicate session.
+
+On equal capacity, the accepting worker prefers itself. It runs the local
+handler directly on the client WebSocket. Only sessions owned by another
+worker relay frames over a private Unix socket. The owner inherits the
+client's trace. The client receives the owner's close code and reason.
+A close frame without a code maps to 1000. Losing the owner connection
+without a close frame after admission maps to 1011.
+
 When enabled, warmup runs against the local engine and owned groups rather than
 connecting through the public listener. PersonaPlex keeps its opt-in behavior:
 `duplex_session.warmup_frames` must be positive. Each frontend keeps its own
