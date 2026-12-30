@@ -5,8 +5,6 @@ status: draft
 owners:
   - "@fhfuih"
   - "@Bounty-hunter"
-  - "@wtomin"
-  - "@RuixiangMa"
   - "@timzsu"
 primary_code_paths:
   - vllm_omni/diffusion/models/**

@@ -5,7 +5,6 @@ status: draft
 owners:
   - "@tzhouam"
   - "@yinpeiqi"
-  - "@fake0fan"
   - "@Sy0307"
   - "@Gaohan123"
   - "@ZhengWG"

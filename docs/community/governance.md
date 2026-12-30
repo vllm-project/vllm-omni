@@ -66,6 +66,8 @@ For path-based reviewer routing, consult [`.github/CODEOWNERS`](https://github.c
 
 `CODEOWNERS` is operational routing metadata, not a governance or approval policy. Being listed does not grant committer status or merge rights, and it does not mean every listed reviewer must approve a change. The maintainer roster above is authoritative for project roles and merge rights.
 
+To keep review requests actionable and avoid notification fatigue, `CODEOWNERS` tracks the active on-duty reviewer rotation rather than full historical module authorship: each path lists at most two active reviewers without repository-wide catch-all rules, and assignments are refreshed on a 30-day rolling window based on in-module review activity. On-duty owners are expected to provide initial triage or review feedback on assigned PRs within two business days.
+
 ## Committer Nomination Process
 
 Every month, any active committer can nominate new committer(s) to the project. Up to **two new committers** will be admitted per month based on the quality and impact of their contributions.
