@@ -649,10 +649,10 @@ guide: |
   for requirements, precision comparisons, packing and launch commands.
   Select **Text** for 5.2 seconds at 1280×720, 65 frames and 12.5 fps.
 
-  | GPU | Recommended setup | Recommended host RAM | Step 1 | Step 2 | Estimated prompt to MP4 |
+  | GPU | Recommended setup | Recommended host RAM | Step 1 | Step 2 | Measured prompt to MP4 |
   | --- | --- | ---: | ---: | ---: | ---: |
-  | RTX 5090 32 GB | W4A16, layerwise DiT offload | 128 GiB | 109.41 s | 78.57 s | ~23 min |
-  | RTX PRO 6000 96 GB | W4A4, resident DiT | 320 GiB | 43.29 s | 23.77 s | ~7 min |
+  | RTX 5090 32 GB | W4A16, layerwise DiT offload | 128 GiB | 109.41 s | 78.57 s | 23 min 59.61 s |
+  | RTX PRO 6000 96 GB | W4A4, resident DiT | 320 GiB | 43.29 s | 23.77 s | 7 min 42.13 s |
 
   Allow 955 GiB for the checkpoint and 278 GiB for the packed cache
   (about 1,233 GiB plus overhead on one drive). Use the same FlashInfer
@@ -661,9 +661,12 @@ guide: |
   SSD reads. The 5090 streams 223 pairs per step from local NVMe.
   The PRO 6000 caches all 288 pairs at startup.
 
-  We measured two steps with fixed text features on a development checkpoint.
-  The 16-step estimates assume a loaded model. Full generation and HTTP
-  serving remain unverified on one GPU.
+  Step times come from separate two-step tests with fixed text features.
+  We timed one full 16-step HTTP request per card on MAGI-2-Dev, from
+  submitting the prompt to saving the MP4. This includes live text encoding
+  and audio and video export. Packing, file staging and server startup are
+  excluded. A previous 5090 run lost the GPU and was retried on another host.
+  We have not timed the released weights.
 
   ### Eight NVIDIA GPUs
 

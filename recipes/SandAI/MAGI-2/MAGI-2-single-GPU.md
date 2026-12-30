@@ -21,7 +21,7 @@ Both cards use FlashInfer NVFP4 experts packed once from the original BF16 weigh
   Use a fast local NVMe drive with headroom for bursts. We did not measure a minimum drive speed.
   The PRO 6000 needed no further expert reads after preload.
 
-## Benchmarks
+## Two-step benchmarks
 
 One run per setup on a MAGI-2 development checkpoint with full attention, fixed text features, seed 42 and no warmup.
 We measured the **first two steps of a 16-step schedule**. Bold entries are the recommended settings.
@@ -39,24 +39,37 @@ Both PRO 6000 runs used the same card and cache budgets.
 
 ## Recommended configuration
 
-| GPU | Experts | DiT | Expert cache (VRAM / RAM) | Estimated prompt to MP4 |
+| GPU | Experts | DiT | Expert cache (VRAM / RAM) | Measured prompt to MP4 |
 | --- | --- | --- | ---: | ---: |
-| [RTX 5090](#rtx-5090) | W4A16 | Layerwise offload | 1.75 / 54 GiB | ~23 min |
-| [RTX PRO 6000](#rtx-pro-6000) | W4A4 | GPU resident | 27.1 / 217 GiB | ~7 min |
+| [RTX 5090](#rtx-5090) | W4A16 | Layerwise offload | 1.75 / 54 GiB | **23 min 59.61 s** |
+| [RTX PRO 6000](#rtx-pro-6000) | W4A4 | GPU resident | 27.1 / 217 GiB | **7 min 42.13 s** |
 
 The 5090 keeps BF16 activations for lower error at similar step times.
 On the PRO 6000, W4A4 took 12% less time than W4A16 on step two.
 
-With the model loaded, we estimate `text encoding + step 1 + 15 × step 2 + 25 s`.
-Separate Qwen runs took about 88 s on the 5090 and 17 s on the PRO 6000.
-We allowed 20 s for decoding on both cards based on a PRO 6000 run, plus 5 s for export.
-This excludes packing, startup and queueing. Full generation, HTTP serving and the release weights remain unverified.
+We timed one complete 16-step HTTP request per card with MAGI-2-Dev at seed 42.
+The timer ran from submitting the [text request](#submit-a-text-request) through downloading the MP4 to local disk.
+It includes live Qwen encoding, denoising, audio and video decoding, export and polling every 0.5 s.
+Both MP4s decoded to 65 frames at 12.5 fps with 44.1 kHz stereo audio.
+An earlier 5090 attempt lost the GPU during denoising. The successful run used another machine.
+We have not timed the released weights.
+
+<details>
+<summary>Setup time excluded from the measurements</summary>
+
+Packing from BF16 took 46 min 24 s on one PRO 6000 with shared storage and produced 277.81 GiB.
+Both cards reused that cache. The 5090 copied it to local NVMe in 278.6 s before starting the server.
+From launch to a healthy server took 144.1 s on the 5090 and 606.4 s on the PRO 6000,
+which preloaded directly from shared storage. Startup depends on storage throughput.
+
+</details>
 
 ## Quick start
 
 ### Pack once
 
-[Download the components](README.md#prepare-the-checkpoint) and use the same FlashInfer version and Git commit for packing and serving.
+Skip this step if you already have a compatible cache and the four runtime components.
+Otherwise, [download the components](README.md#prepare-the-checkpoint) and use the same FlashInfer version and Git commit for packing and serving.
 Choose a new or empty output directory. Repack older caches that lack versioned expert headers.
 Run only the server command for your GPU. Leave online quantization disabled.
 
