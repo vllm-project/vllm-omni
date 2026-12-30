@@ -13,6 +13,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from tokenizers import Tokenizer, models
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex import plugin as module
@@ -76,6 +77,15 @@ async def test_prepare_runtime_config_writes_the_internal_key(monkeypatch, extra
         _config(**extra_body), model_config=None
     )
     assert runtime["duplex_keep_listen_on_speech"] is expected
+
+
+async def test_prepare_runtime_config_attaches_fast_tokenizer_on_full_pipeline(monkeypatch):
+    backend = Tokenizer(models.WordLevel({"a": 0}, unk_token="a"))
+    monkeypatch.setattr(module, "_load_tokenizer", lambda config: SimpleNamespace(backend_tokenizer=backend))
+    plugin = MiniCPMO45DuplexPlugin(lambda *args: None)
+    assert plugin.data_plane.thinker_only is False
+    await plugin.prepare_runtime_config(_config(), model_config=None)
+    assert plugin.data_plane.tokenizer is backend
 
 
 def test_internal_key_is_server_owned():

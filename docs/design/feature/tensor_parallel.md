@@ -285,12 +285,31 @@ q_size = self.to_qkv.num_heads * self.head_dim
 
 ---
 
+### MAGI-2 projections
+
+Every rank reads the global grouped checkpoint layout. A local-shaped
+matrix from that shared checkpoint would duplicate a single shard across
+all ranks. Validate the global shape before slicing. Sum row-parallel
+partial products in FP32 before narrowing to protect routing decisions.
+The separate Qwen text group shares embeddings and positions prepared on
+its first rank. Pure text starts at position zero, independent of the
+previous request's multimodal RoPE offsets.
+
+MAGI-2 uses weight sharding for its language projections whenever
+`--text-encoder-tp-size` is greater than one. Each worker stores disjoint output rows, gathers
+the complete weight and bias for one projection, and runs a full-sized
+linear operation. KV head grouping stays intact and row-parallel partial
+sums are avoided. This trades bandwidth and redundant compute for
+lower peak memory on the text owner while preserving the original GEMM
+shapes. The denoiser uses its own parallel groups.
+
 ## Reference Implementations
 
 Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
 | ------- | ------ | --------- | ------- |
+| **MAGI-2** | `vllm_omni/diffusion/models/magi2/modeling.py` | Grouped TP projections | Split packed Q/K/V and gate/up by segment within each modality. Reduce row projections before residual mixing. Text TP uses the separate encoder group. |
 | **Z-Image** | `vllm_omni/diffusion/models/z_image/z_image_transformer.py` | Standard TP | Full implementation with validation |
 | **FLUX** | `vllm_omni/diffusion/models/flux/flux_transformer.py` | Dual-stream | Image + text streams; single-stream blocks use `MergedRowParallelLinear` |
 | **FLUX.2** | `vllm_omni/diffusion/models/flux2/flux2_transformer.py` | Fused parallel block | `MergedColumnParallelLinear` QKV + SwiGLU input, `MergedRowParallelLinear` output |
