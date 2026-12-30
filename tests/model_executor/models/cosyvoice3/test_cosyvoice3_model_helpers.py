@@ -108,6 +108,7 @@ def _make_code2wav_model(
     model._stream_audio_cache_by_req = {}
     model._stream_audio_cache_lock = Lock()
     model._stream_vocoder_cache_by_req = {}
+    model._stream_conditioning_by_req = {}
     return model
 
 
@@ -433,6 +434,8 @@ def test_forward_clears_streaming_cache_on_terminal_chunk():
     )
     assert "rid-stream" in model._stream_vocoder_cache_by_req
 
+    runtime_info[0].pop("embed")
+    runtime_info[0]["meta"]["left_context_size"] = 2
     runtime_info[0]["meta"]["stream_finished"] = torch.tensor(True)
     out = model.forward(
         input_ids=torch.tensor([0, 1, 2], dtype=torch.long),
@@ -1040,6 +1043,7 @@ def test_sampling_mode_preserves_or_merges_control_logits(mode):
 def test_cancelled_stream_releases_only_its_vocoder_state():
     model = SimpleNamespace(
         _stream_audio_cache_lock=Lock(),
+        _stream_conditioning_by_req={},
         _stream_vocoder_cache_by_req={"cancelled": {"mel": torch.ones(2)}, "live": {"mel": torch.zeros(2)}},
     )
     CosyVoice3Model.on_requests_finished(model, {"cancelled", "unknown"})

@@ -974,6 +974,7 @@ class CosyVoice3Model(
             self.enable_update_additional_information = True
 
             self._stream_audio_cache_lock = Lock()
+            self._stream_conditioning_by_req: dict[str, EmbeddingsStruct] = {}
             self._stream_vocoder_cache_by_req: dict[str, dict[str, torch.Tensor]] = {}
         else:
             raise ValueError(f"Model stage not supported {self.model_stage}")
@@ -1012,11 +1013,12 @@ class CosyVoice3Model(
         return parent_config.with_hf_config(qwen_hf_config, architectures=["Qwen2Model"])
 
     def on_requests_finished(self, request_ids: set[str]) -> None:
-        """Release per-request vocoder state on completion, cancellation or error."""
+        """Release per-request streaming state on completion, cancellation or error."""
         if hasattr(self, "_stream_vocoder_cache_by_req"):
             with self._stream_audio_cache_lock:
                 for request_id in request_ids:
                     self._stream_vocoder_cache_by_req.pop(request_id, None)
+                    self._stream_conditioning_by_req.pop(request_id, None)
 
     def _stitch_stream_audio(self, req_id: str | None, audio: torch.Tensor, stream_finished: bool) -> torch.Tensor:
         """Pass-through stitching for async_chunk.
@@ -1750,6 +1752,22 @@ class CosyVoice3Model(
                 stream_finished = (
                     bool(meta.stream_finished.item()) if (meta and meta.stream_finished is not None) else False
                 )
+                # Runner slots can be recycled between chunks. Use the runner's
+                # request ID so cancellation via on_requests_finished matches.
+                if req_id is not None and meta.left_context_size is not None:
+                    cache_key = raw.get("req_id") or req_id
+                    with self._stream_audio_cache_lock:
+                        cache = self._stream_conditioning_by_req
+                        if meta.left_context_size == 0:
+                            cache.pop(cache_key, None)
+                            if not stream_finished and embed is not None:
+                                cache[cache_key] = embed
+                        elif embed is None:
+                            embed = cache.get(cache_key)
+                            if embed is None:
+                                raise RuntimeError(f"CosyVoice3 missing first chunk conditioning for {cache_key}")
+                        if stream_finished:
+                            cache.pop(cache_key, None)
                 speech_token = embed.speech_token if embed else None
                 speech_feat = embed.speech_feat if embed else None
                 embedding = embed.embedding if embed else None

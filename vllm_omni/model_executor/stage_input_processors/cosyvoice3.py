@@ -101,8 +101,8 @@ def talker2code2wav_async_chunk(
 ) -> OmniPayloadStruct | None:
     """CosyVoice3 async_chunk processor: talker token stream -> code2wav chunks.
 
-    Every chunk carries the cached reference conditioning because MRv2
-    releases Code2Wav's request slot between chunks.
+    Only the first audio chunk carries conditioning. Code2Wav keeps it
+    by request ID across runner slot releases.
     """
     with nullcontext():
         request_id = request.external_req_id
@@ -203,25 +203,14 @@ def talker2code2wav_async_chunk(
                 token_frames.append([tok_int])
 
         length = len(token_frames)
-        if length <= 0:
+        emitted_token_len = int(state.get("emitted_token_len", 0))
+        if length <= emitted_token_len:
             if not finished:
                 return None
-            embed_struct = _build_prompt_embed_struct(state.get("prompt_payload", {}))
             state["terminal_sent"] = True
             return OmniPayloadStruct(
                 codes=CodesStruct(audio=torch.empty(0, dtype=torch.long)),
                 meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),
-                embed=embed_struct,
-            )
-
-        emitted_token_len = int(state.get("emitted_token_len", 0))
-        if finished and length <= emitted_token_len:
-            embed_struct = _build_prompt_embed_struct(state.get("prompt_payload", {}))
-            state["terminal_sent"] = True
-            return OmniPayloadStruct(
-                codes=CodesStruct(audio=torch.empty(0, dtype=torch.long)),
-                meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),
-                embed=embed_struct,
             )
 
         with nullcontext():
@@ -246,7 +235,7 @@ def talker2code2wav_async_chunk(
         with nullcontext():
             code_predictor_codes = [int(frame[0]) for frame in token_frames[:prefix_len]]
 
-        embed_struct = _build_prompt_embed_struct(state.get("prompt_payload", {}))
+        embed_struct = _build_prompt_embed_struct(state.pop("prompt_payload", {}))
 
         payload = OmniPayloadStruct(
             codes=CodesStruct(audio=torch.tensor(code_predictor_codes, dtype=torch.long)),
