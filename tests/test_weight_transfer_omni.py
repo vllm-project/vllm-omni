@@ -653,6 +653,20 @@ def test_orchestrator_rejects_per_rank_list_weight_update():
     omni.collective_rpc.assert_not_awaited()
 
 
+def test_orchestrator_rejects_none_and_bare_list_weight_update_before_rpc():
+    omni = _weight_transfer_omni(active=True)
+
+    for args, kwargs, error_type in (
+        ((), {"request": None}, TypeError),
+        ((), {"update_info": None}, TypeError),
+        (([{"names": ["w0"]}],), {}, ValueError),
+    ):
+        with pytest.raises(error_type):
+            asyncio.run(omni.update_weights(*args, **kwargs))
+
+    omni.collective_rpc.assert_not_awaited()
+
+
 def _omni_with_rpc(rpc):
     """A bare AsyncOmni with one stage enabled whose RPC is driven by ``rpc``."""
     enabled = SimpleNamespace(weight_transfer_config={"backend": "ipc"})

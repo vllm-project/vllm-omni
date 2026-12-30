@@ -14,6 +14,7 @@ import cache_dit
 import torch.nn as nn
 from cache_dit import BlockAdapter, DBCacheConfig
 from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+from cache_dit.caching.cache_contexts.cache_manager import ContextNotExistError
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cache.base import CacheBackend
@@ -240,24 +241,33 @@ def _make_pipeline_transformer_getter(
 
 
 def _clear_steps_computation_mask(transformer: nn.Module) -> None:
-    """Drop a retained SCM mask after a refresh with no predefined mask.
+    """Drop a retained SCM mask and reset its policy after a non-SCM refresh.
 
     Cache-DiT's ``BasicCacheConfig.update`` ignores ``None`` values, so
     ``cache_dit.refresh_context`` cannot remove an already installed
     ``steps_computation_mask`` by passing ``None``. Rebuild the contexts first,
-    then clear the mask on each installed context. Leaving a 20-step static mask
-    in place for a 5-step follow-up request would let the old plan skip that
-    request's final step.
+    then clear the mask and reset ``steps_computation_policy`` back to
+    ``"dynamic"`` on each installed context. Leaving an older mask or static
+    policy in place for an unsupported follow-up schedule (such as 3 or 5
+    steps) would let the old plan skip steps on the shorter run or retain stale
+    SCM policy state.
     """
     context_manager = getattr(transformer, "_context_manager", None)
     context_names = getattr(transformer, "_context_names", None)
     if context_manager is None or not isinstance(context_names, (list, tuple)):
         return
+    get_context = getattr(context_manager, "get_context", None)
+    if not callable(get_context):
+        return
     for context_name in context_names:
-        context = context_manager.get_context(context_name)
+        try:
+            context = get_context(context_name)
+        except ContextNotExistError:
+            continue
         cache_config = getattr(context, "cache_config", None)
         if cache_config is not None:
             cache_config.steps_computation_mask = None
+            cache_config.steps_computation_policy = "dynamic"
 
 
 def _build_cache_context_refresh(

@@ -386,7 +386,9 @@ class Harness:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.manager.shutdown()
 
-    async def open(self, session_id: str, config: DuplexSessionConfig | None = None) -> DuplexControlResultMessage:
+    async def open(
+        self, session_id: str, config: DuplexSessionConfig | None = None, *, wait_for_closing_slot: bool = True
+    ) -> DuplexControlResultMessage:
         limits = self.manager.runtime_config
         output_buffer = self.outputs.setdefault(
             session_id,
@@ -401,6 +403,7 @@ class Harness:
                 session_id=session_id,
                 session_config=config or DuplexSessionConfig(model="fake-model"),
                 output_buffer=output_buffer,
+                wait_for_closing_slot=wait_for_closing_slot,
             )
         )
         return await self.result()

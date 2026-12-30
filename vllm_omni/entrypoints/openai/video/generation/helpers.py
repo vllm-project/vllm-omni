@@ -70,6 +70,7 @@ from vllm_omni.entrypoints.openai.serving_video import (
     ReferenceAudio,
     ReferenceImage,
     ReferenceVideo,
+    ResolvedVideoParams,
     TimelineGuideInput,
     _stage_diffusion_model_class_name,
 )
@@ -324,7 +325,15 @@ def video_response_from_request(
     model_name: str, req: VideoGenerationRequest, video_params: VideoParams
 ) -> VideoResponse:
     duration_s = None
-    if req.seconds is not None:
+    size = req.output_size or req.size
+    seconds = req.seconds
+    if isinstance(video_params, ResolvedVideoParams):
+        size = video_params.size
+        duration_s = video_params.num_frames / video_params.fps
+        extra = req.extra_params or {}
+        requested = float(req.seconds or extra.get("seconds") or extra.get("duration") or duration_s)
+        seconds = str(max(1, round(requested)))
+    elif req.seconds is not None:
         duration_s = float(req.seconds)
     elif video_params.num_frames is not None and video_params.fps is not None:
         duration_s = video_params.num_frames / video_params.fps
@@ -332,14 +341,14 @@ def video_response_from_request(
     resp = VideoResponse(
         model=model_name,
         status=VideoGenerationStatus.QUEUED,
-        size=req.output_size or req.size,
+        size=size,
         prompt=req.prompt,
         quality=req.quality or "default",
         fps=video_params.fps,
         num_frames=video_params.num_frames,
         duration_s=duration_s,
     )
-    resp.seconds = str(req.seconds or resp.seconds)
+    resp.seconds = str(seconds or resp.seconds)
     return resp
 
 

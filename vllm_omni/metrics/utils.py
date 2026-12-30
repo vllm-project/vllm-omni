@@ -83,7 +83,7 @@ def extract_diffusion_scheduler_wait_ms(output: object) -> float | None:
     wait_ms = diffusion_output_metrics(output).get(metric_defs.SCHEDULER_QUEUE_WAIT_MS)
     if wait_ms is None:
         return None
-    return float(wait_ms)
+    return float(cast("str | bytes | bytearray | SupportsFloat | SupportsIndex", wait_ms))
 
 
 def observe_stage_workload_metrics(
@@ -438,9 +438,9 @@ def count_audio_chunk_frames(audio_chunk: object) -> int:
 def count_audio_frames(mm_out: Mapping[str, Any]) -> int:
     """Sum frame counts over all audio chunks in ``mm_out["audio"]`` or with other related keys.
 
-    For multi-dim tensors (e.g. shape ``[channels, samples]``) the last axis is
-    the sample dim; for 1-D tensors the only axis is the sample dim; scalars
-    count as 1. Missing or empty ``audio`` yields ``0``.
+    A single ``[samples, channels]`` waveform can declare its frame count in
+    ``metadata.audio.num_frames``. Otherwise the last axis is the sample axis.
+    Scalars count as 1. Missing or empty ``audio`` yields ``0``.
 
     Args:
         mm_out: A multimodal_output Mapping (plain ``dict`` or
@@ -450,12 +450,17 @@ def count_audio_frames(mm_out: Mapping[str, Any]) -> int:
     Returns:
         Total audio frames (samples) across all chunks.
     """
-    audio_chunks = None
-    if isinstance(mm_out, Mapping):
-        for key in ("audio", "model_outputs"):
-            audio_chunks = mm_out.get(key)
-            if audio_chunks is not None:
-                break
+    if not isinstance(mm_out, Mapping):
+        return 0
+    audio_chunks = mm_out.get("audio")
+    if audio_chunks is None:
+        audio_chunks = mm_out.get("model_outputs")
+    elif isinstance(metadata := mm_out.get("metadata"), Mapping):
+        audio_metadata = metadata.get("audio")
+        num_frames = audio_metadata.get("num_frames") if isinstance(audio_metadata, Mapping) else None
+        shape = getattr(audio_chunks, "shape", None)
+        if type(num_frames) is int and shape is not None and len(shape) == 2 and shape[0] == num_frames:
+            return num_frames
     if audio_chunks is None:
         return 0
     chunks = audio_chunks if isinstance(audio_chunks, list) else [audio_chunks]

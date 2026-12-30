@@ -81,7 +81,9 @@ class FakeDuplexEngine(FakeAsyncOmniEngine):
     def _result(self, operation: str, session_id: str, **fields: Any) -> DuplexControlResultMessage:
         return DuplexControlResultMessage(control_id="c", operation=operation, session_id=session_id, ok=True, **fields)
 
-    async def open_session_async(self, session_id, session_config, *, output_buffer, timeout=None):
+    async def open_session_async(
+        self, session_id, session_config, *, output_buffer, timeout=None, wait_for_closing_slot=True
+    ):
         self.opened.append((session_id, session_config))
         if self.open_error is not None:
             raise self.open_error
@@ -1039,25 +1041,33 @@ async def test_duplex_update_weights_matches_async_omni_contract(monkeypatch) ->
 async def test_duplex_update_weights_invalid_payloads_leave_fence_clean(monkeypatch) -> None:
     omni, _ = _make_omni(monkeypatch)
     calls = _patch_weight_sync_base(monkeypatch, omni)
+    per_rank = [{"names": ["w0"]}]
+    invalid_calls = (
+        (TypeError, lambda: omni.update_weights()),
+        (TypeError, lambda: omni.update_weights(None)),
+        (TypeError, lambda: omni.update_weights(request=None)),
+        (TypeError, lambda: omni.update_weights(update_info=None)),
+        (TypeError, lambda: omni.update_weights(request={}, update_info={})),
+        (ValueError, lambda: omni.update_weights(per_rank)),
+        (ValueError, lambda: omni.update_weights(update_info=per_rank)),
+        (
+            ValueError,
+            lambda: omni.update_weights(request=WeightTransferUpdateRequest(update_info=per_rank)),
+        ),
+    )
     try:
         for active in (False, True):
             if active:
                 await omni.start_weight_update("update-1")
-            invalid_calls = (
-                (TypeError, lambda: omni.update_weights()),
-                (TypeError, lambda: omni.update_weights(request=None)),
-                (TypeError, lambda: omni.update_weights(update_info=None)),
-                (TypeError, lambda: omni.update_weights(request={}, update_info={})),
-                (ValueError, lambda: omni.update_weights([{"names": ["w0"]}])),
-                (
-                    ValueError,
-                    lambda: omni.update_weights(request=WeightTransferUpdateRequest(update_info=[{"names": ["w0"]}])),
-                ),
-            )
             for error_type, call in invalid_calls:
                 with pytest.raises(error_type):
                     await call()
                 assert calls["update_weights"] == []
                 assert omni.duplex_weight_sync_state() == {"armed": active, "dirty": False, "sessions": []}
+            if active:
+                await omni.update_weights({"chunk": 0})
+                assert calls["update_weights"] == [(({"chunk": 0},), True)]
+                await omni.finish_weight_update("weights-1")
+                assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
     finally:
         omni.shutdown()
