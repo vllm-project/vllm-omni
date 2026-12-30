@@ -18,7 +18,12 @@ from vllm_omni.platforms.npu.models.minicpmo_5_5_model_state import NPUMiniCPMO5
 from vllm_omni.worker.model_states import init_omni_model_state
 from vllm_omni.worker.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"npu": "A5"}, num_cards=1)]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.omni,
+    *hardware_marks(res={"npu": "A3"}, num_cards=1),
+    *hardware_marks(res={"npu": "A5"}, num_cards=1),
+]
 
 
 def test_hybrid_state_uses_ascend_attention_and_gdn(monkeypatch):

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Offline MiniCPM-o 5.5 turn inference on two H100s."""
+"""Offline MiniCPM-o 5.5 turn inference on two H100s or two Ascend NPUs."""
 
 from pathlib import Path
 
@@ -20,7 +20,8 @@ _RUNNER = (
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
+@hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_runner", [_RUNNER], indirect=True)
 def test_image_to_text(omni_runner, omni_runner_handler, run_level: str) -> None:
     result = omni_runner_handler.send_omni_request(

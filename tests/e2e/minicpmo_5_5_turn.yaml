@@ -4,6 +4,7 @@ session_mode: turn
 connectors:
   connector_of_shared_memory:
     extra:
+      codec_first_chunk_frames: 50
       codec_chunk_frames: 50
       codec_left_context_frames: 3
       token2wav_n_timesteps: 10
@@ -42,3 +43,29 @@ platforms:
         async_scheduling: null
         default_sampling_params:
           stop_token_ids: [6561]
+  npu:
+    stages:
+      - stage_id: 0
+        max_num_batched_tokens: 2048
+        gpu_memory_utilization: 0.72
+        kv_cache_memory_bytes: 1610612736
+        attention_config: {}
+        compilation_config: &npu_eager
+          mode: 0
+          cudagraph_mode: NONE
+          custom_ops: [all]
+        skip_mm_profiling: true
+        renderer_num_workers: 1
+      - stage_id: 1
+        async_scheduling: false
+        max_num_batched_tokens: 2048
+        max_logprobs: 0
+        kv_cache_memory_bytes: 536870912
+        enable_flashinfer_autotune: false
+        compilation_config: *npu_eager
+        default_sampling_params:
+          stop_token_ids: [6561]
+      - stage_id: 2
+        async_scheduling: false
+        enable_flashinfer_autotune: false
+        compilation_config: *npu_eager

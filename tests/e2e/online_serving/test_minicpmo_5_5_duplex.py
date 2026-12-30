@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Realtime duplex speech on the two-H100 MiniCPM-o 5.5 deployment."""
+"""Realtime duplex speech on CUDA and Thinker-only duplex on Ascend NPU for MiniCPM-o 5.5."""
 
 import argparse
 import asyncio
@@ -30,6 +30,16 @@ _SPEAK_AFTER_5S = {"force_listen_count": 5, "ls_speak_threshold": 0.0}
 _SERVER = OmniServerParams(
     model="openbmb/MiniCPM-o-5_5",
     stage_config_path=get_deploy_config_path("minicpmo_5_5_audio.yaml"),
+    server_args=["--trust-remote-code"],
+    stage_init_timeout=1800,
+    init_timeout=1800,
+)
+
+# Ascend CI does not bundle an NPU port of minicpmo-utils's causal StepAudio2
+# decoder, so NPU duplex exercises the Thinker-only realtime pipeline.
+_NPU_THINKER_SERVER = OmniServerParams(
+    model="openbmb/MiniCPM-o-5_5",
+    stage_config_path=str(Path(__file__).resolve().parents[1] / "minicpmo_5_5_duplex_thinker_npu.yaml"),
     server_args=["--trust-remote-code"],
     stage_init_timeout=1800,
     init_timeout=1800,
@@ -99,3 +109,23 @@ def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
         interrupt_wav=validated_soft_interrupt_wav(),
     )
     asyncio.run(asyncio.wait_for(probe(args, tools), timeout=120))
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=2)
+@hardware_test(res={"npu": "A5"}, num_cards=2)
+@pytest.mark.parametrize("omni_server", [_NPU_THINKER_SERVER], indirect=True)
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param(False, marks=[pytest.mark.core_model, pytest.mark.advanced_model], id="no_tools"),
+        pytest.param(True, marks=[pytest.mark.advanced_model], id="tools"),
+    ],
+)
+def test_duplex_thinker_cancel_and_reply_npu(omni_server, tools: bool) -> None:
+    args = argparse.Namespace(
+        url=realtime_url(omni_server),
+        model=omni_server.model,
+        question_wav=validated_input_wav(),
+        interrupt_wav=validated_soft_interrupt_wav(),
+    )
+    asyncio.run(asyncio.wait_for(probe(args, tools, modalities=("text",)), timeout=120))

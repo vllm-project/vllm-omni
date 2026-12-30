@@ -10,9 +10,15 @@ from vllm_omni.clients.duplex import DuplexClient, EventCollector, read_pcm16_wa
 from vllm_omni.clients.minicpmo_4_5 import create_duplex_session_config
 
 
-async def probe(args: argparse.Namespace, tools: bool) -> None:
+async def probe(
+    args: argparse.Namespace,
+    tools: bool,
+    *,
+    modalities: tuple[str, ...] = ("text", "audio"),
+) -> None:
     weather = {"type": "function", "name": "weather", "parameters": {"type": "object", "properties": {}}}
     config = create_duplex_session_config(
+        modalities=modalities,
         temperature=0.0,
         max_output_tokens=8,
         instructions="Answer in detail, using at least three sentences.",
@@ -53,9 +59,14 @@ async def probe(args: argparse.Namespace, tools: bool) -> None:
         await ask(args.interrupt_wav)
         reply = await until("response.done")
         assert reply["id"] != first and reply["status"] == "completed", reply["status"]
-        pcm = b"".join(seen.response_audio[reply["id"]])
-        assert seen.output_sample_rate_hz == 24000 and any(pcm)
-        print(f"tools={tools} cancelled={first} completed={reply['id']} samples={len(pcm) // 2}")
+        if "audio" in modalities:
+            pcm = b"".join(seen.response_audio[reply["id"]])
+            assert seen.output_sample_rate_hz == 24000 and any(pcm)
+            print(f"tools={tools} cancelled={first} completed={reply['id']} samples={len(pcm) // 2}")
+        else:
+            text = seen.response_text(reply["id"]).strip()
+            assert text, reply
+            print(f"tools={tools} cancelled={first} completed={reply['id']} chars={len(text)}")
         await client.close()
 
 

@@ -41,3 +41,18 @@ def test_npu_base_matches_expected_vllm_version(dockerfile: str):
     lines = (ROOT / "docker" / dockerfile).read_text().splitlines()
     assert "ARG VLLM_ASCEND_VERSION=v0.36.0" in lines
     assert "ARG NPU_EXPECTED_VLLM_VERSION=0.36.0" in lines
+
+
+def test_npu_ci_dockerfile_stages_minicpmo_5_5_backport_with_same_pin():
+    cuda = (ROOT / "docker/Dockerfile.ci").read_text()
+    npu = (ROOT / "docker/Dockerfile.npu.ci").read_text()
+    commit_url = "https://github.com/vllm-project/vllm/commit/d3e0270018e5f77054b3de951855007238176cd9.diff"
+    checksum = "ed3a937bbba99e42fc6986a6b85e544be125be0d88d8aa256d9f4a41f6beb41f"
+    for text in (cuda, npu):
+        assert commit_url in text
+        assert checksum in text
+        assert "/opt/minicpmo-5-5" in text
+        assert "git apply --include='vllm/model_executor/models/minicpm*.py' model.diff" in text
+    assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c" in npu
+    npu_commands = "\n".join(line for line in npu.splitlines() if not line.lstrip().startswith("#"))
+    assert "minicpmo-utils" not in npu_commands

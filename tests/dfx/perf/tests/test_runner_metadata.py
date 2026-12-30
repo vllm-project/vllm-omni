@@ -1341,6 +1341,14 @@ def test_minicpmo_5_5_duplex_eval_session_capacity(monkeypatch):
     assert stages[2].yaml_engine_args["additional_config"]["tts_flow_steps"] == 10
 
 
+def test_minicpmo_5_5_ready_perf_covers_cuda_and_npu():
+    config = json.loads(Path(__file__).with_name("test_minicpmo_5_5_ready.json").read_text())[0]
+    assert config["server_params"]["model"] == "openbmb/MiniCPM-o-5_5"
+    assert config["mark"][0]["hardware_marks"] == {"res": {"cuda": "H100", "npu": "A3"}, "num_cards": 2}
+    assert "core_model" in config["mark"] and "omni" in config["mark"]
+    assert config["benchmark_params"][0]["dataset_name"] == "seed-tts"
+
+
 def test_minicpmo_duplex_eval_c1_shares_server_and_skips_judging(monkeypatch, pytestconfig, minicpmo_duplex_config):
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts import run_benchmark

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Online MiniCPM-o 5.5 turn inference on two H100s."""
+"""Online MiniCPM-o 5.5 turn inference on two H100s or two Ascend NPUs."""
 
 from pathlib import Path
 
@@ -22,7 +22,8 @@ _SERVER = OmniServerParams(
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
+@hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
 def test_text_to_text(omni_server, openai_client) -> None:
     openai_client.send_omni_request(
@@ -38,7 +39,8 @@ def test_text_to_text(omni_server, openai_client) -> None:
 
 
 @pytest.mark.advanced_model
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
+@hardware_test(res={"npu": "A5"}, num_cards=2)
 @pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
 def test_streaming_speech(omni_server, openai_client) -> None:
     responses = openai_client.send_omni_request(
