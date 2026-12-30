@@ -35,12 +35,8 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     is_camera_observation,
 )
 
-#: Room for finished tool calls and results in full_history and recent prompts, as JSON text.
 MAX_FINISHED_TOOL_CHARS = 8192
-#: Finished results up to this length stay whole, such as an order confirmation.
 MAX_WHOLE_RESULT_CHARS = 256
-#: What stays of a longer one. It is short on purpose: shown 256 characters of a long report,
-#: the model said it can't tell what the rest was, instead of looking it up again.
 CUT_RESULT_CHARS = 64
 
 

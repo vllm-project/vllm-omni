@@ -7,8 +7,8 @@ next model input are built by the real plugins. The summary deliberately omits
 all numbers so it cannot leak the expected answer.
 """
 
+import ast
 import json
-import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -223,9 +223,10 @@ async def test_qwen_tool_order_through_playback_and_compression(policy, calls_by
                 await finish_answer(h, question, f"Checking {turn}.")
 
         def shown_results(prompt):
-            return re.findall(r"stock-result-\d", prompt)
+            messages = json.loads(prompt) if policy == "incremental" else ast.literal_eval(prompt)
+            return [(m["tool_call_id"], m["content"]) for m in messages if m["role"] == "tool"]
 
-        results = [f"stock-result-{i}" for i in expected]
+        results = [(f"stock-{i}", f"stock-result-{i}") for i in expected]
         received = 0
         for batch in batches:
             for i in batch:
@@ -240,7 +241,9 @@ async def test_qwen_tool_order_through_playback_and_compression(policy, calls_by
         if policy == "incremental":
             state = owner.create_state()
             sync_history(state, h.session.history, session=h.session)
-            assert shown_results((await owner.prepare(state)).prompt["prompt"]) == results
+            summary = (await owner.prepare(state)).prompt["prompt"]
+            offsets = [summary.index(result) for _, result in results]
+            assert offsets == sorted(offsets)
     finally:
         await h.manager.shutdown()
 

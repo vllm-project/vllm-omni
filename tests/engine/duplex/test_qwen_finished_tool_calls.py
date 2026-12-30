@@ -112,7 +112,6 @@ async def test_only_the_new_result_waits_for_an_answer(policy):
     try:
         await buy(h, "milk")
         await ask_and_return_result(h, "eggs")
-        # The finished result has its answer behind it. Only the new one ends the prompt.
         assert last_prompt(h) == [*finished("milk"), "Buy eggs.", "buy_eggs", "result-eggs"]
     finally:
         await h.manager.shutdown()
@@ -127,7 +126,6 @@ async def test_recent_clips_a_finished_call_with_its_turn():
             await buy(h, item)
         await h.run(user_message(QUESTION))
         await h.run(CreateResponse())
-        # The 16-message window starts at the second answer and rounds out to its question.
         kept = [part for item in items[1:] for part in finished(item)]
         assert last_prompt(h) == [*kept, QUESTION]
     finally:
@@ -162,7 +160,6 @@ async def test_long_result_is_shown_whole_once_and_then_cut(policy, extra):
 async def test_oldest_calls_leave_when_the_room_is_used_up(policy):
     h = await open_session(policy)
     try:
-        # Two of these fit, counted in characters of any language.
         for item in ("milk", "eggs", "rice"):
             await buy(h, item, arguments=HALF_THE_ROOM)
         await h.run(user_message(QUESTION))

@@ -32,7 +32,9 @@ When `history_policy` is omitted, the duplex adapter uses `full_history`. Every
 request includes the effective original Session history and retained input audio
 and images. It does not discard old turns or substitute transcripts for their
 media. The newest finished tool calls and their results stay with the answer
-that used them, up to 8,192 characters of JSON text. A result stays whole until
+that used them. The prompt keeps up to 8,192 characters of finished calls and
+results as JSON text. It always keeps the calls for the newest such answer,
+even if they exceed the limit. Arguments stay whole. A result stays whole until
 an answer has used it. After that, a result longer than 256 characters is cut
 to its first 64 and marked, so put what later questions need first, for example
 an order number. A tool that only looks something up can also be called again.

@@ -2437,8 +2437,6 @@ async def test_user_turn_before_playback_ack_still_sees_the_tool_pair():
             h.session.runtime_config
         )
         await h.run(AckPlayback(response_id=response_id, played_ms=1000))
-        # The item was reserved, so this ACK still stores the answer with its
-        # pair. The next prompt must show the pair once.
         assert [message["content"] for message in h.session.history if message.get("role") == "assistant"] == ["sunny"]
         assert not h.session.runtime_config.get("qwen_tool_turns_inflight")
         await h.run(append_audio(value=-0.25))

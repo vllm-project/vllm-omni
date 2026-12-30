@@ -340,11 +340,10 @@ async def test_calls_of_one_response_stay_in_one_assistant_message(policy):
         rid = h.port.submissions[-1].context.request_id
         await h.deliver_and_settle(tts_output(rid, samples=0, text="All sunny.", finished=True), stage_id=0)
         await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
-        if policy == "incremental":
-            await user("Thanks.")
-            await h.run(CreateResponse())
-            first, third = first[::2], third[:1]
-            assert _calls(prompt()) == [first, *first, second, *second, third, *third]
+        await user("Thanks.")
+        await h.run(CreateResponse())
+        first, third = first[::2], third[:1]
+        assert _calls(prompt()) == [first, *first, second, *second, third, *third]
         assert not any(event.type == "error" for event in h.events)
     finally:
         await h.manager.shutdown()
