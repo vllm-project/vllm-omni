@@ -16,8 +16,8 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import CosyVoice3Model, _CosyVoice3RejectionSampler
 from vllm_omni.model_executor.models.cosyvoice3.dspark import UNIFIED_MASK_TOKEN_ID, converted_config
-from vllm_omni.worker_v2 import staged_writes
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker import staged_writes
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -230,7 +230,7 @@ def test_talker_draft_tuple_is_unwrapped_before_logits_and_omni_output(cg_mode, 
     monkeypatch.setattr(runner, "_make_dummy_input_batch", MagicMock(return_value=input_batch))
     monkeypatch.setattr(runner, "_prepare_mm_inputs", MagicMock(return_value=(input_batch.input_ids, embeds, None)))
     monkeypatch.setattr(runner, "_forward_context", lambda *args, **kwargs: nullcontext())
-    monkeypatch.setattr("vllm_omni.worker_v2.omni_model_runner.build_slot_mappings_by_layer", lambda *args: {})
+    monkeypatch.setattr("vllm_omni.worker.omni_model_runner.build_slot_mappings_by_layer", lambda *args: {})
     batch_desc = SimpleNamespace(cg_mode=cg_mode, num_reqs=1, num_tokens=1, num_active_loras=0, max_query_len=1)
     runner._dispatch_batch_descriptor = MagicMock(return_value=(batch_desc, None))
     runner.cudagraph_manager = MagicMock()

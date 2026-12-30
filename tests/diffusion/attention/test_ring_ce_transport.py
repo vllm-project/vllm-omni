@@ -22,7 +22,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks, hardware_test
 from tests.helpers.runtime import get_open_port
 from vllm_omni.diffusion.attention.backends import ring_flash_attn
 from vllm_omni.diffusion.attention.backends.ring import ce_transport
@@ -170,10 +170,15 @@ def test_ce_transport_matches_ring_comm_8_ranks():
     _spawn(_run_ce_matches_ring_comm, 8, needs_peer_access=True)
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2)
+@pytest.mark.parametrize(
+    "sku",
+    [
+        pytest.param("L4", marks=hardware_marks(res={"cuda": "L4"}, num_cards=2)),
+    ],
+)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 @pytest.mark.core_model
-def test_ce_transport_falls_back_when_peer_mapping_fails():
+def test_ce_transport_falls_back_when_peer_mapping_fails(sku):
     _spawn(_run_ce_falls_back, 2)
 
 
@@ -288,6 +293,7 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
             patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
             patch.setattr(torch.cuda, "Event", event)
             patch.setattr(torch.accelerator, "synchronize", lambda _device: None)
+            patch.setattr(torch.accelerator, "empty_cache", lambda: None)
             patch.setattr(ce_transport, "_copy_stream", lambda _device: stream)
             patch.setattr(
                 ce_transport.symm_mem,
@@ -471,7 +477,7 @@ def test_ce_success_and_nccl_error_behavior_are_preserved(monkeypatch, ce):
             )
 
 
-def _run_ce_fatal_worker(marker_path: str) -> None:
+def _run_ce_fatal_worker(marker_path: str, ready: Path) -> None:
     from pathlib import Path
 
     with pytest.MonkeyPatch.context() as patch:
@@ -486,6 +492,7 @@ def _run_ce_fatal_worker(marker_path: str) -> None:
             return torch.zeros_like(q), torch.zeros(q.shape[0], q.shape[2], q.shape[1])
 
         patch.setattr(ring_flash_attn, "select_flash_attn_impl", lambda *_args, **_kwargs: attention)
+        ready.touch()
         try:
             ring_flash_attn.ring_flash_attn_forward(
                 group, qkv, qkv, qkv, softmax_scale=0.25, causal=False, attn_type=AttnType.FA
@@ -549,9 +556,20 @@ def test_ce_rank_local_error_terminates_worker_and_executor_group(tmp_path, monk
     ctx = torch.multiprocessing.get_context("spawn")
     blocked = ctx.Event()
     marker = tmp_path / "reused_worker"
-    failing = ctx.Process(target=_run_ce_fatal_worker, args=(str(marker),))
-    peers = [ctx.Process(target=blocked.wait, args=(60,)) for _ in range(2)]
-    _assert_ce_worker_group_exits([failing, *peers], 0, marker, monkeypatch)
+    ready = tmp_path / "cpu-ready"
+    failing = ctx.Process(target=_run_ce_fatal_worker, args=(str(marker), ready))
+    peers = [ctx.Process(target=blocked.wait, args=(180,)) for _ in range(2)]
+
+    def wait_for_worker(completed: threading.Event) -> None:
+        # As in the GPU test, keep spawn and imports out of the teardown deadline.
+        deadline = time.monotonic() + 120
+        while not ready.exists():
+            if completed.wait(timeout=0.1):
+                assert ready.exists(), "a worker exited before the CPU ring was ready"
+                return
+            assert time.monotonic() < deadline, "CPU ring worker did not start within 120 seconds"
+
+    _assert_ce_worker_group_exits([failing, *peers], 0, marker, monkeypatch, on_started=wait_for_worker)
 
 
 class _InjectedCeExecutionError(RuntimeError):

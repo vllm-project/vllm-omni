@@ -82,9 +82,11 @@ class DistributedLTX2VideoDiffusionDecoderModel(LTX2VideoDiffusionDecoderModel, 
 
     @classmethod
     def from_pretrained(cls, *args: Any, **kwargs: Any):
-        model = super().from_pretrained(*args, **kwargs)
+        """Return what diffusers returns, after initializing the model's distributed state."""
+        loaded = super().from_pretrained(*args, **kwargs)
+        model = loaded[0] if isinstance(loaded, tuple) else loaded
         model.init_distributed()
-        return model
+        return loaded
 
     def set_parallel_size(self, parallel_size: int, mode: str = "tile") -> None:
         if mode != "tile":

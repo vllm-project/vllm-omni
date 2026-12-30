@@ -136,25 +136,48 @@ class ARDiffusionSegmentedKVState:
         count = self.history_tokens
         return tuple((key[:count], value[:count]) for key, value in staging.layers)
 
+    def condition_views(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Borrow this layer's staged condition rows for the prepared shape.
+
+        A model that keeps condition K/V elsewhere writes them here before
+        ``assemble`` and passes ``None`` for them; the rows stay valid until
+        the next forward assembles this layer.
+        """
+        self._check_open()
+        self._validate_layer(layer_idx)
+        staging = self._staging()
+        if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
+            raise RuntimeError("prepare_layer_views() must precede reading condition views")
+        media_tokens, condition_tokens = self._prepared
+        start = self.history_tokens + media_tokens
+        key, value = staging.layers[layer_idx]
+        return key[start : start + condition_tokens], value[start : start + condition_tokens]
+
     def assemble(
         self,
         layer_idx: int,
-        k_condition: torch.Tensor,
-        v_condition: torch.Tensor,
+        k_condition: torch.Tensor | None,
+        v_condition: torch.Tensor | None,
         k_media: torch.Tensor,
         v_media: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return the exact initialized ``[history | media | condition]`` rows."""
+        """Return the exact initialized ``[history | media | condition]`` rows.
+
+        ``None`` condition K/V keep the rows already written through
+        ``condition_views``.
+        """
         self._check_open()
         self._validate_layer(layer_idx)
         staging = self._staging()
         if self._prepared is None or staging.owner is not self or staging.revision != self._revision:
             raise RuntimeError("prepare_layer_views() must precede segmented attention")
+        if (k_condition is None) != (v_condition is None):
+            raise ValueError("Pass both condition key and value, or neither")
         media_tokens, condition_tokens = self._prepared
-        for key, value, count in (
-            (k_media, v_media, media_tokens),
-            (k_condition, v_condition, condition_tokens),
-        ):
+        checked = [(k_media, v_media, media_tokens)]
+        if k_condition is not None:
+            checked.append((k_condition, v_condition, condition_tokens))
+        for key, value, count in checked:
             expected = (count, self.cache.num_kv_heads, self.cache.head_size)
             if tuple(key.shape) != expected or tuple(value.shape) != expected:
                 raise ValueError(f"Segmented KV expected key/value shape {expected}")
@@ -169,8 +192,9 @@ class ARDiffusionSegmentedKVState:
         end = media_end + condition_tokens
         key[start:media_end].copy_(k_media)
         value[start:media_end].copy_(v_media)
-        key[media_end:end].copy_(k_condition)
-        value[media_end:end].copy_(v_condition)
+        if k_condition is not None:
+            key[media_end:end].copy_(k_condition)
+            value[media_end:end].copy_(v_condition)
         self._assembled.add(layer_idx)
         return key[:end], value[:end]
 

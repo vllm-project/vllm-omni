@@ -14,16 +14,13 @@ class ActionCaptureEncodeError(ValueError):
     """A capture entry cannot be carried: the step must fail, not report sampled-nothing."""
 
 
-def encode_action_capture_step(
-    entries: Mapping[str, Any], batch_req_ids: Iterable[str]
-) -> tuple[dict[str, bytes], set[str]]:
+def encode_action_capture_step(entries: Mapping[str, Any], batch_req_ids: Iterable[str]) -> dict[str, bytes]:
     """Serialize one step's capture entries for the requests in the batch.
 
     Every key must be a request of this step's batch and every payload a mapping;
     the output arrays are indexed by the batch's request ids, so an entry keyed
     otherwise would vanish between the runner and the ledger and read as a step
-    that sampled nothing. Returns the encoded payloads and the ids expected to
-    carry one.
+    that sampled nothing. The encoded keys identify the expected requests.
 
     Raises:
         ActionCaptureEncodeError: On a key outside the batch or a non-mapping payload.
@@ -40,7 +37,7 @@ def encode_action_capture_step(
         if not isinstance(unit_payload, Mapping):
             raise ActionCaptureEncodeError(f"action capture payload for {req_id!r} must be a mapping")
         encoded[req_id] = encode_unit_payload(dict(unit_payload))
-    return encoded, set(encoded)
+    return encoded
 
 
 __all__ = ["ActionCaptureEncodeError", "encode_action_capture_step"]

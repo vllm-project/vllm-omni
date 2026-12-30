@@ -6,7 +6,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import talker_kstep_frames
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 class NPUOmniModelState(OmniModelState, AscendModelState):
