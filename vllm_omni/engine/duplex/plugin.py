@@ -1260,8 +1260,8 @@ class DuplexModelPlugin(ABC):
     ) -> dict[str, object] | None:
         """Record the source of a published call for later result insertion.
 
-        A non-resumable request with a history snapshot supplies its submitted
-        position and source ID. Other calls use the live history at publication.
+        A non-resumable request supplies its submitted position and source ID.
+        Other calls use the live history at publication.
         """
         del runtime_config, call_id, history_len
         return None
@@ -1383,6 +1383,7 @@ class DuplexModelPlugin(ABC):
             "type": "function_call_output",
             "call_id": origin.call_id,
             "output": abandoned_tool_call_notice(abandonment.reason),
+            "response_id": origin.response_id,
         }
         if origin.name is not None:
             item["name"] = origin.name

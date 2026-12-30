@@ -604,11 +604,11 @@ class ModelChannel:
                 stage_id=stage_id, runtime_config=self._ctx.manager.runtime_config
             )
             if view_policy is None and not self._ctx.plugin.uses_history_context:
-                history, item_ids = session.history_for_prompt()
+                history, item_ids, source_ids = session.history_for_prompt()
                 snapshot = None
             else:
                 snapshot = session.history_snapshot()
-                history, item_ids = session.history, snapshot.item_ids
+                history, item_ids, source_ids = session.history, snapshot.item_ids, snapshot.source_ids
             user_item_ids = tuple(
                 item_id
                 for item_id, message in zip(item_ids, history)
@@ -623,6 +623,7 @@ class ModelChannel:
                 # as read-only; only the session writes authoritative history.
                 "conversation": list(history),
                 "conversation_item_ids": item_ids,
+                "conversation_source_ids": source_ids,
                 # Public IDs can be reused; source IDs survive transcript
                 # updates but change when an item is deleted and recreated.
                 "conversation_user_source_ids": dict(
@@ -793,10 +794,10 @@ class ModelChannel:
                 update = session.commit_append(reservation)
                 self._reported_compacted_seq = compacted_seq
                 session.bind_stage_request(stage_id, request_id, fence=fence)
-                if snapshot is not None and not resumable:
+                if not resumable:
                     session.request_resources[(stage_id, request_id)].tool_history_anchor = (
-                        len(snapshot.source_ids),
-                        snapshot.source_ids[-1] if snapshot.source_ids else None,
+                        len(source_ids),
+                        source_ids[-1] if source_ids else None,
                     )
                 self._ctx.plugin.commit_append_plan(request_id)
                 if interruption:

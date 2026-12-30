@@ -1990,6 +1990,26 @@ aware, so a locally full frontend can return `resource_exhausted` with
 `retryable: true` even when another has room. Clients reconnect with backoff;
 an established session never moves to another frontend.
 
+With `--duplex-capacity-routing`, the API process accepting a Realtime
+WebSocket waits for the initial settings before choosing an owner. It samples
+local capacity directly and asks peers over private Unix sockets. It caches
+reports briefly and subtracts its own pending opens when ranking owners.
+The owner's session manager and replica placement decide admission. The
+ingress tries other owners after an explicit capacity refusal, including
+owners whose report was full. If a frontend is full while a session is closing,
+a routed open gets an immediate refusal so it can try another owner. The
+closing session holds its slot until stage cleanup finishes. If the open reply
+never arrives, the ingress returns a retryable timeout and stops the
+attempt. The owner closes any session it opened. Trying another owner
+could create a duplicate session.
+
+On equal capacity, the accepting worker prefers itself. It runs the local
+handler directly on the client WebSocket. Only sessions owned by another
+worker relay frames over a private Unix socket. The owner inherits the
+client's trace. The client receives the owner's close code and reason.
+A close frame without a code maps to 1000. Losing the owner connection
+without a close frame after admission maps to 1011.
+
 When enabled, warmup runs against the local engine and owned groups rather than
 connecting through the public listener. PersonaPlex keeps its opt-in behavior:
 `duplex_session.warmup_frames` must be positive. Each frontend keeps its own
@@ -2067,12 +2087,13 @@ call book (#8758) validates each output and supplies the original `name` and
 
 Qwen3-Omni `parse_function_call` reads Hermes `<tool_call>` tags. A Thinker
 chunk can publish multiple calls. `note_published_function_call` records the
-history position for each call. With `incremental`, it also records the
-source ID from the submitted request. On a result,
+history position and source ID from the submitted request. On a result,
 `runtime_config_for_function_output` requires the original name and arguments
 and queues the pair at its originating position. Before a bare
 `response.create`, Qwen drops waiting results whose source ID has been
-deleted. Compression preserves that ID. A surviving result can open a
+deleted. When building a prompt, the source ID decides where the pair goes,
+so deleting or adding other items does not move it to another question.
+Compression preserves that ID. A surviving result can open a
 conversation request through `has_pending_tool_followup`. `plan_append`
 splices the pairs into the prompt, and `runtime_patch_for_submitted_prompt`
 assigns them to the accepted response. Qwen rejects `tool_choice: none`.
@@ -2875,12 +2896,21 @@ cancels its tasks and releases its recordings.
 The [default CUDA deployment](../serving/realtime_duplex_api.md#minicpm-o-55)
 uses `minicpmo_5_5.yaml` for both session modes. Checkpoint discovery reads
 the selected pipeline from the same file as an explicit launch.
+The optional [H200 deployment profile](gh-file:vllm_omni/deploy/minicpmo_5_5_h200.yaml)
+restores the 32-session, 98,304-token duplex profile on larger GPUs.
 With `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`,
 the three-stage speech pipeline runs the full BF16 Thinker on GPU 0
 and shares GPU 1 between the Talker and vocoder. Set it to `thinker`
 for the eager TP2 Thinker with up to eight text-only sessions or
 `turn` for turn-based speech with FP16 Flow and HiFT.
-The separate `minicpmo_5_5_audio.yaml` still runs TP2 speech.
+On Ascend, `turn` and `thinker` select an eager TP2 Thinker from the
+same file. The Thinker-only profile uses an 8,192-token context and
+does not require the speech decoder.
+
+The separate `minicpmo_5_5_audio.yaml` runs TP2 speech with an eight-session
+limit shared by all three stages. On CUDA, only the Talker enables
+decode graphs. Its 13-frame step matches the opening codec block described
+below. The eager FP32 vocoder caches one reference setup per worker.
 The legacy explicit YAML key `pipeline: minicpmo_5_5` selects the
 Thinker-only pipeline independently of the default profile.
 Turn mode uses the upstream 5.5 processor and its `<|image_pad|>` and
@@ -3038,7 +3068,7 @@ into the fixed convolution filters before capture. With `tts_hift_fp16`
 enabled, it also casts the waveform decoder's filters once while keeping
 the pitch predictor in its native precision.
 The Thinker admits one new prefill per scheduling step to limit the cost
-of uncommon batch layouts. Up to 32 sessions can remain active and
+of uncommon batch layouts. Up to 16 sessions can remain active and
 share decode steps.
 
 With `duplex_cache_ref_audio` enabled and no LoRA, each Thinker worker
@@ -3102,9 +3132,9 @@ interval between packets. Compare playback deadlines and audio duration
 alongside packet latency.
 
 The default `duplex` profile uses the same speech and sampling settings for all
-sessions. All three stages share the 32-session limit. The
+sessions. All three stages share the 16-session limit. The
 Thinker captures decode graphs for batches of one through eight and
-for larger batches up to 32. For repeated sampling policies it replays
+for larger batches up to 16. For repeated sampling policies it replays
 temperature, top-k, top-p and softmax in a CUDA graph. Random draws and
 the check for the end of a chunk stay outside the graph.
 
@@ -3273,12 +3303,17 @@ or emit another result event. History stays local to one session.
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
-For Qwen incremental, each request retains the last Session source ID in
-its input snapshot. If the request asks about Paris and a camera frame
+Under every Qwen history policy, each request retains the last Session source
+ID in its input snapshot. If the request asks about Paris and a camera frame
 arrives before the model calls a weather tool, the question still owns the
 call. Deleting that frame keeps the result. Deleting the question removes it.
-A summarized or clipped frame can still be a valid source. Qwen inserts the call and result
-before any later original messages, even when the frame itself is absent.
+If the submitted request already ended with a frame or an earlier answer, that
+message owns the call instead. Deleting it removes the result, and a bare
+`response.create` then needs other unanswered input. Deleting only the question
+keeps the result with that message.
+With `incremental`, a summarized or clipped frame can still be a valid source.
+Qwen inserts the call and result before any later original messages, even when
+the frame itself is absent.
 A pending result can supply the entire current input, even after compression
 covers every original message. In that case every earlier turn is optional
 when fitting the prompt. A capacity rejection leaves the result available for
@@ -3288,12 +3323,15 @@ the next response.
 When the answer commits, including on playback acknowledgement, the Session
 attaches the calls and results to that answer's source. The snapshot keeps
 the original message indices and client-visible `session.history` unchanged.
-Qwen orders pairs by their prompt positions, keeping delivery order for
-ties. It replays them as `assistant.tool_calls` and `role=tool` after their
-originating messages within the turn. A result from an earlier turn stays
-with the answer that consumed it. When results trigger separate answers,
-each new batch follows the previously committed results, even if it came
-from an earlier question. Playback and compression preserve that order.
+Qwen replays pairs as `assistant.tool_calls` and `role=tool` after their
+originating messages within the turn. At each prompt position, responses
+appear in order of their first result. Calls of one response share one
+assistant message, followed by their results in delivery order, even if
+another response delivered a result in between. A result from an
+earlier turn stays with the answer that consumed it. When results
+trigger separate answers, each new batch follows the previously
+committed results, even if it came from an earlier question. Playback
+and compression preserve that order.
 Deleting the answer or originating item removes the corresponding steps
 and invalidates affected summaries.
 
