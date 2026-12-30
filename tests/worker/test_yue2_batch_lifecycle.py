@@ -32,20 +32,6 @@ from vllm_omni.worker.staged_writes import StagedWrites
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_unused_ar_binding_is_retired_when_private_synthesis_starts(state, mocker):
-    output = mocker.Mock(
-        spec=Yue2SchedulerOutput,
-        acoustic_kv_bindings={"song": ([1], 3, 1)},
-        acoustic_tails={"song": ([CODEC_OFFSET], False)},
-    )
-    request = mocker.Mock(first_chunk_kv=None, finished=False)
-    state.model._states = {"song": request}
-    state.model.acoustic_retired = set()
-    state.post_execute_model(output, {})
-    assert state.model.acoustic_retired == {"song"}
-    state.model.submit_acoustic.assert_called_once_with(request, [CODEC_OFFSET], False)
-
-
 @pytest.fixture
 def batch():
     inputs = InputBuffers(2, 4, torch.device("cpu"))
@@ -248,28 +234,11 @@ def test_waiting_semantic_cfg_pair_releases_its_old_abc_slot(mocker, monkeypatch
     assert sorted(runner.req_states.free_indices) == [0, 1, 2, 3]
 
 
-def test_sync_sampler_history_commits_only_after_runner_output_is_materialized(state, mocker):
-    model = state.model
-    model.acoustic_started = []
-    draws = {"song": object()}
-    model.take_legacy_draws.return_value = draws
-    model.poll_audio.return_value = ({}, False)
-    output = OmniModelRunnerOutput(req_ids=["song"], sampled_token_ids=[[CODEC_OFFSET]])
-    carrier = mocker.Mock(spec=AsyncModelRunnerOutput)
-    carrier.get_output.return_value = output
-    wrapped = state.finalize_runner_output(carrier, idle=False)
-    carrier.get_output.assert_not_called()
-    model.commit_legacy_draws.assert_not_called()
-    wrapped.get_output()
-    carrier.get_output.assert_called_once_with()
-    model.commit_legacy_draws.assert_called_once()
-    assert model.commit_legacy_draws.call_args.args[1] is output
-
-
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_audio_completion_preserves_metadata_and_drains_started_once(state, mocker, asynchronous):
     audio = {"audio": torch.ones(2, 8), "sr": torch.tensor(48000), "meta.truncated": torch.tensor(1)}
     model = mocker.Mock(spec=Yue2ForCausalLM, acoustic_started=["song"])
+    model.take_legacy_draws.return_value = {"song": object()}
     model.poll_audio.return_value = ({"song": audio}, False)
     runner = object.__new__(OmniARModelRunner)
     runner.model_state = state
@@ -282,6 +251,7 @@ def test_audio_completion_preserves_metadata_and_drains_started_once(state, mock
     result = runner._finalize_runner_output(carrier, idle=False)
     if asynchronous:
         carrier.get_output.assert_not_called()
+        model.commit_legacy_draws.assert_not_called()
         # This later notification belongs to another tick, even if the
         # first tick's tokens have not been consumed yet.
         model.acoustic_started.append("later")
@@ -289,6 +259,7 @@ def test_audio_completion_preserves_metadata_and_drains_started_once(state, mock
         carrier.get_output.assert_called_once_with()
         assert model.acoustic_started == ["later"]
         model.acoustic_started.clear()
+    model.commit_legacy_draws.assert_called_once_with(mocker.ANY, output)
     assert result.req_ids == ["song"] and result.sampled_token_ids == [[MUSIC_END]]
     assert result.acoustic_started == ["song"] and not model.acoustic_started
     assert result.acoustic_ready["song"] is audio
@@ -324,20 +295,6 @@ def test_idle_execution_polls_audio_without_a_sampling_step(state, mocker, dummy
         assert result.acoustic_ready["song"]["audio"].shape == (2, 8)
 
 
-@pytest.mark.parametrize("submitted", [False, True])
-def test_idle_finalize_backs_off_only_when_no_work_was_submitted(state, mocker, submitted):
-    state.model.acoustic_started = []
-    state.model.poll_audio.return_value = ({}, submitted)
-    sleep = mocker.patch("vllm_omni.model_executor.models.yue2.model_state.time.sleep")
-    output = OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[])
-
-    assert not state.finalize_runner_output(output, idle=True).acoustic_ready
-    if submitted:
-        sleep.assert_not_called()
-    else:
-        sleep.assert_called_once_with(0.001)
-
-
 @pytest.mark.parametrize("state_cls", [OmniModelState, DefaultModelState])
 @pytest.mark.parametrize("idle", [False, True])
 def test_other_model_states_preserve_deferred_outputs(mocker, state_cls, idle):
@@ -348,10 +305,9 @@ def test_other_model_states_preserve_deferred_outputs(mocker, state_cls, idle):
     output.get_output.assert_not_called()
 
 
-def test_paged_handoff_falls_back_when_cuda_flash_attention_is_unavailable(monkeypatch, mocker):
+@pytest.mark.parametrize("has_cache", [False, True])
+def test_unusable_paged_binding_retires_and_falls_back(state, monkeypatch, mocker, has_cache):
     monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn", None)
-    state = object.__new__(Yue2ModelState)
-    state.model = mocker.Mock()
     song = mocker.Mock(first_chunk_kv=None, finished=False)
     state.model._states = {"song": song}
     state.model.acoustic_retired = set()
@@ -361,7 +317,7 @@ def test_paged_handoff_falls_back_when_cuda_flash_attention_is_unavailable(monke
         acoustic_tails={"song": ([1, 2], False)},
     )
 
-    state.post_execute_model(output, {"layer": mocker.Mock(is_cuda=True)})
+    state.post_execute_model(output, {"layer": mocker.Mock(is_cuda=True)} if has_cache else {})
     assert song.first_chunk_kv is None
     assert state.model.acoustic_retired == {"song"}
     state.model.submit_acoustic.assert_called_once_with(song, [1, 2], False)

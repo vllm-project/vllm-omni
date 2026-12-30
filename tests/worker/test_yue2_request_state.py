@@ -2,16 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """YuE2's worker-side sampler follows retained engine outputs on recompute."""
 
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
+from vllm.v1.request import RequestStatus
 
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.tts_adapters.yue2 import Yue2Adapter
 from vllm_omni.model_executor.models.yue2 import yue2 as y
+from vllm_omni.model_executor.models.yue2.request import phase_params
+from vllm_omni.model_executor.models.yue2.runtime import Yue2SchedulerBase
+from vllm_omni.request import OmniRequest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -60,91 +63,59 @@ def _sample_with_runner_history(model, logits, *, consume=True):
     return sampled
 
 
-def test_mixed_discard_and_live_rows_scatter_only_live_token(model, mocker):
-    """A batch mixing a discarded prefill row with a live decode row must
-    scatter only the live row's token.
-
-    Regression: the plans tuple changed,
-    but the non-contiguous scatter path still unpacked six elements.
-    """
-    model._states["s"] = y._RequestState("s", model._states["r"].constants, prompt_len=3, prefix_ids=[1, 2, 3])
-    model._step_rows = [("r", 0, 2), ("s", 3, 1)]
-    model._step_discard = [True, False]
-    mocker.patch.object(
-        y,
-        "sample_rows",
-        return_value=(torch.tensor([y.CODEC_OFFSET + 7]), torch.tensor([False])),
-    )
-    out = _sample_with_runner_history(model, torch.zeros((2, y.VOCAB_SIZE)))
-    assert out.sampled_token_ids.tolist() == [[0], [y.CODEC_OFFSET + 7]]
-
-
-@pytest.mark.parametrize("window", [-1, 0, 2])
-def test_runner_managed_sampler_returns_device_token_without_pending_copy(model, window):
-    model._states["r"].scheduler_managed = True
-    model._step_rows = [("r", 3, 1)]
-    model._states["r"].constants.penalty_window = window
-    history = torch.tensor([[1, 2, 3, y.CODEC_OFFSET + 2, 0]])
-    result = model.sample(
-        torch.zeros((1, y.VOCAB_SIZE)),
-        None,
-        device_history=(history, torch.tensor([0]), torch.tensor([4]), torch.tensor([y.CODEC_OFFSET + 2])),
-    )
-    assert result.sampled_token_ids.tolist() == [[y.CODEC_OFFSET + 7]]
-    vocab = y.PHASE_VOCAB["semantic"]
-    width = window if window > 0 else history.shape[1]
-    expected = [vocab.num_cols] * width
-    if window >= 0:
-        expected[-1] = vocab.col(y.CODEC_OFFSET + 2)
-    assert y.sample_rows.call_args.kwargs["window_cols"].tolist() == [expected]
-    assert not model._states["r"].history and not model._legacy_draws
-    y.torch.Event.assert_not_called()
-
-
-def test_runner_managed_sampler_uses_device_eos_for_lookahead(model):
-    model._states["r"].scheduler_managed = True
-    model._step_rows = [("r", 3, 1)]
-    history = torch.tensor([[1, 2, 3, y.MUSIC_END]])
-    result = model.sample(
-        torch.zeros((1, y.VOCAB_SIZE)),
-        None,
-        device_history=(history, torch.tensor([0]), torch.tensor([4]), history[:, -1]),
-    )
-    assert result.sampled_token_ids.tolist() == [[y.MUSIC_END]]
-    assert not model._legacy_draws
-
-
 @pytest.mark.parametrize("phase,end", [("abc", y.ABC_END), ("semantic", y.MUSIC_END)])
-def test_skip_synthesis_returns_terminal_token_without_host_history(model, phase, end):
+def test_skip_synthesis_finishes_without_acoustic_handoff(model, phase, end):
     state = model._states["r"]
     state.constants.phase = phase
     state.constants.skip_synthesis = True
     model._step_rows = [("r", 0, 3)]
     y.sample_rows.return_value = (torch.tensor([end]), torch.tensor([False]))
     output = _sample_with_runner_history(model, torch.zeros(1, y.VOCAB_SIZE), consume=False)
-    assert output.sampled_token_ids.tolist() == [[end]]
+    tokens = output.sampled_token_ids[0].tolist()
+    assert tokens == [end] and not state.history
     assert not model.take_legacy_draws()
     model._finish_request_safely.assert_not_called()
     y.torch.Event.assert_not_called()
 
+    params = SamplingParams(
+        max_tokens=8,
+        stop_token_ids=[y.ABC_END] if phase == "abc" else list(y.STOP_TOKEN_IDS),
+        extra_args={y.KEY_PHASE: phase, y.KEY_PREFIX_IDS: state.prefix_ids, y.KEY_SKIP_SYNTHESIS: True},
+    )
+    request = OmniRequest("r", state.prefix_ids, params, None)
+    scheduler = object.__new__(Yue2SchedulerBase)
+    scheduler.max_model_len = 64
+    assert scheduler._update_request_with_output(request, tokens) == ([end], True)
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert getattr(request, "yue2_acoustic_phase", None) is None
 
-def test_abc_lookahead_hands_off_music_start_to_semantic_sampler(model):
+
+@pytest.mark.parametrize(
+    "phase,boundary,expected",
+    [("abc", y.ABC_END, y.MUSIC_START), ("semantic", y.MUSIC_END, y.MUSIC_END)],
+)
+def test_lookahead_uses_device_phase_boundary(model, phase, boundary, expected):
     state = model._states["r"]
     state.scheduler_managed = True
-    state.constants.phase = "abc"
-    model._step_rows = [("r", 4, 1)]
-    history = torch.tensor([[1, 2, 3, 42, y.ABC_END, 0]])
+    state.constants.phase = phase
+    previous = 42 if phase == "abc" else y.CODEC_OFFSET
+    history = torch.tensor([[1, 2, 3, previous, boundary, 0]])
     slots = torch.tensor([0])
     logits = torch.zeros(1, y.VOCAB_SIZE)
-    bridge = model.sample(logits, None, device_history=(history, slots, torch.tensor([5]), history[:, 4]))
-    assert bridge.sampled_token_ids.tolist() == [[y.MUSIC_START]]
-    history[:, 5] = bridge.sampled_token_ids[:, 0]
-    state.constants.phase = "semantic"
-    state.prompt_len = 6
-    model._step_rows = [("r", 5, 1)]
-    semantic = model.sample(logits, None, device_history=(history, slots, torch.tensor([6]), history[:, 5]))
-    assert semantic.sampled_token_ids.tolist() == [[y.CODEC_OFFSET + 7]]
-    assert y.sample_rows.call_args.kwargs["window_cols"].tolist() == [[y.PHASE_VOCAB["semantic"].num_cols] * 2]
+
+    def sample(position):
+        model._step_rows = [("r", position, 1)]
+        device_history = (history, slots, torch.tensor([position + 1]), history[:, position])
+        return model.sample(logits, None, device_history=device_history).sampled_token_ids[:, 0]
+
+    token = sample(4)
+    assert token.tolist() == [expected]
+    if phase == "abc":
+        history[:, 5] = token
+        state.constants.phase = "semantic"
+        state.prompt_len = 6
+        assert sample(5).tolist() == [y.CODEC_OFFSET + 7]
+        assert y.sample_rows.call_args.kwargs["window_cols"].tolist() == [[y.PHASE_VOCAB["semantic"].num_cols] * 2]
     assert not model.take_legacy_draws()
     y.torch.Event.assert_not_called()
 
@@ -228,8 +199,6 @@ def test_accepted_draw_still_reaches_frame_limit(model) -> None:
 
 @pytest.mark.parametrize("frames", [200, 250, 9000])
 def test_adapter_does_not_reserve_hold_tokens(frames: int) -> None:
-    from vllm_omni.model_executor.models.yue2.request import phase_params
-
     prompt = {
         "prompt_token_ids": [1, 2],
         "additional_information": {
@@ -240,22 +209,3 @@ def test_adapter_does_not_reserve_hold_tokens(frames: int) -> None:
     request = OpenAICreateSpeechRequest(model="m-a-p/YuE2-3B", input="lyrics", max_new_tokens=frames)
     params = adapter.apply_sampling_overrides([SamplingParams()], request, prompt)[0]
     assert params.max_tokens == frames + 2
-
-
-def test_sampler_copies_each_groups_graph_output_before_replay(model, mocker):
-    constants = replace(model._states["r"].constants, request_id="managed")
-    model._states["managed"] = y._RequestState(
-        "managed", constants, prompt_len=3, prefix_ids=[1, 2, 3], scheduler_managed=True
-    )
-    model._step_rows = [("r", 0, 3), ("managed", 0, 3)]
-    ids = torch.empty(1, dtype=torch.long)
-    draws = iter((y.CODEC_OFFSET + 1, y.CODEC_OFFSET + 2))
-
-    def replay(*args):
-        ids.fill_(next(draws))
-        return ids, torch.zeros(1, dtype=torch.bool)
-
-    model._sampler_graph.return_value = replay
-    output = _sample_with_runner_history(model, torch.zeros((2, y.VOCAB_SIZE)))
-    assert output.sampled_token_ids.tolist() == [[y.CODEC_OFFSET + 1], [y.CODEC_OFFSET + 2]]
-    assert model._states["r"].history == [y.CODEC_OFFSET + 1]

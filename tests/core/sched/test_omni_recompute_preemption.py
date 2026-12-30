@@ -689,6 +689,7 @@ def test_yue2_async_preemption_replays_phase_boundary(boundary):
     held = pool.get_new_blocks(2)
     first = scheduler.schedule()
     decode = scheduler.schedule()
+    assert request.num_output_placeholders == 2
     token = 1 if abc else CODEC_OFFSET
     deliver(first, [token])
     pressure = scheduler.schedule()
@@ -706,6 +707,7 @@ def test_yue2_async_preemption_replays_phase_boundary(boundary):
 
     replay = scheduler.schedule()
     assert replay.num_scheduled_tokens == {"song": 16}
+    assert request.num_output_placeholders == 0
     assert not replay.acoustic_tails
     deliver(replay, [])
     final = scheduler.schedule()

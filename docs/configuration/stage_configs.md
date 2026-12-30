@@ -337,15 +337,6 @@ Platform overrides still tune placement, memory, graphs and connectors. The same
 V2 startup path applies to Qwen3-Omni duplex on NPU and PersonaPlex on non-CUDA
 platforms. Model and hardware support still depends on the worker implementation.
 
-YuE2's `yue2.yaml` uses the shared V2 AR runner with a model-owned sampler and
-model-state lifecycle hooks. The sampler preserves phase-specific sampling and
-paired CFG; the hooks release AR slots while NAR/VAE jobs complete and deliver audio by
-request ID. Automatic ABC transitions reset the same request's phase state.
-The profile requires one GPU and disables prefix caching and external KV
-transfer. Async scheduling is enabled by default. Paired CFG requires
-`async_scheduling: false`.
-See the [YuE2 recipe](gh-file:recipes/m-a-p/YuE2-3B.md).
-
 The default Drama 3 / Fish-Omni profile resolves both the AR and DAC stages
 to Model Runner V2. End-to-end speech generation on this profile is unvalidated.
 Its retired serving E2E tests covered speech generation, voice cloning,
