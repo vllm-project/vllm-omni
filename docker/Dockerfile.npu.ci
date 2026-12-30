@@ -1,5 +1,5 @@
 ARG VLLM_ASCEND_IMAGE=quay.nju.edu.cn/atlas-ci/vllm-ascend
-ARG VLLM_ASCEND_VERSION=v0.36.0rc0
+ARG VLLM_ASCEND_VERSION=v0.36.0
 ARG VLLM_ASCEND_DEVICE_SUFFIX=
 FROM ${VLLM_ASCEND_IMAGE}:${VLLM_ASCEND_VERSION}${VLLM_ASCEND_DEVICE_SUFFIX} AS deps
 
@@ -25,9 +25,6 @@ RUN apt-get update && \
 
 # Avoid glibc heap corruption at Python shutdown with the NPU runtime.
 ENV LD_PRELOAD=libjemalloc.so.2
-
-COPY docker/install_npu_vllm.sh docker/
-RUN PIP_INDEX_URL="${NPU_CI_PYPI_INDEX_URL}" bash docker/install_npu_vllm.sh
 
 COPY requirements/npu-test.txt requirements/
 
