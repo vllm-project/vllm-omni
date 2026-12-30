@@ -24,6 +24,7 @@ from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.model_executor.common.streaming_slice import VirtualPaddedPrompt, expand_pad_embed, optional_int
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     has_colocated_npu_duplex_placement,
     supports_npu_audio_batching_without_preparation,
@@ -48,13 +49,6 @@ _MINICPMO45_FRAME_POOL_LOCK = Lock()
 _MINICPMO45_FRAME_POOLS: dict[tuple[int, bool], ThreadPoolExecutor] = {}
 _MAX_EARLY_FRAME_BATCHES = 32
 _MAX_VISION_CPU_WORKERS = 8
-
-
-def _optional_int(value: Any) -> int | None:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _vision_cpu_budget() -> int:
@@ -321,6 +315,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
     _reuse_running_vision = False
+    _backend_text_opens_turn = True
+    _overlap_camera_decode = False
     unit_token_id: int = -1
     unit_end_token_id: int = -1
     listen_token_id: int = -1
@@ -659,10 +655,10 @@ class MiniCPMO45Stage0DuplexRuntime:
         runtime_config: dict[str, object],
     ) -> None:
         if "duplex_max_speak_tokens_per_chunk" in runtime_config:
-            speak_cap = _optional_int(runtime_config.get("duplex_max_speak_tokens_per_chunk"))
+            speak_cap = optional_int(runtime_config.get("duplex_max_speak_tokens_per_chunk"))
             state.max_speak_tokens_per_chunk = speak_cap if speak_cap is not None and speak_cap > 0 else None
         if "duplex_max_delegate_query_tokens" in runtime_config:
-            delegate_cap = _optional_int(runtime_config.get("duplex_max_delegate_query_tokens"))
+            delegate_cap = optional_int(runtime_config.get("duplex_max_delegate_query_tokens"))
             state.max_delegate_query_tokens = delegate_cap if delegate_cap is not None and delegate_cap > 0 else None
 
     def _prepare_session_context(
@@ -741,7 +737,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         graphs = getattr(getattr(self, "thinker", None), "_duplex_audio_cuda_graph_encoder", None)
         if (
             getattr(graphs, "isolated_pool", False) is True
-            and kwargs.get("video_frames")
+            and (kwargs.get("video_frames") or kwargs.get("prepared_frames"))
             and kwargs.get("encoded_frames") is None
             and audio_waveform is not None
             and len(audio_waveform)
@@ -837,6 +833,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         video_frames: list[Image.Image] | None = None,
         encoded_frames: list[list[torch.Tensor]] | None = None,
         prepared_frames: list[Any] | None = None,
+        pending_frames: tuple[int, Future[list[Any] | None]] | None = None,
         first_audio: tuple[int, torch.Tensor] | None = None,
         input_text_token_ids: list[int] | None = None,
         text_before_unit: bool = False,
@@ -914,7 +911,11 @@ class MiniCPMO45Stage0DuplexRuntime:
                     result = self._stage_prefill_result(False, start_time, str(exc))
                     result["request_error"] = str(exc)
                     return result
-        num_frames = len(encoded_frames if encoded_frames is not None else (prepared_frames or video_frames or ()))
+        num_frames = (
+            pending_frames[0]
+            if pending_frames is not None
+            else len(encoded_frames if encoded_frames is not None else (prepared_frames or video_frames or ()))
+        )
         # Client TEXT units are separate from server-owned result tokens
         # appended after the unit's media embeddings below.
         if interruption:
@@ -957,6 +958,20 @@ class MiniCPMO45Stage0DuplexRuntime:
         frame_blocks: list[list[torch.Tensor]] = []
         if num_frames:
             self._require_vision_token_ids()
+            if pending_frames is not None:
+                if not vision_only and first_audio is None and not pending_frames[1].done():
+                    features = self._streaming_audio_feature(
+                        state.audio_buffer[:chunk_size], state.audio_encoder_chunk_idx, processor
+                    )
+                    encoded_audio = yield _MiniCPMO45AudioEncodeRequest(features, state)
+                    if state.encoder_error or encoded_audio is None:
+                        state.encoder_error = state.encoder_error or "streaming audio embedding failed"
+                        return encoder_failure()
+                    first_audio = (chunk_size, encoded_audio)
+                prepared_frames = pending_frames[1].result()
+                if not prepared_frames or len(prepared_frames) != num_frames:
+                    state.encoder_error = "invalid omni duplex video frame payload"
+                    return encoder_failure()
             if encoded_frames is None:
                 try:
                     encoded_frames = (
@@ -1170,11 +1185,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         # frames accompanying silent audio must retain the OMNI speech gate:
         # otherwise every frame can re-open a completed conversation turn.
         if append_identity is None or state.pending_speech_append_identity != append_identity:
-            if has_text or text_token_ids:
+            if has_text or (text_token_ids and self._backend_text_opens_turn):
                 # Restore the previous window first, then apply this unit's text once.
                 state.observe_text_prefill(force_listen=force_listen, backend_result=bool(text_token_ids))
                 state.pending_speech_append_identity = append_identity
-            elif is_speech or (vision_only and num_frames) or prepend_text_token_ids:
+            elif is_speech or (vision_only and num_frames) or prepend_text_token_ids or text_token_ids:
                 state.pending_speech_context = True
                 state.pending_speech_append_identity = append_identity
         if interruption:
@@ -2295,7 +2310,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         return np.frombuffer(base64.b64decode(audio), dtype=np.float32)
 
     @staticmethod
-    def _decode_video_frames_payload(payload: dict[str, object]) -> list[Image.Image]:
+    def _decode_video_frames_payload(payload: dict[str, object], *, lazy_jpeg: bool = False) -> list[Image.Image]:
         """Decode omni-duplex camera frames (base64 JPEG/PNG) to PIL images."""
         frames = payload.get("video_frames")
         if not isinstance(frames, list) or not frames:
@@ -2309,6 +2324,9 @@ class MiniCPMO45Stage0DuplexRuntime:
             try:
                 raw = base64.b64decode(frame_b64, validate=True)
                 image = open_image(BytesIO(raw))
+                if lazy_jpeg and image.format == "JPEG":
+                    decoded.append(image)
+                    continue
                 image.load()
             except Exception as exc:  # noqa: BLE001 - normalized below
                 raise ValueError("invalid omni duplex video frame payload") from exc
@@ -2367,6 +2385,9 @@ class MiniCPMO45Stage0DuplexRuntime:
             if callable(get_hidden) and vpm is not None:
                 yield get_hidden, vpm
 
+    def _vision_block_length(self, grid: torch.Tensor) -> int:
+        return MiniCPMO45DuplexPolicy.VISION_EMBEDS_PER_FRAME
+
     def _encode_processed_vision_batch(self, processed: list[Any]) -> list[list[torch.Tensor]] | None:  # BatchFeature
         """Encode every slice of the ``processed`` frames in one vision-tower call."""
         for get_hidden, vpm in self._vision_encoders():
@@ -2394,14 +2415,17 @@ class MiniCPMO45Stage0DuplexRuntime:
                 tgt_sizes = torch.cat(flat_tgt, dim=0).to(device="cpu", dtype=torch.int64)
                 with torch.no_grad():
                     hidden = get_hidden({"pixel_values": flat_pixels, "tgt_sizes": tgt_sizes})
-            except Exception:  # noqa: BLE001 - prefill fails with a reason
+            except Exception:
+                logger.exception("Duplex vision encoding failed")
                 return None
-            expected = MiniCPMO45DuplexPolicy.VISION_EMBEDS_PER_FRAME
             embed_dtype = self._token_embedding_dtype()
             out: list[torch.Tensor] = []
-            for block in hidden:
+            if len(hidden) != len(tgt_sizes):
+                return None
+            for block, grid in zip(hidden, tgt_sizes, strict=True):
                 block_2d = self._as_2d_tensor(block)
-                if int(block_2d.shape[0]) != expected:
+                if int(block_2d.shape[0]) != self._vision_block_length(grid):
+                    logger.error("Duplex vision grid %s produced %d rows", grid, block_2d.shape[0])
                     return None
                 if embed_dtype is not None and block_2d.dtype != embed_dtype:
                     block_2d = block_2d.to(dtype=embed_dtype)
@@ -2446,7 +2470,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                     out.append(process_image([frame], max_slice_nums=max_slices))
                 else:
                     out.append(fast.process(frame, max_slices))
-            except Exception:  # noqa: BLE001 - prefill fails with a reason
+            except Exception:
+                logger.exception("Duplex vision preprocessing failed")
                 return None
         return out
 
@@ -2459,6 +2484,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         if isinstance(frames, list) and frames:
             ready = self._take_early_vision_frames(self._vision_prefetch_key(duplex), tuple(frames))
             if ready is not None:
+                if self._overlap_camera_decode and not ready.done():
+                    return {"pending_frames": (len(frames), ready)}
                 processed = ready.result()
                 if processed is not None:
                     return {"prepared_frames": processed}
@@ -2467,8 +2494,8 @@ class MiniCPMO45Stage0DuplexRuntime:
     @staticmethod
     def _vision_prefetch_key(duplex: dict[str, Any]) -> tuple[str, int | None, int] | None:
         """``(session_id, epoch, seq)`` of an append, parsed like ``preprocess`` does; ``None`` if unkeyed."""
-        session_id, seq = str(duplex.get("session_id") or ""), _optional_int(duplex.get("seq"))
-        return (session_id, _optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
+        session_id, seq = str(duplex.get("session_id") or ""), optional_int(duplex.get("seq"))
+        return (session_id, optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
 
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
         """Dispatch frame preparation without blocking the stage socket on encoding."""
@@ -2542,7 +2569,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             decoded = self._decode_video_frames_payload({"video_frames": list(frames)})
         except ValueError:
             return None
-        return self._preprocess_frames(decoded) if decoded else None
+        try:
+            return self._preprocess_frames(decoded) if decoded else None
+        except EncoderRequestError:
+            return None
 
     def prefetch_vision(self, appends: list[dict[str, Any]]) -> None:
         """Encode this step's appends' camera frames in ``vision_batch_size``-append tower calls.
@@ -2611,3 +2641,136 @@ class MiniCPMO45Stage0DuplexRuntime:
         payload = duplex.get("payload")
         frames = payload.get("video_frames") if isinstance(payload, dict) else None
         return encoded if isinstance(frames, list) and tuple(frames) == frames_payload else None
+
+
+def recover_preempted_stage0_prompt(
+    helper: Any,
+    state: _MiniCPMO45Stage0SessionState,
+    duplex: dict[str, Any],
+    *,
+    prompt_len: int,
+    device: Any,
+    dtype: Any,
+) -> tuple[Any, list[int]] | None:
+    """Rebuild a full physical Stage-0 prompt after KV preemption resets ``token_offset`` to 0."""
+    import torch
+
+    cfg = duplex["runtime_config"]["duplex_window_config"]
+    rebuild: dict[str, Any] = {
+        "replace": True,
+        "mode": cfg["sliding_window_mode"],
+        "previous_token_ids": state.window_previous_ids,
+        "previous_marker_token_ids": state.window_previous_marker,
+        # Reserve surplus rows at the start of the pending unit so accepted
+        # prefix rows stay at their original positions.
+        "recompute": True,
+        "replacement_prompt_len": prompt_len,
+    }
+    parts = helper._window_replacement_parts(state, rebuild)
+    if parts is None:
+        return None
+    parts_embeds, rebuilt_ids = parts
+    restored = torch.cat(parts_embeds, dim=0).to(device=device, dtype=dtype)
+    state.prepared_inputs_embeds = restored
+    state.prepared_input_token_ids = rebuilt_ids
+    return restored, rebuilt_ids
+
+
+def align_first_stage0_header(
+    state: _MiniCPMO45Stage0SessionState,
+    *,
+    embeds: Any,
+    token_ids: list[int],
+    prompt_len: int,
+    start: int,
+    pad_token_id: int,
+    pad_embed_fn: Any,
+) -> tuple[Any, list[int], int]:
+    """Align the first unit's context header + unit body to ``open_input_start``.
+
+    Uses a single expanded 1-row pad embedding instead of embedding ``pad_len``
+    tokens on device, and updates ``state.prepared_inputs_embeds`` /
+    ``state.prepared_input_token_ids`` when padding is inserted.
+    """
+    import torch
+
+    pad_len = max(0, prompt_len - int(embeds.shape[0]))
+    if not pad_len:
+        return embeds, token_ids, 0
+
+    header_rows = len(state.context_token_ids)
+    header_padding = min(pad_len, max(0, start - header_rows))
+    unit_padding = pad_len - header_padding
+    parts = []
+    if header_padding:
+        parts.append(expand_pad_embed(pad_embed_fn, header_padding))
+    parts.append(embeds[:header_rows])
+    if unit_padding:
+        parts.append(expand_pad_embed(pad_embed_fn, unit_padding))
+    parts.append(embeds[header_rows:])
+    aligned_embeds = torch.cat(parts, dim=0)
+    aligned_ids = (
+        [pad_token_id] * header_padding
+        + token_ids[:header_rows]
+        + [pad_token_id] * unit_padding
+        + token_ids[header_rows:]
+    )
+    state.prepared_inputs_embeds = aligned_embeds
+    state.prepared_input_token_ids = aligned_ids
+    return aligned_embeds, aligned_ids, header_padding
+
+
+def record_stage0_replay_snapshot(
+    state: _MiniCPMO45Stage0SessionState,
+    duplex: dict[str, Any],
+    prompt: VirtualPaddedPrompt,
+    *,
+    seq: int | None,
+    start: int | None,
+    first_header: bool,
+    header_padding: int,
+    pad_embed_fn: Any,
+) -> None:
+    """Capture the runner-aligned unit slice and context header for replay/barge-in."""
+    if (
+        seq is None
+        or not state.window_enabled
+        or isinstance(start, bool)
+        or not isinstance(start, int)
+        or seq in state.replay_inputs
+    ):
+        return
+    # Use the positions the runner actually consumes, including reserved
+    # padding. A single physical slice can end inside an audio tensor.
+    if first_header:
+        prefix_len = min(start, header_padding + len(state.context_prefix_token_ids))
+        prefix_embeds, prefix_ids = prompt.slice_range(0, prefix_len, pad_embed_fn=pad_embed_fn)
+        suffix_embeds, suffix_ids = prompt.slice_range(prefix_len, start, pad_embed_fn=pad_embed_fn)
+        state.context_prefix_embeds = [prefix_embeds.clone()]
+        state.context_prefix_token_ids = prefix_ids
+        state.context_suffix_embeds = [suffix_embeds.clone()]
+        state.context_suffix_token_ids = suffix_ids
+        state.context_embeds = [*state.context_prefix_embeds, *state.context_suffix_embeds]
+        state.context_token_ids = state.context_prefix_token_ids + state.context_suffix_token_ids
+
+    rows = max(0, prompt.prompt_len - start)
+    tensor, ids = prompt.slice_range(start, prompt.prompt_len, pad_embed_fn=pad_embed_fn)
+    if rows == len(ids) == tensor.shape[0] and rows and state.pending_window_unit is not None:
+        if tensor.untyped_storage().nbytes() > 2 * tensor.numel() * tensor.element_size():
+            tensor = tensor.clone()
+        state.pending_window_unit.embeds = [tensor]
+        state.pending_window_unit.token_ids = ids
+        lengths = tuple(duplex.get("runtime_config", {}).get("duplex_tool_frame_lengths", ()))
+        state.replay_inputs[seq] = (
+            list(state.window_units),
+            start,
+            ids,
+            tensor,
+            lengths,
+            list(state.archived_tools),
+        )
+        state.replay_samples[seq] = (list(state.generated_tokens), [])
+        if len(state.replay_samples) > 2:
+            del state.replay_samples[min(state.replay_samples)]
+        if len(state.replay_inputs) > 2:
+            del state.replay_inputs[min(state.replay_inputs)]

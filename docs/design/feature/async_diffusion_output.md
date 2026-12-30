@@ -114,6 +114,14 @@ the previous video; the engine must not force that storage to be released.
    - `OUTPUT_READY` → resolves `_output_futures[async_output_id]` (with batch split via `_batch_split_map`)
    - Non-async messages → `_sync_result_buffer` for other RPCs
 
+   When a local shared-memory reader exposes a spin window, the pump disables
+   it so that waiting for the next result does not compete with image
+   postprocessing for the Python GIL. After each read, the pump waits up to
+   5 ms for a notification before rechecking shared memory. This handles
+   coalesced notifications for consecutive `COMPUTE_DONE` and `OUTPUT_READY`
+   messages. A timeout or a dequeue error restores the one-second idle
+   timeout for the next read.
+
 4. **collective_rpc() two-path dispatch** (`multiproc_executor.py`):
    - **Path 1**: `execute_model` / `execute_model_batch` → generates `rpc_id`, registers Future, waits for pump to deliver `compute_done`
    - **Path 2**: All other RPCs → `_sync_result_buffer` (pump-fed) or `_result_mq` (step-mode, no pump)

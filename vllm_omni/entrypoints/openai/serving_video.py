@@ -12,7 +12,7 @@ from functools import cached_property
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, SupportsInt, cast
 
 import pybase64 as base64
 from fastapi import HTTPException
@@ -24,6 +24,7 @@ from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.diffusion.model_metadata import DiffusionModelMetadata, get_diffusion_model_metadata
 from vllm_omni.diffusion.utils.media_utils import count_mp4_frames, normalize_preencode_batch_frames
 from vllm_omni.entrypoints.async_omni import ABORT_TIMEOUT_S, AsyncOmni
+from vllm_omni.entrypoints.openai.image_api_utils import parse_size
 from vllm_omni.entrypoints.openai.protocol.videos import (
     DEFAULT_FPS,
     VideoAction,
@@ -57,6 +58,7 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
 )
 from vllm_omni.model_extras import get_video_generation_defaults, should_preserve_reference_image_size
 from vllm_omni.model_extras.cosmos3_lidar import lidar_output_requested, serialize_lidar_output
+from vllm_omni.model_extras.registry import has_request_video_generation_defaults
 from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
 from vllm_omni.outputs.output_metadata import (
     DiffusionMetadataMapping,
@@ -93,7 +95,41 @@ def _stage_diffusion_model_class_name(stage_config: Any) -> str | None:
     return str(model_class_name) if model_class_name else None
 
 
+class ResolvedVideoParams(VideoParams):
+    """A model-resolved output grid, including any padding to a valid frame count."""
+
+    width: int
+    height: int
+    fps: float
+    num_frames: int
+    num_inference_steps: int
+
+
+def _explicit_video_fields(request: VideoGenerationRequest) -> dict[str, Any]:
+    """Check duplicates before combining size, top-level and nested video fields."""
+    fields: dict[str, Any] = {}
+    if request.size is not None:
+        fields["width"], fields["height"] = parse_size(request.size)
+    for source in (request, request.video_params):
+        if source is None:
+            continue
+        for key in ("width", "height", "fps", "num_frames"):
+            value = getattr(source, key)
+            if value is not None and fields.setdefault(key, value) != value:
+                raise ValueError(f"Conflicting video {key} values: {fields[key]!r} and {value!r}.")
+    if request.aspect_ratio is not None:
+        fields["aspect_ratio"] = request.aspect_ratio
+    if request.seconds is not None:
+        fields["seconds"] = request.seconds
+    return fields
+
+
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import numpy as np
+    import torch
+
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.model_executor.models.minimax_h3.continuation_request import LatentCacheRetention
 
@@ -272,7 +308,24 @@ class OmniOpenAIServingVideo:
 
     def resolve_video_params(self, request: VideoGenerationRequest) -> VideoParams:
         """Leave the frame rate unset when the pipeline owns duration conversion."""
-        _, metadata = self._resolve_diffusion_metadata()
+        od_config, metadata = self._resolve_diffusion_metadata()
+        for arch in self._get_model_architectures(od_config):
+            if not has_request_video_generation_defaults(arch):
+                continue
+            try:
+                resolved = get_video_generation_defaults(
+                    arch, request.extra_params, request_params=_explicit_video_fields(request)
+                )
+                if resolved is not None:
+                    return ResolvedVideoParams(
+                        width=resolved.width,
+                        height=resolved.height,
+                        fps=resolved.fps,
+                        num_frames=resolved.num_frames,
+                        num_inference_steps=resolved.num_inference_steps,
+                    )
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
         uses_model_fps = any(item.uses_model_fps_for_video_duration for item in metadata)
         return request.resolve_video_params(default_fps=None if uses_model_fps else DEFAULT_FPS)
 
@@ -307,6 +360,15 @@ class OmniOpenAIServingVideo:
         """Return whether the active pipeline owns reference-image resizing."""
         od_config = self._resolve_diffusion_od_config()
         model_class_name = None if od_config is None else getattr(od_config, "model_class_name", None)
+        if not model_class_name:
+            model_class_name = next(
+                (
+                    arch
+                    for arch in self._get_model_architectures(od_config)
+                    if has_request_video_generation_defaults(arch)
+                ),
+                None,
+            )
         model = getattr(od_config, "model", None) if od_config is not None else None
         model = model or self.model_name
         revision = getattr(od_config, "revision", None) if od_config is not None else None
@@ -483,12 +545,12 @@ class OmniOpenAIServingVideo:
                 detail="This diffusion model does not support mixed image and video references.",
             )
         provided_fields = request.model_fields_set
-        fps_provided = self._request_fps_provided(request)
+        vp = self.resolve_video_params(request)
+        resolved = isinstance(vp, ResolvedVideoParams)
+        fps_provided = resolved or self._request_fps_provided(request)
         num_frames_provided = self._request_num_frames_provided(request)
-        video_defaults = self._resolve_video_generation_defaults(request)
-        if video_defaults is None:
-            vp = self.resolve_video_params(request)
-        else:
+        video_defaults = None if resolved else self._resolve_video_generation_defaults(request)
+        if video_defaults is not None:
             vp = request.resolve_video_params(
                 default_fps=video_defaults.fps,
                 default_num_frames=video_defaults.num_frames,
@@ -505,7 +567,10 @@ class OmniOpenAIServingVideo:
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail=(f"This diffusion model requires {video_defaults.num_frames} frames; got {vp.num_frames}."),
                 )
-            if "num_inference_steps" not in provided_fields and gen_params.num_inference_steps is None:
+        if "num_inference_steps" not in provided_fields and gen_params.num_inference_steps is None:
+            if isinstance(vp, ResolvedVideoParams):
+                gen_params.num_inference_steps = vp.num_inference_steps
+            elif video_defaults is not None:
                 gen_params.num_inference_steps = video_defaults.num_inference_steps
 
         # Some native pipelines have a fixed duration. Validate both the
@@ -675,6 +740,10 @@ class OmniOpenAIServingVideo:
                 gen_params.extra_args["duration"] = seconds
             else:
                 gen_params.extra_args.setdefault("duration", seconds)
+
+        if isinstance(vp, ResolvedVideoParams) and vp.num_frames == 1:
+            if gen_params.extra_args.get("seconds") is None and gen_params.extra_args.get("duration") is None:
+                gen_params.extra_args["duration"] = 1 / vp.fps
 
         if self.supports_latent_continuation and (request.extra_params or {}).get("regenerate") is not True:
             # Server-owned: the job id is the only key a later continue_from can name.
@@ -946,7 +1015,7 @@ class OmniOpenAIServingVideo:
             return
 
         gen_params.lora_request = lora_requests
-        gen_params.lora_scale = cast("float | list[float]", lora_scales)
+        gen_params.lora_scale = cast(float | list[float], lora_scales)
 
     async def _run_generation(
         self,
@@ -1007,9 +1076,9 @@ class OmniOpenAIServingVideo:
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
         if videos is None:
             return []
-        batch = cast(Any, videos)
-        if hasattr(batch, "ndim") and batch.ndim == 5:
-            return [batch[i] for i in range(batch.shape[0])]
+        if getattr(videos, "ndim", None) == 5:
+            batched = cast("torch.Tensor | np.ndarray", videos)
+            return [batched[i] for i in range(batched.shape[0])]
         if isinstance(videos, list):
             if not videos:
                 return []
@@ -1168,23 +1237,25 @@ class OmniOpenAIServingVideo:
     @staticmethod
     def _index_action(action: DiffusionPayloadValue, index: int) -> DiffusionPayloadValue | None:
         try:
-            return cast(Any, action)[index]
+            return cast("Sequence[DiffusionPayloadValue]", action)[index]
         except (IndexError, KeyError, TypeError):
             return None
 
     @classmethod
     def _to_jsonable(cls, value: DiffusionPayloadValue) -> DiffusionPayloadValue:
-        if hasattr(value, "detach"):
-            value = cast(Any, value).detach()
-        if hasattr(value, "cpu"):
-            value = value.cpu()
-        if hasattr(value, "tolist"):
-            return cls._to_jsonable(value.tolist())
+        for name in ("detach", "cpu"):
+            method = getattr(value, name, None)
+            if callable(method):
+                value = method()
+        tolist = getattr(value, "tolist", None)
+        if callable(tolist):
+            return cls._to_jsonable(tolist())
         if isinstance(value, (list, tuple)):
             return [cls._to_jsonable(item) for item in value]
-        if hasattr(value, "item"):
+        item = getattr(value, "item", None)
+        if callable(item):
             try:
-                return value.item()
+                return item()
             except (TypeError, ValueError):
                 pass
         return value
@@ -1214,7 +1285,7 @@ class OmniOpenAIServingVideo:
             return None
         try:
             value = value.item() if hasattr(value, "item") else value
-            return int(cast(Any, value))
+            return int(cast(SupportsInt, value))
         except (TypeError, ValueError):
             return None
 
