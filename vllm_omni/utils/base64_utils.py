@@ -16,17 +16,16 @@ b64encode = pybase64.b64encode if pybase64 is not None else base64.b64encode
 
 def b64decode(data: str, *, validate: bool = False) -> bytes:
     # pybase64's permissive decoder can read past padding ("AAA=A").
-    # Use only its strict fast path. When validate=True, an ASCII rejection
-    # from pybase64 is already definitive, so fast-fail without re-scanning
-    # via stdlib base64; for validate=False or non-ASCII input, let stdlib
-    # handle whitespace, noncanonical padding, and non-ASCII semantics.
+    # Use only its strict fast path. When validate=True and the ASCII input
+    # contains no "=" padding (which stdlib accepts in noncanonical forms
+    # like "AAAAAAAAAAAAAAAA="), pybase64's rejection is already definitive.
     if pybase64 is not None and isinstance(data, str) and data.isascii():
         try:
             return pybase64.b64decode(data, validate=True)
         except binascii.Error:
-            if validate:
+            if validate and "=" not in data:
                 raise
         except ValueError:
-            if validate:
+            if validate and "=" not in data:
                 raise binascii.Error("Invalid base64-encoded string") from None
     return base64.b64decode(data, validate=validate)

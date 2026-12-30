@@ -592,6 +592,7 @@ def test_stage0_vision_graphs_auxiliary_lifecycle_and_oom_cleanup() -> None:
     """Vision graphs must wire through auxiliary graph hooks and clear partial buckets on failure."""
     from types import SimpleNamespace
 
+    pytest.importorskip("vllm.model_executor.models.minicpmo5_5", exc_type=ModuleNotFoundError)
     from vllm_omni.model_executor.models.minicpmo_5_5.thinker import (
         MiniCPMO55OmniForConditionalGeneration,
         _DuplexVisionStaticGraphCache,
@@ -699,6 +700,11 @@ def test_base64_utils_validate_fast_fails_without_stdlib_fallback(monkeypatch) -
         base64_utils.b64decode("not!valid", validate=True)
     assert stdlib_calls == []
 
+    # Noncanonical '=' padding delegates to stdlib even under validate=True.
+    assert base64_utils.b64decode("AAAAAAAAAAAAAAAA=", validate=True) == b"\x00" * 12
+    assert stdlib_calls == [("AAAAAAAAAAAAAAAA=", True)]
+
     # Non-validating decode still falls back to stdlib for whitespace/permissive inputs.
+    stdlib_calls.clear()
     assert base64_utils.b64decode("AA\nAA", validate=False) == b"\x00\x00\x00"
     assert stdlib_calls == [("AA\nAA", False)]
