@@ -188,7 +188,7 @@ def test_ascend_910b2_duplex_recipe_deployment(monkeypatch):
     assert stages[2].yaml_engine_args["additional_config"]["code2wav_enable_npu_graph"] is True
 
 
-@pytest.mark.parametrize("mode", ["duplex", "turn", "thinker"])
+@pytest.mark.parametrize("mode", ["duplex", "turn", "thinker", "thinker_tp1"])
 def test_default_pipeline(monkeypatch, checkpoint_factory, mode):
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", mode)
@@ -202,12 +202,36 @@ def test_default_pipeline(monkeypatch, checkpoint_factory, mode):
     assert (pipeline.duplex_plugin is not None) == (mode != "turn")
     assert deploy.cuda_mps == (mode == "turn")
     stages = merge_pipeline_deploy(pipeline, deploy)
-    if mode == "thinker":
+    if mode in ("thinker", "thinker_tp1"):
         assert deploy.session_mode == "duplex"
         assert not deploy.async_chunk and not deploy.connectors
-        assert len(stages) == 1
-        assert stages[0].yaml_engine_args["max_num_seqs"] == deploy.duplex_session.max_sessions == 8
-        assert stages[0].yaml_engine_args["tensor_parallel_size"] == 2
+        (stage,) = stages
+        args = stage.yaml_engine_args
+        assert args["max_num_seqs"] == deploy.duplex_session.max_sessions == 8
+        assert args["dtype"] == "bfloat16"
+        if mode == "thinker":
+            assert stage.yaml_runtime["devices"] == "0,1"
+            assert args["tensor_parallel_size"] == 2
+            assert args["enforce_eager"] is True
+            assert args["max_model_len"] == 98304
+        else:
+            from vllm.config import CUDAGraphMode
+
+            from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+            assert stage.yaml_runtime["devices"] == "0"
+            structured = checkpoint_factory.create_from_model(
+                "checkpoint", trust_remote_code=True, cli_overrides={}, deploy_config_path=None
+            )
+            actual = _project_omni_stage_engine_args(structured.stage_by_id(0))
+            assert actual["tensor_parallel_size"] == 1
+            assert actual["enforce_eager"] is False
+            assert actual["max_model_len"] == 32768
+            assert actual["hf_overrides"]["duplex_audio_encoder_cuda_graph"] is False
+            graphs = actual["compilation_config"]
+            assert graphs.mode == 0
+            assert graphs.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+            assert graphs.decode_cudagraph_capture_request_sizes == [1]
         return
 
     assert deploy.session_mode == mode
