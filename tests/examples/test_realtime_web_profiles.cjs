@@ -1512,6 +1512,9 @@ async function replayFixture(fixture, variant) {
     },
     expect({ do: _step, ...expected }) {
       assert.ok(Object.keys(expected).length > 0, 'expect needs a field');
+      if (Object.hasOwn(expected, 'acknowledged')) {
+        assert.ok(rendered <= 256, 'check acknowledged only within the first 256 rendered frames');
+      }
       for (const [field, value] of Object.entries(expected)) {
         assert.ok(Object.hasOwn(observed, field), `unknown expectation ${field}`);
         assert.deepEqual(plain(observed[field]()), value, field);
