@@ -1,0 +1,81 @@
+# vLive · Talk freely
+
+Share a tab, window or display and ask MiniCPM-o 5.5 about what you see.
+The browser sends microphone samples and screenshots through one
+[`/v1/realtime` session](../../../docs/serving/realtime_duplex_api.md).
+It plays the model's speech while continuing to send audio and frames.
+There is no separate transcription, chat completion or speech synthesis service.
+
+This is a **view-only** conversation. The model cannot type, click, or read files.
+Share a single tab without private content whenever possible. The selected
+pixels and microphone audio leave your computer if you forward the model port.
+The page keeps captions and session events in memory. Server logging is separate.
+
+## Start the model
+
+Use the [MiniCPM-o 5.5 duplex setup](../../../docs/serving/realtime_duplex_api.md#minicpm-o-55)
+with the speech dependencies, a trusted local checkpoint including its voice
+assets, and a vLLM build that provides `MiniCPMO5_5`. The supplied deployment
+overlay puts the three stages on one B300. Run from the repository root.
+The session limit bounds admission and does not guarantee concurrent throughput.
+
+```bash
+VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=duplex CUDA_VISIBLE_DEVICES=0 \
+  vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code \
+  --served-model-name minicpmo-5.5 --host 127.0.0.1 --port 8091 \
+  --deploy-config apps/vlive/screen/one-b300.yaml \
+  --stage-init-timeout 1800 --init-timeout 3000 --parallel-stage-init
+```
+
+For a remote deployment, forward port 8091 to your computer. Keep the model
+and the web server on loopback. Replace `gpu-host` with your SSH host.
+
+```bash
+ssh -N -L 127.0.0.1:8091:127.0.0.1:8091 gpu-host
+```
+
+## Open the page
+
+```bash
+python3 -m http.server 7874 --bind 127.0.0.1 --directory apps/vlive/screen
+```
+
+1. Open [vLive](http://127.0.0.1:7874/) in desktop Chrome. Use settings to
+   change the model alias or instructions before starting a call.
+2. Choose **Share screen**, then select a tab or window in the browser picker.
+   You can also start with audio only and share later.
+3. Select **Start call**, allow microphone access, and wait for **Live**.
+   Ask about a visible object, change the shared content, and ask what changed.
+4. **Mute** silences microphone input while frames continue. **Stop sharing**
+   ends display capture but leaves the voice call active. **End call** or
+   **Esc** ends both. The browser's own stop-sharing control also ends video.
+
+The default lets the model decide when to listen or speak. No server VAD is
+required. **Interrupt** clears buffered playback. To also interrupt by speaking,
+enable **Interrupt on speech** in settings before the call and install the
+`server-vad` extra on the model host. This requests server-side interruption
+and also uses a local level threshold to cut queued audio while the server
+processes the new speech. Use headphones to reduce false triggers.
+
+## Wire behavior and checks
+
+The microphone runs at 16 kHz mono PCM16. Five 200 ms packets form one model
+unit. When sharing, the first packet of each unit carries at most one JPEG,
+scaled down to at most 960 pixels on its longer edge. Short changes can be
+missed. This is a sampled view, not a video recording. The speaker uses the
+returned sample rate and acknowledges playback per item. Network delays
+can cause gaps. If the model ends a session at its context limit, start a
+new call. A new call does not restore earlier model context.
+
+Run the transport and worklet tests with Node.js 22 or newer.
+
+```bash
+node --test apps/vlive/screen/transport.test.mjs
+```
+
+For a browser check, share a tab showing a red square, ask its color, then
+change the square to blue and ask again. Check the captions and listen
+for both answers. Check the microphone meter during playback. With speech
+interruption enabled, interrupt a longer answer and check the session events.
+Stop sharing from the browser, then end the call. Confirm the display and
+microphone indicators disappear and the WebSocket closes.

@@ -1,0 +1,68 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ws://127.0.0.1:8091 ws://localhost:8091; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; form-action 'none'">
+  <title>vLive · Talk freely</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.mjs"></script>
+</head>
+<body>
+  <svg width="0" height="0" class="symbols" aria-hidden="true">
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></symbol>
+    <symbol id="screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3m0-6V8m-3 3 3-3 3 3"/></symbol>
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-8v6"/></symbol>
+    <symbol id="tune" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.4"/><circle cx="15" cy="17" r="2.4"/></symbol>
+  </svg>
+  <header>
+    <strong><svg class="brand"><use href="#wave"/></svg>vLive</strong>
+    <span id="model"></span>
+    <button id="options" aria-label="Connection settings" title="Connection settings"><svg><use href="#tune"/></svg></button>
+  </header>
+  <main>
+    <section class="stage" aria-label="Shared screen">
+      <div class="badge" id="state" role="status">Ready</div>
+      <span id="time">00:00</span>
+      <div id="intro">
+        <div class="orb"><svg><use href="#wave"/></svg></div>
+        <h1>Talk freely</h1>
+        <p>Ask about a tab, window or screen.<br>You can speak while the assistant replies.</p>
+      </div>
+      <video id="cameraPreview" autoplay muted playsinline hidden></video>
+      <div class="controls">
+        <button id="shareButton"><svg><use href="#screen"/></svg><span>Share screen</span></button>
+        <button id="callButton"><svg><use href="#wave"/></svg><span>Start call</span></button>
+        <button id="muteButton" aria-label="Mute microphone" title="Mute microphone" aria-pressed="false" disabled><svg><use href="#mic"/></svg></button>
+      </div>
+    </section>
+    <aside>
+      <div class="asideHead"><h2>Conversation</h2><button id="clear">Clear</button></div>
+      <div id="conversation" role="log" aria-live="polite">
+        <p class="hint">Assistant captions will appear here.</p>
+      </div>
+      <div class="meter">
+        <progress id="level" max="1" value="0" aria-label="Microphone level"></progress>
+        <span id="playbackState">Microphone off</span>
+        <button id="interrupt" disabled>Interrupt</button>
+      </div>
+      <details><summary>Session events</summary><pre id="eventLog"></pre></details>
+    </aside>
+  </main>
+  <footer id="notice" role="status">During a call, the model receives microphone audio and frames from your selection. No system audio or remote control.</footer>
+  <dialog id="settings">
+    <form method="dialog">
+      <h2>Connection settings</h2>
+      <label>Model name<input id="modelName" maxlength="128" required></label>
+      <label>Instructions<textarea id="prompt" rows="4" maxlength="1500"></textarea></label>
+      <label class="option"><input type="checkbox" id="autoInterrupt"> Interrupt on speech (server VAD)</label>
+      <p>Optional. Requires a backend with server VAD. A local sound detector also stops playback early and can react to noise.</p>
+      <p>Uses the Realtime API on localhost port 8091. Set up an SSH tunnel if the model runs remotely.</p>
+      <button type="submit">Done</button>
+    </form>
+  </dialog>
+</body>
+</html>
