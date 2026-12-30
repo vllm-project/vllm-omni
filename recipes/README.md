@@ -214,6 +214,7 @@ the local URL printed in the terminal.
 | [`SenseNova/SenseNova-U1.md`](./SenseNova/SenseNova-U1.md) | Unified image generation and understanding | 1x or 2x H200 / 1x AMD MI300X |
 | [`SenseNova/SenseNova-U1.5-AMD.md`](./SenseNova/SenseNova-U1.5-AMD.md) | Unified image generation and understanding, with the 8-step distilled LoRA | 1x AMD Instinct MI325X 256 GiB |
 | [`SenseNova/SenseNova-U1.5.md`](./SenseNova/SenseNova-U1.5.md) | Unified image generation and understanding, with an 8-step distilled LoRA | 1x A800 80GB |
+| [`Soul-AILab/SoulX-FlashHead-Lite-H20.md`](./Soul-AILab/SoulX-FlashHead-Lite-H20.md) | Portrait animation from a finite audio clip, chunked Python output and synchronous MP4 serving | 1x H20 96GB |
 | [`StabilityAI/Stable-Audio-3-Medium.md`](./StabilityAI/Stable-Audio-3-Medium.md) | Offline + online text-to-audio diffusion (1.4B DiT, up to 380 s) | 1x RTX 4090 24GB |
 | [`StabilityAI/Stable-Audio-Open.md`](./StabilityAI/Stable-Audio-Open.md) | Offline + online text-to-audio generation (Stable Audio Open) | 1x RTX 4090 24GB / 1x AMD MI300X |
 | [`Tencent/AuK-H100.md`](./Tencent/AuK-H100.md) | Offline instruction-driven TTS, speech editing, enhancement and separation (AuK base and Flash) | 1x H100 80GB |

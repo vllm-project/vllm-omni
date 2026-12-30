@@ -409,6 +409,10 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "extra_output_params": LTX_EXTRA_OUTPUT_PARAMS,
         "transformer_config_subfolder_resolver": ltx_transformer_config_subfolder,
     },
+    "WanModelAudioProject": {
+        "transformer_config_subfolder_resolver": lambda *, model, revision=None: "Model_Lite",
+        "reference_image_size_resolver": _always_preserve_reference_image_size,
+    },
     "WanVACEPipeline": {
         "extra_body_params": VACE_EXTRA_BODY_PARAMS,
         "extra_output_params": VACE_EXTRA_OUTPUT_PARAMS,
