@@ -835,7 +835,18 @@ frontend owns two groups and admits at most 16 sessions. Ownership is
 with a group owned by a different frontend. Prefer `max_sessions >= K` so every
 frontend receives a nonzero admission budget.
 
-The operating system assigns new connections without consulting session
+Add `--duplex-capacity-routing` on Unix to route new duplex sessions to a
+frontend with available capacity. Both query-parameter autostart and an
+initial `session.update` work on `/v1/realtime?duplex=1`. The accepting
+frontend serves local sessions directly. It relays frames over a private Unix
+socket only when another frontend owns the session. Both paths keep the
+client trace and the owner's close code and reason. If the remote owner
+disappears after admission, the client receives close code 1011. During
+startup, the relay prefers frontends that have finished warmup and returns a
+retryable error if none can admit. The option requires the in-process duplex
+backend and at least two API workers.
+
+By default, the operating system assigns new connections without consulting session
 capacity. An admission error with `error.retryable: true` means the client may
 close its current WebSocket, back off and reconnect to try another frontend;
 repeated rejection is possible even
