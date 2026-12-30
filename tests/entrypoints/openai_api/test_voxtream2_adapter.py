@@ -54,5 +54,25 @@ def test_build_uses_local_audio_and_native_speed(tmp_path, monkeypatch):
     assert additional["text"] == ["Hello from Voxtream2"]
     assert additional["ref_audio_path"] == str(audio_path)
     assert additional["spk_rate"] == 1.25
-    assert prepared.tts_params["_voxtream2_temp_ref_audio_path"] is None
+    assert prepared.tts_params["_voxtream2_temp_ref_audio"] is None
     assert prepared.output_policy.accumulate_nonstreaming
+
+
+def test_remote_reference_audio_is_owned_and_cleaned(tmp_path):
+    async def resolve_ref_audio(ref_audio):
+        return [0.0, 0.1, -0.1, 0.0], 16_000, None
+
+    server = SimpleNamespace(
+        uploaded_speakers_dir=tmp_path,
+        _allowed_local_media_path=None,
+        _validate_ref_audio_format=lambda ref_audio: None,
+        _resolve_ref_audio=resolve_ref_audio,
+    )
+    adapter = Voxtream2Adapter(SpeechServingContext(server=server))
+
+    prepared = asyncio.run(adapter.build(request(ref_audio="https://example.com/ref.wav"), [], False))
+    temporary_audio = prepared.tts_params["_voxtream2_temp_ref_audio"]
+
+    assert temporary_audio.path.is_file()
+    temporary_audio.close()
+    assert not temporary_audio.path.exists()

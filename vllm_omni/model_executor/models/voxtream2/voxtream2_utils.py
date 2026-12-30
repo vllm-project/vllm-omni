@@ -22,6 +22,20 @@ VOXTREAM2_DEFAULT_SAMPLE_RATE = 24_000
 VOXTREAM2_ALLOWED_LOCAL_MEDIA_PATH_ENV = "VOXTREAM2_ALLOWED_LOCAL_MEDIA_PATH"
 
 
+class TemporaryVoxtream2Audio:
+    def __init__(self, path: str) -> None:
+        self.path = Path(path)
+
+    def close(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except OSError:
+            pass
+
+
 def estimate_voxtream2_prompt_len(text: str) -> int:
     return max(64, len(text) // 2 + 64)
 
@@ -135,7 +149,7 @@ async def prepare_voxtream2_ref_audio_path(
     resolve_ref_audio: Callable[[str], Awaitable[tuple[list[float], int]]],
     uploaded_speakers_dir: str | os.PathLike[str],
     allowed_local_media_path: Any = None,
-) -> tuple[str, str | None]:
+) -> tuple[str, TemporaryVoxtream2Audio | None]:
     ref_audio_path = resolve_voxtream2_local_ref_audio_path(
         ref_audio,
         allowed_local_media_path=allowed_local_media_path,
@@ -153,4 +167,4 @@ async def prepare_voxtream2_ref_audio_path(
     )
     os.close(fd)
     sf.write(tmp_path, ref_audio_wav, sr, format="WAV")
-    return tmp_path, tmp_path
+    return tmp_path, TemporaryVoxtream2Audio(tmp_path)

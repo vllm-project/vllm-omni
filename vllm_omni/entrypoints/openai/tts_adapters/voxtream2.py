@@ -70,7 +70,7 @@ class Voxtream2Adapter(ARTTSAdapter):
             raise ValueError("Voxtream2 requires 'ref_audio'")
         if isinstance(ref_audio, list):
             ref_audio = ref_audio[0]
-        ref_audio_path, temporary_path = await prepare_voxtream2_ref_audio_path(
+        ref_audio_path, temporary_audio = await prepare_voxtream2_ref_audio_path(
             ref_audio,
             resolve_ref_audio=resolve_ref_audio,
             uploaded_speakers_dir=self.ctx.server.uploaded_speakers_dir,
@@ -83,7 +83,7 @@ class Voxtream2Adapter(ARTTSAdapter):
         prompt["cache_salt"] = conditioning_cache_salt(request)
         return PreparedRequest(
             prompt=prompt,
-            tts_params={"_voxtream2_temp_ref_audio_path": temporary_path},
+            tts_params={"_voxtream2_temp_ref_audio": temporary_audio},
             model_type="voxtream2",
             output_policy=OutputPolicy(accumulate_nonstreaming=True),
         )
