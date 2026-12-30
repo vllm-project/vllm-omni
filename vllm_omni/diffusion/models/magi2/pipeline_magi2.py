@@ -459,7 +459,7 @@ def _resolve_magi2_quant_config(od_config: OmniDiffusionConfig, checkpoint_root:
             if shared_config is None:
                 raise ValueError("Preview shared_experts must use MXFP8 when specified")
 
-    def resolve_policy(active: QuantizationConfig | None, metadata: dict | None) -> QuantizationConfig | None:
+    def resolve_policy(active: QuantizationConfig | None, metadata: dict | str | None) -> QuantizationConfig | None:
         if active is not None and isinstance(metadata, dict) and "act_quant" in metadata:
             raise TypeError("Preview derives activation precision from quant_method. Remove the act_quant override.")
         return resolve_quant_config_from_disk(active, metadata)

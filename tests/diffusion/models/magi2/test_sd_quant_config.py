@@ -5,11 +5,12 @@
 
 import json
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
 
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.models.magi2 import attention, sd
 from vllm_omni.diffusion.models.magi2 import modeling_magi2 as model
 from vllm_omni.diffusion.models.magi2 import pipeline_magi2 as pipeline
@@ -18,6 +19,7 @@ from vllm_omni.diffusion.models.magi2.common_layers import Magi2GroupedLinear
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2MoEConfig, Magi2PreviewConfig
 from vllm_omni.diffusion.models.magi2.layers.native.mh_moe import Magi2MultiHeadMoEConfig
 from vllm_omni.diffusion.models.magi2.layers.npu.preview_mh_moe import Magi2MultiHeadMoE
+from vllm_omni.diffusion.models.magi2.magi_compile_integration import Magi2CompilerSettings
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
 from vllm_omni.platforms.npu.quant import mx_weight
 from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
@@ -91,7 +93,7 @@ def test_resolve_serialized_preview(tmp_path, method):
         "ignored_layers": ["transformer.block.layers.0.attention.linear_g"],
     }
     path = _write_config(tmp_path, disk)
-    od = SimpleNamespace(quantization_config=None)
+    od = OmniDiffusionConfig()
     for active in (None, build_quant_config({"transformer": {"method": method}, "default": None})):
         od.quantization_config = active
         config = pipeline._resolve_magi2_quant_config(od, tmp_path)
@@ -115,7 +117,7 @@ def test_preview_mxfp4_auto_detection_matches_shared_resolver(tmp_path, activati
     with pytest.raises(TypeError, match="act_quant"):
         resolve_quant_config_from_disk(None, disk)
     with pytest.raises(TypeError, match="act_quant"):
-        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=None), tmp_path)
+        pipeline._resolve_magi2_quant_config(OmniDiffusionConfig(), tmp_path)
 
 
 @pytest.mark.parametrize("policy", ["auto", "online", "offline"])
@@ -134,13 +136,13 @@ def test_preview_mixed_policy_rejects_activation_override(tmp_path, policy, shar
     target["act_quant"] = activation
     _write_config(tmp_path, disk)
     with pytest.raises(TypeError, match="act_quant"):
-        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=active), tmp_path)
+        pipeline._resolve_magi2_quant_config(OmniDiffusionConfig(quantization_config=active), tmp_path)
 
 
 def test_reject_w4a8_checkpoint(tmp_path):
     _write_config(tmp_path, {"quant_method": "w4a8_mxfp4", "is_checkpoint_mxfp4_serialized": True})
     with pytest.raises(ValueError, match="Unknown quantization method"):
-        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=None), tmp_path)
+        pipeline._resolve_magi2_quant_config(OmniDiffusionConfig(), tmp_path)
 
 
 @pytest.mark.parametrize("override", [None, {"method": "mxfp8"}])
@@ -149,12 +151,12 @@ def test_reject_nested_transformer_overrides(tmp_path, override):
         {"transformer": {"method": "mxfp4"}, "transformer.block.layers.0.attention.linear_g": override}
     )
     with pytest.raises(ValueError, match="ignored_layers"):
-        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=config), tmp_path)
+        pipeline._resolve_magi2_quant_config(OmniDiffusionConfig(quantization_config=config), tmp_path)
 
 
 @pytest.mark.parametrize("selector", ["diffusion_kv_cache_skip_layer_indices", "diffusion_kv_cache_skip_step_indices"])
 def test_reject_packed_attention_skip_selectors(selector):
-    config = SimpleNamespace(diffusion_kv_cache_dtype="mxfp8")
+    config = OmniDiffusionConfig(diffusion_kv_cache_dtype="mxfp8")
     setattr(config, selector, {0})
     with pytest.raises(ValueError, match="cannot skip layers or steps"):
         pipeline._resolve_kv_quant_dtype(config)
@@ -163,7 +165,8 @@ def test_reject_packed_attention_skip_selectors(selector):
 
 
 def test_reject_unsupported(platform, tmp_path):
-    od = SimpleNamespace(quantization_config=build_quant_config("int8"), diffusion_kv_cache_dtype="int8")
+    od = OmniDiffusionConfig(quantization_config=build_quant_config("int8"))
+    od.diffusion_kv_cache_dtype = "int8"
     with pytest.raises(NotImplementedError, match="MXFP4"):
         pipeline._resolve_magi2_quant_config(od, tmp_path)
     with pytest.raises(NotImplementedError, match="MXFP8"):
@@ -242,7 +245,7 @@ def test_strict_offline_load(method, cols, dtype):
 @pytest.mark.parametrize("method", ["mxfp4", "mxfp8"])
 def test_disk_online_shard_uses_worker_device_for_cpu_offload(tmp_path, platform, monkeypatch, method):
     _write_config(tmp_path, {"quant_method": method})
-    od = SimpleNamespace(quantization_config=None, enable_layerwise_offload=True)
+    od = OmniDiffusionConfig(enable_layerwise_offload=True)
     config = pipeline._resolve_magi2_quant_config(od, tmp_path)
     linear = Magi2GroupedLinear(128, 16, device="cpu", quant_config=config, prefix="transformer.proj")
     platform.get_torch_device.return_value = torch.device("meta")
@@ -412,19 +415,15 @@ def preview_startup(tmp_path, mocker, monkeypatch, platform):
     mocker.patch.object(pipeline, "get_magi2_replica_group", return_value=Magi2ParallelGroup(None, 2, 1))
     mocker.patch.object(pipeline, "_npu_options", return_value=_tiny_config().npu)
     mocker.patch.object(pipeline, "offload_streams_blocks", return_value=True)
-    mocker.patch.object(pipeline, "resolve_magi2_compiler_settings", return_value=SimpleNamespace(cpu_offload=False))
+    mocker.patch.object(pipeline, "resolve_magi2_compiler_settings", return_value=Magi2CompilerSettings())
     plan = mocker.patch.object(pipeline, "resolve_offload").return_value
     plan.strategy = pipeline.OffloadStrategy.DISTRIBUTED_LAYER_WISE
     plan.uses_allgather.return_value = False
-    od = SimpleNamespace(
+    od = OmniDiffusionConfig(
         model=str(tmp_path),
-        revision=None,
         dtype=torch.bfloat16,
         custom_pipeline_args={},
-        additional_config={},
-        parallel_config=SimpleNamespace(vae_patch_parallel_size=1),
         pin_cpu_memory=False,
-        quantization_config=None,
     )
     return od, plan
 
@@ -560,7 +559,7 @@ def test_ulysses_preserves_mxfp8_policy(mocker, monkeypatch, overlap):
     monkeypatch.setattr(attention, "_OVERLAP_BAD_LAYOUTS", set())
     plain = mocker.patch.object(attention, "_ulysses_packed_attention_plain", return_value=q)
     chunked = mocker.patch.object(attention, "_ulysses_packed_attention_overlap", return_value=q)
-    metadata = SimpleNamespace(extra={"magi2_varlen": VarlenHandler(None, None), "magi2_split_sizes": [8]})
+    metadata = AttentionMetadata(extra={"magi2_varlen": VarlenHandler(None, None), "magi2_split_sizes": [8]})
     assert kernel(q, q, q, metadata) is q
     assert plain.call_args.kwargs["mxfp8"] is True
     if overlap:
@@ -678,7 +677,7 @@ def test_preview_mixed_checkpoint_policy(tmp_path, serialized, routed, shared):
         }
         _write_config(tmp_path, disk)
     for cfg in [_mixed(), None] if routed is not None else [_mixed()]:
-        config = pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=cfg), tmp_path)
+        config = pipeline._resolve_magi2_quant_config(OmniDiffusionConfig(quantization_config=cfg), tmp_path)
         transformer = _tiny(config)
         layer = transformer.layers[1].mlp
         assert layer.moe_mlp.mx_method.spec == GroupedMXWeightSpec("mxfp4", serialized, 2)
@@ -720,4 +719,4 @@ def test_invalid_mixed_spec(tmp_path, scale, shared, error):
         }
     )
     with pytest.raises(ValueError, match=error):
-        pipeline._resolve_magi2_quant_config(SimpleNamespace(quantization_config=cfg), tmp_path)
+        pipeline._resolve_magi2_quant_config(OmniDiffusionConfig(quantization_config=cfg), tmp_path)
