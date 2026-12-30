@@ -416,6 +416,11 @@ _OMNI_MODELS = {
         "vibevoice_realtime",
         "VibeVoiceRealtimeForConditionalGeneration",
     ),
+    "VibeVoiceRealtimeForConditionalGeneration": (
+        "vibevoice_realtime",
+        "vibevoice_realtime",
+        "VibeVoiceRealtimeForConditionalGeneration",
+    ),
     "PhononTalkerForConditionalGeneration": ("phonon", "phonon_talker", "PhononTalkerForConditionalGeneration"),
     ## VoxCPM2
     "VoxCPM2TalkerForConditionalGeneration": (

@@ -28,6 +28,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "HaruConfig": "vllm_omni.transformers_utils.configs.haru",
     "VibeVoiceConfig": "vllm_omni.transformers_utils.configs.vibevoice",
     "VibeVoiceDiffusionHeadConfig": "vllm_omni.transformers_utils.configs.vibevoice",
+    "VibeVoiceStreamingConfig": "vllm_omni.transformers_utils.configs.vibevoice_realtime",
     "VoxCPM2Config": "vllm_omni.transformers_utils.configs.voxcpm2",
     "VoxtralTTSConfig": "vllm_omni.transformers_utils.configs.voxtral_tts",
     "CosyVoice3Config": "vllm_omni.transformers_utils.configs.cosyvoice3",
@@ -72,6 +73,7 @@ __all__ = [
     "HaruConfig",
     "VibeVoiceConfig",
     "VibeVoiceDiffusionHeadConfig",
+    "VibeVoiceStreamingConfig",
     "VoxCPM2Config",
     "VoxtralTTSConfig",
     "CosyVoice3Config",
@@ -143,6 +145,7 @@ from vllm_omni.transformers_utils.configs import phonon as _phonon  # noqa: F401
 from vllm_omni.transformers_utils.configs import realtime_venus as _realtime_venus  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import sensenova_u1 as _sensenova_u1  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import vibevoice as _vibevoice  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import vibevoice_realtime as _vibevoice_realtime  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxcpm2 as _voxcpm2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxtral_tts as _voxtral_tts  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import yue2 as _yue2  # noqa: F401, E402
