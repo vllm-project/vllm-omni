@@ -4041,7 +4041,10 @@ class DuplexSessionRunner:
                 unanswered_source_ids=unanswered_source_ids,
             )
             return
-        if session.capabilities.supports_text_only_turn:
+        if (
+            session.capabilities.supports_text_only_turn
+            or session.capabilities.function_call_output_continuation == "client_response_create"
+        ):
             runtime = session.runtime_config
             updated = self.plugin.prune_tool_followups(runtime, history_source_ids=session.history_source_ids)
             if updated is not None:
